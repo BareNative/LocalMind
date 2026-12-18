@@ -134,6 +134,14 @@ jobs:
               done < <(otool -L "$file" | tail -n +2 | awk '{print $1}')
             }
             bundle dist/localmind
+            # The Vulkan loader finds its driver at run time, so the driver and its manifest are not in the list above.
+            # The program points the loader at the manifest next to it (Gpu.cpp).
+            molten="$(brew --prefix molten-vk)"
+            cp -L "$molten/lib/libMoltenVK.dylib" dist/
+            chmod u+w dist/libMoltenVK.dylib
+            install_name_tool -id "@executable_path/libMoltenVK.dylib" dist/libMoltenVK.dylib
+            manifest="$(find "$molten" -name MoltenVK_icd.json -print -quit)"
+            python3 -c 'import json,sys; m=json.load(open(sys.argv[1])); m["ICD"]["library_path"]="./libMoltenVK.dylib"; json.dump(m,open(sys.argv[2],"w"),indent=2)' "$manifest" dist/MoltenVK_icd.json
             codesign --force --sign - dist/*.dylib dist/localmind
             otool -L dist/localmind
             # It must start without Homebrew in its way.
@@ -141,11 +149,30 @@ jobs:
           fi
           ls -l dist
 
+      # The packaged executable must start where it is, and report the machine (no GPU is needed to do so).
+      - name: Run the packaged executable
+        shell: bash
+        run: |
+          probe=$(dist/localmind* --probe 2>&1 || true)
+          echo "$probe" | head -c 3000
+          dist/localmind* --probe > /dev/null
+
+      # actions/upload-artifact does not keep the permissions of files: the Unix systems upload a tar archive.
+      - name: Archive the executable
+        shell: bash
+        run: |
+          if [ "$RUNNER_OS" = Windows ]; then
+            echo "ARTIFACT=dist/" >> "$GITHUB_ENV"
+          else
+            tar -czf "localmind-${{ matrix.name }}.tar.gz" -C dist .
+            echo "ARTIFACT=localmind-${{ matrix.name }}.tar.gz" >> "$GITHUB_ENV"
+          fi
+
       - name: Upload the executable
         uses: actions/upload-artifact@v4
         with:
           name: localmind-${{ matrix.name }}
-          path: dist/
+          path: ${{ env.ARTIFACT }}
           if-no-files-found: error
           retention-days: 14
 
