@@ -78,6 +78,8 @@ public:
     virtual Stats            stats() const = 0;
     /// Where the model runs: {backend, device, vramBytes, threads}.
     virtual Json             description() const = 0;
+    /// Tokens the context can hold (prompt and answer); 0 when the engine sets no limit.
+    virtual std::uint64_t    contextWindow() const { return 0; }
     /// How often each routed expert was selected since the model was loaded: [moeLayer][expert]. The profile the
     /// expert cache is ordered by.
     virtual const std::vector<std::vector<std::uint32_t>>& expertUsage() const = 0;

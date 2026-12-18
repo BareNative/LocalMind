@@ -23,6 +23,7 @@ namespace {
         /// LOCALMIND_MOCK_DELAY_MS: a pause before every token, to play a slow model (the tests of cancellation).
         explicit Mock(const std::string& tekkenPath) : tokens(tekkenPath) {
             if (const char* delay = std::getenv("LOCALMIND_MOCK_DELAY_MS")) pause = std::chrono::milliseconds(std::atoi(delay));
+            if (const char* window = std::getenv("LOCALMIND_MOCK_CONTEXT")) context = static_cast<std::uint64_t>(std::atoll(window));
         }
 
         void                      reset() override { fed = 0; }
@@ -33,6 +34,7 @@ namespace {
         std::uint64_t    position() const override { return fed; }
         const Tokenizer& tokenizer() const override { return tokens; }
         Stats            stats() const override { return counters; }
+        std::uint64_t    contextWindow() const override { return context; }
         Json             description() const override { return Json::object().set("backend", "mock").set("device", "scripted").set("vramBytes", 0).set("threads", 1); }
         const std::vector<std::vector<std::uint32_t>>& expertUsage() const override { return usage; }
 
@@ -85,6 +87,7 @@ namespace {
     private:
         Tokenizer                               tokens;
         std::chrono::milliseconds               pause{0};
+        std::uint64_t                           context = 0;   // LOCALMIND_MOCK_CONTEXT: a context window, to play a model that has one
         Stats                                   counters;
         std::uint64_t                           fed = 0;
         std::vector<std::vector<std::uint32_t>> usage;

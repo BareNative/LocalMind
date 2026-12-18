@@ -49,6 +49,12 @@ def main():
             quick = client.chat.completions.create(model=model, messages=[{"role": "user", "content": "Hi"}], max_tokens=50)
             waited = time.time() - started
             check(quick.choices[0].message.content == "You said: Hi" and waited < 25, f"{'a stream' if stream else 'a whole answer'} abandoned by its client frees the model: the next request waited {waited:.1f} s")
+        # A prompt longer than the context window is refused with its status, not after a 200.
+        try:
+            client.chat.completions.create(model=model, messages=[{"role": "user", "content": "word " * 600}])
+            check(False, "a prompt longer than the context window is refused")
+        except openai.BadRequestError as error:
+            check(error.status_code == 400, "a prompt longer than the context window is refused with 400")
         print("all checks passed" if not failures else f"{len(failures)} checks failed")
         return 1 if failures else 0
 

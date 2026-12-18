@@ -156,13 +156,14 @@ namespace {
     /// Runs one generation on the loaded model, one at a time, and hands `sink` the events with whole characters only
     /// (a token may end in the middle of a UTF-8 character; control tokens arrive with an empty text). `sink` returns
     /// false to stop. Throws when no model is loaded.
-    engine::Stats generate(Services& s, const std::vector<ChatMessage>& messages, const engine::SamplingOptions& request, const std::function<bool(const engine::TokenEvent&, const Tokenizer&)>& sink, const std::string& expectedModel = {}) {
+    engine::Stats generate(Services& s, const std::vector<ChatMessage>& messages, const engine::SamplingOptions& request, const std::function<bool(const engine::TokenEvent&, const Tokenizer&)>& sink, const std::string& expectedModel = {}, const std::function<void()>& start = {}) {
         // The stop of the interface and the departure of a client of the API both interrupt a generation, even while it reads its prompt.
         engine::SamplingOptions sampling = request;
         sampling.cancelled               = [&s, outer = request.cancelled] { return s.stopGeneration.load() || (outer && outer()); };
         // A request queued behind another leaves the queue when its client goes.
         std::unique_lock engineLock(s.engineMutex, std::defer_lock);
         while (!engineLock.try_lock()) {
+            if (start) start();   // it waits for its turn: the answer starts, to notice that its client goes
             if (request.cancelled && request.cancelled()) {
                 engine::Stats stats;
                 stats.stopReason = "cancelled";
@@ -170,12 +171,19 @@ namespace {
             }
             std::this_thread::sleep_for(std::chrono::milliseconds(50));
         }
-        if (!s.engine) throw std::runtime_error("no model is loaded");
+        if (!s.engine) throw openai::Error(503, "server_error", "no model is loaded: load one in the LocalMind interface");
         // A request that waited for its turn may find another model loaded: it is not answered by it.
         if (!expectedModel.empty()) {
             const std::scoped_lock lock(s.mutex);
-            if (s.engineRepository != expectedModel) throw std::runtime_error("the model '" + expectedModel + "' was unloaded while the request waited");
+            if (s.engineRepository != expectedModel) throw openai::Error(409, "invalid_request_error", "the model '" + expectedModel + "' was unloaded while the request waited", "model");
         }
+        // The request is whole: what can be known before the model starts is checked while the status is still free to say it.
+        if (const auto window = s.engine->contextWindow(); window > 0) {
+            const auto prompt = s.engine->tokenizer().encodeChat(messages, sampling.reasoningEffort);
+            if (prompt.size() > window)
+                throw openai::Error(400, "invalid_request_error", "the prompt has " + std::to_string(prompt.size()) + " tokens, more than the context window of " + std::to_string(window), "messages");
+        }
+        if (start) start();
         {
             const std::scoped_lock lock(s.mutex);
             s.generating          = true;
@@ -463,10 +471,16 @@ namespace {
         openai::Assembler assembler;
         engine::Stats     stats;
         bool              gone = false;
-        // The answer starts now, before the model has said anything: a client that goes while its request is queued or while the
-        // prompt is read is noticed by the next piece the server writes (it keeps the connection warm while the model works).
-        begin(200, chat.stream ? "text/event-stream" : "application/json");
-        if (chat.stream) gone = !write(openai::serverSentEvent(openai::chunk(id, created, model, Json::object().set("role", "assistant").set("content", ""), {})));
+        // The answer starts when the model is about to work, or as soon as the request has to wait for its turn: a client that goes
+        // meanwhile is noticed by the next piece the server writes (it keeps the connection warm). A request that is refused before
+        // that, for a prompt too long or a model that left, still gets its status.
+        bool started = false;
+        const auto start = [&] {
+            if (started) return;
+            started = true;
+            begin(200, chat.stream ? "text/event-stream" : "application/json");
+            if (chat.stream) gone = !write(openai::serverSentEvent(openai::chunk(id, created, model, Json::object().set("role", "assistant").set("content", ""), {})));
+        };
         auto sampling      = chat.sampling;
         sampling.cancelled = [&gone, outer = request.clientGone] { return gone || (outer && outer()); };
         try {
@@ -478,9 +492,11 @@ namespace {
                     gone = !write(openai::serverSentEvent(openai::chunk(id, created, model, delta, {})));
                 }
                 return !gone;   // the client left: stop the generation
-            }, model);
+            }, model, start);
         }
-        catch (const std::exception& e) {   // the status line is gone: the error travels in the body
+        catch (const std::exception& e) {
+            if (!started) throw;   // nothing has left yet: the error has its status
+            // The status line is gone: the error travels in the body.
             if (chat.stream) {
                 write(openai::serverSentEvent(openai::errorBody(e.what(), "server_error")));
                 write(openai::serverSentDone);

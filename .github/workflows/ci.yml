@@ -132,7 +132,7 @@ jobs:
           "$RUNNER_TEMP/client/bin/pip" install --quiet openai
           build/localmind --headless --port 9111 --mock-model "$LOCALMIND_TEST_TEKKEN" > server.log 2>&1 &
           # A scripted model that takes its time, to check that a client that goes stops the generation.
-          LOCALMIND_MOCK_DELAY_MS=300 build/localmind --headless --port 9114 --mock-model "$LOCALMIND_TEST_TEKKEN" > server-slow.log 2>&1 &
+          LOCALMIND_MOCK_DELAY_MS=300 LOCALMIND_MOCK_CONTEXT=500 build/localmind --headless --port 9114 --mock-model "$LOCALMIND_TEST_TEKKEN" > server-slow.log 2>&1 &
           for port in 9111 9114; do
             for _ in $(seq 1 30); do curl -s -o /dev/null "http://127.0.0.1:$port/" && break; sleep 1; done
           done
