@@ -68,11 +68,16 @@ Machine describe(const hw::Inventory& inventory, const hw::Sample& now, const Js
         const auto memory = [](const hw::Gpu& x) { return x.kind == hw::GpuKind::integrated ? std::max(x.vramTotalBytes, x.sharedTotalBytes) : x.vramTotalBytes; };
         if (best < 0 || memory(g) > memory(inventory.gpus[static_cast<std::size_t>(best)])) best = static_cast<int>(i);
     }
+    bool integrated = false;
     if (best >= 0) {
         const auto& g = inventory.gpus[static_cast<std::size_t>(best)];
         m.hasGpu      = true;
         m.gpuName     = g.name;
-        if (g.kind == hw::GpuKind::integrated) m.unified = true;
+        // An integrated adapter computes out of the system memory when its device-local heap is small next to what it
+        // may map (the rule of the probe). A large carve-out reserved by the firmware (a Strix Halo with 96 GiB set aside
+        // for the GPU, as Windows sees it) is not counted by the system at all: there the GPU has its own pool.
+        integrated = g.kind == hw::GpuKind::integrated;
+        if (integrated && g.sharedTotalBytes > g.vramTotalBytes * 2) m.unified = true;
         std::uint64_t used = 0;
         if (static_cast<std::size_t>(best) < now.gpus.size()) used = now.gpus[static_cast<std::size_t>(best)].vramUsedBytes;
         m.vramBytes = m.unified ? m.ramBytes : (g.vramTotalBytes > used ? g.vramTotalBytes - used : 0);
@@ -84,7 +89,7 @@ Machine describe(const hw::Inventory& inventory, const hw::Sample& now, const Js
     }
     m.ramGBps = memoryBench["copyGBpsAllThreads"].asNumber() * 2.0;   // a read-only stream moves twice what a copy does
     if (m.ramGBps <= 0) m.ramGBps = 30.0;
-    if (m.hasGpu && m.unified) m.gpuGBps = m.ramGBps * 1.5;
+    if (m.hasGpu && (m.unified || integrated)) m.gpuGBps = m.ramGBps * 1.5;   // a carve-out sits in the same memory chips
     m.ssdGBps = std::max(diskBench["parallelGBps"].asNumber(), diskBench["sequentialGBps"].asNumber());
     for (const auto& d : inventory.disks) m.ssdFreeBytes = std::max(m.ssdFreeBytes, d.freeBytes);
     if (m.ssdGBps <= 0) {

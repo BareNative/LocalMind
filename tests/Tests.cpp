@@ -94,6 +94,28 @@ int main() {
         check(lm::plan::place(info, presets[1]).tokensPerSecond > lm::plan::place(info, presets[0]).tokensPerSecond, "32 GiB card beats 16 GiB card");
         check(lm::plan::place(info, presets[2]).expertsSsd > 0, "a 16 GiB machine streams experts from the SSD");
     }
+    {   // an integrated GPU: unified memory, or a carve-out reserved by the firmware that the system does not count
+        constexpr std::uint64_t GiB = std::uint64_t{1} << 30;
+        lm::hw::Inventory inventory;
+        inventory.cpu.physicalCores     = 16;
+        inventory.memory.totalBytes     = 32 * GiB;
+        inventory.memory.availableBytes = 7 * GiB;
+        lm::hw::Gpu gpu;
+        gpu.name        = "Radeon 8060S";
+        gpu.kind        = lm::hw::GpuKind::integrated;
+        gpu.vulkanIndex = 0;
+        gpu.vramTotalBytes   = 96 * GiB;   // Windows, 96 GiB set aside in the firmware
+        gpu.sharedTotalBytes = 16 * GiB;
+        inventory.gpus.push_back(gpu);
+        const lm::hw::Sample now;
+        const auto carveOut = lm::plan::describe(inventory, now, lm::Json(), lm::Json(), lm::Json());
+        check(!carveOut.unified && carveOut.vramBytes == 96 * GiB, "a firmware carve-out is the GPU's own memory");
+        check(lm::plan::place(nano(), carveOut).expertsVram > 0, "experts go to a firmware carve-out");
+        inventory.gpus[0].vramTotalBytes   = 512 << 20;   // Linux, small carve-out and a large GTT
+        inventory.gpus[0].sharedTotalBytes = 24 * GiB;
+        const auto unified = lm::plan::describe(inventory, now, lm::Json(), lm::Json(), lm::Json());
+        check(unified.unified && unified.vramBytes == 7 * GiB, "a small carve-out with a large GTT is unified memory");
+    }
     {   // Tekken pre-split: the pieces a backtracking regex engine gives for the published pattern
         const auto same = [](std::string_view text, std::vector<std::string_view> expected) { return lm::tekkenSplit(text) == expected; };
         check(same("Hello world", {"Hello", " world"}), "split words");
