@@ -1,7 +1,9 @@
 // LocalMind - application services: the unit that joins the modules of the core to header-based callers.
 #include "Api.hpp"
 
+#include <algorithm>
 #include <atomic>
+#include <cctype>
 #include <chrono>
 #include <condition_variable>
 #include <deque>
@@ -11,6 +13,7 @@
 #include <memory>
 #include <mutex>
 #include <string>
+#include <string_view>
 #include <thread>
 #include <vector>
 
@@ -19,6 +22,7 @@ import lm.hub;
 import lm.hw;
 import lm.json;
 import lm.model;
+import lm.openai;
 import lm.plan;
 import lm.tokenizer;
 import lm.util;
@@ -42,6 +46,10 @@ namespace {
         std::mutex                      engineMutex;        // held while loading or generating
         std::unique_ptr<engine::Engine> engine;
         std::string                     engineRepository;   // guarded by `mutex`
+        // A copy of the tokenizer and the context window of the loaded model, to refuse a prompt that is too long before a request
+        // queues for its turn (the engine itself is busy then). Guarded by `mutex`.
+        std::shared_ptr<const Tokenizer> promptTokenizer;
+        std::uint64_t                    promptWindow = 0;
         std::string                     engineStage;        // loading stage, guarded by `mutex`
         double                          engineFraction = -1;
         bool                            generating     = false;
@@ -55,6 +63,9 @@ namespace {
         std::deque<std::function<void()>> queue;
         std::condition_variable           wake;
         bool                              stopping = false;
+        std::atomic<bool>                 shuttingDown{false};   // set by stop(): requests of the API leave
+        int                               httpActive = 0;        // requests of the API in flight, guarded by `mutex`
+        std::condition_variable           httpIdle;
 
         std::filesystem::path benchFile() const { return util::dataDirectory() / "benchmarks.json"; }
 
@@ -149,6 +160,79 @@ namespace {
         return all;
     }
 
+    /// Runs one generation on the loaded model, one at a time, and hands `sink` the events with whole characters only
+    /// (a token may end in the middle of a UTF-8 character; control tokens arrive with an empty text). `sink` returns
+    /// false to stop. Throws when no model is loaded.
+    engine::Stats generate(Services& s, const std::vector<ChatMessage>& messages, const engine::SamplingOptions& request, const std::function<bool(const engine::TokenEvent&, const Tokenizer&)>& sink, const std::string& expectedModel = {}, const std::function<void()>& start = {}) {
+        // The stop of the interface and the departure of a client of the API both interrupt a generation, even while it reads its prompt.
+        engine::SamplingOptions sampling = request;
+        sampling.cancelled               = [&s, outer = request.cancelled] { return s.stopGeneration.load() || s.shuttingDown.load() || (outer && outer()); };
+        // A request queued behind another leaves the queue when its client goes.
+        std::unique_lock engineLock(s.engineMutex, std::defer_lock);
+        while (!engineLock.try_lock()) {
+            if (start) start();   // it waits for its turn: the answer starts, to notice that its client goes
+            if (s.shuttingDown || (request.cancelled && request.cancelled())) {
+                engine::Stats stats;
+                stats.stopReason = "cancelled";
+                return stats;
+            }
+            std::this_thread::sleep_for(std::chrono::milliseconds(50));
+        }
+        if (!s.engine) throw openai::Error(503, "server_error", "no model is loaded: load one in the LocalMind interface");
+        // A request that waited for its turn may find another model loaded: it is not answered by it.
+        if (!expectedModel.empty()) {
+            const std::scoped_lock lock(s.mutex);
+            if (s.engineRepository != expectedModel) throw openai::Error(409, "invalid_request_error", "the model '" + expectedModel + "' was unloaded while the request waited", "model");
+        }
+        // The request is whole: what can be known before the model starts is checked while the status is still free to say it.
+        if (const auto window = s.engine->contextWindow(); window > 0) {
+            const auto prompt = s.engine->tokenizer().encodeChat(messages, sampling.reasoningEffort);
+            if (prompt.size() > window)
+                throw openai::Error(400, "invalid_request_error", "the prompt has " + std::to_string(prompt.size()) + " tokens, more than the context window of " + std::to_string(window), "messages");
+        }
+        if (start) start();
+        {
+            const std::scoped_lock lock(s.mutex);
+            s.generating          = true;
+            s.liveStats           = {};
+            s.liveTokensPerSecond = 0;
+        }
+        s.stopGeneration = false;
+        std::string pending;   // bytes of an unfinished UTF-8 character
+        engine::Stats stats;
+        try {
+            stats = s.engine->generate(messages, sampling, [&](const engine::TokenEvent& event) {
+                pending += event.text;
+                std::size_t whole = pending.size();
+                for (std::size_t back = 1; back <= 3 && back <= pending.size(); ++back) {
+                    const auto byte = static_cast<unsigned char>(pending[pending.size() - back]);
+                    if ((byte & 0xC0) == 0x80) continue;
+                    const std::size_t need = byte >= 0xF0 ? 4 : byte >= 0xE0 ? 3 : byte >= 0xC0 ? 2 : 1;
+                    if (need > back) whole = pending.size() - back;
+                    break;
+                }
+                engine::TokenEvent out = event;
+                out.text               = pending.substr(0, whole);
+                pending.erase(0, whole);
+                {
+                    const std::scoped_lock lock(s.mutex);
+                    s.liveStats = s.engine->stats();
+                }
+                const bool keepGoing = sink(out, s.engine->tokenizer());
+                return keepGoing && !s.stopGeneration.load();
+            });
+        }
+        catch (...) {
+            const std::scoped_lock lock(s.mutex);
+            s.generating = false;
+            throw;
+        }
+        const std::scoped_lock lock(s.mutex);
+        s.generating = false;
+        s.liveStats  = stats;
+        return stats;
+    }
+
     Json dispatch(Services& s, const std::string& method, const Json& arguments) {
         if (method == "hardware") {
             return Json::object()
@@ -228,6 +312,8 @@ namespace {
             s.engineFraction   = -1;
             s.engineRepository = repository;
             s.engineDescription = s.engine->description();
+            s.promptTokenizer   = std::make_shared<const Tokenizer>(s.engine->tokenizer());
+            s.promptWindow      = s.engine->contextWindow();
             return Json::object().set("loaded", repository).set("engine", s.engineDescription);
         }
         if (method == "unload") {
@@ -236,6 +322,8 @@ namespace {
             s.engine.reset();
             const std::scoped_lock lock(s.mutex);
             s.engineRepository.clear();
+            s.promptTokenizer.reset();
+            s.promptWindow = 0;
             return Json::object().set("unloaded", true);
         }
         if (method == "stop") {
@@ -243,8 +331,6 @@ namespace {
             return Json::object().set("stopping", true);
         }
         if (method == "chat") {
-            const std::scoped_lock engineLock(s.engineMutex);
-            if (!s.engine) throw std::runtime_error("no model is loaded");
             std::vector<ChatMessage> messages;
             for (const auto& m : arguments["messages"].items()) messages.push_back({m["role"].asString(), m["content"].asString()});
             if (messages.empty()) throw std::runtime_error("no message");
@@ -256,38 +342,14 @@ namespace {
             std::function<void(const std::string&)> sink;
             {
                 const std::scoped_lock lock(s.mutex);
-                sink         = s.generationSink;
-                s.generating = true;
-                s.liveStats  = {};
-                s.liveTokensPerSecond = 0;
+                sink = s.generationSink;
             }
-            s.stopGeneration = false;
-            const auto  requestId = arguments["requestId"].asString();
-            std::string pending;   // bytes of an unfinished UTF-8 character
-            const auto  stats = s.engine->generate(messages, sampling, [&](const engine::TokenEvent& event) {
-                pending += event.text;
-                // Emit only whole characters: a token may end in the middle of one.
-                std::size_t whole = pending.size();
-                for (std::size_t back = 1; back <= 3 && back <= pending.size(); ++back) {
-                    const auto byte = static_cast<unsigned char>(pending[pending.size() - back]);
-                    if ((byte & 0xC0) == 0x80) continue;
-                    const std::size_t need = byte >= 0xF0 ? 4 : byte >= 0xE0 ? 3 : byte >= 0xC0 ? 2 : 1;
-                    if (need > back) whole = pending.size() - back;
-                    break;
-                }
-                if (whole > 0 && sink) sink(Json::object().set("type", "token").set("requestId", requestId).set("text", pending.substr(0, whole)).set("reasoning", event.reasoning).dump());
-                pending.erase(0, whole);
-                {
-                    const std::scoped_lock lock(s.mutex);
-                    s.liveStats = s.engine->stats();
-                }
-                return !s.stopGeneration.load();
+            const auto requestId = arguments["requestId"].asString();
+            const auto stats     = generate(s, messages, sampling, [&](const engine::TokenEvent& event, const Tokenizer&) {
+                if (!event.text.empty() && sink)
+                    sink(Json::object().set("type", "token").set("requestId", requestId).set("text", event.text).set("reasoning", event.reasoning).dump());
+                return true;
             });
-            {
-                const std::scoped_lock lock(s.mutex);
-                s.generating = false;
-                s.liveStats  = stats;
-            }
             Json result = engine::toJson(stats);
             result.set("requestId", requestId);
             if (sink) sink(Json(result).set("type", "done").dump());
@@ -364,6 +426,174 @@ std::string run(const RunOptions& options, const std::function<void(const std::s
     }
 }
 
+/// The model the HTTP API answers with: its name as the clients see it.
+namespace {
+    std::string loadedModelName(Services& s) {
+        const std::scoped_lock lock(s.mutex);
+        return s.engineRepository;
+    }
+
+    bool isLocalHost(std::string_view host) {
+        if (host.starts_with('[')) host = host.substr(0, host.find(']') + 1);   // [::1]:9002
+        else host = host.substr(0, host.find(':'));
+        return host == "127.0.0.1" || host == "localhost" || host == "[::1]";
+    }
+
+    /// A browser page from another site must not drive the model of this machine: it names its origin, which must be this server's own.
+    bool sameOrigin(const HttpRequest& request) {
+        if (request.origin.empty()) return true;   // not a browser
+        const auto separator = request.origin.find("://");
+        if (separator == std::string::npos) return false;
+        const auto host = std::string_view(request.origin).substr(separator + 3);
+        return isLocalHost(host) && (request.host.empty() || host == request.host);
+    }
+
+    void sendJson(const std::function<void(int, const std::string&)>& begin, const std::function<bool(const std::string&)>& write, int status, const Json& body) {
+        begin(status, "application/json");
+        write(body.dump());
+    }
+
+    /// The name of the loaded model as a client may write it: the repository, or its last part, in any letter case.
+    bool sameModel(const std::string& asked, const std::string& loaded) {
+        const auto lower = [](std::string text) {
+            std::transform(text.begin(), text.end(), text.begin(), [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
+            return text;
+        };
+        const auto name = loaded.substr(loaded.rfind('/') == std::string::npos ? 0 : loaded.rfind('/') + 1);
+        return lower(asked) == lower(loaded) || lower(asked) == lower(name);
+    }
+
+    void chatCompletions(Services& s, const HttpRequest& request, const std::function<void(int, const std::string&)>& begin, const std::function<bool(const std::string&)>& write) {
+        Json body;
+        try {
+            body = Json::parse(request.body);
+        }
+        catch (const std::exception& e) {
+            throw openai::Error(400, "invalid_request_error", std::string("the body is not valid JSON: ") + e.what());
+        }
+        const auto chat  = openai::parseChatRequest(body);
+        const auto model = loadedModelName(s);
+        if (model.empty()) throw openai::Error(503, "server_error", "no model is loaded: load one in the LocalMind interface");
+        // One model is loaded at a time: another name is a mistake, not a request for it to answer in its place.
+        if (!chat.model.empty() && !sameModel(chat.model, model))
+            throw openai::Error(404, "invalid_request_error", "the model '" + chat.model + "' is not loaded; the loaded model is '" + model + "'", "model");
+        {   // too long a prompt is refused with its status whether or not the engine is busy
+            std::shared_ptr<const Tokenizer> tokenizer;
+            std::uint64_t                    window = 0;
+            {
+                const std::scoped_lock lock(s.mutex);
+                tokenizer = s.promptTokenizer;
+                window    = s.promptWindow;
+            }
+            if (tokenizer && window > 0) {
+                const auto prompt = tokenizer->encodeChat(chat.messages, chat.sampling.reasoningEffort);
+                if (prompt.size() > window)
+                    throw openai::Error(400, "invalid_request_error", "the prompt has " + std::to_string(prompt.size()) + " tokens, more than the context window of " + std::to_string(window), "messages");
+            }
+        }
+        const auto id      = openai::newCompletionId();
+        const auto created = openai::now();
+        openai::Assembler assembler;
+        engine::Stats     stats;
+        bool              gone = false;
+        // The answer starts when the model is about to work, or as soon as the request has to wait for its turn: a client that goes
+        // meanwhile is noticed by the next piece the server writes (it keeps the connection warm). A request that is refused before
+        // that, for a prompt too long or a model that left, still gets its status.
+        bool started = false;
+        const auto start = [&] {
+            if (started) return;
+            started = true;
+            begin(200, chat.stream ? "text/event-stream" : "application/json");
+            if (chat.stream) gone = !write(openai::serverSentEvent(openai::chunk(id, created, model, Json::object().set("role", "assistant").set("content", ""), {})));
+        };
+        auto sampling      = chat.sampling;
+        sampling.cancelled = [&gone, outer = request.clientGone] { return gone || (outer && outer()); };
+        try {
+            stats = generate(s, chat.messages, sampling, [&](const engine::TokenEvent& event, const Tokenizer& tokenizer) {
+                const auto deltas = assembler.feed(event, tokenizer);
+                if (!chat.stream) return true;
+                for (const auto& delta : deltas) {
+                    if (gone) break;
+                    gone = !write(openai::serverSentEvent(openai::chunk(id, created, model, delta, {})));
+                }
+                return !gone;   // the client left: stop the generation
+            }, model, start);
+        }
+        catch (const std::exception& e) {
+            if (!started) throw;   // nothing has left yet: the error has its status
+            // The status line is gone: the error travels in the body.
+            if (chat.stream) {
+                write(openai::serverSentEvent(openai::errorBody(e.what(), "server_error")));
+                write(openai::serverSentDone);
+            }
+            else
+                write(openai::errorBody(e.what(), "server_error").dump());
+            return;
+        }
+        if (gone || (request.clientGone && request.clientGone())) return;
+        if (!chat.stream) {
+            write(openai::completion(id, created, model, assembler, stats).dump());
+            return;
+        }
+        write(openai::serverSentEvent(openai::chunk(id, created, model, Json::object(), assembler.finishReason(stats))));
+        if (chat.includeUsage) write(openai::serverSentEvent(openai::usageChunk(id, created, model, stats)));
+        write(openai::serverSentDone);
+    }
+}   // namespace
+
+std::shared_ptr<void> admitHttp() {
+    if (!services) return nullptr;
+    Services* s = services.get();
+    const std::scoped_lock lock(s->mutex);
+    if (s->shuttingDown) return nullptr;
+    ++s->httpActive;
+    return std::shared_ptr<void>(s, [](Services* service) {
+        const std::scoped_lock lock(service->mutex);
+        if (--service->httpActive == 0) service->httpIdle.notify_all();
+    });
+}
+
+void quiesce() {
+    if (!services) return;
+    {
+        const std::scoped_lock lock(services->mutex);
+        services->shuttingDown   = true;
+        services->sink           = nullptr;
+        services->generationSink = nullptr;
+    }
+    services->stopGeneration = true;
+    services->wake.notify_all();
+}
+
+void handleHttp(const HttpRequest& request, const std::function<void(int, const std::string&)>& begin, const std::function<bool(const std::string&)>& write) {
+    try {
+        if (!services) throw openai::Error(503, "server_error", "services not started");
+        Services& s = *services;
+        if (!request.host.empty() && !isLocalHost(request.host))
+            throw openai::Error(403, "invalid_request_error", "the Host header is not this machine: refused");
+        if (!sameOrigin(request)) throw openai::Error(403, "invalid_request_error", "cross-origin requests are refused");
+        if (request.path == "/v1/models") {
+            if (request.method != "GET" && request.method != "HEAD") throw openai::Error(405, "invalid_request_error", "use GET on /v1/models");
+            Json data = Json::array();
+            if (const auto model = loadedModelName(s); !model.empty())
+                data.push(Json::object().set("id", model).set("object", "model").set("created", openai::now()).set("owned_by", "localmind"));
+            sendJson(begin, write, 200, Json::object().set("object", "list").set("data", std::move(data)));
+        }
+        else if (request.path == "/v1/chat/completions") {
+            if (request.method != "POST") throw openai::Error(405, "invalid_request_error", "use POST on /v1/chat/completions");
+            chatCompletions(s, request, begin, write);
+        }
+        else
+            throw openai::Error(404, "invalid_request_error", "no such endpoint: " + request.path);
+    }
+    catch (const openai::Error& e) {
+        sendJson(begin, write, e.status, openai::errorBody(e));
+    }
+    catch (const std::exception& e) {
+        sendJson(begin, write, 500, openai::errorBody(e.what(), "server_error"));
+    }
+}
+
 const char* version() {
     return "0.1.0";
 }
@@ -379,6 +609,13 @@ void start(const Options& options) {
     if (models.empty()) models = util::env("LOCALMIND_MODELS");
     if (models.empty()) models = (util::dataDirectory() / "models").string();
     s.hub = std::make_unique<hub::Hub>(models);
+    if (!options.mockTokenizer.empty()) {   // a scripted model, loaded from the start
+        s.engine            = engine::loadMock(options.mockTokenizer);
+        s.engineRepository  = "localmind/mock";
+        s.engineDescription = s.engine->description();
+        s.promptTokenizer   = std::make_shared<const Tokenizer>(s.engine->tokenizer());
+        s.promptWindow      = s.engine->contextWindow();
+    }
     if (const auto saved = util::readFile(s.benchFile())) {
         try {
             const Json all = Json::parse(*saved);
@@ -414,7 +651,12 @@ void stop() {
         services->sink           = nullptr;
         services->generationSink = nullptr;
     }
+    services->shuttingDown   = true;
     services->stopGeneration = true;
+    {   // the requests of the API in flight leave (their generations stop at the next token) before anything is destroyed
+        std::unique_lock lock(services->mutex);
+        services->httpIdle.wait(lock, [&] { return services->httpActive == 0; });
+    }
     {
         const std::scoped_lock engineLock(services->engineMutex);   // waits for a generation in progress
         services->engine.reset();

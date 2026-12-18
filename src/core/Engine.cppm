@@ -30,6 +30,8 @@ struct SamplingOptions {
     float         minP        = 0.005F;   // Mistral's recommended setting for Mistral 5
     std::uint64_t seed        = 0;        // 0: from the clock
     std::string   reasoningEffort;        // low, high, max; empty: the default of the model
+    /// Polled before every token, those of the prompt included: true ends the generation with the stop reason `cancelled`.
+    std::function<bool()> cancelled;
 };
 
 /// Time and traffic of the last generation: what the interface shows while tokens stream.
@@ -76,6 +78,8 @@ public:
     virtual Stats            stats() const = 0;
     /// Where the model runs: {backend, device, vramBytes, threads}.
     virtual Json             description() const = 0;
+    /// Tokens the context can hold (prompt and answer); 0 when the engine sets no limit.
+    virtual std::uint64_t    contextWindow() const { return 0; }
     /// How often each routed expert was selected since the model was loaded: [moeLayer][expert]. The profile the
     /// expert cache is ordered by.
     virtual const std::vector<std::vector<std::uint32_t>>& expertUsage() const = 0;
@@ -84,6 +88,10 @@ public:
 /// Loads a model LocalMind has an engine for; throws std::runtime_error otherwise or when a tensor is missing.
 /// `progress` receives a fraction and a stage while the files are mapped.
 std::unique_ptr<Engine> load(const model::ModelInfo& model, const LoadOptions& options = {}, const std::function<void(double, const std::string&)>& progress = {});
+
+/// A scripted engine on a real tokeniser (`tekkenPath`): it reasons briefly, then repeats the question. For the interface, the
+/// HTTP API and their tests, without a 60 GB model.
+std::unique_ptr<Engine> loadMock(const std::string& tekkenPath);
 
 Json toJson(const Stats& stats);
 

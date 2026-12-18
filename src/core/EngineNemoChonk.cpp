@@ -185,6 +185,7 @@ namespace {
         Stats                     generate(const std::vector<ChatMessage>& messages, const SamplingOptions& options, const std::function<bool(const TokenEvent&)>& onToken) override;
         const Tokenizer&          tokenizer() const override { return *tokens; }
         Stats                     stats() const override { return counters; }
+        std::uint64_t             contextWindow() const override { return g.maxPositions; }
         Json                      description() const override {
             return Json::object()
                 .set("backend", device ? "vulkan" : "cpu")
@@ -935,9 +936,17 @@ namespace {
         if (prompt.size() > g.maxPositions) throw std::runtime_error("the prompt has " + std::to_string(prompt.size()) + " tokens, more than the context window of " + std::to_string(g.maxPositions));
         const double              start  = util::seconds();
         const std::vector<float>* next   = nullptr;
-        for (std::size_t i = 0; i < prompt.size(); ++i) next = forward(prompt[i], i + 1 == prompt.size());
-        counters.promptTokens  = static_cast<std::uint32_t>(prompt.size());
+        std::size_t fed = 0;
+        for (; fed < prompt.size(); ++fed) {
+            if (options.cancelled && options.cancelled()) break;
+            next = forward(prompt[fed], fed + 1 == prompt.size());
+        }
+        counters.promptTokens  = static_cast<std::uint32_t>(fed);
         counters.promptSeconds = util::seconds() - start;
+        if (fed < prompt.size()) {   // cancelled while the prompt was read
+            counters.stopReason = "cancelled";
+            return counters;
+        }
 
         std::mt19937_64    random(options.seed != 0 ? options.seed : static_cast<std::uint64_t>(std::chrono::steady_clock::now().time_since_epoch().count()));
         const std::int32_t thinkBegin = tokens->control("[THINK]"), thinkEnd = tokens->control("[/THINK]");
@@ -945,6 +954,10 @@ namespace {
         const double       generationStart = util::seconds();
         counters.stopReason                = "length";
         while (counters.generatedTokens < options.maxTokens) {
+            if (options.cancelled && options.cancelled()) {
+                counters.stopReason = "cancelled";
+                break;
+            }
             const std::int32_t id = sample(*next, options, random);
             ++counters.generatedTokens;
             counters.generationSeconds = util::seconds() - generationStart;

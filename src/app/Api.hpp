@@ -3,18 +3,27 @@
 #pragma once
 
 #include <functional>
+#include <memory>
 #include <string>
 
 namespace lm::api {
 
 struct Options {
     std::string modelsDirectory;   // empty: LOCALMIND_MODELS, else <data directory>/models
+    std::string mockTokenizer;     // a tekken.json: loads a scripted model instead of reading weights (development, tests)
 };
 
 /// Starts the services: hardware inventory, telemetry sampling, worker threads.
 void start(const Options& options);
 /// Stops every thread started by start(). No callback runs after it returns.
 void stop();
+
+/// Admits a request of the API: the ticket it holds keeps the services alive, stop() waits for every ticket. Null once the server
+/// is stopping. Take it where the request arrives, before it goes to a thread of its own.
+std::shared_ptr<void> admitHttp();
+
+/// First step of a shutdown: the requests of the API in flight are asked to leave, the services stop calling the application.
+void quiesce();
 
 /// Receives a telemetry document about twice per second, from a thread of the services.
 void onTelemetry(std::function<void(const std::string& json)> sink);
@@ -39,6 +48,18 @@ void onGeneration(std::function<void(const std::string& json)> sink);
 ///                                              onGeneration, the result holds the statistics
 ///   stop                                       interrupts the generation in progress
 void call(const std::string& method, const std::string& arguments, std::function<void(const std::string& json)> done);
+
+/// A request of the OpenAI-compatible HTTP API (/v1/...), as the server hands it over.
+struct HttpRequest {
+    std::string method, path, body;
+    std::string host, origin;   // the Host and Origin headers, empty when absent
+    std::function<bool()> clientGone;   // true once the client has left: the generation stops
+};
+
+/// Answers a request of the HTTP API, blocking until the answer is complete. `begin(status, contentType)` is called
+/// once, before the first byte; `write(bytes)` then sends the body piece by piece (a stream of server-sent events
+/// writes as the model speaks) and returns false once the client is gone, which stops the generation.
+void handleHttp(const HttpRequest& request, const std::function<void(int status, const std::string& contentType)>& begin, const std::function<bool(const std::string& bytes)>& write);
 
 /// One-shot variants for the command line (blocking).
 std::string callNow(const std::string& method, const std::string& arguments);
