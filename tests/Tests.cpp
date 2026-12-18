@@ -16,6 +16,7 @@ import lm.hw;
 import lm.json;
 import lm.kernels;
 import lm.model;
+import lm.openai;
 import lm.plan;
 import lm.tokenizer;
 import lm.util;
@@ -295,6 +296,31 @@ int main() {
             }
         }
     }
+    {   // OpenAI chat completions requests
+        using lm::openai::Error;
+        const auto refused = [](const char* body) {
+            try {
+                (void)lm::openai::parseChatRequest(Json::parse(body));
+            }
+            catch (const Error& e) {
+                return e.status;
+            }
+            return 0;
+        };
+        const auto request = lm::openai::parseChatRequest(Json::parse(
+            R"({"model":"m","messages":[{"role":"developer","content":"Be brief."},{"role":"user","content":[{"type":"text","text":"Hel"},{"type":"text","text":"lo"}]}],
+                "stream":true,"stream_options":{"include_usage":true},"reasoning_effort":"medium","min_p":0.05,"temperature":0.2,"top_p":0.9,"seed":7,"max_completion_tokens":50})"));
+        check(request.messages.size() == 2 && request.messages[0].role == "system" && request.messages[1].content == "Hello", "messages: developer is system, text parts are joined");
+        check(request.stream && request.includeUsage && request.sampling.reasoningEffort == "high" && request.sampling.maxTokens == 50 && request.sampling.seed == 7, "stream, usage, effort, limits");
+        check(std::fabs(request.sampling.minP - 0.05F) < 1e-6F && std::fabs(request.sampling.temperature - 0.2F) < 1e-6F && std::fabs(request.sampling.topP - 0.9F) < 1e-6F, "sampling options");
+        check(lm::openai::parseChatRequest(Json::parse(R"({"messages":[{"role":"user","content":"x"}]})")).sampling.reasoningEffort.empty(), "no effort asked: the default of the model");
+        check(refused("[]") == 400 && refused(R"({"messages":[]})") == 400 && refused(R"({"messages":[{"role":"user","content":"x"}],"temperature":-1})") == 400 &&
+                  refused(R"({"messages":[{"role":"user","content":"x"}],"min_p":1})") == 400 && refused(R"({"messages":[{"role":"user","content":"x"}],"n":2})") == 400 &&
+                  refused(R"({"messages":[{"role":"user","content":"x"}],"reasoning_effort":"extreme"})") == 400 && refused(R"({"messages":[{"role":"assistant","content":"x"}]})") == 400 &&
+                  refused(R"({"messages":[{"role":"user","content":[{"type":"image_url","image_url":{"url":"x"}}]}]})") == 400 && refused(R"({"messages":[{"role":"robot","content":"x"}]})") == 400,
+              "invalid requests are refused with 400");
+        check(refused(R"({"messages":[{"role":"user","content":"x"}]})") == 0, "a valid request is accepted");
+    }
     {   // FP8 attention cache: every code round trips, and a stored row reads back as fakeQuantFp8 makes it
         bool codesRoundTrip = true;
         for (int code = 0; code < 256; ++code) {
@@ -393,6 +419,34 @@ int main() {
         std::printf("tokeniser %s, %zu tokens; chat:", tokenizer.version().c_str(), tokenizer.vocabularySize());
         for (const auto id : chat) std::printf(" %d", id);
         std::printf("\n  %s\n", tokenizer.decode(chat, true).c_str());
+
+        {   // The scripted model, through the assembler of the API: reasoning apart from the answer, whole answer or deltas
+            const auto                  mock = lm::engine::loadMock(path);
+            lm::openai::Assembler       assembler;
+            std::string                 streamedAnswer, streamedReasoning;
+            const auto                  stats = mock->generate({{"user", "Hello there"}}, {}, [&](const lm::engine::TokenEvent& event) {
+                for (const auto& delta : assembler.feed(event, mock->tokenizer())) {
+                    streamedAnswer += delta["content"].asString();
+                    streamedReasoning += delta["reasoning_content"].asString();
+                }
+                return true;
+            });
+            check(assembler.content() == "You said: Hello there" && streamedAnswer == assembler.content(), "the answer is assembled from the deltas");
+            check(assembler.reasoning() == "Looking at: Hello there." && streamedReasoning == assembler.reasoning(), "the reasoning is kept apart");
+            const auto whole = lm::openai::completion("chatcmpl-x", 1, "m", assembler, stats);
+            check(whole["choices"].items()[0]["message"]["reasoning_content"].asString() == assembler.reasoning() && whole["choices"].items()[0]["finish_reason"].asString() == "stop" &&
+                      whole["usage"]["total_tokens"].asInt() == whole["usage"]["prompt_tokens"].asInt() + whole["usage"]["completion_tokens"].asInt(),
+                  "the completion carries the message, the finish reason and the usage");
+            lm::engine::SamplingOptions limited;
+            limited.maxTokens = 3;
+            lm::openai::Assembler cut;
+            const auto            cutStats = mock->generate({{"user", "Hello there"}}, limited, [&](const lm::engine::TokenEvent& event) {
+                (void)cut.feed(event, mock->tokenizer());
+                return true;
+            });
+            check(cutStats.generatedTokens == 3 && cut.finishReason(cutStats) == "length", "the token limit ends with finish_reason length");
+            check(lm::openai::serverSentEvent(Json::object().set("a", 1)) == "data: {\"a\":1}\n\n", "server-sent event framing");
+        }
 
         // Token by token against mistral-common (tools/gen_tokenizer_reference.py): the corpus of texts, then the chat requests.
         const auto referenceText = lm::util::readFile(std::string(LOCALMIND_TEST_DATA) + "/tokenizer_reference.json");

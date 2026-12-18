@@ -123,6 +123,22 @@ jobs:
         shell: bash
         run: ctest --test-dir build --output-on-failure -C Release
 
+      # The OpenAI client holds conversations with the server and a scripted model (the real tokenizer, canned answers).
+      - name: OpenAI client against the HTTP API
+        if: runner.os == 'Linux'
+        shell: bash
+        run: |
+          python3 -m venv "$RUNNER_TEMP/client"
+          "$RUNNER_TEMP/client/bin/pip" install --quiet openai
+          build/localmind --headless --port 9111 --mock-model "$LOCALMIND_TEST_TEKKEN" > server.log 2>&1 &
+          server=$!
+          for _ in $(seq 1 30); do curl -fsS http://127.0.0.1:9111/v1/models > /dev/null 2>&1 && break; sleep 1; done
+          status=0
+          "$RUNNER_TEMP/client/bin/python" tools/check_openai_client.py http://127.0.0.1:9111/v1 || status=$?
+          kill "$server" || true
+          cat server.log
+          exit "$status"
+
       # On macOS the executable is linked against libraries of Homebrew (the libc++ of LLVM, the Vulkan loader), by absolute
       # path. Copy those libraries, and theirs, next to it and point every reference at its own folder, so that the
       # artifact runs on a machine that has no Homebrew.

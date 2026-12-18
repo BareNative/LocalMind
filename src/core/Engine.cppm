@@ -85,6 +85,10 @@ public:
 /// `progress` receives a fraction and a stage while the files are mapped.
 std::unique_ptr<Engine> load(const model::ModelInfo& model, const LoadOptions& options = {}, const std::function<void(double, const std::string&)>& progress = {});
 
+/// A scripted engine on a real tokeniser (`tekkenPath`): it reasons briefly, then repeats the question. For the interface, the
+/// HTTP API and their tests, without a 60 GB model.
+std::unique_ptr<Engine> loadMock(const std::string& tekkenPath);
+
 Json toJson(const Stats& stats);
 
 }   // namespace lm::engine

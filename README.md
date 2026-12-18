@@ -22,6 +22,7 @@ C++23 (modules), [WebFront](https://github.com/ambroise-leclerc/WebFront) pour l
 | Planificateur de placement VRAM / RAM / SSD | fonctionne ; vitesses estimées à partir des débits |
 | Tokenizer Tekken (v15) et format de conversation | fonctionne ; comparé jeton à jeton à `mistral-common` (tests/data, `tools/gen_tokenizer_reference.py`) |
 | Moteur Mistral 5 Nano sur CPU (référence) | fonctionne : texte, raisonnement, émulation FP8 de l'entraînement |
+| API HTTP compatible OpenAI (`/v1/models`, `/v1/chat/completions` en flux, raisonnement séparé) | fonctionne en local ; testée avec le client Python d'OpenAI |
 | Moteur GPU Vulkan : tronc et tête en VRAM, cache d'experts rempli à la demande, experts absents calculés par le CPU | fonctionne sur Radeon (RADV) ; pas encore essayé sur NVIDIA, Intel ni Apple |
 | Niveau SSD explicite (lecture directe), profil d'usage persistant, prédiction multi-tokens (MTP), image | à faire |
 | Anciens modèles Mistral (denses) | détectés et planifiés, pas encore exécutés |
@@ -81,6 +82,31 @@ ou donnez `--address 0.0.0.0 --allow-origin http://hôte:9002` (aucune authentif
 
 Les modèles sont cherchés dans le cache Hugging Face (`~/.cache/huggingface/hub`) et dans le dossier de LocalMind
 (`--models <dossier>` ou `LOCALMIND_MODELS`). Un jeton `HF_TOKEN` est transmis pour les dépôts à accès restreint.
+
+## API compatible OpenAI
+
+Le modèle chargé (dans l'interface) est servi sur le même port, sous `/v1` :
+
+```sh
+build/localmind --headless          # puis charger un modèle dans l'interface
+```
+```python
+from openai import OpenAI
+client = OpenAI(base_url="http://127.0.0.1:9002/v1", api_key="inutile")
+for chunk in client.chat.completions.create(model="mistralai/NemoChonk-Nano-95B-A7B-Preview", stream=True,
+                                            messages=[{"role": "user", "content": "Bonjour"}], reasoning_effort="low"):
+    delta = chunk.choices[0].delta
+    print(getattr(delta, "reasoning_content", None) or delta.content or "", end="")
+```
+
+- `GET /v1/models` : le modèle chargé ; `POST /v1/chat/completions` : réponse entière ou flux (`stream`, `stream_options.include_usage`).
+- Le raisonnement du modèle (`[THINK]`) est renvoyé à part, dans `reasoning_content` (message ou delta), jamais dans `content`.
+- Réglages : `reasoning_effort` (`minimal` et `low` valent `low`, `medium` et `high` valent `high`, `xhigh` et `max` valent `max` ; absent : le défaut du modèle), `temperature`, `top_p`, `min_p`
+  (hors de l'API d'OpenAI : `extra_body={"min_p": 0.01}` avec le client Python), `seed`, `max_tokens` ou `max_completion_tokens` (4 096 par défaut).
+- Un seul choix (`n = 1`), du texte seulement. Une génération à la fois : les requêtes suivantes attendent leur tour.
+- Seule la machine locale peut s'y connecter ; une page web d'un autre site (en-tête `Origin`) est refusée.
+- `--mock-model <tekken.json>` sert un modèle scripté (le vrai tokenizer, des réponses fixes) pour essayer un client ou la CI sans les 59 Gio :
+  `tools/check_openai_client.py` y fait tenir des conversations au client Python d'OpenAI.
 
 ## Documentation
 

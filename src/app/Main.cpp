@@ -6,11 +6,17 @@
 #include <webfront/WebFront.hpp>
 
 #include <atomic>
+#include <algorithm>
 #include <chrono>
+#include <condition_variable>
 #include <csignal>
 #include <cstdio>
 #include <cstdlib>
+#include <deque>
 #include <memory>
+#include <mutex>
+#include <optional>
+#include <span>
 #include <string>
 #include <string_view>
 #include <thread>
@@ -51,6 +57,108 @@ void bind(A& app) {
     lm::api::onGeneration([onGeneration](const std::string& json) { (*onGeneration)(json); });
 }
 
+/// A request of the OpenAI-compatible API in flight: the services answer on a thread of their own and the server pulls the
+/// pieces from the queue, one chunk of the body at a time, so that a stream leaves as the model speaks. Destroying it (the
+/// answer is complete, or the client left) cancels the generation and waits for it.
+struct ApiExchange {
+    std::mutex              mutex;
+    std::condition_variable wake;
+    std::deque<std::string> chunks;
+    std::string             current, contentType;
+    int                     status    = 200;
+    bool                    began     = false;
+    bool                    finished  = false;
+    bool                    cancelled = false;
+    std::thread             worker;
+
+    ~ApiExchange() {
+        {
+            const std::scoped_lock lock(mutex);
+            cancelled = true;
+        }
+        wake.notify_all();
+        if (worker.joinable()) worker.join();
+    }
+};
+
+/// The routes of the API: /v1/models and /v1/chat/completions.
+template <typename A>
+auto bindApi(A& app) {
+    constexpr std::size_t maxBody = std::size_t{64} << 20;   // a long prompt is a long body
+    return app.addRoute(
+        "/v1/",
+        [](const webfront::http::RouteRequest& route) {
+            lm::api::HttpRequest request;
+            request.method = std::string(route.request.getMethodName());
+            request.path   = std::string(route.path);
+            request.body   = std::string(route.body);
+            request.host   = route.request.getHeaderValue("Host").value_or("");
+            request.origin = route.request.getHeaderValue("Origin").value_or("");
+            std::transform(request.method.begin(), request.method.end(), request.method.begin(), [](unsigned char c) { return static_cast<char>(std::toupper(c)); });
+
+            auto exchange    = std::make_shared<ApiExchange>();
+            exchange->worker = std::thread([x = exchange.get(), request = std::move(request)] {
+                lm::api::handleHttp(
+                    request,
+                    [x](int status, const std::string& contentType) {
+                        {
+                            const std::scoped_lock lock(x->mutex);
+                            x->status      = status;
+                            x->contentType = contentType;
+                            x->began       = true;
+                        }
+                        x->wake.notify_all();
+                    },
+                    [x](const std::string& bytes) {
+                        std::unique_lock lock(x->mutex);
+                        x->wake.wait(lock, [&] { return x->cancelled || x->chunks.size() < 64; });   // the client reads slower than the model speaks
+                        if (x->cancelled) return false;
+                        x->chunks.push_back(bytes);
+                        lock.unlock();
+                        x->wake.notify_all();
+                        return true;
+                    });
+                {
+                    const std::scoped_lock lock(x->mutex);
+                    x->began    = true;
+                    x->finished = true;
+                }
+                x->wake.notify_all();
+            });
+
+            std::unique_lock lock(exchange->mutex);
+            exchange->wake.wait(lock, [&] { return exchange->began; });
+            const bool streaming = exchange->contentType == "text/event-stream";
+            if (!streaming) exchange->wake.wait(lock, [&] { return exchange->finished; });   // the length of the body is known once it is whole
+            webfront::http::RouteReply reply;
+            reply.status = static_cast<webfront::http::Response::StatusCode>(exchange->status);
+            reply.headers.emplace_back("Content-Type", exchange->contentType.empty() ? "application/json" : exchange->contentType);
+            reply.headers.emplace_back("Cache-Control", "no-cache");
+            if (streaming) reply.headers.emplace_back("X-Accel-Buffering", "no");
+            if (!streaming) {
+                std::uint64_t length = 0;
+                for (const auto& chunk : exchange->chunks) length += chunk.size();
+                reply.contentLength = length;
+            }
+            lock.unlock();
+            reply.body = [exchange](std::span<char> out) -> std::size_t {
+                std::unique_lock guard(exchange->mutex);
+                exchange->wake.wait(guard, [&] { return !exchange->current.empty() || !exchange->chunks.empty() || exchange->finished; });
+                if (exchange->current.empty() && !exchange->chunks.empty()) {
+                    exchange->current = std::move(exchange->chunks.front());
+                    exchange->chunks.pop_front();
+                    exchange->wake.notify_all();
+                }
+                const auto count = std::min(out.size(), exchange->current.size());
+                std::copy_n(exchange->current.data(), count, out.data());
+                exchange->current.erase(0, count);
+                return count;
+            };
+            return reply;
+        },
+        webfront::http::RouteOptions{.postBodyLimit = maxBody});
+}
+
 std::atomic<bool> interrupted{false};
 
 void usage() {
@@ -63,6 +171,7 @@ void usage() {
               "  --address <a>                  listening address in headless mode (default 127.0.0.1)\n"
               "  --allow-origin <url>           origin allowed to reach the interface remotely, e.g. http://host:9002\n"
               "  --models <dir>                 where downloaded models are stored\n"
+              "  --mock-model <tekken.json>     serve a scripted model instead of loading one (development, tests)\n"
               "  --ui <dir>                     serve the interface files from a directory (development)\n"
               "\n"
               "  --run <owner/name> --prompt <text>   answer one prompt in the terminal with a local model\n"
@@ -97,6 +206,7 @@ int main(int argc, char** argv) {
         else if (a == "--address") address = next();
         else if (a == "--allow-origin") origin = next();
         else if (a == "--models") options.modelsDirectory = next();
+        else if (a == "--mock-model") options.mockTokenizer = next();
         else if (a == "--ui") ui = next();
         else if (a == "--probe") oneShot = "hardware";
         else if (a == "--bench") oneShot = "bench";
@@ -165,6 +275,10 @@ int main(int argc, char** argv) {
         if (!origin.empty()) config.contentPolicy.bridgeAllowedOrigins = {origin};
         App<HeadlessFrontend> app{config};
         bind(app);
+        // Only a server that listens on this machine alone offers the API: reaching it from elsewhere needs a token.
+        const bool local = config.address == "127.0.0.1" || config.address == "localhost" || config.address == "::1";
+        auto       api   = local ? std::optional(bindApi(app)) : std::nullopt;
+        if (!local) std::puts("LocalMind: the OpenAI-compatible API is off when the address is not the local machine.");
         app.start();
         const auto bound = app.port();
         std::printf("LocalMind: interface on http://%s:%.*s/  (Ctrl+C to stop)\n", config.address.c_str(), static_cast<int>(bound.size()), bound.data());
@@ -178,6 +292,7 @@ int main(int argc, char** argv) {
     else {
         App<WindowFrontend> app{config};
         bind(app);
+        const auto api = bindApi(app);
         app.show();        // returns when the window is closed
         lm::api::stop();
     }

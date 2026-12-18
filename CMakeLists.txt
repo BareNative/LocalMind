@@ -44,6 +44,7 @@ target_sources(localmind_core
         src/core/Kernels.cppm
         src/core/Compute.cppm
         src/core/Engine.cppm
+        src/core/OpenAi.cppm
     PRIVATE
         src/core/HardwareProbe.cpp
         src/core/HardwareBench.cpp
@@ -52,6 +53,7 @@ target_sources(localmind_core
         src/core/ModelFiles.cpp
         src/core/PlannerImpl.cpp
         src/core/EngineNemoChonk.cpp
+        src/core/EngineMock.cpp
         src/core/ComputeVulkan.cpp)
 target_compile_features(localmind_core PUBLIC cxx_std_23)
 target_link_libraries(localmind_core PUBLIC Threads::Threads)
