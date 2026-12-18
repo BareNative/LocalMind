@@ -932,6 +932,7 @@ namespace {
     Stats NemoChonk::generate(const std::vector<ChatMessage>& messages, const SamplingOptions& options, const std::function<bool(const TokenEvent&)>& onToken) {
         reset();
         const auto                prompt = tokens->encodeChat(messages, options.reasoningEffort);
+        if (prompt.size() > g.maxPositions) throw std::runtime_error("the prompt has " + std::to_string(prompt.size()) + " tokens, more than the context window of " + std::to_string(g.maxPositions));
         const double              start  = util::seconds();
         const std::vector<float>* next   = nullptr;
         for (std::size_t i = 0; i < prompt.size(); ++i) next = forward(prompt[i], i + 1 == prompt.size());
@@ -957,7 +958,7 @@ namespace {
                 counters.stopReason = "cancelled";
                 break;
             }
-            if (counters.generatedTokens >= options.maxTokens) break;
+            if (counters.generatedTokens >= options.maxTokens || tokensSeen >= g.maxPositions) break;   // the window is full: a length stop
             next                       = forward(id, true);
             counters.generationSeconds = util::seconds() - generationStart;
         }
