@@ -18,6 +18,7 @@
 
 import lm.engine;
 import lm.json;
+import lm.openai;
 import lm.tokenizer;
 import lm.trace;
 
