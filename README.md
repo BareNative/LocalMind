@@ -20,7 +20,7 @@ C++23 (modules), [WebFront](https://github.com/ambroise-leclerc/WebFront) pour l
 | Inventaire matériel, télémétrie, sondes de débit (RAM, PCIe, SSD) | fonctionne sous Linux ; Windows et macOS écrits, pas encore compilés |
 | Hugging Face : recherche, lecture d'un dépôt sans le télécharger, téléchargements reprenables | fonctionne |
 | Planificateur de placement VRAM / RAM / SSD | fonctionne ; vitesses estimées à partir des débits |
-| Tokenizer Tekken (v15) et format de conversation | fonctionne ; non comparé jeton à jeton à `mistral-common` |
+| Tokenizer Tekken (v15) et format de conversation | fonctionne ; comparé jeton à jeton à `mistral-common` (tests/data, `tools/gen_tokenizer_reference.py`) |
 | Moteur Mistral 5 Nano sur CPU (référence) | fonctionne : texte, raisonnement, émulation FP8 de l'entraînement |
 | Moteur GPU Vulkan : tronc et tête en VRAM, cache d'experts rempli à la demande, experts absents calculés par le CPU | fonctionne sur Radeon (RADV) ; pas encore essayé sur NVIDIA, Intel ni Apple |
 | Niveau SSD explicite (lecture directe), profil d'usage persistant, prédiction multi-tokens (MTP), image | à faire |

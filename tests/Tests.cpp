@@ -16,6 +16,7 @@ import lm.kernels;
 import lm.model;
 import lm.plan;
 import lm.tokenizer;
+import lm.util;
 
 namespace {
 int failures = 0;
@@ -268,6 +269,55 @@ int main() {
         std::printf("tokeniser %s, %zu tokens; chat:", tokenizer.version().c_str(), tokenizer.vocabularySize());
         for (const auto id : chat) std::printf(" %d", id);
         std::printf("\n  %s\n", tokenizer.decode(chat, true).c_str());
+
+        // Token by token against mistral-common (tools/gen_tokenizer_reference.py): the corpus of texts, then the chat requests.
+        const auto referenceText = lm::util::readFile(std::string(LOCALMIND_TEST_DATA) + "/tokenizer_reference.json");
+        check(referenceText.has_value(), "tokeniser reference data is readable");
+        if (referenceText) {
+            const auto reference = Json::parse(*referenceText);
+            const auto idsOf     = [](const Json& list) {
+                std::vector<std::int32_t> ids;
+                for (const auto& id : list.items()) ids.push_back(static_cast<std::int32_t>(id.asInt()));
+                return ids;
+            };
+            const auto show = [](const std::vector<std::int32_t>& ids) {
+                std::string out;
+                for (const auto id : ids) out += (out.empty() ? "" : " ") + std::to_string(id);
+                return out;
+            };
+            const auto firstDifference = [](const std::vector<std::int32_t>& a, const std::vector<std::int32_t>& b) {
+                std::size_t i = 0;
+                while (i < a.size() && i < b.size() && a[i] == b[i]) ++i;
+                return i;
+            };
+            std::size_t texts = 0, textMismatches = 0, chats = 0, chatMismatches = 0;
+            for (const auto& entry : reference["texts"].items()) {
+                ++texts;
+                const auto expected = idsOf(entry["ids"]);
+                const auto actual   = tokenizer.encode(entry["text"].asString());
+                if (actual != expected) {
+                    ++textMismatches;
+                    std::printf("MISMATCH text %s\n  first difference at token %zu\n  expected %s\n  actual   %s\n", entry["text"].dump().c_str(), firstDifference(actual, expected),
+                                show(expected).c_str(), show(actual).c_str());
+                }
+            }
+            for (const auto& entry : reference["chats"].items()) {
+                ++chats;
+                std::vector<lm::ChatMessage> messages;
+                for (const auto& m : entry["messages"].items()) messages.push_back({m["role"].asString(), m["content"].asString()});
+                const auto expected = idsOf(entry["ids"]);
+                const auto actual   = tokenizer.encodeChat(messages, entry["reasoning_effort"].asString());
+                if (actual != expected) {
+                    ++chatMismatches;
+                    std::printf("MISMATCH chat %s\n  first difference at token %zu\n  expected %s\n  actual   %s\n", entry["text"].dump().c_str(), firstDifference(actual, expected),
+                                show(expected).c_str(), show(actual).c_str());
+                }
+            }
+            check(texts >= 100 && textMismatches == 0, "texts tokenise as mistral-common does");
+            check(chats >= 10 && chatMismatches == 0, "chat requests tokenise as mistral-common does");
+            std::printf("tokeniser reference (mistral-common %s): %zu texts, %zu mismatches; %zu chat requests, %zu mismatches\n", reference["mistral_common"].asString().c_str(), texts,
+                        textMismatches, chats, chatMismatches);
+        }
     }
     if (failures == 0) std::puts("all tests passed");
     return failures == 0 ? 0 : 1;
