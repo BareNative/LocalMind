@@ -8,27 +8,12 @@
 // LLM: No dependency, no build step: the folder is embedded in the executable; the calls follow Api.cpp
 
 
-const $ = id => document.getElementById(id);
-const fr = new Intl.NumberFormat("fr-FR", { maximumFractionDigits: 1 });
-const fr0 = new Intl.NumberFormat("fr-FR", { maximumFractionDigits: 0 });
+import { $, fr, fr0, css, h } from "/dom.js";
+import { mountPanels, publish } from "/panels.js";
+
 const GiB = 2 ** 30;
 const gio = bytes => `${fr.format(bytes / GiB)} Gio`;
 const rate = bytes => bytes >= 1e9 ? `${fr.format(bytes / 1e9)} Go/s` : bytes >= 1e6 ? `${fr.format(bytes / 1e6)} Mo/s` : `${fr0.format(bytes / 1e3)} ko/s`;
-const css = name => getComputedStyle(document.documentElement).getPropertyValue(name).trim();
-
-/** Element builder: text is always set as text, never parsed as HTML (model names come from the network). */
-function h(tag, attributes = {}, ...children) {
-    const element = document.createElement(tag);
-    for (const [key, value] of Object.entries(attributes)) {
-        if (value === false || value == null) continue;
-        if (key === "class") element.className = value;
-        else if (key === "style") element.style.cssText = value;
-        else if (key.startsWith("on")) element.addEventListener(key.slice(2), value);
-        else element.setAttribute(key, value === true ? "" : value);
-    }
-    for (const child of children.flat()) if (child != null && child !== false) element.append(child.nodeType ? child : document.createTextNode(String(child)));
-    return element;
-}
 
 // --- Bridge --------------------------------------------------------------------------------------------------------
 
@@ -484,6 +469,7 @@ function renderConversation() {
 }
 
 function onGeneration(event) {
+    publish(event);   // the panels follow every request, whoever made it
     if (!currentAnswer || event.requestId !== currentRequest) return;
     if (event.type === "token") {
         if (event.reasoning) currentAnswer.reasoning += event.text;
@@ -538,6 +524,7 @@ webFront.onConnectionChange?.(() => {
     if (webFront.connection !== "connected") { $("link").textContent = "déconnecté"; $("link").className = "pill bad"; }
 });
 addEventListener("resize", () => lastSample && renderPipeline());
+mountPanels($("panel-grid"));
 
 try {
     await webFront.ready;

@@ -37,7 +37,9 @@ void quiesce();
 /// Receives a telemetry document about twice per second, from a thread of the services.
 void onTelemetry(std::function<void(const std::string& json)> sink);
 
-/// Receives the events of a generation: {"type":"token","text":...,"reasoning":bool}, then {"type":"done", ...}.
+/// Receives the events of a generation, all with the `requestId` of the request (the one the interface gave, or the id of a completion
+/// of the HTTP API): {"type":"token","text":...,"reasoning":bool} (requests of the interface), {"type":"phase","phase":"prompt|reasoning|tools|answer|done",
+/// "t":seconds}, {"type":"stats", ...figures so far, see lm.trace}, then {"type":"done", ...} (requests of the interface).
 void onGeneration(std::function<void(const std::string& json)> sink);
 
 /// Runs `method` with its JSON `arguments` on a worker thread and hands the JSON result to `done`
