@@ -1,5 +1,7 @@
 // LocalMind - y = W x for a BF16 matrix stored row-major, two weights per 32-bit word (low half first).
-// One invocation per output row; `columns` is a multiple of 8.
+// A workgroup computes 64 rows one after the other, its 64 invocations sharing the columns, so that it reads the
+// weights in order. With one row per invocation, the rows read at the same time by the whole GPU outgrow the L2 cache
+// of an integrated adapter, and each cache line is fetched several times.
 #version 450
 layout(local_size_x = 64) in;
 layout(std430, set = 0, binding = 0) readonly buffer Weights { uint w[]; };
@@ -13,21 +15,28 @@ layout(push_constant) uniform Parameters {
     uint outputOffset;   // in floats
 } p;
 
-vec4 pair(uint a, uint b) {
-    return vec4(uintBitsToFloat(a << 16), uintBitsToFloat(a & 0xFFFF0000u), uintBitsToFloat(b << 16), uintBitsToFloat(b & 0xFFFF0000u));
-}
+shared float partial[64 * 64];   // [row][invocation]: 16 KiB, what every Vulkan device provides
 
 void main() {
-    const uint row = gl_GlobalInvocationID.x;
-    if (row >= p.rows) return;
-    const uint words = p.columns / 2u;
-    const uint base  = p.weightOffset + row * words;
-    vec4 acc0 = vec4(0.0), acc1 = vec4(0.0);
-    for (uint i = 0u; i < words; i += 4u) {
-        const uint xi = p.inputOffset + 2u * i;
-        acc0 += pair(w[base + i], w[base + i + 1u]) * vec4(x[xi], x[xi + 1u], x[xi + 2u], x[xi + 3u]);
-        acc1 += pair(w[base + i + 2u], w[base + i + 3u]) * vec4(x[xi + 4u], x[xi + 5u], x[xi + 6u], x[xi + 7u]);
+    const uint me       = gl_LocalInvocationID.x;
+    const uint firstRow = gl_WorkGroupID.x * 64u;
+    const uint rows     = min(64u, p.rows - firstRow);
+    const uint words    = p.columns / 2u;
+    const uint share    = (words + 63u) / 64u;
+    const uint begin = min(words, me * share), end = min(words, begin + share);
+    for (uint r = 0u; r < rows; ++r) {
+        const uint base = p.weightOffset + (firstRow + r) * words;
+        float sum = 0.0;
+        for (uint i = begin; i < end; ++i) {
+            const uint pair = w[base + i];
+            const uint xi   = p.inputOffset + 2u * i;
+            sum += uintBitsToFloat(pair << 16) * x[xi] + uintBitsToFloat(pair & 0xFFFF0000u) * x[xi + 1u];
+        }
+        partial[r * 64u + me] = sum;
     }
-    const vec4 acc = acc0 + acc1;
-    y[p.outputOffset + row] = (acc.x + acc.y) + (acc.z + acc.w);
+    barrier();
+    if (me >= rows) return;
+    float total = 0.0;
+    for (uint i = 0u; i < 64u; ++i) total += partial[me * 64u + i];
+    y[p.outputOffset + firstRow + me] = total;
 }
