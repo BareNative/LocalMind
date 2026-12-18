@@ -100,13 +100,34 @@ jobs:
         shell: bash
         run: ctest --test-dir build --output-on-failure -C Release
 
+      # The executable of macOS is linked against the libc++ of Homebrew LLVM: ship those libraries next to it and make
+      # the rpath relative, so that the artifact runs on a machine that has no Homebrew.
+      - name: Package the executable
+        shell: bash
+        run: |
+          mkdir dist
+          if [ "$RUNNER_OS" = Windows ]; then
+            cp build/localmind.exe dist/
+          else
+            cp build/localmind dist/
+          fi
+          if [ "$RUNNER_OS" = macOS ]; then
+            llvm="$(brew --prefix llvm)"
+            for library in $(otool -L dist/localmind | awk '/@rpath\//{print $1}'); do
+              name="${library#@rpath/}"
+              cp -L "$llvm/lib/c++/$name" "$llvm/lib/$name" dist/ 2>/dev/null || true
+              test -f "dist/$name"
+            done
+            install_name_tool -add_rpath @executable_path dist/localmind
+            otool -L dist/localmind
+          fi
+          ls -l dist
+
       - name: Upload the executable
         uses: actions/upload-artifact@v4
         with:
           name: localmind-${{ matrix.name }}
-          path: |
-            build/localmind
-            build/localmind.exe
+          path: dist/
           if-no-files-found: error
           retention-days: 14
 
