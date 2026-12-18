@@ -15,7 +15,7 @@
 #include <deque>
 #include <memory>
 #include <mutex>
-#include <optional>
+#include <random>
 #include <span>
 #include <string>
 #include <string_view>
@@ -97,6 +97,7 @@ auto bindApi(A& app) {
             request.body   = std::string(route.body);
             request.host   = route.request.getHeaderValue("Host").value_or("");
             request.origin = route.request.getHeaderValue("Origin").value_or("");
+            request.authorization = route.request.getHeaderValue("Authorization").value_or("");
             std::transform(request.method.begin(), request.method.end(), request.method.begin(), [](unsigned char c) { return static_cast<char>(std::toupper(c)); });
 
             auto exchange        = std::make_shared<ApiExchange>();
@@ -185,6 +186,10 @@ auto bindApi(A& app) {
 
 std::atomic<bool> interrupted{false};
 
+bool isLocalAddress(const std::string& address) {
+    return address == "127.0.0.1" || address == "localhost" || address == "::1";
+}
+
 void usage() {
     std::puts("LocalMind " LOCALMIND_VERSION_TEXT " - local inference on everyday hardware\n"
               "\n"
@@ -195,6 +200,8 @@ void usage() {
               "  --address <a>                  listening address in headless mode (default 127.0.0.1)\n"
               "  --allow-origin <url>           origin allowed to reach the interface remotely, e.g. http://host:9002\n"
               "  --models <dir>                 where downloaded models are stored\n"
+              "  --api-token <token>            bearer token the OpenAI-compatible API (/v1) requires (or LOCALMIND_API_TOKEN);\n"
+              "                                 beyond the local machine one is required, and made up when none is given\n"
               "  --mock-model <tekken.json>     serve a scripted model instead of loading one (development, tests)\n"
               "  --ui <dir>                     serve the interface files from a directory (development)\n"
               "\n"
@@ -230,6 +237,7 @@ int main(int argc, char** argv) {
         else if (a == "--address") address = next();
         else if (a == "--allow-origin") origin = next();
         else if (a == "--models") options.modelsDirectory = next();
+        else if (a == "--api-token") options.apiToken = next();
         else if (a == "--mock-model") options.mockTokenizer = next();
         else if (a == "--ui") ui = next();
         else if (a == "--probe") oneShot = "hardware";
@@ -256,6 +264,26 @@ int main(int argc, char** argv) {
         }
     }
 
+    const bool serving = run.repository.empty() && oneShot.empty();
+#if defined(__linux__)
+    // No display server (SSH session, container): the window cannot exist, the browser interface can.
+    if (serving && !headless && std::getenv("DISPLAY") == nullptr && std::getenv("WAYLAND_DISPLAY") == nullptr) {
+        std::puts("LocalMind: no display found, starting in headless mode.");
+        headless = true;
+    }
+#endif
+
+    // Anything that is not the local machine reaches the API with the access token: the one given, else one made up and shown.
+    if (options.apiToken.empty()) options.apiToken = (std::getenv("LOCALMIND_API_TOKEN") ? std::getenv("LOCALMIND_API_TOKEN") : "");
+    options.remote = serving && headless && !address.empty() && !isLocalAddress(address);
+    if (options.remote && options.apiToken.empty()) {
+        std::random_device random;
+        char               token[33];
+        for (int i = 0; i < 4; ++i) std::snprintf(token + 8 * i, 9, "%08x", random());
+        options.apiToken = token;
+        std::printf("LocalMind: the server listens on %s: the API token is %s\n", address.c_str(), token);
+        std::fflush(stdout);   // a supervisor or a log file reads the token from a pipe: it must not wait in a buffer
+    }
     lm::api::start(options);
     if (!run.repository.empty()) {
         if (run.prompt.empty()) {
@@ -282,13 +310,6 @@ int main(int argc, char** argv) {
         return 0;
     }
 
-#if defined(__linux__)
-    // No display server (SSH session, container): the window cannot exist, the browser interface can.
-    if (!headless && std::getenv("DISPLAY") == nullptr && std::getenv("WAYLAND_DISPLAY") == nullptr) {
-        std::puts("LocalMind: no display found, starting in headless mode.");
-        headless = true;
-    }
-#endif
 
     webfront::WebFrontConfig config{.window = {.title = "LocalMind", .width = 1480, .height = 960}};
     if (!port.empty()) config.port = port;
@@ -299,10 +320,7 @@ int main(int argc, char** argv) {
         if (!origin.empty()) config.contentPolicy.bridgeAllowedOrigins = {origin};
         App<HeadlessFrontend> app{config};
         bind(app);
-        // Only a server that listens on this machine alone offers the API: reaching it from elsewhere needs a token.
-        const bool local = config.address == "127.0.0.1" || config.address == "localhost" || config.address == "::1";
-        auto       api   = local ? std::optional(bindApi(app)) : std::nullopt;
-        if (!local) std::puts("LocalMind: the OpenAI-compatible API is off when the address is not the local machine.");
+        const auto api = bindApi(app);
         app.start();
         const auto bound = app.port();
         std::printf("LocalMind: interface on http://%s:%.*s/  (Ctrl+C to stop)\n", config.address.c_str(), static_cast<int>(bound.size()), bound.data());

@@ -78,7 +78,7 @@ build/localmind --run mistralai/NemoChonk-Nano-95B-A7B-Preview --prompt "Bonjour
 ```
 
 En mode headless l'interface n'écoute que sur la machine locale ; pour y accéder à distance, passez par un tunnel SSH
-ou donnez `--address 0.0.0.0 --allow-origin http://hôte:9002` (aucune authentification n'est fournie).
+ou donnez `--address 0.0.0.0 --allow-origin http://hôte:9002` (aucune authentification n'est fournie pour l'interface ; l'API, elle, exige un jeton, voir plus bas).
 
 Les modèles sont cherchés dans le cache Hugging Face (`~/.cache/huggingface/hub`) et dans le dossier de LocalMind
 (`--models <dossier>` ou `LOCALMIND_MODELS`). Un jeton `HF_TOKEN` est transmis pour les dépôts à accès restreint.
@@ -112,7 +112,12 @@ for chunk in client.chat.completions.create(model="mistralai/NemoChonk-Nano-95B-
   seul d'appeler une fonction : `tool_choice` vaut `auto` ou `none` (aucune fonction offerte), jamais une fonction imposée ; `strict: true` est refusé (400), les arguments n'étant pas contraints au schéma.
   Le format du prompt est comparé jeton à jeton à `mistral-common`.
 - Un seul choix (`n = 1`), du texte seulement. Une génération à la fois : les requêtes suivantes attendent leur tour.
-- Seule la machine locale peut s'y connecter ; une page web d'un autre site (en-tête `Origin`) est refusée.
+- Sur la machine locale (le défaut), l'API est ouverte à ses clients mais pas aux pages web d'autres sites (en-tête `Origin`)
+  ni aux noms qui pointeraient ici (en-tête `Host`). Avec `--address 0.0.0.0` (ou toute autre adresse que la machine locale)
+  un jeton d'accès est exigé : `--api-token <jeton>` ou `LOCALMIND_API_TOKEN`, sinon LocalMind en invente un et l'affiche au
+  démarrage. Le client le donne comme clé d'API (`Authorization: Bearer <jeton>`) ; un jeton absent ou faux reçoit 401.
+  `--api-token` peut aussi protéger l'API sur la machine locale. Le jeton ne protège que `/v1` : l'interface reste sans
+  authentification (voir plus haut), et l'API n'a ni TLS ni CORS (derrière un tunnel SSH ou un proxy TLS pour sortir d'un réseau de confiance).
 - `--mock-model <tekken.json>` sert un modèle scripté (le vrai tokenizer, des réponses fixes) pour essayer un client ou la CI sans les 59 Gio :
   `tools/check_openai_client.py` y fait tenir des conversations au client Python d'OpenAI.
 

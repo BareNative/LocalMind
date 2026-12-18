@@ -123,24 +123,32 @@ jobs:
         shell: bash
         run: ctest --test-dir build --output-on-failure -C Release
 
-      # The OpenAI client holds conversations with the server and a scripted model (the real tokenizer, canned answers).
+      # The OpenAI client holds conversations with the server and a scripted model (the real tokenizer, canned answers): on the
+      # local machine without a token, with a token that was given, and beyond the local machine, where the server makes one up.
       - name: OpenAI client against the HTTP API
         if: runner.os == 'Linux'
         shell: bash
         run: |
           python3 -m venv "$RUNNER_TEMP/client"
           "$RUNNER_TEMP/client/bin/pip" install --quiet openai
-          build/localmind --headless --port 9111 --mock-model "$LOCALMIND_TEST_TEKKEN" > server.log 2>&1 &
+          client="$RUNNER_TEMP/client/bin/python"
+          build/localmind --headless --port 9111 --mock-model "$LOCALMIND_TEST_TEKKEN" > server-local.log 2>&1 &
+          build/localmind --headless --port 9112 --mock-model "$LOCALMIND_TEST_TEKKEN" --api-token sesame-0123456789 > server-token.log 2>&1 &
+          build/localmind --headless --port 9113 --address 0.0.0.0 --mock-model "$LOCALMIND_TEST_TEKKEN" > server-remote.log 2>&1 &
           # A scripted model that takes its time, to check that a client that goes stops the generation.
           LOCALMIND_MOCK_DELAY_MS=300 LOCALMIND_MOCK_CONTEXT=500 build/localmind --headless --port 9114 --mock-model "$LOCALMIND_TEST_TEKKEN" > server-slow.log 2>&1 &
-          for port in 9111 9114; do
+          for port in 9111 9112 9113 9114; do
             for _ in $(seq 1 30); do curl -s -o /dev/null "http://127.0.0.1:$port/" && break; sleep 1; done
           done
           status=0
-          "$RUNNER_TEMP/client/bin/python" tools/check_openai_client.py http://127.0.0.1:9111/v1 || status=1
-          "$RUNNER_TEMP/client/bin/python" tools/check_openai_client.py http://127.0.0.1:9114/v1 --cancel || status=1
+          "$client" tools/check_openai_client.py http://127.0.0.1:9111/v1 || status=1
+          "$client" tools/check_openai_client.py http://127.0.0.1:9112/v1 --api-key sesame-0123456789 --expect-token || status=1
+          token="$(grep -o 'API token is [0-9a-f]*' server-remote.log | cut -d' ' -f4)"
+          [ -n "$token" ] || { echo "the server beyond the local machine showed no token"; status=1; }
+          "$client" tools/check_openai_client.py http://127.0.0.1:9113/v1 --api-key "$token" --expect-token || status=1
+          "$client" tools/check_openai_client.py http://127.0.0.1:9114/v1 --cancel || status=1
           kill $(jobs -p) || true
-          tail -n +1 server*.log
+          tail -n +1 server-*.log
           exit "$status"
 
       # On macOS the executable is linked against libraries of Homebrew (the libc++ of LLVM, the Vulkan loader), by absolute
