@@ -254,6 +254,7 @@ namespace {
         void admit(Block& b, std::size_t layer, const std::vector<std::uint32_t>& order, const std::vector<std::uint32_t>& missing);
         void mixExperts(Block& b, const std::vector<std::uint32_t>& order, const std::vector<float>& weight, const std::vector<float>& outputs, float* out);
         void routedExpertsChunk(Block& b, std::size_t count, const float* in, float* out);
+        std::vector<std::uint32_t> allowance;   // replacements each token of the chunk may still make in the expert cache
 
         Geometry                                          g;
         bool                                              quantize = true;
@@ -1052,6 +1053,7 @@ namespace {
             std::vector<compute::Device::ExpertUpload> uploads;
             for (const auto k : missing) {
                 const std::uint32_t expert = order[k];
+                if (slotOf[layer][expert] >= 0) continue;   // an earlier token of the chunk has just taken it in
                 std::int32_t        slot   = -1;
                 if (slotsUsed < slotOwner.size()) slot = static_cast<std::int32_t>(slotsUsed++);
                 else if (replacementsLeft > 0) {
@@ -1162,8 +1164,9 @@ namespace {
             }
         });
         for (std::size_t t = 0; t < count; ++t) {
-            replacementsLeft = 24;
+            replacementsLeft = allowance[t];   // the allowance of a token is for all its layers, as when it is read alone
             admit(b, layer, routes[t].order, routes[t].missing);
+            allowance[t] = replacementsLeft;
             mixExperts(b, routes[t].order, routes[t].weight, routes[t].outputs, out + t * g.dim);
         }
     }
@@ -1237,6 +1240,7 @@ namespace {
         for (const auto token : chunk)
             if (token < 0 || static_cast<std::size_t>(token) >= g.vocabulary) throw std::runtime_error("token id out of range");
         midToken                 = true;
+        allowance.assign(count, 24);   // experts that may replace cached ones while each token is computed
         const std::size_t   width = streams * g.dim;
         std::vector<float>  state(count * width), shortcuts(count * g.dim), mixes(count * g.dim), updates(count * g.dim), extras(count * g.dim);
         for (std::size_t t = 0; t < count; ++t) {
