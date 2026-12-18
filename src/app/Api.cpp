@@ -58,6 +58,9 @@ namespace {
         Json                            engineDescription;   // guarded by `mutex`
         double                          liveTokensPerSecond = 0;
 
+        std::string                       apiToken;       // set once at start
+        bool                              remote = false;
+
         std::vector<std::thread>          workers;
         std::thread                       telemetry;
         std::deque<std::function<void()>> queue;
@@ -439,13 +442,26 @@ namespace {
         return host == "127.0.0.1" || host == "localhost" || host == "[::1]";
     }
 
-    /// A browser page from another site must not drive the model of this machine: it names its origin, which must be this server's own.
+    /// A browser page from another site must not drive the model of this machine: it names its origin, which must be this
+    /// server's own (what the page was loaded from is what the Host header says).
     bool sameOrigin(const HttpRequest& request) {
         if (request.origin.empty()) return true;   // not a browser
         const auto separator = request.origin.find("://");
-        if (separator == std::string::npos) return false;
-        const auto host = std::string_view(request.origin).substr(separator + 3);
-        return isLocalHost(host) && (request.host.empty() || host == request.host);
+        if (separator == std::string::npos || request.host.empty()) return false;
+        const auto authority = std::string_view(request.origin).substr(separator + 3);
+        return authority.size() == request.host.size() &&
+               std::equal(authority.begin(), authority.end(), request.host.begin(), [](char a, char b) { return std::tolower(static_cast<unsigned char>(a)) == std::tolower(static_cast<unsigned char>(b)); });
+    }
+
+    /// `Authorization: Bearer <token>`, compared in time that does not depend on where the texts differ.
+    bool hasToken(const HttpRequest& request, const std::string& token) {
+        constexpr std::string_view scheme = "Bearer ";
+        const std::string_view     given  = request.authorization;
+        if (given.size() < scheme.size() || !std::equal(scheme.begin(), scheme.end(), given.begin(), [](char a, char b) { return a == b || std::tolower(static_cast<unsigned char>(a)) == std::tolower(static_cast<unsigned char>(b)); })) return false;
+        const auto offered = given.substr(scheme.size());
+        unsigned   difference = static_cast<unsigned>(offered.size() ^ token.size());
+        for (std::size_t i = 0; i < token.size(); ++i) difference |= static_cast<unsigned char>(token[i]) ^ static_cast<unsigned char>(i < offered.size() ? offered[i] : '\0');
+        return difference == 0;
     }
 
     void sendJson(const std::function<void(int, const std::string&)>& begin, const std::function<bool(const std::string&)>& write, int status, const Json& body) {
@@ -573,9 +589,15 @@ void handleHttp(const HttpRequest& request, const std::function<void(int, const 
     try {
         if (!services) throw openai::Error(503, "server_error", "services not started");
         Services& s = *services;
-        if (!request.host.empty() && !isLocalHost(request.host))
+        // On this machine alone a web page could still reach the server: through another site (Origin) or through a name that
+        // points here (DNS rebinding, Host). Beyond this machine the token is what lets a client in.
+        if (!s.remote && !request.host.empty() && !isLocalHost(request.host))
             throw openai::Error(403, "invalid_request_error", "the Host header is not this machine: refused");
         if (!sameOrigin(request)) throw openai::Error(403, "invalid_request_error", "cross-origin requests are refused");
+        if (!s.apiToken.empty() && !hasToken(request, s.apiToken)) {
+            openai::Error error(401, "invalid_request_error", "Incorrect API key provided: send the access token of LocalMind as a bearer token");
+            throw error;
+        }
         if (request.path == "/v1/models") {
             if (request.method != "GET" && request.method != "HEAD") throw openai::Error(405, "invalid_request_error", "use GET on /v1/models");
             Json data = Json::array();
@@ -604,6 +626,7 @@ const char* version() {
 
 void start(const Options& options) {
     if (services) return;
+    if (options.remote && options.apiToken.empty()) throw std::runtime_error("a server that listens beyond this machine needs an API token");
     services     = std::make_unique<Services>();
     Services& s  = *services;
     s.inventory  = hw::probe();
@@ -612,6 +635,8 @@ void start(const Options& options) {
     std::string models = options.modelsDirectory;
     if (models.empty()) models = util::env("LOCALMIND_MODELS");
     if (models.empty()) models = (util::dataDirectory() / "models").string();
+    s.apiToken = options.apiToken;
+    s.remote   = options.remote;
     s.hub = std::make_unique<hub::Hub>(models);
     if (!options.mockTokenizer.empty()) {   // a scripted model, loaded from the start
         s.engine            = engine::loadMock(options.mockTokenizer);

@@ -33,7 +33,9 @@ tools/gen_unicode.py génère la table des catégories Unicode du tokenizer
 WebFront est une bibliothèque d'en-têtes qui ne doit pas être analysée comme module par GCC 16 : `Main.cpp` ne voit que
 `Api.hpp`, et tout y circule sous forme de texte JSON. L'API HTTP compatible OpenAI passe par une route de WebFront
 (`/v1/`, `Main.cpp`) : la requête est remise à `api::handleHttp`, qui répond sur un fil à elle, et le serveur tire les morceaux
-de la réponse un à un, ce qui fait partir un flux d'événements au rythme du modèle ; un client qui s'en va arrête la génération. Les appels de l'interface sont asynchrones : une seule fonction
+de la réponse un à un, ce qui fait partir un flux d'événements au rythme du modèle ; un client qui s'en va arrête la génération. L'API vérifie
+elle-même ce que le serveur ne sait pas : l'en-tête `Origin` (identique à `Host`), `Host` sur la machine locale (contre le
+DNS rebinding) et le jeton `Bearer` (comparé en temps constant) dès que le serveur écoute au-delà de la machine locale. Les appels de l'interface sont asynchrones : une seule fonction
 exposée, `lm.call(id, méthode, arguments)`, dont le résultat revient comme événement ; les services ne s'exécutent
 jamais sur le fil du serveur. La télémétrie est diffusée deux fois par seconde.
 

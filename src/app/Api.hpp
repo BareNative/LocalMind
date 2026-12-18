@@ -11,6 +11,8 @@ namespace lm::api {
 struct Options {
     std::string modelsDirectory;   // empty: LOCALMIND_MODELS, else <data directory>/models
     std::string mockTokenizer;     // a tekken.json: loads a scripted model instead of reading weights (development, tests)
+    std::string apiToken;          // the bearer token the HTTP API requires; empty: none (only for a server that listens on this machine alone)
+    bool        remote = false;    // the server listens beyond this machine: the Host header is not checked, the token is required
 };
 
 /// Starts the services: hardware inventory, telemetry sampling, worker threads.
@@ -52,7 +54,7 @@ void call(const std::string& method, const std::string& arguments, std::function
 /// A request of the OpenAI-compatible HTTP API (/v1/...), as the server hands it over.
 struct HttpRequest {
     std::string method, path, body;
-    std::string host, origin;   // the Host and Origin headers, empty when absent
+    std::string host, origin, authorization;   // the Host, Origin and Authorization headers, empty when absent
     std::function<bool()> clientGone;   // true once the client has left: the generation stops
 };
 

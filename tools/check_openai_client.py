@@ -19,7 +19,8 @@ def main():
     parser.add_argument("base_url")
     parser.add_argument("--cancel", action="store_true", help="a server whose scripted model is slow (LOCALMIND_MOCK_DELAY_MS): check that a client that goes stops the generation")
     parser.add_argument("--real", action="store_true", help="a real model: check the shape of the answers, not their text")
-    parser.add_argument("--api-key", default="not-needed")
+    parser.add_argument("--api-key", default="not-needed", help="the access token of the server, when it requires one")
+    parser.add_argument("--expect-token", action="store_true", help="the server requires a token: check that it keeps out a client without it or with another")
     args = parser.parse_args()
     client = openai.OpenAI(base_url=args.base_url, api_key=args.api_key, max_retries=0)
     failures = []
@@ -62,6 +63,22 @@ def main():
         busy.close()
         print("all checks passed" if not failures else f"{len(failures)} checks failed")
         return 1 if failures else 0
+
+    if args.expect_token:
+        import urllib.error
+        import urllib.request
+        for what, key in {"a wrong token": "wrong-token", "a token of the right length but not the right one": args.api_key[:-1] + ("0" if args.api_key[-1] != "0" else "1")}.items():
+            try:
+                openai.OpenAI(base_url=args.base_url, api_key=key, max_retries=0).models.list()
+                check(False, f"{what} is refused")
+            except openai.AuthenticationError as error:
+                check(error.status_code == 401, f"{what} is refused with 401")
+        for path in ("/models", "/chat/completions"):
+            try:   # no Authorization header at all
+                urllib.request.urlopen(urllib.request.Request(args.base_url + path, data=b"{}" if "chat" in path else None))
+                check(False, f"{path} without a token is refused")
+            except urllib.error.HTTPError as error:
+                check(error.code == 401, f"{path} without a token is refused with 401")
 
     models = client.models.list().data
     check(len(models) == 1, "/v1/models lists the loaded model")
