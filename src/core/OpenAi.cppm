@@ -2,6 +2,7 @@
 // the JSON of a completion or of a stream of chunks. No network here (the HTTP side is in Api.cpp and Main.cpp), so that
 // every rule can be tested with a scripted model.
 module;
+#include <algorithm>
 #include <chrono>
 #include <cstdint>
 #include <random>
@@ -44,17 +45,25 @@ public:
 
     /// The deltas (objects for the `delta` field of a chunk) this event produces, none for a control token.
     std::vector<Json> feed(const engine::TokenEvent& event, const Tokenizer& tokenizer);
+    /// The deltas that close the message: a call whose arguments never came is completed with `{}`.
+    std::vector<Json> finish();
 
-    /// {role, content, reasoning_content (when there is some)}
+    /// {role, content (null when the model only called tools), reasoning_content (when there is some), tool_calls (when there are some)}
     Json message() const;
-    /// stop, or length when the generation was cut by the token limit.
+    /// stop, length when the generation was cut by the token limit, tool_calls when the model asked for functions.
     std::string finishReason(const engine::Stats& stats) const;
 
-    const std::string& content() const { return answer; }
-    const std::string& reasoning() const { return thought; }
+    const std::string&           content() const { return answer; }
+    const std::string&           reasoning() const { return thought; }
+    const std::vector<ToolCall>& calls() const { return toolCalls; }
 
 private:
-    std::string answer, thought;
+    enum class Part { text, name, arguments };
+    std::string           answer, thought;
+    std::vector<ToolCall> toolCalls;   // the calls the model makes: [TOOL_CALLS]name[ARGS]{arguments}, one block per call
+    Part                  part = Part::text;
+    std::int32_t          callsId = -2, argsId = -2;   // control tokens of the tokeniser, looked up once
+    Json                  announce(std::size_t index) const;
 };
 
 /// A chunk of a stream: {id, object: "chat.completion.chunk", created, model, choices: [{index, delta, finish_reason}]}.
@@ -120,15 +129,57 @@ ChatRequest parseChatRequest(const Json& body) {
     ChatRequest request;
     request.model = body["model"].asString();
     if (!body["messages"].isArray() || body["messages"].items().empty()) throw Error(400, "invalid_request_error", "messages must be a non-empty list", "messages");
+    std::vector<std::string> awaited;   // the calls of the last assistant message that have no result yet
     for (const auto& m : body["messages"].items()) {
         auto role = m["role"].asString();
         if (role == "developer") role = "system";
-        if (role != "system" && role != "user" && role != "assistant")
+        if (role != "system" && role != "user" && role != "assistant" && role != "tool")
             throw Error(400, "invalid_request_error", "unsupported role '" + role + "'", "messages");
-        request.messages.push_back({role, textOf(m["content"], "messages")});
+        ChatMessage message{role, textOf(m["content"], "messages"), {}, {}};
+        if (role == "assistant")
+            for (const auto& call : m["tool_calls"].items()) {
+                const auto& function = call["function"];
+                if (function["name"].asString().empty()) throw Error(400, "invalid_request_error", "a tool call needs a function name", "messages");
+                // The arguments are JSON text; an object is accepted and written as Python writes it.
+                const auto arguments = function["arguments"].isString() ? function["arguments"].str() : function["arguments"].isNull() ? std::string("{}") : function["arguments"].dumpSpaced();
+                message.toolCalls.push_back({call["id"].asString(), function["name"].asString(), arguments});
+            }
+        if (role == "tool") {
+            message.toolCallId = m["tool_call_id"].asString();
+            if (message.toolCallId.empty()) throw Error(400, "invalid_request_error", "a tool message needs the tool_call_id of the call it answers", "messages");
+            // It answers one of the calls of the assistant message before it (or before the other results), once.
+            if (std::find(awaited.begin(), awaited.end(), message.toolCallId) == awaited.end())
+                throw Error(400, "invalid_request_error", "the tool message answers '" + message.toolCallId + "', which is not a call waiting for its result", "messages");
+            awaited.erase(std::find(awaited.begin(), awaited.end(), message.toolCallId));
+        }
+        else {
+            // The results of a batch of calls come before anything else: the format carries no call id, so a result that is missing
+            // would be taken for the one of the call before it.
+            if (!awaited.empty()) throw Error(400, "invalid_request_error", "the tool call '" + awaited.front() + "' has no result: every call of an assistant message needs one before the next message", "messages");
+            for (const auto& call : message.toolCalls) awaited.push_back(call.id);
+        }
+        request.messages.push_back(std::move(message));
     }
-    if (request.messages.back().role == "assistant") throw Error(400, "invalid_request_error", "the last message must come from the user", "messages");
-    if (body.contains("tools") && !body["tools"].isNull() && !body["tools"].items().empty()) throw Error(400, "invalid_request_error", "tools are not supported yet", "tools");
+    if (!awaited.empty()) throw Error(400, "invalid_request_error", "the tool call '" + awaited.front() + "' has no result: every call of an assistant message needs one", "messages");
+    if (request.messages.back().role == "assistant") throw Error(400, "invalid_request_error", "the last message must come from the user or a tool", "messages");
+    // The functions the model may call, in the shape its chat format writes them (as mistral-common does).
+    Json tools = Json::array();
+    for (const auto& tool : body["tools"].items()) {
+        const auto& function = tool["function"];
+        if (tool["type"].asString("function") != "function" || function["name"].asString().empty())
+            throw Error(400, "invalid_request_error", "a tool is {\"type\": \"function\", \"function\": {\"name\", \"description\", \"parameters\"}}", "tools");
+        // The model is not constrained to the schema: a client that relies on strict adherence must not believe it has it.
+        if (function["strict"].asBool())
+            throw Error(400, "invalid_request_error", "strict function schemas are not supported: the arguments are not constrained to the schema", "tools");
+        tools.push(Json::object()
+                       .set("type", "function")
+                       .set("function", Json::object().set("name", function["name"].asString()).set("description", function["description"].asString()).set("parameters", function["parameters"].isObject() ? function["parameters"] : Json::object())));
+    }
+    // The model decides when to call a function: it cannot be forced to, or to call a given one.
+    const auto& choice = body["tool_choice"];
+    if (choice.isString() && choice.str() == "none") tools = Json::array();
+    else if (!choice.isNull() && !(choice.isString() && choice.str() == "auto")) throw Error(400, "invalid_request_error", "tool_choice must be \"auto\" or \"none\": the model decides when to call a function", "tool_choice");
+    request.sampling.tools = tools.items().empty() ? Json() : std::move(tools);
     if (body.contains("n") && body["n"].asInt(1) != 1) throw Error(400, "invalid_request_error", "only one choice (n = 1) can be generated", "n");
 
     auto& s = request.sampling;
@@ -159,8 +210,51 @@ ChatRequest parseChatRequest(const Json& body) {
     return request;
 }
 
-std::vector<Json> Assembler::feed(const engine::TokenEvent& event, const Tokenizer&) {
+namespace {
+    /// An identifier of nine letters and digits, as Mistral's models name their calls.
+    std::string newCallId() {
+        static constexpr char alphabet[] = "0123456789abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ";
+        thread_local std::mt19937_64 random{std::random_device{}()};
+        std::string id;
+        for (int i = 0; i < 9; ++i) id += alphabet[random() % (sizeof alphabet - 1)];
+        return id;
+    }
+}   // namespace
+
+Json Assembler::announce(std::size_t index) const {
+    const auto& call = toolCalls[index];
+    Json        entry = Json::object();
+    entry.set("index", index).set("id", call.id).set("type", "function").set("function", Json::object().set("name", call.name).set("arguments", ""));
+    return Json::object().set("tool_calls", Json::array().push(std::move(entry)));
+}
+
+std::vector<Json> Assembler::feed(const engine::TokenEvent& event, const Tokenizer& tokenizer) {
     std::vector<Json> deltas;
+    if (callsId == -2) {
+        callsId = tokenizer.control("[TOOL_CALLS]");
+        argsId  = tokenizer.control("[ARGS]");
+    }
+    if (callsId >= 0 && event.id == callsId) {   // a call begins; the previous one, if it had no arguments, is completed
+        for (auto& delta : finish()) deltas.push_back(std::move(delta));
+        toolCalls.push_back({newCallId(), {}, {}});
+        part = Part::name;
+        return deltas;
+    }
+    if (part != Part::text) {
+        if (part == Part::name && argsId >= 0 && event.id == argsId) {
+            part = Part::arguments;
+            deltas.push_back(announce(toolCalls.size() - 1));
+        }
+        else if (part == Part::name)
+            toolCalls.back().name += event.text;
+        else if (!event.text.empty()) {
+            toolCalls.back().arguments += event.text;
+            Json entry = Json::object();
+            entry.set("index", toolCalls.size() - 1).set("function", Json::object().set("arguments", event.text));
+            deltas.push_back(Json::object().set("tool_calls", Json::array().push(std::move(entry))));
+        }
+        return deltas;
+    }
     if (event.text.empty()) return deltas;
     if (event.reasoning) {
         thought += event.text;
@@ -173,15 +267,37 @@ std::vector<Json> Assembler::feed(const engine::TokenEvent& event, const Tokeniz
     return deltas;
 }
 
+std::vector<Json> Assembler::finish() {
+    std::vector<Json> deltas;
+    // The name came and the arguments did not, or [ARGS] came and nothing after it: the arguments are an empty object, the same
+    // whole or streamed.
+    if (part != Part::text && !toolCalls.empty() && toolCalls.back().arguments.empty()) {
+        if (part == Part::name) deltas.push_back(announce(toolCalls.size() - 1));
+        toolCalls.back().arguments = "{}";
+        Json entry = Json::object();
+        entry.set("index", toolCalls.size() - 1).set("function", Json::object().set("arguments", "{}"));
+        deltas.push_back(Json::object().set("tool_calls", Json::array().push(std::move(entry))));
+    }
+    part = Part::text;
+    return deltas;
+}
+
 Json Assembler::message() const {
     Json message = Json::object();
-    message.set("role", "assistant").set("content", answer);
+    message.set("role", "assistant").set("content", answer.empty() && !toolCalls.empty() ? Json() : Json(answer));
     if (!thought.empty()) message.set("reasoning_content", thought);
+    if (!toolCalls.empty()) {
+        Json calls = Json::array();
+        for (const auto& call : toolCalls)
+            calls.push(Json::object().set("id", call.id).set("type", "function").set("function", Json::object().set("name", call.name).set("arguments", call.arguments.empty() ? "{}" : call.arguments)));
+        message.set("tool_calls", std::move(calls));
+    }
     return message;
 }
 
 std::string Assembler::finishReason(const engine::Stats& stats) const {
-    return stats.stopReason == "length" ? "length" : "stop";
+    if (stats.stopReason == "length") return "length";
+    return toolCalls.empty() ? "stop" : "tool_calls";
 }
 
 Json usage(const engine::Stats& stats) {

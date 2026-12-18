@@ -32,6 +32,7 @@ struct SamplingOptions {
     std::string   reasoningEffort;        // low, high, max; empty: the default of the model
     /// Polled before every token, those of the prompt included: true ends the generation with the stop reason `cancelled`.
     std::function<bool()> cancelled;
+    Json          tools;                  // the functions the model may call, in the form Tokenizer::encodeChat takes; null: none
 };
 
 /// Time and traffic of the last generation: what the interface shows while tokens stream.

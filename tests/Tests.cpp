@@ -320,6 +320,36 @@ int main() {
                   refused(R"({"messages":[{"role":"user","content":[{"type":"image_url","image_url":{"url":"x"}}]}]})") == 400 && refused(R"({"messages":[{"role":"robot","content":"x"}]})") == 400,
               "invalid requests are refused with 400");
         check(refused(R"({"messages":[{"role":"user","content":"x"}]})") == 0, "a valid request is accepted");
+        {   // tools: normalised as mistral-common writes them, tool_choice, tool messages
+            const auto withTools = lm::openai::parseChatRequest(Json::parse(
+                R"({"messages":[{"role":"user","content":"Weather?"},{"role":"assistant","content":null,"tool_calls":[{"id":"abc123xyz","type":"function","function":{"name":"get_weather","arguments":"{\"city\": \"Paris\"}"}}]},
+                    {"role":"tool","tool_call_id":"abc123xyz","content":"sunny"}],
+                    "tools":[{"type":"function","function":{"parameters":{"type":"object"},"name":"get_weather","strict":false}},{"type":"function","function":{"name":"ping"}}]})"));
+            check(withTools.messages.size() == 3 && withTools.messages[1].toolCalls.size() == 1 && withTools.messages[1].toolCalls[0].name == "get_weather" &&
+                      withTools.messages[1].toolCalls[0].arguments == "{\"city\": \"Paris\"}" && withTools.messages[2].role == "tool" && withTools.messages[2].toolCallId == "abc123xyz",
+                  "assistant tool calls and tool results are read");
+            check(withTools.sampling.tools.dump() == R"([{"type":"function","function":{"name":"get_weather","description":"","parameters":{"type":"object"}}},{"type":"function","function":{"name":"ping","description":"","parameters":{}}}])",
+                  "tools are normalised: name, description, parameters");
+            check(refused(R"({"messages":[{"role":"user","content":"x"}],"tools":[{"type":"function","function":{"name":"f","strict":true}}]})") == 400,
+                  "a function that asks for strict schema adherence is refused: the server does not constrain the arguments");
+            check(lm::openai::parseChatRequest(Json::parse(R"({"messages":[{"role":"user","content":"x"}],"tools":[{"type":"function","function":{"name":"f"}}],"tool_choice":"none"})")).sampling.tools.isNull(), "tool_choice none offers no tool");
+            check(refused(R"({"messages":[{"role":"user","content":"x"}],"tools":[{"type":"function","function":{"name":"f"}}],"tool_choice":"required"})") == 400 &&
+                      refused(R"({"messages":[{"role":"user","content":"x"}],"tools":[{"type":"function","function":{"name":"f"}}],"tool_choice":{"type":"function","function":{"name":"f"}}})") == 400 &&
+                      refused(R"({"messages":[{"role":"user","content":"x"}],"tools":[{"type":"function","function":{}}]})") == 400 &&
+                      refused(R"({"messages":[{"role":"tool","content":"x"}]})") == 400,
+                  "a forced tool choice, a nameless function and a tool message without its call are refused");
+            const char* calls = R"({"role":"assistant","content":null,"tool_calls":[{"id":"a1","function":{"name":"f","arguments":"{}"}},{"id":"b2","function":{"name":"g","arguments":"{}"}}]})";
+            check(refused((std::string(R"({"messages":[{"role":"user","content":"x"},)") + calls + R"(,{"role":"tool","tool_call_id":"b2","content":"r"},{"role":"tool","tool_call_id":"a1","content":"r"}]})").c_str()) == 0,
+                  "results of parallel calls may come back in any order");
+            check(refused((std::string(R"({"messages":[{"role":"user","content":"x"},)") + calls + R"(,{"role":"tool","tool_call_id":"zz","content":"r"}]})").c_str()) == 400 &&
+                      refused((std::string(R"({"messages":[{"role":"user","content":"x"},)") + calls + R"(,{"role":"tool","tool_call_id":"a1","content":"r"},{"role":"tool","tool_call_id":"a1","content":"r"}]})").c_str()) == 400 &&
+                      refused(R"({"messages":[{"role":"user","content":"x"},{"role":"tool","tool_call_id":"a1","content":"r"}]})") == 400,
+                  "a result for a call that is not waiting for one is refused");
+            check(refused((std::string(R"({"messages":[{"role":"user","content":"x"},)") + calls + R"(,{"role":"tool","tool_call_id":"b2","content":"r"}]})").c_str()) == 400 &&
+                      refused((std::string(R"({"messages":[{"role":"user","content":"x"},)") + calls + R"(,{"role":"tool","tool_call_id":"a1","content":"r"},{"role":"user","content":"y"}]})").c_str()) == 400 &&
+                      refused((std::string(R"({"messages":[{"role":"user","content":"x"},)") + calls + R"(,{"role":"user","content":"y"}]})").c_str()) == 400,
+                  "a batch of calls with a result missing is refused, before the next message and at the end");
+        }
     }
     {   // FP8 attention cache: every code round trips, and a stored row reads back as fakeQuantFp8 makes it
         bool codesRoundTrip = true;
@@ -445,6 +475,56 @@ int main() {
                 return true;
             });
             check(cutStats.generatedTokens == 3 && cut.finishReason(cutStats) == "length", "the token limit ends with finish_reason length");
+            {   // the model calls a function: [TOOL_CALLS]name[ARGS]{arguments}
+                const Json tools = Json::parse(R"([{"type":"function","function":{"name":"get_weather","description":"","parameters":{}}}])");
+                lm::engine::SamplingOptions withTools;
+                withTools.tools = tools;
+                lm::openai::Assembler calling;
+                std::vector<Json>     deltas;
+                const auto            callStats = mock->generate({{"user", "What is the weather?"}}, withTools, [&](const lm::engine::TokenEvent& event) {
+                    for (auto& delta : calling.feed(event, mock->tokenizer())) deltas.push_back(std::move(delta));
+                    return true;
+                });
+                check(calling.calls().size() == 1 && calling.calls()[0].name == "get_weather" && calling.calls()[0].arguments == "{\"city\": \"Paris\"}" && calling.calls()[0].id.size() == 9, "a function call is assembled");
+                check(calling.finishReason(callStats) == "tool_calls" && calling.message()["content"].isNull() && calling.message()["tool_calls"].items().size() == 1, "the message carries the call, finish_reason tool_calls");
+                bool cutShortSaysLength = true;   // a limit reached anywhere in the call, control tokens included, is a length stop
+                for (std::uint32_t limit = 1; limit < callStats.generatedTokens; ++limit) {
+                    auto limited      = withTools;
+                    limited.maxTokens = limit;
+                    cutShortSaysLength = cutShortSaysLength && mock->generate({{"user", "What is the weather?"}}, limited, [](const lm::engine::TokenEvent&) { return true; }).stopReason == "length";
+                }
+                check(cutShortSaysLength, "a call cut short by max_tokens is a length stop");
+                std::string streamedArguments, announcedName;
+                for (const auto& delta : deltas)
+                    for (const auto& call : delta["tool_calls"].items()) {
+                        streamedArguments += call["function"]["arguments"].asString();
+                        announcedName += call["function"]["name"].asString();
+                    }
+                check(streamedArguments == calling.calls()[0].arguments && announcedName == "get_weather", "the call is streamed: the name once, then the arguments piece by piece");
+                // The result of the function goes back, and the model answers from it.
+                lm::openai::Assembler answering;
+                (void)mock->generate({{"user", "What is the weather?"}, {"assistant", "", {{calling.calls()[0].id, "get_weather", calling.calls()[0].arguments}}}, {"tool", "sunny", {}, calling.calls()[0].id}}, withTools,
+                                     [&](const lm::engine::TokenEvent& event) {
+                                         (void)answering.feed(event, mock->tokenizer());
+                                         return true;
+                                     });
+                check(answering.content() == "The function said: sunny" && answering.calls().empty(), "the model answers from the result of the function");
+                // A call that stops after [ARGS], or before it, is completed with an empty object, whole and streamed alike.
+                for (const bool withArgs : {false, true}) {
+                    lm::openai::Assembler cutShort;
+                    std::string           streamed;
+                    const auto            feedControl = [&](const char* name) {
+                        for (const auto& delta : cutShort.feed({mock->tokenizer().control(name), {}, false}, mock->tokenizer()))
+                            for (const auto& call : delta["tool_calls"].items()) streamed += call["function"]["arguments"].asString();
+                    };
+                    feedControl("[TOOL_CALLS]");
+                    for (const auto& delta : cutShort.feed({mock->tokenizer().encode("f")[0], "f", false}, mock->tokenizer())) (void)delta;
+                    if (withArgs) feedControl("[ARGS]");
+                    for (const auto& delta : cutShort.finish())
+                        for (const auto& call : delta["tool_calls"].items()) streamed += call["function"]["arguments"].asString();
+                    check(cutShort.calls().size() == 1 && cutShort.calls()[0].arguments == "{}" && streamed == "{}", "an interrupted call has {} arguments, whole and streamed");
+                }
+            }
             check(lm::openai::serverSentEvent(Json::object().set("a", 1)) == "data: {\"a\":1}\n\n", "server-sent event framing");
         }
 
@@ -486,9 +566,13 @@ int main() {
             for (const auto& entry : reference["chats"].items()) {
                 ++chats;
                 std::vector<lm::ChatMessage> messages;
-                for (const auto& m : entry["messages"].items()) messages.push_back({m["role"].asString(), m["content"].asString()});
+                for (const auto& m : entry["messages"].items()) {
+                    lm::ChatMessage message{m["role"].asString(), m["content"].asString(), {}, m["tool_call_id"].asString()};
+                    for (const auto& call : m["tool_calls"].items()) message.toolCalls.push_back({call["id"].asString(), call["name"].asString(), call["arguments"].asString()});
+                    messages.push_back(std::move(message));
+                }
                 const auto expected = idsOf(entry["ids"]);
-                const auto actual   = tokenizer.encodeChat(messages, entry["reasoning_effort"].asString());
+                const auto actual   = tokenizer.encodeChat(messages, entry["reasoning_effort"].asString(), entry["tools"]);
                 if (actual != expected) {
                     ++chatMismatches;
                     std::printf("MISMATCH chat %s\n  first difference at token %zu\n  expected %s\n  actual   %s\n", entry["text"].dump().c_str(), firstDifference(actual, expected),
@@ -496,7 +580,7 @@ int main() {
                 }
             }
             check(texts >= 100 && textMismatches == 0, "texts tokenise as mistral-common does");
-            check(chats >= 10 && chatMismatches == 0, "chat requests tokenise as mistral-common does");
+            check(chats >= 20 && chatMismatches == 0, "chat requests tokenise as mistral-common does");
             std::printf("tokeniser reference (mistral-common %s): %zu texts, %zu mismatches; %zu chat requests, %zu mismatches\n", reference["mistral_common"].asString().c_str(), texts,
                         textMismatches, chats, chatMismatches);
         }

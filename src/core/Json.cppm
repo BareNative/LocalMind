@@ -96,7 +96,14 @@ public:
 
     std::string dump() const {
         std::string out;
-        write(out);
+        write(out, false);
+        return out;
+    }
+    /// The text Python's json.dumps(ensure_ascii=False) writes: a space after each comma and colon. Mistral's chat format
+    /// puts such text in the prompt (tools, model settings), and the model was trained on it.
+    std::string dumpSpaced() const {
+        std::string out;
+        write(out, true);
         return out;
     }
 
@@ -122,6 +129,8 @@ private:
             case '\n': out += "\\n"; break;
             case '\r': out += "\\r"; break;
             case '\t': out += "\\t"; break;
+            case '\b': out += "\\b"; break;
+            case '\f': out += "\\f"; break;
             default:
                 if (static_cast<unsigned char>(c) < 0x20) {
                     char buffer[8];
@@ -135,7 +144,7 @@ private:
         out += '"';
     }
 
-    void write(std::string& out) const {
+    void write(std::string& out, bool spaced) const {
         if (isNull()) out += "null";
         else if (isBool()) out += std::get<bool>(value) ? "true" : "false";
         else if (isNumber()) {
@@ -153,9 +162,9 @@ private:
             out += '[';
             bool first = true;
             for (const auto& item : std::get<Array>(value)) {
-                if (!first) out += ',';
+                if (!first) out += spaced ? ", " : ",";
                 first = false;
-                item.write(out);
+                item.write(out, spaced);
             }
             out += ']';
         }
@@ -163,11 +172,11 @@ private:
             out += '{';
             bool first = true;
             for (const auto& [k, v] : std::get<Object>(value)) {
-                if (!first) out += ',';
+                if (!first) out += spaced ? ", " : ",";
                 first = false;
                 writeString(out, k);
-                out += ':';
-                v.write(out);
+                out += spaced ? ": " : ":";
+                v.write(out, spaced);
             }
             out += '}';
         }

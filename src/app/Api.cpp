@@ -186,7 +186,7 @@ namespace {
         }
         // The request is whole: what can be known before the model starts is checked while the status is still free to say it.
         if (const auto window = s.engine->contextWindow(); window > 0) {
-            const auto prompt = s.engine->tokenizer().encodeChat(messages, sampling.reasoningEffort);
+            const auto prompt = s.engine->tokenizer().encodeChat(messages, sampling.reasoningEffort, sampling.tools);
             if (prompt.size() > window)
                 throw openai::Error(400, "invalid_request_error", "the prompt has " + std::to_string(prompt.size()) + " tokens, more than the context window of " + std::to_string(window), "messages");
         }
@@ -486,7 +486,7 @@ namespace {
                 window    = s.promptWindow;
             }
             if (tokenizer && window > 0) {
-                const auto prompt = tokenizer->encodeChat(chat.messages, chat.sampling.reasoningEffort);
+                const auto prompt = tokenizer->encodeChat(chat.messages, chat.sampling.reasoningEffort, chat.sampling.tools);
                 if (prompt.size() > window)
                     throw openai::Error(400, "invalid_request_error", "the prompt has " + std::to_string(prompt.size()) + " tokens, more than the context window of " + std::to_string(window), "messages");
             }
@@ -530,11 +530,15 @@ namespace {
                 write(openai::errorBody(e.what(), "server_error").dump());
             return;
         }
+        const auto closing = assembler.finish();   // a call whose arguments never came
         if (gone || (request.clientGone && request.clientGone())) return;
         if (!chat.stream) {
             write(openai::completion(id, created, model, assembler, stats).dump());
             return;
         }
+        for (const auto& delta : closing)
+            if (!gone) gone = !write(openai::serverSentEvent(openai::chunk(id, created, model, delta, {})));
+        if (gone) return;
         write(openai::serverSentEvent(openai::chunk(id, created, model, Json::object(), assembler.finishReason(stats))));
         if (chat.includeUsage) write(openai::serverSentEvent(openai::usageChunk(id, created, model, stats)));
         write(openai::serverSentDone);
