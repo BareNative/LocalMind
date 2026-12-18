@@ -26,3 +26,4 @@ qui suit les choix existants n'en demande pas.
 | [0003](0003-placement-mesure-sur-trois-niveaux.md) | Placer les poids sur trois niveaux d'après des mesures | acceptée |
 | [0004](0004-chemin-de-reference-et-egalite-binaire.md) | Garder un chemin de référence et comparer bit à bit | acceptée |
 | [0005](0005-licence.md) | Licence : Apache 2.0 ou CeCILL-B, au choix | acceptée |
+| [0006](0006-tests-bdd-de-webfront.md) | Tests écrits avec le framework BDD de WebFront | acceptée |

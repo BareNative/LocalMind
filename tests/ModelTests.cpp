@@ -1,0 +1,124 @@
+// LocalMind - scenarios that need the real model (LOCALMIND_TEST_MODEL).
+#include <algorithm>
+#include <cmath>
+#include <cstdint>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <random>
+#include <string>
+#include <vector>
+
+#include <webfront/testing/bdd/Core.hpp>
+
+#include "Support.hpp"
+
+import lm.compute;
+import lm.engine;
+import lm.hub;
+import lm.hw;
+import lm.json;
+import lm.kernels;
+import lm.model;
+import lm.openai;
+import lm.plan;
+import lm.tokenizer;
+import lm.util;
+
+using namespace webfront::bdd;
+using lm::Json;
+
+namespace {
+// A long-context run with the real model (LOCALMIND_TEST_MODEL=<owner/name>; LOCALMIND_TEST_GPU=<Vulkan index>, default the CPU;
+// LOCALMIND_TEST_CONTEXT=<tokens>, default 2600): the indexer path of the sparse attention layers, which a context of at most
+// dsa.topk (2,048) tokens never takes. A fact is hidden near the end of a long text; the model must find it again.
+const Scenario longContext{"Long context and prompt chunks with the real model", [] {
+    const char* repository = std::getenv("LOCALMIND_TEST_MODEL");
+    if (!repository) skip("LOCALMIND_TEST_MODEL is not set");
+    given("Mistral 5 Nano on this machine and a long text with a fact hidden near its end", [&] {
+        then("the indexer ran, the fact is found again, and a prompt read in chunks gives what token by token gives", [&] {
+            const char*      gpu     = std::getenv("LOCALMIND_TEST_GPU");
+            const char*      context = std::getenv("LOCALMIND_TEST_CONTEXT");
+            const auto       target  = static_cast<std::size_t>(context ? std::atoi(context) : 2600);
+            lm::hub::Hub     hub(lm::util::env("LOCALMIND_MODELS"));
+            lm::model::ModelInfo info;
+            expect(hub.findLocal(repository, info), "the model of the long-context run is on this machine");
+            if (info.complete) {
+                lm::engine::LoadOptions load;
+                load.gpu          = gpu ? std::atoi(gpu) : -1;
+                const auto engine = lm::engine::load(info, load);
+                std::string text;
+                for (int paragraph = 1; engine->tokenizer().encode(text).size() < target; ++paragraph) {
+                    text += "Report " + std::to_string(paragraph) + ": the market of town " + std::to_string(paragraph * 7 % 101) + " opened at " + std::to_string(6 + paragraph % 4) +
+                            " o'clock and sold " + std::to_string(100 + paragraph * 13 % 89) + " baskets of apples.\n";
+                    if (engine->tokenizer().encode(text).size() + 200 >= target && text.find("vault") == std::string::npos) text += "Note: the access code of the vault is TULIP-4917.\n";
+                }
+                text += "\nWhat is the access code of the vault? Answer with the code only.";
+                lm::engine::SamplingOptions sampling;
+                sampling.temperature     = 0;
+                sampling.maxTokens       = 400;
+                sampling.reasoningEffort = "low";
+                std::string answer;
+                const auto  stats = engine->generate({{"user", text}}, sampling, [&](const lm::engine::TokenEvent& event) {
+                    if (!event.reasoning) answer += event.text;
+                    return true;
+                });
+                std::printf("long context: %u prompt tokens, %u generated, answer: %s\n  attention cache %.1f MiB (%.0f bytes per token), %llu indexer selections, %llu faults\n", stats.promptTokens,
+                            stats.generatedTokens, answer.c_str(), static_cast<double>(stats.attentionCacheBytes) / (1 << 20),
+                            static_cast<double>(stats.attentionCacheBytes) / static_cast<double>(engine->position()), static_cast<unsigned long long>(stats.indexerRuns),
+                            static_cast<unsigned long long>(stats.selectionFaults));
+                expect(stats.promptTokens > 2048, "the prompt is longer than dsa.topk");
+                expect(stats.indexerRuns > 0, "the indexer ran");
+                expect(stats.selectionFaults == 0, "every indexer selection is topK distinct cached positions");
+                // 8 sparse layers x (keys + values: 2 x 258 bytes, indexer key: 129 bytes) per token, against 20 kB as 32-bit floats.
+                expect(stats.attentionCacheBytes > 0 && stats.attentionCacheBytes < 6000 * engine->position(), "the attention cache is stored in FP8");
+                expect(answer.find("4917") != std::string::npos, "the answer found the fact again");
+                expect(stats.generatedTokens > 0 && answer.size() < 400, "the generation stayed on topic");
+
+                // Prompts in chunks, and the prefix kept between conversations (#9). The same greedy generation is made with the prompt read
+                // token by token (the reference), in chunks, and after another conversation with the same system prompt.
+                const std::string system = "You are a careful assistant for a small library. Answer briefly and plainly. The opening hours are nine to five on weekdays "
+                                           "and ten to two on Saturdays; the library is closed on Sundays and on public holidays. Borrowed books are due after three weeks.";
+                const auto        ask    = [&](std::size_t chunk, const std::string& question) {
+                    engine->setPromptChunk(chunk);
+                    lm::engine::SamplingOptions options;
+                    options.temperature     = 0;
+                    options.maxTokens       = 6;
+                    options.reasoningEffort = "low";
+                    std::vector<std::int32_t> ids;
+                    const auto                result = engine->generate({{"system", system}, {"user", question}}, options, [&](const lm::engine::TokenEvent& event) {
+                        ids.push_back(event.id);
+                        return true;
+                    });
+                    return std::make_pair(result, ids);
+                };
+                engine->reset();
+                const auto reference = ask(1, "When is the library open on Saturday?");
+                engine->reset();
+                const char* chunkEnv = std::getenv("LOCALMIND_TEST_CHUNK");   // default 32; a larger one exercises the split of device submissions
+                const std::size_t chunkSize = chunkEnv ? static_cast<std::size_t>(std::atoi(chunkEnv)) : 32;
+                const auto chunked = ask(chunkSize, "When is the library open on Saturday?");
+                expect(chunked.second == reference.second && !reference.second.empty(), "a prompt read in chunks gives the generation of the prompt read token by token");
+                expect(chunked.first.expertReads == reference.first.expertReads && chunked.first.promptTokens == reference.first.promptTokens, "the chunks read the same tokens and route the same experts");
+                std::printf("prompt of %u tokens: %.1f s token by token, %.1f s in chunks of %zu (%.2fx); %llu expert reads\n", reference.first.promptTokens, reference.first.promptSeconds,
+                            chunked.first.promptSeconds, chunkSize, reference.first.promptSeconds / std::max(chunked.first.promptSeconds, 1e-9), static_cast<unsigned long long>(chunked.first.expertReads));
+                {
+                    std::string ids;
+                    for (const auto id : reference.second) ids += std::to_string(id) + " ";
+                    std::printf("  greedy ids: %s\n", ids.c_str());
+                }
+                for (const auto* r : {&reference, &chunked})
+                    std::printf("  %s: linear attention %.1f s, sparse attention %.1f s, routed experts %.1f s, shared experts %.1f s, head %.1f s, residual %.1f s\n", r == &reference ? "one by one" : "in chunks",
+                                r->first.linearAttentionSeconds, r->first.sparseAttentionSeconds, r->first.routedExpertSeconds, r->first.sharedExpertSeconds, r->first.headSeconds, r->first.residualSeconds);
+                const auto another = ask(32, "How long can I keep a book?");   // the live state follows the other conversation: the kept prefix is used
+                expect(another.first.reusedTokens > 16, "another conversation with the same system prompt starts from the kept prefix");
+                engine->reset();
+                const auto again = ask(1, "How long can I keep a book?");
+                expect(another.second == again.second, "starting from the kept prefix gives the generation of a full reading");
+                std::printf("kept system prompt: %u of %u tokens not read again\n", another.first.reusedTokens, another.first.promptTokens);
+            }
+        });
+    });
+}};
+
+}   // namespace
