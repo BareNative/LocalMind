@@ -140,8 +140,16 @@ jobs:
             cp -L "$molten/lib/libMoltenVK.dylib" dist/
             chmod u+w dist/libMoltenVK.dylib
             install_name_tool -id "@executable_path/libMoltenVK.dylib" dist/libMoltenVK.dylib
-            manifest="$(find "$molten" -name MoltenVK_icd.json -print -quit)"
-            python3 -c 'import json,sys; m=json.load(open(sys.argv[1])); m["ICD"]["library_path"]="./libMoltenVK.dylib"; json.dump(m,open(sys.argv[2],"w"),indent=2)' "$manifest" dist/MoltenVK_icd.json
+            # The manifest of the Homebrew package is not always where a search would find it: write the one the loader needs.
+            cat > dist/MoltenVK_icd.json <<'JSON'
+          {
+            "file_format_version": "1.0.0",
+            "ICD": {
+              "library_path": "./libMoltenVK.dylib",
+              "api_version": "1.2.0"
+            }
+          }
+          JSON
             codesign --force --sign - dist/*.dylib dist/localmind
             otool -L dist/localmind
             # It must start without Homebrew in its way.
