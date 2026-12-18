@@ -49,12 +49,17 @@ def main():
             quick = client.chat.completions.create(model=model, messages=[{"role": "user", "content": "Hi"}], max_tokens=50)
             waited = time.time() - started
             check(quick.choices[0].message.content == "You said: Hi" and waited < 25, f"{'a stream' if stream else 'a whole answer'} abandoned by its client frees the model: the next request waited {waited:.1f} s")
-        # A prompt longer than the context window is refused with its status, not after a 200.
+        # A prompt longer than the context window is refused with its status, not after a 200, the model busy or not.
+        busy = socket.create_connection((target.hostname, target.port))
+        payload = '{"model": "%s", "messages": [{"role": "user", "content": "%s"}]}' % (model, long_question)
+        busy.sendall((f"POST {target.path}/chat/completions HTTP/1.1\r\nHost: {target.netloc}\r\nContent-Type: application/json\r\nAuthorization: Bearer {args.api_key}\r\nContent-Length: {len(payload)}\r\n\r\n" + payload).encode())
+        time.sleep(1)   # the model is busy with it
         try:
             client.chat.completions.create(model=model, messages=[{"role": "user", "content": "word " * 600}])
             check(False, "a prompt longer than the context window is refused")
         except openai.BadRequestError as error:
             check(error.status_code == 400, "a prompt longer than the context window is refused with 400")
+        busy.close()
         print("all checks passed" if not failures else f"{len(failures)} checks failed")
         return 1 if failures else 0
 

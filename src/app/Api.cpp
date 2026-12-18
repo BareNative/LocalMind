@@ -46,6 +46,10 @@ namespace {
         std::mutex                      engineMutex;        // held while loading or generating
         std::unique_ptr<engine::Engine> engine;
         std::string                     engineRepository;   // guarded by `mutex`
+        // A copy of the tokenizer and the context window of the loaded model, to refuse a prompt that is too long before a request
+        // queues for its turn (the engine itself is busy then). Guarded by `mutex`.
+        std::shared_ptr<const Tokenizer> promptTokenizer;
+        std::uint64_t                    promptWindow = 0;
         std::string                     engineStage;        // loading stage, guarded by `mutex`
         double                          engineFraction = -1;
         bool                            generating     = false;
@@ -59,6 +63,9 @@ namespace {
         std::deque<std::function<void()>> queue;
         std::condition_variable           wake;
         bool                              stopping = false;
+        std::atomic<bool>                 shuttingDown{false};   // set by stop(): requests of the API leave
+        int                               httpActive = 0;        // requests of the API in flight, guarded by `mutex`
+        std::condition_variable           httpIdle;
 
         std::filesystem::path benchFile() const { return util::dataDirectory() / "benchmarks.json"; }
 
@@ -159,12 +166,12 @@ namespace {
     engine::Stats generate(Services& s, const std::vector<ChatMessage>& messages, const engine::SamplingOptions& request, const std::function<bool(const engine::TokenEvent&, const Tokenizer&)>& sink, const std::string& expectedModel = {}, const std::function<void()>& start = {}) {
         // The stop of the interface and the departure of a client of the API both interrupt a generation, even while it reads its prompt.
         engine::SamplingOptions sampling = request;
-        sampling.cancelled               = [&s, outer = request.cancelled] { return s.stopGeneration.load() || (outer && outer()); };
+        sampling.cancelled               = [&s, outer = request.cancelled] { return s.stopGeneration.load() || s.shuttingDown.load() || (outer && outer()); };
         // A request queued behind another leaves the queue when its client goes.
         std::unique_lock engineLock(s.engineMutex, std::defer_lock);
         while (!engineLock.try_lock()) {
             if (start) start();   // it waits for its turn: the answer starts, to notice that its client goes
-            if (request.cancelled && request.cancelled()) {
+            if (s.shuttingDown || (request.cancelled && request.cancelled())) {
                 engine::Stats stats;
                 stats.stopReason = "cancelled";
                 return stats;
@@ -305,6 +312,8 @@ namespace {
             s.engineFraction   = -1;
             s.engineRepository = repository;
             s.engineDescription = s.engine->description();
+            s.promptTokenizer   = std::make_shared<const Tokenizer>(s.engine->tokenizer());
+            s.promptWindow      = s.engine->contextWindow();
             return Json::object().set("loaded", repository).set("engine", s.engineDescription);
         }
         if (method == "unload") {
@@ -313,6 +322,8 @@ namespace {
             s.engine.reset();
             const std::scoped_lock lock(s.mutex);
             s.engineRepository.clear();
+            s.promptTokenizer.reset();
+            s.promptWindow = 0;
             return Json::object().set("unloaded", true);
         }
         if (method == "stop") {
@@ -466,6 +477,20 @@ namespace {
         // One model is loaded at a time: another name is a mistake, not a request for it to answer in its place.
         if (!chat.model.empty() && !sameModel(chat.model, model))
             throw openai::Error(404, "invalid_request_error", "the model '" + chat.model + "' is not loaded; the loaded model is '" + model + "'", "model");
+        {   // too long a prompt is refused with its status whether or not the engine is busy
+            std::shared_ptr<const Tokenizer> tokenizer;
+            std::uint64_t                    window = 0;
+            {
+                const std::scoped_lock lock(s.mutex);
+                tokenizer = s.promptTokenizer;
+                window    = s.promptWindow;
+            }
+            if (tokenizer && window > 0) {
+                const auto prompt = tokenizer->encodeChat(chat.messages, chat.sampling.reasoningEffort);
+                if (prompt.size() > window)
+                    throw openai::Error(400, "invalid_request_error", "the prompt has " + std::to_string(prompt.size()) + " tokens, more than the context window of " + std::to_string(window), "messages");
+            }
+        }
         const auto id      = openai::newCompletionId();
         const auto created = openai::now();
         openai::Assembler assembler;
@@ -517,9 +542,24 @@ namespace {
 }   // namespace
 
 void handleHttp(const HttpRequest& request, const std::function<void(int, const std::string&)>& begin, const std::function<bool(const std::string&)>& write) {
+    // stop() waits for the requests in flight before it destroys the services: this one is counted, or refused when it is too late.
+    struct Flight {
+        Services* s = nullptr;
+        ~Flight() {
+            if (!s) return;
+            const std::scoped_lock lock(s->mutex);
+            if (--s->httpActive == 0) s->httpIdle.notify_all();
+        }
+    } flight;
     try {
         if (!services) throw openai::Error(503, "server_error", "services not started");
         Services& s = *services;
+        {
+            const std::scoped_lock lock(s.mutex);
+            if (s.shuttingDown) throw openai::Error(503, "server_error", "the server is stopping");
+            ++s.httpActive;
+            flight.s = &s;
+        }
         if (!request.host.empty() && !isLocalHost(request.host))
             throw openai::Error(403, "invalid_request_error", "the Host header is not this machine: refused");
         if (!sameOrigin(request)) throw openai::Error(403, "invalid_request_error", "cross-origin requests are refused");
@@ -564,6 +604,8 @@ void start(const Options& options) {
         s.engine            = engine::loadMock(options.mockTokenizer);
         s.engineRepository  = "localmind/mock";
         s.engineDescription = s.engine->description();
+        s.promptTokenizer   = std::make_shared<const Tokenizer>(s.engine->tokenizer());
+        s.promptWindow      = s.engine->contextWindow();
     }
     if (const auto saved = util::readFile(s.benchFile())) {
         try {
@@ -600,7 +642,12 @@ void stop() {
         services->sink           = nullptr;
         services->generationSink = nullptr;
     }
+    services->shuttingDown   = true;
     services->stopGeneration = true;
+    {   // the requests of the API in flight leave (their generations stop at the next token) before anything is destroyed
+        std::unique_lock lock(services->mutex);
+        services->httpIdle.wait(lock, [&] { return services->httpActive == 0; });
+    }
     {
         const std::scoped_lock engineLock(services->engineMutex);   // waits for a generation in progress
         services->engine.reset();
