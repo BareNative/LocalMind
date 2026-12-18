@@ -39,6 +39,7 @@ module;
 #include <sys/utsname.h>
 #include <unistd.h>
 #else
+#include <sys/stat.h>
 #include <sys/statvfs.h>
 #include <sys/utsname.h>
 #include <unistd.h>
@@ -310,6 +311,23 @@ namespace {
             else if (real.find("/ata") != std::string::npos) disk.transport = "sata";
             else disk.transport = "other";
             disks.push_back(std::move(disk));
+        }
+        // The volume of the hub cache (or of the closest folder that exists, for a cache not created yet) is where a download
+        // goes. A mount is matched by the device number of its files; a subvolume or bind mount that is not listed is not found,
+        // and the planner then looks for the roomiest volume, as it did before.
+        std::error_code ec;
+        fs::path        existing = util::hubCacheDirectory();
+        while (!existing.empty() && !fs::exists(existing, ec) && existing.has_parent_path() && existing != existing.parent_path()) existing = existing.parent_path();
+        struct stat cache {};
+        struct statvfs cacheSpace {};
+        if (!existing.empty() && stat(existing.c_str(), &cache) == 0 && statvfs(existing.c_str(), &cacheSpace) == 0) {
+            for (auto& disk : disks) {
+                struct stat mount {};
+                if (stat(disk.mountPoint.c_str(), &mount) != 0 || mount.st_dev != cache.st_dev) continue;
+                disk.holdsModelCache = true;
+                disk.freeBytes       = static_cast<std::uint64_t>(cacheSpace.f_bavail) * cacheSpace.f_frsize;
+                break;
+            }
         }
         return disks;
     }
@@ -855,7 +873,7 @@ Json toJson(const Inventory& inventory) {
     for (const auto& d : inventory.disks) {
         Json disk = Json::object();
         disk.set("mountPoint", d.mountPoint).set("device", d.device).set("model", d.model).set("transport", d.transport).set("fileSystem", d.fileSystem);
-        disk.set("rotational", d.rotational).set("totalBytes", d.totalBytes).set("freeBytes", d.freeBytes);
+        disk.set("rotational", d.rotational).set("totalBytes", d.totalBytes).set("freeBytes", d.freeBytes).set("holdsModelCache", d.holdsModelCache);
         disk.set("linkSpeedGTs", d.linkSpeedGTs).set("linkWidth", d.linkWidth).set("linkTheoreticalGBps", theoreticalGBps(d.linkSpeedGTs, d.linkWidth));
         disks.push(std::move(disk));
     }
