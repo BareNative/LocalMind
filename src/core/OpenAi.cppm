@@ -153,11 +153,14 @@ ChatRequest parseChatRequest(const Json& body) {
             awaited.erase(std::find(awaited.begin(), awaited.end(), message.toolCallId));
         }
         else {
-            awaited.clear();
+            // The results of a batch of calls come before anything else: the format carries no call id, so a result that is missing
+            // would be taken for the one of the call before it.
+            if (!awaited.empty()) throw Error(400, "invalid_request_error", "the tool call '" + awaited.front() + "' has no result: every call of an assistant message needs one before the next message", "messages");
             for (const auto& call : message.toolCalls) awaited.push_back(call.id);
         }
         request.messages.push_back(std::move(message));
     }
+    if (!awaited.empty()) throw Error(400, "invalid_request_error", "the tool call '" + awaited.front() + "' has no result: every call of an assistant message needs one", "messages");
     if (request.messages.back().role == "assistant") throw Error(400, "invalid_request_error", "the last message must come from the user or a tool", "messages");
     // The functions the model may call, in the shape its chat format writes them (as mistral-common does).
     Json tools = Json::array();

@@ -343,6 +343,10 @@ int main() {
                       refused((std::string(R"({"messages":[{"role":"user","content":"x"},)") + calls + R"(,{"role":"tool","tool_call_id":"a1","content":"r"},{"role":"tool","tool_call_id":"a1","content":"r"}]})").c_str()) == 400 &&
                       refused(R"({"messages":[{"role":"user","content":"x"},{"role":"tool","tool_call_id":"a1","content":"r"}]})") == 400,
                   "a result for a call that is not waiting for one is refused");
+            check(refused((std::string(R"({"messages":[{"role":"user","content":"x"},)") + calls + R"(,{"role":"tool","tool_call_id":"b2","content":"r"}]})").c_str()) == 400 &&
+                      refused((std::string(R"({"messages":[{"role":"user","content":"x"},)") + calls + R"(,{"role":"tool","tool_call_id":"a1","content":"r"},{"role":"user","content":"y"}]})").c_str()) == 400 &&
+                      refused((std::string(R"({"messages":[{"role":"user","content":"x"},)") + calls + R"(,{"role":"user","content":"y"}]})").c_str()) == 400,
+                  "a batch of calls with a result missing is refused, before the next message and at the end");
         }
     }
     {   // FP8 attention cache: every code round trips, and a stored row reads back as fakeQuantFp8 makes it
