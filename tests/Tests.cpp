@@ -10,6 +10,8 @@
 #include <vector>
 
 import lm.compute;
+import lm.engine;
+import lm.hub;
 import lm.hw;
 import lm.json;
 import lm.kernels;
@@ -293,6 +295,91 @@ int main() {
             }
         }
     }
+    {   // FP8 attention cache: every code round trips, and a stored row reads back as fakeQuantFp8 makes it
+        bool codesRoundTrip = true;
+        for (int code = 0; code < 256; ++code) {
+            if (code == 0x7F || code == 0xFF) continue;
+            const float v = lm::kernels::decodeE4M3(static_cast<std::uint8_t>(code));
+            codesRoundTrip = codesRoundTrip && lm::kernels::roundE4M3(v) == v && (v == 0.0F || lm::kernels::encodeE4M3(v) == code);
+        }
+        check(codesRoundTrip, "E4M3 codes decode and encode back");
+        check(lm::kernels::encodeE4M3(1.0F) == 0x38 && lm::kernels::encodeE4M3(-448.0F) == 0xFE && lm::kernels::decodeE4M3(0x01) == 1.0F / 512.0F, "E4M3 known codes");
+        std::mt19937                          random(7);
+        std::normal_distribution<float>       normal(0.0F, 3.0F);
+        for (const bool fp8 : {true, false}) {
+            lm::kernels::QuantizedRows rows(256, 128, fp8);
+            std::vector<std::vector<float>> original;
+            for (int r = 0; r < 20; ++r) {
+                std::vector<float> row(256);
+                for (auto& v : row) v = lm::kernels::roundBf16(normal(random) * (r % 3 == 0 ? 100.0F : r % 3 == 1 ? 1.0F : 0.001F));
+                if (r == 5) std::fill(row.begin(), row.begin() + 128, 0.0F);   // a block of zeros has no scale
+                original.push_back(row);
+                rows.push(row.data());
+            }
+            bool exact = rows.rows() == 20;
+            for (std::size_t r = 0; r < 20; ++r) {
+                std::vector<float> expected = original[r], actual(256);
+                if (fp8) lm::kernels::fakeQuantFp8(expected.data(), 256, 128);
+                rows.decode(r, actual.data());
+                exact = exact && expected == actual;
+            }
+            check(exact, fp8 ? "FP8 cache rows read back as fakeQuantFp8 makes them" : "BF16 cache rows read back unchanged");
+            check(rows.bytes() == 20 * rows.bytesPerRow() && rows.bytesPerRow() == (fp8 ? 258U : 512U), "cache row sizes");
+        }
+    }
+    {   // The sparse attention indexer beyond dsa.topk: size, causality, ranking, and agreement with a plain evaluation
+        constexpr std::size_t width = 128, heads = 4, topK = 64;
+        std::mt19937                    random(11);
+        std::normal_distribution<float> normal(0.0F, 1.0F);
+        std::vector<float>              query(heads * width), weights(heads);
+        for (auto& v : query) v = lm::kernels::roundE4M3(normal(random));
+        for (auto& v : weights) v = normal(random) * 0.1F;
+        lm::kernels::QuantizedRows keys(width, width, true);
+        const auto selectAfter = [&](std::size_t positions) {
+            while (keys.rows() < positions) {
+                std::vector<float> key(width);
+                for (auto& v : key) v = lm::kernels::roundBf16(normal(random));
+                keys.push(key.data());
+            }
+            return lm::kernels::indexerSelect(query.data(), weights.data(), heads, keys, topK);
+        };
+        const auto atMost = selectAfter(topK - 1);
+        check(atMost.size() == topK - 1 && atMost.front() == 0 && atMost.back() == topK - 2, "below topK every position is attended");
+        check(selectAfter(topK).size() == topK, "exactly topK positions are all attended");
+        bool sizeRight = true, causal = true, increasing = true, matchesPlain = true;
+        for (const std::size_t positions : {topK + 1, 3 * topK, 10 * topK + 7, std::size_t{5000}}) {
+            const auto selected = selectAfter(positions);
+            sizeRight           = sizeRight && selected.size() == topK;
+            causal              = causal && selected.back() < positions;
+            increasing          = increasing && std::adjacent_find(selected.begin(), selected.end(), std::greater_equal<>{}) == selected.end();
+            // The same ranking from dequantised keys in plain float arithmetic.
+            std::vector<std::pair<float, std::uint32_t>> ranked;
+            std::vector<float>                           key(width);
+            for (std::uint32_t j = 0; j < positions; ++j) {
+                keys.decode(j, key.data());
+                float score = 0;
+                for (std::size_t h = 0; h < heads; ++h) score += weights[h] * std::max(0.0F, lm::kernels::dot(query.data() + h * width, key.data(), width));
+                ranked.emplace_back(score, j);
+            }
+            std::sort(ranked.begin(), ranked.end(), [](const auto& l, const auto& r) { return l.first != r.first ? l.first > r.first : l.second < r.second; });
+            std::vector<std::uint32_t> expected;
+            for (std::size_t i = 0; i < topK; ++i) expected.push_back(ranked[i].second);
+            std::sort(expected.begin(), expected.end());
+            matchesPlain = matchesPlain && expected == selected;
+        }
+        check(sizeRight, "the indexer keeps topK positions");
+        check(causal && increasing, "the indexer selection is causal, distinct and increasing");
+        check(matchesPlain, "the indexer keeps the topK best scores");
+        // A key that matches the query best is always selected, wherever it sits.
+        lm::kernels::QuantizedRows planted(width, width, true);
+        std::vector<float>         flat(width, 0.0F), strong(width);
+        for (std::size_t i = 0; i < width; ++i) strong[i] = lm::kernels::roundBf16(query[i]);
+        std::vector<float> oneHead(weights.begin(), weights.begin() + 1);
+        oneHead[0] = 1.0F;
+        for (std::size_t j = 0; j < 1000; ++j) planted.push(j == 321 ? strong.data() : flat.data());
+        const auto found = lm::kernels::indexerSelect(query.data(), oneHead.data(), 1, planted, topK);
+        check(std::binary_search(found.begin(), found.end(), 321U), "the best key is selected");
+    }
     if (const char* path = std::getenv("LOCALMIND_TEST_TEKKEN")) {   // with a real tokeniser file: lossless round trips
         const lm::Tokenizer tokenizer(path);
         for (const char* text : {"Bonjour, qui es-tu ?", "Hello world!  Two  spaces\n\nNew para\r\n\tTab 1234567 12 345,67", "x = foo_bar(a[1], \"s\") // comment\n    return 3.14e-10;",
@@ -358,6 +445,49 @@ int main() {
             check(chats >= 10 && chatMismatches == 0, "chat requests tokenise as mistral-common does");
             std::printf("tokeniser reference (mistral-common %s): %zu texts, %zu mismatches; %zu chat requests, %zu mismatches\n", reference["mistral_common"].asString().c_str(), texts,
                         textMismatches, chats, chatMismatches);
+        }
+    }
+    // A long-context run with the real model (LOCALMIND_TEST_MODEL=<owner/name>; LOCALMIND_TEST_GPU=<Vulkan index>, default the CPU;
+    // LOCALMIND_TEST_CONTEXT=<tokens>, default 2600): the indexer path of the sparse attention layers, which a context of at most
+    // dsa.topk (2,048) tokens never takes. A fact is hidden near the end of a long text; the model must find it again.
+    if (const char* repository = std::getenv("LOCALMIND_TEST_MODEL")) {
+        const char*      gpu     = std::getenv("LOCALMIND_TEST_GPU");
+        const char*      context = std::getenv("LOCALMIND_TEST_CONTEXT");
+        const auto       target  = static_cast<std::size_t>(context ? std::atoi(context) : 2600);
+        lm::hub::Hub     hub(lm::util::env("LOCALMIND_MODELS"));
+        lm::model::ModelInfo info;
+        check(hub.findLocal(repository, info), "the model of the long-context run is on this machine");
+        if (info.complete) {
+            lm::engine::LoadOptions load;
+            load.gpu          = gpu ? std::atoi(gpu) : -1;
+            const auto engine = lm::engine::load(info, load);
+            std::string text;
+            for (int paragraph = 1; engine->tokenizer().encode(text).size() < target; ++paragraph) {
+                text += "Report " + std::to_string(paragraph) + ": the market of town " + std::to_string(paragraph * 7 % 101) + " opened at " + std::to_string(6 + paragraph % 4) +
+                        " o'clock and sold " + std::to_string(100 + paragraph * 13 % 89) + " baskets of apples.\n";
+                if (engine->tokenizer().encode(text).size() + 200 >= target && text.find("vault") == std::string::npos) text += "Note: the access code of the vault is TULIP-4917.\n";
+            }
+            text += "\nWhat is the access code of the vault? Answer with the code only.";
+            lm::engine::SamplingOptions sampling;
+            sampling.temperature     = 0;
+            sampling.maxTokens       = 400;
+            sampling.reasoningEffort = "low";
+            std::string answer;
+            const auto  stats = engine->generate({{"user", text}}, sampling, [&](const lm::engine::TokenEvent& event) {
+                if (!event.reasoning) answer += event.text;
+                return true;
+            });
+            std::printf("long context: %u prompt tokens, %u generated, answer: %s\n  attention cache %.1f MiB (%.0f bytes per token), %llu indexer selections, %llu faults\n", stats.promptTokens,
+                        stats.generatedTokens, answer.c_str(), static_cast<double>(stats.attentionCacheBytes) / (1 << 20),
+                        static_cast<double>(stats.attentionCacheBytes) / static_cast<double>(engine->position()), static_cast<unsigned long long>(stats.indexerRuns),
+                        static_cast<unsigned long long>(stats.selectionFaults));
+            check(stats.promptTokens > 2048, "the prompt is longer than dsa.topk");
+            check(stats.indexerRuns > 0, "the indexer ran");
+            check(stats.selectionFaults == 0, "every indexer selection is topK distinct cached positions");
+            // 8 sparse layers x (keys + values: 2 x 258 bytes, indexer key: 129 bytes) per token, against 20 kB as 32-bit floats.
+            check(stats.attentionCacheBytes > 0 && stats.attentionCacheBytes < 6000 * engine->position(), "the attention cache is stored in FP8");
+            check(answer.find("4917") != std::string::npos, "the answer found the fact again");
+            check(stats.generatedTokens > 0 && answer.size() < 400, "the generation stayed on topic");
         }
     }
     if (failures == 0) std::puts("all tests passed");
