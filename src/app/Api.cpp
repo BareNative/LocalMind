@@ -50,6 +50,7 @@ namespace {
         std::string                   benchStage;
         double                        benchFraction = -1;   // < 0: no probe running
         std::function<void(const std::string&)> sink, generationSink;
+        trace::History                history;   // the last requests, in memory only (docs/adr/0008)
 
         // Engine: one model, one generation at a time.
         std::mutex                      engineMutex;        // held while loading or generating
@@ -172,10 +173,21 @@ namespace {
         return all;
     }
 
+    std::string repositoryName(Services& s) {
+        const std::scoped_lock lock(s.mutex);
+        return s.engineRepository;
+    }
+
+    /// Keeps the request in the history: a request that has a name (the panels follow it by that name) and has reached the model.
+    void remember(Services& s, const trace::Recorder& recorder, const engine::Stats& stats) {
+        if (recorder.requestId().empty() || (recorder.generatedTokens() == 0 && stats.stopReason.empty())) return;
+        s.history.add(recorder.record(stats, false), recorder.record(stats, true));
+    }
+
     /// Runs one generation on the loaded model, one at a time, and hands `sink` the events with whole characters only
     /// (a token may end in the middle of a UTF-8 character; control tokens arrive with an empty text). `sink` returns
     /// false to stop. Throws when no model is loaded.
-    engine::Stats generate(Services& s, const std::vector<ChatMessage>& messages, const engine::SamplingOptions& request, const std::function<bool(const engine::TokenEvent&, const Tokenizer&)>& sink, const std::string& expectedModel = {}, const std::function<void()>& start = {}, const std::string& traceId = {}) {
+    engine::Stats generate(Services& s, const std::vector<ChatMessage>& messages, const engine::SamplingOptions& request, const std::function<bool(const engine::TokenEvent&, const Tokenizer&)>& sink, const std::string& expectedModel = {}, const std::function<void()>& start = {}, const std::string& traceId = {}, const std::string& source = {}) {
         // The stop of the interface and the departure of a client of the API both interrupt a generation, even while it reads its prompt.
         engine::SamplingOptions sampling = request;
         sampling.cancelled               = [&s, outer = request.cancelled] { return s.stopGeneration.load() || s.shuttingDown.load() || (outer && outer()); };
@@ -217,6 +229,7 @@ namespace {
             events = s.generationSink;
         }
         trace::Recorder recorder(traceId, sampling.maxTokens);
+        recorder.describe(source, repositoryName(s), messages, sampling);
         const auto      publish = [&](const std::vector<Json>& list) {
             if (events && !traceId.empty())
                 for (const auto& e : list) events(e.dump());
@@ -226,6 +239,7 @@ namespace {
         engine::Stats stats;
         try {
             stats = s.engine->generate(messages, sampling, [&](const engine::TokenEvent& event) {
+                recorder.observe(s.engine->stats());
                 publish(recorder.feed(event, s.engine->tokenizer()));
                 pending += event.text;
                 std::size_t whole = pending.size();
@@ -251,11 +265,13 @@ namespace {
         }
         catch (...) {
             publish(recorder.finish(engine::Stats{}));
+            remember(s, recorder, engine::Stats{});
             const std::scoped_lock lock(s.mutex);
             s.generating = false;
             throw;
         }
         publish(recorder.finish(stats));
+        remember(s, recorder, stats);
         const std::scoped_lock lock(s.mutex);
         s.generating = false;
         s.liveStats  = stats;
@@ -355,6 +371,16 @@ namespace {
             s.promptWindow = 0;
             return Json::object().set("unloaded", true);
         }
+        if (method == "history") {   // {includeText}: the last requests, oldest first
+            return Json::object().set("records", s.history.list(arguments["includeText"].asBool(false)));
+        }
+        if (method == "exportHistory") {   // {includeText}: the same, as JSON lines, to save
+            return Json::object().set("jsonl", s.history.jsonl(arguments["includeText"].asBool(false))).set("count", s.history.size());
+        }
+        if (method == "clearHistory") {
+            s.history.clear();
+            return Json::object().set("cleared", true);
+        }
         if (method == "stop") {
             s.stopGeneration = true;
             return Json::object().set("stopping", true);
@@ -377,7 +403,7 @@ namespace {
             if (requestId.empty()) requestId = openai::newCompletionId();   // the panels and the history follow a request by its name
             const auto stats     = generate(s, messages, sampling, [&](const engine::TokenEvent& event, const Tokenizer&) {
                 return true;
-            }, {}, {}, requestId);
+            }, {}, {}, requestId, "interface");
             Json result = engine::toJson(stats);
             result.set("requestId", requestId);
             if (sink) sink(Json(result).set("type", "done").dump());
@@ -558,7 +584,7 @@ namespace {
                     gone = !write(openai::serverSentEvent(openai::chunk(id, created, model, delta, {})));
                 }
                 return !gone;   // the client left: stop the generation
-            }, model, start, id);
+            }, model, start, id, "api");
         }
         catch (const std::exception& e) {
             if (!started) throw;   // nothing has left yet: the error has its status

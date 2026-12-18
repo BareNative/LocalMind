@@ -10,6 +10,10 @@
 import { fr, fr0, h } from "/dom.js";
 
 const panels = [];
+let service = async () => { throw new Error("services not connected"); };
+
+/** Gives the panels the way to call the services (app.js owns the bridge). */
+export function connect(call) { service = call; }
 
 /** Registers a panel: `build()` returns its body, `onEvent(event)` updates it. */
 export function definePanel(panel) {
@@ -106,4 +110,151 @@ function paintReasoning() {
         if (stick) e.text.scrollTop = e.text.scrollHeight;
     }
     e.text.dataset.empty = reasoning.text ? "" : "Le raisonnement du modèle apparaîtra ici, séparé de la réponse.";
+}
+
+// --- Engine: timeline, prompt reuse, expert cache, history -------------------------------------------------------------
+
+const phaseNames = ["prompt", "reasoning", "tools", "answer"];
+const engineView = {
+    live: null,        // the request being followed: { requestId, source, segments, samples, prompt, done }
+    records: [],       // the history, oldest first
+    selected: null,    // requestId of a record chosen in the history; null: the request being followed
+    includeText: false,
+    elements: null,
+};
+
+const SVG = "http://www.w3.org/2000/svg";
+const svg = (tag, attributes = {}, ...children) => {
+    const element = document.createElementNS(SVG, tag);
+    for (const [key, value] of Object.entries(attributes)) element.setAttribute(key, value);
+    element.append(...children);
+    return element;
+};
+
+definePanel({
+    id: "engine",
+    title: "Moteur",
+    build() {
+        const e = engineView.elements = {
+            title: h("p", { class: "name" }, "Aucune requête"),
+            bar: h("div", { class: "timeline", role: "img", "aria-label": "Chronologie de la requête" }),
+            phases: h("ul", { class: "phase-list" }),
+            promptBar: h("div", { class: "bar" }, h("i", { class: "reused" }), h("i", { class: "recomputed" })),
+            promptText: h("p", { class: "dim" }, ""),
+            cache: h("div", { class: "cache-chart" }),
+            cacheText: h("p", { class: "dim" }, ""),
+            list: h("ul", { class: "history", "aria-label": "Historique des requêtes" }),
+            text: h("input", { type: "checkbox", id: "history-text", onchange: event => { engineView.includeText = event.target.checked; } }),
+        };
+        const exportButton = h("button", { type: "button", onclick: exportHistory }, "Exporter en JSONL");
+        const clearButton = h("button", { type: "button", onclick: async () => { await service("clearHistory"); engineView.records = []; engineView.selected = null; paintEngine(); } }, "Effacer");
+        const box = h("div", { class: "panel-body" },
+            e.title, e.bar, e.phases,
+            h("h4", {}, "Prompt"), e.promptBar, e.promptText,
+            h("h4", {}, "Cache d'experts"), e.cache, e.cacheText,
+            h("h4", {}, "Historique"),
+            h("div", { class: "history-actions" }, exportButton, clearButton,
+                h("label", { class: "dim", for: "history-text", title: "Les conversations sont des données personnelles : elles ne quittent la mémoire que si vous le demandez" }, e.text, " avec les conversations")),
+            e.list);
+        refreshHistory();
+        paintEngine();
+        return box;
+    },
+    onEvent(event) {
+        if (event.requestId == null) return;
+        const view = engineView;
+        if (!view.live || view.live.requestId !== event.requestId) {
+            if (event.type === "done") return;
+            view.live = { requestId: event.requestId, segments: [], samples: [], prompt: null, done: false };
+            view.selected = null;
+        }
+        const live = view.live;
+        if (event.type === "phase") {
+            const last = live.segments.at(-1);
+            if (last) last.end = event.t;
+            if (event.phase === "done") live.done = true;
+            else live.segments.push({ phase: event.phase, start: event.t, end: event.t, tokens: 0 });
+        } else if (event.type === "stats") {
+            const last = live.segments.at(-1);
+            if (last && !live.done) last.end = event.t;
+            live.prompt = { tokens: event.promptTokens, reused: event.reusedTokens };
+            live.samples.push({ t: event.t, hits: event.expertHits, misses: event.expertMisses });
+            const per = { reasoning: event.reasoningTokens, answer: event.answerTokens, tools: event.toolTokens };
+            for (const segment of live.segments) if (segment.phase in per) segment.tokens = per[segment.phase];
+        }
+        paintEngine();
+        if (event.type === "done") refreshHistory();
+    },
+});
+
+async function refreshHistory() {
+    try {
+        engineView.records = (await service("history")).records;
+        paintEngine();
+    } catch (error) { console.error(error); }
+}
+
+async function exportHistory() {
+    const { jsonl, count } = await service("exportHistory", { includeText: engineView.includeText });
+    if (!count) { alert("L'historique est vide."); return; }
+    const link = h("a", { href: URL.createObjectURL(new Blob([jsonl], { type: "application/x-ndjson" })), download: `localmind-requetes-${new Date().toISOString().slice(0, 19).replaceAll(":", "-")}.jsonl` });
+    document.body.append(link);
+    link.click();
+    link.remove();
+    setTimeout(() => URL.revokeObjectURL(link.href), 10_000);
+}
+
+/** The request the panel draws: the one chosen in the history, else the one being followed, else the last of the history. */
+function shown() {
+    const view = engineView;
+    if (view.selected) {
+        const record = view.records.find(r => r.requestId === view.selected);
+        if (record) return { requestId: record.requestId, source: record.source, segments: record.timeline, samples: record.samples.map(s => ({ t: s.t, hits: s.expertHits, misses: s.expertMisses })),
+            prompt: { tokens: record.prompt.tokens, reused: record.prompt.reused }, done: true, record };
+    }
+    if (view.live) return view.live;
+    const last = view.records.at(-1);
+    return last ? { requestId: last.requestId, source: last.source, segments: last.timeline, samples: last.samples.map(s => ({ t: s.t, hits: s.expertHits, misses: s.expertMisses })),
+        prompt: { tokens: last.prompt.tokens, reused: last.prompt.reused }, done: true, record: last } : null;
+}
+
+const phaseTitles = { prompt: "Prompt", reasoning: "Raisonnement", tools: "Outils", answer: "Réponse" };
+
+function paintEngine() {
+    const e = engineView.elements;
+    if (!e) return;
+    const request = shown();
+    e.title.textContent = request ? `${request.source === "api" ? "API" : "Conversation"} · ${request.requestId}${request.done ? "" : " · en cours"}` : "Aucune requête";
+    const total = Math.max(1e-9, ...(request?.segments.map(s => s.end) ?? [0]));
+    e.bar.replaceChildren(...(request?.segments ?? []).map(segment => h("span", { class: `seg ${segment.phase}`, style: `flex: ${Math.max(0.5, (segment.end - segment.start) / total * 100)} 1 0`, title: `${phaseTitles[segment.phase]} : ${seconds(segment.end - segment.start)}` }, phaseTitles[segment.phase])));
+    e.phases.replaceChildren(...(request?.segments ?? []).map(segment => h("li", {}, h("b", { class: `sw ${segment.phase}` }), `${phaseTitles[segment.phase]} ${seconds(segment.end - segment.start)}`, segment.phase === "prompt" ? "" : ` · ${fr0.format(segment.tokens)} tokens`)));
+    const prompt = request?.prompt;
+    const reusedShare = prompt?.tokens ? prompt.reused / prompt.tokens : 0;
+    e.promptBar.children[0].style.width = `${reusedShare * 100}%`;
+    e.promptBar.children[1].style.width = `${prompt?.tokens ? (1 - reusedShare) * 100 : 0}%`;
+    e.promptText.textContent = prompt?.tokens ? `${fr0.format(prompt.tokens)} tokens : ${fr0.format(prompt.reused)} réutilisés, ${fr0.format(prompt.tokens - Math.min(prompt.tokens, prompt.reused))} recalculés` : "–";
+    paintCache(request);
+    e.list.replaceChildren(...[...engineView.records].reverse().map(record => {
+        const rate = record.result.tokensPerSecond;
+        return h("li", {}, h("button", { type: "button", class: record.requestId === request?.requestId ? "current" : "", "aria-pressed": record.requestId === request?.requestId, onclick: () => { engineView.selected = record.requestId; paintEngine(); } },
+            `${record.source === "api" ? "API" : "Conv."} · ${fr0.format(record.result.generatedTokens)} tokens · ${seconds(record.durationSeconds)}${rate ? ` · ${fr.format(rate)} tokens/s` : ""}${record.result.stopReason === "length" ? " · limite" : record.result.stopReason === "cancelled" ? " · interrompu" : ""}`));
+    }));
+    if (!engineView.records.length) e.list.replaceChildren(h("li", { class: "dim" }, "Aucune requête enregistrée."));
+}
+
+function paintCache(request) {
+    const e = engineView.elements;
+    const samples = request?.samples ?? [];
+    const last = samples.at(-1);
+    const reads = last ? last.hits + last.misses : 0;
+    if (!reads) {
+        e.cache.replaceChildren();
+        e.cacheText.textContent = request ? "Pas de lecture d'experts en VRAM pour cette requête (moteur sur processeur, ou modèle simulé)." : "–";
+        return;
+    }
+    const width = 300, height = 60, end = Math.max(1e-9, last.t);
+    const points = samples.filter(s => s.hits + s.misses > 0).map(s => `${(s.t / end * width).toFixed(1)},${(height - 2 - s.hits / (s.hits + s.misses) * (height - 4)).toFixed(1)}`).join(" ");
+    e.cache.replaceChildren(svg("svg", { viewBox: `0 0 ${width} ${height}`, preserveAspectRatio: "none", role: "img", "aria-label": `Part des experts servis par le cache en VRAM au cours de la requête : ${fr0.format(last.hits / reads * 100)} % à la fin` },
+        svg("line", { x1: 0, x2: width, y1: 2, y2: 2, class: "grid" }), svg("line", { x1: 0, x2: width, y1: height - 2, y2: height - 2, class: "grid" }), svg("polyline", { points, class: "line" })));
+    e.cacheText.textContent = `${fr0.format(last.hits / reads * 100)} % des lectures d'experts servies par le cache (${fr0.format(last.hits)} sur ${fr0.format(reads)}), cumul au fil de la requête.`;
 }
