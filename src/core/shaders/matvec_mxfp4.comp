@@ -1,5 +1,6 @@
 // LocalMind - y = W x for a packed MXFP4 matrix of an expert: two E2M1 codes per byte (low nibble first), one E8M0
-// scale per 32 weights. Inputs and outputs are regions of the scratch buffer. One invocation per output row.
+// scale per 32 weights. Inputs and outputs are regions of the scratch buffer. A workgroup computes 64 rows one after
+// the other, its invocations sharing the columns, so that it reads the weights in order (see matvec_bf16.comp).
 // mode 1 applies the activation of the experts to the result: BF16 rounding, relu(c * tanh(x / c))^2, BF16 rounding.
 #version 450
 layout(local_size_x = 64) in;
@@ -24,27 +25,38 @@ float roundBf16(float value) {
     return uintBitsToFloat(bits & 0xFFFF0000u);
 }
 
+shared float partial[64 * 64];   // [row][invocation]: 16 KiB, what every Vulkan device provides
+
 void main() {
-    const uint row = gl_GlobalInvocationID.x;
-    if (row >= p.rows) return;
-    const uint codeBase = p.codeOffset + row * p.groups * 4u;
-    float total = 0.0;
-    for (uint g = 0u; g < p.groups; ++g) {
-        const uint scaleIndex = row * p.groups + g;
-        const uint exponent   = (w[p.scaleOffset + (scaleIndex >> 2)] >> (8u * (scaleIndex & 3u))) & 0xFFu;
-        const uint xBase      = p.inputOffset + g * 32u;
+    const uint me       = gl_LocalInvocationID.x;
+    const uint firstRow = gl_WorkGroupID.x * 64u;
+    const uint rows     = min(64u, p.rows - firstRow);
+    const uint words    = p.groups * 4u;   // eight codes each
+    const uint share    = (words + 63u) / 64u;
+    const uint begin = min(words, me * share), end = min(words, begin + share);
+    for (uint r = 0u; r < rows; ++r) {
+        const uint codeBase  = p.codeOffset + (firstRow + r) * words;
+        const uint scaleBase = (firstRow + r) * p.groups;
         float sum = 0.0;
-        for (uint k = 0u; k < 4u; ++k) {
-            const uint word = w[codeBase + g * 4u + k];
-            const uint xi   = xBase + k * 8u;
-            sum += E2M1[word & 15u] * s[xi] + E2M1[(word >> 4) & 15u] * s[xi + 1u] + E2M1[(word >> 8) & 15u] * s[xi + 2u] + E2M1[(word >> 12) & 15u] * s[xi + 3u] +
-                   E2M1[(word >> 16) & 15u] * s[xi + 4u] + E2M1[(word >> 20) & 15u] * s[xi + 5u] + E2M1[(word >> 24) & 15u] * s[xi + 6u] + E2M1[(word >> 28) & 15u] * s[xi + 7u];
+        for (uint i = begin; i < end; ++i) {
+            const uint scaleIndex = scaleBase + (i >> 2);
+            const uint exponent   = (w[p.scaleOffset + (scaleIndex >> 2)] >> (8u * (scaleIndex & 3u))) & 0xFFu;
+            if (exponent == 0u) continue;
+            const uint word = w[codeBase + i];
+            const uint xi   = p.inputOffset + i * 8u;
+            const float eight = E2M1[word & 15u] * s[xi] + E2M1[(word >> 4) & 15u] * s[xi + 1u] + E2M1[(word >> 8) & 15u] * s[xi + 2u] + E2M1[(word >> 12) & 15u] * s[xi + 3u] +
+                                E2M1[(word >> 16) & 15u] * s[xi + 4u] + E2M1[(word >> 20) & 15u] * s[xi + 5u] + E2M1[(word >> 24) & 15u] * s[xi + 6u] + E2M1[(word >> 28) & 15u] * s[xi + 7u];
+            sum += eight * uintBitsToFloat(exponent << 23);
         }
-        total += exponent == 0u ? 0.0 : sum * uintBitsToFloat(exponent << 23);
+        partial[r * 64u + me] = sum;
     }
+    barrier();
+    if (me >= rows) return;
+    float total = 0.0;
+    for (uint i = 0u; i < 64u; ++i) total += partial[me * 64u + i];
     if (p.mode == 1u) {
         const float clamped = max(0.0, p.clampScale * tanh(roundBf16(total) / p.clampScale));
         total = roundBf16(clamped * clamped);
     }
-    s[p.outputOffset + row] = total;
+    s[p.outputOffset + firstRow + me] = total;
 }
