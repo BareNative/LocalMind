@@ -151,7 +151,7 @@ namespace {
         // Sparse attention (wq, wk, wv, wo shared with the fields above)
         Matrix               indexQuery, indexKey, indexHeadWeights;
         const std::uint16_t *indexKeyNormGain = nullptr, *indexKeyNormBias = nullptr, *indexQueryNormGain = nullptr, *indexQueryNormBias = nullptr;
-        std::vector<float>   keys, values, indexKeys;   // one row per position
+        kernels::QuantizedRows keys, values, indexKeys;   // one row per position, FP8 with the scales of the model's cache
 
         Connection           ffn;
         const std::uint16_t* ffnNorm = nullptr;
@@ -168,7 +168,7 @@ namespace {
         // GDP
         std::size_t heads = 0, keyDim = 0, valueDim = 0, updates = 0, convWidth = 0;
         // Sparse attention
-        std::size_t queryHeads = 0, headDim = 0, topK = 0, indexHeads = 0, indexDim = 0;
+        std::size_t queryHeads = 0, headDim = 0, topK = 0, indexHeads = 0, indexDim = 0, maxPositions = 0;
         // Mixture of experts
         std::size_t experts = 0, expertsPerToken = 0, latent = 0, expertHidden = 0;
         float       routedScale = 1, clampScale = 16, normEpsilon = 1e-5F, indexEpsilon = 1e-6F, maxForget = 0.1F;
@@ -351,6 +351,7 @@ namespace {
         g.indexHeads         = static_cast<std::size_t>(p["dsa"]["n_heads"].asInt());
         g.indexDim           = static_cast<std::size_t>(p["dsa"]["head_dim"].asInt());
         g.indexEpsilon       = static_cast<float>(p["dsa"]["norm_eps"].asNumber(1e-6));
+        g.maxPositions       = static_cast<std::size_t>(p["max_position_embeddings"].asInt(1048576));
         g.experts            = static_cast<std::size_t>(p["moe"]["num_experts"].asInt());
         g.expertsPerToken    = static_cast<std::size_t>(p["moe"]["num_experts_per_tok"].asInt());
         g.latent             = static_cast<std::size_t>(p["moe"]["expert_latent_dim"].asInt());
@@ -401,6 +402,10 @@ namespace {
                 b.indexQueryNormGain = vector16(attention + ".indexer.q_input_norm.weight", g.dim);
                 b.indexQueryNormBias = vector16(attention + ".indexer.q_input_norm.bias", g.dim);
                 if (b.wq.rows != g.queryHeads * g.headDim || b.wk.rows != g.headDim) throw std::runtime_error("unexpected sparse attention shapes in " + layer);
+                // The cache holds FP8 with one scale per half vector for keys and values, one per key for the indexer.
+                b.keys      = kernels::QuantizedRows(g.headDim, g.headDim / 2, quantize);
+                b.values    = kernels::QuantizedRows(g.headDim, g.headDim / 2, quantize);
+                b.indexKeys = kernels::QuantizedRows(g.indexDim, g.indexDim, quantize);
             }
             if (i + 1 < pattern.size() && (pattern[i + 1] == '-' || pattern[i + 1] == 'E')) {
                 // Megatron naming: a dense feed-forward is a sublayer of its own, a mixture of experts is stored
@@ -652,12 +657,9 @@ namespace {
                   {&b.indexKey, x, indexed.data()}, {&b.indexHeadWeights, x, indexed.data() + g.indexDim}});   // the indexer reads the unquantised input
         for (auto* v : {&query, &key, &value, &indexed})
             for (auto& e : *v) e = roundBf16(e);
-        if (quantize) {   // the attention cache is FP8 with one scale per half vector; the current token is read back from it
-            kernels::fakeQuantFp8(key.data(), d, 128);
-            kernels::fakeQuantFp8(value.data(), d, 128);
-        }
-        b.keys.insert(b.keys.end(), key.begin(), key.end());
-        b.values.insert(b.values.end(), value.begin(), value.end());
+        // The attention cache is FP8 with one scale per half vector; the current token is read back from it like the others.
+        b.keys.push(key.data());
+        b.values.push(value.data());
 
         // Indexer key of this position: LayerNorm of its projection, stored in FP8 with one scale.
         {
@@ -669,11 +671,10 @@ namespace {
             std::vector<float> normedKey(g.indexDim);
             for (std::size_t i = 0; i < g.indexDim; ++i)
                 normedKey[i] = roundBf16((indexed[i] - static_cast<float>(mean)) * inverse * bf16ToFloat(b.indexKeyNormGain[i]) + bf16ToFloat(b.indexKeyNormBias[i]));
-            if (quantize) kernels::fakeQuantFp8(normedKey.data(), g.indexDim, g.indexDim);
-            b.indexKeys.insert(b.indexKeys.end(), normedKey.begin(), normedKey.end());
+            b.indexKeys.push(normedKey.data());
         }
 
-        const std::size_t          positions = b.keys.size() / d;
+        const std::size_t          positions = b.keys.rows();
         std::vector<std::uint32_t> selected;
         if (positions > g.topK) {
             // Query side of the indexer: its own LayerNorm, an FP8 projection to indexHeads x indexDim, one scale per head.
@@ -688,26 +689,23 @@ namespace {
             linear(b.indexQuery, queryInput.data(), indexQuery.data());
             if (quantize) kernels::fakeQuantFp8(indexQuery.data(), indexQuery.size(), g.indexDim);
             const float        headScale = 1.0F / std::sqrt(static_cast<float>(g.indexDim)) / std::sqrt(static_cast<float>(g.indexHeads));
-            std::vector<float> scores(positions);
-            kernels::parallelFor(positions, 2048, [&](std::size_t begin, std::size_t end) {
-                for (std::size_t j = begin; j < end; ++j) {
-                    float score = 0;
-                    for (std::size_t h = 0; h < g.indexHeads; ++h)
-                        score += indexed[g.indexDim + h] * headScale * std::max(0.0F, kernels::dot(indexQuery.data() + h * g.indexDim, b.indexKeys.data() + j * g.indexDim, g.indexDim));
-                    scores[j] = score;
-                }
-            });
-            selected.resize(positions);
-            std::iota(selected.begin(), selected.end(), 0U);
-            std::nth_element(selected.begin(), selected.begin() + static_cast<std::ptrdiff_t>(g.topK), selected.end(),
-                             [&](std::uint32_t l, std::uint32_t r) { return scores[l] != scores[r] ? scores[l] > scores[r] : l < r; });
-            selected.resize(g.topK);
-            std::sort(selected.begin(), selected.end());
+            std::vector<float> headWeights(g.indexHeads);
+            for (std::size_t h = 0; h < g.indexHeads; ++h) headWeights[h] = indexed[g.indexDim + h] * headScale;
+            selected = kernels::indexerSelect(indexQuery.data(), headWeights.data(), g.indexHeads, b.indexKeys, g.topK);
+            // The selection must be topK distinct cached positions, in increasing order.
+            ++counters.indexerRuns;
+            if (selected.size() != g.topK || selected.back() >= positions || std::adjacent_find(selected.begin(), selected.end(), std::greater_equal<>{}) != selected.end())
+                ++counters.selectionFaults;
         }
         else {
             selected.resize(positions);
             std::iota(selected.begin(), selected.end(), 0U);
         }
+
+        // The selected keys and values, decoded once for the sixteen query heads.
+        std::vector<float> keyRows(selected.size() * d), valueRows(selected.size() * d);
+        b.keys.gather(selected.data(), selected.size(), keyRows.data());
+        b.values.gather(selected.data(), selected.size(), valueRows.data());
 
         std::vector<float> attended(queryDim);
         const float        scale = 1.0F / std::sqrt(static_cast<float>(d));
@@ -717,7 +715,7 @@ namespace {
                 const float* q       = query.data() + h * d;
                 float        maximum = -INFINITY;
                 for (std::size_t n = 0; n < selected.size(); ++n) {
-                    weight[n] = kernels::dot(q, b.keys.data() + static_cast<std::size_t>(selected[n]) * d, d) * scale;
+                    weight[n] = kernels::dot(q, keyRows.data() + n * d, d) * scale;
                     maximum   = std::max(maximum, weight[n]);
                 }
                 double total = 0;
@@ -729,7 +727,7 @@ namespace {
                 std::fill(o, o + d, 0.0F);
                 for (std::size_t n = 0; n < selected.size(); ++n) {
                     const float  p = roundBf16(weight[n]);
-                    const float* v = b.values.data() + static_cast<std::size_t>(selected[n]) * d;
+                    const float* v = valueRows.data() + n * d;
                     if (p != 0.0F)
                         for (std::size_t i = 0; i < d; ++i) o[i] += p * v[i];
                 }
@@ -848,6 +846,7 @@ namespace {
 
     const std::vector<float>* NemoChonk::forward(std::int32_t token, bool wantLogits) {
         if (token < 0 || static_cast<std::size_t>(token) >= g.vocabulary) throw std::runtime_error("token id out of range");
+        if (tokensSeen >= g.maxPositions) throw std::runtime_error("the context window of " + std::to_string(g.maxPositions) + " tokens is full");
         replacementsLeft         = 24;   // experts that may replace cached ones while this token is computed
         const std::uint16_t* row = embedding + static_cast<std::size_t>(token) * g.dim;
         for (std::size_t s = 0; s < streams; ++s)
@@ -891,6 +890,9 @@ namespace {
             }
         }
         ++tokensSeen;
+        counters.attentionCacheBytes = 0;
+        for (const auto& b : blocks)
+            if (!b.linearAttention) counters.attentionCacheBytes += b.keys.bytes() + b.values.bytes() + b.indexKeys.bytes();
         if (!wantLogits) return nullptr;
         const Timer timer(counters.headSeconds);
         readNorm(readout, finalNorm, normed.data());
@@ -996,6 +998,9 @@ Json toJson(const Stats& s) {
         .set("expertUploadBytes", s.expertUploadBytes)
         .set("cacheSlots", s.cacheSlots)
         .set("cacheUsed", s.cacheUsed)
+        .set("attentionCacheBytes", s.attentionCacheBytes)
+        .set("indexerRuns", s.indexerRuns)
+        .set("selectionFaults", s.selectionFaults)
         .set("stopReason", s.stopReason);
 }
 

@@ -49,6 +49,13 @@ cmake --build build
 ctest --test-dir build
 ```
 
+Deux contrôles s'ajoutent quand leur variable d'environnement est donnée :
+
+- `LOCALMIND_TEST_TEKKEN=<tekken.json>` : le tokenizer est comparé jeton à jeton aux ids de `mistral-common` (la CI le fait) ;
+- `LOCALMIND_TEST_MODEL=<owner/name>` : une course longue avec le vrai modèle (par défaut 2 600 tokens, donc au-delà de
+  `dsa.topk`, où l'indexeur de l'attention sparse intervient) ; `LOCALMIND_TEST_GPU=<index Vulkan>` (sinon le CPU) et
+  `LOCALMIND_TEST_CONTEXT=<tokens>` la règlent ; elle vérifie la sélection de l'indexeur, le cache en FP8 et la réponse.
+
 WebFront est pris dans `../WebFront` s'il existe, sinon téléchargé. cppmcache est utilisé comme lanceur de
 compilateur s'il est trouvé (`-DLOCALMIND_CPPMCACHE=<chemin>` pour le désigner, `OFF` pour s'en passer).
 

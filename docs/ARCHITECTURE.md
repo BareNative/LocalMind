@@ -86,6 +86,15 @@ trois flux, GDP (mémoire associative par tête, trois écritures par token), at
 avec indexeur, MoE latent, et l'émulation du FP8 de l'entraînement (activations par blocs de 32, cache d'attention,
 indexeur). Les matrices accompagnées d'échelles sont arrondies en FP8 au chargement. Il traite un token à la fois.
 
+Le cache des couches d'attention sparse est stocké en FP8 comme pendant l'entraînement : un octet par valeur et un octet
+d'échelle (puissance de 2) par demi-vecteur de clé ou de valeur et par clé d'indexeur, soit 645 octets par token et par
+couche (5 Gio pour les huit couches à 1 M tokens, contre 20 Gio en flottants 32 bits). Relu, une ligne vaut exactement
+ce que `fakeQuantFp8` en fait ; sans l'émulation de l'entraînement (`--full-precision`) le cache est en BF16. Jusqu'à
+`dsa.topk` (2 048) tokens l'indexeur n'intervient pas : chaque position est lue. Au-delà il note toutes les clés
+(somme sur ses 4 têtes de ReLU du produit requête-clé) et retient les 2 048 meilleures, des positions déjà écrites
+seulement, donc causales ; les tests le vérifient (`indexerSelect`, sélection de taille `topk`, croissante, sans doublon)
+et la course longue (`LOCALMIND_TEST_MODEL`, voir plus bas) compte les sélections non conformes (`selectionFaults`).
+
 **Sur le CPU seul**, tout se calcule avec les noyaux AVX2 de `lm.kernels` ; les fichiers de poids sont projetés en
 mémoire, le cache disque du système tenant lieu de niveau RAM. C'est la référence à laquelle le moteur GPU est comparé
 (tests unitaires des produits et des experts, sorties identiques en génération gloutonne pour le tronc).

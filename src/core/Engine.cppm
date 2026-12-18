@@ -45,6 +45,9 @@ struct Stats {
     std::uint64_t expertHits = 0, expertMisses = 0;   // reads served by the cache / computed by the CPU
     std::uint64_t expertUploads = 0, expertUploadBytes = 0;   // experts copied to the device since reset()
     std::uint32_t cacheSlots = 0, cacheUsed = 0;
+    // Sparse attention: bytes of the attention cache (FP8 keys, values and indexer keys), selections made by the indexer
+    // (only when the context is longer than dsa.topk), and those that were not topK distinct cached positions.
+    std::uint64_t attentionCacheBytes = 0, indexerRuns = 0, selectionFaults = 0;
     std::string   stopReason;               // eos, length, cancelled
 };
 

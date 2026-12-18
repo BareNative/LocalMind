@@ -10,6 +10,7 @@ module;
 #include <cstring>
 #include <functional>
 #include <mutex>
+#include <numeric>
 #include <thread>
 #include <vector>
 #if defined(__AVX2__) && defined(__FMA__)
@@ -86,6 +87,47 @@ void rmsNorm(const float* in, const std::uint16_t* gain, std::size_t count, floa
 
 /// relu(scale * tanh(x / scale))^2, rounded to BF16: the activation of every feed-forward of Mistral 5.
 void clampedRelu2(float* x, std::size_t count, float scale);
+
+/// The FP8 E4M3 code of a value (sign, four exponent bits with bias 7, three mantissa bits), rounded to nearest.
+std::uint8_t encodeE4M3(float value);
+/// The value of an E4M3 code; 0x7F and 0xFF (NaN) are never produced here and decode to 0.
+float decodeE4M3(std::uint8_t code);
+
+/// Rows of a cache that grows by one row per token: stored as FP8 E4M3 with one power-of-two scale per `block` values
+/// (one byte per value plus one byte of scale per block), or as BF16 when the model runs without the FP8 emulation.
+/// Reading a row back gives exactly what fakeQuantFp8() makes of it, which is what the model was trained against.
+class QuantizedRows {
+public:
+    QuantizedRows() = default;
+    /// `width` values per row; `block` values share a scale (FP8 only; `width` must be a multiple of it).
+    QuantizedRows(std::size_t width, std::size_t block, bool fp8) : rowWidth(width), blockSize(block), isFp8(fp8) {}
+
+    std::size_t   rows() const { return rowWidth == 0 ? 0 : count; }
+    std::size_t   width() const { return rowWidth; }
+    bool          fp8() const { return isFp8; }
+    std::uint64_t bytes() const { return codes.size() + scales.size() + halves.size() * 2; }
+    /// Bytes one more row takes.
+    std::uint64_t bytesPerRow() const { return isFp8 ? rowWidth + rowWidth / blockSize : rowWidth * 2; }
+    void          clear();
+    /// Appends a row. In BF16 mode the values must already be on the BF16 grid.
+    void push(const float* row);
+    /// Writes row `j` as floats.
+    void decode(std::size_t j, float* out) const;
+    /// Writes the rows listed in `which`, one after the other.
+    void gather(const std::uint32_t* which, std::size_t number, float* out) const;
+
+private:
+    std::size_t                rowWidth = 0, blockSize = 1, count = 0;
+    bool                       isFp8 = true;
+    std::vector<std::uint8_t>  codes, scales;   // FP8: `width` codes and `width / block` scale exponents per row
+    std::vector<std::uint16_t> halves;          // BF16
+};
+
+/// The lightning indexer of the sparse attention layers: the score of every cached key for one query is
+/// sum over heads of weights[h] * max(0, query[h] . key), and the `topK` best positions are kept (ties go to the
+/// earlier position), returned in increasing order. Only cached positions are scored, so the selection is causal by
+/// construction; with at most `topK` keys it is all of them. `queries`: heads x width, `weights`: one per head.
+std::vector<std::uint32_t> indexerSelect(const float* queries, const float* weights, std::size_t heads, const QuantizedRows& keys, std::size_t topK);
 
 inline float sigmoid(float x) {
     return 1.0F / (1.0F + std::exp(-x));
@@ -344,6 +386,106 @@ void clampedRelu2(float* x, std::size_t count, float scale) {
         const float clamped = std::max(0.0F, scale * std::tanh(x[i] * inverse));
         x[i]                = roundBf16(clamped * clamped);
     }
+}
+
+std::uint8_t encodeE4M3(float value) {
+    const float         rounded = roundE4M3(value);
+    const std::uint8_t  sign    = std::signbit(rounded) ? 0x80 : 0;
+    const float         m       = std::fabs(rounded);
+    if (m == 0.0F) return sign;
+    if (m < 0.015625F) return static_cast<std::uint8_t>(sign | static_cast<int>(std::lrint(m * 512.0F)));   // subnormal: m = mantissa / 512 (8 is 2^-6, the first normal)
+    int         exponent = 0;
+    const float fraction = std::frexp(m, &exponent);   // m = fraction * 2^exponent, fraction in [0.5, 1)
+    const int   mantissa = static_cast<int>(std::lrint((fraction * 2.0F - 1.0F) * 8.0F));
+    return static_cast<std::uint8_t>(sign | ((exponent + 6) << 3) | mantissa);
+}
+
+namespace detail {
+    struct E4M3Table {
+        float value[256];
+        E4M3Table() {
+            for (int code = 0; code < 256; ++code) {
+                const int exponent = (code >> 3) & 15, mantissa = code & 7;
+                float     v;
+                if (exponent == 15 && mantissa == 7) v = 0.0F;
+                else if (exponent == 0) v = static_cast<float>(mantissa) * (1.0F / 512.0F);
+                else v = std::ldexp(1.0F + static_cast<float>(mantissa) / 8.0F, exponent - 7);
+                value[code] = code & 0x80 ? -v : v;
+            }
+        }
+    };
+    const E4M3Table& e4m3Table() {
+        static const E4M3Table table;
+        return table;
+    }
+}   // namespace detail
+
+float decodeE4M3(std::uint8_t code) {
+    return e4m3Table().value[code];
+}
+
+void QuantizedRows::clear() {
+    count = 0;
+    codes.clear();
+    scales.clear();
+    halves.clear();
+}
+
+void QuantizedRows::push(const float* row) {
+    if (!isFp8) {
+        for (std::size_t i = 0; i < rowWidth; ++i) halves.push_back(static_cast<std::uint16_t>(std::bit_cast<std::uint32_t>(row[i]) >> 16));
+        ++count;
+        return;
+    }
+    for (std::size_t start = 0; start < rowWidth; start += blockSize) {
+        float amax = 0;
+        for (std::size_t i = start; i < start + blockSize; ++i) amax = std::max(amax, std::fabs(row[i]));
+        const float scale   = pow2Scale(amax);
+        const float inverse = scale == 0.0F ? 0.0F : 1.0F / scale;
+        for (std::size_t i = start; i < start + blockSize; ++i) codes.push_back(scale == 0.0F ? 0 : encodeE4M3(row[i] * inverse));
+        scales.push_back(static_cast<std::uint8_t>(std::bit_cast<std::uint32_t>(scale) >> 23));   // a power of two: its exponent field says it all
+    }
+    ++count;
+}
+
+void QuantizedRows::decode(std::size_t j, float* out) const {
+    if (!isFp8) {
+        for (std::size_t i = 0; i < rowWidth; ++i) out[i] = bf16ToFloat(halves[j * rowWidth + i]);
+        return;
+    }
+    const auto&         table  = e4m3Table().value;
+    const std::size_t   blocks = rowWidth / blockSize;
+    const std::uint8_t* code   = codes.data() + j * rowWidth;
+    for (std::size_t b = 0; b < blocks; ++b) {
+        const float scale = std::bit_cast<float>(static_cast<std::uint32_t>(scales[j * blocks + b]) << 23);
+        for (std::size_t i = b * blockSize; i < (b + 1) * blockSize; ++i) out[i] = table[code[i]] * scale;
+    }
+}
+
+void QuantizedRows::gather(const std::uint32_t* which, std::size_t number, float* out) const {
+    for (std::size_t n = 0; n < number; ++n) decode(which[n], out + n * rowWidth);
+}
+
+std::vector<std::uint32_t> indexerSelect(const float* queries, const float* weights, std::size_t heads, const QuantizedRows& keys, std::size_t topK) {
+    const std::size_t          positions = keys.rows(), width = keys.width();
+    std::vector<std::uint32_t> selected(positions);
+    std::iota(selected.begin(), selected.end(), 0U);
+    if (positions <= topK) return selected;
+    std::vector<float> scores(positions);
+    parallelFor(positions, 2048, [&](std::size_t begin, std::size_t end) {
+        std::vector<float> key(width);
+        for (std::size_t j = begin; j < end; ++j) {
+            keys.decode(j, key.data());
+            float score = 0;
+            for (std::size_t h = 0; h < heads; ++h) score += weights[h] * std::max(0.0F, dot(queries + h * width, key.data(), width));
+            scores[j] = score;
+        }
+    });
+    std::nth_element(selected.begin(), selected.begin() + static_cast<std::ptrdiff_t>(topK), selected.end(),
+                     [&](std::uint32_t l, std::uint32_t r) { return scores[l] != scores[r] ? scores[l] > scores[r] : l < r; });
+    selected.resize(topK);
+    std::sort(selected.begin(), selected.end());
+    return selected;
 }
 
 }   // namespace lm::kernels
