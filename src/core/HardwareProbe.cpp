@@ -420,7 +420,11 @@ namespace {
         for (auto& disk : probeGenericDisks()) {
             const auto known = std::find_if(disks.begin(), disks.end(), [&](const Disk& other) { return sameRoot(other.mountPoint, disk.mountPoint); });
             if (known == disks.end()) disks.push_back(std::move(disk));
-            else if (disk.holdsModelCache) known->holdsModelCache = true;
+            else if (disk.holdsModelCache) {   // measured on the path of the cache itself: right even for a junction or a mounted folder
+                known->holdsModelCache = true;
+                known->totalBytes      = disk.totalBytes;
+                known->freeBytes       = disk.freeBytes;
+            }
         }
         return disks;
     }
