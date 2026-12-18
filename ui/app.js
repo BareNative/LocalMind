@@ -10,6 +10,7 @@
 
 import { $, fr, fr0, css, h } from "/dom.js";
 import { connect, mountPanels, offeredTools, publish } from "/panels.js";
+import { createMachineView, loadIcons } from "/machine.js";
 
 const GiB = 2 ** 30;
 const gio = bytes => `${fr.format(bytes / GiB)} Gio`;
@@ -49,128 +50,22 @@ globalThis.lmui = {
     },
 };
 
-// --- Sparklines ----------------------------------------------------------------------------------------------------
-
-const histories = new Map();
-function pushHistory(key, value, limit = 150) {
-    let values = histories.get(key);
-    if (!values) histories.set(key, values = []);
-    values.push(value);
-    if (values.length > limit) values.shift();
-    return values;
-}
-
-function spark(canvas, series, { max = null, colors = [css("--ram")], unit = "" } = {}) {
-    if (!canvas) return;
-    const ratio = devicePixelRatio || 1, width = canvas.clientWidth, height = canvas.clientHeight;
-    if (canvas.width !== width * ratio) { canvas.width = width * ratio; canvas.height = height * ratio; }
-    const context = canvas.getContext("2d");
-    context.setTransform(ratio, 0, 0, ratio, 0, 0);
-    context.clearRect(0, 0, width, height);
-    const top = max ?? Math.max(1e-9, ...series.flat()) * 1.15;
-    context.strokeStyle = css("--line");
-    context.lineWidth = 1;
-    for (const y of [0.5, height / 2, height - 0.5]) { context.beginPath(); context.moveTo(0, y); context.lineTo(width, y); context.stroke(); }
-    series.forEach((values, index) => {
-        if (values.length < 2) return;
-        const step = width / 149, start = width - (values.length - 1) * step;
-        context.beginPath();
-        values.forEach((value, i) => {
-            const x = start + i * step, y = height - 2 - Math.min(1, value / top) * (height - 4);
-            if (i === 0) context.moveTo(x, y); else context.lineTo(x, y);
-        });
-        context.strokeStyle = colors[index % colors.length];
-        context.lineWidth = 1.8;
-        context.stroke();
-        context.lineTo(width, height); context.lineTo(start, height); context.closePath();
-        context.globalAlpha = 0.12; context.fillStyle = colors[index % colors.length]; context.fill(); context.globalAlpha = 1;
-    });
-    if (max == null && unit) {
-        context.fillStyle = css("--dim"); context.font = "11px system-ui"; context.textAlign = "right";
-        context.fillText(`max ${unit(top / 1.15)}`, width - 4, 12);
-    }
-}
-
 // --- Machine -------------------------------------------------------------------------------------------------------
 
 let hardware = null;
-const pcieGeneration = gts => gts >= 60 ? 6 : gts >= 30 ? 5 : gts >= 15 ? 4 : gts >= 7 ? 3 : gts >= 4 ? 2 : 1;
-const linkText = (gts, width) => gts > 0 && width > 0 ? `PCIe ${pcieGeneration(gts)}.0 x${width}` : null;
+const machineView = createMachineView($("machine-view"));
 
 function renderHardware() {
     const { inventory } = hardware;
     $("version").textContent = `v${hardware.version}`;
     $("host").textContent = `${inventory.hostName} · ${inventory.os}${inventory.kernel ? " · " + inventory.kernel : ""}`;
-    $("cpu-name").textContent = inventory.cpu.name;
-    $("cpu-features").replaceChildren(
-        h("span", { class: "chip hot" }, `${inventory.cpu.physicalCores} cœurs / ${inventory.cpu.logicalCores} threads`),
-        inventory.cpu.l3CacheBytes ? h("span", { class: "chip" }, `L3 ${fr0.format(inventory.cpu.l3CacheBytes / 2 ** 20)} Mio`) : null,
-        ...inventory.cpu.features.map(feature => h("span", { class: "chip" }, feature)));
-    $("ram-name").textContent = `${gio(inventory.memory.totalBytes)}${inventory.memory.unified ? " · mémoire unifiée CPU/GPU" : ""}`;
-
-    $("gpu-cards").replaceChildren(...inventory.gpus.map((gpu, index) => h("article", { class: "card" },
-        h("header", {}, h("h3", {}, gpu.kind === "integrated" ? "GPU intégré" : "GPU"), h("span", { class: "value", id: `gpu-busy-${index}` }, "–")),
-        h("p", { class: "name", title: gpu.name }, gpu.name),
-        h("div", { class: "bar vram", id: `gpu-bar-${index}` }, h("i", { class: "used" })),
-        h("div", { class: "legend" }, h("span", { id: `gpu-mem-${index}` }, "VRAM")),
-        h("canvas", { class: "spark", id: `gpu-spark-${index}`, height: 56 }),
-        h("div", { class: "stats" },
-            h("div", { class: "stat" }, h("b", { id: `gpu-temp-${index}` }, "–"), h("span", {}, "température")),
-            h("div", { class: "stat" }, h("b", { id: `gpu-power-${index}` }, "–"), h("span", {}, "puissance")),
-            h("div", { class: "stat" }, h("b", {}, linkText(gpu.linkMaxSpeedGTs, gpu.linkWidth) ?? "–"), h("span", {}, gpu.linkTheoreticalGBps ? `lien, ${fr.format(gpu.linkTheoreticalGBps)} Go/s max` : "lien"))),
-        h("div", { class: "chips" },
-            h("span", { class: "chip" }, gpu.driver || "pilote inconnu"),
-            gpu.apiVersion ? h("span", { class: "chip" }, `Vulkan ${gpu.apiVersion}`) : h("span", { class: "chip" }, "sans Vulkan"),
-            gpu.fp16 ? h("span", { class: "chip" }, "fp16") : null, gpu.int8 ? h("span", { class: "chip" }, "int8") : null))));
-
-    $("disk-cards").replaceChildren(...inventory.disks.map((disk, index) => h("article", { class: "card" },
-        h("header", {}, h("h3", {}, `Stockage · ${disk.transport}`), h("span", { class: "value", id: `disk-rate-${index}` }, "–")),
-        h("p", { class: "name", title: disk.model }, `${disk.mountPoint} — ${disk.model || disk.device}`),
-        h("div", { class: "bar ssd" }, h("i", { class: "used", style: `width:${100 * (1 - disk.freeBytes / disk.totalBytes)}%` })),
-        h("div", { class: "legend" }, h("span", {}, `${gio(disk.freeBytes)} libres sur ${gio(disk.totalBytes)}`),
-            linkText(disk.linkSpeedGTs, disk.linkWidth) ? h("span", {}, `${linkText(disk.linkSpeedGTs, disk.linkWidth)} · ${fr.format(disk.linkTheoreticalGBps)} Go/s max`) : null,
-            disk.rotational ? h("span", { class: "error" }, "disque rotatif") : null),
-        h("canvas", { class: "spark", id: `disk-spark-${index}`, height: 56 }))));
-    renderPipeline();
+    machineView.setHardware(hardware);
 }
 
-let lastSample = null;
 function onTelemetry(document_) {
     const sample = document_.sample;
-    lastSample = sample;
     $("link").textContent = "en direct"; $("link").className = "pill ok";
-    $("cpu-load").textContent = `${fr0.format(sample.cpuPercent)} %${sample.cpuTemperatureC > 0 ? ` · ${fr0.format(sample.cpuTemperatureC)} °C` : ""}`;
-    spark($("cpu-spark"), [pushHistory("cpu", sample.cpuPercent)], { max: 100 });
-    const cores = $("cpu-cores");
-    if (cores.childElementCount !== sample.corePercent.length) cores.replaceChildren(...sample.corePercent.map(() => h("i")));
-    sample.corePercent.forEach((percent, i) => { cores.children[i].style.height = `${Math.max(6, percent)}%`; });
-
-    if (hardware) {
-        const total = hardware.inventory.memory.totalBytes;
-        $("ram-used").textContent = `${fr.format(sample.memoryUsedBytes / GiB)} / ${fr0.format(total / GiB)} Gio`;
-        const bar = $("ram-bar");
-        bar.children[0].style.width = `${100 * sample.memoryUsedBytes / total}%`;
-        bar.children[1].style.width = `${100 * Math.min(sample.memoryCachedBytes, total - sample.memoryUsedBytes) / total}%`;
-        spark($("ram-spark"), [pushHistory("ram", sample.memoryUsedBytes)], { max: total });
-        sample.gpus.forEach((gpu, index) => {
-            if (!$(`gpu-busy-${index}`)) return;
-            $(`gpu-busy-${index}`).textContent = gpu.busyPercent >= 0 ? `${fr0.format(gpu.busyPercent)} %` : "–";
-            const totalVram = gpu.vramTotalBytes || 1;
-            $(`gpu-bar-${index}`).children[0].style.width = `${100 * gpu.vramUsedBytes / totalVram}%`;
-            $(`gpu-mem-${index}`).textContent = `VRAM ${fr.format(gpu.vramUsedBytes / GiB)} / ${fr.format(totalVram / GiB)} Gio` + (gpu.sharedUsedBytes > 2 ** 28 ? ` · partagée ${fr.format(gpu.sharedUsedBytes / GiB)} Gio` : "");
-            $(`gpu-temp-${index}`).textContent = gpu.temperatureC >= 0 ? `${fr0.format(gpu.temperatureC)} °C` : "–";
-            $(`gpu-power-${index}`).textContent = gpu.powerWatts >= 0 ? `${fr0.format(gpu.powerWatts)} W` : "–";
-            spark($(`gpu-spark-${index}`), [pushHistory(`gpu${index}`, Math.max(0, gpu.busyPercent)), pushHistory(`vram${index}`, 100 * gpu.vramUsedBytes / totalVram)],
-                { max: 100, colors: [css("--vram"), css("--dim")] });
-        });
-        hardware.inventory.disks.forEach((disk, index) => {
-            const live = sample.disks.find(d => d.device === disk.device);
-            if (!live || !$(`disk-rate-${index}`)) return;
-            $(`disk-rate-${index}`).textContent = `↓ ${rate(live.readBytesPerSecond)}`;
-            spark($(`disk-spark-${index}`), [pushHistory(`dr${index}`, live.readBytesPerSecond), pushHistory(`dw${index}`, live.writeBytesPerSecond)],
-                { colors: [css("--ssd"), css("--dim")], unit: rate });
-        });
-    }
+    machineView.setSample(sample);
 
     const progress = $("bench-progress");
     if (document_.bench) {
@@ -189,69 +84,13 @@ const benchStages = {
     "disk: parallel expert-sized reads": "SSD : lectures parallèles de la taille d'un expert",
 };
 
-// --- Pipeline diagram ----------------------------------------------------------------------------------------------
-
-function svg(tag, attributes = {}, ...children) {
-    const element = document.createElementNS("http://www.w3.org/2000/svg", tag);
-    for (const [key, value] of Object.entries(attributes)) element.setAttribute(key, value);
-    for (const child of children) element.append(child?.nodeType ? child : document.createTextNode(String(child)));
-    return element;
-}
-
-function wrap(text, width) {
-    const lines = [""];
-    for (const word of text.split(" ")) {
-        if ((lines.at(-1) + " " + word).trim().length > width) lines.push(word);
-        else lines[lines.length - 1] = (lines.at(-1) + " " + word).trim();
-    }
-    return lines.slice(0, 2);
-}
-
-function renderPipeline() {
-    const root = $("pipeline");
-    if (!hardware) return;
-    const { inventory, benchmarks, machine } = hardware;
-    const disk = benchmarks.disk, memory = benchmarks.memory, gpu = benchmarks.gpu;
-    const mainGpu = inventory.gpus.find(g => g.name === machine.gpuName);
-    const boxes = [
-        { x: 20, color: css("--ssd"), title: "SSD", line: inventory.disks.map(d => d.model || d.device).filter(Boolean)[0] ?? "stockage",
-          sub: disk?.path ? "mesuré sur les fichiers de modèles" : "non mesuré" },
-        { x: 400, color: css("--ram"), title: "RAM", line: `${gio(inventory.memory.totalBytes)}`,
-          sub: memory?.copyGBpsAllThreads ? `copie ${fr.format(memory.copyGBpsAllThreads)} Go/s sur ${memory.threads} cœurs, ${fr.format(memory.copyGBps1Thread)} sur un seul` : "non mesuré" },
-        { x: 780, color: css("--vram"), title: machine.unified ? "GPU (mémoire unifiée)" : "VRAM", line: mainGpu ? mainGpu.name.replace(/\s*\(.*\)/, "") : "aucun GPU",
-          sub: mainGpu ? `${gio(machine.unified ? inventory.memory.totalBytes : mainGpu.vramTotalBytes)}` : "" },
-    ];
-    const arrows = [
-        { from: 220, to: 400, value: disk?.parallelGBps || 0, color: css("--ssd"),
-          note: disk?.sequentialGBps ? `séquentiel ${fr.format(disk.sequentialGBps)} Go/s${disk.direct ? "" : " (cache disque non contourné)"}` : "lecture directe" },
-        { from: 600, to: 780, value: machine.unified ? 0 : (gpu?.uploadGBps || 0), color: css("--vram"),
-          note: machine.unified ? "pas de copie : mémoire partagée" : mainGpu?.linkTheoreticalGBps ? `${linkText(mainGpu.linkMaxSpeedGTs, mainGpu.linkWidth)} · ${fr.format(mainGpu.linkTheoreticalGBps)} Go/s max` : "" },
-    ];
-    root.replaceChildren(
-        ...boxes.map(box => svg("g", {},
-            svg("rect", { x: box.x, y: 40, width: 200, height: 110, rx: 12, fill: css("--panel2"), stroke: box.color, "stroke-width": 2 }),
-            svg("text", { x: box.x + 16, y: 70, "font-weight": 650 }, box.title),
-            svg("text", { x: box.x + 16, y: 96 }, box.line.length > 25 ? box.line.slice(0, 24) + "…" : box.line),
-            ...wrap(box.sub, 33).map((line, i) => svg("text", { x: box.x + 16, y: 120 + 16 * i, class: "small" }, line)))),
-        ...arrows.map(arrow => {
-            const mid = (arrow.from + arrow.to) / 2, width = arrow.value ? Math.min(14, 3 + Math.log2(1 + arrow.value) * 2) : 2;
-            return svg("g", {},
-                svg("line", { x1: arrow.from + 4, y1: 95, x2: arrow.to - 12, y2: 95, stroke: arrow.color, "stroke-width": width, class: arrow.value ? "flow" : "", opacity: arrow.value ? 1 : 0.35 }),
-                svg("path", { d: `M${arrow.to - 14},85 L${arrow.to - 2},95 L${arrow.to - 14},105 Z`, fill: arrow.color, opacity: arrow.value ? 1 : 0.35 }),
-                svg("text", { x: mid, y: 72, "text-anchor": "middle", class: "rate" }, arrow.value ? `${fr.format(arrow.value)} Go/s` : "—"),
-                svg("text", { x: mid, y: 128, "text-anchor": "middle", class: "small" }, arrow.note));
-        }),
-        svg("text", { x: 500, y: 178, "text-anchor": "middle", class: "small" },
-            machine.measured ? "Débits mesurés sur cette machine." : "Certains débits ne sont pas encore mesurés : les plans de placement utilisent des valeurs prudentes."));
-}
-
 $("bench").addEventListener("click", async () => {
     $("bench").disabled = true;
     try {
         const result = await call("bench");
         hardware.benchmarks = result.benchmarks;
         hardware.machine = result.machine;
-        renderPipeline();
+        machineView.setHardware(hardware);
         if (selected) select(selected);
         refreshLocal();
     } catch (error) { alert(`Mesure impossible : ${error.message}`); }
@@ -532,12 +371,12 @@ webFront.reconnect = true;
 webFront.onConnectionChange?.(() => {
     if (webFront.connection !== "connected") { $("link").textContent = "déconnecté"; $("link").className = "pill bad"; }
 });
-addEventListener("resize", () => lastSample && renderPipeline());
 connect(call);
 mountPanels($("panel-grid"));
 
 try {
     await webFront.ready;
+    await loadIcons();
     hardware = await call("hardware");
     renderHardware();
     refreshLocal();

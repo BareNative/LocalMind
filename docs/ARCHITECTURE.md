@@ -27,6 +27,8 @@ src/app/
   Api.hpp / Api.cpp    façade : la seule unité qui importe les modules et que du code à en-têtes peut appeler
   Main.cpp             WebFront : fenêtre native ou serveur seul ; ligne de commande
 ui/                  interface (HTML, CSS, JavaScript sans dépendance), embarquée dans l'exécutable
+  machine.js, icons.svg  vue illustrée de la machine : composants, bus, chiffres en direct (les illustrations servent aussi aux panneaux)
+  panels.js              panneaux de suivi d'une requête (raisonnement, moteur, outils), détachables dans leur fenêtre
 tests/               tests unitaires
 tools/gen_unicode.py génère la table des catégories Unicode du tokenizer
 ```
