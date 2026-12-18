@@ -156,7 +156,7 @@ namespace {
     /// Runs one generation on the loaded model, one at a time, and hands `sink` the events with whole characters only
     /// (a token may end in the middle of a UTF-8 character; control tokens arrive with an empty text). `sink` returns
     /// false to stop. Throws when no model is loaded.
-    engine::Stats generate(Services& s, const std::vector<ChatMessage>& messages, const engine::SamplingOptions& request, const std::function<bool(const engine::TokenEvent&, const Tokenizer&)>& sink) {
+    engine::Stats generate(Services& s, const std::vector<ChatMessage>& messages, const engine::SamplingOptions& request, const std::function<bool(const engine::TokenEvent&, const Tokenizer&)>& sink, const std::string& expectedModel = {}) {
         // The stop of the interface and the departure of a client of the API both interrupt a generation, even while it reads its prompt.
         engine::SamplingOptions sampling = request;
         sampling.cancelled               = [&s, outer = request.cancelled] { return s.stopGeneration.load() || (outer && outer()); };
@@ -171,6 +171,11 @@ namespace {
             std::this_thread::sleep_for(std::chrono::milliseconds(50));
         }
         if (!s.engine) throw std::runtime_error("no model is loaded");
+        // A request that waited for its turn may find another model loaded: it is not answered by it.
+        if (!expectedModel.empty()) {
+            const std::scoped_lock lock(s.mutex);
+            if (s.engineRepository != expectedModel) throw std::runtime_error("the model '" + expectedModel + "' was unloaded while the request waited");
+        }
         {
             const std::scoped_lock lock(s.mutex);
             s.generating          = true;
@@ -473,7 +478,7 @@ namespace {
                     gone = !write(openai::serverSentEvent(openai::chunk(id, created, model, delta, {})));
                 }
                 return !gone;   // the client left: stop the generation
-            });
+            }, model);
         }
         catch (const std::exception& e) {   // the status line is gone: the error travels in the body
             if (chat.stream) {
