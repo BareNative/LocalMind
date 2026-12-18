@@ -65,6 +65,7 @@ struct Disk {
     std::string   transport;   // nvme, sata, usb
     std::string   fileSystem;
     bool          rotational = false;
+    bool          holdsModelCache = false;   // the volume of the hub cache: where a download goes
     std::uint64_t totalBytes = 0;
     std::uint64_t freeBytes  = 0;
     double        linkSpeedGTs = 0;   // NVMe: negotiated PCIe link

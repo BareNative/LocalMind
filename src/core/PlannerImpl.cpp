@@ -93,7 +93,10 @@ Machine describe(const hw::Inventory& inventory, const hw::Sample& now, const Js
     if (m.ramGBps <= 0) m.ramGBps = 30.0;
     if (m.hasGpu && (m.unified || integrated)) m.gpuGBps = m.ramGBps * 1.5;   // a carve-out sits in the same memory chips
     m.ssdGBps = std::max(diskBench["parallelGBps"].asNumber(), diskBench["sequentialGBps"].asNumber());
-    for (const auto& d : inventory.disks) m.ssdFreeBytes = std::max(m.ssdFreeBytes, d.freeBytes);
+    // A download goes to the volume of the hub cache; when the inventory does not say which it is, the roomiest volume.
+    const auto cacheDisk = std::find_if(inventory.disks.begin(), inventory.disks.end(), [](const hw::Disk& d) { return d.holdsModelCache; });
+    if (cacheDisk != inventory.disks.end()) m.ssdFreeBytes = std::max<std::uint64_t>(cacheDisk->freeBytes, 1);   // a full volume is known: zero would mean unknown
+    else for (const auto& d : inventory.disks) m.ssdFreeBytes = std::max(m.ssdFreeBytes, d.freeBytes);
     if (m.ssdGBps <= 0) {
         m.ssdGBps = 1.5;
         for (const auto& d : inventory.disks)

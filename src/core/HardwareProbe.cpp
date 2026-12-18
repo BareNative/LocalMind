@@ -3,6 +3,7 @@
 module;
 #include <algorithm>
 #include <array>
+#include <cctype>
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
@@ -30,6 +31,7 @@ module;
 #if defined(_WIN32)
 #include <windows.h>
 #include <psapi.h>
+#include <winioctl.h>
 #elif defined(__APPLE__)
 #include <mach/mach.h>
 #include <sys/mount.h>
@@ -37,6 +39,7 @@ module;
 #include <sys/utsname.h>
 #include <unistd.h>
 #else
+#include <sys/stat.h>
 #include <sys/statvfs.h>
 #include <sys/utsname.h>
 #include <unistd.h>
@@ -309,6 +312,23 @@ namespace {
             else disk.transport = "other";
             disks.push_back(std::move(disk));
         }
+        // The volume of the hub cache (or of the closest folder that exists, for a cache not created yet) is where a download
+        // goes. A mount is matched by the device number of its files; a subvolume or bind mount that is not listed is not found,
+        // and the planner then looks for the roomiest volume, as it did before.
+        std::error_code ec;
+        fs::path        existing = util::hubCacheDirectory();
+        while (!existing.empty() && !fs::exists(existing, ec) && existing.has_parent_path() && existing != existing.parent_path()) existing = existing.parent_path();
+        struct stat cache {};
+        struct statvfs cacheSpace {};
+        if (!existing.empty() && stat(existing.c_str(), &cache) == 0 && statvfs(existing.c_str(), &cacheSpace) == 0) {
+            for (auto& disk : disks) {
+                struct stat mount {};
+                if (stat(disk.mountPoint.c_str(), &mount) != 0 || mount.st_dev != cache.st_dev) continue;
+                disk.holdsModelCache = true;
+                disk.freeBytes       = static_cast<std::uint64_t>(cacheSpace.f_bavail) * cacheSpace.f_frsize;
+                break;
+            }
+        }
         return disks;
     }
 #endif   // __linux__
@@ -334,7 +354,8 @@ namespace {
     [[maybe_unused]] std::vector<Disk> probeGenericDisks() {
         std::vector<Disk>     disks;
         std::set<std::string> seen;
-        for (const auto& candidate : {util::hubCacheDirectory(), util::homeDirectory()}) {
+        const auto cacheDirectory = util::hubCacheDirectory();
+        for (const auto& candidate : {cacheDirectory, util::homeDirectory()}) {
             std::error_code ec;
             fs::path        existing = candidate;
             while (!existing.empty() && !fs::exists(existing, ec) && existing.has_parent_path() && existing != existing.parent_path())
@@ -348,10 +369,84 @@ namespace {
             disk.totalBytes = space.capacity;
             disk.freeBytes  = space.available;
             disk.transport  = "unknown";
+            disk.holdsModelCache = candidate == cacheDirectory;
             disks.push_back(std::move(disk));
         }
         return disks;
     }
+
+#if defined(_WIN32)
+    /// Every fixed volume with a drive letter, with the bus, the model and the seek penalty of the disk under it.
+    std::vector<Disk> probeWindowsDisks() {
+        std::vector<Disk> disks;
+        char              letters[512]{};
+        const DWORD       length = GetLogicalDriveStringsA(sizeof letters - 1, letters);
+        if (length == 0 || length >= sizeof letters) return probeGenericDisks();
+        for (const char* root = letters; *root != '\0'; root += std::strlen(root) + 1) {
+            if (GetDriveTypeA(root) != DRIVE_FIXED) continue;
+            ULARGE_INTEGER available{}, total{};
+            if (!GetDiskFreeSpaceExA(root, &available, &total, nullptr)) continue;
+            Disk disk;
+            disk.mountPoint = root;
+            disk.totalBytes = total.QuadPart;
+            disk.freeBytes  = available.QuadPart;
+            disk.transport  = "unknown";
+            char fileSystem[MAX_PATH + 1]{};
+            if (GetVolumeInformationA(root, nullptr, 0, nullptr, nullptr, nullptr, fileSystem, sizeof fileSystem)) disk.fileSystem = fileSystem;
+            // The volume answers the storage queries of the disk it lies on; no access right is needed to ask.
+            const std::string volume = std::string("\\\\.\\") + root[0] + ":";
+            const HANDLE      handle = CreateFileA(volume.c_str(), 0, FILE_SHARE_READ | FILE_SHARE_WRITE, nullptr, OPEN_EXISTING, 0, nullptr);
+            if (handle != INVALID_HANDLE_VALUE) {
+                DWORD                 returned = 0;
+                STORAGE_DEVICE_NUMBER number{};
+                if (DeviceIoControl(handle, IOCTL_STORAGE_GET_DEVICE_NUMBER, nullptr, 0, &number, sizeof number, &returned, nullptr))
+                    disk.device = "PhysicalDrive" + std::to_string(number.DeviceNumber);
+                STORAGE_PROPERTY_QUERY query{};
+                query.PropertyId = StorageDeviceProperty;
+                query.QueryType  = PropertyStandardQuery;
+                std::vector<char> buffer(1024);
+                if (DeviceIoControl(handle, IOCTL_STORAGE_QUERY_PROPERTY, &query, sizeof query, buffer.data(), static_cast<DWORD>(buffer.size()), &returned, nullptr) &&
+                    returned >= sizeof(STORAGE_DEVICE_DESCRIPTOR)) {
+                    const auto* descriptor = reinterpret_cast<const STORAGE_DEVICE_DESCRIPTOR*>(buffer.data());
+                    switch (descriptor->BusType) {
+                        case BusTypeNvme: disk.transport = "nvme"; break;
+                        case BusTypeSata:
+                        case BusTypeAta: disk.transport = "sata"; break;
+                        case BusTypeUsb: disk.transport = "usb"; break;
+                        case BusTypeSas:
+                        case BusTypeScsi: disk.transport = "scsi"; break;
+                        case BusTypeSd:
+                        case BusTypeMmc: disk.transport = "sd"; break;
+                        default: break;
+                    }
+                    if (descriptor->ProductIdOffset != 0 && descriptor->ProductIdOffset < returned)
+                        disk.model = util::trim(std::string(buffer.data() + descriptor->ProductIdOffset, strnlen(buffer.data() + descriptor->ProductIdOffset, returned - descriptor->ProductIdOffset)));
+                }
+                query.PropertyId = StorageDeviceSeekPenaltyProperty;
+                DEVICE_SEEK_PENALTY_DESCRIPTOR seek{};
+                if (DeviceIoControl(handle, IOCTL_STORAGE_QUERY_PROPERTY, &query, sizeof query, &seek, sizeof seek, &returned, nullptr) && returned >= sizeof seek)
+                    disk.rotational = seek.IncursSeekPenalty != FALSE;
+                CloseHandle(handle);
+            }
+            disks.push_back(std::move(disk));
+        }
+        // The folders of the hub cache and of the home may be on a network or removable drive: the volumes the generic probe finds
+        // for them stay, whatever the fixed drives are.
+        const auto sameRoot = [](const std::string& a, const std::string& b) {
+            return a.size() == b.size() && std::equal(a.begin(), a.end(), b.begin(), [](char x, char y) { return std::tolower(static_cast<unsigned char>(x)) == std::tolower(static_cast<unsigned char>(y)); });
+        };
+        for (auto& disk : probeGenericDisks()) {
+            const auto known = std::find_if(disks.begin(), disks.end(), [&](const Disk& other) { return sameRoot(other.mountPoint, disk.mountPoint); });
+            if (known == disks.end()) disks.push_back(std::move(disk));
+            else if (disk.holdsModelCache) {   // measured on the path of the cache itself: right even for a junction or a mounted folder
+                known->holdsModelCache = true;
+                known->totalBytes      = disk.totalBytes;
+                known->freeBytes       = disk.freeBytes;
+            }
+        }
+        return disks;
+    }
+#endif
 
     /// Merges the adapters seen by Vulkan (names, memory heaps, features) into the ones found by the system probe.
     void mergeVulkan(std::vector<Gpu>& gpus) {
@@ -424,19 +519,40 @@ Inventory probe() {
         inventory.memory.availableBytes = status.ullAvailPhys;
         inventory.memory.swapTotalBytes = status.ullTotalPageFile > status.ullTotalPhys ? status.ullTotalPageFile - status.ullTotalPhys : 0;
     }
+    // GetVersionEx reports the version the manifest asks for: ntdll tells the real one.
+    if (const HMODULE ntdll = GetModuleHandleA("ntdll.dll")) {
+        using RtlGetVersion = LONG(WINAPI*)(OSVERSIONINFOW*);
+        if (const auto get = reinterpret_cast<RtlGetVersion>(reinterpret_cast<void*>(GetProcAddress(ntdll, "RtlGetVersion")))) {
+            OSVERSIONINFOW version{};
+            version.dwOSVersionInfoSize = sizeof version;
+            if (get(&version) == 0) {
+                inventory.kernel = "Windows NT " + std::to_string(version.dwMajorVersion) + "." + std::to_string(version.dwMinorVersion) + "." + std::to_string(version.dwBuildNumber);
+                if (version.dwMajorVersion == 10) inventory.os = version.dwBuildNumber >= 22000 ? "Windows 11" : "Windows 10";
+            }
+        }
+    }
     DWORD length = 0;
-    GetLogicalProcessorInformationEx(RelationProcessorCore, nullptr, &length);
+    GetLogicalProcessorInformationEx(RelationAll, nullptr, &length);
     std::vector<char> buffer(length);
-    if (length > 0 && GetLogicalProcessorInformationEx(RelationProcessorCore, reinterpret_cast<PSYSTEM_LOGICAL_PROCESSOR_INFORMATION_EX>(buffer.data()), &length)) {
-        unsigned cores = 0;
+    if (length > 0 && GetLogicalProcessorInformationEx(RelationAll, reinterpret_cast<PSYSTEM_LOGICAL_PROCESSOR_INFORMATION_EX>(buffer.data()), &length)) {
+        unsigned      cores = 0;
+        std::uint64_t l3    = 0;
+        std::map<BYTE, unsigned> classes;   // cores per efficiency class: the highest class holds the performance cores
         for (DWORD offset = 0; offset < length;) {
             const auto* info = reinterpret_cast<PSYSTEM_LOGICAL_PROCESSOR_INFORMATION_EX>(buffer.data() + offset);
-            ++cores;
+            if (info->Relationship == RelationProcessorCore) {
+                ++cores;
+                ++classes[info->Processor.EfficiencyClass];
+            }
+            else if (info->Relationship == RelationCache && info->Cache.Level == 3 && info->Cache.Type != CacheInstruction)
+                l3 += info->Cache.CacheSize;   // one entry per complex: the sum, as on Linux
             offset += info->Size;
         }
         cpu.physicalCores = cores;
+        cpu.l3CacheBytes  = l3;
+        if (classes.size() > 1) cpu.performanceCores = classes.rbegin()->second;
     }
-    inventory.disks = probeGenericDisks();
+    inventory.disks = probeWindowsDisks();
 #elif defined(__APPLE__)
     inventory.os = "macOS " + sysctlString("kern.osproductversion");
     struct utsname names {};
@@ -757,7 +873,7 @@ Json toJson(const Inventory& inventory) {
     for (const auto& d : inventory.disks) {
         Json disk = Json::object();
         disk.set("mountPoint", d.mountPoint).set("device", d.device).set("model", d.model).set("transport", d.transport).set("fileSystem", d.fileSystem);
-        disk.set("rotational", d.rotational).set("totalBytes", d.totalBytes).set("freeBytes", d.freeBytes);
+        disk.set("rotational", d.rotational).set("totalBytes", d.totalBytes).set("freeBytes", d.freeBytes).set("holdsModelCache", d.holdsModelCache);
         disk.set("linkSpeedGTs", d.linkSpeedGTs).set("linkWidth", d.linkWidth).set("linkTheoreticalGBps", theoreticalGBps(d.linkSpeedGTs, d.linkWidth));
         disks.push(std::move(disk));
     }

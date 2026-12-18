@@ -120,6 +120,24 @@ int main() {
         const auto single = lm::plan::describe(inventory, now, lm::Json(), lm::Json(), lm::Json());
         check(single.unified && single.vramBytes == 7 * GiB, "a single device-local heap inside the system memory is unified memory");
     }
+    {   // the space a download needs is looked for on the volume of the hub cache, not on the roomiest one
+        constexpr std::uint64_t GiB = std::uint64_t{1} << 30;
+        lm::hw::Inventory inventory;
+        lm::hw::Disk cache, other;
+        cache.mountPoint = "C:\\";
+        cache.freeBytes  = 100 * GiB;
+        cache.holdsModelCache = true;
+        other.mountPoint = "D:\\";
+        other.freeBytes  = 900 * GiB;
+        inventory.disks  = {other, cache};
+        const lm::hw::Sample now;
+        check(lm::plan::describe(inventory, now, lm::Json(), lm::Json(), lm::Json()).ssdFreeBytes == 100 * GiB, "free space is the one of the cache volume");
+        inventory.disks[1].freeBytes = 0;
+        check(lm::plan::describe(inventory, now, lm::Json(), lm::Json(), lm::Json()).ssdFreeBytes > 0, "a full cache volume is not an unknown one");
+        inventory.disks[1].freeBytes = 100 * GiB;
+        inventory.disks[1].holdsModelCache = false;
+        check(lm::plan::describe(inventory, now, lm::Json(), lm::Json(), lm::Json()).ssdFreeBytes == 900 * GiB, "without a cache volume, the roomiest one");
+    }
     {   // Tekken pre-split: the pieces a backtracking regex engine gives for the published pattern
         const auto same = [](std::string_view text, std::vector<std::string_view> expected) { return lm::tekkenSplit(text) == expected; };
         check(same("Hello world", {"Hello", " world"}), "split words");
