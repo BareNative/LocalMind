@@ -324,12 +324,14 @@ int main() {
             const auto withTools = lm::openai::parseChatRequest(Json::parse(
                 R"({"messages":[{"role":"user","content":"Weather?"},{"role":"assistant","content":null,"tool_calls":[{"id":"abc123xyz","type":"function","function":{"name":"get_weather","arguments":"{\"city\": \"Paris\"}"}}]},
                     {"role":"tool","tool_call_id":"abc123xyz","content":"sunny"}],
-                    "tools":[{"type":"function","function":{"parameters":{"type":"object"},"name":"get_weather","strict":true}},{"type":"function","function":{"name":"ping"}}]})"));
+                    "tools":[{"type":"function","function":{"parameters":{"type":"object"},"name":"get_weather","strict":false}},{"type":"function","function":{"name":"ping"}}]})"));
             check(withTools.messages.size() == 3 && withTools.messages[1].toolCalls.size() == 1 && withTools.messages[1].toolCalls[0].name == "get_weather" &&
                       withTools.messages[1].toolCalls[0].arguments == "{\"city\": \"Paris\"}" && withTools.messages[2].role == "tool" && withTools.messages[2].toolCallId == "abc123xyz",
                   "assistant tool calls and tool results are read");
             check(withTools.sampling.tools.dump() == R"([{"type":"function","function":{"name":"get_weather","description":"","parameters":{"type":"object"}}},{"type":"function","function":{"name":"ping","description":"","parameters":{}}}])",
                   "tools are normalised: name, description, parameters");
+            check(refused(R"({"messages":[{"role":"user","content":"x"}],"tools":[{"type":"function","function":{"name":"f","strict":true}}]})") == 400,
+                  "a function that asks for strict schema adherence is refused: the server does not constrain the arguments");
             check(lm::openai::parseChatRequest(Json::parse(R"({"messages":[{"role":"user","content":"x"}],"tools":[{"type":"function","function":{"name":"f"}}],"tool_choice":"none"})")).sampling.tools.isNull(), "tool_choice none offers no tool");
             check(refused(R"({"messages":[{"role":"user","content":"x"}],"tools":[{"type":"function","function":{"name":"f"}}],"tool_choice":"required"})") == 400 &&
                       refused(R"({"messages":[{"role":"user","content":"x"}],"tools":[{"type":"function","function":{"name":"f"}}],"tool_choice":{"type":"function","function":{"name":"f"}}})") == 400 &&

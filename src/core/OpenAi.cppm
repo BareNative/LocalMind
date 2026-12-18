@@ -168,6 +168,9 @@ ChatRequest parseChatRequest(const Json& body) {
         const auto& function = tool["function"];
         if (tool["type"].asString("function") != "function" || function["name"].asString().empty())
             throw Error(400, "invalid_request_error", "a tool is {\"type\": \"function\", \"function\": {\"name\", \"description\", \"parameters\"}}", "tools");
+        // The model is not constrained to the schema: a client that relies on strict adherence must not believe it has it.
+        if (function["strict"].asBool())
+            throw Error(400, "invalid_request_error", "strict function schemas are not supported: the arguments are not constrained to the schema", "tools");
         tools.push(Json::object()
                        .set("type", "function")
                        .set("function", Json::object().set("name", function["name"].asString()).set("description", function["description"].asString()).set("parameters", function["parameters"].isObject() ? function["parameters"] : Json::object())));

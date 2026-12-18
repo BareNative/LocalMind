@@ -109,7 +109,7 @@ for chunk in client.chat.completions.create(model="mistralai/NemoChonk-Nano-95B-
 - Appel de fonctions au format de Mistral : `tools` est écrit dans le prompt (`[AVAILABLE_TOOLS]`), les appels du modèle
   (`[TOOL_CALLS]nom[ARGS]{arguments}`) reviennent dans `tool_calls` (en flux : le nom une fois, puis les arguments par morceaux ;
   `finish_reason` vaut `tool_calls`), et les résultats repartent dans des messages `tool` (`[TOOL_RESULTS]`). Le modèle décide
-  seul d'appeler une fonction : `tool_choice` vaut `auto` ou `none` (aucune fonction offerte), jamais une fonction imposée.
+  seul d'appeler une fonction : `tool_choice` vaut `auto` ou `none` (aucune fonction offerte), jamais une fonction imposée ; `strict: true` est refusé (400), les arguments n'étant pas contraints au schéma.
   Le format du prompt est comparé jeton à jeton à `mistral-common`.
 - Un seul choix (`n = 1`), du texte seulement. Une génération à la fois : les requêtes suivantes attendent leur tour.
 - Seule la machine locale peut s'y connecter ; une page web d'un autre site (en-tête `Origin`) est refusée.

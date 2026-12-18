@@ -186,7 +186,7 @@ namespace {
         }
         // The request is whole: what can be known before the model starts is checked while the status is still free to say it.
         if (const auto window = s.engine->contextWindow(); window > 0) {
-            const auto prompt = s.engine->tokenizer().encodeChat(messages, sampling.reasoningEffort);
+            const auto prompt = s.engine->tokenizer().encodeChat(messages, sampling.reasoningEffort, sampling.tools);
             if (prompt.size() > window)
                 throw openai::Error(400, "invalid_request_error", "the prompt has " + std::to_string(prompt.size()) + " tokens, more than the context window of " + std::to_string(window), "messages");
         }
