@@ -25,3 +25,4 @@ qui suit les choix existants n'en demande pas.
 | [0002](0002-modules-cpp23-et-facade.md) | Modules C++23 et façade pour le code à en-têtes | acceptée |
 | [0003](0003-placement-mesure-sur-trois-niveaux.md) | Placer les poids sur trois niveaux d'après des mesures | acceptée |
 | [0004](0004-chemin-de-reference-et-egalite-binaire.md) | Garder un chemin de référence et comparer bit à bit | acceptée |
+| [0005](0005-licence.md) | Licence : Apache 2.0 ou CeCILL-B, au choix | acceptée |

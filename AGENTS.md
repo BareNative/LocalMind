@@ -19,7 +19,8 @@ ctest --test-dir build --output-on-failure
 - Deux contrôles s'ajoutent quand leur variable d'environnement est donnée : `LOCALMIND_TEST_TEKKEN=<tekken.json>` (le tokenizer
   contre `mistral-common`) et `LOCALMIND_TEST_MODEL=<owner/name>` (une course longue avec le vrai modèle, qui pèse 59 Gio : à ne
   lancer que sur une machine qui l'a). Les tests qui en ont besoin sont ignorés sans elles.
-- Aucun test ne doit exiger un GPU : sans périphérique Vulkan, ce qui en dépend est ignoré.
+- Aucun test ne doit exiger un GPU : sans périphérique Vulkan, ce qui en dépend est ignoré. `LOCALMIND_TEST_SOFTWARE_GPU=1` les fait
+  tourner sur lavapipe (`VK_DRIVER_FILES=/usr/share/vulkan/icd.d/lvp_icd.json`, paquet `mesa-vulkan-drivers`) et échoue s'il n'en trouve pas ; la CI le fait sous Linux.
 
 ## Organisation
 
@@ -38,6 +39,10 @@ ctest --test-dir build --output-on-failure
 - Pas d'extensions de compilateur (`CMAKE_CXX_EXTENSIONS OFF`), pas d'en-tête propre au projet : tout est module.
 - Le code doit se compiler avec GCC, Clang et MSVC : ne présumez pas d'un système (chemins, E/S directes, endianness).
 - Les commentaires disent le pourquoi, pas le quoi. Le code et ses commentaires sont en anglais ; la documentation (`README.md`, `docs/`, ADR) est en français.
+
+## Licence
+
+Apache 2.0 ou CeCILL-B, au choix (`LICENSE`, ADR 0005). Une contribution est reçue sous ces licences ; une dépendance doit leur être compatible.
 
 ## Décisions d'architecture
 
