@@ -30,6 +30,7 @@ module;
 #if defined(_WIN32)
 #include <windows.h>
 #include <psapi.h>
+#include <winioctl.h>
 #elif defined(__APPLE__)
 #include <mach/mach.h>
 #include <sys/mount.h>
@@ -353,6 +354,65 @@ namespace {
         return disks;
     }
 
+#if defined(_WIN32)
+    /// Every fixed volume with a drive letter, with the bus, the model and the seek penalty of the disk under it.
+    std::vector<Disk> probeWindowsDisks() {
+        std::vector<Disk> disks;
+        char              letters[512]{};
+        const DWORD       length = GetLogicalDriveStringsA(sizeof letters - 1, letters);
+        if (length == 0 || length >= sizeof letters) return probeGenericDisks();
+        for (const char* root = letters; *root != '\0'; root += std::strlen(root) + 1) {
+            if (GetDriveTypeA(root) != DRIVE_FIXED) continue;
+            ULARGE_INTEGER available{}, total{};
+            if (!GetDiskFreeSpaceExA(root, &available, &total, nullptr)) continue;
+            Disk disk;
+            disk.mountPoint = root;
+            disk.totalBytes = total.QuadPart;
+            disk.freeBytes  = available.QuadPart;
+            disk.transport  = "unknown";
+            char fileSystem[MAX_PATH + 1]{};
+            if (GetVolumeInformationA(root, nullptr, 0, nullptr, nullptr, nullptr, fileSystem, sizeof fileSystem)) disk.fileSystem = fileSystem;
+            // The volume answers the storage queries of the disk it lies on; no access right is needed to ask.
+            const std::string volume = std::string("\\\\.\\") + root[0] + ":";
+            const HANDLE      handle = CreateFileA(volume.c_str(), 0, FILE_SHARE_READ | FILE_SHARE_WRITE, nullptr, OPEN_EXISTING, 0, nullptr);
+            if (handle != INVALID_HANDLE_VALUE) {
+                DWORD                 returned = 0;
+                STORAGE_DEVICE_NUMBER number{};
+                if (DeviceIoControl(handle, IOCTL_STORAGE_GET_DEVICE_NUMBER, nullptr, 0, &number, sizeof number, &returned, nullptr))
+                    disk.device = "PhysicalDrive" + std::to_string(number.DeviceNumber);
+                STORAGE_PROPERTY_QUERY query{};
+                query.PropertyId = StorageDeviceProperty;
+                query.QueryType  = PropertyStandardQuery;
+                std::vector<char> buffer(1024);
+                if (DeviceIoControl(handle, IOCTL_STORAGE_QUERY_PROPERTY, &query, sizeof query, buffer.data(), static_cast<DWORD>(buffer.size()), &returned, nullptr) &&
+                    returned >= sizeof(STORAGE_DEVICE_DESCRIPTOR)) {
+                    const auto* descriptor = reinterpret_cast<const STORAGE_DEVICE_DESCRIPTOR*>(buffer.data());
+                    switch (descriptor->BusType) {
+                        case BusTypeNvme: disk.transport = "nvme"; break;
+                        case BusTypeSata:
+                        case BusTypeAta: disk.transport = "sata"; break;
+                        case BusTypeUsb: disk.transport = "usb"; break;
+                        case BusTypeSas:
+                        case BusTypeScsi: disk.transport = "scsi"; break;
+                        case BusTypeSd:
+                        case BusTypeMmc: disk.transport = "sd"; break;
+                        default: break;
+                    }
+                    if (descriptor->ProductIdOffset != 0 && descriptor->ProductIdOffset < returned)
+                        disk.model = util::trim(std::string(buffer.data() + descriptor->ProductIdOffset, strnlen(buffer.data() + descriptor->ProductIdOffset, returned - descriptor->ProductIdOffset)));
+                }
+                query.PropertyId = StorageDeviceSeekPenaltyProperty;
+                DEVICE_SEEK_PENALTY_DESCRIPTOR seek{};
+                if (DeviceIoControl(handle, IOCTL_STORAGE_QUERY_PROPERTY, &query, sizeof query, &seek, sizeof seek, &returned, nullptr) && returned >= sizeof seek)
+                    disk.rotational = seek.IncursSeekPenalty != FALSE;
+                CloseHandle(handle);
+            }
+            disks.push_back(std::move(disk));
+        }
+        return disks.empty() ? probeGenericDisks() : disks;
+    }
+#endif
+
     /// Merges the adapters seen by Vulkan (names, memory heaps, features) into the ones found by the system probe.
     void mergeVulkan(std::vector<Gpu>& gpus) {
         auto vulkan = enumerateVulkan();
@@ -424,19 +484,40 @@ Inventory probe() {
         inventory.memory.availableBytes = status.ullAvailPhys;
         inventory.memory.swapTotalBytes = status.ullTotalPageFile > status.ullTotalPhys ? status.ullTotalPageFile - status.ullTotalPhys : 0;
     }
+    // GetVersionEx reports the version the manifest asks for: ntdll tells the real one.
+    if (const HMODULE ntdll = GetModuleHandleA("ntdll.dll")) {
+        using RtlGetVersion = LONG(WINAPI*)(OSVERSIONINFOW*);
+        if (const auto get = reinterpret_cast<RtlGetVersion>(reinterpret_cast<void*>(GetProcAddress(ntdll, "RtlGetVersion")))) {
+            OSVERSIONINFOW version{};
+            version.dwOSVersionInfoSize = sizeof version;
+            if (get(&version) == 0) {
+                inventory.kernel = "Windows NT " + std::to_string(version.dwMajorVersion) + "." + std::to_string(version.dwMinorVersion) + "." + std::to_string(version.dwBuildNumber);
+                if (version.dwMajorVersion == 10) inventory.os = version.dwBuildNumber >= 22000 ? "Windows 11" : "Windows 10";
+            }
+        }
+    }
     DWORD length = 0;
-    GetLogicalProcessorInformationEx(RelationProcessorCore, nullptr, &length);
+    GetLogicalProcessorInformationEx(RelationAll, nullptr, &length);
     std::vector<char> buffer(length);
-    if (length > 0 && GetLogicalProcessorInformationEx(RelationProcessorCore, reinterpret_cast<PSYSTEM_LOGICAL_PROCESSOR_INFORMATION_EX>(buffer.data()), &length)) {
-        unsigned cores = 0;
+    if (length > 0 && GetLogicalProcessorInformationEx(RelationAll, reinterpret_cast<PSYSTEM_LOGICAL_PROCESSOR_INFORMATION_EX>(buffer.data()), &length)) {
+        unsigned      cores = 0;
+        std::uint64_t l3    = 0;
+        std::map<BYTE, unsigned> classes;   // cores per efficiency class: the highest class holds the performance cores
         for (DWORD offset = 0; offset < length;) {
             const auto* info = reinterpret_cast<PSYSTEM_LOGICAL_PROCESSOR_INFORMATION_EX>(buffer.data() + offset);
-            ++cores;
+            if (info->Relationship == RelationProcessorCore) {
+                ++cores;
+                ++classes[info->Processor.EfficiencyClass];
+            }
+            else if (info->Relationship == RelationCache && info->Cache.Level == 3 && info->Cache.Type != CacheInstruction)
+                l3 += info->Cache.CacheSize;   // one entry per complex: the sum, as on Linux
             offset += info->Size;
         }
         cpu.physicalCores = cores;
+        cpu.l3CacheBytes  = l3;
+        if (classes.size() > 1) cpu.performanceCores = classes.rbegin()->second;
     }
-    inventory.disks = probeGenericDisks();
+    inventory.disks = probeWindowsDisks();
 #elif defined(__APPLE__)
     inventory.os = "macOS " + sysctlString("kern.osproductversion");
     struct utsname names {};
