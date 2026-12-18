@@ -267,7 +267,7 @@ namespace {
         if (t.dtype != model::DType::bf16 || t.shape.size() != 2) throw std::runtime_error("expected a BF16 matrix: " + prefix);
         const auto*       stored = reinterpret_cast<const std::uint16_t*>(files[t.shard]->data + t.offset);
         const std::size_t rows = t.shape[0], columns = t.shape[1];
-        if (!has(prefix + ".qscale_weight")) return {stored, rows, columns, false};
+        if (!has(prefix + ".qscale_weight")) return {stored, rows, columns, false, {}};
 
         // The checkpoint keeps the latent weights of quantisation-aware training; the weights the model runs with
         // are their FP8 rounding under the stored block scales (one power of two per 32 inputs of each output).
@@ -288,7 +288,7 @@ namespace {
                     }
                 }
         });
-        return {effective, rows, columns, true};
+        return {effective, rows, columns, true, {}};
     }
     std::vector<float> NemoChonk::floats(const std::string& name) const {
         const auto&        t = tensor(name);
