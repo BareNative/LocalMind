@@ -60,6 +60,9 @@ void bind(A& app) {
 /// A request of the OpenAI-compatible API in flight: the services answer on a thread of their own and the server pulls the
 /// pieces from the queue, one chunk of the body at a time, so that a stream leaves as the model speaks. Destroying it (the
 /// answer is complete, or the client left) cancels the generation and waits for it.
+/// Set when the server is going down: a generation blocked on a client that does not read leaves.
+inline std::atomic<bool> exchangesClosing{false};
+
 struct ApiExchange {
     std::mutex              mutex;
     std::condition_variable wake;
@@ -98,7 +101,20 @@ auto bindApi(A& app) {
 
             auto exchange        = std::make_shared<ApiExchange>();
             request.clientGone   = [x = exchange.get()] { return x->cancelled.load(); };
-            exchange->worker = std::thread([x = exchange.get(), request = std::move(request)] {
+            // The ticket is taken here, on the thread of the server: shutdown waits for the server's threads, then for the tickets.
+            exchange->worker = std::thread([x = exchange.get(), request = std::move(request), ticket = lm::api::admitHttp()] {
+                if (!ticket) {
+                    {
+                        const std::scoped_lock lock(x->mutex);
+                        x->status      = 503;
+                        x->contentType = "application/json";
+                        x->chunks.push_back(R"({"error":{"message":"the server is stopping","type":"server_error","param":null,"code":null}})");
+                        x->began       = true;
+                        x->finished    = true;
+                    }
+                    x->wake.notify_all();
+                    return;
+                }
                 lm::api::handleHttp(
                     request,
                     [x](int status, const std::string& contentType) {
@@ -112,8 +128,9 @@ auto bindApi(A& app) {
                     },
                     [x](const std::string& bytes) {
                         std::unique_lock lock(x->mutex);
-                        x->wake.wait(lock, [&] { return x->cancelled || x->chunks.size() < 64; });   // the client reads slower than the model speaks
-                        if (x->cancelled) return false;
+                        while (!x->wake.wait_for(lock, std::chrono::milliseconds(100), [&] { return x->cancelled || x->chunks.size() < 64; }))   // the client reads slower than the model speaks
+                            if (exchangesClosing) return false;
+                        if (x->cancelled || exchangesClosing) return false;
                         x->chunks.push_back(bytes);
                         lock.unlock();
                         x->wake.notify_all();
@@ -293,14 +310,19 @@ int main(int argc, char** argv) {
         std::signal(SIGINT, [](int) { interrupted = true; });
         std::signal(SIGTERM, [](int) { interrupted = true; });
         while (!interrupted) std::this_thread::sleep_for(std::chrono::milliseconds(100));
-        lm::api::stop();   // the services stop calling the application before it goes
-        app.shutdown();
+        exchangesClosing = true;
+        lm::api::quiesce();   // the services stop calling the application, the requests in flight leave
+        app.shutdown();       // no request arrives any more
+        lm::api::stop();      // the services wait for the tickets of the requests, then go
     }
     else {
         App<WindowFrontend> app{config};
         bind(app);
         const auto api = bindApi(app);
         app.show();        // returns when the window is closed
+        exchangesClosing = true;
+        lm::api::quiesce();
+        app.shutdown();
         lm::api::stop();
     }
     return 0;

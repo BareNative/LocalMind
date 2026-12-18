@@ -3,6 +3,7 @@
 #pragma once
 
 #include <functional>
+#include <memory>
 #include <string>
 
 namespace lm::api {
@@ -16,6 +17,13 @@ struct Options {
 void start(const Options& options);
 /// Stops every thread started by start(). No callback runs after it returns.
 void stop();
+
+/// Admits a request of the API: the ticket it holds keeps the services alive, stop() waits for every ticket. Null once the server
+/// is stopping. Take it where the request arrives, before it goes to a thread of its own.
+std::shared_ptr<void> admitHttp();
+
+/// First step of a shutdown: the requests of the API in flight are asked to leave, the services stop calling the application.
+void quiesce();
 
 /// Receives a telemetry document about twice per second, from a thread of the services.
 void onTelemetry(std::function<void(const std::string& json)> sink);

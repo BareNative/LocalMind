@@ -541,25 +541,34 @@ namespace {
     }
 }   // namespace
 
+std::shared_ptr<void> admitHttp() {
+    if (!services) return nullptr;
+    Services* s = services.get();
+    const std::scoped_lock lock(s->mutex);
+    if (s->shuttingDown) return nullptr;
+    ++s->httpActive;
+    return std::shared_ptr<void>(s, [](Services* service) {
+        const std::scoped_lock lock(service->mutex);
+        if (--service->httpActive == 0) service->httpIdle.notify_all();
+    });
+}
+
+void quiesce() {
+    if (!services) return;
+    {
+        const std::scoped_lock lock(services->mutex);
+        services->shuttingDown   = true;
+        services->sink           = nullptr;
+        services->generationSink = nullptr;
+    }
+    services->stopGeneration = true;
+    services->wake.notify_all();
+}
+
 void handleHttp(const HttpRequest& request, const std::function<void(int, const std::string&)>& begin, const std::function<bool(const std::string&)>& write) {
-    // stop() waits for the requests in flight before it destroys the services: this one is counted, or refused when it is too late.
-    struct Flight {
-        Services* s = nullptr;
-        ~Flight() {
-            if (!s) return;
-            const std::scoped_lock lock(s->mutex);
-            if (--s->httpActive == 0) s->httpIdle.notify_all();
-        }
-    } flight;
     try {
         if (!services) throw openai::Error(503, "server_error", "services not started");
         Services& s = *services;
-        {
-            const std::scoped_lock lock(s.mutex);
-            if (s.shuttingDown) throw openai::Error(503, "server_error", "the server is stopping");
-            ++s.httpActive;
-            flight.s = &s;
-        }
         if (!request.host.empty() && !isLocalHost(request.host))
             throw openai::Error(403, "invalid_request_error", "the Host header is not this machine: refused");
         if (!sameOrigin(request)) throw openai::Error(403, "invalid_request_error", "cross-origin requests are refused");
