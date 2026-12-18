@@ -1,4 +1,12 @@
-// LocalMind - inference engine interface. One Engine holds one loaded model and one conversation state.
+// SPDX-License-Identifier: Apache-2.0 OR CECILL-B
+// Author: Ambroise Leclerc
+// Created: 2026-12-18
+//
+// LocalMind — core
+// Role: Inference engine interface: one Engine holds one loaded model and one conversation state.
+// Thread: single (one generation at a time; Api.cpp serialises) | Alloc: heap
+// LLM: Implementations: EngineNemoChonk.cpp (reference) and EngineMock.cpp (scripted)
+
 module;
 #include <algorithm>
 #include <cstddef>

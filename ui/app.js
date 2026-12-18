@@ -1,5 +1,12 @@
-// LocalMind - interface. Talks to the C++ services through one asynchronous call ("lm.call") whose result comes
-// back as an event, and receives the telemetry stream twice per second.
+// SPDX-License-Identifier: Apache-2.0 OR CECILL-B
+// Author: Ambroise Leclerc
+// Created: 2026-12-18
+//
+// LocalMind — ui
+// Role: Interface: talks to the C++ services through one asynchronous call (lm.call) whose result comes back as an event, and receives the telemetry stream.
+// Thread: browser main thread | Alloc: heap
+// LLM: No dependency, no build step: the folder is embedded in the executable; the calls follow Api.cpp
+
 
 const $ = id => document.getElementById(id);
 const fr = new Intl.NumberFormat("fr-FR", { maximumFractionDigits: 1 });

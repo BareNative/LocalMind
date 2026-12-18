@@ -1,5 +1,12 @@
-// LocalMind - entry point. Two faces of the same interface: a native window (WebKitGTK, WebView2 or WKWebView
-// through WebFront), or --headless: the HTTP server alone, the interface opened from any web browser.
+// SPDX-License-Identifier: Apache-2.0 OR CECILL-B
+// Author: Ambroise Leclerc
+// Created: 2026-12-18
+//
+// LocalMind — app
+// Role: Entry point: a native window (WebKitGTK, WebView2, WKWebView through WebFront) or --headless, the HTTP server alone; routes /v1 to the API.
+// Thread: main thread, plus one worker per API exchange | Alloc: heap
+// LLM: Sees only Api.hpp: WebFront is header-only and must not be scanned as a module with GCC 16 (webfront_disable_module_scan)
+
 #include "Api.hpp"
 
 #include <AppUI.hpp>

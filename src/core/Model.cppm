@@ -1,5 +1,12 @@
-// LocalMind - what a model repository contains: files, tensors, architecture, and how its weights split into the
-// classes the placement works with (always-read trunk, routed experts, embedding rows, vision tower, drafter).
+// SPDX-License-Identifier: Apache-2.0 OR CECILL-B
+// Author: Ambroise Leclerc
+// Created: 2026-12-18
+//
+// LocalMind — core
+// Role: What a model repository contains: files, tensors, architecture, and the classes its weights split into for placement.
+// Thread: any (values and pure functions) | Alloc: heap
+// LLM: Implemented by ModelFiles.cpp
+
 module;
 #include <cstdint>
 #include <string>

@@ -1,5 +1,12 @@
-// LocalMind - placement policy.
+// SPDX-License-Identifier: Apache-2.0 OR CECILL-B
+// Author: Ambroise Leclerc
+// Created: 2026-12-18
 //
+// LocalMind — core
+// Role: Placement policy: what every token reads goes to the fastest tier first, then the routed experts fill what is left, hottest first.
+// Thread: any (pure functions) | Alloc: heap
+// LLM: The hit-rate model is a power law until the measured usage profile exists (#4); keep the plan tests in tests/CoreTests.cpp in step
+
 // Mixture-of-experts models (Mistral 5): what every token reads goes to the fastest tier first (output head, trunk,
 // attention state), then the routed experts fill what is left, hottest first: VRAM, then RAM, then SSD. An expert
 // missing from the VRAM is either computed in place by the CPU or uploaded over PCIe, whichever the measured

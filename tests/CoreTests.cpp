@@ -1,4 +1,12 @@
-// LocalMind - scenarios of the core: JSON, safetensors, planner, hub space, conversation state.
+// SPDX-License-Identifier: Apache-2.0 OR CECILL-B
+// Author: Ambroise Leclerc
+// Created: 2026-12-18
+//
+// LocalMind — tests
+// Role: Scenarios of the core: JSON, safetensors, planner, hub space, conversation state.
+// Thread: main thread | Alloc: heap
+// LLM: Scenarios are capture-less lambdas; they share state through locals
+
 #include <algorithm>
 #include <cmath>
 #include <cstdint>

@@ -1,4 +1,12 @@
-// LocalMind - y = W x for a BF16 matrix stored row-major, two weights per 32-bit word (low half first).
+// SPDX-License-Identifier: Apache-2.0 OR CECILL-B
+// Author: Ambroise Leclerc
+// Created: 2026-12-18
+//
+// LocalMind — shaders
+// Role: y = W x for a BF16 matrix stored row-major, two weights per 32-bit word (low half first).
+// Thread: GPU invocations (64 per workgroup) | Alloc: none
+// LLM: A workgroup computes 64 rows one after the other so that the weights are read in order (#35); the result must match matvecBf16
+
 // A workgroup computes 64 rows one after the other, its 64 invocations sharing the columns, so that it reads the
 // weights in order. With one row per invocation, the rows read at the same time by the whole GPU outgrow the L2 cache
 // of an integrated adapter, and each cache line is fetched several times.

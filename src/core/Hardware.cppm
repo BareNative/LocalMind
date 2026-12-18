@@ -1,5 +1,12 @@
-// LocalMind - hardware inventory, live telemetry and throughput probes (RAM, VRAM, PCIe, SSD).
+// SPDX-License-Identifier: Apache-2.0 OR CECILL-B
+// Author: Ambroise Leclerc
+// Created: 2026-12-18
 //
+// LocalMind — core
+// Role: Hardware inventory, live telemetry and throughput probes (RAM, VRAM, PCIe, SSD).
+// Thread: any (values; sampling keeps its state in HardwareProbe.cpp) | Alloc: heap
+// LLM: The planner places weights from what this module measures, not from datasheets (docs/adr/0003)
+
 // The placement of the weights of a model between VRAM, RAM and SSD is decided from what this module measures, not
 // from what the hardware advertises: a PCIe 4.0 x16 slot wired x4, a QLC drive or single-channel memory change the
 // plan more than the name of the GPU does.

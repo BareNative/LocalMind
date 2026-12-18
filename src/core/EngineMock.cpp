@@ -1,5 +1,12 @@
-// LocalMind - a scripted engine: the real tokeniser, and an answer made from the question. It lets the interface, the HTTP
-// API and their tests run without a 60 GB model (localmind --mock-model <tekken.json>).
+// SPDX-License-Identifier: Apache-2.0 OR CECILL-B
+// Author: Ambroise Leclerc
+// Created: 2026-12-18
+//
+// LocalMind — core
+// Role: Scripted engine: the real tokeniser and an answer made from the question, so that the interface, the HTTP API and their tests run without a 60 GB model.
+// Thread: single (one generation at a time) | Alloc: heap
+// LLM: The tests and the CI client (tools/check_openai_client.py) depend on its exact answers ("You said: ..."): change them together
+
 module;
 #include <algorithm>
 #include <chrono>

@@ -1,5 +1,12 @@
-// LocalMind - CPU kernels: number formats of the Mistral 5 checkpoints (BF16, FP8 E4M3, MXFP4) and the products
-// built on them. Portable C++ with AVX2/FMA paths; the reference the GPU backend is checked against.
+// SPDX-License-Identifier: Apache-2.0 OR CECILL-B
+// Author: Ambroise Leclerc
+// Created: 2026-12-18
+//
+// LocalMind — core
+// Role: CPU kernels: the number formats of the Mistral 5 checkpoints (BF16, FP8 E4M3, MXFP4) and the products built on them; the reference the GPU is checked against.
+// Thread: worker-safe (a shared pool of worker threads) | Alloc: heap-init (the pool, at first use)
+// LLM: Portable C++ with AVX2/FMA paths; the order of the arithmetic is part of the contract (docs/adr/0004)
+
 module;
 #include <algorithm>
 #include <atomic>

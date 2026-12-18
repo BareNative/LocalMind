@@ -1,4 +1,12 @@
-// LocalMind - Hugging Face hub: search, repository inspection without downloading, resumable downloads, local models.
+// SPDX-License-Identifier: Apache-2.0 OR CECILL-B
+// Author: Ambroise Leclerc
+// Created: 2026-12-18
+//
+// LocalMind — core
+// Role: Hugging Face hub: search, repository inspection without downloading, resumable downloads, local models.
+// Thread: any (downloads run on their own worker thread) | Alloc: heap
+// LLM: Implemented by HubClient.cpp
+
 module;
 #include <cstdint>
 #include <memory>

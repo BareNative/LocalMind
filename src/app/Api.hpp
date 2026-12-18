@@ -1,5 +1,12 @@
-// LocalMind - the application services behind the interface. Plain header: the core is made of C++ modules, and
-// this facade is what header-based code (the WebFront front end, tools) calls. Everything travels as JSON text.
+// SPDX-License-Identifier: Apache-2.0 OR CECILL-B
+// Author: Ambroise Leclerc
+// Created: 2026-12-18
+//
+// LocalMind — app
+// Role: Facade of the application services behind the interface; a plain header, everything travels as JSON text.
+// Thread: any (the calls are asynchronous; the services run on workers) | Alloc: heap
+// LLM: Header-based code (WebFront, tools) includes this and never imports lm.* modules (docs/adr/0002); a change of the JSON contract goes with Api.cpp, Main.cpp and ui/app.js
+
 #pragma once
 
 #include <functional>

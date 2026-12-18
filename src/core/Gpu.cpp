@@ -1,5 +1,12 @@
-// LocalMind - GPU adapters through Vulkan: the one API present on the three platforms LocalMind targets (native on
-// Windows and Linux for AMD, NVIDIA and Intel; MoltenVK on macOS). Enumeration, memory budget, host <-> device probe.
+// SPDX-License-Identifier: Apache-2.0 OR CECILL-B
+// Author: Ambroise Leclerc
+// Created: 2026-12-18
+//
+// LocalMind — core
+// Role: GPU adapters through Vulkan: enumeration, memory budget and host-to-device probe, on Windows, Linux and macOS (MoltenVK).
+// Thread: thread-safe (one Vulkan instance created once, mutex on the capability cache) | Alloc: heap
+// LLM: The only place that creates the Vulkan instance; on macOS the loader is pointed at the MoltenVK of the executable folder
+
 module;
 #include <algorithm>
 #include <cstdint>

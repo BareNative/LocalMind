@@ -1,4 +1,12 @@
-// LocalMind - placement of the weights of a model between VRAM, RAM and SSD, from what the machine measured.
+// SPDX-License-Identifier: Apache-2.0 OR CECILL-B
+// Author: Ambroise Leclerc
+// Created: 2026-12-18
+//
+// LocalMind — core
+// Role: Placement of the weights of a model between VRAM, RAM and SSD, from what the machine measured.
+// Thread: any (pure functions) | Alloc: heap
+// LLM: Implemented by PlannerImpl.cpp; see docs/adr/0003
+
 module;
 #include <cstdint>
 #include <string>

@@ -1,4 +1,12 @@
 #!/usr/bin/env python3
+# SPDX-License-Identifier: Apache-2.0 OR CECILL-B
+# Author: Ambroise Leclerc
+# Created: 2026-12-18
+#
+# LocalMind — tools
+# Role: Reference token ids of the Tekken tokenizer, produced by mistral-common.
+# Thread: single process | Alloc: heap
+# LLM: Writes tests/data/tokenizer_reference.json; rerun it when tekken.json or mistral-common changes
 """Reference token ids of the Tekken tokenizer, produced by mistral-common (tests/data/tokenizer_reference.json).
 
     pip install mistral-common

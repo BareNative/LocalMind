@@ -1,4 +1,12 @@
-// LocalMind - Vulkan compute device.
+// SPDX-License-Identifier: Apache-2.0 OR CECILL-B
+// Author: Ambroise Leclerc
+// Created: 2026-12-18
+//
+// LocalMind — core
+// Role: Vulkan compute device: arenas of weights, matrix products, routed experts, device submissions.
+// Thread: single (the engine serialises its calls) | Alloc: heap-init (arenas at load)
+// LLM: Shaders are in shaders/*.comp and compiled to SPIR-V by cmake/Shaders.cmake; a submission holds at most 2^20 floats of inputs and outputs
+
 module;
 #include <algorithm>
 #include <cstdint>

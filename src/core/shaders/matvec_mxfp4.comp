@@ -1,4 +1,12 @@
-// LocalMind - y = W x for a packed MXFP4 matrix of an expert: two E2M1 codes per byte (low nibble first), one E8M0
+// SPDX-License-Identifier: Apache-2.0 OR CECILL-B
+// Author: Ambroise Leclerc
+// Created: 2026-12-18
+//
+// LocalMind — shaders
+// Role: y = W x for a packed MXFP4 matrix of an expert: two E2M1 codes per byte, one E8M0 scale per 32 weights.
+// Thread: GPU invocations (64 per workgroup) | Alloc: none
+// LLM: Same row order as matvec_bf16.comp; mode 1 applies the activation of the experts to the result
+
 // scale per 32 weights. Inputs and outputs are regions of the scratch buffer. A workgroup computes 64 rows one after
 // the other, its invocations sharing the columns, so that it reads the weights in order (see matvec_bf16.comp).
 // mode 1 applies the activation of the experts to the result: BF16 rounding, relu(c * tanh(x / c))^2, BF16 rounding.

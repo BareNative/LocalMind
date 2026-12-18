@@ -1,4 +1,12 @@
-// LocalMind - small portable helpers: files, child processes, clocks, paths.
+// SPDX-License-Identifier: Apache-2.0 OR CECILL-B
+// Author: Ambroise Leclerc
+// Created: 2026-12-18
+//
+// LocalMind — core
+// Role: Small portable helpers: files, child processes, clocks, paths.
+// Thread: any | Alloc: heap
+// LLM: Keep it small: anything with a domain belongs in its own module
+
 module;
 #include <chrono>
 #include <cstdint>

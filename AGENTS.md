@@ -41,6 +41,7 @@ machine n'a pas (un fichier, le vrai modèle, un GPU matériel) se saute avec `s
 
 ## Règles du code
 
+- Chaque fichier source s'ouvre par l'en-tête de l'ADR 0007 : licence SPDX, `Author`, `Created` (date du jour pour un nouveau fichier), zone, `Role`, `Thread | Alloc` et `LLM`. Gardez ces lignes vraies quand vous modifiez un fichier ; la ligne `LLM` dit ce qu'il ne faut pas casser.
 - Le chemin le plus simple du moteur (le processeur, un jeton à la fois) reste la **référence** : un chemin plus rapide se
   compare à lui, bit pour bit quand l'arithmétique est la même (ADR 0004). Ne le supprimez pas.
 - Un changement qui touche l'arithmétique d'un noyau, le format du prompt ou le tokenizer se vérifie contre la référence, pas à l'œil.

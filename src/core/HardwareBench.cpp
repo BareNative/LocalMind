@@ -1,5 +1,12 @@
-// LocalMind - throughput probes of the memory and of the storage. Each probe keeps the best of several runs:
-// a disturbance can only slow a copy down, never speed it up.
+// SPDX-License-Identifier: Apache-2.0 OR CECILL-B
+// Author: Ambroise Leclerc
+// Created: 2026-12-18
+//
+// LocalMind — core
+// Role: Throughput probes of the memory and of the storage; each keeps the best of several runs.
+// Thread: call from one thread; it starts its own probe workers | Alloc: heap (large buffers)
+// LLM: A disturbance can only slow a copy down, so keep the best pass, never the mean; the SSD probe reads with direct I/O
+
 module;
 #include <algorithm>
 #include <atomic>

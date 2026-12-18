@@ -1,4 +1,12 @@
 #!/usr/bin/env python3
+# SPDX-License-Identifier: Apache-2.0 OR CECILL-B
+# Author: Ambroise Leclerc
+# Created: 2026-12-18
+#
+# LocalMind — tools
+# Role: Holds conversations with a running LocalMind through the official OpenAI Python client.
+# Thread: single process, sequential | Alloc: heap
+# LLM: Run by the CI against --mock-model servers; its expectations follow EngineMock.cpp
 """Holds conversations with a running LocalMind through the official OpenAI Python client.
 
     pip install openai

@@ -1,4 +1,12 @@
-// LocalMind - application services: the unit that joins the modules of the core to header-based callers.
+// SPDX-License-Identifier: Apache-2.0 OR CECILL-B
+// Author: Ambroise Leclerc
+// Created: 2026-12-18
+//
+// LocalMind — app
+// Role: Application services: the one unit that joins the modules of the core to header-based callers.
+// Thread: worker pool and telemetry thread; engineMutex serialises loading and generation | Alloc: heap
+// LLM: Keep the JSON contract in sync with ui/app.js and Main.cpp; the OpenAI rules live in lm.openai, this file only carries them over HTTP
+
 #include "Api.hpp"
 
 #include <algorithm>
