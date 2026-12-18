@@ -115,6 +115,10 @@ int main() {
         inventory.gpus[0].sharedTotalBytes = 24 * GiB;
         const auto unified = lm::plan::describe(inventory, now, lm::Json(), lm::Json(), lm::Json());
         check(unified.unified && unified.vramBytes == 7 * GiB, "a small carve-out with a large GTT is unified memory");
+        inventory.gpus[0].vramTotalBytes   = 16 * GiB;   // one device-local heap that is part of the system memory
+        inventory.gpus[0].sharedTotalBytes = 0;
+        const auto single = lm::plan::describe(inventory, now, lm::Json(), lm::Json(), lm::Json());
+        check(single.unified && single.vramBytes == 7 * GiB, "a single device-local heap inside the system memory is unified memory");
     }
     {   // Tekken pre-split: the pieces a backtracking regex engine gives for the published pattern
         const auto same = [](std::string_view text, std::vector<std::string_view> expected) { return lm::tekkenSplit(text) == expected; };

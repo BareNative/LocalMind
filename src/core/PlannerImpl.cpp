@@ -73,11 +73,13 @@ Machine describe(const hw::Inventory& inventory, const hw::Sample& now, const Js
         const auto& g = inventory.gpus[static_cast<std::size_t>(best)];
         m.hasGpu      = true;
         m.gpuName     = g.name;
-        // An integrated adapter computes out of the system memory when its device-local heap is small next to what it
-        // may map (the rule of the probe). A large carve-out reserved by the firmware (a Strix Halo with 96 GiB set aside
-        // for the GPU, as Windows sees it) is not counted by the system at all: there the GPU has its own pool.
-        integrated = g.kind == hw::GpuKind::integrated;
-        if (integrated && g.sharedTotalBytes > g.vramTotalBytes * 2) m.unified = true;
+        // An integrated adapter computes out of the system memory, as it always did here, except when the firmware has set
+        // a pool aside for it: a Strix Halo with 96 GiB reserved, as Windows sees it, has a device-local heap larger than
+        // all the memory the system counts, so that heap cannot be part of it. Any other heap (small next to what the
+        // adapter may map, or no larger than the system memory, as the single heap of many integrated adapters) is shared.
+        integrated   = g.kind == hw::GpuKind::integrated;
+        const bool carveOut = integrated && g.vramTotalBytes > inventory.memory.totalBytes && g.sharedTotalBytes <= g.vramTotalBytes * 2;
+        if (integrated && !carveOut) m.unified = true;
         std::uint64_t used = 0;
         if (static_cast<std::size_t>(best) < now.gpus.size()) used = now.gpus[static_cast<std::size_t>(best)].vramUsedBytes;
         m.vramBytes = m.unified ? m.ramBytes : (g.vramTotalBytes > used ? g.vramTotalBytes - used : 0);
