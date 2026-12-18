@@ -89,6 +89,11 @@ const Scenario phases{"The follow-up of a generation tells its phases and figure
             const auto* last = lastStats(events);
             total            = last ? (*last)["generatedTokens"].asInt() : 0;
             expect(total > 8 && stats < total, "fewer stats events than tokens when tokens come fast");
+            bool followed = true;   // the figures of a new phase are not left behind by the throttling
+            for (std::size_t i = 0; i + 1 < events.size(); ++i)
+                if (events[i]["type"].asString() == "phase" && (events[i]["phase"].asString() == "reasoning" || events[i]["phase"].asString() == "answer"))
+                    followed = followed && events[i + 1]["type"].asString() == "stats" && events[i + 1]["phase"].asString() == events[i]["phase"].asString();
+            expect(followed, "a change of phase is followed by stats, however soon the last ones came");
         });
         then("a call to a function is a phase of its own", [&] {
             const Json tools   = Json::parse(R"([{"type":"function","function":{"name":"get_weather","description":"","parameters":{}}}])");

@@ -75,7 +75,8 @@ public:
         else if (current == Phase::tools) next = Phase::tools;   // the calls end the turn
         else if (event.reasoning) next = Phase::reasoning;
         else if (!event.text.empty() || current == Phase::prompt) next = Phase::answer;
-        if (next != current) {
+        const bool changed = next != current;
+        if (changed) {
             close(t);
             open(next, t, events);
         }
@@ -84,7 +85,7 @@ public:
         if (current == Phase::reasoning) ++reasoningTokens;
         else if (current == Phase::tools) ++toolTokens;
         else ++answerTokens;
-        if (next != current || t - lastStats >= 0.25 || generated == 1) events.push_back(statsEvent(t));
+        if (changed || t - lastStats >= 0.25 || generated == 1) events.push_back(statsEvent(t));
         return events;
     }
 

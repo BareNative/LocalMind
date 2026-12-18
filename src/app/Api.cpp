@@ -243,6 +243,8 @@ namespace {
                     const std::scoped_lock lock(s.mutex);
                     s.liveStats = s.engine->stats();
                 }
+                // The text goes to the panels for every request, the interface's own or a client's of the API.
+                if (!out.text.empty()) publish({Json::object().set("type", "token").set("requestId", traceId).set("text", out.text).set("reasoning", out.reasoning)});
                 const bool keepGoing = sink(out, s.engine->tokenizer());
                 return keepGoing && !s.stopGeneration.load();
             });
@@ -373,8 +375,6 @@ namespace {
             }
             const auto requestId = arguments["requestId"].asString();
             const auto stats     = generate(s, messages, sampling, [&](const engine::TokenEvent& event, const Tokenizer&) {
-                if (!event.text.empty() && sink)
-                    sink(Json::object().set("type", "token").set("requestId", requestId).set("text", event.text).set("reasoning", event.reasoning).dump());
                 return true;
             }, {}, {}, requestId);
             Json result = engine::toJson(stats);
