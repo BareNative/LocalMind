@@ -100,7 +100,8 @@ inline float silu(float x) {
 
 namespace lm::kernels {
 
-namespace {
+// Not an unnamed namespace: GCC 16 refuses an unnamed namespace in a module interface unit whose entities are reachable from it.
+namespace detail {
     class Pool {
     public:
         static Pool& instance() {
@@ -224,7 +225,9 @@ namespace {
         return total;
 #endif
     }
-}   // namespace
+}   // namespace detail
+
+using namespace detail;
 
 void parallelFor(std::size_t count, std::size_t grain, const std::function<void(std::size_t, std::size_t)>& fn) {
     Pool::instance().run(count, grain, fn);

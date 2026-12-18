@@ -64,7 +64,8 @@ std::vector<std::string_view> tekkenSplit(std::string_view text);
 
 // --- Implementation --------------------------------------------------------------------------------------------------
 
-namespace {
+// Not an unnamed namespace: GCC 16 refuses an unnamed namespace in a module interface unit whose entities are reachable from it.
+namespace lm::tokenizerDetail {
 
 struct CategoryRange {
     std::uint32_t first, last;
@@ -223,9 +224,11 @@ std::string base64Decode(std::string_view in) {
     return out;
 }
 
-}   // namespace
+}   // namespace lm::tokenizerDetail
 
 namespace lm {
+
+using namespace tokenizerDetail;
 
 std::vector<std::string_view> tekkenSplit(std::string_view text) {
     const auto                    chars = decodeUtf8(text);
