@@ -1,0 +1,27 @@
+# Décisions d'architecture
+
+Ce dossier garde les décisions d'architecture de LocalMind (*Architecture Decision Records*, ADR). Une ADR dit **pourquoi**
+le code est fait ainsi, ce que le code ne dit pas : le contexte, le choix retenu, ce qu'il coûte. Elles sont écrites **en
+français**, comme le reste de la documentation.
+
+## Quand en écrire une
+
+Une décision mérite une ADR quand un lecteur du code se demanderait « pourquoi pas autrement ? » : un choix d'outil, de format,
+de structure des modules, de compromis entre vitesse et exactitude, ou une règle de méthode. Un correctif ou une fonctionnalité
+qui suit les choix existants n'en demande pas.
+
+## Comment
+
+1. Copier [0000-modele.md](0000-modele.md) en `NNNN-titre-court.md`, `NNNN` étant le numéro suivant de la liste.
+2. La proposer dans la pull request qui met la décision en œuvre (ou juste avant), avec le statut `proposée`.
+3. Une ADR acceptée ne se réécrit pas : une décision qui change donne une **nouvelle** ADR, qui `remplace` l'ancienne, dont le
+   statut devient `remplacée par NNNN`.
+
+## Liste
+
+| N° | Titre | Statut |
+| --- | --- | --- |
+| [0001](0001-enregistrer-les-decisions.md) | Enregistrer les décisions d'architecture | acceptée |
+| [0002](0002-modules-cpp23-et-facade.md) | Modules C++23 et façade pour le code à en-têtes | acceptée |
+| [0003](0003-placement-mesure-sur-trois-niveaux.md) | Placer les poids sur trois niveaux d'après des mesures | acceptée |
+| [0004](0004-chemin-de-reference-et-egalite-binaire.md) | Garder un chemin de référence et comparer bit à bit | acceptée |
