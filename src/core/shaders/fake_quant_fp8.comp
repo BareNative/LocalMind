@@ -1,0 +1,36 @@
+// LocalMind - rounds a region of the scratch buffer to FP8 E4M3 with one power-of-two scale per 32 values: the
+// activation quantisation of the MXFP8 / W4A8 layers. One invocation per block of 32.
+#version 450
+layout(local_size_x = 64) in;
+layout(std430, set = 0, binding = 0) readonly buffer Weights { uint w[]; };
+layout(std430, set = 0, binding = 1) buffer Scratch { float s[]; };
+layout(push_constant) uniform Parameters {
+    uint blocks;
+    uint inputOffset;
+    uint outputOffset;
+} p;
+
+float roundE4M3(float value) {
+    const float magnitude = abs(value);
+    float rounded;
+    if (!(magnitude < 448.0)) rounded = 448.0;
+    else if (magnitude < 0.015625) rounded = roundEven(magnitude * 512.0) * (1.0 / 512.0);
+    else {
+        int exponent;
+        frexp(magnitude, exponent);
+        const float step = ldexp(1.0, exponent - 4);
+        rounded = min(448.0, roundEven(magnitude / step) * step);
+    }
+    return value < 0.0 ? -rounded : rounded;
+}
+
+void main() {
+    const uint block = gl_GlobalInvocationID.x;
+    if (block >= p.blocks) return;
+    const uint source = p.inputOffset + block * 32u, target = p.outputOffset + block * 32u;
+    float amax = 0.0;
+    for (uint i = 0u; i < 32u; ++i) amax = max(amax, abs(s[source + i]));
+    const float scale   = uintBitsToFloat((floatBitsToUint(amax * (1.0 / 448.0)) + 0x007FFFFFu) & 0x7F800000u);
+    const float inverse = scale == 0.0 ? 0.0 : 1.0 / scale;
+    for (uint i = 0u; i < 32u; ++i) s[target + i] = roundE4M3(s[source + i] * inverse) * scale;
+}

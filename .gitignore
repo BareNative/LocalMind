@@ -1,0 +1,4 @@
+build*/
+.cache/
+*.part
+compile_commands.json
