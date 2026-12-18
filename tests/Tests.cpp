@@ -179,6 +179,18 @@ int main() {
         inventory.disks[1].holdsModelCache = false;
         check(lm::plan::describe(inventory, now, lm::Json(), lm::Json(), lm::Json()).ssdFreeBytes == 900 * GiB, "without a cache volume, the roomiest one");
     }
+    {   // resuming a conversation: which tokens of the new prompt the state already holds
+        using Ids         = std::vector<std::int32_t>;
+        const auto resume = [](const Ids& fed, std::size_t checkpoint, const Ids& prompt) { return lm::engine::resumePoint(fed, checkpoint, prompt); };
+        check(resume({}, 0, {1, 2, 3}) == 0, "resume: nothing was fed");
+        check(resume({1, 2, 3, 4}, 2, {1, 2, 3, 4, 5}) == 4, "resume: the prompt extends the live state");
+        check(resume({1, 2, 3, 90, 91, 4}, 2, {1, 2, 3, 4, 5}) == 2, "resume: dropped reasoning goes back to the checkpoint");
+        check(resume({1, 2, 3, 4}, 2, {1, 2, 3}) == 2, "resume: the same prompt again feeds its last token");
+        check(resume({1, 2, 3}, 0, {1, 2, 3}) == 0, "resume: no logits are kept for a prompt already read");
+        check(resume({1, 2, 3, 4}, 3, {1, 2, 9, 4, 5}) == 0, "resume: a change before the checkpoint starts over");
+        check(resume({1, 2}, 1, {7, 8, 9}) == 0, "resume: another conversation starts over");
+        check(resume({1, 2}, 1, {}) == 0, "resume: empty prompt");
+    }
     {   // Tekken pre-split: the pieces a backtracking regex engine gives for the published pattern
         const auto same = [](std::string_view text, std::vector<std::string_view> expected) { return lm::tekkenSplit(text) == expected; };
         check(same("Hello world", {"Hello", " world"}), "split words");

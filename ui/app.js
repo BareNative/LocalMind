@@ -436,7 +436,7 @@ function renderEngine(state) {
     if (!stats) return;
     const speed = stats.generatedTokens > 1 ? stats.tokensPerSecond : 0;
     $("speed").textContent = speed ? fr.format(speed) : "–";
-    $("prompt-speed").textContent = stats.promptSeconds ? `${fr.format(stats.promptTokensPerSecond)} tokens/s sur ${stats.promptTokens} tokens de prompt` : "";
+    $("prompt-speed").textContent = stats.promptSeconds ? `${fr.format(stats.promptTokensPerSecond)} tokens/s sur ${stats.promptTokens - stats.reusedTokens} tokens de prompt${stats.reusedTokens ? ` (${stats.reusedTokens} déjà lus)` : ""}` : "";
     const parts = [["Attention linéaire (GDP)", stats.linearAttentionSeconds, "#ff8a3d"], ["Attention sparse", stats.sparseAttentionSeconds, "#f2c14e"],
                    ["Experts routés", stats.routedExpertSeconds, "#4da3ff"], ["Experts partagés et FFN", stats.sharedExpertSeconds, "#3ecf8e"],
                    ["Tête de sortie", stats.headSeconds, "#9a7bff"], ["Résiduel", stats.residualSeconds, "#8b97aa"]];
