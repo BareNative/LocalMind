@@ -122,7 +122,9 @@ jobs:
                 name="$(basename "$dependency")"
                 if [ ! -f "dist/$name" ]; then
                   source="$dependency"
-                  case "$dependency" in @rpath/*) source="$(brew --prefix llvm)/lib/c++/$name" ;; esac
+                  case "$dependency" in
+                    @rpath/*) source="$(find "$(brew --prefix llvm)/lib" -name "$name" -print -quit)" ;;
+                  esac
                   cp -L "$source" "dist/$name"
                   chmod u+w "dist/$name"
                   install_name_tool -id "@executable_path/$name" "dist/$name"
