@@ -18,7 +18,7 @@ ctest --test-dir build --output-on-failure
 - WebFront est pris dans `../WebFront` s'il existe, sinon téléchargé. cppmcache sert de cache de compilation s'il est trouvé.
 - Deux contrôles s'ajoutent quand leur variable d'environnement est donnée : `LOCALMIND_TEST_TEKKEN=<tekken.json>` (le tokenizer
   contre `mistral-common`) et `LOCALMIND_TEST_MODEL=<owner/name>` (une course longue avec le vrai modèle, qui pèse 59 Gio : à ne
-  lancer que sur une machine qui l'a). Les tests qui en ont besoin sont ignorés sans elles.
+  lancer que sur une machine qui l'a). Les scénarios qui en ont besoin sont sautés sans elles.
 - Aucun test ne doit exiger un GPU : sans périphérique Vulkan, ce qui en dépend est ignoré. `LOCALMIND_TEST_SOFTWARE_GPU=1` les fait
   tourner sur lavapipe (`VK_DRIVER_FILES=/usr/share/vulkan/icd.d/lvp_icd.json`, paquet `mesa-vulkan-drivers`) et échoue s'il n'en trouve pas ; la CI le fait sous Linux.
 
@@ -27,9 +27,17 @@ ctest --test-dir build --output-on-failure
 - `src/core/` : le cœur, en modules nommés C++23 (`lm.json`, `lm.engine`, …). Les en-têtes tiers et standard ne se trouvent que dans les fragments de module globaux.
 - `src/app/Api.hpp` et `Api.cpp` : la façade, seule unité qui importe les modules et que du code à en-têtes peut appeler. `Main.cpp` (WebFront) ne voit qu'elle ; tout y circule en JSON. Voir l'ADR 0002.
 - `ui/` : l'interface (HTML, CSS, JavaScript sans dépendance), embarquée dans l'exécutable.
-- `tests/` : les tests ; `tests/data/` : les données de référence (ids de `mistral-common`).
+- `tests/` : les tests, des scénarios du framework BDD de WebFront (`webfront::bdd`, ADR 0006), rangés par sujet ; `tests/data/` : les données de référence (ids de `mistral-common`).
 - `tools/` : scripts de génération et de contrôle (Python).
 - `.github/workflows/` : la CI.
+
+## Écrire un test
+
+Un test est un `Scenario` de `webfront::bdd`, dans le fichier de son sujet (`tests/*Tests.cpp`, enregistré dans `CMakeLists.txt`) :
+un titre qui dit le comportement, un `given` qui pose la situation, un `then` qui dit ce qu'on en attend, et `expect(condition, "ce
+qui est vérifié")` pour chaque contrôle. Le corps du scénario est un lambda sans capture. Un scénario qui a besoin de ce que la
+machine n'a pas (un fichier, le vrai modèle, un GPU matériel) se saute avec `skip("raison")`. Un scénario se lance seul :
+`build/localmind_tests --exact "<titre>"` (`--list` les liste). La documentation du framework est `docs/BDD.md` dans WebFront.
 
 ## Règles du code
 

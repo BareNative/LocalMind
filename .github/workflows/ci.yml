@@ -130,7 +130,7 @@ jobs:
         shell: bash
         run: |
           VK_DRIVER_FILES=/usr/share/vulkan/icd.d/lvp_icd.json vulkaninfo --summary | grep -E "deviceName|deviceType"
-          VK_DRIVER_FILES=/usr/share/vulkan/icd.d/lvp_icd.json LOCALMIND_TEST_SOFTWARE_GPU=1 build/localmind_tests | tee lavapipe.log
+          VK_DRIVER_FILES=/usr/share/vulkan/icd.d/lvp_icd.json LOCALMIND_TEST_SOFTWARE_GPU=1 build/localmind_tests --exact "Vulkan products against the CPU" | tee lavapipe.log
           grep -q "^GPU product on llvmpipe" lavapipe.log
           grep -q "^GPU experts: " lavapipe.log
 

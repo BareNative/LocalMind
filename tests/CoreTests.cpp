@@ -1,0 +1,166 @@
+// LocalMind - scenarios of the core: JSON, safetensors, planner, hub space, conversation state.
+#include <algorithm>
+#include <cmath>
+#include <cstdint>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <random>
+#include <string>
+#include <vector>
+
+#include <webfront/testing/bdd/Core.hpp>
+
+#include "Support.hpp"
+
+import lm.compute;
+import lm.engine;
+import lm.hub;
+import lm.hw;
+import lm.json;
+import lm.kernels;
+import lm.model;
+import lm.openai;
+import lm.plan;
+import lm.tokenizer;
+import lm.util;
+
+using namespace webfront::bdd;
+using lm::Json;
+
+namespace {
+const Scenario jsonDocuments{"JSON documents", [] {
+    given("a JSON text with arrays, nested objects and escaped characters", [&] {
+        then("it reads back the values it holds, writes the same text again and refuses malformed input", [&] {
+            const auto j = Json::parse(R"({"a":[1,2.5,true,null,"x\n\u00e9\ud83d\ude00"],"b":{"c":-3}})");
+            expect(j["a"].items().size() == 5, "json array size");
+            expect(j["a"].items()[1].asNumber() == 2.5, "json number");
+            expect(j["b"]["c"].asInt() == -3, "json nested");
+            expect(j["a"].items()[4].asString() == "x\n\xc3\xa9\xf0\x9f\x98\x80", "json unicode escapes");
+            expect(Json::parse(j.dump()).dump() == j.dump(), "json round trip");
+            bool threw = false;
+            try {
+                Json::parse("{\"a\":}");
+            }
+            catch (const std::exception&) {
+                threw = true;
+            }
+            expect(threw, "json rejects malformed input");
+        });
+    });
+}};
+
+const Scenario safetensorsHeader{"Safetensors header", [] {
+    given("a safetensors file whose header lists an expert and a trunk tensor", [&] {
+        then("the header is read once it is complete, with the offsets of the tensors, and each tensor is classified", [&] {
+            const std::string   header = R"({"__metadata__":{"format":"pt"},"layers.3.experts.7.w1.weight":{"dtype":"U8","shape":[4096,384],"data_offsets":[0,1572864]},"norm.weight":{"dtype":"BF16","shape":[3072],"data_offsets":[1572864,1579008]}})";
+            std::string         file(8, '\0');
+            const std::uint64_t n = header.size();
+            std::memcpy(file.data(), &n, 8);
+            file += header;
+            std::vector<lm::model::Tensor> tensors;
+            expect(lm::model::parseSafetensorsHeader(file.substr(0, 20), 0, tensors) == 0, "safetensors asks for more bytes");
+            expect(lm::model::parseSafetensorsHeader(file, 0, tensors) == 8 + n, "safetensors header size");
+            expect(tensors.size() == 2 && tensors[0].offset == 8 + n && tensors[1].size == 6144, "safetensors tensors");
+            expect(lm::model::classify(tensors[0], lm::model::Family::nemochonk) == lm::model::WeightClass::expert, "expert class");
+            expect(lm::model::classify(tensors[1], lm::model::Family::nemochonk) == lm::model::WeightClass::trunk, "trunk class");
+        });
+    });
+}};
+
+const Scenario nanoPlacement{"Placement of Mistral 5 Nano", [] {
+    given("the parameters of Mistral 5 Nano and the machines the planner knows", [&] {
+        then("the architecture is detected and the planner places every expert once, within the budgets", [&] {
+            const auto info = nano();
+            const auto& a   = info.architecture;
+            expect(a.family == lm::model::Family::nemochonk, "nemochonk detected");
+            expect(a.layers == 40 && a.moeLayers == 28 && a.expertsPerLayer == 512 && a.expertsPerToken == 10, "nemochonk geometry");
+            expect(info.weights.expertCount == 14336, "expert count");
+            expect(info.weights.bytesPerExpert == 4096ULL * 768 + 4096ULL * 768 / 16, "bytes per expert");
+            for (const auto& machine : lm::plan::presets()) {
+                const auto plan = lm::plan::place(info, machine);
+                expect(plan.expertsVram + plan.expertsRam + plan.expertsSsd == info.weights.expertCount, "every expert is placed once");
+                expect(std::fabs(plan.hitVram + plan.hitRam + plan.hitSsd - 1.0) < 1e-9, "hit shares sum to one");
+                expect(plan.vramBytes <= plan.vramBudget || machine.unified, "VRAM budget respected");
+                expect(machine.unified ? plan.vramBytes + plan.ramBytes <= plan.ramBudget : plan.ramBytes <= plan.ramBudget, "RAM budget respected");
+                expect(plan.tokensPerSecond > 0, "speed estimated");
+            }
+            const auto presets = lm::plan::presets();
+            expect(lm::plan::place(info, presets[1]).tokensPerSecond > lm::plan::place(info, presets[0]).tokensPerSecond, "32 GiB card beats 16 GiB card");
+            expect(lm::plan::place(info, presets[2]).expertsSsd > 0, "a 16 GiB machine streams experts from the SSD");
+        });
+    });
+}};
+
+const Scenario integratedGpuMemory{"Memory of an integrated GPU", [] {
+    given("an integrated GPU, with unified memory or with a carve-out reserved by the firmware", [&] {
+        then("the planner counts the carve-out as the memory of the GPU and the rest as shared", [&] {
+            constexpr std::uint64_t GiB = std::uint64_t{1} << 30;
+            lm::hw::Inventory inventory;
+            inventory.cpu.physicalCores     = 16;
+            inventory.memory.totalBytes     = 32 * GiB;
+            inventory.memory.availableBytes = 7 * GiB;
+            lm::hw::Gpu gpu;
+            gpu.name        = "Radeon 8060S";
+            gpu.kind        = lm::hw::GpuKind::integrated;
+            gpu.vulkanIndex = 0;
+            gpu.vramTotalBytes   = 96 * GiB;   // Windows, 96 GiB set aside in the firmware
+            gpu.sharedTotalBytes = 16 * GiB;
+            inventory.gpus.push_back(gpu);
+            const lm::hw::Sample now;
+            const auto carveOut = lm::plan::describe(inventory, now, lm::Json(), lm::Json(), lm::Json());
+            expect(!carveOut.unified && carveOut.vramBytes == 96 * GiB, "a firmware carve-out is the GPU's own memory");
+            expect(lm::plan::place(nano(), carveOut).expertsVram > 0, "experts go to a firmware carve-out");
+            inventory.gpus[0].vramTotalBytes   = 512 << 20;   // Linux, small carve-out and a large GTT
+            inventory.gpus[0].sharedTotalBytes = 24 * GiB;
+            const auto unified = lm::plan::describe(inventory, now, lm::Json(), lm::Json(), lm::Json());
+            expect(unified.unified && unified.vramBytes == 7 * GiB, "a small carve-out with a large GTT is unified memory");
+            inventory.gpus[0].vramTotalBytes   = 16 * GiB;   // one device-local heap that is part of the system memory
+            inventory.gpus[0].sharedTotalBytes = 0;
+            const auto single = lm::plan::describe(inventory, now, lm::Json(), lm::Json(), lm::Json());
+            expect(single.unified && single.vramBytes == 7 * GiB, "a single device-local heap inside the system memory is unified memory");
+        });
+    });
+}};
+
+const Scenario downloadSpace{"Space for a download", [] {
+    given("a hub cache on one volume and a roomier volume elsewhere", [&] {
+        then("the space a download needs is looked for on the volume of the cache, not on the roomiest one", [&] {
+            constexpr std::uint64_t GiB = std::uint64_t{1} << 30;
+            lm::hw::Inventory inventory;
+            lm::hw::Disk cache, other;
+            cache.mountPoint = "C:\\";
+            cache.freeBytes  = 100 * GiB;
+            cache.holdsModelCache = true;
+            other.mountPoint = "D:\\";
+            other.freeBytes  = 900 * GiB;
+            inventory.disks  = {other, cache};
+            const lm::hw::Sample now;
+            expect(lm::plan::describe(inventory, now, lm::Json(), lm::Json(), lm::Json()).ssdFreeBytes == 100 * GiB, "free space is the one of the cache volume");
+            inventory.disks[1].freeBytes = 0;
+            expect(lm::plan::describe(inventory, now, lm::Json(), lm::Json(), lm::Json()).ssdFreeBytes > 0, "a full cache volume is not an unknown one");
+            inventory.disks[1].freeBytes = 100 * GiB;
+            inventory.disks[1].holdsModelCache = false;
+            expect(lm::plan::describe(inventory, now, lm::Json(), lm::Json(), lm::Json()).ssdFreeBytes == 900 * GiB, "without a cache volume, the roomiest one");
+        });
+    });
+}};
+
+const Scenario conversationResume{"Resuming a conversation", [] {
+    given("the tokens a state has read and the checkpoint it keeps", [&] {
+        then("the new prompt resumes from the longest prefix the state still holds", [&] {
+            using Ids         = std::vector<std::int32_t>;
+            const auto resume = [](const Ids& fed, std::size_t checkpoint, const Ids& prompt) { return lm::engine::resumePoint(fed, checkpoint, prompt); };
+            expect(resume({}, 0, {1, 2, 3}) == 0, "resume: nothing was fed");
+            expect(resume({1, 2, 3, 4}, 2, {1, 2, 3, 4, 5}) == 4, "resume: the prompt extends the live state");
+            expect(resume({1, 2, 3, 90, 91, 4}, 2, {1, 2, 3, 4, 5}) == 2, "resume: dropped reasoning goes back to the checkpoint");
+            expect(resume({1, 2, 3, 4}, 2, {1, 2, 3}) == 2, "resume: the same prompt again feeds its last token");
+            expect(resume({1, 2, 3}, 0, {1, 2, 3}) == 0, "resume: no logits are kept for a prompt already read");
+            expect(resume({1, 2, 3, 4}, 3, {1, 2, 9, 4, 5}) == 0, "resume: a change before the checkpoint starts over");
+            expect(resume({1, 2}, 1, {7, 8, 9}) == 0, "resume: another conversation starts over");
+            expect(resume({1, 2}, 1, {}) == 0, "resume: empty prompt");
+        });
+    });
+}};
+
+}   // namespace

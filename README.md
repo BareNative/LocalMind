@@ -50,6 +50,9 @@ cmake --build build
 ctest --test-dir build
 ```
 
+Les tests sont des scénarios du framework BDD de WebFront ; CTest en compte un par scénario, et saute ceux dont la machine
+n'a pas les moyens (voir ci-dessous). `build/localmind_tests --list` les liste, `--exact "<titre>"` en lance un.
+
 Deux contrôles s'ajoutent quand leur variable d'environnement est donnée :
 
 - `LOCALMIND_TEST_TEKKEN=<tekken.json>` : le tokenizer est comparé jeton à jeton aux ids de `mistral-common` (la CI le fait) ;

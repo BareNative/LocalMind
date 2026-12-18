@@ -99,9 +99,17 @@ localmind_enable_cache(localmind)
 
 if(LOCALMIND_BUILD_TESTS)
     enable_testing()
-    add_executable(localmind_tests tests/Tests.cpp)
-    target_link_libraries(localmind_tests PRIVATE localmind_core)
+    # The tests are scenarios of the behaviour-driven framework of WebFront (webfront::bdd): CTest gets one case per scenario.
+    add_executable(localmind_tests
+        tests/Main.cpp
+        tests/CoreTests.cpp
+        tests/TokenizerTests.cpp
+        tests/KernelTests.cpp
+        tests/OpenAiTests.cpp
+        tests/ModelTests.cpp)
+    target_link_libraries(localmind_tests PRIVATE localmind_core WebFront::Bdd)
     target_compile_definitions(localmind_tests PRIVATE LOCALMIND_TEST_DATA="${CMAKE_CURRENT_SOURCE_DIR}/tests/data")
     localmind_enable_cache(localmind_tests)
-    add_test(NAME localmind_tests COMMAND localmind_tests)
+    # The run with the real model (LOCALMIND_TEST_MODEL) reads thousands of tokens on the CPU by default: the timeout lets it finish.
+    webfront_bdd_discover_tests(localmind_tests TEST_PREFIX "LocalMind." PROPERTIES TIMEOUT 7200)
 endif()
