@@ -119,6 +119,19 @@ const Scenario toolCalls{"The follow-up shows the calls the model makes and thei
             expect(!calls[0]["complete"].asBool() && calls[0]["name"].asString() == "get_weather" && calls[0]["arguments"].asString().empty(), "first the name is known");
             expect(calls[1]["complete"].asBool() && calls[1]["state"].asString() == "requested" && calls[1]["arguments"].asString() == "{\"city\": \"Paris\"}" && calls[1]["callId"].asString() == calls[0]["callId"].asString(), "then the arguments are whole, the call is requested");
         });
+        then("two assemblers under the same seed name the calls alike, so that a client's results find them", [&] {
+            const auto mock = lm::engine::loadMock(path);
+            lm::engine::SamplingOptions sampling;
+            sampling.tools = tools;
+            lm::openai::Assembler first("chatcmpl-seed"), second("chatcmpl-seed"), other("chatcmpl-other");
+            (void)mock->generate({{"user", "What is the weather?"}}, sampling, [&](const lm::engine::TokenEvent& event) {
+                (void)first.feed(event, mock->tokenizer());
+                (void)second.feed(event, mock->tokenizer());
+                (void)other.feed(event, mock->tokenizer());
+                return true;
+            });
+            expect(first.calls().size() == 1 && first.calls()[0].id == second.calls()[0].id && first.calls()[0].id.size() == 9 && first.calls()[0].id != other.calls()[0].id, "same seed, same id; another request, another id");
+        });
         then("a generation cut short in the middle of a call makes it failed", [&] {
             // Control tokens count as tokens: a limit of three stops inside the call (two tokens of reasoning, then the call).
             for (std::uint32_t limit = 1; limit < 40; ++limit) {

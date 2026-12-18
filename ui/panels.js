@@ -269,11 +269,13 @@ function paintCache(request) {
 
 const toolStates = { requested: "demandé", approved: "approuvé", running: "en cours", done: "terminé", failed: "échec", streaming: "en cours d'écriture" };
 const tools = { calls: [], elements: null };
+// Kept in the storage of the page, which the windows of the interface share: a detached panel edits what the conversation sends.
+const toolsKey = "localmind.tools";
 const sampleTools = JSON.stringify([{ type: "function", function: { name: "get_weather", description: "Météo d'une ville", parameters: { type: "object", properties: { city: { type: "string" } }, required: ["city"] } } }], null, 2);
 
 /** The functions offered to the model, as the text area holds them: null for none, or an Error to show. */
 export function offeredTools() {
-    const text = tools.elements?.definition.value.trim();
+    const text = (localStorage.getItem(toolsKey) ?? "").trim();
     if (!text) return null;
     const parsed = JSON.parse(text);
     if (!Array.isArray(parsed)) throw new Error("les outils forment une liste JSON");
@@ -285,10 +287,11 @@ definePanel({
     title: "Outils",
     build() {
         const e = tools.elements = {
-            definition: h("textarea", { rows: 6, spellcheck: "false", "aria-label": "Outils proposés au modèle, en JSON", placeholder: "[ { \"type\": \"function\", \"function\": { \"name\": …, \"parameters\": … } } ]" }),
+            definition: h("textarea", { rows: 6, spellcheck: "false", "aria-label": "Outils proposés au modèle, en JSON", oninput: event => localStorage.setItem(toolsKey, event.target.value), placeholder: "[ { \"type\": \"function\", \"function\": { \"name\": …, \"parameters\": … } } ]" }),
             list: h("ol", { class: "calls", "aria-label": "Appels d'outils" }),
         };
-        const example = h("button", { type: "button", onclick: () => { e.definition.value = sampleTools; } }, "Exemple");
+        e.definition.value = localStorage.getItem(toolsKey) ?? "";
+        const example = h("button", { type: "button", onclick: () => { e.definition.value = sampleTools; localStorage.setItem(toolsKey, sampleTools); } }, "Exemple");
         const box = h("div", { class: "panel-body" },
             h("details", {}, h("summary", {}, "Outils proposés au modèle"), h("p", { class: "dim" }, "Liste de fonctions au format de l'API OpenAI. Elles sont envoyées avec chaque message de la conversation. LocalMind affiche les appels du modèle ; il ne les exécute pas."), e.definition, example),
             e.list);

@@ -62,7 +62,7 @@ class Recorder {
 public:
     using Clock = std::function<double()>;   // seconds, from any origin, never going back
 
-    Recorder(std::string requestId, std::uint32_t maxTokens, Clock clock = {}) : id(std::move(requestId)), limit(maxTokens), clock(clock ? std::move(clock) : Clock(steady)) {
+    Recorder(std::string requestId, std::uint32_t maxTokens, Clock clock = {}) : id(std::move(requestId)), limit(maxTokens), clock(clock ? std::move(clock) : Clock(steady)), assembler(id) {
         origin = this->clock();
     }
 

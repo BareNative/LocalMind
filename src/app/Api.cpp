@@ -577,7 +577,7 @@ namespace {
         }
         const auto id      = openai::newCompletionId();
         const auto created = openai::now();
-        openai::Assembler assembler;
+        openai::Assembler assembler(id);   // the calls are named as the panels name them: a client's results find their call
         engine::Stats     stats;
         bool              gone = false;
         // The answer starts when the model is about to work, or as soon as the request has to wait for its turn: a client that goes
