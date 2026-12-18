@@ -282,6 +282,7 @@ int main(int argc, char** argv) {
         for (int i = 0; i < 4; ++i) std::snprintf(token + 8 * i, 9, "%08x", random());
         options.apiToken = token;
         std::printf("LocalMind: the server listens on %s: the API token is %s\n", address.c_str(), token);
+        std::fflush(stdout);   // a supervisor or a log file reads the token from a pipe: it must not wait in a buffer
     }
     lm::api::start(options);
     if (!run.repository.empty()) {
