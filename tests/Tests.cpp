@@ -487,6 +487,13 @@ int main() {
                 });
                 check(calling.calls().size() == 1 && calling.calls()[0].name == "get_weather" && calling.calls()[0].arguments == "{\"city\": \"Paris\"}" && calling.calls()[0].id.size() == 9, "a function call is assembled");
                 check(calling.finishReason(callStats) == "tool_calls" && calling.message()["content"].isNull() && calling.message()["tool_calls"].items().size() == 1, "the message carries the call, finish_reason tool_calls");
+                bool cutShortSaysLength = true;   // a limit reached anywhere in the call, control tokens included, is a length stop
+                for (std::uint32_t limit = 1; limit < callStats.generatedTokens; ++limit) {
+                    auto limited      = withTools;
+                    limited.maxTokens = limit;
+                    cutShortSaysLength = cutShortSaysLength && mock->generate({{"user", "What is the weather?"}}, limited, [](const lm::engine::TokenEvent&) { return true; }).stopReason == "length";
+                }
+                check(cutShortSaysLength, "a call cut short by max_tokens is a length stop");
                 std::string streamedArguments, announcedName;
                 for (const auto& delta : deltas)
                     for (const auto& call : delta["tool_calls"].items()) {

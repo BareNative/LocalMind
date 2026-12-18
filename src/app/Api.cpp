@@ -486,7 +486,7 @@ namespace {
                 window    = s.promptWindow;
             }
             if (tokenizer && window > 0) {
-                const auto prompt = tokenizer->encodeChat(chat.messages, chat.sampling.reasoningEffort);
+                const auto prompt = tokenizer->encodeChat(chat.messages, chat.sampling.reasoningEffort, chat.sampling.tools);
                 if (prompt.size() > window)
                     throw openai::Error(400, "invalid_request_error", "the prompt has " + std::to_string(prompt.size()) + " tokens, more than the context window of " + std::to_string(window), "messages");
             }

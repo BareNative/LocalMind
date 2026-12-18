@@ -88,7 +88,12 @@ namespace {
             else if (!options.tools.items().empty() && question.find("weather") != std::string::npos) {
                 const auto emit = [&](const char* control, const std::string& text) {
                     const auto id = tokens.control(control);
-                    if (id < 0 || counters.generatedTokens >= options.maxTokens) return;
+                    if (!open || id < 0) return;
+                    if (counters.generatedTokens >= options.maxTokens) {   // cut short before the call is whole
+                        counters.stopReason = "length";
+                        open                = false;
+                        return;
+                    }
                     ++counters.generatedTokens;
                     ++fed;
                     if (onToken && !onToken({id, {}, false})) open = false;
