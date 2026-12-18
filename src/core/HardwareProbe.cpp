@@ -336,7 +336,8 @@ namespace {
     [[maybe_unused]] std::vector<Disk> probeGenericDisks() {
         std::vector<Disk>     disks;
         std::set<std::string> seen;
-        for (const auto& candidate : {util::hubCacheDirectory(), util::homeDirectory()}) {
+        const auto cacheDirectory = util::hubCacheDirectory();
+        for (const auto& candidate : {cacheDirectory, util::homeDirectory()}) {
             std::error_code ec;
             fs::path        existing = candidate;
             while (!existing.empty() && !fs::exists(existing, ec) && existing.has_parent_path() && existing != existing.parent_path())
@@ -350,6 +351,7 @@ namespace {
             disk.totalBytes = space.capacity;
             disk.freeBytes  = space.available;
             disk.transport  = "unknown";
+            disk.holdsModelCache = candidate == cacheDirectory;
             disks.push_back(std::move(disk));
         }
         return disks;
@@ -415,8 +417,11 @@ namespace {
         const auto sameRoot = [](const std::string& a, const std::string& b) {
             return a.size() == b.size() && std::equal(a.begin(), a.end(), b.begin(), [](char x, char y) { return std::tolower(static_cast<unsigned char>(x)) == std::tolower(static_cast<unsigned char>(y)); });
         };
-        for (auto& disk : probeGenericDisks())
-            if (std::none_of(disks.begin(), disks.end(), [&](const Disk& known) { return sameRoot(known.mountPoint, disk.mountPoint); })) disks.push_back(std::move(disk));
+        for (auto& disk : probeGenericDisks()) {
+            const auto known = std::find_if(disks.begin(), disks.end(), [&](const Disk& other) { return sameRoot(other.mountPoint, disk.mountPoint); });
+            if (known == disks.end()) disks.push_back(std::move(disk));
+            else if (disk.holdsModelCache) known->holdsModelCache = true;
+        }
         return disks;
     }
 #endif
