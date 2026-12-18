@@ -100,8 +100,9 @@ jobs:
         shell: bash
         run: ctest --test-dir build --output-on-failure -C Release
 
-      # The executable of macOS is linked against the libc++ of Homebrew LLVM: ship those libraries next to it and make
-      # the rpath relative, so that the artifact runs on a machine that has no Homebrew.
+      # On macOS the executable is linked against libraries of Homebrew (the libc++ of LLVM, the Vulkan loader), by absolute
+      # path. Copy those libraries, and theirs, next to it and point every reference at its own folder, so that the
+      # artifact runs on a machine that has no Homebrew.
       - name: Package the executable
         shell: bash
         run: |
@@ -112,14 +113,29 @@ jobs:
             cp build/localmind dist/
           fi
           if [ "$RUNNER_OS" = macOS ]; then
-            llvm="$(brew --prefix llvm)"
-            for library in $(otool -L dist/localmind | awk '/@rpath\//{print $1}'); do
-              name="${library#@rpath/}"
-              cp -L "$llvm/lib/c++/$name" "$llvm/lib/$name" dist/ 2>/dev/null || true
-              test -f "dist/$name"
-            done
-            install_name_tool -add_rpath @executable_path dist/localmind
+            bundle() {   # bundle <file in dist>: copy what it needs from outside the system, and relink it
+              local file="$1" dependency name
+              while read -r dependency; do
+                case "$dependency" in
+                  /usr/lib/*|/System/*|@executable_path/*|"") continue ;;
+                esac
+                name="$(basename "$dependency")"
+                if [ ! -f "dist/$name" ]; then
+                  source="$dependency"
+                  case "$dependency" in @rpath/*) source="$(brew --prefix llvm)/lib/c++/$name" ;; esac
+                  cp -L "$source" "dist/$name"
+                  chmod u+w "dist/$name"
+                  install_name_tool -id "@executable_path/$name" "dist/$name"
+                  bundle "dist/$name"
+                fi
+                install_name_tool -change "$dependency" "@executable_path/$name" "$file"
+              done < <(otool -L "$file" | tail -n +2 | awk '{print $1}')
+            }
+            bundle dist/localmind
+            codesign --force --sign - dist/*.dylib dist/localmind
             otool -L dist/localmind
+            # It must start without Homebrew in its way.
+            DYLD_PRINT_LIBRARIES=1 dist/localmind --version 2>&1 | grep -c "/opt/homebrew" || true
           fi
           ls -l dist
 
