@@ -1,0 +1,457 @@
+// LocalMind - application services: the unit that joins the modules of the core to header-based callers.
+#include "Api.hpp"
+
+#include <atomic>
+#include <chrono>
+#include <condition_variable>
+#include <deque>
+#include <exception>
+#include <filesystem>
+#include <fstream>
+#include <memory>
+#include <mutex>
+#include <string>
+#include <thread>
+#include <vector>
+
+import lm.engine;
+import lm.hub;
+import lm.hw;
+import lm.json;
+import lm.model;
+import lm.plan;
+import lm.tokenizer;
+import lm.util;
+
+namespace lm::api {
+
+namespace {
+
+    struct Services {
+        hw::Inventory                 inventory;
+        std::unique_ptr<hw::Sampler>  sampler;
+        std::unique_ptr<hub::Hub>     hub;
+        std::mutex                    mutex;   // guards everything below
+        hw::Sample                    lastSample;
+        Json                          memoryBench, gpuBench, diskBench;
+        std::string                   benchStage;
+        double                        benchFraction = -1;   // < 0: no probe running
+        std::function<void(const std::string&)> sink, generationSink;
+
+        // Engine: one model, one generation at a time.
+        std::mutex                      engineMutex;        // held while loading or generating
+        std::unique_ptr<engine::Engine> engine;
+        std::string                     engineRepository;   // guarded by `mutex`
+        std::string                     engineStage;        // loading stage, guarded by `mutex`
+        double                          engineFraction = -1;
+        bool                            generating     = false;
+        std::atomic<bool>               stopGeneration{false};
+        engine::Stats                   liveStats;           // guarded by `mutex`
+        Json                            engineDescription;   // guarded by `mutex`
+        double                          liveTokensPerSecond = 0;
+
+        std::vector<std::thread>          workers;
+        std::thread                       telemetry;
+        std::deque<std::function<void()>> queue;
+        std::condition_variable           wake;
+        bool                              stopping = false;
+
+        std::filesystem::path benchFile() const { return util::dataDirectory() / "benchmarks.json"; }
+
+        /// Vulkan index of the adapter the planner computes on, or -1.
+        int defaultGpu() {
+            const auto chosen = machine();
+            for (const auto& g : inventory.gpus)
+                if (chosen.hasGpu && g.vulkanIndex >= 0 && g.name == chosen.gpuName) return g.vulkanIndex;
+            return -1;
+        }
+
+        plan::Machine machine() {
+            const std::scoped_lock lock(mutex);
+            return plan::describe(inventory, lastSample, memoryBench, gpuBench, diskBench);
+        }
+    };
+
+    std::unique_ptr<Services> services;
+
+    Json benchmarksJson(Services& s) {
+        const std::scoped_lock lock(s.mutex);
+        return Json::object().set("memory", s.memoryBench).set("gpu", s.gpuBench).set("disk", s.diskBench);
+    }
+
+    plan::Request requestFrom(const Json& arguments) {
+        plan::Request request;
+        if (arguments["contextTokens"].isNumber()) request.contextTokens = static_cast<std::uint64_t>(std::max<std::int64_t>(1024, arguments["contextTokens"].asInt()));
+        request.drafter = arguments["drafter"].asBool(true);
+        request.vision  = arguments["vision"].asBool(false);
+        return request;
+    }
+
+    Json describeModel(Services& s, const model::ModelInfo& info, const plan::Request& request, bool withPresets) {
+        const auto machine = s.machine();
+        Json       out     = Json::object();
+        out.set("info", model::toJson(info));
+        out.set("machine", plan::toJson(machine));
+        out.set("plan", plan::toJson(plan::place(info, machine, request)));
+        if (withPresets) {
+            Json presets = Json::array();
+            for (const auto& preset : plan::presets()) {
+                model::ModelInfo remote = info;
+                remote.complete         = true;   // disk space of a reference machine is not this machine's
+                presets.push(Json::object().set("machine", plan::toJson(preset)).set("plan", plan::toJson(plan::place(remote, preset, request))));
+            }
+            out.set("presets", std::move(presets));
+        }
+        return out;
+    }
+
+    Json runBenchmarks(Services& s) {
+        const auto progress = [&](double base, double span) {
+            return [&s, base, span](double fraction, const std::string& stage) {
+                const std::scoped_lock lock(s.mutex);
+                s.benchFraction = base + span * fraction;
+                s.benchStage    = stage;
+            };
+        };
+        const auto memory = hw::toJson(hw::benchMemory(s.inventory, progress(0.0, 0.25)));
+        Json       gpu;
+        const auto machine = s.machine();
+        for (const auto& g : s.inventory.gpus)
+            if (g.vulkanIndex >= 0 && g.name == machine.gpuName) {
+                gpu = hw::toJson(hw::benchGpuTransfer(g.vulkanIndex, progress(0.25, 0.25)));
+                break;
+            }
+        // The storage that matters is the one holding the models: read a weight file when there is one.
+        std::string target = s.hub->modelsDirectory();
+        for (const auto& local : s.hub->localModels())
+            if (!local.shards.empty()) {
+                std::error_code ec;
+                std::string     largest;
+                std::uintmax_t  size = 0;
+                for (const auto& shard : local.shards)
+                    if (const auto n = std::filesystem::file_size(shard, ec); !ec && n > size) size = n, largest = shard;
+                if (size > (std::uintmax_t{1} << 30)) {
+                    target = largest;
+                    break;
+                }
+            }
+        const auto disk = hw::toJson(hw::benchDisk(target, std::uint64_t{4} << 30, progress(0.5, 0.5)));
+        {
+            const std::scoped_lock lock(s.mutex);
+            s.memoryBench   = memory;
+            s.gpuBench      = gpu;
+            s.diskBench     = disk;
+            s.benchFraction = -1;
+            s.benchStage.clear();
+        }
+        const auto all = benchmarksJson(s);
+        std::ofstream(s.benchFile(), std::ios::trunc) << all.dump();
+        return all;
+    }
+
+    Json dispatch(Services& s, const std::string& method, const Json& arguments) {
+        if (method == "hardware") {
+            return Json::object()
+                .set("version", version())
+                .set("inventory", hw::toJson(s.inventory))
+                .set("benchmarks", benchmarksJson(s))
+                .set("machine", plan::toJson(s.machine()))
+                .set("modelsDirectory", s.hub->modelsDirectory());
+        }
+        if (method == "bench") {
+            {
+                const std::scoped_lock lock(s.mutex);
+                if (s.benchFraction >= 0) throw std::runtime_error("the probes are already running");
+                s.benchFraction = 0;
+            }
+            try {
+                return Json::object().set("benchmarks", runBenchmarks(s)).set("machine", plan::toJson(s.machine()));
+            }
+            catch (...) {
+                const std::scoped_lock lock(s.mutex);
+                s.benchFraction = -1;
+                throw;
+            }
+        }
+        if (method == "search") return s.hub->search(arguments["query"].asString(), arguments["author"].asString("mistralai"));
+        if (method == "local") {
+            Json out = Json::array();
+            for (const auto& info : s.hub->localModels()) out.push(describeModel(s, info, requestFrom(arguments), false));
+            return out;
+        }
+        if (method == "inspect") {
+            const auto       repository = arguments["repository"].asString();
+            model::ModelInfo local;
+            const bool       present = s.hub->findLocal(repository, local);
+            // A complete local copy is the truth; otherwise the hub tells what the download would bring.
+            const auto info = present && local.complete ? local : s.hub->remoteInfo(repository);
+            Json       out  = describeModel(s, info, requestFrom(arguments), true);
+            out.set("local", present).set("localComplete", present && local.complete).set("localDirectory", present ? local.directory : std::string{});
+            return out;
+        }
+        if (method == "download") {
+            s.hub->startDownload(arguments["repository"].asString());
+            return Json::object().set("started", true);
+        }
+        if (method == "cancel") {
+            s.hub->cancelDownload(arguments["repository"].asString());
+            return Json::object().set("cancelled", true);
+        }
+        if (method == "load") {
+            const auto       repository = arguments["repository"].asString();
+            model::ModelInfo info;
+            if (!s.hub->findLocal(repository, info)) throw std::runtime_error(repository + " is not on this machine");
+            const std::scoped_lock engineLock(s.engineMutex);
+            {
+                const std::scoped_lock lock(s.mutex);
+                s.engineFraction = 0;
+                s.engineStage    = "starting";
+            }
+            s.engine.reset();
+            engine::LoadOptions options;
+            options.trainedQuantization = arguments["trainedQuantization"].asBool(true);
+            options.gpu                 = arguments["gpu"].isNumber() ? static_cast<int>(arguments["gpu"].asInt()) : s.defaultGpu();
+            try {
+                s.engine = engine::load(info, options, [&](double fraction, const std::string& stage) {
+                    const std::scoped_lock lock(s.mutex);
+                    s.engineFraction = fraction;
+                    s.engineStage    = stage;
+                });
+            }
+            catch (...) {
+                const std::scoped_lock lock(s.mutex);
+                s.engineFraction = -1;
+                s.engineRepository.clear();
+                throw;
+            }
+            const std::scoped_lock lock(s.mutex);
+            s.engineFraction   = -1;
+            s.engineRepository = repository;
+            s.engineDescription = s.engine->description();
+            return Json::object().set("loaded", repository).set("engine", s.engineDescription);
+        }
+        if (method == "unload") {
+            s.stopGeneration = true;
+            const std::scoped_lock engineLock(s.engineMutex);
+            s.engine.reset();
+            const std::scoped_lock lock(s.mutex);
+            s.engineRepository.clear();
+            return Json::object().set("unloaded", true);
+        }
+        if (method == "stop") {
+            s.stopGeneration = true;
+            return Json::object().set("stopping", true);
+        }
+        if (method == "chat") {
+            const std::scoped_lock engineLock(s.engineMutex);
+            if (!s.engine) throw std::runtime_error("no model is loaded");
+            std::vector<ChatMessage> messages;
+            for (const auto& m : arguments["messages"].items()) messages.push_back({m["role"].asString(), m["content"].asString()});
+            if (messages.empty()) throw std::runtime_error("no message");
+            engine::SamplingOptions sampling;
+            sampling.maxTokens       = static_cast<std::uint32_t>(arguments["maxTokens"].asInt(512));
+            sampling.temperature     = static_cast<float>(arguments["temperature"].asNumber(1.0));
+            sampling.seed            = static_cast<std::uint64_t>(arguments["seed"].asInt(0));
+            sampling.reasoningEffort = arguments["reasoningEffort"].asString();
+            std::function<void(const std::string&)> sink;
+            {
+                const std::scoped_lock lock(s.mutex);
+                sink         = s.generationSink;
+                s.generating = true;
+                s.liveStats  = {};
+                s.liveTokensPerSecond = 0;
+            }
+            s.stopGeneration = false;
+            const auto  requestId = arguments["requestId"].asString();
+            std::string pending;   // bytes of an unfinished UTF-8 character
+            const auto  stats = s.engine->generate(messages, sampling, [&](const engine::TokenEvent& event) {
+                pending += event.text;
+                // Emit only whole characters: a token may end in the middle of one.
+                std::size_t whole = pending.size();
+                for (std::size_t back = 1; back <= 3 && back <= pending.size(); ++back) {
+                    const auto byte = static_cast<unsigned char>(pending[pending.size() - back]);
+                    if ((byte & 0xC0) == 0x80) continue;
+                    const std::size_t need = byte >= 0xF0 ? 4 : byte >= 0xE0 ? 3 : byte >= 0xC0 ? 2 : 1;
+                    if (need > back) whole = pending.size() - back;
+                    break;
+                }
+                if (whole > 0 && sink) sink(Json::object().set("type", "token").set("requestId", requestId).set("text", pending.substr(0, whole)).set("reasoning", event.reasoning).dump());
+                pending.erase(0, whole);
+                {
+                    const std::scoped_lock lock(s.mutex);
+                    s.liveStats = s.engine->stats();
+                }
+                return !s.stopGeneration.load();
+            });
+            {
+                const std::scoped_lock lock(s.mutex);
+                s.generating = false;
+                s.liveStats  = stats;
+            }
+            Json result = engine::toJson(stats);
+            result.set("requestId", requestId);
+            if (sink) sink(Json(result).set("type", "done").dump());
+            return result;
+        }
+        throw std::runtime_error("unknown method: " + method);
+    }
+
+    std::string execute(Services& s, const std::string& method, const std::string& arguments) {
+        try {
+            return dispatch(s, method, arguments.empty() ? Json::object() : Json::parse(arguments)).dump();
+        }
+        catch (const std::exception& e) {
+            return Json::object().set("error", e.what()).dump();
+        }
+    }
+
+    void telemetryLoop(Services& s) {
+        while (true) {
+            {
+                std::unique_lock lock(s.mutex);
+                if (s.wake.wait_for(lock, std::chrono::milliseconds(500), [&] { return s.stopping; })) return;
+            }
+            const auto sample = s.sampler->sample();
+            Json       document = Json::object();
+            document.set("sample", hw::toJson(sample));
+            Json downloads = Json::array();
+            for (const auto& d : s.hub->downloads()) downloads.push(hub::toJson(d));
+            document.set("downloads", std::move(downloads));
+            std::function<void(const std::string&)> sink;
+            {
+                const std::scoped_lock lock(s.mutex);
+                s.lastSample = sample;
+                if (s.benchFraction >= 0) document.set("bench", Json::object().set("fraction", s.benchFraction).set("stage", s.benchStage));
+                Json engineState = Json::object();
+                engineState.set("repository", s.engineRepository).set("generating", s.generating);
+                if (s.engineFraction >= 0) engineState.set("loading", Json::object().set("fraction", s.engineFraction).set("stage", s.engineStage));
+                if (!s.engineRepository.empty()) engineState.set("stats", engine::toJson(s.liveStats)).set("description", s.engineDescription);
+                document.set("engine", std::move(engineState));
+                sink = s.sink;
+            }
+            if (sink) sink(document.dump());
+        }
+    }
+
+}   // namespace
+
+std::string run(const RunOptions& options, const std::function<void(const std::string&, bool)>& out, const std::function<void(double, const std::string&)>& progress) {
+    if (!services) return R"({"error":"services not started"})";
+    try {
+        model::ModelInfo info;
+        if (!services->hub->findLocal(options.repository, info)) throw std::runtime_error(options.repository + " is not on this machine");
+        engine::LoadOptions load;
+        load.trainedQuantization = options.trainedQuantization;
+        load.threads             = options.threads;
+        load.gpu                 = options.gpu == -2 ? services->defaultGpu() : options.gpu;
+        const auto model = engine::load(info, load, progress);
+        std::vector<ChatMessage> messages;
+        if (!options.system.empty()) messages.push_back({"system", options.system});
+        messages.push_back({"user", options.prompt});
+        engine::SamplingOptions sampling;
+        sampling.maxTokens       = options.maxTokens;
+        sampling.temperature     = options.temperature;
+        sampling.seed            = options.seed;
+        sampling.reasoningEffort = options.reasoningEffort;
+        const auto stats = model->generate(messages, sampling, [&](const engine::TokenEvent& event) {
+            if (out) out(event.text, event.reasoning);
+            return true;
+        });
+        return engine::toJson(stats).set("engine", model->description()).dump();
+    }
+    catch (const std::exception& e) {
+        return Json::object().set("error", e.what()).dump();
+    }
+}
+
+const char* version() {
+    return "0.1.0";
+}
+
+void start(const Options& options) {
+    if (services) return;
+    services     = std::make_unique<Services>();
+    Services& s  = *services;
+    s.inventory  = hw::probe();
+    s.sampler    = std::make_unique<hw::Sampler>(s.inventory);
+    s.lastSample = s.sampler->sample();
+    std::string models = options.modelsDirectory;
+    if (models.empty()) models = util::env("LOCALMIND_MODELS");
+    if (models.empty()) models = (util::dataDirectory() / "models").string();
+    s.hub = std::make_unique<hub::Hub>(models);
+    if (const auto saved = util::readFile(s.benchFile())) {
+        try {
+            const Json all = Json::parse(*saved);
+            s.memoryBench  = all["memory"];
+            s.gpuBench     = all["gpu"];
+            s.diskBench    = all["disk"];
+        }
+        catch (const std::exception&) {
+        }
+    }
+    for (int i = 0; i < 6; ++i)
+        s.workers.emplace_back([&s] {
+            while (true) {
+                std::function<void()> job;
+                {
+                    std::unique_lock lock(s.mutex);
+                    s.wake.wait(lock, [&] { return s.stopping || !s.queue.empty(); });
+                    if (s.stopping) return;
+                    job = std::move(s.queue.front());
+                    s.queue.pop_front();
+                }
+                job();
+            }
+        });
+    s.telemetry = std::thread([&s] { telemetryLoop(s); });
+}
+
+void stop() {
+    if (!services) return;
+    {
+        const std::scoped_lock lock(services->mutex);
+        services->stopping       = true;
+        services->sink           = nullptr;
+        services->generationSink = nullptr;
+    }
+    services->stopGeneration = true;
+    {
+        const std::scoped_lock engineLock(services->engineMutex);   // waits for a generation in progress
+        services->engine.reset();
+    }
+    services->wake.notify_all();
+    for (auto& worker : services->workers) worker.join();
+    services->telemetry.join();
+    services.reset();
+}
+
+void onTelemetry(std::function<void(const std::string&)> sink) {
+    if (!services) return;
+    const std::scoped_lock lock(services->mutex);
+    services->sink = std::move(sink);
+}
+
+void onGeneration(std::function<void(const std::string&)> sink) {
+    if (!services) return;
+    const std::scoped_lock lock(services->mutex);
+    services->generationSink = std::move(sink);
+}
+
+void call(const std::string& method, const std::string& arguments, std::function<void(const std::string&)> done) {
+    if (!services) {
+        done(R"({"error":"services not started"})");
+        return;
+    }
+    {
+        const std::scoped_lock lock(services->mutex);
+        services->queue.emplace_back([method, arguments, done = std::move(done)] { done(execute(*services, method, arguments)); });
+    }
+    services->wake.notify_one();
+}
+
+std::string callNow(const std::string& method, const std::string& arguments) {
+    if (!services) return R"({"error":"services not started"})";
+    return execute(*services, method, arguments);
+}
+
+}   // namespace lm::api

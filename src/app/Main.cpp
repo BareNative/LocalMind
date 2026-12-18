@@ -1,0 +1,185 @@
+// LocalMind - entry point. Two faces of the same interface: a native window (WebKitGTK, WebView2 or WKWebView
+// through WebFront), or --headless: the HTTP server alone, the interface opened from any web browser.
+#include "Api.hpp"
+
+#include <AppUI.hpp>
+#include <webfront/WebFront.hpp>
+
+#include <atomic>
+#include <chrono>
+#include <csignal>
+#include <cstdio>
+#include <cstdlib>
+#include <memory>
+#include <string>
+#include <string_view>
+#include <thread>
+#include <vector>
+
+namespace {
+
+/// The server alone: nothing is opened on this machine.
+struct HeadlessFrontend {
+    static constexpr webfront::frontend::Action action = webfront::frontend::Action::keepServerRunning;
+    static void                                 initialize() {}
+    static void                                 open(std::string_view, std::string_view) {}
+    static void                                 launch(std::string_view, std::string_view, std::string_view) {}
+};
+
+#if defined(WEBFRONT_NATIVE_WINDOW)
+using WindowFrontend = webfront::frontend::NativeWebViewFrontend;
+#else
+using WindowFrontend = webfront::frontend::DefaultBrowserFrontend;
+#endif
+
+template <typename Frontend>
+using App = webfront::BasicWF<webfront::NetProvider, webfront::fs::DocumentRootFirstFSWith<lmui::AppUI>, webfront::http::DefaultBuffersPolicy, Frontend>;
+
+/// Joins the page to the services: one generic asynchronous call, and the telemetry stream.
+template <typename A>
+void bind(A& app) {
+    // The result of a call comes back as an event carrying the id the page chose: the services never run on the
+    // server thread, which stays free for every connected browser.
+    auto onResult = std::make_shared<decltype(app.broadcast("lmui.onResult"))>(app.broadcast("lmui.onResult"));
+    app.cppFunction("lm.call", [onResult](const std::string& id, const std::string& method, const std::string& arguments) {
+        lm::api::call(method, arguments, [onResult, id](const std::string& json) { (*onResult)(id, json); });
+        return true;
+    });
+    auto onTelemetry = std::make_shared<decltype(app.broadcast("lmui.onTelemetry"))>(app.broadcast("lmui.onTelemetry", {.maxPendingWrites = 2}));
+    lm::api::onTelemetry([onTelemetry](const std::string& json) { (*onTelemetry)(json); });
+    auto onGeneration = std::make_shared<decltype(app.broadcast("lmui.onGeneration"))>(app.broadcast("lmui.onGeneration"));
+    lm::api::onGeneration([onGeneration](const std::string& json) { (*onGeneration)(json); });
+}
+
+std::atomic<bool> interrupted{false};
+
+void usage() {
+    std::puts("LocalMind " LOCALMIND_VERSION_TEXT " - local inference on everyday hardware\n"
+              "\n"
+              "  localmind                      open the interface in a native window\n"
+              "  localmind --headless           serve the interface for a web browser (http://127.0.0.1:9002/)\n"
+              "\n"
+              "  --port <n>                     port of the interface (default 9002, then a free one)\n"
+              "  --address <a>                  listening address in headless mode (default 127.0.0.1)\n"
+              "  --allow-origin <url>           origin allowed to reach the interface remotely, e.g. http://host:9002\n"
+              "  --models <dir>                 where downloaded models are stored\n"
+              "  --ui <dir>                     serve the interface files from a directory (development)\n"
+              "\n"
+              "  --run <owner/name> --prompt <text>   answer one prompt in the terminal with a local model\n"
+              "      [--system <text>] [--effort low|high|max] [--max-tokens n] [--temperature t] [--seed n]\n"
+              "      [--threads n] [--full-precision] [--cpu | --gpu <vulkan index>]\n"
+              "\n"
+              "  --probe                        print the hardware inventory as JSON and exit\n"
+              "  --bench                        run the throughput probes (memory, PCIe, SSD), print them and exit\n"
+              "  --local                        print the local models and their placement and exit\n"
+              "  --inspect <owner/name>         print the content and the placement of a hub repository and exit");
+}
+
+}   // namespace
+
+int main(int argc, char** argv) {
+    const std::vector<std::string_view> arguments(argv + 1, argv + argc);
+    bool                                headless = false;
+    std::string                         port, address, origin, ui, oneShot, oneShotArguments = "{}";
+    lm::api::Options                    options;
+    lm::api::RunOptions                 run;
+    for (std::size_t i = 0; i < arguments.size(); ++i) {
+        const auto& a    = arguments[i];
+        const auto  next = [&]() -> std::string {
+            if (i + 1 >= arguments.size()) {
+                std::fprintf(stderr, "localmind: %.*s needs a value\n", static_cast<int>(a.size()), a.data());
+                std::exit(2);
+            }
+            return std::string(arguments[++i]);
+        };
+        if (a == "--headless") headless = true;
+        else if (a == "--port") port = next();
+        else if (a == "--address") address = next();
+        else if (a == "--allow-origin") origin = next();
+        else if (a == "--models") options.modelsDirectory = next();
+        else if (a == "--ui") ui = next();
+        else if (a == "--probe") oneShot = "hardware";
+        else if (a == "--bench") oneShot = "bench";
+        else if (a == "--local") oneShot = "local";
+        else if (a == "--run") run.repository = next();
+        else if (a == "--prompt") run.prompt = next();
+        else if (a == "--system") run.system = next();
+        else if (a == "--effort") run.reasoningEffort = next();
+        else if (a == "--max-tokens") run.maxTokens = static_cast<unsigned>(std::stoul(next()));
+        else if (a == "--temperature") run.temperature = std::stof(next());
+        else if (a == "--seed") run.seed = std::stoull(next());
+        else if (a == "--threads") run.threads = static_cast<unsigned>(std::stoul(next()));
+        else if (a == "--full-precision") run.trainedQuantization = false;
+        else if (a == "--cpu") run.gpu = -1;
+        else if (a == "--gpu") run.gpu = std::stoi(next());
+        else if (a == "--inspect") {
+            oneShot          = "inspect";
+            oneShotArguments = "{\"repository\":\"" + next() + "\"}";
+        }
+        else {
+            usage();
+            return a == "--help" || a == "-h" ? 0 : 2;
+        }
+    }
+
+    lm::api::start(options);
+    if (!run.repository.empty()) {
+        if (run.prompt.empty()) {
+            std::fputs("localmind: --run needs --prompt\n", stderr);
+            return 2;
+        }
+        bool       reasoning = false;
+        const auto stats     = lm::api::run(
+            run,
+            [&](const std::string& text, bool isReasoning) {
+                if (isReasoning != reasoning) std::fputs(isReasoning ? "\n[raisonnement]\n" : "\n[réponse]\n", stdout);
+                reasoning = isReasoning;
+                std::fputs(text.c_str(), stdout);
+                std::fflush(stdout);
+            },
+            [](double fraction, const std::string& stage) { std::fprintf(stderr, "\r%3.0f %%  %-40s", 100 * fraction, stage.c_str()); });
+        std::fprintf(stderr, "\n%s\n", stats.c_str());
+        lm::api::stop();
+        return stats.find("\"error\"") == std::string::npos ? 0 : 1;
+    }
+    if (!oneShot.empty()) {
+        std::puts(lm::api::callNow(oneShot, oneShotArguments).c_str());
+        lm::api::stop();
+        return 0;
+    }
+
+#if defined(__linux__)
+    // No display server (SSH session, container): the window cannot exist, the browser interface can.
+    if (!headless && std::getenv("DISPLAY") == nullptr && std::getenv("WAYLAND_DISPLAY") == nullptr) {
+        std::puts("LocalMind: no display found, starting in headless mode.");
+        headless = true;
+    }
+#endif
+
+    webfront::WebFrontConfig config{.window = {.title = "LocalMind", .width = 1480, .height = 960}};
+    if (!port.empty()) config.port = port;
+    if (!ui.empty()) config.documentRoot = ui;
+
+    if (headless) {
+        if (!address.empty()) config.address = address;
+        if (!origin.empty()) config.contentPolicy.bridgeAllowedOrigins = {origin};
+        App<HeadlessFrontend> app{config};
+        bind(app);
+        app.start();
+        const auto bound = app.port();
+        std::printf("LocalMind: interface on http://%s:%.*s/  (Ctrl+C to stop)\n", config.address.c_str(), static_cast<int>(bound.size()), bound.data());
+        std::fflush(stdout);
+        std::signal(SIGINT, [](int) { interrupted = true; });
+        std::signal(SIGTERM, [](int) { interrupted = true; });
+        while (!interrupted) std::this_thread::sleep_for(std::chrono::milliseconds(100));
+        lm::api::stop();   // the services stop calling the application before it goes
+        app.shutdown();
+    }
+    else {
+        App<WindowFrontend> app{config};
+        bind(app);
+        app.show();        // returns when the window is closed
+        lm::api::stop();
+    }
+    return 0;
+}

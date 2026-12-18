@@ -1,0 +1,87 @@
+// LocalMind - inference engine interface. One Engine holds one loaded model and one conversation state.
+module;
+#include <cstdint>
+#include <functional>
+#include <memory>
+#include <string>
+#include <vector>
+export module lm.engine;
+import lm.json;
+import lm.model;
+import lm.tokenizer;
+
+export namespace lm::engine {
+
+struct LoadOptions {
+    /// Reproduce the FP8 quantisation of activations, attention cache and indexer the model was trained with.
+    /// Off: full-precision intermediates (the "A16" fallback of the reference implementation), slightly faster.
+    bool         trainedQuantization = true;
+    unsigned     threads = 0;   // 0: the physical cores
+    /// Vulkan index of the adapter that holds the trunk and computes its products; -1: CPU only.
+    int           gpu = -1;
+    /// Device memory the engine may use; 0: what the adapter reports as free, minus a margin.
+    std::uint64_t vramBudgetBytes = 0;
+};
+
+struct SamplingOptions {
+    std::uint32_t maxTokens   = 256;
+    float         temperature = 1.0F;   // 0: greedy
+    float         topP        = 1.0F;
+    float         minP        = 0.005F;   // Mistral's recommended setting for Mistral 5
+    std::uint64_t seed        = 0;        // 0: from the clock
+    std::string   reasoningEffort;        // low, high, max; empty: the default of the model
+};
+
+/// Time and traffic of the last generation: what the interface shows while tokens stream.
+struct Stats {
+    std::uint32_t promptTokens = 0, generatedTokens = 0;
+    double        promptSeconds = 0, generationSeconds = 0;
+    // Seconds per part of the model, summed over the tokens processed since reset().
+    double        linearAttentionSeconds = 0, sparseAttentionSeconds = 0, routedExpertSeconds = 0, sharedExpertSeconds = 0, headSeconds = 0, residualSeconds = 0;
+    std::uint64_t expertReads = 0;          // routed experts evaluated
+    std::uint64_t expertBytes = 0;          // weight bytes they read
+    std::uint64_t distinctExperts = 0;      // different (layer, expert) pairs touched so far
+    // Expert cache in device memory (zero on the CPU engine)
+    std::uint64_t expertHits = 0, expertMisses = 0;   // reads served by the cache / computed by the CPU
+    std::uint64_t expertUploads = 0, expertUploadBytes = 0;   // experts copied to the device since reset()
+    std::uint32_t cacheSlots = 0, cacheUsed = 0;
+    std::string   stopReason;               // eos, length, cancelled
+};
+
+struct TokenEvent {
+    std::int32_t id = 0;
+    std::string  text;        // bytes of the token (may end in the middle of a UTF-8 character)
+    bool         reasoning = false;   // inside [THINK] ... [/THINK]
+};
+
+class Engine {
+public:
+    virtual ~Engine() = default;
+
+    /// Forgets the conversation: attention caches and recurrent states go back to empty.
+    virtual void reset() = 0;
+    /// Feeds one token and returns the logits of the next one (vocabulary-sized), or nothing when `wantLogits`
+    /// is false (the head is then skipped: prompt tokens but the last do not need it).
+    virtual const std::vector<float>* forward(std::int32_t token, bool wantLogits) = 0;
+    virtual std::uint64_t position() const = 0;   // tokens fed since reset()
+
+    /// Runs a conversation: tokenises `messages`, feeds the prompt, samples until end of sequence or `maxTokens`.
+    /// `onToken` returns false to stop. The conversation state is reset first.
+    virtual Stats generate(const std::vector<ChatMessage>& messages, const SamplingOptions& options, const std::function<bool(const TokenEvent&)>& onToken) = 0;
+
+    virtual const Tokenizer& tokenizer() const = 0;
+    virtual Stats            stats() const = 0;
+    /// Where the model runs: {backend, device, vramBytes, threads}.
+    virtual Json             description() const = 0;
+    /// How often each routed expert was selected since the model was loaded: [moeLayer][expert]. The profile the
+    /// expert cache is ordered by.
+    virtual const std::vector<std::vector<std::uint32_t>>& expertUsage() const = 0;
+};
+
+/// Loads a model LocalMind has an engine for; throws std::runtime_error otherwise or when a tensor is missing.
+/// `progress` receives a fraction and a stage while the files are mapped.
+std::unique_ptr<Engine> load(const model::ModelInfo& model, const LoadOptions& options = {}, const std::function<void(double, const std::string&)>& progress = {});
+
+Json toJson(const Stats& stats);
+
+}   // namespace lm::engine

@@ -1,0 +1,230 @@
+// LocalMind - unit tests of the core (no framework: each check prints its failure and the process exit code tells).
+#include <algorithm>
+#include <cmath>
+#include <cstdint>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <random>
+#include <string>
+#include <vector>
+
+import lm.compute;
+import lm.hw;
+import lm.json;
+import lm.kernels;
+import lm.model;
+import lm.plan;
+import lm.tokenizer;
+
+namespace {
+int failures = 0;
+void check(bool condition, const char* what) {
+    if (!condition) {
+        ++failures;
+        std::printf("FAILED: %s\n", what);
+    }
+}
+
+const char* const nanoParameters = R"({"dim":3072,"n_layers":72,"vocab_size":262144,"max_position_embeddings":1048576,"tied_embeddings":false,
+ "moe":{"num_experts":512,"num_experts_per_tok":10,"num_shared_experts":1,"expert_hidden_dim":4096,"expert_latent_dim":768},
+ "vision_encoder":{"hidden_size":2048,"intermediate_size":6144,"num_hidden_layers":30},
+ "mtp":{"n_layers":1,"depth":3},"gdp":{"n_qk_heads":24},
+ "hybrid_layer_pattern":"M-M-M*EMEMEM*EMEMEMEM*EMEMEMEM*EMEMEMEM*EMEMEMEM*EMEMEMEM*EMEMEM*EMEM-M-"})";
+
+lm::model::ModelInfo nano() {
+    lm::model::ModelInfo info;
+    info.repository   = "mistralai/NemoChonk-Nano-95B-A7B-Preview";
+    info.parameters   = lm::Json::parse(nanoParameters);
+    info.files        = {{"consolidated-00001-of-00001.safetensors", 63283851710ULL}, {"params.json", 3908}};
+    info.architecture = lm::model::detectArchitecture(info.parameters, info.files);
+    info.weights      = lm::model::estimate(info.architecture, info.parameters, info.files);
+    info.complete     = true;
+    return info;
+}
+}   // namespace
+
+int main() {
+    using lm::Json;
+    {   // JSON round trip
+        const auto j = Json::parse(R"({"a":[1,2.5,true,null,"x\n\u00e9\ud83d\ude00"],"b":{"c":-3}})");
+        check(j["a"].items().size() == 5, "json array size");
+        check(j["a"].items()[1].asNumber() == 2.5, "json number");
+        check(j["b"]["c"].asInt() == -3, "json nested");
+        check(j["a"].items()[4].asString() == "x\n\xc3\xa9\xf0\x9f\x98\x80", "json unicode escapes");
+        check(Json::parse(j.dump()).dump() == j.dump(), "json round trip");
+        bool threw = false;
+        try {
+            Json::parse("{\"a\":}");
+        }
+        catch (const std::exception&) {
+            threw = true;
+        }
+        check(threw, "json rejects malformed input");
+    }
+    {   // safetensors header
+        const std::string   header = R"({"__metadata__":{"format":"pt"},"layers.3.experts.7.w1.weight":{"dtype":"U8","shape":[4096,384],"data_offsets":[0,1572864]},"norm.weight":{"dtype":"BF16","shape":[3072],"data_offsets":[1572864,1579008]}})";
+        std::string         file(8, '\0');
+        const std::uint64_t n = header.size();
+        std::memcpy(file.data(), &n, 8);
+        file += header;
+        std::vector<lm::model::Tensor> tensors;
+        check(lm::model::parseSafetensorsHeader(file.substr(0, 20), 0, tensors) == 0, "safetensors asks for more bytes");
+        check(lm::model::parseSafetensorsHeader(file, 0, tensors) == 8 + n, "safetensors header size");
+        check(tensors.size() == 2 && tensors[0].offset == 8 + n && tensors[1].size == 6144, "safetensors tensors");
+        check(lm::model::classify(tensors[0], lm::model::Family::nemochonk) == lm::model::WeightClass::expert, "expert class");
+        check(lm::model::classify(tensors[1], lm::model::Family::nemochonk) == lm::model::WeightClass::trunk, "trunk class");
+    }
+    {   // architecture and placement of Mistral 5 Nano
+        const auto info = nano();
+        const auto& a   = info.architecture;
+        check(a.family == lm::model::Family::nemochonk, "nemochonk detected");
+        check(a.layers == 40 && a.moeLayers == 28 && a.expertsPerLayer == 512 && a.expertsPerToken == 10, "nemochonk geometry");
+        check(info.weights.expertCount == 14336, "expert count");
+        check(info.weights.bytesPerExpert == 4096ULL * 768 + 4096ULL * 768 / 16, "bytes per expert");
+        for (const auto& machine : lm::plan::presets()) {
+            const auto plan = lm::plan::place(info, machine);
+            check(plan.expertsVram + plan.expertsRam + plan.expertsSsd == info.weights.expertCount, "every expert is placed once");
+            check(std::fabs(plan.hitVram + plan.hitRam + plan.hitSsd - 1.0) < 1e-9, "hit shares sum to one");
+            check(plan.vramBytes <= plan.vramBudget || machine.unified, "VRAM budget respected");
+            check(machine.unified ? plan.vramBytes + plan.ramBytes <= plan.ramBudget : plan.ramBytes <= plan.ramBudget, "RAM budget respected");
+            check(plan.tokensPerSecond > 0, "speed estimated");
+        }
+        const auto presets = lm::plan::presets();
+        check(lm::plan::place(info, presets[1]).tokensPerSecond > lm::plan::place(info, presets[0]).tokensPerSecond, "32 GiB card beats 16 GiB card");
+        check(lm::plan::place(info, presets[2]).expertsSsd > 0, "a 16 GiB machine streams experts from the SSD");
+    }
+    {   // Tekken pre-split: the pieces a backtracking regex engine gives for the published pattern
+        const auto same = [](std::string_view text, std::vector<std::string_view> expected) { return lm::tekkenSplit(text) == expected; };
+        check(same("Hello world", {"Hello", " world"}), "split words");
+        check(same("Hello, World!", {"Hello", ",", " World", "!"}), "split punctuation");
+        check(same("1234567", {"1", "234", "567"}), "split digits by thousands");
+        check(same("12345", {"12", "345"}), "split five digits");
+        check(same("12 345", {"12", " ", "345"}), "split digits around a space");
+        check(same("a  b", {"a", " ", " b"}), "split double space");
+        check(same("x\n\ny", {"x", "\n\n", "y"}), "split newlines");
+        check(same("a \n b", {"a", " \n", " b"}), "split whitespace up to its last newline");
+        check(same("foo_bar", {"foo", "_bar"}), "split identifier");
+        check(same("HTTPServer", {"HTTPServer"}), "split capitals then lower case");
+        check(same("ABC", {"ABC"}), "split capitals");
+        check(same("na\xc3\xafve caf\xc3\xa9", {"na\xc3\xafve", " caf\xc3\xa9"}), "split accented words");
+        check(same("end.\n", {"end", ".\n"}), "split symbol with trailing newline");
+        check(same("a ...", {"a", " ..."}), "split space before symbols");
+        check(same("tail  ", {"tail", "  "}), "split trailing spaces");
+    }
+    {   // number formats
+        using namespace lm::kernels;
+        check(roundBf16(1.0F) == 1.0F && roundBf16(1.00390625F) == 1.0F && roundBf16(1.01171875F) == 1.015625F, "bf16 rounds to nearest even");
+        check(roundE4M3(448.0F) == 448.0F && roundE4M3(1000.0F) == 448.0F && roundE4M3(-3.3F) == -3.25F && roundE4M3(0.001F) == 0.001953125F, "e4m3 rounding");
+        check(pow2Scale(448.0F) == 1.0F && pow2Scale(449.0F) == 2.0F && pow2Scale(0.0F) == 0.0F && pow2Scale(100.0F) == 0.25F, "power-of-two scale rounds up");
+        // MXFP4 product against a scalar decode of the same bytes
+        std::mt19937 random(7);
+        const std::size_t rows = 5, columns = 96;
+        std::vector<std::uint8_t> codes(rows * columns / 2), scales(rows * columns / 32);
+        std::vector<float> x(columns), y(rows);
+        for (auto& c : codes) c = static_cast<std::uint8_t>(random());
+        for (auto& sc : scales) sc = static_cast<std::uint8_t>(120 + random() % 12);
+        for (auto& v : x) v = static_cast<float>(static_cast<int>(random() % 2001) - 1000) / 500.0F;
+        matvecMxfp4(codes.data(), scales.data(), rows, columns, x.data(), y.data());
+        static const float e2m1[8] = {0, 0.5F, 1, 1.5F, 2, 3, 4, 6};
+        bool close = true;
+        for (std::size_t r = 0; r < rows; ++r) {
+            double expected = 0;
+            for (std::size_t c = 0; c < columns; ++c) {
+                const std::uint8_t byte = codes[r * columns / 2 + c / 2];
+                const unsigned code = c % 2 == 0 ? byte & 0x0FU : byte >> 4;
+                const double weight = (code & 8U ? -1.0 : 1.0) * e2m1[code & 7U] * std::ldexp(1.0, static_cast<int>(scales[r * columns / 32 + c / 32]) - 127);
+                expected += weight * x[c];
+            }
+            close = close && std::fabs(expected - y[r]) <= 1e-5 * (1.0 + std::fabs(expected));
+        }
+        check(close, "MXFP4 product matches the scalar decode");
+        std::vector<std::uint16_t> w(3 * 40);
+        std::vector<float> in(40), out(3);
+        for (auto& v : w) v = static_cast<std::uint16_t>(0x3C00 + random() % 0x400);
+        for (auto& v : in) v = static_cast<float>(random() % 100) / 50.0F - 1.0F;
+        matvecBf16(w.data(), 3, 40, in.data(), out.data());
+        double expected = 0;
+        for (std::size_t c = 0; c < 40; ++c) expected += static_cast<double>(bf16ToFloat(w[40 + c])) * in[c];
+        check(std::fabs(expected - out[1]) < 1e-4, "BF16 product");
+    }
+    if (lm::compute::available()) {   // the GPU product against the CPU one, on every adapter that is not a software rasteriser
+        for (const auto& gpu : lm::hw::enumerateVulkan()) {
+            if (gpu.kind == lm::hw::GpuKind::software) continue;
+            try {
+                const auto device = lm::compute::open(gpu.vulkanIndex);
+                std::mt19937 random(11);
+                const std::size_t rows = 1000, columns = 3072;
+                std::vector<std::uint16_t> w(rows * columns);
+                std::vector<float> x(columns), cpu(rows), fromDevice(rows), second(rows);
+                for (auto& v : w) v = static_cast<std::uint16_t>((random() & 0x8000U) | (0x3800U + random() % 0x800U));
+                for (auto& v : x) v = static_cast<float>(static_cast<int>(random() % 2001) - 1000) / 700.0F;
+                const auto padding = device->addMatrix(w.data(), 7, columns);   // so that the tested matrix does not start at offset 0
+                const auto id      = device->addMatrix(w.data(), rows, columns);
+                (void)padding;
+                const lm::compute::Operation operations[] = {{id, x.data(), fromDevice.data()}, {id, x.data(), second.data()}};
+                device->run(operations);
+                lm::kernels::matvecBf16(w.data(), rows, columns, x.data(), cpu.data());
+                double worst = 0;
+                for (std::size_t r = 0; r < rows; ++r) worst = std::max({worst, static_cast<double>(std::fabs(cpu[r] - fromDevice[r])), static_cast<double>(std::fabs(cpu[r] - second[r]))});
+                check(worst < 2e-3, "GPU BF16 product matches the CPU");
+                std::printf("GPU product on %s: largest difference %.2e\n", device->name().c_str(), worst);
+
+                // Experts: two MXFP4 matrices with the activation and its FP8 rounding in between.
+                const std::size_t latent = 768, hidden = 4096;
+                device->configureExperts(latent, hidden, 16.0F, true, 5);
+                check(device->expertSlots() == 5, "expert slots allocated");
+                std::vector<std::vector<std::uint8_t>> w1(2), s1(2), w2(2), s2(2);
+                for (int e = 0; e < 2; ++e) {
+                    w1[e].resize(hidden * latent / 2), s1[e].resize(hidden * latent / 32), w2[e].resize(latent * hidden / 2), s2[e].resize(latent * hidden / 32);
+                    for (auto* codes : {&w1[e], &w2[e]})
+                        for (auto& c : *codes) c = static_cast<std::uint8_t>(random());
+                    for (auto& sc : s1[e]) sc = static_cast<std::uint8_t>(118 + random() % 6);
+                    for (auto& sc : s2[e]) sc = static_cast<std::uint8_t>(116 + random() % 6);
+                }
+                const lm::compute::Device::ExpertUpload uploads[] = {{4, w1[0].data(), s1[0].data(), w2[0].data(), s2[0].data()}, {1, w1[1].data(), s1[1].data(), w2[1].data(), s2[1].data()}};
+                device->storeExperts(uploads);
+                std::vector<float> input(latent), fromGpu(2 * latent), expected(latent), mid(hidden);
+                for (auto& v : input) v = static_cast<float>(static_cast<int>(random() % 2001) - 1000) / 300.0F;
+                lm::kernels::fakeQuantFp8(input.data(), latent, 32);
+                const std::uint32_t slots[] = {1, 4};
+                device->submitExperts(slots, input.data());
+                device->collectExperts(fromGpu.data());
+                double worstExpert = 0, scale = 0;
+                for (int k = 0; k < 2; ++k) {
+                    const int e = k == 0 ? 1 : 0;
+                    lm::kernels::matvecMxfp4(w1[e].data(), s1[e].data(), hidden, latent, input.data(), mid.data());
+                    for (auto& v : mid) v = lm::kernels::roundBf16(v);
+                    lm::kernels::clampedRelu2(mid.data(), hidden, 16.0F);
+                    lm::kernels::fakeQuantFp8(mid.data(), hidden, 32);
+                    lm::kernels::matvecMxfp4(w2[e].data(), s2[e].data(), latent, hidden, mid.data(), expected.data());
+                    for (std::size_t i = 0; i < latent; ++i) {
+                        worstExpert = std::max(worstExpert, static_cast<double>(std::fabs(expected[i] - fromGpu[k * latent + i])));
+                        scale       = std::max(scale, static_cast<double>(std::fabs(expected[i])));
+                    }
+                }
+                check(scale > 0 && worstExpert / scale < 2e-2, "GPU experts match the CPU");
+                std::printf("GPU experts: largest difference %.2e for outputs up to %.2e\n", worstExpert, scale);
+            }
+            catch (const std::exception& e) {
+                std::printf("GPU test skipped on %s: %s\n", gpu.name.c_str(), e.what());
+            }
+        }
+    }
+    if (const char* path = std::getenv("LOCALMIND_TEST_TEKKEN")) {   // with a real tokeniser file: lossless round trips
+        const lm::Tokenizer tokenizer(path);
+        for (const char* text : {"Bonjour, qui es-tu ?", "Hello world!  Two  spaces\n\nNew para\r\n\tTab 1234567 12 345,67", "x = foo_bar(a[1], \"s\") // comment\n    return 3.14e-10;",
+                                 "L'\xc3\xa9t\xc3\xa9 2026 \xe6\x97\xa5\xe6\x9c\xac\xe8\xaa\x9e \xf0\x9f\x99\x82", "   leading and trailing   "}) {
+            const auto ids = tokenizer.encode(text);
+            check(tokenizer.decode(ids) == text, "tokeniser round trip");
+        }
+        check(tokenizer.encode("Hello").size() == 1 && tokenizer.encode(" world").size() == 1, "common words are single tokens");
+        const auto chat = tokenizer.encodeChat({{"user", "Hi"}}, "low");
+        check(chat.front() == tokenizer.bos() && chat.back() == tokenizer.control("[/INST]"), "chat frame");
+        std::printf("tokeniser %s, %zu tokens; chat:", tokenizer.version().c_str(), tokenizer.vocabularySize());
+        for (const auto id : chat) std::printf(" %d", id);
+        std::printf("\n  %s\n", tokenizer.decode(chat, true).c_str());
+    }
+    if (failures == 0) std::puts("all tests passed");
+    return failures == 0 ? 0 : 1;
+}

@@ -1,0 +1,123 @@
+# Architecture de LocalMind
+
+## Organisation
+
+```
+src/core/            le cœur, en modules C++23 (aucun en-tête propre ; les en-têtes tiers restent dans les fragments globaux)
+  Json.cppm            lm.json       valeur, analyseur et écriture JSON
+  Util.cppm            lm.util       fichiers, processus, chemins
+  Hardware.cppm        lm.hw         inventaire, télémétrie, sondes de débit
+    HardwareProbe.cpp                  procfs/sysfs (Linux), API système (Windows, macOS)
+    HardwareBench.cpp                  débits mémoire et SSD
+    Gpu.cpp                            Vulkan : adaptateurs, budget mémoire, débit hôte <-> GPU
+  Model.cppm           lm.model      dépôts : fichiers, en-têtes safetensors, architecture, classes de poids
+  Hub.cppm             lm.hub        Hugging Face : recherche, inspection distante, téléchargements
+  Planner.cppm         lm.plan       placement VRAM / RAM / SSD
+  Tokenizer.cppm       lm.tokenizer  Tekken (BPE + pré-découpage Unicode), format de conversation
+  Kernels.cppm         lm.kernels    formats BF16 / FP8 E4M3 / MXFP4 et produits associés (AVX2)
+  Engine.cppm          lm.engine     interface du moteur
+    EngineNemoChonk.cpp                Mistral 5 : passage avant, cache d'experts
+  Compute.cppm         lm.compute    périphérique de calcul GPU
+    ComputeVulkan.cpp                  Vulkan : arènes de poids, produits, experts
+    shaders/*.comp                     noyaux GLSL, compilés en SPIR-V par glslc et embarqués
+src/app/
+  Api.hpp / Api.cpp    façade : la seule unité qui importe les modules et que du code à en-têtes peut appeler
+  Main.cpp             WebFront : fenêtre native ou serveur seul ; ligne de commande
+ui/                  interface (HTML, CSS, JavaScript sans dépendance), embarquée dans l'exécutable
+tests/               tests unitaires
+tools/gen_unicode.py génère la table des catégories Unicode du tokenizer
+```
+
+WebFront est une bibliothèque d'en-têtes qui ne doit pas être analysée comme module par GCC 16 : `Main.cpp` ne voit que
+`Api.hpp`, et tout y circule sous forme de texte JSON. Les appels de l'interface sont asynchrones : une seule fonction
+exposée, `lm.call(id, méthode, arguments)`, dont le résultat revient comme événement ; les services ne s'exécutent
+jamais sur le fil du serveur. La télémétrie est diffusée deux fois par seconde.
+
+## Ce que la machine sait faire
+
+Le placement part de mesures, pas de fiches techniques :
+
+- **lien PCIe** : le saut le plus étroit entre le GPU et le processeur (une carte graphique se trouve derrière le
+  commutateur de sa propre carte) ; on retient la capacité du lien, car un GPU au repos redescend à 2,5 GT/s ;
+- **débit hôte → GPU** : copie de 256 Mio par Vulkan, meilleure de quatre ;
+- **mémoire** : copie sur un cœur et sur tous les cœurs ;
+- **SSD** : lecture directe (cache disque contourné) d'un fichier de poids, séquentielle puis huit lecteurs
+  parallèles par blocs de la taille d'un expert, la charge réelle du niveau SSD.
+
+Chaque sonde garde la meilleure passe : une perturbation ne peut que ralentir une copie.
+
+## Mistral 5 Nano
+
+Lu dans le checkpoint (60 861 tenseurs) :
+
+| Classe | Taille | Lecture |
+| --- | --- | --- |
+| Experts routés : 28 couches × 512, MXFP4, 3,3 Mio chacun | 44,6 Gio | 10 par couche et par token |
+| Tronc : 32 mixers GDP, 8 attentions sparse, experts partagés, routeurs | 6,5 Gio | à chaque token |
+| Tête de sortie | 1,5 Gio | à chaque token |
+| Table d'embeddings | 1,5 Gio | une ligne par token |
+| Encodeur vision | 3,1 Gio | seulement avec une image |
+| Tête de prédiction multi-tokens (MTP) | 1,7 Gio | facultative |
+
+Trois propriétés du modèle servent le placement :
+
+1. chaque token ne lit que 280 experts sur 14 336 : le tronc tient dans 16 Go de VRAM et les experts se répartissent
+   par fréquence d'usage ;
+2. le routeur et les experts routés lisent l'entrée du bloc, **avant** le mixer (« shortcut MoE ») : les experts d'une
+   couche sont connus pendant que son attention calcule, ce qui laisse le temps de les amener ;
+3. les matrices accompagnées d'échelles sont des poids latents : le modèle s'exécute avec leur arrondi FP8 (un octet
+   par poids), moitié moins lourd en VRAM que le BF16 stocké.
+
+### Placement
+
+Ordre de remplissage : tête, tronc et état d'attention sur le niveau le plus rapide ; table d'embeddings en RAM ;
+puis les experts, les plus sollicités d'abord, en VRAM, en RAM, enfin sur le SSD. Un expert absent de la VRAM est
+calculé sur place par le CPU ou envoyé par le lien PCIe, selon les débits mesurés. La tête MTP n'est chargée que si elle
+ne chasse pas d'experts du niveau rapide. Sur une machine à mémoire unifiée, VRAM et RAM puisent dans le même budget.
+
+La vitesse annoncée est une estimation : octets de poids lus par token sur chaque niveau, divisés par le débit du
+niveau. La part des lectures servie par les experts en cache suit une loi tirée des mesures de Strata sur un modèle de
+même forme (512 experts, 10 par token) ; elle sera remplacée par le profil d'usage que le moteur enregistre.
+
+### Moteur
+
+`EngineNemoChonk.cpp` suit l'implémentation de référence de Mistral point par point (voir `docs/spec`) : résiduel large à
+trois flux, GDP (mémoire associative par tête, trois écritures par token), attention sparse sans encodage de position
+avec indexeur, MoE latent, et l'émulation du FP8 de l'entraînement (activations par blocs de 32, cache d'attention,
+indexeur). Les matrices accompagnées d'échelles sont arrondies en FP8 au chargement. Il traite un token à la fois.
+
+**Sur le CPU seul**, tout se calcule avec les noyaux AVX2 de `lm.kernels` ; les fichiers de poids sont projetés en
+mémoire, le cache disque du système tenant lieu de niveau RAM. C'est la référence à laquelle le moteur GPU est comparé
+(tests unitaires des produits et des experts, sorties identiques en génération gloutonne pour le tronc).
+
+**Avec un GPU**, l'orchestration reste sur le CPU et les calculs lourds passent par `lm.compute` :
+
+- le tronc et la tête sont copiés en VRAM dans des arènes de 1 Gio ; chaque sous-couche regroupe ses produits dans une
+  seule soumission (six pour un mixer GDP), entrées et sorties dans des tampons que le GPU projette, sans commande
+  de copie ;
+- le reste de la VRAM devient le **cache d'experts**, dimensionné en octets. Il démarre vide et se remplit à la
+  demande : aucun temps de chargement, et il contient ce que la conversation utilise. Les experts présents sont
+  évalués sur le GPU (deux produits MXFP4, activation et arrondi FP8 en trois étapes d'une même soumission) pendant
+  que le CPU calcule sur place ceux qui manquent ;
+- un expert manquant prend un emplacement libre, sinon celui d'un expert moins sollicité (le moins utilisé parmi
+  huit tirés au hasard), dans la limite de 24 remplacements par token pour qu'un changement de sujet ne sature pas
+  le lien PCIe.
+
+Limites actuelles : pas de réutilisation de l'état entre deux tours de conversation (le prompt est relu en entier),
+pas de traitement par lots du prompt, pas d'image, pas de MTP ; le niveau SSD passe par le cache disque du système et
+non par des lectures directes ; le profil d'usage des experts n'est pas conservé d'une session à l'autre.
+
+Où part le temps avec le GPU (Radeon AI PRO R9700, par token) : experts routés 28 ms, mixers GDP 20 ms, experts
+partagés et FFN 15 ms, tête 8 ms, attention sparse 4 ms. Les produits du tronc lisent environ 160 Go/s de poids.
+
+## Feuille de route
+
+1. **Experts** : profil d'usage persistant pour préremplir le cache, lecture directe du SSD pour les machines dont la
+   RAM ne contient pas tous les experts, préchargement pendant l'attention grâce au shortcut MoE, noyaux entiers W4A8
+   (codes E2M1 doublés en int8, activations int8) comme les noyaux RDNA de l'implémentation de référence.
+2. **Tronc** : matrices FP8 stockées sur un octet (moitié moins de VRAM et de lecture), fusion des étapes d'une
+   sous-couche sur le GPU pour réduire les allers-retours, noyaux mieux adaptés à chaque architecture de GPU.
+3. **Prédiction multi-tokens** : brouillon de trois tokens vérifié en une passe.
+4. **Prompt par lots**, réutilisation de l'état entre les tours, cache de conversation.
+5. **Anciens modèles Mistral** (denses) pour les petites configurations ; image ; API compatible OpenAI.
+6. Validation sous Windows (RTX 4060 Ti 16 Go) et macOS (M2 16 Go, MoltenVK), puis Strix Halo.

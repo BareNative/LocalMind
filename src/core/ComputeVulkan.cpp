@@ -1,0 +1,566 @@
+// LocalMind - Vulkan compute device.
+module;
+#include <algorithm>
+#include <cstdint>
+#include <cstring>
+#include <memory>
+#include <span>
+#include <stdexcept>
+#include <string>
+#include <vector>
+#if defined(LOCALMIND_GPU_ENGINE)
+#include <vulkan/vulkan.h>
+#endif
+module lm.compute;
+import lm.hw;
+
+namespace lm::compute {
+
+#if !defined(LOCALMIND_GPU_ENGINE)
+
+bool available() {
+    return false;
+}
+std::unique_ptr<Device> open(int) {
+    throw std::runtime_error("LocalMind was built without the GPU engine (Vulkan SDK or glslc missing)");
+}
+
+#else
+
+namespace {
+
+    const std::uint32_t matvecBf16Code[] = {
+#include "matvec_bf16.spv.inc"
+    };
+    const std::uint32_t matvecMxfp4Code[] = {
+#include "matvec_mxfp4.spv.inc"
+    };
+    const std::uint32_t fakeQuantFp8Code[] = {
+#include "fake_quant_fp8.spv.inc"
+    };
+
+    void check(VkResult result, const char* what) {
+        if (result != VK_SUCCESS) throw std::runtime_error(std::string("Vulkan: ") + what + " failed (" + std::to_string(result) + ")");
+    }
+
+    class VulkanDevice final : public Device {
+    public:
+        explicit VulkanDevice(int vulkanIndex) {
+            physical = static_cast<VkPhysicalDevice>(hw::vulkanPhysicalDevice(vulkanIndex));
+            if (physical == VK_NULL_HANDLE) throw std::runtime_error("no such Vulkan adapter");
+            VkPhysicalDeviceProperties properties{};
+            vkGetPhysicalDeviceProperties(physical, &properties);
+            deviceName = properties.deviceName;
+            maxRange   = properties.limits.maxStorageBufferRange;
+            vkGetPhysicalDeviceMemoryProperties(physical, &memory);
+
+            std::uint32_t familyCount = 0;
+            vkGetPhysicalDeviceQueueFamilyProperties(physical, &familyCount, nullptr);
+            std::vector<VkQueueFamilyProperties> families(familyCount);
+            vkGetPhysicalDeviceQueueFamilyProperties(physical, &familyCount, families.data());
+            std::uint32_t family = UINT32_MAX;
+            for (std::uint32_t i = 0; i < familyCount; ++i)
+                if (families[i].queueFlags & VK_QUEUE_COMPUTE_BIT) {
+                    family = i;
+                    break;
+                }
+            if (family == UINT32_MAX) throw std::runtime_error("the adapter has no compute queue");
+
+            const float             priority = 1.0F;
+            VkDeviceQueueCreateInfo queueInfo{};
+            queueInfo.sType            = VK_STRUCTURE_TYPE_DEVICE_QUEUE_CREATE_INFO;
+            queueInfo.queueFamilyIndex = family;
+            queueInfo.queueCount       = 1;
+            queueInfo.pQueuePriorities = &priority;
+            std::vector<const char*> extensions;
+            std::uint32_t            extensionCount = 0;
+            vkEnumerateDeviceExtensionProperties(physical, nullptr, &extensionCount, nullptr);
+            std::vector<VkExtensionProperties> available(extensionCount);
+            vkEnumerateDeviceExtensionProperties(physical, nullptr, &extensionCount, available.data());
+            for (const auto& e : available)
+                if (std::strcmp(e.extensionName, "VK_KHR_portability_subset") == 0) extensions.push_back("VK_KHR_portability_subset");
+            VkDeviceCreateInfo deviceInfo{};
+            deviceInfo.sType                   = VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO;
+            deviceInfo.queueCreateInfoCount    = 1;
+            deviceInfo.pQueueCreateInfos       = &queueInfo;
+            deviceInfo.enabledExtensionCount   = static_cast<std::uint32_t>(extensions.size());
+            deviceInfo.ppEnabledExtensionNames = extensions.data();
+            check(vkCreateDevice(physical, &deviceInfo, nullptr, &device), "vkCreateDevice");
+            vkGetDeviceQueue(device, family, 0, &queue);
+
+            VkCommandPoolCreateInfo poolInfo{};
+            poolInfo.sType            = VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO;
+            poolInfo.queueFamilyIndex = family;
+            poolInfo.flags            = VK_COMMAND_POOL_CREATE_RESET_COMMAND_BUFFER_BIT;
+            check(vkCreateCommandPool(device, &poolInfo, nullptr, &commandPool), "vkCreateCommandPool");
+            VkCommandBufferAllocateInfo commandInfo{};
+            commandInfo.sType              = VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO;
+            commandInfo.commandPool        = commandPool;
+            commandInfo.level              = VK_COMMAND_BUFFER_LEVEL_PRIMARY;
+            commandInfo.commandBufferCount = 1;
+            check(vkAllocateCommandBuffers(device, &commandInfo, &command), "vkAllocateCommandBuffers");
+            check(vkAllocateCommandBuffers(device, &commandInfo, &expertCommand), "vkAllocateCommandBuffers");
+            VkFenceCreateInfo fenceInfo{};
+            fenceInfo.sType = VK_STRUCTURE_TYPE_FENCE_CREATE_INFO;
+            check(vkCreateFence(device, &fenceInfo, nullptr, &fence), "vkCreateFence");
+            check(vkCreateFence(device, &fenceInfo, nullptr, &expertFence), "vkCreateFence");
+
+            // Pipeline: three storage buffers (weights, inputs, outputs) and the geometry as push constants.
+            VkDescriptorSetLayoutBinding bindings[3]{};
+            for (std::uint32_t i = 0; i < 3; ++i) {
+                bindings[i].binding         = i;
+                bindings[i].descriptorType  = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
+                bindings[i].descriptorCount = 1;
+                bindings[i].stageFlags      = VK_SHADER_STAGE_COMPUTE_BIT;
+            }
+            VkDescriptorSetLayoutCreateInfo layoutInfo{};
+            layoutInfo.sType        = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO;
+            layoutInfo.bindingCount = 3;
+            layoutInfo.pBindings    = bindings;
+            check(vkCreateDescriptorSetLayout(device, &layoutInfo, nullptr, &setLayout), "vkCreateDescriptorSetLayout");
+            VkPushConstantRange range{VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(Push)};
+            VkPipelineLayoutCreateInfo pipelineLayoutInfo{};
+            pipelineLayoutInfo.sType                  = VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO;
+            pipelineLayoutInfo.setLayoutCount         = 1;
+            pipelineLayoutInfo.pSetLayouts            = &setLayout;
+            pipelineLayoutInfo.pushConstantRangeCount = 1;
+            pipelineLayoutInfo.pPushConstantRanges    = &range;
+            check(vkCreatePipelineLayout(device, &pipelineLayoutInfo, nullptr, &pipelineLayout), "vkCreatePipelineLayout");
+            VkShaderModuleCreateInfo moduleInfo{};
+            moduleInfo.sType    = VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO;
+            moduleInfo.codeSize = sizeof matvecBf16Code;
+            moduleInfo.pCode    = matvecBf16Code;
+            check(vkCreateShaderModule(device, &moduleInfo, nullptr, &shader), "vkCreateShaderModule");
+            VkComputePipelineCreateInfo pipelineInfo{};
+            pipelineInfo.sType        = VK_STRUCTURE_TYPE_COMPUTE_PIPELINE_CREATE_INFO;
+            pipelineInfo.stage.sType  = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO;
+            pipelineInfo.stage.stage  = VK_SHADER_STAGE_COMPUTE_BIT;
+            pipelineInfo.stage.module = shader;
+            pipelineInfo.stage.pName  = "main";
+            pipelineInfo.layout       = pipelineLayout;
+            check(vkCreateComputePipelines(device, VK_NULL_HANDLE, 1, &pipelineInfo, nullptr, &pipeline), "vkCreateComputePipelines");
+
+            // Expert pipelines: the arena of expert slots and a scratch buffer for the activations.
+            layoutInfo.bindingCount = 2;
+            check(vkCreateDescriptorSetLayout(device, &layoutInfo, nullptr, &expertSetLayout), "vkCreateDescriptorSetLayout");
+            VkPushConstantRange expertRange{VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(ExpertPush)};
+            pipelineLayoutInfo.pSetLayouts         = &expertSetLayout;
+            pipelineLayoutInfo.pPushConstantRanges = &expertRange;
+            check(vkCreatePipelineLayout(device, &pipelineLayoutInfo, nullptr, &expertPipelineLayout), "vkCreatePipelineLayout");
+            const auto expertPipeline = [&](const std::uint32_t* code, std::size_t bytes, VkShaderModule& module, VkPipeline& out) {
+                moduleInfo.codeSize = bytes;
+                moduleInfo.pCode    = code;
+                check(vkCreateShaderModule(device, &moduleInfo, nullptr, &module), "vkCreateShaderModule");
+                pipelineInfo.stage.module = module;
+                pipelineInfo.layout       = expertPipelineLayout;
+                check(vkCreateComputePipelines(device, VK_NULL_HANDLE, 1, &pipelineInfo, nullptr, &out), "vkCreateComputePipelines");
+            };
+            expertPipeline(matvecMxfp4Code, sizeof matvecMxfp4Code, expertShader, expertMatvec);
+            expertPipeline(fakeQuantFp8Code, sizeof fakeQuantFp8Code, quantShader, expertQuant);
+
+            VkDescriptorPoolSize       poolSize{VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 5 * maxArenas};
+            VkDescriptorPoolCreateInfo descriptorPoolInfo{};
+            descriptorPoolInfo.sType         = VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO;
+            descriptorPoolInfo.maxSets       = 2 * maxArenas;
+            descriptorPoolInfo.poolSizeCount = 1;
+            descriptorPoolInfo.pPoolSizes    = &poolSize;
+            check(vkCreateDescriptorPool(device, &descriptorPoolInfo, nullptr, &descriptorPool), "vkCreateDescriptorPool");
+
+            // Inputs and outputs live in host memory the device maps: no copy command around a product. The output
+            // side must be cached memory, or reading the results back from the CPU would crawl.
+            const VkMemoryPropertyFlags visible = VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT;
+            inputs  = makeBuffer(ioFloats * sizeof(float), VK_BUFFER_USAGE_STORAGE_BUFFER_BIT, visible | VK_MEMORY_PROPERTY_HOST_CACHED_BIT, visible);
+            outputs = makeBuffer(ioFloats * sizeof(float), VK_BUFFER_USAGE_STORAGE_BUFFER_BIT, visible | VK_MEMORY_PROPERTY_HOST_CACHED_BIT, visible);
+            staging = makeBuffer(stagingBytes, VK_BUFFER_USAGE_TRANSFER_SRC_BIT, visible, visible);
+            void* mapped = nullptr;
+            check(vkMapMemory(device, inputs.memory, 0, VK_WHOLE_SIZE, 0, &mapped), "vkMapMemory");
+            inputData = static_cast<float*>(mapped);
+            check(vkMapMemory(device, outputs.memory, 0, VK_WHOLE_SIZE, 0, &mapped), "vkMapMemory");
+            outputData = static_cast<float*>(mapped);
+            check(vkMapMemory(device, staging.memory, 0, VK_WHOLE_SIZE, 0, &mapped), "vkMapMemory");
+            stagingData = static_cast<std::uint8_t*>(mapped);
+        }
+
+        ~VulkanDevice() override {
+            if (device == VK_NULL_HANDLE) return;
+            vkDeviceWaitIdle(device);
+            for (auto& arena : arenas) destroy(arena.buffer);
+            for (auto& arena : expertArenas) destroy(arena.buffer);
+            destroy(scratch);
+            for (const VkPipeline p : {expertMatvec, expertQuant})
+                if (p != VK_NULL_HANDLE) vkDestroyPipeline(device, p, nullptr);
+            for (const VkShaderModule m : {expertShader, quantShader})
+                if (m != VK_NULL_HANDLE) vkDestroyShaderModule(device, m, nullptr);
+            if (expertPipelineLayout != VK_NULL_HANDLE) vkDestroyPipelineLayout(device, expertPipelineLayout, nullptr);
+            if (expertSetLayout != VK_NULL_HANDLE) vkDestroyDescriptorSetLayout(device, expertSetLayout, nullptr);
+            if (expertFence != VK_NULL_HANDLE) vkDestroyFence(device, expertFence, nullptr);
+            destroy(inputs);
+            destroy(outputs);
+            destroy(staging);
+            if (descriptorPool != VK_NULL_HANDLE) vkDestroyDescriptorPool(device, descriptorPool, nullptr);
+            if (pipeline != VK_NULL_HANDLE) vkDestroyPipeline(device, pipeline, nullptr);
+            if (shader != VK_NULL_HANDLE) vkDestroyShaderModule(device, shader, nullptr);
+            if (pipelineLayout != VK_NULL_HANDLE) vkDestroyPipelineLayout(device, pipelineLayout, nullptr);
+            if (setLayout != VK_NULL_HANDLE) vkDestroyDescriptorSetLayout(device, setLayout, nullptr);
+            if (fence != VK_NULL_HANDLE) vkDestroyFence(device, fence, nullptr);
+            if (commandPool != VK_NULL_HANDLE) vkDestroyCommandPool(device, commandPool, nullptr);
+            vkDestroyDevice(device, nullptr);
+        }
+
+        MatrixId addMatrix(const std::uint16_t* weights, std::size_t rows, std::size_t columns) override {
+            if (columns % 8 != 0) throw std::runtime_error("matrix width must be a multiple of 8");
+            const VkDeviceSize bytes = static_cast<VkDeviceSize>(rows) * columns * 2;
+            if (bytes > maxRange) throw std::runtime_error("matrix larger than the device accepts in one buffer");
+            // Matrices are packed in arenas of device memory: few allocations, one descriptor set each.
+            if (arenas.empty() || arenas.back().used + bytes > arenas.back().size) {
+                if (arenas.size() >= maxArenas) throw std::runtime_error("too many device memory arenas");
+                Arena arena;
+                arena.size   = std::max<VkDeviceSize>(bytes, arenaBytes);
+                arena.buffer = makeBuffer(arena.size, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT,
+                                          VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT);
+                VkDescriptorSetAllocateInfo setInfo{};
+                setInfo.sType              = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO;
+                setInfo.descriptorPool     = descriptorPool;
+                setInfo.descriptorSetCount = 1;
+                setInfo.pSetLayouts        = &setLayout;
+                check(vkAllocateDescriptorSets(device, &setInfo, &arena.set), "vkAllocateDescriptorSets");
+                VkDescriptorBufferInfo buffers[3] = {{arena.buffer.buffer, 0, VK_WHOLE_SIZE}, {inputs.buffer, 0, VK_WHOLE_SIZE}, {outputs.buffer, 0, VK_WHOLE_SIZE}};
+                VkWriteDescriptorSet   writes[3]{};
+                for (std::uint32_t i = 0; i < 3; ++i) {
+                    writes[i].sType           = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
+                    writes[i].dstSet          = arena.set;
+                    writes[i].dstBinding      = i;
+                    writes[i].descriptorCount = 1;
+                    writes[i].descriptorType  = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
+                    writes[i].pBufferInfo     = &buffers[i];
+                }
+                vkUpdateDescriptorSets(device, 3, writes, 0, nullptr);
+                arenas.push_back(arena);
+            }
+            Arena&             arena  = arenas.back();
+            const VkDeviceSize offset = arena.used;
+            const auto*        source = reinterpret_cast<const std::uint8_t*>(weights);
+            for (VkDeviceSize done = 0; done < bytes;) {
+                const VkDeviceSize chunk = std::min<VkDeviceSize>(stagingBytes, bytes - done);
+                std::memcpy(stagingData, source + done, static_cast<std::size_t>(chunk));
+                begin();
+                VkBufferCopy region{0, offset + done, chunk};
+                vkCmdCopyBuffer(command, staging.buffer, arena.buffer.buffer, 1, &region);
+                submitAndWait();
+                done += chunk;
+            }
+            arena.used += (bytes + 15) / 16 * 16;
+            total += bytes;
+            matrices.push_back({static_cast<std::uint32_t>(arenas.size() - 1), static_cast<std::uint32_t>(offset / 4), static_cast<std::uint32_t>(rows), static_cast<std::uint32_t>(columns)});
+            return {static_cast<std::uint32_t>(matrices.size() - 1)};
+        }
+
+        void run(std::span<const Operation> operations) override {
+            // Lay the inputs and outputs out in the shared buffers; an input given twice is sent once.
+            struct Placed {
+                const float*  x;
+                std::uint32_t offset;
+            };
+            std::vector<Placed>        placed;
+            std::vector<std::uint32_t> inputOffsets(operations.size()), outputOffsets(operations.size());
+            std::uint32_t              inputUsed = 0, outputUsed = 0;
+            for (std::size_t i = 0; i < operations.size(); ++i) {
+                const Matrix& m     = matrices.at(operations[i].matrix.value);
+                const auto    known = std::find_if(placed.begin(), placed.end(), [&](const Placed& p) { return p.x == operations[i].x; });
+                if (known != placed.end()) inputOffsets[i] = known->offset;
+                else {
+                    if (inputUsed + m.columns > ioFloats) throw std::runtime_error("too many inputs in one submission");
+                    std::memcpy(inputData + inputUsed, operations[i].x, m.columns * sizeof(float));
+                    placed.push_back({operations[i].x, inputUsed});
+                    inputOffsets[i] = inputUsed;
+                    inputUsed += m.columns;
+                }
+                if (outputUsed + m.rows > ioFloats) throw std::runtime_error("too many outputs in one submission");
+                outputOffsets[i] = outputUsed;
+                outputUsed += m.rows;
+            }
+            begin();
+            vkCmdBindPipeline(command, VK_PIPELINE_BIND_POINT_COMPUTE, pipeline);
+            std::uint32_t bound = UINT32_MAX;
+            for (std::size_t i = 0; i < operations.size(); ++i) {
+                const Matrix& m = matrices[operations[i].matrix.value];
+                if (m.arena != bound) {
+                    vkCmdBindDescriptorSets(command, VK_PIPELINE_BIND_POINT_COMPUTE, pipelineLayout, 0, 1, &arenas[m.arena].set, 0, nullptr);
+                    bound = m.arena;
+                }
+                const Push push{m.rows, m.columns, m.wordOffset, inputOffsets[i], outputOffsets[i]};
+                vkCmdPushConstants(command, pipelineLayout, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof push, &push);
+                vkCmdDispatch(command, (m.rows + 63) / 64, 1, 1);
+            }
+            submitAndWait();
+            for (std::size_t i = 0; i < operations.size(); ++i)
+                std::memcpy(operations[i].y, outputData + outputOffsets[i], matrices[operations[i].matrix.value].rows * sizeof(float));
+        }
+
+        void configureExperts(std::size_t latentSize, std::size_t hiddenSize, float clamp, bool quantizeActivation, std::uint32_t slots) override {
+            if (!expertArenas.empty()) throw std::runtime_error("the expert cache is already configured");
+            latent      = static_cast<std::uint32_t>(latentSize);
+            hidden      = static_cast<std::uint32_t>(hiddenSize);
+            clampScale  = clamp;
+            quantize    = quantizeActivation;
+            codeWords   = hidden * latent / 8;    // one matrix: 4 bits per weight
+            scaleWords1 = hidden * (latent / 32) / 4;
+            scaleWords2 = latent * (hidden / 32) / 4;
+            slotWords   = 2 * codeWords + scaleWords1 + scaleWords2;
+            const VkDeviceSize slotBytes = VkDeviceSize{slotWords} * 4;
+            slotsPerArena                = static_cast<std::uint32_t>(std::min<VkDeviceSize>(arenaBytes, maxRange) / slotBytes);
+            if (slotsPerArena == 0 || latent % 32 != 0 || hidden % 32 != 0) throw std::runtime_error("unsupported expert geometry");
+            // Scratch: the latent input, then per expert its hidden activation (raw and quantised) and its output.
+            scratch = makeBuffer(VkDeviceSize{latent + maxBatch * (2 * hidden + latent)} * sizeof(float),
+                                 VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_SRC_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT,
+                                 VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT);
+            while (slotCount < slots && arenas.size() + expertArenas.size() < 2 * maxArenas - 1) {
+                const std::uint32_t wanted = std::min(slotsPerArena, slots - slotCount);
+                Arena               arena;
+                arena.size = VkDeviceSize{wanted} * slotBytes;
+                try {
+                    arena.buffer = makeBuffer(arena.size, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT,
+                                              VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT);
+                }
+                catch (const std::exception&) {
+                    break;   // the device memory is full: the cache is as large as it could get
+                }
+                VkDescriptorSetAllocateInfo setInfo{};
+                setInfo.sType              = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO;
+                setInfo.descriptorPool     = descriptorPool;
+                setInfo.descriptorSetCount = 1;
+                setInfo.pSetLayouts        = &expertSetLayout;
+                check(vkAllocateDescriptorSets(device, &setInfo, &arena.set), "vkAllocateDescriptorSets");
+                VkDescriptorBufferInfo buffers[2] = {{arena.buffer.buffer, 0, VK_WHOLE_SIZE}, {scratch.buffer, 0, VK_WHOLE_SIZE}};
+                VkWriteDescriptorSet   writes[2]{};
+                for (std::uint32_t i = 0; i < 2; ++i) {
+                    writes[i].sType           = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
+                    writes[i].dstSet          = arena.set;
+                    writes[i].dstBinding      = i;
+                    writes[i].descriptorCount = 1;
+                    writes[i].descriptorType  = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
+                    writes[i].pBufferInfo     = &buffers[i];
+                }
+                vkUpdateDescriptorSets(device, 2, writes, 0, nullptr);
+                expertArenas.push_back(arena);
+                slotCount += wanted;
+                total += arena.size;
+            }
+        }
+
+        std::uint32_t expertSlots() const override { return slotCount; }
+
+        void storeExperts(std::span<const ExpertUpload> uploads) override {
+            const std::size_t slotBytes = std::size_t{slotWords} * 4, perBatch = static_cast<std::size_t>(stagingBytes / slotBytes);
+            for (std::size_t first = 0; first < uploads.size(); first += perBatch) {
+                const std::size_t count = std::min(perBatch, uploads.size() - first);
+                begin();
+                for (std::size_t i = 0; i < count; ++i) {
+                    const ExpertUpload& u    = uploads[first + i];
+                    std::uint8_t*       to   = stagingData + i * slotBytes;
+                    std::memcpy(to, u.w1, std::size_t{codeWords} * 4);
+                    std::memcpy(to + std::size_t{codeWords} * 4, u.scale1, std::size_t{scaleWords1} * 4);
+                    std::memcpy(to + std::size_t{codeWords + scaleWords1} * 4, u.w2, std::size_t{codeWords} * 4);
+                    std::memcpy(to + std::size_t{2 * codeWords + scaleWords1} * 4, u.scale2, std::size_t{scaleWords2} * 4);
+                    VkBufferCopy region{i * slotBytes, VkDeviceSize{u.slot % slotsPerArena} * slotBytes, slotBytes};
+                    vkCmdCopyBuffer(command, staging.buffer, expertArenas.at(u.slot / slotsPerArena).buffer.buffer, 1, &region);
+                }
+                submitAndWait();
+            }
+        }
+
+        void submitExperts(std::span<const std::uint32_t> slots, const float* latentInput) override {
+            if (slots.size() > maxBatch) throw std::runtime_error("too many experts in one submission");
+            pendingExperts = static_cast<std::uint32_t>(slots.size());
+            if (pendingExperts == 0) return;
+            std::memcpy(inputData, latentInput, latent * sizeof(float));
+            const std::uint32_t rawBase = latent, quantBase = rawBase + maxBatch * hidden, outBase = quantBase + maxBatch * hidden;
+            VkCommandBufferBeginInfo info{};
+            info.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO;
+            info.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
+            check(vkBeginCommandBuffer(expertCommand, &info), "vkBeginCommandBuffer");
+            const auto barrier = [&] {   // what the previous stage wrote is read by the next
+                VkMemoryBarrier b{};
+                b.sType         = VK_STRUCTURE_TYPE_MEMORY_BARRIER;
+                b.srcAccessMask = VK_ACCESS_SHADER_WRITE_BIT | VK_ACCESS_TRANSFER_WRITE_BIT;
+                b.dstAccessMask = VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT | VK_ACCESS_TRANSFER_READ_BIT;
+                vkCmdPipelineBarrier(expertCommand, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_TRANSFER_BIT,
+                                     0, 1, &b, 0, nullptr, 0, nullptr);
+            };
+            VkBufferCopy in{0, 0, latent * sizeof(float)};
+            vkCmdCopyBuffer(expertCommand, inputs.buffer, scratch.buffer, 1, &in);
+            barrier();
+            const auto bind = [&](std::uint32_t slot) { vkCmdBindDescriptorSets(expertCommand, VK_PIPELINE_BIND_POINT_COMPUTE, expertPipelineLayout, 0, 1, &expertArenas.at(slot / slotsPerArena).set, 0, nullptr); };
+            vkCmdBindPipeline(expertCommand, VK_PIPELINE_BIND_POINT_COMPUTE, expertMatvec);
+            for (std::uint32_t k = 0; k < pendingExperts; ++k) {   // hidden = activation(W1 latent)
+                const std::uint32_t base = (slots[k] % slotsPerArena) * slotWords;
+                bind(slots[k]);
+                const ExpertPush push{hidden, latent / 32, base, base + codeWords, 0, rawBase + k * hidden, 1, clampScale};
+                vkCmdPushConstants(expertCommand, expertPipelineLayout, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof push, &push);
+                vkCmdDispatch(expertCommand, (hidden + 63) / 64, 1, 1);
+            }
+            barrier();
+            if (quantize) {
+                vkCmdBindPipeline(expertCommand, VK_PIPELINE_BIND_POINT_COMPUTE, expertQuant);
+                bind(slots[0]);
+                // The hidden activations of every expert are contiguous: one dispatch rounds them all.
+                const std::uint32_t quantPush[3] = {pendingExperts * hidden / 32, rawBase, quantBase};
+                vkCmdPushConstants(expertCommand, expertPipelineLayout, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof quantPush, quantPush);
+                vkCmdDispatch(expertCommand, (pendingExperts * hidden / 32 + 63) / 64, 1, 1);
+                barrier();
+                vkCmdBindPipeline(expertCommand, VK_PIPELINE_BIND_POINT_COMPUTE, expertMatvec);
+            }
+            for (std::uint32_t k = 0; k < pendingExperts; ++k) {   // output = W2 hidden
+                const std::uint32_t base = (slots[k] % slotsPerArena) * slotWords + codeWords + scaleWords1;
+                bind(slots[k]);
+                const ExpertPush push{latent, hidden / 32, base, base + codeWords, (quantize ? quantBase : rawBase) + k * hidden, outBase + k * latent, 0, clampScale};
+                vkCmdPushConstants(expertCommand, expertPipelineLayout, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof push, &push);
+                vkCmdDispatch(expertCommand, (latent + 63) / 64, 1, 1);
+            }
+            barrier();
+            VkBufferCopy out{VkDeviceSize{outBase} * sizeof(float), 0, VkDeviceSize{pendingExperts} * latent * sizeof(float)};
+            vkCmdCopyBuffer(expertCommand, scratch.buffer, outputs.buffer, 1, &out);
+            check(vkEndCommandBuffer(expertCommand), "vkEndCommandBuffer");
+            VkSubmitInfo submit{};
+            submit.sType              = VK_STRUCTURE_TYPE_SUBMIT_INFO;
+            submit.commandBufferCount = 1;
+            submit.pCommandBuffers    = &expertCommand;
+            check(vkResetFences(device, 1, &expertFence), "vkResetFences");
+            check(vkQueueSubmit(queue, 1, &submit, expertFence), "vkQueueSubmit");
+        }
+
+        void collectExperts(float* out) override {
+            if (pendingExperts == 0) return;
+            check(vkWaitForFences(device, 1, &expertFence, VK_TRUE, UINT64_MAX), "vkWaitForFences");
+            std::memcpy(out, outputData, std::size_t{pendingExperts} * latent * sizeof(float));
+            pendingExperts = 0;
+        }
+
+        std::uint64_t allocatedBytes() const override { return total; }
+        std::string   name() const override { return deviceName; }
+
+    private:
+        struct Buffer {
+            VkBuffer       buffer = VK_NULL_HANDLE;
+            VkDeviceMemory memory = VK_NULL_HANDLE;
+        };
+        struct Arena {
+            Buffer          buffer;
+            VkDeviceSize    size = 0, used = 0;
+            VkDescriptorSet set  = VK_NULL_HANDLE;
+        };
+        struct Matrix {
+            std::uint32_t arena, wordOffset, rows, columns;
+        };
+        struct Push {
+            std::uint32_t rows, columns, weightOffset, inputOffset, outputOffset;
+        };
+        struct ExpertPush {
+            std::uint32_t rows, groups, codeOffset, scaleOffset, inputOffset, outputOffset, mode;
+            float         clampScale;
+        };
+        static constexpr std::uint32_t maxBatch = 16;   // experts evaluated per submission
+
+        static constexpr std::uint32_t maxArenas    = 128;
+        static constexpr VkDeviceSize  arenaBytes   = VkDeviceSize{1} << 30;
+        static constexpr VkDeviceSize  stagingBytes = VkDeviceSize{64} << 20;
+        static constexpr std::uint32_t ioFloats     = 1U << 20;
+
+        Buffer makeBuffer(VkDeviceSize size, VkBufferUsageFlags usage, VkMemoryPropertyFlags preferred, VkMemoryPropertyFlags required) {
+            Buffer             out;
+            VkBufferCreateInfo info{};
+            info.sType       = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO;
+            info.size        = size;
+            info.usage       = usage;
+            info.sharingMode = VK_SHARING_MODE_EXCLUSIVE;
+            check(vkCreateBuffer(device, &info, nullptr, &out.buffer), "vkCreateBuffer");
+            VkMemoryRequirements requirements{};
+            vkGetBufferMemoryRequirements(device, out.buffer, &requirements);
+            std::uint32_t type = UINT32_MAX;
+            for (const auto wanted : {preferred, required}) {
+                for (std::uint32_t i = 0; i < memory.memoryTypeCount && type == UINT32_MAX; ++i)
+                    if ((requirements.memoryTypeBits & (1U << i)) && (memory.memoryTypes[i].propertyFlags & wanted) == wanted) type = i;
+            }
+            if (type == UINT32_MAX) {
+                vkDestroyBuffer(device, out.buffer, nullptr);
+                throw std::runtime_error("no suitable device memory type");
+            }
+            VkMemoryAllocateInfo allocation{};
+            allocation.sType           = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO;
+            allocation.allocationSize  = requirements.size;
+            allocation.memoryTypeIndex = type;
+            if (vkAllocateMemory(device, &allocation, nullptr, &out.memory) != VK_SUCCESS) {
+                vkDestroyBuffer(device, out.buffer, nullptr);
+                throw std::runtime_error("device memory exhausted");
+            }
+            check(vkBindBufferMemory(device, out.buffer, out.memory, 0), "vkBindBufferMemory");
+            return out;
+        }
+        void destroy(Buffer& b) {
+            if (b.buffer != VK_NULL_HANDLE) vkDestroyBuffer(device, b.buffer, nullptr);
+            if (b.memory != VK_NULL_HANDLE) vkFreeMemory(device, b.memory, nullptr);
+            b = {};
+        }
+        void begin() {
+            VkCommandBufferBeginInfo info{};
+            info.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO;
+            info.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
+            check(vkBeginCommandBuffer(command, &info), "vkBeginCommandBuffer");
+        }
+        void submitAndWait() {
+            check(vkEndCommandBuffer(command), "vkEndCommandBuffer");
+            VkSubmitInfo submit{};
+            submit.sType              = VK_STRUCTURE_TYPE_SUBMIT_INFO;
+            submit.commandBufferCount = 1;
+            submit.pCommandBuffers    = &command;
+            check(vkResetFences(device, 1, &fence), "vkResetFences");
+            check(vkQueueSubmit(queue, 1, &submit, fence), "vkQueueSubmit");
+            check(vkWaitForFences(device, 1, &fence, VK_TRUE, UINT64_MAX), "vkWaitForFences");
+        }
+
+        VkPhysicalDevice                 physical = VK_NULL_HANDLE;
+        VkPhysicalDeviceMemoryProperties memory{};
+        VkDevice                         device = VK_NULL_HANDLE;
+        VkQueue                          queue  = VK_NULL_HANDLE;
+        VkCommandPool                    commandPool = VK_NULL_HANDLE;
+        VkCommandBuffer                  command     = VK_NULL_HANDLE;
+        VkFence                          fence       = VK_NULL_HANDLE;
+        VkDescriptorSetLayout            setLayout   = VK_NULL_HANDLE;
+        VkPipelineLayout                 pipelineLayout = VK_NULL_HANDLE;
+        VkShaderModule                   shader         = VK_NULL_HANDLE;
+        VkPipeline                       pipeline       = VK_NULL_HANDLE;
+        VkDescriptorPool                 descriptorPool = VK_NULL_HANDLE;
+        VkCommandBuffer                  expertCommand = VK_NULL_HANDLE;
+        VkFence                          expertFence   = VK_NULL_HANDLE;
+        VkDescriptorSetLayout            expertSetLayout      = VK_NULL_HANDLE;
+        VkPipelineLayout                 expertPipelineLayout = VK_NULL_HANDLE;
+        VkShaderModule                   expertShader = VK_NULL_HANDLE, quantShader = VK_NULL_HANDLE;
+        VkPipeline                       expertMatvec = VK_NULL_HANDLE, expertQuant = VK_NULL_HANDLE;
+        Buffer                           scratch;
+        std::vector<Arena>               expertArenas;
+        std::uint32_t                    latent = 0, hidden = 0, codeWords = 0, scaleWords1 = 0, scaleWords2 = 0, slotWords = 0, slotsPerArena = 0, slotCount = 0;
+        std::uint32_t                    pendingExperts = 0;
+        float                            clampScale = 16.0F;
+        bool                             quantize   = true;
+        Buffer                           inputs, outputs, staging;
+        float *                          inputData = nullptr, *outputData = nullptr;
+        std::uint8_t*                    stagingData = nullptr;
+        std::vector<Arena>               arenas;
+        std::vector<Matrix>              matrices;
+        std::uint64_t                    total = 0;
+        VkDeviceSize                     maxRange = 0;
+        std::string                      deviceName;
+    };
+
+}   // namespace
+
+bool available() {
+    return true;
+}
+std::unique_ptr<Device> open(int vulkanIndex) {
+    return std::make_unique<VulkanDevice>(vulkanIndex);
+}
+
+#endif
+
+}   // namespace lm::compute
