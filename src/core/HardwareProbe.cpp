@@ -3,6 +3,7 @@
 module;
 #include <algorithm>
 #include <array>
+#include <cctype>
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
@@ -409,7 +410,14 @@ namespace {
             }
             disks.push_back(std::move(disk));
         }
-        return disks.empty() ? probeGenericDisks() : disks;
+        // The folders of the hub cache and of the home may be on a network or removable drive: the volumes the generic probe finds
+        // for them stay, whatever the fixed drives are.
+        const auto sameRoot = [](const std::string& a, const std::string& b) {
+            return a.size() == b.size() && std::equal(a.begin(), a.end(), b.begin(), [](char x, char y) { return std::tolower(static_cast<unsigned char>(x)) == std::tolower(static_cast<unsigned char>(y)); });
+        };
+        for (auto& disk : probeGenericDisks())
+            if (std::none_of(disks.begin(), disks.end(), [&](const Disk& known) { return sameRoot(known.mountPoint, disk.mountPoint); })) disks.push_back(std::move(disk));
+        return disks;
     }
 #endif
 
