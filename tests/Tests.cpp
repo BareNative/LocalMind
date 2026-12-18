@@ -132,6 +132,9 @@ int main() {
         inventory.disks  = {other, cache};
         const lm::hw::Sample now;
         check(lm::plan::describe(inventory, now, lm::Json(), lm::Json(), lm::Json()).ssdFreeBytes == 100 * GiB, "free space is the one of the cache volume");
+        inventory.disks[1].freeBytes = 0;
+        check(lm::plan::describe(inventory, now, lm::Json(), lm::Json(), lm::Json()).ssdFreeBytes > 0, "a full cache volume is not an unknown one");
+        inventory.disks[1].freeBytes = 100 * GiB;
         inventory.disks[1].holdsModelCache = false;
         check(lm::plan::describe(inventory, now, lm::Json(), lm::Json(), lm::Json()).ssdFreeBytes == 900 * GiB, "without a cache volume, the roomiest one");
     }
