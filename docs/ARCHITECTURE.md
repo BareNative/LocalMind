@@ -118,9 +118,15 @@ mémoire, le cache disque du système tenant lieu de niveau RAM. C'est la réfé
   huit tirés au hasard), dans la limite de 24 remplacements par token pour qu'un changement de sujet ne sature pas
   le lien PCIe.
 
-Limites actuelles : pas de réutilisation de l'état entre deux tours de conversation (le prompt est relu en entier),
-pas de traitement par lots du prompt, pas d'image, pas de MTP ; le niveau SSD passe par le cache disque du système et
-non par des lectures directes ; le profil d'usage des experts n'est pas conservé d'une session à l'autre.
+**D'un tour à l'autre**, l'état de la conversation est conservé : seul ce que le nouveau prompt ajoute est calculé. Les
+caches d'attention se coupent à n'importe quelle position, mais les mémoires GDP, récurrentes, ne reviennent pas en
+arrière ; or le format de conversation retire le raisonnement de l'historique. Le moteur garde donc une copie de ces
+mémoires (environ 30 Mio) prise juste avant le dernier token du prompt. Si le nouveau prompt prolonge tout ce qui a été
+lu, la lecture continue ; s'il s'en écarte après la copie, elle reprend de la copie ; sinon elle repart de zéro.
+
+Limites actuelles : pas de traitement par lots du prompt, pas d'image, pas de MTP ; le niveau SSD passe par le cache
+disque du système et non par des lectures directes ; le profil d'usage des experts n'est pas conservé d'une session à
+l'autre ; une seule conversation est gardée en mémoire.
 
 Où part le temps avec le GPU (Radeon AI PRO R9700, par token) : experts routés 28 ms, mixers GDP 20 ms, experts
 partagés et FFN 15 ms, tête 8 ms, attention sparse 4 ms. Les produits du tronc lisent environ 160 Go/s de poids.
@@ -133,6 +139,6 @@ partagés et FFN 15 ms, tête 8 ms, attention sparse 4 ms. Les produits du tronc
 2. **Tronc** : matrices FP8 stockées sur un octet (moitié moins de VRAM et de lecture), fusion des étapes d'une
    sous-couche sur le GPU pour réduire les allers-retours, noyaux mieux adaptés à chaque architecture de GPU.
 3. **Prédiction multi-tokens** : brouillon de trois tokens vérifié en une passe.
-4. **Prompt par lots**, réutilisation de l'état entre les tours, cache de conversation.
+4. **Prompt par lots**, copies de l'état pour plusieurs conversations et pour les prompts système.
 5. **Anciens modèles Mistral** (denses) pour les petites configurations ; image ; API compatible OpenAI.
 6. Validation sous Windows (RTX 4060 Ti 16 Go) et macOS (M2 16 Go, MoltenVK), puis Strix Halo.

@@ -181,7 +181,7 @@ namespace {
 
         void                      reset() override;
         const std::vector<float>* forward(std::int32_t token, bool wantLogits) override;
-        std::uint64_t             position() const override { return tokensSeen; }
+        std::uint64_t             position() const override { return fed.size(); }
         Stats                     generate(const std::vector<ChatMessage>& messages, const SamplingOptions& options, const std::function<bool(const TokenEvent&)>& onToken) override;
         const Tokenizer&          tokenizer() const override { return *tokens; }
         Stats                     stats() const override { return counters; }
@@ -210,6 +210,11 @@ namespace {
         /// Runs products together: those whose matrix is on the device go in one submission, the others on the CPU.
         void products(std::initializer_list<Product> batch);
         void upload(Matrix& m, std::uint64_t& budget);
+
+        /// Brings the state to the longest usable prefix of `prompt` and returns its length.
+        std::size_t resume(const std::vector<std::int32_t>& prompt);
+        void        saveCheckpoint();
+        void        restoreCheckpoint();
 
         /// y = bf16(W x~): the activation is quantised first when the matrix carries scales.
         void linear(const Matrix& m, const float* x, float* y, bool round = true);
@@ -242,7 +247,14 @@ namespace {
         std::vector<float>                      residual;   // streams x dim, BF16 values
         std::vector<float>                      logits;
         std::vector<float>                      scratch, normed, shortcut, update, extra, quantized;
-        std::uint64_t                           tokensSeen = 0;
+        std::vector<std::int32_t>               fed;               // the tokens the state has seen
+        bool                                    midToken = false;  // a token was left half computed: the state is lost
+        /// The recurrent state after `position` tokens. The attention caches only grow: cutting them is enough.
+        struct Checkpoint {
+            std::size_t        position = 0;   // 0: none
+            std::vector<float> recurrent;      // memory then convState of every GDP block
+        };
+        Checkpoint                              checkpoint;
         Stats                                   counters;
         std::vector<std::vector<std::uint32_t>> usage;
     };
@@ -493,8 +505,10 @@ namespace {
     }
 
     void NemoChonk::reset() {
-        tokensSeen = 0;
-        counters   = Stats{};
+        fed.clear();
+        midToken            = false;
+        checkpoint.position = 0;
+        counters            = Stats{};
         for (auto& b : blocks) {
             if (b.linearAttention) {
                 b.memory.assign(g.heads * g.valueDim * g.keyDim, 0.0F);
@@ -506,6 +520,42 @@ namespace {
                 b.indexKeys.clear();
             }
         }
+    }
+
+    void NemoChonk::saveCheckpoint() {
+        checkpoint.recurrent.clear();
+        for (const auto& b : blocks) {
+            if (!b.linearAttention) continue;
+            checkpoint.recurrent.insert(checkpoint.recurrent.end(), b.memory.begin(), b.memory.end());
+            checkpoint.recurrent.insert(checkpoint.recurrent.end(), b.convState.begin(), b.convState.end());
+        }
+        checkpoint.position = fed.size();
+    }
+
+    void NemoChonk::restoreCheckpoint() {
+        const float* from = checkpoint.recurrent.data();
+        for (auto& b : blocks) {
+            if (b.linearAttention) {
+                for (auto* state : {&b.memory, &b.convState}) {
+                    std::copy_n(from, state->size(), state->data());
+                    from += state->size();
+                }
+            }
+            else {
+                b.keys.truncate(checkpoint.position);
+                b.values.truncate(checkpoint.position);
+                b.indexKeys.truncate(checkpoint.position);
+            }
+        }
+        fed.resize(checkpoint.position);
+    }
+
+    std::size_t NemoChonk::resume(const std::vector<std::int32_t>& prompt) {
+        const std::size_t from = midToken ? 0 : resumePoint(fed, checkpoint.position, prompt);
+        if (from == 0) reset();
+        else if (from < fed.size()) restoreCheckpoint();
+        counters = Stats{};
+        return from;
     }
 
     // --- Building blocks --------------------------------------------------------------------------------------------
@@ -847,7 +897,8 @@ namespace {
 
     const std::vector<float>* NemoChonk::forward(std::int32_t token, bool wantLogits) {
         if (token < 0 || static_cast<std::size_t>(token) >= g.vocabulary) throw std::runtime_error("token id out of range");
-        if (tokensSeen >= g.maxPositions) throw std::runtime_error("the context window of " + std::to_string(g.maxPositions) + " tokens is full");
+        if (fed.size() >= g.maxPositions) throw std::runtime_error("the context window of " + std::to_string(g.maxPositions) + " tokens is full");
+        midToken                 = true;
         replacementsLeft         = 24;   // experts that may replace cached ones while this token is computed
         const std::uint16_t* row = embedding + static_cast<std::size_t>(token) * g.dim;
         for (std::size_t s = 0; s < streams; ++s)
@@ -890,7 +941,8 @@ namespace {
                 write(b.ffn, update.data());
             }
         }
-        ++tokensSeen;
+        fed.push_back(token);
+        midToken = false;
         counters.attentionCacheBytes = 0;
         for (const auto& b : blocks)
             if (!b.linearAttention) counters.attentionCacheBytes += b.keys.bytes() + b.values.bytes() + b.indexKeys.bytes();
@@ -931,19 +983,23 @@ namespace {
     }
 
     Stats NemoChonk::generate(const std::vector<ChatMessage>& messages, const SamplingOptions& options, const std::function<bool(const TokenEvent&)>& onToken) {
-        reset();
         const auto                prompt = tokens->encodeChat(messages, options.reasoningEffort, options.tools);
         if (prompt.size() > g.maxPositions) throw std::runtime_error("the prompt has " + std::to_string(prompt.size()) + " tokens, more than the context window of " + std::to_string(g.maxPositions));
+        const std::size_t         reused = resume(prompt);
         const double              start  = util::seconds();
         const std::vector<float>* next   = nullptr;
-        std::size_t fed = 0;
-        for (; fed < prompt.size(); ++fed) {
+        std::size_t               done   = reused;
+        for (; done < prompt.size(); ++done) {
             if (options.cancelled && options.cancelled()) break;
-            next = forward(prompt[fed], fed + 1 == prompt.size());
+            // The next turn starts with this prompt, but not with what follows: the chat format drops the reasoning
+            // from the history. Saved before the last token, so that the same prompt can also be answered again.
+            if (done + 1 == prompt.size()) saveCheckpoint();
+            next = forward(prompt[done], done + 1 == prompt.size());
         }
-        counters.promptTokens  = static_cast<std::uint32_t>(fed);
+        counters.promptTokens  = static_cast<std::uint32_t>(done);
+        counters.reusedTokens  = static_cast<std::uint32_t>(reused);
         counters.promptSeconds = util::seconds() - start;
-        if (fed < prompt.size()) {   // cancelled while the prompt was read
+        if (done < prompt.size()) {   // cancelled while the prompt was read
             counters.stopReason = "cancelled";
             return counters;
         }
@@ -971,7 +1027,7 @@ namespace {
                 counters.stopReason = "cancelled";
                 break;
             }
-            if (counters.generatedTokens >= options.maxTokens || tokensSeen >= g.maxPositions) break;   // the window is full: a length stop
+            if (counters.generatedTokens >= options.maxTokens || fed.size() >= g.maxPositions) break;   // the window is full: a length stop
             next                       = forward(id, true);
             counters.generationSeconds = util::seconds() - generationStart;
         }
@@ -992,10 +1048,11 @@ std::unique_ptr<Engine> load(const model::ModelInfo& model, const LoadOptions& o
 Json toJson(const Stats& s) {
     return Json::object()
         .set("promptTokens", s.promptTokens)
+        .set("reusedTokens", s.reusedTokens)
         .set("generatedTokens", s.generatedTokens)
         .set("promptSeconds", s.promptSeconds)
         .set("generationSeconds", s.generationSeconds)
-        .set("promptTokensPerSecond", s.promptSeconds > 0 ? s.promptTokens / s.promptSeconds : 0.0)
+        .set("promptTokensPerSecond", s.promptSeconds > 0 ? (s.promptTokens - s.reusedTokens) / s.promptSeconds : 0.0)
         .set("tokensPerSecond", s.generationSeconds > 0 ? s.generatedTokens / s.generationSeconds : 0.0)
         .set("linearAttentionSeconds", s.linearAttentionSeconds)
         .set("sparseAttentionSeconds", s.sparseAttentionSeconds)

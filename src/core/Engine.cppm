@@ -1,8 +1,11 @@
 // LocalMind - inference engine interface. One Engine holds one loaded model and one conversation state.
 module;
+#include <algorithm>
+#include <cstddef>
 #include <cstdint>
 #include <functional>
 #include <memory>
+#include <span>
 #include <string>
 #include <vector>
 export module lm.engine;
@@ -38,15 +41,16 @@ struct SamplingOptions {
 /// Time and traffic of the last generation: what the interface shows while tokens stream.
 struct Stats {
     std::uint32_t promptTokens = 0, generatedTokens = 0;
+    std::uint32_t reusedTokens = 0;         // tokens of the prompt the conversation state already held: not computed again
     double        promptSeconds = 0, generationSeconds = 0;
-    // Seconds per part of the model, summed over the tokens processed since reset().
+    // Seconds per part of the model, summed over the tokens this generation processed.
     double        linearAttentionSeconds = 0, sparseAttentionSeconds = 0, routedExpertSeconds = 0, sharedExpertSeconds = 0, headSeconds = 0, residualSeconds = 0;
     std::uint64_t expertReads = 0;          // routed experts evaluated
     std::uint64_t expertBytes = 0;          // weight bytes they read
     std::uint64_t distinctExperts = 0;      // different (layer, expert) pairs touched so far
     // Expert cache in device memory (zero on the CPU engine)
     std::uint64_t expertHits = 0, expertMisses = 0;   // reads served by the cache / computed by the CPU
-    std::uint64_t expertUploads = 0, expertUploadBytes = 0;   // experts copied to the device since reset()
+    std::uint64_t expertUploads = 0, expertUploadBytes = 0;   // experts copied to the device
     std::uint32_t cacheSlots = 0, cacheUsed = 0;
     // Sparse attention: bytes of the attention cache (FP8 keys, values and indexer keys), selections made by the indexer
     // (only when the context is longer than dsa.topk), and those that were not topK distinct cached positions.
@@ -60,6 +64,18 @@ struct TokenEvent {
     bool         reasoning = false;   // inside [THINK] ... [/THINK]
 };
 
+/// Where to resume a conversation: how many tokens of `prompt` need not be fed again. The state follows `fed`, the
+/// tokens it has seen; the recurrent memories cannot step back, except to `checkpoint`, a saved position of `fed`
+/// (0: none). The last token of the prompt is always fed, for its logits. Returns fed.size() to go on from the live
+/// state, `checkpoint` to restore it, 0 to start over.
+inline std::size_t resumePoint(std::span<const std::int32_t> fed, std::size_t checkpoint, std::span<const std::int32_t> prompt) {
+    if (prompt.empty()) return 0;
+    const auto        mismatch = std::ranges::mismatch(fed, prompt).in1;
+    const std::size_t limit    = std::min(static_cast<std::size_t>(mismatch - fed.begin()), prompt.size() - 1);
+    if (fed.size() <= limit) return fed.size();
+    return checkpoint <= limit ? checkpoint : 0;
+}
+
 class Engine {
 public:
     virtual ~Engine() = default;
@@ -72,7 +88,8 @@ public:
     virtual std::uint64_t position() const = 0;   // tokens fed since reset()
 
     /// Runs a conversation: tokenises `messages`, feeds the prompt, samples until end of sequence or `maxTokens`.
-    /// `onToken` returns false to stop. The conversation state is reset first.
+    /// `onToken` returns false to stop. What the prompt shares with the conversation so far is not fed again
+    /// (see resumePoint); the result is the one a full reading gives.
     virtual Stats generate(const std::vector<ChatMessage>& messages, const SamplingOptions& options, const std::function<bool(const TokenEvent&)>& onToken) = 0;
 
     virtual const Tokenizer& tokenizer() const = 0;

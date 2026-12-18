@@ -109,6 +109,8 @@ public:
     /// Bytes one more row takes.
     std::uint64_t bytesPerRow() const { return isFp8 ? rowWidth + rowWidth / blockSize : rowWidth * 2; }
     void          clear();
+    /// Keeps the first `number` rows.
+    void          truncate(std::size_t number);
     /// Appends a row. In BF16 mode the values must already be on the BF16 grid.
     void push(const float* row);
     /// Writes row `j` as floats.
@@ -429,6 +431,17 @@ void QuantizedRows::clear() {
     codes.clear();
     scales.clear();
     halves.clear();
+}
+
+void QuantizedRows::truncate(std::size_t number) {
+    if (number >= count) return;
+    count = number;
+    if (isFp8) {
+        codes.resize(number * rowWidth);
+        scales.resize(number * (rowWidth / blockSize));
+    }
+    else
+        halves.resize(number * rowWidth);
 }
 
 void QuantizedRows::push(const float* row) {
