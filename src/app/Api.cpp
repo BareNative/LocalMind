@@ -264,14 +264,16 @@ namespace {
             });
         }
         catch (...) {
-            publish(recorder.finish(engine::Stats{}));
+            const auto closing = recorder.finish(engine::Stats{});
             remember(s, recorder, engine::Stats{});
+            publish(closing);   // after the record is kept: a panel that refreshes at the end finds it
             const std::scoped_lock lock(s.mutex);
             s.generating = false;
             throw;
         }
-        publish(recorder.finish(stats));
+        const auto closing = recorder.finish(stats);
         remember(s, recorder, stats);
+        publish(closing);
         const std::scoped_lock lock(s.mutex);
         s.generating = false;
         s.liveStats  = stats;

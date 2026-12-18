@@ -86,6 +86,7 @@ public:
         ++generated;
         if (current == Phase::reasoning) thoughtText += event.text;
         else if (current == Phase::answer) answerText += event.text;
+        else if (current == Phase::tools) toolText += event.text;
         if (current == Phase::reasoning) ++reasoningTokens;
         else if (current == Phase::tools) ++toolTokens;
         else ++answerTokens;
@@ -135,7 +136,7 @@ public:
         out.set("request", params).set("prompt", std::move(prompt)).set("timeline", std::move(timelineJson)).set("samples", std::move(sampleJson));
         out.set("result", Json::object().set("generatedTokens", result.generatedTokens).set("stopReason", result.stopReason).set("expertHits", result.expertHits).set("expertMisses", result.expertMisses)
                               .set("tokensPerSecond", result.generationSeconds > 0 ? result.generatedTokens / result.generationSeconds : 0.0));
-        if (includeText) out.set("messages", conversation).set("reasoning", thoughtText).set("answer", answerText);
+        if (includeText) out.set("messages", conversation).set("reasoning", thoughtText).set("answer", answerText).set("toolCalls", toolText);
         return out;
     }
 
@@ -191,7 +192,7 @@ private:
     };
     std::vector<Sample> samples;
     engine::Stats       latest;
-    std::string         origin_, modelName, thoughtText, answerText;
+    std::string         origin_, modelName, thoughtText, answerText, toolText;  // toolText: names and arguments of the calls, as the model wrote them
     double              startedAt = 0;
     Json                params, conversation;
 };

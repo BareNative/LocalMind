@@ -183,7 +183,7 @@ definePanel({
             for (const segment of live.segments) if (segment.phase in per) segment.tokens = per[segment.phase];
         }
         paintEngine();
-        if (event.type === "done") refreshHistory();
+        if (event.type === "phase" && event.phase === "done") refreshHistory();   // the record is kept before this event leaves
     },
 });
 

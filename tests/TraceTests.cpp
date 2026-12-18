@@ -134,6 +134,7 @@ const Scenario history{"The history keeps the last requests in memory and export
             expect(light["result"]["stopReason"].asString() == "eos" && !light["samples"].items().empty(), "the result and the samples are there");
             expect(light["messages"].isNull() && light["answer"].isNull() && light["reasoning"].isNull() && light.dump().find("Secret") == std::string::npos, "the words of the user and of the model are left out by default");
             expect(full["answer"].asString() == "You said: Secret question" && full["reasoning"].asString() == "Looking at: Secret question." && full["messages"].items().size() == 1, "and kept when asked for");
+            expect(light["toolCalls"].isNull() && full["toolCalls"].isString(), "the text of the calls follows the same rule");
         });
         then("only the last requests are kept, and the export has one line per request", [&] {
             lm::trace::History history(2);
