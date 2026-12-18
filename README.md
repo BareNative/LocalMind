@@ -52,6 +52,11 @@ ctest --test-dir build
 WebFront est pris dans `../WebFront` s'il existe, sinon téléchargé. cppmcache est utilisé comme lanceur de
 compilateur s'il est trouvé (`-DLOCALMIND_CPPMCACHE=<chemin>` pour le désigner, `OFF` pour s'en passer).
 
+Les exécutables produits par la CI (artefacts de chaque exécution, 14 jours) sont des archives `tar.gz` pour Linux et macOS
+et un dossier pour Windows. Sous Linux, le runtime C++ de GCC est lié statiquement ; il faut le chargeur Vulkan
+(`libvulkan1`) et, pour la fenêtre native, WebKitGTK 6.0. Sous macOS, les bibliothèques de LLVM, le chargeur Vulkan et
+MoltenVK sont dans l'archive. Sous Windows, le pilote Vulkan est celui de la carte graphique.
+
 ## Utiliser
 
 ```sh

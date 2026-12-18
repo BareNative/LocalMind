@@ -44,6 +44,8 @@ jobs:
             libwebkitgtk-6.0-dev libvulkan-dev glslc
           echo "CC=gcc-16" >> "$GITHUB_ENV"
           echo "CXX=g++-16" >> "$GITHUB_ENV"
+          # The C++ runtime of GCC 16 is not on most machines: the artifact carries it. Vulkan and WebKitGTK stay system libraries.
+          echo "LDFLAGS=-static-libstdc++ -static-libgcc" >> "$GITHUB_ENV"
           cmake --version
 
       # The headers, the loader and glslc come from the SDK of LunarG, installed without a window.
