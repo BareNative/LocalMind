@@ -672,11 +672,13 @@ int main() {
             engine->reset();
             const auto reference = ask(1, "When is the library open on Saturday?");
             engine->reset();
-            const auto chunked = ask(32, "When is the library open on Saturday?");
+            const char* chunkEnv = std::getenv("LOCALMIND_TEST_CHUNK");   // default 32; a larger one exercises the split of device submissions
+            const std::size_t chunkSize = chunkEnv ? static_cast<std::size_t>(std::atoi(chunkEnv)) : 32;
+            const auto chunked = ask(chunkSize, "When is the library open on Saturday?");
             check(chunked.second == reference.second && !reference.second.empty(), "a prompt read in chunks gives the generation of the prompt read token by token");
             check(chunked.first.expertReads == reference.first.expertReads && chunked.first.promptTokens == reference.first.promptTokens, "the chunks read the same tokens and route the same experts");
-            std::printf("prompt of %u tokens: %.1f s token by token, %.1f s in chunks of 32 (%.2fx); %llu expert reads\n", reference.first.promptTokens, reference.first.promptSeconds,
-                        chunked.first.promptSeconds, reference.first.promptSeconds / std::max(chunked.first.promptSeconds, 1e-9), static_cast<unsigned long long>(chunked.first.expertReads));
+            std::printf("prompt of %u tokens: %.1f s token by token, %.1f s in chunks of %zu (%.2fx); %llu expert reads\n", reference.first.promptTokens, reference.first.promptSeconds,
+                        chunked.first.promptSeconds, chunkSize, reference.first.promptSeconds / std::max(chunked.first.promptSeconds, 1e-9), static_cast<unsigned long long>(chunked.first.expertReads));
             {
                 std::string ids;
                 for (const auto id : reference.second) ids += std::to_string(id) + " ";

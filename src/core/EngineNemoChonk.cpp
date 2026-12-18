@@ -708,15 +708,38 @@ namespace {
     }
 
     void NemoChonk::productsChunk(std::size_t count, std::initializer_list<ProductChunk> batch) {
+        // A submission holds at most 2^20 floats of inputs and of outputs (the buffers of the device): a long chunk goes in several.
+        constexpr std::size_t           capacity = std::size_t{1} << 20;
         std::vector<compute::Operation> onDevice;
+        std::size_t                     inputs = 0, outputs = 0;
+        std::vector<const float*>       seen;
+        const auto                      flush = [&] {
+            if (!onDevice.empty()) device->run(onDevice);
+            onDevice.clear();
+            seen.clear();
+            inputs = outputs = 0;
+        };
         for (const auto& p : batch) {
             if (device && p.matrix->onDevice.valid()) {
-                for (std::size_t t = 0; t < count; ++t) onDevice.push_back({p.matrix->onDevice, p.x + t * p.matrix->columns, p.y + t * p.matrix->rows});
+                for (std::size_t t = 0; t < count; ++t) {
+                    const float* x     = p.x + t * p.matrix->columns;
+                    const bool   fresh = std::find(seen.begin(), seen.end(), x) == seen.end();   // inputs shared by operations are sent once
+                    if (inputs + (fresh ? p.matrix->columns : 0) > capacity || outputs + p.matrix->rows > capacity) {
+                        flush();
+                        seen.clear();
+                    }
+                    if (std::find(seen.begin(), seen.end(), x) == seen.end()) {
+                        seen.push_back(x);
+                        inputs += p.matrix->columns;
+                    }
+                    outputs += p.matrix->rows;
+                    onDevice.push_back({p.matrix->onDevice, x, p.y + t * p.matrix->rows});
+                }
             }
             else
                 kernels::matmulBf16(p.matrix->data, p.matrix->rows, p.matrix->columns, p.x, count, p.y);
         }
-        if (!onDevice.empty()) device->run(onDevice);
+        flush();
     }
 
     /// linear() for several inputs: each is quantised on its own, the products are made together.
