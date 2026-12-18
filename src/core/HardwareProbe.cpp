@@ -557,7 +557,7 @@ namespace {
 Sample Sampler::sample() {
     Sample       out;
     const double now     = util::seconds();
-    const double elapsed = state->lastTime > 0 ? now - state->lastTime : 0;
+    [[maybe_unused]] const double elapsed = state->lastTime > 0 ? now - state->lastTime : 0;   // only the Linux disk counters use it
     out.timestamp        = now;
 
 #if defined(__linux__)

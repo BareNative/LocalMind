@@ -51,7 +51,7 @@ inline float roundE4M3(float value) {
     else if (magnitude < 0.015625F) rounded = std::nearbyint(magnitude * 512.0F) * (1.0F / 512.0F);
     else {
         int exponent = 0;
-        std::frexp(magnitude, &exponent);                          // magnitude = m * 2^exponent, m in [0.5, 1)
+        (void)std::frexp(magnitude, &exponent);                       // magnitude = m * 2^exponent, m in [0.5, 1)
         const float step = std::ldexp(1.0F, exponent - 4);         // 8 steps per binade
         rounded          = std::min(448.0F, std::nearbyint(magnitude / step) * step);
     }

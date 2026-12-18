@@ -25,6 +25,8 @@ jobs:
         include:
           - name: linux-gcc
             os: ubuntu-26.04
+          - name: windows-msvc
+            os: windows-2025
     steps:
       - uses: actions/checkout@v4
 
@@ -39,26 +41,47 @@ jobs:
           echo "CXX=g++-16" >> "$GITHUB_ENV"
           cmake --version
 
+      # The headers, the loader and glslc come from the SDK of LunarG, installed without a window.
+      - name: Install the Vulkan SDK (Windows)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $installer = Join-Path $env:RUNNER_TEMP 'vulkan-sdk.exe'
+          Invoke-WebRequest -Uri 'https://sdk.lunarg.com/sdk/download/latest/windows/vulkan-sdk.exe' -OutFile $installer
+          Start-Process -FilePath $installer -Wait -ArgumentList '--accept-licenses','--default-answer','--confirm-command','install','com.lunarg.vulkan.core'
+          $sdk = (Get-ChildItem 'C:\VulkanSDK' | Sort-Object Name -Descending | Select-Object -First 1).FullName
+          "VULKAN_SDK=$sdk" | Out-File -FilePath $env:GITHUB_ENV -Append
+          "$sdk\Bin" | Out-File -FilePath $env:GITHUB_PATH -Append
+
+      - name: Set up the MSVC environment (Windows)
+        if: runner.os == 'Windows'
+        uses: ilammy/msvc-dev-cmd@v1
+
       - name: Set up cppmcache
         id: cppmcache
         uses: ambroise-leclerc/cppmcache@v0.7.0
         with:
+          compiler: ${{ runner.os == 'Windows' && 'cl' || 'g++-16' }}
           # Pull requests restore what the branch they target saved and save nothing.
           save: develop
 
       # -march=native would tie the binaries to the CPU of whichever runner built them.
       - name: Configure
+        shell: bash
         run: >-
           cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release
           -DLOCALMIND_NATIVE=OFF
           -DLOCALMIND_CPPMCACHE="${{ steps.cppmcache.outputs.path }}"
 
       - name: Build
+        shell: bash
         run: cmake --build build
 
       - name: Test
-        run: ctest --test-dir build --output-on-failure
+        shell: bash
+        run: ctest --test-dir build --output-on-failure -C Release
 
       - name: Compiler cache statistics
         if: always()
+        shell: bash
         run: cppmcache -s
