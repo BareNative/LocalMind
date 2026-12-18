@@ -223,6 +223,19 @@ int main() {
         for (auto& sc : scales) sc = static_cast<std::uint8_t>(120 + random() % 12);
         for (auto& v : x) v = static_cast<float>(static_cast<int>(random() % 2001) - 1000) / 500.0F;
         matvecMxfp4(codes.data(), scales.data(), rows, columns, x.data(), y.data());
+        {   // the product of several vectors at once gives each of them exactly its own product
+            bool identical = true;
+            for (const std::size_t count : {1U, 5U, 8U, 11U}) {
+                std::vector<float> many(count * columns), together(count * rows), alone(rows);
+                for (auto& v : many) v = static_cast<float>(static_cast<int>(random() % 2001) - 1000) / 500.0F;
+                lm::kernels::matmulMxfp4(codes.data(), scales.data(), rows, columns, many.data(), count, together.data());
+                for (std::size_t t = 0; t < count; ++t) {
+                    matvecMxfp4(codes.data(), scales.data(), rows, columns, many.data() + t * columns, alone.data());
+                    identical = identical && std::equal(alone.begin(), alone.end(), together.begin() + static_cast<std::ptrdiff_t>(t * rows));
+                }
+            }
+            check(identical, "matmulMxfp4 gives every vector the result of matvecMxfp4, bit for bit");
+        }
         static const float e2m1[8] = {0, 0.5F, 1, 1.5F, 2, 3, 4, 6};
         bool close = true;
         for (std::size_t r = 0; r < rows; ++r) {
@@ -638,6 +651,46 @@ int main() {
             check(stats.attentionCacheBytes > 0 && stats.attentionCacheBytes < 6000 * engine->position(), "the attention cache is stored in FP8");
             check(answer.find("4917") != std::string::npos, "the answer found the fact again");
             check(stats.generatedTokens > 0 && answer.size() < 400, "the generation stayed on topic");
+
+            // Prompts in chunks, and the prefix kept between conversations (#9). The same greedy generation is made with the prompt read
+            // token by token (the reference), in chunks, and after another conversation with the same system prompt.
+            const std::string system = "You are a careful assistant for a small library. Answer briefly and plainly. The opening hours are nine to five on weekdays "
+                                       "and ten to two on Saturdays; the library is closed on Sundays and on public holidays. Borrowed books are due after three weeks.";
+            const auto        ask    = [&](std::size_t chunk, const std::string& question) {
+                engine->setPromptChunk(chunk);
+                lm::engine::SamplingOptions options;
+                options.temperature     = 0;
+                options.maxTokens       = 6;
+                options.reasoningEffort = "low";
+                std::vector<std::int32_t> ids;
+                const auto                result = engine->generate({{"system", system}, {"user", question}}, options, [&](const lm::engine::TokenEvent& event) {
+                    ids.push_back(event.id);
+                    return true;
+                });
+                return std::make_pair(result, ids);
+            };
+            engine->reset();
+            const auto reference = ask(1, "When is the library open on Saturday?");
+            engine->reset();
+            const auto chunked = ask(32, "When is the library open on Saturday?");
+            check(chunked.second == reference.second && !reference.second.empty(), "a prompt read in chunks gives the generation of the prompt read token by token");
+            check(chunked.first.expertReads == reference.first.expertReads && chunked.first.promptTokens == reference.first.promptTokens, "the chunks read the same tokens and route the same experts");
+            std::printf("prompt of %u tokens: %.1f s token by token, %.1f s in chunks of 32 (%.2fx); %llu expert reads\n", reference.first.promptTokens, reference.first.promptSeconds,
+                        chunked.first.promptSeconds, reference.first.promptSeconds / std::max(chunked.first.promptSeconds, 1e-9), static_cast<unsigned long long>(chunked.first.expertReads));
+            {
+                std::string ids;
+                for (const auto id : reference.second) ids += std::to_string(id) + " ";
+                std::printf("  greedy ids: %s\n", ids.c_str());
+            }
+            for (const auto* r : {&reference, &chunked})
+                std::printf("  %s: linear attention %.1f s, sparse attention %.1f s, routed experts %.1f s, shared experts %.1f s, head %.1f s, residual %.1f s\n", r == &reference ? "one by one" : "in chunks",
+                            r->first.linearAttentionSeconds, r->first.sparseAttentionSeconds, r->first.routedExpertSeconds, r->first.sharedExpertSeconds, r->first.headSeconds, r->first.residualSeconds);
+            const auto another = ask(32, "How long can I keep a book?");   // the live state follows the other conversation: the kept prefix is used
+            check(another.first.reusedTokens > 16, "another conversation with the same system prompt starts from the kept prefix");
+            engine->reset();
+            const auto again = ask(1, "How long can I keep a book?");
+            check(another.second == again.second, "starting from the kept prefix gives the generation of a full reading");
+            std::printf("kept system prompt: %u of %u tokens not read again\n", another.first.reusedTokens, another.first.promptTokens);
         }
     }
     if (failures == 0) std::puts("all tests passed");
