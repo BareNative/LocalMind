@@ -235,6 +235,7 @@ namespace {
                 for (const auto& e : list) events(e.dump());
         };
         publish(recorder.begin());
+        publish(trace::Recorder::results(traceId, messages));
         std::string pending;   // bytes of an unfinished UTF-8 character
         engine::Stats stats;
         try {
@@ -389,9 +390,23 @@ namespace {
         }
         if (method == "chat") {
             std::vector<ChatMessage> messages;
-            for (const auto& m : arguments["messages"].items()) messages.push_back({m["role"].asString(), m["content"].asString()});
+            for (const auto& m : arguments["messages"].items()) {
+                ChatMessage message{m["role"].asString(), m["content"].asString(), {}, m["toolCallId"].asString()};
+                for (const auto& call : m["toolCalls"].items()) message.toolCalls.push_back({call["id"].asString(), call["name"].asString(), call["arguments"].asString()});
+                messages.push_back(std::move(message));
+            }
             if (messages.empty()) throw std::runtime_error("no message");
             engine::SamplingOptions sampling;
+            // The functions the model may call: checked and normalised by the parser of the HTTP API, so that both offer the same.
+            if (!arguments["tools"].isNull() && !arguments["tools"].items().empty()) {
+                Json probe = Json::object().set("tools", arguments["tools"]).set("messages", Json::array().push(Json::object().set("role", "user").set("content", "x")));
+                try {
+                    sampling.tools = openai::parseChatRequest(probe).sampling.tools;
+                }
+                catch (const openai::Error& e) {
+                    throw std::runtime_error(std::string("tools: ") + e.what());
+                }
+            }
             sampling.maxTokens       = static_cast<std::uint32_t>(arguments["maxTokens"].asInt(512));
             sampling.temperature     = static_cast<float>(arguments["temperature"].asNumber(1.0));
             sampling.seed            = static_cast<std::uint64_t>(arguments["seed"].asInt(0));

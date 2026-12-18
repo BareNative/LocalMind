@@ -39,7 +39,8 @@ void onTelemetry(std::function<void(const std::string& json)> sink);
 
 /// Receives the events of a generation, all with the `requestId` of the request (the one the interface gave, or the id of a completion
 /// of the HTTP API): {"type":"token","text":...,"reasoning":bool} (requests of the interface), {"type":"phase","phase":"prompt|reasoning|tools|answer|done",
-/// "t":seconds}, {"type":"stats", ...figures so far, see lm.trace}, then {"type":"done", ...} (requests of the interface).
+/// "t":seconds}, {"type":"stats", ...figures so far, see lm.trace}, {"type":"tool_call", ...} and {"type":"tool_result", ...} (the functions the model
+/// calls, and the results a request brings back), then {"type":"done", ...} (requests of the interface).
 void onGeneration(std::function<void(const std::string& json)> sink);
 
 /// Runs `method` with its JSON `arguments` on a worker thread and hands the JSON result to `done`
@@ -54,7 +55,7 @@ void onGeneration(std::function<void(const std::string& json)> sink);
 ///   download  {repository}   /   cancel {repository}
 ///   load      {repository, trainedQuantization, gpu}   loads a local model in the engine (one at a time)
 ///   unload
-///   chat      {messages: [{role, content}], maxTokens, temperature, reasoningEffort, seed}
+///   chat      {messages: [{role, content, toolCallId, toolCalls: [{id, name, arguments}]}], tools, maxTokens, temperature, reasoningEffort, seed}
 ///                                              answers with the loaded model; the text streams through
 ///                                              onGeneration, the result holds the statistics
 ///   history   {includeText}                   the last requests (timeline, prompt tokens reused, cache samples, result), oldest first;

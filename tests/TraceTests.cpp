@@ -106,6 +106,36 @@ const Scenario phases{"The follow-up of a generation tells its phases and figure
     });
 }};
 
+const Scenario toolCalls{"The follow-up shows the calls the model makes and their results", [] {
+    const char* path = std::getenv("LOCALMIND_TEST_TEKKEN");
+    if (!path) skip("LOCALMIND_TEST_TEKKEN is not set");
+    given("the scripted model asked about the weather, with a function on offer", [&] {
+        const Json tools = Json::parse(R"([{"type":"function","function":{"name":"get_weather","description":"","parameters":{}}}])");
+        then("a call is announced with its name, then completed with its arguments, and matches what the API assembles", [&] {
+            std::vector<Json> calls;
+            for (const auto& e : follow(path, "What is the weather?", 256, 0.1, tools))
+                if (e["type"].asString() == "tool_call") calls.push_back(e);
+            expect(calls.size() == 2, "two events for one call: its name, then its arguments");
+            expect(!calls[0]["complete"].asBool() && calls[0]["name"].asString() == "get_weather" && calls[0]["arguments"].asString().empty(), "first the name is known");
+            expect(calls[1]["complete"].asBool() && calls[1]["state"].asString() == "requested" && calls[1]["arguments"].asString() == "{\"city\": \"Paris\"}" && calls[1]["callId"].asString() == calls[0]["callId"].asString(), "then the arguments are whole, the call is requested");
+        });
+        then("a generation cut short in the middle of a call makes it failed", [&] {
+            // Control tokens count as tokens: a limit of three stops inside the call (two tokens of reasoning, then the call).
+            for (std::uint32_t limit = 1; limit < 40; ++limit) {
+                const auto events = follow(path, "What is the weather?", limit, 0.1, tools);
+                for (const auto& e : events)
+                    if (e["type"].asString() == "tool_call" && e["complete"].asBool() && e["arguments"].asString() != "{\"city\": \"Paris\"}")
+                        expect(e["state"].asString() == "failed" && !e["error"].asString().empty(), "a call that was cut is marked failed, with the reason");
+            }
+        });
+        then("the results the client sends back are matched with their calls", [&] {
+            const auto events = lm::trace::Recorder::results("req-2", {{"user", "What is the weather?"}, {"assistant", "", {{"abc123xyz", "get_weather", "{}"}}, ""}, {"tool", "sunny", {}, "abc123xyz"}});
+            expect(events.size() == 1 && events[0]["type"].asString() == "tool_result" && events[0]["callId"].asString() == "abc123xyz" && events[0]["content"].asString() == "sunny", "the trailing results are events");
+            expect(lm::trace::Recorder::results("req-3", {{"user", "Hello"}}).empty(), "a request without results has none");
+        });
+    });
+}};
+
 const Scenario history{"The history keeps the last requests in memory and exports them as JSON lines", [] {
     const char* path = std::getenv("LOCALMIND_TEST_TEKKEN");
     if (!path) skip("LOCALMIND_TEST_TEKKEN is not set");

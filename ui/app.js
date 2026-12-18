@@ -9,7 +9,7 @@
 
 
 import { $, fr, fr0, css, h } from "/dom.js";
-import { connect, mountPanels, publish } from "/panels.js";
+import { connect, mountPanels, offeredTools, publish } from "/panels.js";
 
 const GiB = 2 ** 30;
 const gio = bytes => `${fr.format(bytes / GiB)} Gio`;
@@ -492,6 +492,7 @@ async function send() {
         const stats = await call("chat", {
             requestId: currentRequest,
             messages: conversation.filter(m => m !== answer).map(m => ({ role: m.role, content: m.content })),
+            tools: offeredTools(),
             maxTokens: Number($("max-tokens").value) || 512, temperature: Number($("temperature").value), reasoningEffort: $("effort").value,
         });
         answer.note = `${stats.generatedTokens} tokens · ${fr.format(stats.tokensPerSecond)} tokens/s` + (stats.stopReason === "length" ? " · limite de longueur atteinte" : stats.stopReason === "cancelled" ? " · interrompu" : "");

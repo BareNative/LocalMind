@@ -264,3 +264,60 @@ function paintCache(request) {
         svg("line", { x1: 0, x2: width, y1: 2, y2: 2, class: "grid" }), svg("line", { x1: 0, x2: width, y1: height - 2, y2: height - 2, class: "grid" }), svg("polyline", { points, class: "line" })));
     e.cacheText.textContent = `${fr0.format(last.hits / reads * 100)} % des lectures d'experts servies par le cache (${fr0.format(last.hits)} sur ${fr0.format(reads)}), cumul au fil de la requête.`;
 }
+
+// --- Tools: the calls the model makes ------------------------------------------------------------------------------------
+
+const toolStates = { requested: "demandé", approved: "approuvé", running: "en cours", done: "terminé", failed: "échec", streaming: "en cours d'écriture" };
+const tools = { calls: [], elements: null };
+const sampleTools = JSON.stringify([{ type: "function", function: { name: "get_weather", description: "Météo d'une ville", parameters: { type: "object", properties: { city: { type: "string" } }, required: ["city"] } } }], null, 2);
+
+/** The functions offered to the model, as the text area holds them: null for none, or an Error to show. */
+export function offeredTools() {
+    const text = tools.elements?.definition.value.trim();
+    if (!text) return null;
+    const parsed = JSON.parse(text);
+    if (!Array.isArray(parsed)) throw new Error("les outils forment une liste JSON");
+    return parsed;
+}
+
+definePanel({
+    id: "tools",
+    title: "Outils",
+    build() {
+        const e = tools.elements = {
+            definition: h("textarea", { rows: 6, spellcheck: "false", "aria-label": "Outils proposés au modèle, en JSON", placeholder: "[ { \"type\": \"function\", \"function\": { \"name\": …, \"parameters\": … } } ]" }),
+            list: h("ol", { class: "calls", "aria-label": "Appels d'outils" }),
+        };
+        const example = h("button", { type: "button", onclick: () => { e.definition.value = sampleTools; } }, "Exemple");
+        const box = h("div", { class: "panel-body" },
+            h("details", {}, h("summary", {}, "Outils proposés au modèle"), h("p", { class: "dim" }, "Liste de fonctions au format de l'API OpenAI. Elles sont envoyées avec chaque message de la conversation. LocalMind affiche les appels du modèle ; il ne les exécute pas."), e.definition, example),
+            e.list);
+        paintTools();
+        return box;
+    },
+    onEvent(event) {
+        if (event.type === "tool_call") {
+            let call = tools.calls.find(c => c.callId === event.callId);
+            if (!call) tools.calls.push(call = { callId: event.callId, requestId: event.requestId, seen: performance.now(), result: null });
+            Object.assign(call, { name: event.name, arguments: event.arguments, complete: event.complete, state: event.complete ? event.state : "streaming", error: event.error });
+            if (event.complete) call.completedAt = performance.now();
+            if (tools.calls.length > 200) tools.calls.shift();
+        } else if (event.type === "tool_result") {
+            const call = tools.calls.find(c => c.callId === event.callId);
+            if (call) Object.assign(call, { result: event.content, truncated: event.truncated, state: call.state === "failed" ? "failed" : "done", duration: (performance.now() - (call.completedAt ?? call.seen)) / 1000 });
+        } else return;
+        paintTools();
+    },
+});
+
+function paintTools() {
+    const e = tools.elements;
+    if (!e) return;
+    if (!tools.calls.length) { e.list.replaceChildren(h("li", { class: "dim" }, "Aucun appel pour l'instant. Proposez des outils au modèle, puis posez-lui une question qui en demande un.")); return; }
+    e.list.replaceChildren(...[...tools.calls].reverse().map(call => h("li", { class: `call ${call.state}` },
+        h("div", { class: "call-head" }, h("b", { class: "call-name" }, call.name || "…"), h("span", { class: "pill" }, toolStates[call.state] ?? call.state),
+            call.duration != null ? h("span", { class: "dim" }, seconds(call.duration)) : null),
+        h("code", { class: "args" }, call.arguments || "(arguments à venir)"),
+        call.error ? h("p", { class: "warning" }, `Échec : ${call.error}`) : null,
+        call.result != null ? h("pre", { class: "result", "aria-label": "Résultat" }, call.result + (call.truncated ? "\n[tronqué]" : "")) : null)));
+}

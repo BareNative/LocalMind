@@ -176,3 +176,13 @@ html.detached .panel .detach { display: none; }
 .history button { width: 100%; text-align: left; font-size: 12px; }
 .history button.current { border-color: var(--accent); }
 .panel-engine .panel-body { overflow: auto; }
+
+/* Tools panel */
+.panel-tools .panel-body { overflow: auto; }
+.panel-tools textarea { width: 100%; font: 12px/1.4 ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; background: var(--panel2); color: var(--text); border: 1px solid var(--line); border-radius: 8px; padding: 8px; resize: vertical; }
+.panel-tools summary { cursor: pointer; }
+.calls { list-style: none; margin: 0; padding: 0; display: flex; flex-direction: column; gap: 8px; }
+.call { border: 1px solid var(--line); border-radius: 8px; padding: 8px 10px; display: flex; flex-direction: column; gap: 6px; min-width: 0; }
+.call.failed { border-color: var(--bad); }
+.call-head { display: flex; align-items: center; gap: 10px; flex-wrap: wrap; }
+.call .args, .call .result { display: block; margin: 0; white-space: pre-wrap; overflow-wrap: anywhere; font: 12px/1.4 ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; background: var(--panel2); border-radius: 6px; padding: 6px 8px; max-height: 8em; overflow: auto; }

@@ -12,6 +12,7 @@ module;
 #include <chrono>
 #include <cstdint>
 #include <deque>
+#include <exception>
 #include <functional>
 #include <mutex>
 #include <string>
@@ -20,6 +21,7 @@ module;
 export module lm.trace;
 import lm.engine;
 import lm.json;
+import lm.openai;
 import lm.tokenizer;
 
 export namespace lm::trace {
@@ -51,6 +53,11 @@ inline constexpr double budgetWarningShare = 0.8;
 ///   {"type":"phase","requestId","phase","t"}                 a phase begins, `t` seconds after the request
 ///   {"type":"stats","requestId","t","phase","generatedTokens","reasoningTokens","answerTokens","toolTokens","maxTokens",
 ///    "budgetShare","reasoningSeconds","budgetWarning"}      the figures so far, at most four times a second and at each phase change
+///   {"type":"tool_call","requestId","index","callId","name","arguments","complete","state","t"}
+///                                                            the model calls a function: once when its name is known (complete false), once
+///                                                            when its arguments are whole (state "requested", or "failed" when they are not
+///                                                            valid JSON or the generation was cut before the end)
+///   {"type":"tool_result","requestId","callId","content"}    a request that carries the result of a call (see results())
 class Recorder {
 public:
     using Clock = std::function<double()>;   // seconds, from any origin, never going back
@@ -82,6 +89,14 @@ public:
             close(t);
             open(next, t, events);
         }
+        // The calls come from the parser of the HTTP API: what the panel shows is what a client of the API receives.
+        const auto deltas = assembler.feed(event, tokenizer);
+        const auto& calls = assembler.calls();
+        for (std::size_t i = completed; i + 1 < calls.size(); ++i) events.push_back(callEvent(i, true, false, t));   // a call that a new one has closed
+        completed = calls.empty() ? 0 : std::max(completed, calls.size() - 1);
+        for (const auto& delta : deltas)
+            for (const auto& entry : delta["tool_calls"].items())
+                if (!entry["function"]["name"].asString().empty()) events.push_back(callEvent(static_cast<std::size_t>(entry["index"].asInt()), false, false, t));
         ++segments.back().tokens;
         ++generated;
         if (current == Phase::reasoning) thoughtText += event.text;
@@ -99,10 +114,28 @@ public:
         std::vector<Json> events = begin();
         const double      t      = elapsed();
         if (stats.generatedTokens > 0 || stats.promptTokens > 0) latest = stats;   // the final figures, which may come after the last token
+        (void)assembler.finish();   // a call whose arguments never came is completed with {}
+        const bool cut = stats.stopReason == "length" || stats.stopReason == "cancelled";
+        for (std::size_t i = completed; i < assembler.calls().size(); ++i) events.push_back(callEvent(i, true, cut && i + 1 == assembler.calls().size(), t));
+        completed = assembler.calls().size();
         close(t);
         closed = true;
         events.push_back(statsEvent(t));
         events.push_back(Json::object().set("type", "phase").set("requestId", id).set("phase", "done").set("t", t).set("stopReason", stats.stopReason));
+        return events;
+    }
+
+    /// The `tool_result` events of a request whose last messages are results of calls (the client answers the calls of the previous
+    /// request): the panel matches them with the calls by `callId`.
+    static std::vector<Json> results(const std::string& requestId, const std::vector<ChatMessage>& messages) {
+        std::vector<Json> events;
+        std::size_t       first = messages.size();
+        while (first > 0 && messages[first - 1].role == "tool") --first;
+        for (std::size_t i = first; i < messages.size(); ++i) {
+            const auto& content = messages[i].content;
+            events.push_back(Json::object().set("type", "tool_result").set("requestId", requestId).set("callId", messages[i].toolCallId).set("content", content.size() > 20000 ? content.substr(0, 20000) : content)
+                                 .set("truncated", content.size() > 20000));
+        }
         return events;
     }
 
@@ -173,6 +206,25 @@ private:
         if (segments.back().phase == Phase::reasoning) reasoned += t - segments.back().start;
     }
 
+    Json callEvent(std::size_t index, bool complete, bool cut, double t) const {
+        const auto& call  = assembler.calls()[index];
+        bool        valid = true;
+        if (complete) {
+            try {
+                (void)Json::parse(call.arguments.empty() ? "{}" : call.arguments);
+            }
+            catch (const std::exception&) {
+                valid = false;
+            }
+        }
+        Json event = Json::object();
+        event.set("type", "tool_call").set("requestId", id).set("index", index).set("callId", call.id).set("name", call.name).set("arguments", call.arguments).set("complete", complete);
+        event.set("state", complete && (!valid || cut) ? "failed" : "requested").set("t", t);
+        if (complete && !valid) event.set("error", "the arguments are not valid JSON");
+        else if (complete && cut) event.set("error", "the generation stopped before the call was whole");
+        return event;
+    }
+
     Json statsEvent(double t) {
         lastStats = t;
         // The engine counts the tokens it consumed that it does not hand over (the delimiters of the reasoning, the end of sequence).
@@ -205,6 +257,8 @@ private:
     };
     std::vector<Sample> samples;
     engine::Stats       latest;
+    openai::Assembler   assembler;
+    std::size_t         completed = 0;   // calls whose complete event has been sent
     std::string         origin_, modelName, thoughtText, answerText, toolText;  // toolText: names and arguments of the calls, as the model wrote them
     double              startedAt = 0;
     Json                params, conversation, offered;
