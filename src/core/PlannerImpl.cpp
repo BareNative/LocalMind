@@ -68,11 +68,18 @@ Machine describe(const hw::Inventory& inventory, const hw::Sample& now, const Js
         const auto memory = [](const hw::Gpu& x) { return x.kind == hw::GpuKind::integrated ? std::max(x.vramTotalBytes, x.sharedTotalBytes) : x.vramTotalBytes; };
         if (best < 0 || memory(g) > memory(inventory.gpus[static_cast<std::size_t>(best)])) best = static_cast<int>(i);
     }
+    bool integrated = false;
     if (best >= 0) {
         const auto& g = inventory.gpus[static_cast<std::size_t>(best)];
         m.hasGpu      = true;
         m.gpuName     = g.name;
-        if (g.kind == hw::GpuKind::integrated) m.unified = true;
+        // An integrated adapter computes out of the system memory, as it always did here, except when the firmware has set
+        // a pool aside for it: a Strix Halo with 96 GiB reserved, as Windows sees it, has a device-local heap larger than
+        // all the memory the system counts, so that heap cannot be part of it. Any other heap (small next to what the
+        // adapter may map, or no larger than the system memory, as the single heap of many integrated adapters) is shared.
+        integrated   = g.kind == hw::GpuKind::integrated;
+        const bool carveOut = integrated && g.vramTotalBytes > inventory.memory.totalBytes && g.sharedTotalBytes <= g.vramTotalBytes * 2;
+        if (integrated && !carveOut) m.unified = true;
         std::uint64_t used = 0;
         if (static_cast<std::size_t>(best) < now.gpus.size()) used = now.gpus[static_cast<std::size_t>(best)].vramUsedBytes;
         m.vramBytes = m.unified ? m.ramBytes : (g.vramTotalBytes > used ? g.vramTotalBytes - used : 0);
@@ -84,7 +91,7 @@ Machine describe(const hw::Inventory& inventory, const hw::Sample& now, const Js
     }
     m.ramGBps = memoryBench["copyGBpsAllThreads"].asNumber() * 2.0;   // a read-only stream moves twice what a copy does
     if (m.ramGBps <= 0) m.ramGBps = 30.0;
-    if (m.hasGpu && m.unified) m.gpuGBps = m.ramGBps * 1.5;
+    if (m.hasGpu && (m.unified || integrated)) m.gpuGBps = m.ramGBps * 1.5;   // a carve-out sits in the same memory chips
     m.ssdGBps = std::max(diskBench["parallelGBps"].asNumber(), diskBench["sequentialGBps"].asNumber());
     for (const auto& d : inventory.disks) m.ssdFreeBytes = std::max(m.ssdFreeBytes, d.freeBytes);
     if (m.ssdGBps <= 0) {
