@@ -13,8 +13,9 @@ import sys
 from pathlib import Path
 
 from mistral_common import __version__ as mistral_common_version
-from mistral_common.protocol.instruct.messages import AssistantMessage, SystemMessage, UserMessage
+from mistral_common.protocol.instruct.messages import AssistantMessage, SystemMessage, ToolMessage, UserMessage
 from mistral_common.protocol.instruct.request import ChatCompletionRequest
+from mistral_common.protocol.instruct.tool_calls import Function, FunctionCall, Tool, ToolCall
 from mistral_common.tokens.tokenizers.mistral import MistralTokenizer
 
 # Plain texts: each one goes through the pre-split and the byte-pair merges. Written with escapes where the source
@@ -54,7 +55,13 @@ TEXTS = [
     "Mistral is a French company founded in 2023. Its models, released in several sizes, are used for chat, code and reasoning.",
 ]
 
-# Conversations. Each entry: messages (role, content) and the reasoning effort (None: the default of the model).
+# Functions the model may call, as the API receives them: {type, function: {name, description, parameters}}.
+WEATHER = {"type": "function", "function": {"name": "get_weather", "description": "Get the weather of a city", "parameters": {"type": "object", "properties": {"city": {"type": "string", "description": "A city"}, "days": {"type": "integer"}}, "required": ["city"]}}}
+CLOCK = {"type": "function", "function": {"name": "get_time", "description": "Hour in a time zone: é, \u201cquotes\u201d, 日本", "parameters": {"type": "object", "properties": {}}}}
+BARE = {"type": "function", "function": {"name": "ping", "description": "", "parameters": {}}}
+
+# Conversations. Each entry: messages (role, content; an assistant may carry tool_calls, a tool message its tool_call_id), the
+# reasoning effort (None: the default of the model) and the tools.
 CHATS = [
     {"messages": [("user", "Hi")], "effort": None},
     {"messages": [("user", "Hi")], "effort": "low"},
@@ -72,12 +79,37 @@ CHATS = [
     {"messages": [("user", "Hi"), ("assistant", "Hello! How can I help?"), ("user", "Tell me a joke.")], "effort": "max"},
     {"messages": [("system", "Be brief."), ("user", "One"), ("assistant", "1"), ("user", "Two"), ("assistant", "2"), ("user", "Three")], "effort": "low"},
     {"messages": [("system", "Be brief."), ("user", "One"), ("assistant", "1"), ("user", "Two"), ("assistant", "2"), ("user", "Three")], "effort": None},
+    {"messages": [("user", "Weather in Paris?")], "effort": None, "tools": [WEATHER]},
+    {"messages": [("user", "Weather in Paris?")], "effort": "low", "tools": [WEATHER, CLOCK, BARE]},
+    {"messages": [("system", "Use the tools."), ("user", "Weather in Paris?")], "effort": "max", "tools": [WEATHER]},
+    {"messages": [("user", "Hi"), ("assistant", "Hello"), ("user", "Weather in Paris?")], "effort": None, "tools": [WEATHER]},
+    {"messages": [("system", "Use the tools."), ("user", "Hi"), ("assistant", "Hello"), ("user", "Weather in Paris?")], "effort": None, "tools": [CLOCK]},
+    {"messages": [("user", "Weather in Paris?"), {"role": "assistant", "content": None, "tool_calls": [{"id": "abc123xyz", "name": "get_weather", "arguments": '{"city": "Paris"}'}]},
+                  {"role": "tool", "content": "18 degrees, sunny", "tool_call_id": "abc123xyz"}], "effort": None, "tools": [WEATHER]},
+    {"messages": [("user", "Weather in Paris?"), {"role": "assistant", "content": "I look it up.", "tool_calls": [{"id": "abc123xyz", "name": "get_weather", "arguments": '{"city": "Paris", "days": 2}'}]},
+                  {"role": "tool", "content": "{\"temp\": 18}", "tool_call_id": "abc123xyz"}, ("assistant", "It is 18 degrees."), ("user", "And in Rome?")], "effort": "low", "tools": [WEATHER, CLOCK]},
+    {"messages": [("user", "Weather and time in Paris?"),
+                  {"role": "assistant", "content": None, "tool_calls": [{"id": "aaaaaaaaa", "name": "get_weather", "arguments": '{"city": "Paris"}'}, {"id": "bbbbbbbbb", "name": "get_time", "arguments": "{}"}]},
+                  {"role": "tool", "content": "sunny", "tool_call_id": "aaaaaaaaa"}, {"role": "tool", "content": "14:00", "tool_call_id": "bbbbbbbbb"}], "effort": None, "tools": [WEATHER, CLOCK]},
+    {"messages": [("system", "S"), ("user", "Weather in Paris?"), {"role": "assistant", "content": None, "tool_calls": [{"id": "abc123xyz", "name": "get_weather", "arguments": '{"city": "Zürich ☃"}'}]},
+                  {"role": "tool", "content": "Schnee \u2603\nline two", "tool_call_id": "abc123xyz"}, ("assistant", "Snow."), ("user", "Thanks")], "effort": "max", "tools": [WEATHER]},
 ]
 
 
-def build(messages, effort):
-    classes = {"system": SystemMessage, "user": UserMessage, "assistant": AssistantMessage}
-    return ChatCompletionRequest(messages=[classes[role](content=content) for role, content in messages], reasoning_effort=effort)
+def build(messages, effort, tools):
+    converted = []
+    for message in messages:
+        role, content = (message["role"], message["content"]) if isinstance(message, dict) else message
+        if role == "system":
+            converted.append(SystemMessage(content=content))
+        elif role == "user":
+            converted.append(UserMessage(content=content))
+        elif role == "tool":
+            converted.append(ToolMessage(content=content, tool_call_id=message["tool_call_id"]))
+        else:
+            calls = [ToolCall(id=c["id"], function=FunctionCall(name=c["name"], arguments=c["arguments"])) for c in message.get("tool_calls", [])] if isinstance(message, dict) else []
+            converted.append(AssistantMessage(content=content, tool_calls=calls or None))
+    return ChatCompletionRequest(messages=converted, reasoning_effort=effort, tools=[Tool(function=Function(**t["function"])) for t in tools] or None)
 
 
 def main():
@@ -92,10 +124,19 @@ def main():
         "chats": [],
     }
     for chat in CHATS:
-        encoded = tokenizer.encode_chat_completion(build(chat["messages"], chat["effort"]))
-        document["chats"].append(
-            {"messages": [{"role": role, "content": content} for role, content in chat["messages"]], "reasoning_effort": chat["effort"] or "", "ids": encoded.tokens, "text": encoded.text}
-        )
+        tools = chat.get("tools", [])
+        encoded = tokenizer.encode_chat_completion(build(chat["messages"], chat["effort"], tools))
+        messages = []
+        for message in chat["messages"]:
+            role, content = (message["role"], message["content"]) if isinstance(message, dict) else message
+            entry = {"role": role, "content": content or ""}
+            if isinstance(message, dict):
+                if message.get("tool_calls"):
+                    entry["tool_calls"] = message["tool_calls"]
+                if message.get("tool_call_id"):
+                    entry["tool_call_id"] = message["tool_call_id"]
+            messages.append(entry)
+        document["chats"].append({"messages": messages, "reasoning_effort": chat["effort"] or "", "tools": tools, "ids": encoded.tokens, "text": encoded.text})
     out = Path(__file__).resolve().parent.parent / "tests" / "data" / "tokenizer_reference.json"
     out.parent.mkdir(parents=True, exist_ok=True)
     dump = lambda value: json.dumps(value, ensure_ascii=False, separators=(",", ":"))

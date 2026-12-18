@@ -14,9 +14,16 @@ import lm.util;
 
 export namespace lm {
 
+/// A call the assistant makes: `arguments` is the JSON text of the arguments.
+struct ToolCall {
+    std::string id, name, arguments;
+};
+
 struct ChatMessage {
-    std::string role;   // system, user, assistant
-    std::string content;
+    std::string           role;   // system, user, assistant, tool
+    std::string           content;
+    std::vector<ToolCall> toolCalls;    // assistant: the calls it made after its text
+    std::string           toolCallId;   // tool: the call this is the result of
 };
 
 class Tokenizer {
@@ -34,7 +41,9 @@ public:
     /// A conversation in the instruct format of the tokeniser version (v15: model settings before the first user
     /// message, `[SYSTEM_PROMPT]`, `[INST]`), ready for the model to continue as the assistant.
     /// `reasoningEffort`: low, high or max; empty for the default of the model.
-    std::vector<std::int32_t> encodeChat(const std::vector<ChatMessage>& messages, const std::string& reasoningEffort = {}) const;
+    /// `tools`: the functions the model may call, an array of {type: "function", function: {name, description, parameters}}
+    /// (null: none); they are written as the model settings are, before the first user message.
+    std::vector<std::int32_t> encodeChat(const std::vector<ChatMessage>& messages, const std::string& reasoningEffort = {}, const Json& tools = {}) const;
 
     std::int32_t control(std::string_view name) const;   // id of "[INST]", "</s>", ...; -1 when absent
     std::int32_t bos() const { return bosId; }
@@ -331,7 +340,7 @@ std::string Tokenizer::decode(const std::vector<std::int32_t>& ids, bool withCon
     return out;
 }
 
-std::vector<std::int32_t> Tokenizer::encodeChat(const std::vector<ChatMessage>& messages, const std::string& reasoningEffort) const {
+std::vector<std::int32_t> Tokenizer::encodeChat(const std::vector<ChatMessage>& messages, const std::string& reasoningEffort, const Json& tools) const {
     std::vector<std::int32_t> ids{bosId};
     const auto                append = [&](std::string_view text) {
         const auto encoded = encode(text);
@@ -351,6 +360,11 @@ std::vector<std::int32_t> Tokenizer::encodeChat(const std::vector<ChatMessage>& 
             ids.push_back(need("[/SYSTEM_PROMPT]"));
         }
         else if (message.role == "user") {
+            if (firstUser && !tools.items().empty()) {
+                ids.push_back(need("[AVAILABLE_TOOLS]"));
+                append(tools.dumpSpaced());
+                ids.push_back(need("[/AVAILABLE_TOOLS]"));
+            }
             if (firstUser && settings) {
                 // The settings are the JSON text json.dumps() writes: one space after the colon.
                 ids.push_back(need("[MODEL_SETTINGS]"));
@@ -364,7 +378,18 @@ std::vector<std::int32_t> Tokenizer::encodeChat(const std::vector<ChatMessage>& 
         }
         else if (message.role == "assistant") {
             append(message.content);
+            for (const auto& call : message.toolCalls) {   // [TOOL_CALLS]name[ARGS]{arguments}, one block per call
+                ids.push_back(need("[TOOL_CALLS]"));
+                append(call.name);
+                ids.push_back(need("[ARGS]"));
+                append(call.arguments);
+            }
             ids.push_back(eosId);
+        }
+        else if (message.role == "tool") {
+            ids.push_back(need("[TOOL_RESULTS]"));
+            append(message.content);
+            ids.push_back(need("[/TOOL_RESULTS]"));
         }
         else
             throw std::runtime_error("unknown role: " + message.role);

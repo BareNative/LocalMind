@@ -100,6 +100,37 @@ def main():
             check(content == "You said: " + history[-1]["content"], f"turn {turn + 1}: the streamed content is the scripted answer")
         history += [{"role": "assistant", "content": content}, {"role": "user", "content": "Second question"}]
 
+    # A function the model calls, the result that goes back, and the answer drawn from it.
+    tools = [{"type": "function", "function": {"name": "get_weather", "description": "The weather of a city", "parameters": {"type": "object", "properties": {"city": {"type": "string"}}, "required": ["city"]}}}]
+    conversation = [{"role": "user", "content": "What is the weather like?"}]
+    call_message = client.chat.completions.create(model=model, messages=conversation, tools=tools, reasoning_effort="low", max_tokens=600).choices[0]
+    check(call_message.finish_reason == "tool_calls" and len(call_message.message.tool_calls or []) == 1, "the model calls a function: finish_reason tool_calls")
+    call = (call_message.message.tool_calls or [None])[0]
+    if call is not None:
+        check(call.type == "function" and call.function.name == "get_weather" and len(call.id) == 9, "the call has a name and an id of nine characters")
+        import json
+        check(isinstance(json.loads(call.function.arguments), dict), "the arguments are a JSON object")
+        pieces, name, ids, arguments, finish = 0, "", set(), "", None
+        for chunk in client.chat.completions.create(model=model, messages=conversation, tools=tools, stream=True, reasoning_effort="low", max_tokens=600):
+            for choice in chunk.choices:
+                for fragment in choice.delta.tool_calls or []:
+                    pieces += 1
+                    ids.add(fragment.id) if fragment.id else None
+                    name += fragment.function.name or ""
+                    arguments += fragment.function.arguments or ""
+                finish = choice.finish_reason or finish
+        check(finish == "tool_calls" and name == "get_weather" and len(ids) == 1 and isinstance(json.loads(arguments), dict) and pieces > 1, "the call streams: one id, the name, the arguments in pieces")
+        conversation += [call_message.message.model_dump(exclude_none=True, exclude={"reasoning_content"}), {"role": "tool", "tool_call_id": call.id, "content": "18 degrees, sunny"}]
+        final = client.chat.completions.create(model=model, messages=conversation, tools=tools, reasoning_effort="low", max_tokens=600).choices[0]
+        check(final.finish_reason in ("stop", "length") and bool(final.message.content) and not final.message.tool_calls, "the model answers once it has the result")
+        if not args.real:
+            check(final.message.content == "The function said: 18 degrees, sunny", "the answer is drawn from the result")
+    try:
+        client.chat.completions.create(model=model, messages=conversation[:1], tools=tools, tool_choice="required")
+        check(False, "a forced tool choice is refused")
+    except openai.BadRequestError:
+        check(True, "a forced tool choice is refused with 400")
+
     # What is refused is refused as OpenAI does: a status and an error object the client raises.
     for what, call in {
         "an empty list of messages": lambda: client.chat.completions.create(model=model, messages=[]),

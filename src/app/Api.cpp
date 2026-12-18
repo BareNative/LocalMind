@@ -530,11 +530,15 @@ namespace {
                 write(openai::errorBody(e.what(), "server_error").dump());
             return;
         }
+        const auto closing = assembler.finish();   // a call whose arguments never came
         if (gone || (request.clientGone && request.clientGone())) return;
         if (!chat.stream) {
             write(openai::completion(id, created, model, assembler, stats).dump());
             return;
         }
+        for (const auto& delta : closing)
+            if (!gone) gone = !write(openai::serverSentEvent(openai::chunk(id, created, model, delta, {})));
+        if (gone) return;
         write(openai::serverSentEvent(openai::chunk(id, created, model, Json::object(), assembler.finishReason(stats))));
         if (chat.includeUsage) write(openai::serverSentEvent(openai::usageChunk(id, created, model, stats)));
         write(openai::serverSentDone);

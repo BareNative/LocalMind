@@ -41,7 +41,7 @@ namespace {
         Stats generate(const std::vector<ChatMessage>& messages, const SamplingOptions& options, const std::function<bool(const TokenEvent&)>& onToken) override {
             reset();
             counters               = Stats{};
-            const auto prompt      = tokens.encodeChat(messages, options.reasoningEffort);
+            const auto prompt      = tokens.encodeChat(messages, options.reasoningEffort, options.tools);
             counters.promptTokens  = static_cast<std::uint32_t>(prompt.size());
             fed                    = prompt.size();
             counters.stopReason    = "eos";
@@ -79,8 +79,25 @@ namespace {
                     }
                 }
             };
-            say("Looking at: " + question.substr(0, 40) + ".", true);
-            if (open) say("You said: " + question, false);
+            // The last message decides: a result of a function is answered from, a question about the weather calls the first
+            // function offered, anything else is repeated.
+            const bool afterTool = !messages.empty() && messages.back().role == "tool";
+            say("Looking at: " + (afterTool ? messages.back().content : question).substr(0, 40) + ".", true);
+            if (!open) return counters;
+            if (afterTool) say("The function said: " + messages.back().content, false);
+            else if (!options.tools.items().empty() && question.find("weather") != std::string::npos) {
+                const auto emit = [&](const char* control, const std::string& text) {
+                    const auto id = tokens.control(control);
+                    if (id < 0 || counters.generatedTokens >= options.maxTokens) return;
+                    ++counters.generatedTokens;
+                    ++fed;
+                    if (onToken && !onToken({id, {}, false})) open = false;
+                    if (open && !text.empty()) say(text, false);
+                };
+                emit("[TOOL_CALLS]", options.tools.items()[0]["function"]["name"].asString());
+                emit("[ARGS]", "{\"city\": \"Paris\"}");
+            }
+            else say("You said: " + question, false);
             return counters;
         }
 

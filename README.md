@@ -22,7 +22,7 @@ C++23 (modules), [WebFront](https://github.com/ambroise-leclerc/WebFront) pour l
 | Planificateur de placement VRAM / RAM / SSD | fonctionne ; vitesses estimées à partir des débits |
 | Tokenizer Tekken (v15) et format de conversation | fonctionne ; comparé jeton à jeton à `mistral-common` (tests/data, `tools/gen_tokenizer_reference.py`) |
 | Moteur Mistral 5 Nano sur CPU (référence) | fonctionne : texte, raisonnement, émulation FP8 de l'entraînement |
-| API HTTP compatible OpenAI (`/v1/models`, `/v1/chat/completions` en flux, raisonnement séparé) | fonctionne en local ; testée avec le client Python d'OpenAI |
+| API HTTP compatible OpenAI (`/v1/models`, `/v1/chat/completions` en flux, raisonnement séparé, appel de fonctions) | fonctionne en local ; testée avec le client Python d'OpenAI |
 | Moteur GPU Vulkan : tronc et tête en VRAM, cache d'experts rempli à la demande, experts absents calculés par le CPU | fonctionne sur Radeon (RADV) ; pas encore essayé sur NVIDIA, Intel ni Apple |
 | Niveau SSD explicite (lecture directe), profil d'usage persistant, prédiction multi-tokens (MTP), image | à faire |
 | Anciens modèles Mistral (denses) | détectés et planifiés, pas encore exécutés |
@@ -106,6 +106,11 @@ for chunk in client.chat.completions.create(model="mistralai/NemoChonk-Nano-95B-
 - `model` est le nom du modèle chargé (celui de `/v1/models`, ou sa dernière partie) ; un autre nom reçoit 404 plutôt qu'une réponse du mauvais modèle.
 - Un client qui s'en va (ou dont la requête expire) interrompt la génération, même pendant la lecture du prompt : le serveur envoie un commentaire SSE
   (`: keep-alive`) ou une espace, toutes les 5 s au repos, pour s'en apercevoir.
+- Appel de fonctions au format de Mistral : `tools` est écrit dans le prompt (`[AVAILABLE_TOOLS]`), les appels du modèle
+  (`[TOOL_CALLS]nom[ARGS]{arguments}`) reviennent dans `tool_calls` (en flux : le nom une fois, puis les arguments par morceaux ;
+  `finish_reason` vaut `tool_calls`), et les résultats repartent dans des messages `tool` (`[TOOL_RESULTS]`). Le modèle décide
+  seul d'appeler une fonction : `tool_choice` vaut `auto` ou `none` (aucune fonction offerte), jamais une fonction imposée.
+  Le format du prompt est comparé jeton à jeton à `mistral-common`.
 - Un seul choix (`n = 1`), du texte seulement. Une génération à la fois : les requêtes suivantes attendent leur tour.
 - Seule la machine locale peut s'y connecter ; une page web d'un autre site (en-tête `Origin`) est refusée.
 - `--mock-model <tekken.json>` sert un modèle scripté (le vrai tokenizer, des réponses fixes) pour essayer un client ou la CI sans les 59 Gio :
