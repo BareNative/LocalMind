@@ -45,6 +45,7 @@ void call(const std::string& method, const std::string& arguments, std::function
 struct HttpRequest {
     std::string method, path, body;
     std::string host, origin;   // the Host and Origin headers, empty when absent
+    std::function<bool()> clientGone;   // true once the client has left: the generation stops
 };
 
 /// Answers a request of the HTTP API, blocking until the answer is complete. `begin(status, contentType)` is called

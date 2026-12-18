@@ -17,6 +17,7 @@ import openai
 def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("base_url")
+    parser.add_argument("--cancel", action="store_true", help="a server whose scripted model is slow (LOCALMIND_MOCK_DELAY_MS): check that a client that goes stops the generation")
     parser.add_argument("--real", action="store_true", help="a real model: check the shape of the answers, not their text")
     parser.add_argument("--api-key", default="not-needed")
     args = parser.parse_args()
@@ -27,6 +28,29 @@ def main():
         print(("ok      " if condition else "FAILED  ") + what)
         if not condition:
             failures.append(what)
+
+    if args.cancel:
+        import socket
+        import time
+        import urllib.parse
+        target = urllib.parse.urlparse(args.base_url)
+        model = client.models.list().data[0].id
+        long_question = "word " * 200   # the scripted answer repeats it: hundreds of slow tokens
+        for stream in (False, True):
+            payload = '{"model": "%s", "stream": %s, "messages": [{"role": "user", "content": "%s"}]}' % (model, "true" if stream else "false", long_question)
+            head = f"POST {target.path}/chat/completions HTTP/1.1\r\nHost: {target.netloc}\r\nContent-Type: application/json\r\nAuthorization: Bearer {args.api_key}\r\nContent-Length: {len(payload)}\r\n\r\n"
+            connection = socket.create_connection((target.hostname, target.port))
+            connection.sendall((head + payload).encode())
+            if stream:
+                connection.recv(200)   # the answer has started
+            time.sleep(1)
+            connection.close()   # the client goes while the model is busy
+            started = time.time()
+            quick = client.chat.completions.create(model=model, messages=[{"role": "user", "content": "Hi"}], max_tokens=50)
+            waited = time.time() - started
+            check(quick.choices[0].message.content == "You said: Hi" and waited < 25, f"{'a stream' if stream else 'a whole answer'} abandoned by its client frees the model: the next request waited {waited:.1f} s")
+        print("all checks passed" if not failures else f"{len(failures)} checks failed")
+        return 1 if failures else 0
 
     models = client.models.list().data
     check(len(models) == 1, "/v1/models lists the loaded model")
@@ -69,13 +93,14 @@ def main():
     for what, call in {
         "an empty list of messages": lambda: client.chat.completions.create(model=model, messages=[]),
         "a temperature out of range": lambda: client.chat.completions.create(model=model, messages=[{"role": "user", "content": "x"}], temperature=3),
+        "a model that is not loaded": lambda: client.chat.completions.create(model="gpt-4o", messages=[{"role": "user", "content": "x"}]),
         "an unknown reasoning effort": lambda: client.chat.completions.create(model=model, messages=[{"role": "user", "content": "x"}], reasoning_effort="extreme"),
     }.items():
         try:
             call()
             check(False, f"{what} is refused")
-        except openai.BadRequestError as error:
-            check(error.status_code == 400 and error.body is not None, f"{what} is refused with 400")
+        except openai.APIStatusError as error:
+            check(error.status_code == (404 if "model" in what else 400) and error.body is not None, f"{what} is refused with {error.status_code}")
 
     print("all checks passed" if not failures else f"{len(failures)} checks failed")
     return 1 if failures else 0

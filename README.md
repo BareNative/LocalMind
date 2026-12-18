@@ -103,6 +103,9 @@ for chunk in client.chat.completions.create(model="mistralai/NemoChonk-Nano-95B-
 - Le raisonnement du modèle (`[THINK]`) est renvoyé à part, dans `reasoning_content` (message ou delta), jamais dans `content`.
 - Réglages : `reasoning_effort` (`minimal` et `low` valent `low`, `medium` et `high` valent `high`, `xhigh` et `max` valent `max` ; absent : le défaut du modèle), `temperature`, `top_p`, `min_p`
   (hors de l'API d'OpenAI : `extra_body={"min_p": 0.01}` avec le client Python), `seed`, `max_tokens` ou `max_completion_tokens` (4 096 par défaut).
+- `model` est le nom du modèle chargé (celui de `/v1/models`, ou sa dernière partie) ; un autre nom reçoit 404 plutôt qu'une réponse du mauvais modèle.
+- Un client qui s'en va (ou dont la requête expire) interrompt la génération, même pendant la lecture du prompt : le serveur envoie un commentaire SSE
+  (`: keep-alive`) ou une espace, toutes les 5 s au repos, pour s'en apercevoir.
 - Un seul choix (`n = 1`), du texte seulement. Une génération à la fois : les requêtes suivantes attendent leur tour.
 - Seule la machine locale peut s'y connecter ; une page web d'un autre site (en-tête `Origin`) est refusée.
 - `--mock-model <tekken.json>` sert un modèle scripté (le vrai tokenizer, des réponses fixes) pour essayer un client ou la CI sans les 59 Gio :

@@ -68,7 +68,7 @@ struct ApiExchange {
     int                     status    = 200;
     bool                    began     = false;
     bool                    finished  = false;
-    bool                    cancelled = false;
+    std::atomic<bool>       cancelled{false};
     std::thread             worker;
 
     ~ApiExchange() {
@@ -96,7 +96,8 @@ auto bindApi(A& app) {
             request.origin = route.request.getHeaderValue("Origin").value_or("");
             std::transform(request.method.begin(), request.method.end(), request.method.begin(), [](unsigned char c) { return static_cast<char>(std::toupper(c)); });
 
-            auto exchange    = std::make_shared<ApiExchange>();
+            auto exchange        = std::make_shared<ApiExchange>();
+            request.clientGone   = [x = exchange.get()] { return x->cancelled.load(); };
             exchange->worker = std::thread([x = exchange.get(), request = std::move(request)] {
                 lm::api::handleHttp(
                     request,
@@ -129,21 +130,27 @@ auto bindApi(A& app) {
             std::unique_lock lock(exchange->mutex);
             exchange->wake.wait(lock, [&] { return exchange->began; });
             const bool streaming = exchange->contentType == "text/event-stream";
-            if (!streaming) exchange->wake.wait(lock, [&] { return exchange->finished; });   // the length of the body is known once it is whole
+            // A short answer (the list of models, an error) goes out with its length. A generation does not wait for its end:
+            // its answer starts now, and while the model works the server sends what keeps the connection warm and shows
+            // that the client is still there (an SSE comment, or the blanks a JSON document may start with), so that a client
+            // that goes, or times out, stops the generation.
+            if (!streaming) exchange->wake.wait_for(lock, std::chrono::milliseconds(20), [&] { return exchange->finished; });
+            const bool complete = !streaming && exchange->finished;
             webfront::http::RouteReply reply;
             reply.status = static_cast<webfront::http::Response::StatusCode>(exchange->status);
             reply.headers.emplace_back("Content-Type", exchange->contentType.empty() ? "application/json" : exchange->contentType);
             reply.headers.emplace_back("Cache-Control", "no-cache");
             if (streaming) reply.headers.emplace_back("X-Accel-Buffering", "no");
-            if (!streaming) {
+            if (complete) {
                 std::uint64_t length = 0;
                 for (const auto& chunk : exchange->chunks) length += chunk.size();
                 reply.contentLength = length;
             }
             lock.unlock();
-            reply.body = [exchange](std::span<char> out) -> std::size_t {
+            reply.body = [exchange, streaming](std::span<char> out) -> std::size_t {
                 std::unique_lock guard(exchange->mutex);
-                exchange->wake.wait(guard, [&] { return !exchange->current.empty() || !exchange->chunks.empty() || exchange->finished; });
+                const bool       ready = exchange->wake.wait_for(guard, std::chrono::seconds(5), [&] { return !exchange->current.empty() || !exchange->chunks.empty() || exchange->finished; });
+                if (!ready) exchange->current = streaming ? ": keep-alive\n\n" : " ";
                 if (exchange->current.empty() && !exchange->chunks.empty()) {
                     exchange->current = std::move(exchange->chunks.front());
                     exchange->chunks.pop_front();

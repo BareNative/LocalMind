@@ -2,10 +2,13 @@
 // API and their tests run without a 60 GB model (localmind --mock-model <tekken.json>).
 module;
 #include <algorithm>
+#include <chrono>
 #include <cstdint>
+#include <cstdlib>
 #include <functional>
 #include <memory>
 #include <string>
+#include <thread>
 #include <vector>
 module lm.engine;
 import lm.json;
@@ -17,7 +20,10 @@ namespace {
 
     class Mock final : public Engine {
     public:
-        explicit Mock(const std::string& tekkenPath) : tokens(tekkenPath) {}
+        /// LOCALMIND_MOCK_DELAY_MS: a pause before every token, to play a slow model (the tests of cancellation).
+        explicit Mock(const std::string& tekkenPath) : tokens(tekkenPath) {
+            if (const char* delay = std::getenv("LOCALMIND_MOCK_DELAY_MS")) pause = std::chrono::milliseconds(std::atoi(delay));
+        }
 
         void                      reset() override { fed = 0; }
         const std::vector<float>* forward(std::int32_t, bool) override {
@@ -37,6 +43,10 @@ namespace {
             counters.promptTokens  = static_cast<std::uint32_t>(prompt.size());
             fed                    = prompt.size();
             counters.stopReason    = "eos";
+            if (options.cancelled && options.cancelled()) {
+                counters.stopReason = "cancelled";
+                return counters;
+            }
             std::string question;
             for (auto it = messages.rbegin(); it != messages.rend(); ++it)
                 if (it->role == "user") {
@@ -47,11 +57,17 @@ namespace {
             bool open = true;
             const auto say = [&](const std::string& text, bool reasoning) {
                 for (const auto id : tokens.encode(text)) {
+                    if (options.cancelled && options.cancelled()) {
+                        counters.stopReason = "cancelled";
+                        open                = false;
+                        return;
+                    }
                     if (counters.generatedTokens >= options.maxTokens) {
                         counters.stopReason = "length";
                         open                = false;
                         return;
                     }
+                    if (pause.count() > 0) std::this_thread::sleep_for(pause);
                     ++counters.generatedTokens;
                     ++fed;
                     if (onToken && !onToken({id, tokens.piece(id), reasoning})) {
@@ -68,6 +84,7 @@ namespace {
 
     private:
         Tokenizer                               tokens;
+        std::chrono::milliseconds               pause{0};
         Stats                                   counters;
         std::uint64_t                           fed = 0;
         std::vector<std::vector<std::uint32_t>> usage;

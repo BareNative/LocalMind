@@ -1,7 +1,9 @@
 // LocalMind - application services: the unit that joins the modules of the core to header-based callers.
 #include "Api.hpp"
 
+#include <algorithm>
 #include <atomic>
+#include <cctype>
 #include <chrono>
 #include <condition_variable>
 #include <deque>
@@ -11,6 +13,7 @@
 #include <memory>
 #include <mutex>
 #include <string>
+#include <string_view>
 #include <thread>
 #include <vector>
 
@@ -153,8 +156,20 @@ namespace {
     /// Runs one generation on the loaded model, one at a time, and hands `sink` the events with whole characters only
     /// (a token may end in the middle of a UTF-8 character; control tokens arrive with an empty text). `sink` returns
     /// false to stop. Throws when no model is loaded.
-    engine::Stats generate(Services& s, const std::vector<ChatMessage>& messages, const engine::SamplingOptions& sampling, const std::function<bool(const engine::TokenEvent&, const Tokenizer&)>& sink) {
-        const std::scoped_lock engineLock(s.engineMutex);
+    engine::Stats generate(Services& s, const std::vector<ChatMessage>& messages, const engine::SamplingOptions& request, const std::function<bool(const engine::TokenEvent&, const Tokenizer&)>& sink) {
+        // The stop of the interface and the departure of a client of the API both interrupt a generation, even while it reads its prompt.
+        engine::SamplingOptions sampling = request;
+        sampling.cancelled               = [&s, outer = request.cancelled] { return s.stopGeneration.load() || (outer && outer()); };
+        // A request queued behind another leaves the queue when its client goes.
+        std::unique_lock engineLock(s.engineMutex, std::defer_lock);
+        while (!engineLock.try_lock()) {
+            if (request.cancelled && request.cancelled()) {
+                engine::Stats stats;
+                stats.stopReason = "cancelled";
+                return stats;
+            }
+            std::this_thread::sleep_for(std::chrono::milliseconds(50));
+        }
         if (!s.engine) throw std::runtime_error("no model is loaded");
         {
             const std::scoped_lock lock(s.mutex);
@@ -414,6 +429,16 @@ namespace {
         write(body.dump());
     }
 
+    /// The name of the loaded model as a client may write it: the repository, or its last part, in any letter case.
+    bool sameModel(const std::string& asked, const std::string& loaded) {
+        const auto lower = [](std::string text) {
+            std::transform(text.begin(), text.end(), text.begin(), [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
+            return text;
+        };
+        const auto name = loaded.substr(loaded.rfind('/') == std::string::npos ? 0 : loaded.rfind('/') + 1);
+        return lower(asked) == lower(loaded) || lower(asked) == lower(name);
+    }
+
     void chatCompletions(Services& s, const HttpRequest& request, const std::function<void(int, const std::string&)>& begin, const std::function<bool(const std::string&)>& write) {
         Json body;
         try {
@@ -425,22 +450,24 @@ namespace {
         const auto chat  = openai::parseChatRequest(body);
         const auto model = loadedModelName(s);
         if (model.empty()) throw openai::Error(503, "server_error", "no model is loaded: load one in the LocalMind interface");
+        // One model is loaded at a time: another name is a mistake, not a request for it to answer in its place.
+        if (!chat.model.empty() && !sameModel(chat.model, model))
+            throw openai::Error(404, "invalid_request_error", "the model '" + chat.model + "' is not loaded; the loaded model is '" + model + "'", "model");
         const auto id      = openai::newCompletionId();
         const auto created = openai::now();
         openai::Assembler assembler;
         engine::Stats     stats;
-        bool              started = false, gone = false;
-        const auto        start   = [&] {
-            if (started) return;
-            started = true;
-            begin(200, "text/event-stream");
-            gone = !write(openai::serverSentEvent(openai::chunk(id, created, model, Json::object().set("role", "assistant").set("content", ""), {})));
-        };
+        bool              gone = false;
+        // The answer starts now, before the model has said anything: a client that goes while its request is queued or while the
+        // prompt is read is noticed by the next piece the server writes (it keeps the connection warm while the model works).
+        begin(200, chat.stream ? "text/event-stream" : "application/json");
+        if (chat.stream) gone = !write(openai::serverSentEvent(openai::chunk(id, created, model, Json::object().set("role", "assistant").set("content", ""), {})));
+        auto sampling      = chat.sampling;
+        sampling.cancelled = [&gone, outer = request.clientGone] { return gone || (outer && outer()); };
         try {
-            stats = generate(s, chat.messages, chat.sampling, [&](const engine::TokenEvent& event, const Tokenizer& tokenizer) {
+            stats = generate(s, chat.messages, sampling, [&](const engine::TokenEvent& event, const Tokenizer& tokenizer) {
                 const auto deltas = assembler.feed(event, tokenizer);
                 if (!chat.stream) return true;
-                if (!deltas.empty()) start();
                 for (const auto& delta : deltas) {
                     if (gone) break;
                     gone = !write(openai::serverSentEvent(openai::chunk(id, created, model, delta, {})));
@@ -448,20 +475,20 @@ namespace {
                 return !gone;   // the client left: stop the generation
             });
         }
-        catch (const std::exception&) {
-            if (started) {   // the status line is gone: the error travels in the stream
-                write(openai::serverSentEvent(openai::errorBody("the generation failed", "server_error")));
+        catch (const std::exception& e) {   // the status line is gone: the error travels in the body
+            if (chat.stream) {
+                write(openai::serverSentEvent(openai::errorBody(e.what(), "server_error")));
                 write(openai::serverSentDone);
-                return;
             }
-            throw;
-        }
-        if (!chat.stream) {
-            sendJson(begin, write, 200, openai::completion(id, created, model, assembler, stats));
+            else
+                write(openai::errorBody(e.what(), "server_error").dump());
             return;
         }
-        start();
-        if (gone) return;
+        if (gone || (request.clientGone && request.clientGone())) return;
+        if (!chat.stream) {
+            write(openai::completion(id, created, model, assembler, stats).dump());
+            return;
+        }
         write(openai::serverSentEvent(openai::chunk(id, created, model, Json::object(), assembler.finishReason(stats))));
         if (chat.includeUsage) write(openai::serverSentEvent(openai::usageChunk(id, created, model, stats)));
         write(openai::serverSentDone);

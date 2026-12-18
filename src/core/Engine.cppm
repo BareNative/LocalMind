@@ -30,6 +30,8 @@ struct SamplingOptions {
     float         minP        = 0.005F;   // Mistral's recommended setting for Mistral 5
     std::uint64_t seed        = 0;        // 0: from the clock
     std::string   reasoningEffort;        // low, high, max; empty: the default of the model
+    /// Polled before every token, those of the prompt included: true ends the generation with the stop reason `cancelled`.
+    std::function<bool()> cancelled;
 };
 
 /// Time and traffic of the last generation: what the interface shows while tokens stream.

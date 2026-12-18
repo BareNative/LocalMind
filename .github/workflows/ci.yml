@@ -131,12 +131,16 @@ jobs:
           python3 -m venv "$RUNNER_TEMP/client"
           "$RUNNER_TEMP/client/bin/pip" install --quiet openai
           build/localmind --headless --port 9111 --mock-model "$LOCALMIND_TEST_TEKKEN" > server.log 2>&1 &
-          server=$!
-          for _ in $(seq 1 30); do curl -fsS http://127.0.0.1:9111/v1/models > /dev/null 2>&1 && break; sleep 1; done
+          # A scripted model that takes its time, to check that a client that goes stops the generation.
+          LOCALMIND_MOCK_DELAY_MS=300 build/localmind --headless --port 9114 --mock-model "$LOCALMIND_TEST_TEKKEN" > server-slow.log 2>&1 &
+          for port in 9111 9114; do
+            for _ in $(seq 1 30); do curl -s -o /dev/null "http://127.0.0.1:$port/" && break; sleep 1; done
+          done
           status=0
-          "$RUNNER_TEMP/client/bin/python" tools/check_openai_client.py http://127.0.0.1:9111/v1 || status=$?
-          kill "$server" || true
-          cat server.log
+          "$RUNNER_TEMP/client/bin/python" tools/check_openai_client.py http://127.0.0.1:9111/v1 || status=1
+          "$RUNNER_TEMP/client/bin/python" tools/check_openai_client.py http://127.0.0.1:9114/v1 --cancel || status=1
+          kill $(jobs -p) || true
+          tail -n +1 server*.log
           exit "$status"
 
       # On macOS the executable is linked against libraries of Homebrew (the libc++ of LLVM, the Vulkan loader), by absolute
