@@ -19,6 +19,8 @@ module;
 #include <cstring>
 #include <filesystem>
 #include <functional>
+#include <map>
+#include <span>
 #include <memory>
 #include <numeric>
 #include <random>
@@ -179,9 +181,14 @@ namespace {
     public:
         NemoChonk(const model::ModelInfo& info, const LoadOptions& options, const std::function<void(double, const std::string&)>& progress);
 
-        void                      reset() override;
+        void                      reset() override {
+            clearState();
+            snapshots.clear();   // forgets the conversation and what was kept of the others
+        }
+        void                      clearState();
         const std::vector<float>* forward(std::int32_t token, bool wantLogits) override;
         std::uint64_t             position() const override { return fed.size(); }
+        void                      setPromptChunk(std::size_t tokens) override { promptChunk = tokens; }
         Stats                     generate(const std::vector<ChatMessage>& messages, const SamplingOptions& options, const std::function<bool(const TokenEvent&)>& onToken) override;
         const Tokenizer&          tokenizer() const override { return *tokens; }
         Stats                     stats() const override { return counters; }
@@ -209,11 +216,28 @@ namespace {
 
         /// Runs products together: those whose matrix is on the device go in one submission, the others on the CPU.
         void products(std::initializer_list<Product> batch);
+        /// Products of `count` inputs at once: x is count x columns, y count x rows (contiguous).
+        struct ProductChunk {
+            const Matrix* matrix;
+            const float*  x;
+            float*        y;
+        };
+        void productsChunk(std::size_t count, std::initializer_list<ProductChunk> batch);
+        void linearChunk(const Matrix& m, std::size_t count, const float* x, float* y, bool round = true);
+        void feedForwardChunk(const Matrix& w1, const Matrix& w2, std::size_t count, const float* in, float* out);
+        void linearMix(Block& b, const float* mixed, const float* gateLogits, const float* decayLogits, const float* betaLogits, float* gated);
+        void linearAttentionChunk(Block& b, std::size_t count, const float* x, float* out);
+        void sparseAttend(Block& b, const float* x, const float* query, const float* key, const float* value, const float* indexed, float* attended);
+        void sparseAttentionChunk(Block& b, std::size_t count, const float* x, float* out);
         void upload(Matrix& m, std::uint64_t& budget);
 
         /// Brings the state to the longest usable prefix of `prompt` and returns its length.
         std::size_t resume(const std::vector<std::int32_t>& prompt);
         void        saveCheckpoint();
+        void        forwardChunk(std::span<const std::int32_t> chunk);
+        void        feedPrompt(const std::vector<std::int32_t>& prompt, std::size_t from, const SamplingOptions& options, const std::vector<float>*& next, std::size_t& done);
+        void        takeSnapshot(const std::vector<std::int32_t>& prompt, std::size_t length);
+        void        restoreRecurrent(const float* from);
         void        restoreCheckpoint();
 
         /// y = bf16(W x~): the activation is quantised first when the matrix carries scales.
@@ -224,6 +248,13 @@ namespace {
         void linearAttention(Block& b, const float* x, float* out);
         void sparseAttention(Block& b, const float* x, float* out);
         void routedExperts(Block& b, const float* shortcut, float* out);
+        void route(Block& b, const float* in, std::vector<std::uint32_t>& order, std::vector<float>& weight, std::vector<float>& latent);
+        void computeExpert(const Expert& expert, const float* latent, float* hidden, float* out);
+        void cachedExperts(std::size_t layer, const std::vector<std::uint32_t>& order, const float* latent, std::vector<float>& outputs, std::vector<std::uint32_t>& missing, bool overlap, const std::function<void()>& meanwhile);
+        void admit(Block& b, std::size_t layer, const std::vector<std::uint32_t>& order, const std::vector<std::uint32_t>& missing);
+        void mixExperts(Block& b, const std::vector<std::uint32_t>& order, const std::vector<float>& weight, const std::vector<float>& outputs, float* out);
+        void routedExpertsChunk(Block& b, std::size_t count, const float* in, float* out);
+        std::vector<std::uint32_t> allowance;   // replacements each token of the chunk may still make in the expert cache
 
         Geometry                                          g;
         bool                                              quantize = true;
@@ -255,6 +286,17 @@ namespace {
             std::vector<float> recurrent;      // memory then convState of every GDP block
         };
         Checkpoint                              checkpoint;
+        std::size_t                             promptChunk = 32;   // tokens of the prompt processed together; 0 or 1: one by one
+        /// The state after a prefix every conversation of a client starts with (the system prompt, the tools, the settings), kept
+        /// to come back to when another conversation, or this one again, starts with it.
+        struct Snapshot {
+            std::vector<std::int32_t>           tokens;
+            std::vector<float>                  recurrent;
+            std::vector<kernels::QuantizedRows> caches;   // keys, values, indexer keys of every sparse attention block
+            std::uint64_t                       lastUse = 0;
+        };
+        std::vector<Snapshot>                   snapshots;
+        std::uint64_t                           clock = 0;
         Stats                                   counters;
         std::vector<std::vector<std::uint32_t>> usage;
     };
@@ -521,7 +563,7 @@ namespace {
         if (progress) progress(1.0, "ready");
     }
 
-    void NemoChonk::reset() {
+    void NemoChonk::clearState() {
         fed.clear();
         midToken            = false;
         checkpoint.position = 0;
@@ -549,27 +591,81 @@ namespace {
         checkpoint.position = fed.size();
     }
 
-    void NemoChonk::restoreCheckpoint() {
-        const float* from = checkpoint.recurrent.data();
+    void NemoChonk::restoreRecurrent(const float* from) {
         for (auto& b : blocks) {
-            if (b.linearAttention) {
-                for (auto* state : {&b.memory, &b.convState}) {
-                    std::copy_n(from, state->size(), state->data());
-                    from += state->size();
-                }
+            if (!b.linearAttention) continue;
+            for (auto* state : {&b.memory, &b.convState}) {
+                std::copy_n(from, state->size(), state->data());
+                from += state->size();
             }
-            else {
-                b.keys.truncate(checkpoint.position);
-                b.values.truncate(checkpoint.position);
-                b.indexKeys.truncate(checkpoint.position);
-            }
+        }
+    }
+
+    void NemoChonk::restoreCheckpoint() {
+        restoreRecurrent(checkpoint.recurrent.data());
+        for (auto& b : blocks) {
+            if (b.linearAttention) continue;
+            b.keys.truncate(checkpoint.position);
+            b.values.truncate(checkpoint.position);
+            b.indexKeys.truncate(checkpoint.position);
         }
         fed.resize(checkpoint.position);
     }
 
+    /// Keeps the state after the first `length` tokens of the prompt (the state holds exactly them), unless it is already kept.
+    void NemoChonk::takeSnapshot(const std::vector<std::int32_t>& prompt, std::size_t length) {
+        for (auto& s : snapshots)
+            if (s.tokens.size() == length && std::equal(s.tokens.begin(), s.tokens.end(), prompt.begin())) {
+                s.lastUse = ++clock;
+                return;
+            }
+        constexpr std::size_t kept = 4;   // a few system prompts: each takes the recurrent memories (about 30 MiB) and its caches
+        if (snapshots.size() >= kept)
+            snapshots.erase(std::min_element(snapshots.begin(), snapshots.end(), [](const Snapshot& l, const Snapshot& r) { return l.lastUse < r.lastUse; }));
+        Snapshot snap;
+        snap.tokens.assign(prompt.begin(), prompt.begin() + static_cast<std::ptrdiff_t>(length));
+        for (const auto& b : blocks) {
+            if (b.linearAttention) {
+                snap.recurrent.insert(snap.recurrent.end(), b.memory.begin(), b.memory.end());
+                snap.recurrent.insert(snap.recurrent.end(), b.convState.begin(), b.convState.end());
+            }
+            else {
+                snap.caches.push_back(b.keys);
+                snap.caches.push_back(b.values);
+                snap.caches.push_back(b.indexKeys);
+            }
+        }
+        snap.lastUse = ++clock;
+        snapshots.push_back(std::move(snap));
+    }
+
     std::size_t NemoChonk::resume(const std::vector<std::int32_t>& prompt) {
-        const std::size_t from = midToken ? 0 : resumePoint(fed, checkpoint.position, prompt);
-        if (from == 0) reset();
+        std::size_t from = midToken ? 0 : resumePoint(fed, checkpoint.position, prompt);
+        // A kept prefix that the prompt starts with, longer than what the live state offers (the last token is always fed).
+        Snapshot* best = nullptr;
+        for (auto& snap : snapshots) {
+            const std::size_t length = snap.tokens.size();
+            if (length <= from || length >= prompt.size() || !std::equal(snap.tokens.begin(), snap.tokens.end(), prompt.begin())) continue;
+            if (best == nullptr || length > best->tokens.size()) best = &snap;
+        }
+        if (best != nullptr) {
+            restoreRecurrent(best->recurrent.data());
+            std::size_t cache = 0;
+            for (auto& b : blocks) {
+                if (b.linearAttention) continue;
+                b.keys      = best->caches[cache++];
+                b.values    = best->caches[cache++];
+                b.indexKeys = best->caches[cache++];
+            }
+            fed                 = best->tokens;
+            checkpoint.position = 0;
+            midToken            = false;
+            best->lastUse       = ++clock;
+            from                = best->tokens.size();
+            counters            = Stats{};
+            return from;
+        }
+        if (from == 0) clearState();
         else if (from < fed.size()) restoreCheckpoint();
         counters = Stats{};
         return from;
@@ -611,6 +707,62 @@ namespace {
             for (std::size_t i = 0; i < m.rows; ++i) y[i] = roundBf16(y[i]);
     }
 
+    void NemoChonk::productsChunk(std::size_t count, std::initializer_list<ProductChunk> batch) {
+        // A submission holds at most 2^20 floats of inputs and of outputs (the buffers of the device): a long chunk goes in several.
+        constexpr std::size_t           capacity = std::size_t{1} << 20;
+        std::vector<compute::Operation> onDevice;
+        std::size_t                     inputs = 0, outputs = 0;
+        std::vector<const float*>       seen;
+        const auto                      flush = [&] {
+            if (!onDevice.empty()) device->run(onDevice);
+            onDevice.clear();
+            seen.clear();
+            inputs = outputs = 0;
+        };
+        for (const auto& p : batch) {
+            if (device && p.matrix->onDevice.valid()) {
+                for (std::size_t t = 0; t < count; ++t) {
+                    const float* x     = p.x + t * p.matrix->columns;
+                    const bool   fresh = std::find(seen.begin(), seen.end(), x) == seen.end();   // inputs shared by operations are sent once
+                    if (inputs + (fresh ? p.matrix->columns : 0) > capacity || outputs + p.matrix->rows > capacity) {
+                        flush();
+                        seen.clear();
+                    }
+                    if (std::find(seen.begin(), seen.end(), x) == seen.end()) {
+                        seen.push_back(x);
+                        inputs += p.matrix->columns;
+                    }
+                    outputs += p.matrix->rows;
+                    onDevice.push_back({p.matrix->onDevice, x, p.y + t * p.matrix->rows});
+                }
+            }
+            else
+                kernels::matmulBf16(p.matrix->data, p.matrix->rows, p.matrix->columns, p.x, count, p.y);
+        }
+        flush();
+    }
+
+    /// linear() for several inputs: each is quantised on its own, the products are made together.
+    void NemoChonk::linearChunk(const Matrix& m, std::size_t count, const float* x, float* y, bool round) {
+        const float* input = x;
+        std::vector<float> staged;
+        if (m.scaled && quantize) {
+            staged.assign(x, x + count * m.columns);
+            for (std::size_t t = 0; t < count; ++t) kernels::fakeQuantFp8(staged.data() + t * m.columns, m.columns, 32);
+            input = staged.data();
+        }
+        productsChunk(count, {{&m, input, y}});
+        if (round)
+            for (std::size_t i = 0; i < count * m.rows; ++i) y[i] = roundBf16(y[i]);
+    }
+
+    void NemoChonk::feedForwardChunk(const Matrix& w1, const Matrix& w2, std::size_t count, const float* in, float* out) {
+        std::vector<float> hidden(count * w1.rows);
+        linearChunk(w1, count, in, hidden.data());
+        for (std::size_t t = 0; t < count; ++t) kernels::clampedRelu2(hidden.data() + t * w1.rows, w1.rows, g.clampScale);
+        linearChunk(w2, count, hidden.data(), out);
+    }
+
     void NemoChonk::readNorm(const float* factors, const std::uint16_t* gain, float* out) {
         scratch.resize(g.dim);
         for (std::size_t i = 0; i < g.dim; ++i) {
@@ -635,17 +787,10 @@ namespace {
         linear(w2, hidden.data(), out);
     }
 
-    /// Gated DeltaProduct: per head, a matrix memory S (value x key). Each token decays S once, writes three
-    /// (key, value) pairs with the delta rule, then reads with its query.
-    void NemoChonk::linearAttention(Block& b, const float* x, float* out) {
+    /// The part of the linear attention that cannot be batched over tokens: the convolution, the recurrence and the gate of one token.
+    /// `mixed`: q, k, v projections (BF16-rounded) of the token; `gated` receives the normalised, gated read of the memory.
+    void NemoChonk::linearMix(Block& b, const float* mixed, const float* gateLogits, const float* decayLogits, const float* betaLogits, float* gated) {
         const std::size_t qDim = b.wq.rows, kDim = b.wk.rows, vDim = b.wv.rows, channels = qDim + kDim + vDim, outDim = g.heads * g.valueDim;
-        std::vector<float> mixed(channels), gateLogits(outDim), decayLogits(g.heads), betaLogits(g.heads * g.updates);
-        // None of these matrices carries scales: plain BF16 products of the same input, rounded to BF16.
-        products({{&b.wq, x, mixed.data()}, {&b.wk, x, mixed.data() + qDim}, {&b.wv, x, mixed.data() + qDim + kDim},
-                  {&b.woGate, x, gateLogits.data()}, {&b.wDecay, x, decayLogits.data()}, {&b.wBeta, x, betaLogits.data()}});
-        for (auto* v : {&mixed, &gateLogits, &decayLogits, &betaLogits})
-            for (auto& e : *v) e = roundBf16(e);
-
         // Causal depthwise convolution over the last four raw projections (column 3 is the current token), then SiLU.
         std::vector<float> conv(channels);
         const auto         convolve = [&](const std::uint16_t* filter, std::size_t first, std::size_t count) {
@@ -695,9 +840,8 @@ namespace {
         });
 
         // Output gate (SiLU of its own projection) before a per-head RMSNorm, then the output projection.
-        std::vector<float> gated(outDim);
         for (std::size_t h = 0; h < g.heads; ++h) {
-            float* group = gated.data() + h * g.valueDim;
+            float* group = gated + h * g.valueDim;
             double sum   = 0;
             for (std::size_t v = 0; v < g.valueDim; ++v) {
                 group[v] = read[h * g.valueDim + v] * kernels::silu(gateLogits[h * g.valueDim + v]);
@@ -706,28 +850,53 @@ namespace {
             const float inverse = 1.0F / std::sqrt(static_cast<float>(sum / static_cast<double>(g.valueDim)) + g.normEpsilon);
             for (std::size_t v = 0; v < g.valueDim; ++v) group[v] = roundBf16(group[v] * inverse * bf16ToFloat(b.outputNorm[h * g.valueDim + v]));
         }
+    }
+
+    /// Gated DeltaProduct: per head, a matrix memory S (value x key). Each token decays S once, writes three
+    /// (key, value) pairs with the delta rule, then reads with its query.
+    void NemoChonk::linearAttention(Block& b, const float* x, float* out) {
+        const std::size_t qDim = b.wq.rows, kDim = b.wk.rows, vDim = b.wv.rows, channels = qDim + kDim + vDim, outDim = g.heads * g.valueDim;
+        std::vector<float> mixed(channels), gateLogits(outDim), decayLogits(g.heads), betaLogits(g.heads * g.updates);
+        // None of these matrices carries scales: plain BF16 products of the same input, rounded to BF16.
+        products({{&b.wq, x, mixed.data()}, {&b.wk, x, mixed.data() + qDim}, {&b.wv, x, mixed.data() + qDim + kDim},
+                  {&b.woGate, x, gateLogits.data()}, {&b.wDecay, x, decayLogits.data()}, {&b.wBeta, x, betaLogits.data()}});
+        for (auto* v : {&mixed, &gateLogits, &decayLogits, &betaLogits})
+            for (auto& e : *v) e = roundBf16(e);
+        std::vector<float> gated(outDim);
+        linearMix(b, mixed.data(), gateLogits.data(), decayLogits.data(), betaLogits.data(), gated.data());
         linear(b.wo, gated.data(), out);
+    }
+
+    /// The same for `count` tokens at once: the projections are products of all their inputs together (the weights are read once), the
+    /// recurrence goes token after token.
+    void NemoChonk::linearAttentionChunk(Block& b, std::size_t count, const float* x, float* out) {
+        const std::size_t qDim = b.wq.rows, kDim = b.wk.rows, vDim = b.wv.rows, channels = qDim + kDim + vDim, outDim = g.heads * g.valueDim;
+        std::vector<float> q(count * qDim), k(count * kDim), v(count * vDim), mixed(count * channels), gateLogits(count * outDim), decayLogits(count * g.heads), betaLogits(count * g.heads * g.updates);
+        productsChunk(count, {{&b.wq, x, q.data()}, {&b.wk, x, k.data()}, {&b.wv, x, v.data()}, {&b.woGate, x, gateLogits.data()}, {&b.wDecay, x, decayLogits.data()}, {&b.wBeta, x, betaLogits.data()}});
+        for (std::size_t t = 0; t < count; ++t) {
+            std::copy_n(q.data() + t * qDim, qDim, mixed.data() + t * channels);
+            std::copy_n(k.data() + t * kDim, kDim, mixed.data() + t * channels + qDim);
+            std::copy_n(v.data() + t * vDim, vDim, mixed.data() + t * channels + qDim + kDim);
+        }
+        for (auto* values : {&mixed, &gateLogits, &decayLogits, &betaLogits})
+            for (auto& e : *values) e = roundBf16(e);
+        std::vector<float> gated(count * outDim);
+        for (std::size_t t = 0; t < count; ++t)
+            linearMix(b, mixed.data() + t * channels, gateLogits.data() + t * outDim, decayLogits.data() + t * g.heads, betaLogits.data() + t * g.heads * g.updates, gated.data() + t * outDim);
+        linearChunk(b.wo, count, gated.data(), out);
     }
 
     /// Sparse multi-query attention without positional encoding: the indexer chooses at most topK past positions;
     /// below topK tokens every position is taken and this is plain causal attention.
-    void NemoChonk::sparseAttention(Block& b, const float* x, float* out) {
-        const std::size_t d = g.headDim, queryDim = g.queryHeads * d;
-        // q, k and v share one quantisation of the input.
-        std::vector<float> xq(x, x + g.dim);
-        const float*       input = x;
-        if (quantize && b.wq.scaled) {
-            kernels::fakeQuantFp8(xq.data(), g.dim, 32);
-            input = xq.data();
-        }
-        std::vector<float> query(queryDim), key(d), value(d), indexed(g.indexDim + g.indexHeads);
-        products({{&b.wq, input, query.data()}, {&b.wk, input, key.data()}, {&b.wv, input, value.data()},
-                  {&b.indexKey, x, indexed.data()}, {&b.indexHeadWeights, x, indexed.data() + g.indexDim}});   // the indexer reads the unquantised input
-        for (auto* v : {&query, &key, &value, &indexed})
-            for (auto& e : *v) e = roundBf16(e);
+    void NemoChonk::sparseAttend(Block& b, const float* x, const float* queryIn, const float* keyIn, const float* valueIn, const float* indexedIn, float* attendedOut) {
+        const std::size_t d = g.headDim;
+        const float* query = queryIn;
+        const float* key = keyIn;
+        const float* value = valueIn;
+        const float* indexed = indexedIn;
         // The attention cache is FP8 with one scale per half vector; the current token is read back from it like the others.
-        b.keys.push(key.data());
-        b.values.push(value.data());
+        b.keys.push(key);
+        b.values.push(value);
 
         // Indexer key of this position: LayerNorm of its projection, stored in FP8 with one scale.
         {
@@ -775,12 +944,12 @@ namespace {
         b.keys.gather(selected.data(), selected.size(), keyRows.data());
         b.values.gather(selected.data(), selected.size(), valueRows.data());
 
-        std::vector<float> attended(queryDim);
+        float* attended = attendedOut;
         const float        scale = 1.0F / std::sqrt(static_cast<float>(d));
         kernels::parallelFor(g.queryHeads, selected.size() > 256 ? 1 : g.queryHeads, [&](std::size_t begin, std::size_t end) {
             std::vector<float> weight(selected.size());
             for (std::size_t h = begin; h < end; ++h) {
-                const float* q       = query.data() + h * d;
+                const float* q       = query + h * d;
                 float        maximum = -INFINITY;
                 for (std::size_t n = 0; n < selected.size(); ++n) {
                     weight[n] = kernels::dot(q, keyRows.data() + n * d, d) * scale;
@@ -791,7 +960,7 @@ namespace {
                     w = std::exp(w - maximum);
                     total += w;
                 }
-                float* o = attended.data() + h * d;
+                float* o = attended + h * d;
                 std::fill(o, o + d, 0.0F);
                 for (std::size_t n = 0; n < selected.size(); ++n) {
                     const float  p = roundBf16(weight[n]);
@@ -803,32 +972,84 @@ namespace {
                 for (std::size_t i = 0; i < d; ++i) o[i] = roundBf16(o[i] * inverse);
             }
         });
+    }
+
+    void NemoChonk::sparseAttention(Block& b, const float* x, float* out) {
+        const std::size_t d = g.headDim, queryDim = g.queryHeads * d;
+        // q, k and v share one quantisation of the input.
+        std::vector<float> xq(x, x + g.dim);
+        const float*       input = x;
+        if (quantize && b.wq.scaled) {
+            kernels::fakeQuantFp8(xq.data(), g.dim, 32);
+            input = xq.data();
+        }
+        std::vector<float> query(queryDim), key(d), value(d), indexed(g.indexDim + g.indexHeads);
+        products({{&b.wq, input, query.data()}, {&b.wk, input, key.data()}, {&b.wv, input, value.data()},
+                  {&b.indexKey, x, indexed.data()}, {&b.indexHeadWeights, x, indexed.data() + g.indexDim}});   // the indexer reads the unquantised input
+        for (auto* v : {&query, &key, &value, &indexed})
+            for (auto& e : *v) e = roundBf16(e);
+        std::vector<float> attended(queryDim);
+        sparseAttend(b, x, query.data(), key.data(), value.data(), indexed.data(), attended.data());
         linear(b.wo, attended.data(), out);
     }
 
-    /// The routed half of a mixture of experts: sigmoid router with load-balancing biases, top-k experts evaluated
-    /// in the 768-dimensional latent space, weighted sum, norm, projection back to the model width.
-    void NemoChonk::routedExperts(Block& b, const float* in, float* out) {
-        std::vector<float> routerLogits(g.experts), latent(g.latent);
+    /// The same for `count` tokens: the projections are made together, then each token in turn is stored, selects and attends
+    /// (causal: it sees the tokens before it, and itself), then the output projection is made together.
+    void NemoChonk::sparseAttentionChunk(Block& b, std::size_t count, const float* x, float* out) {
+        const std::size_t d = g.headDim, queryDim = g.queryHeads * d, indexedDim = g.indexDim + g.indexHeads;
+        // q, k and v share one quantisation of the input.
+        std::vector<float> xq(x, x + count * g.dim);
+        const float*       input = x;
+        if (quantize && b.wq.scaled) {
+            for (std::size_t t = 0; t < count; ++t) kernels::fakeQuantFp8(xq.data() + t * g.dim, g.dim, 32);
+            input = xq.data();
+        }
+        std::vector<float> query(count * queryDim), key(count * d), value(count * d), indexed(count * indexedDim), indexKeyOut(count * g.indexDim), headOut(count * g.indexHeads);
+        productsChunk(count, {{&b.wq, input, query.data()}, {&b.wk, input, key.data()}, {&b.wv, input, value.data()}, {&b.indexKey, x, indexKeyOut.data()}, {&b.indexHeadWeights, x, headOut.data()}});
+        for (std::size_t t = 0; t < count; ++t) {
+            std::copy_n(indexKeyOut.data() + t * g.indexDim, g.indexDim, indexed.data() + t * indexedDim);
+            std::copy_n(headOut.data() + t * g.indexHeads, g.indexHeads, indexed.data() + t * indexedDim + g.indexDim);
+        }
+        for (auto* v : {&query, &key, &value, &indexed})
+            for (auto& e : *v) e = roundBf16(e);
+        std::vector<float> attended(count * queryDim);
+        for (std::size_t t = 0; t < count; ++t)
+            sparseAttend(b, x + t * g.dim, query.data() + t * queryDim, key.data() + t * d, value.data() + t * d, indexed.data() + t * indexedDim, attended.data() + t * queryDim);
+        linearChunk(b.wo, count, attended.data(), out);
+    }
+
+    /// The router and the latent projection of one token: the experts it uses (best first), their weights, and the FP8 latent
+    /// they read.
+    void NemoChonk::route(Block& b, const float* in, std::vector<std::uint32_t>& order, std::vector<float>& weight, std::vector<float>& latent) {
+        std::vector<float> routerLogits(g.experts);
+        latent.resize(g.latent);
         products({{&b.gate, in, routerLogits.data()}, {&b.down, in, latent.data()}});   // router logits stay FP32
         for (auto& e : latent) e = roundBf16(e);
-        std::vector<float>         sortKey(g.experts);
-        std::vector<std::uint32_t> order(g.experts);
+        std::vector<float> sortKey(g.experts);
+        order.resize(g.experts);
         for (std::size_t e = 0; e < g.experts; ++e) sortKey[e] = g.biasOnScores ? kernels::sigmoid(routerLogits[e]) + b.routerBias[e] : routerLogits[e] + b.routerBias[e];
         std::iota(order.begin(), order.end(), 0U);
         std::partial_sort(order.begin(), order.begin() + static_cast<std::ptrdiff_t>(g.expertsPerToken), order.end(),
                           [&](std::uint32_t l, std::uint32_t r) { return sortKey[l] != sortKey[r] ? sortKey[l] > sortKey[r] : l < r; });
-        std::vector<float> weight(g.expertsPerToken);
-        float              total = 0;
+        weight.resize(g.expertsPerToken);
+        float total = 0;
         for (std::size_t k = 0; k < g.expertsPerToken; ++k) total += weight[k] = kernels::sigmoid(routerLogits[order[k]]);
         for (auto& w : weight) w = w / total * g.routedScale;
-
         if (quantize) kernels::fakeQuantFp8(latent.data(), g.latent, 32);   // W4A8: the experts read an FP8 activation
+    }
 
-        // Experts present in the device cache are evaluated there while the CPU computes the others in place.
-        std::vector<float>         outputs(g.expertsPerToken * g.latent), fromDevice;
-        std::vector<std::uint32_t> cachedSlots, cachedIndex, missing;
-        const auto                 layer = static_cast<std::size_t>(b.moeIndex);
+    /// One expert on the CPU: latent -> hidden -> latent.
+    void NemoChonk::computeExpert(const Expert& expert, const float* latent, float* hidden, float* out) {
+        kernels::matvecMxfp4(expert.w1, expert.s1, g.expertHidden, g.latent, latent, hidden);
+        for (std::size_t i = 0; i < g.expertHidden; ++i) hidden[i] = roundBf16(hidden[i]);
+        kernels::clampedRelu2(hidden, g.expertHidden, g.clampScale);
+        if (quantize) kernels::fakeQuantFp8(hidden, g.expertHidden, 32);
+        kernels::matvecMxfp4(expert.w2, expert.s2, g.latent, g.expertHidden, hidden, out);
+    }
+
+    /// Experts of the token present in the device cache are evaluated there; the others are listed in `missing` (indices into `order`).
+    void NemoChonk::cachedExperts(std::size_t layer, const std::vector<std::uint32_t>& order, const float* latent, std::vector<float>& outputs, std::vector<std::uint32_t>& missing, bool overlap, const std::function<void()>& meanwhile) {
+        std::vector<std::uint32_t> cachedSlots, cachedIndex;
         for (std::size_t k = 0; k < g.expertsPerToken; ++k) {
             if (!slotOf.empty() && slotOf[layer][order[k]] >= 0) {
                 cachedSlots.push_back(static_cast<std::uint32_t>(slotOf[layer][order[k]]));
@@ -837,33 +1058,25 @@ namespace {
             else
                 missing.push_back(static_cast<std::uint32_t>(k));
         }
-        if (!cachedSlots.empty()) device->submitExperts(cachedSlots, latent.data());
-        kernels::parallelFor(missing.size(), 1, [&](std::size_t begin, std::size_t end) {
-            std::vector<float> hidden(g.expertHidden);
-            for (std::size_t m = begin; m < end; ++m) {
-                const std::size_t k      = missing[m];
-                const Expert&     expert = b.experts[order[k]];
-                kernels::matvecMxfp4(expert.w1, expert.s1, g.expertHidden, g.latent, latent.data(), hidden.data());
-                for (auto& hValue : hidden) hValue = roundBf16(hValue);
-                kernels::clampedRelu2(hidden.data(), g.expertHidden, g.clampScale);
-                if (quantize) kernels::fakeQuantFp8(hidden.data(), g.expertHidden, 32);
-                kernels::matvecMxfp4(expert.w2, expert.s2, g.latent, g.expertHidden, hidden.data(), outputs.data() + k * g.latent);
-            }
-        });
+        if (!cachedSlots.empty()) device->submitExperts(cachedSlots, latent);
+        if (overlap && meanwhile) meanwhile();   // the CPU computes the others while the device works
         if (!cachedSlots.empty()) {
-            fromDevice.resize(cachedSlots.size() * g.latent);
+            std::vector<float> fromDevice(cachedSlots.size() * g.latent);
             device->collectExperts(fromDevice.data());
             for (std::size_t i = 0; i < cachedIndex.size(); ++i) std::copy_n(fromDevice.data() + i * g.latent, g.latent, outputs.data() + cachedIndex[i] * g.latent);
         }
         counters.expertHits += cachedSlots.size();
         counters.expertMisses += slotOf.empty() ? 0 : missing.size();
+    }
 
-        // Admission: a missed expert takes a free slot, or the slot of a less used expert (the least used of a few
-        // drawn at random), within a per-token allowance so that a change of subject cannot flood the PCIe link.
+    /// A missed expert takes a free slot, or the slot of a less used expert (the least used of a few drawn at random), within a
+    /// per-token allowance so that a change of subject cannot flood the PCIe link.
+    void NemoChonk::admit(Block& b, std::size_t layer, const std::vector<std::uint32_t>& order, const std::vector<std::uint32_t>& missing) {
         if (!slotOf.empty() && !missing.empty()) {
             std::vector<compute::Device::ExpertUpload> uploads;
             for (const auto k : missing) {
                 const std::uint32_t expert = order[k];
+                if (slotOf[layer][expert] >= 0) continue;   // an earlier token of the chunk has just taken it in
                 std::int32_t        slot   = -1;
                 if (slotsUsed < slotOwner.size()) slot = static_cast<std::int32_t>(slotsUsed++);
                 else if (replacementsLeft > 0) {
@@ -896,6 +1109,10 @@ namespace {
         }
         counters.cacheSlots = static_cast<std::uint32_t>(slotOwner.size());
         counters.cacheUsed  = slotsUsed;
+    }
+
+    /// The weighted sum of the experts' outputs, the norm and the projection back to the model width.
+    void NemoChonk::mixExperts(Block& b, const std::vector<std::uint32_t>& order, const std::vector<float>& weight, const std::vector<float>& outputs, float* out) {
         std::vector<float> mixed(g.latent, 0.0F);
         for (std::size_t k = 0; k < g.expertsPerToken; ++k) {
             ++usage[static_cast<std::size_t>(b.moeIndex)][order[k]];
@@ -908,6 +1125,73 @@ namespace {
         std::vector<float> normedLatent(g.latent);
         kernels::rmsNorm(mixed.data(), b.latentNorm, g.latent, g.normEpsilon, normedLatent.data());
         linear(b.up, normedLatent.data(), out);
+    }
+
+
+    /// The routed half of a mixture of experts: sigmoid router with load-balancing biases, top-k experts evaluated
+    /// in the 768-dimensional latent space, weighted sum, norm, projection back to the model width.
+    void NemoChonk::routedExperts(Block& b, const float* in, float* out) {
+        std::vector<std::uint32_t> order, missing;
+        std::vector<float>         weight, latent;
+        route(b, in, order, weight, latent);
+        std::vector<float> outputs(g.expertsPerToken * g.latent);
+        const auto         layer = static_cast<std::size_t>(b.moeIndex);
+        cachedExperts(layer, order, latent.data(), outputs, missing, true, [&] {
+            kernels::parallelFor(missing.size(), 1, [&](std::size_t begin, std::size_t end) {
+                std::vector<float> hidden(g.expertHidden);
+                for (std::size_t m = begin; m < end; ++m) computeExpert(b.experts[order[missing[m]]], latent.data(), hidden.data(), outputs.data() + missing[m] * g.latent);
+            });
+        });
+        admit(b, layer, order, missing);
+        mixExperts(b, order, weight, outputs, out);
+    }
+
+    /// The routed experts of a chunk of tokens at once: every expert the chunk needs is read once and applied to all the tokens that
+    /// chose it, instead of once per token. Each token gets exactly what routedExperts gives it.
+    void NemoChonk::routedExpertsChunk(Block& b, std::size_t count, const float* in, float* out) {
+        struct Route {
+            std::vector<std::uint32_t> order, missing;
+            std::vector<float>         weight, latent, outputs;
+        };
+        std::vector<Route> routes(count);
+        const auto         layer = static_cast<std::size_t>(b.moeIndex);
+        for (std::size_t t = 0; t < count; ++t) {
+            auto& r = routes[t];
+            route(b, in + t * g.dim, r.order, r.weight, r.latent);
+            r.outputs.assign(g.expertsPerToken * g.latent, 0.0F);
+            cachedExperts(layer, r.order, r.latent.data(), r.outputs, r.missing, false, {});
+        }
+        // Expert by expert: (token, position among its experts) of every use of an expert the device does not hold.
+        std::map<std::uint32_t, std::vector<std::pair<std::uint32_t, std::uint32_t>>> uses;
+        for (std::size_t t = 0; t < count; ++t)
+            for (const auto k : routes[t].missing) uses[routes[t].order[k]].emplace_back(static_cast<std::uint32_t>(t), k);
+        std::vector<const std::pair<const std::uint32_t, std::vector<std::pair<std::uint32_t, std::uint32_t>>>*> jobs;
+        for (const auto& use : uses) jobs.push_back(&use);
+        kernels::parallelFor(jobs.size(), 1, [&](std::size_t begin, std::size_t end) {
+            for (std::size_t j = begin; j < end; ++j) {
+                const Expert& expert = b.experts[jobs[j]->first];
+                const auto&   list   = jobs[j]->second;
+                const std::size_t n  = list.size();
+                // The tokens that chose this expert go through it together: its weights are decoded once for all of them.
+                std::vector<float> latents(n * g.latent), hidden(n * g.expertHidden), results(n * g.latent);
+                for (std::size_t i = 0; i < n; ++i) std::copy_n(routes[list[i].first].latent.data(), g.latent, latents.data() + i * g.latent);
+                kernels::matmulMxfp4(expert.w1, expert.s1, g.expertHidden, g.latent, latents.data(), n, hidden.data());
+                for (std::size_t i = 0; i < n; ++i) {
+                    float* h = hidden.data() + i * g.expertHidden;
+                    for (std::size_t e = 0; e < g.expertHidden; ++e) h[e] = roundBf16(h[e]);
+                    kernels::clampedRelu2(h, g.expertHidden, g.clampScale);
+                    if (quantize) kernels::fakeQuantFp8(h, g.expertHidden, 32);
+                }
+                kernels::matmulMxfp4(expert.w2, expert.s2, g.latent, g.expertHidden, hidden.data(), n, results.data());
+                for (std::size_t i = 0; i < n; ++i) std::copy_n(results.data() + i * g.latent, g.latent, routes[list[i].first].outputs.data() + list[i].second * g.latent);
+            }
+        });
+        for (std::size_t t = 0; t < count; ++t) {
+            replacementsLeft = allowance[t];   // the allowance of a token is for all its layers, as when it is read alone
+            admit(b, layer, routes[t].order, routes[t].missing);
+            allowance[t] = replacementsLeft;
+            mixExperts(b, routes[t].order, routes[t].weight, routes[t].outputs, out + t * g.dim);
+        }
     }
 
     // --- Forward ----------------------------------------------------------------------------------------------------
@@ -970,6 +1254,115 @@ namespace {
         return &logits;
     }
 
+    /// Feeds several tokens of a prompt (no logits wanted) layer by layer: the recurrence of the linear attention and the causal
+    /// sparse attention still go token by token inside a layer, so the result is the one of feeding them one at a time, but the
+    /// routed experts the chunk needs are read once for all its tokens.
+    void NemoChonk::forwardChunk(std::span<const std::int32_t> chunk) {
+        const std::size_t count = chunk.size();
+        if (fed.size() + count > g.maxPositions) throw std::runtime_error("the context window of " + std::to_string(g.maxPositions) + " tokens is full");
+        for (const auto token : chunk)
+            if (token < 0 || static_cast<std::size_t>(token) >= g.vocabulary) throw std::runtime_error("token id out of range");
+        midToken                 = true;
+        allowance.assign(count, 24);   // experts that may replace cached ones while each token is computed
+        const std::size_t   width = streams * g.dim;
+        std::vector<float>  state(count * width), shortcuts(count * g.dim), mixes(count * g.dim), updates(count * g.dim), extras(count * g.dim);
+        for (std::size_t t = 0; t < count; ++t) {
+            const std::uint16_t* row = embedding + static_cast<std::size_t>(chunk[t]) * g.dim;
+            for (std::size_t s = 0; s < streams; ++s)
+                for (std::size_t i = 0; i < g.dim; ++i) state[t * width + s * g.dim + i] = bf16ToFloat(row[i]);
+        }
+        const auto load  = [&](std::size_t t) { std::copy_n(state.data() + t * width, width, residual.data()); };
+        const auto store = [&](std::size_t t) { std::copy_n(residual.data(), width, state.data() + t * width); };
+
+        std::vector<float> inputs(count * g.dim);
+        for (auto& b : blocks) {
+            for (std::size_t t = 0; t < count; ++t) {   // what the mixer reads
+                load(t);
+                const Timer timer(counters.residualSeconds);
+                readNorm(b.attention.read, b.attentionNorm, normed.data());
+                std::copy_n(normed.data(), g.dim, inputs.data() + t * g.dim);
+                if (b.feedForward == 2) {
+                    readNorm(b.shortcutRead, b.shortcutNorm, shortcut.data());   // before the mixer writes
+                    std::copy_n(shortcut.data(), g.dim, shortcuts.data() + t * g.dim);
+                }
+            }
+            if (b.linearAttention) {
+                const Timer timer(counters.linearAttentionSeconds);
+                linearAttentionChunk(b, count, inputs.data(), updates.data());
+            }
+            else {
+                const Timer timer(counters.sparseAttentionSeconds);
+                sparseAttentionChunk(b, count, inputs.data(), updates.data());
+            }
+            for (std::size_t t = 0; t < count; ++t) {
+                load(t);
+                const Timer timer(counters.residualSeconds);
+                write(b.attention, updates.data() + t * g.dim);
+                if (b.feedForward != 0) {
+                    readNorm(b.ffn.read, b.ffnNorm, normed.data());
+                    std::copy_n(normed.data(), g.dim, mixes.data() + t * g.dim);   // what the feed-forward reads
+                }
+                store(t);
+            }
+            if (b.feedForward == 0) continue;
+            if (b.feedForward == 2) {
+                const Timer timer(counters.routedExpertSeconds);
+                routedExpertsChunk(b, count, shortcuts.data(), extras.data());
+            }
+            {
+                const Timer timer(counters.sharedExpertSeconds);
+                feedForwardChunk(b.w1, b.w2, count, mixes.data(), updates.data());
+                if (b.feedForward == 2)
+                    for (std::size_t i = 0; i < count * g.dim; ++i) updates[i] += extras[i];
+            }
+            for (std::size_t t = 0; t < count; ++t) {
+                load(t);
+                const Timer timer(counters.residualSeconds);
+                write(b.ffn, updates.data() + t * g.dim);
+                store(t);
+            }
+        }
+        fed.insert(fed.end(), chunk.begin(), chunk.end());
+        midToken                     = false;
+        counters.attentionCacheBytes = 0;
+        for (const auto& b : blocks)
+            if (!b.linearAttention) counters.attentionCacheBytes += b.keys.bytes() + b.values.bytes() + b.indexKeys.bytes();
+    }
+
+    /// Feeds the prompt from `from`: in chunks, except the last token (alone, for its logits, after the checkpoint of the turn) and
+    /// the tokens around the end of the prefix every conversation of a client starts with (the system prompt, the tools, the settings:
+    /// everything before the first [INST]), where the state is kept. Stops early when the request is cancelled; `done` is how many
+    /// tokens of the prompt the state holds.
+    void NemoChonk::feedPrompt(const std::vector<std::int32_t>& prompt, std::size_t from, const SamplingOptions& options, const std::vector<float>*& next, std::size_t& done) {
+        const std::size_t n        = prompt.size();
+        const auto        inst     = tokens->control("[INST]");
+        std::size_t       boundary = 0;
+        for (std::size_t i = 0; i < n && inst >= 0; ++i)
+            if (prompt[i] == inst) {
+                boundary = i;
+                break;
+            }
+        if (boundary < 16 || boundary + 1 >= n) boundary = 0;   // too short to be worth keeping, or nothing follows it
+        done = from;
+        while (done < n) {
+            if (options.cancelled && options.cancelled()) return;
+            if (boundary != 0 && done == boundary) takeSnapshot(prompt, boundary);
+            if (done + 1 == n) {
+                // The next turn starts with this prompt, but not with what follows: the chat format drops the reasoning
+                // from the history. Saved before the last token, so that the same prompt can also be answered again.
+                saveCheckpoint();
+                next = forward(prompt[done], true);
+                ++done;
+                continue;
+            }
+            std::size_t end = std::min<std::size_t>(done + std::max<std::size_t>(promptChunk, 1), n - 1);
+            if (boundary > done) end = std::min(end, boundary);
+            if (end - done == 1) next = forward(prompt[done], false);
+            else forwardChunk(std::span<const std::int32_t>(prompt.data() + done, end - done));
+            done = end;
+        }
+    }
+
     // --- Generation -------------------------------------------------------------------------------------------------
 
     std::int32_t sample(const std::vector<float>& logits, const SamplingOptions& options, std::mt19937_64& random) {
@@ -1006,13 +1399,7 @@ namespace {
         const double              start  = util::seconds();
         const std::vector<float>* next   = nullptr;
         std::size_t               done   = reused;
-        for (; done < prompt.size(); ++done) {
-            if (options.cancelled && options.cancelled()) break;
-            // The next turn starts with this prompt, but not with what follows: the chat format drops the reasoning
-            // from the history. Saved before the last token, so that the same prompt can also be answered again.
-            if (done + 1 == prompt.size()) saveCheckpoint();
-            next = forward(prompt[done], done + 1 == prompt.size());
-        }
+        feedPrompt(prompt, reused, options, next, done);
         counters.promptTokens  = static_cast<std::uint32_t>(done);
         counters.reusedTokens  = static_cast<std::uint32_t>(reused);
         counters.promptSeconds = util::seconds() - start;

@@ -98,6 +98,8 @@ public:
     virtual Json             description() const = 0;
     /// Tokens the context can hold (prompt and answer); 0 when the engine sets no limit.
     virtual std::uint64_t    contextWindow() const { return 0; }
+    /// How many tokens of a prompt are processed together (0 or 1: one by one, as while generating). The result is the same.
+    virtual void             setPromptChunk(std::size_t) {}
     /// How often each routed expert was selected since the model was loaded: [moeLayer][expert]. The profile the
     /// expert cache is ordered by.
     virtual const std::vector<std::vector<std::uint32_t>>& expertUsage() const = 0;

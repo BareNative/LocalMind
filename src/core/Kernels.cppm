@@ -74,6 +74,9 @@ void fakeQuantFp8(float* x, std::size_t count, std::size_t block);
 float dot(const float* a, const float* b, std::size_t count);
 /// y = bf16(W) x for a row-major BF16 matrix (rows x columns); FP32 accumulation; multi-threaded.
 void matvecBf16(const std::uint16_t* weights, std::size_t rows, std::size_t columns, const float* x, float* y);
+/// The same product for `count` vectors (x: count x columns, y: count x rows, contiguous): a row of weights is read once for all of
+/// them while it is in the cache. Each vector gets exactly what matvecBf16 gives it.
+void matmulBf16(const std::uint16_t* weights, std::size_t rows, std::size_t columns, const float* x, std::size_t count, float* y);
 /// Same, for the rows listed in `rowIndices` only (y has one entry per listed row).
 void matvecBf16Rows(const std::uint16_t* weights, std::size_t columns, const std::uint32_t* rowIndices, std::size_t count, const float* x, float* y);
 
@@ -81,6 +84,9 @@ void matvecBf16Rows(const std::uint16_t* weights, std::size_t columns, const std
 /// bytes; `scales` one E8M0 exponent per 32 weights, rows x columns/32 bytes. Single-threaded: callers run experts
 /// in parallel.
 void matvecMxfp4(const std::uint8_t* codes, const std::uint8_t* scales, std::size_t rows, std::size_t columns, const float* x, float* y);
+/// The same product for `count` vectors at once (x: count x columns, y: count x rows, both contiguous): every weight is decoded once for
+/// all of them. Each vector gets exactly what matvecMxfp4 gives it.
+void matmulMxfp4(const std::uint8_t* codes, const std::uint8_t* scales, std::size_t rows, std::size_t columns, const float* x, std::size_t count, float* y);
 
 /// out = rmsNorm(in) * gain, FP32 with a BF16 gain; the result is rounded to BF16 as the reference stores it.
 void rmsNorm(const float* in, const std::uint16_t* gain, std::size_t count, float epsilon, float* out);
@@ -326,6 +332,13 @@ void matvecBf16(const std::uint16_t* weights, std::size_t rows, std::size_t colu
     });
 }
 
+void matmulBf16(const std::uint16_t* weights, std::size_t rows, std::size_t columns, const float* x, std::size_t count, float* y) {
+    parallelFor(rows, std::max<std::size_t>(1, 65536 / std::max<std::size_t>(1, columns)), [&](std::size_t begin, std::size_t end) {
+        for (std::size_t r = begin; r < end; ++r)
+            for (std::size_t t = 0; t < count; ++t) y[t * rows + r] = dotBf16(weights + r * columns, x + t * columns, columns);
+    });
+}
+
 void matvecBf16Rows(const std::uint16_t* weights, std::size_t columns, const std::uint32_t* rowIndices, std::size_t count, const float* x, float* y) {
     for (std::size_t i = 0; i < count; ++i) y[i] = dotBf16(weights + static_cast<std::size_t>(rowIndices[i]) * columns, x, columns);
 }
@@ -373,6 +386,53 @@ void matvecMxfp4(const std::uint8_t* codes, const std::uint8_t* scales, std::siz
 #endif
         y[r] = total;
     }
+}
+
+void matmulMxfp4(const std::uint8_t* codes, const std::uint8_t* scales, std::size_t rows, std::size_t columns, const float* x, std::size_t count, float* y) {
+#if defined(LM_AVX2)
+    alignas(16) static const std::int8_t doubled[16] = {0, 1, 2, 3, 4, 6, 8, 12, 0, -1, -2, -3, -4, -6, -8, -12};
+    const std::size_t                    groups      = columns / 32;
+    constexpr std::size_t                lanes       = 8;   // vectors whose accumulators live in registers together
+    const __m128i                        table       = _mm_load_si128(reinterpret_cast<const __m128i*>(doubled));
+    const __m128i                        mask        = _mm_set1_epi8(0x0F);
+    for (std::size_t r = 0; r < rows; ++r) {
+        const std::uint8_t* rowCodes  = codes + r * (columns / 2);
+        const std::uint8_t* rowScales = scales + r * groups;
+        for (std::size_t first = 0; first < count; first += lanes) {
+            const std::size_t n = std::min(lanes, count - first);
+            __m256            acc[lanes];
+            for (std::size_t t = 0; t < n; ++t) acc[t] = _mm256_setzero_ps();
+            for (std::size_t g = 0; g < groups; ++g) {
+                const __m128i bytes = _mm_loadu_si128(reinterpret_cast<const __m128i*>(rowCodes + g * 16));
+                const __m128i low   = _mm_shuffle_epi8(table, _mm_and_si128(bytes, mask));
+                const __m128i high  = _mm_shuffle_epi8(table, _mm_and_si128(_mm_srli_epi16(bytes, 4), mask));
+                const __m128i head  = _mm_unpacklo_epi8(low, high);
+                const __m128i tail  = _mm_unpackhi_epi8(low, high);
+                const __m256  w0    = _mm256_cvtepi32_ps(_mm256_cvtepi8_epi32(head));
+                const __m256  w1    = _mm256_cvtepi32_ps(_mm256_cvtepi8_epi32(_mm_srli_si128(head, 8)));
+                const __m256  w2    = _mm256_cvtepi32_ps(_mm256_cvtepi8_epi32(tail));
+                const __m256  w3    = _mm256_cvtepi32_ps(_mm256_cvtepi8_epi32(_mm_srli_si128(tail, 8)));
+                const float   scale = rowScales[g] == 0 ? 0.0F : std::bit_cast<float>(static_cast<std::uint32_t>(rowScales[g] - 1) << 23);
+                const __m256  scaleVector = _mm256_set1_ps(scale);
+                for (std::size_t t = 0; t < n; ++t) {
+                    const float* xg  = x + (first + t) * columns + g * 32;
+                    __m256       sum = _mm256_mul_ps(w0, _mm256_loadu_ps(xg));
+                    sum              = _mm256_fmadd_ps(w1, _mm256_loadu_ps(xg + 8), sum);
+                    sum              = _mm256_fmadd_ps(w2, _mm256_loadu_ps(xg + 16), sum);
+                    sum              = _mm256_fmadd_ps(w3, _mm256_loadu_ps(xg + 24), sum);
+                    acc[t]           = _mm256_fmadd_ps(sum, scaleVector, acc[t]);
+                }
+            }
+            for (std::size_t t = 0; t < n; ++t) {
+                __m128 half = _mm_add_ps(_mm256_castps256_ps128(acc[t]), _mm256_extractf128_ps(acc[t], 1));
+                half        = _mm_add_ps(half, _mm_movehl_ps(half, half));
+                y[(first + t) * rows + r] = _mm_cvtss_f32(_mm_add_ss(half, _mm_shuffle_ps(half, half, 1)));
+            }
+        }
+    }
+#else
+    for (std::size_t t = 0; t < count; ++t) matvecMxfp4(codes, scales, rows, columns, x + t * columns, y + t * rows);
+#endif
 }
 
 void rmsNorm(const float* in, const std::uint16_t* gain, std::size_t count, float epsilon, float* out) {

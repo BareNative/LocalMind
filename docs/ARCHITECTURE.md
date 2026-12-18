@@ -125,9 +125,23 @@ arrière ; or le format de conversation retire le raisonnement de l'historique. 
 mémoires (environ 30 Mio) prise juste avant le dernier token du prompt. Si le nouveau prompt prolonge tout ce qui a été
 lu, la lecture continue ; s'il s'en écarte après la copie, elle reprend de la copie ; sinon elle repart de zéro.
 
-Limites actuelles : pas de traitement par lots du prompt, pas d'image, pas de MTP ; le niveau SSD passe par le cache
-disque du système et non par des lectures directes ; le profil d'usage des experts n'est pas conservé d'une session à
-l'autre ; une seule conversation est gardée en mémoire.
+**Prompt par lots.** Le prompt se lit par blocs de 32 tokens (le dernier token reste seul, pour ses logits), couche par
+couche : les projections de chaque couche sont des produits de tous les tokens du bloc (les poids ne sont lus qu'une fois,
+`matmulBf16`), la récurrence GDP et l'attention sparse causale (écriture dans le cache, sélection de l'indexeur) restent
+token après token à l'intérieur de la couche, et les experts routés sont traités expert par expert : chacun est décodé une
+fois pour tous les tokens du bloc qui l'ont choisi (`matmulMxfp4`). Chaque token reçoit exactement ce que lui donne la
+lecture token par token (mêmes opérations dans le même ordre : tests bit à bit sur les noyaux, mêmes ids générés sur le
+vrai modèle). Mesuré sur CPU, prompt de 81 tokens : 21,6 s token par token, 5,5 s par blocs (3,9 fois plus vite). Le
+cache d'experts du GPU reste décidé token par token ; les produits du tronc sur GPU restent des produits par token.
+
+**Préfixes gardés.** Ce que toutes les conversations d'un client ont en commun (prompt système, outils, réglages : tout ce
+qui précède le premier `[INST]`) est conservé à part, avec les mémoires GDP et les caches d'attention, pour quatre
+préfixes au plus (le moins récemment utilisé part). Un prompt qui commence par l'un d'eux repart de là, même si l'état
+courant suit une autre conversation. `reset()` les oublie.
+
+Limites actuelles : pas d'image, pas de MTP ; le niveau SSD passe par le cache disque du système et non par des lectures
+directes ; le profil d'usage des experts n'est pas conservé d'une session à l'autre ; une seule conversation est gardée
+« vivante » (les autres ne reprennent que de leur préfixe).
 
 Où part le temps avec le GPU (Radeon AI PRO R9700, par token) : experts routés 28 ms, mixers GDP 20 ms, experts
 partagés et FFN 15 ms, tête 8 ms, attention sparse 4 ms. Les produits du tronc lisent environ 160 Go/s de poids.
@@ -140,6 +154,5 @@ partagés et FFN 15 ms, tête 8 ms, attention sparse 4 ms. Les produits du tronc
 2. **Tronc** : matrices FP8 stockées sur un octet (moitié moins de VRAM et de lecture), fusion des étapes d'une
    sous-couche sur le GPU pour réduire les allers-retours, noyaux mieux adaptés à chaque architecture de GPU.
 3. **Prédiction multi-tokens** : brouillon de trois tokens vérifié en une passe.
-4. **Prompt par lots**, copies de l'état pour plusieurs conversations et pour les prompts système.
-5. **Anciens modèles Mistral** (denses) pour les petites configurations ; image ; API compatible OpenAI.
-6. Validation sous Windows (RTX 4060 Ti 16 Go) et macOS (M2 16 Go, MoltenVK), puis Strix Halo.
+4. **Anciens modèles Mistral** (denses) pour les petites configurations ; image ; API compatible OpenAI.
+5. Validation sous Windows (RTX 4060 Ti 16 Go) et macOS (M2 16 Go, MoltenVK), puis Strix Halo.
