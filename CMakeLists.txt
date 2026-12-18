@@ -110,5 +110,6 @@ if(LOCALMIND_BUILD_TESTS)
     target_link_libraries(localmind_tests PRIVATE localmind_core WebFront::Bdd)
     target_compile_definitions(localmind_tests PRIVATE LOCALMIND_TEST_DATA="${CMAKE_CURRENT_SOURCE_DIR}/tests/data")
     localmind_enable_cache(localmind_tests)
-    webfront_bdd_discover_tests(localmind_tests TEST_PREFIX "LocalMind." PROPERTIES TIMEOUT 600)
+    # The run with the real model (LOCALMIND_TEST_MODEL) reads thousands of tokens on the CPU by default: the timeout lets it finish.
+    webfront_bdd_discover_tests(localmind_tests TEST_PREFIX "LocalMind." PROPERTIES TIMEOUT 7200)
 endif()
