@@ -1,0 +1,64 @@
+name: CI
+
+on:
+  push:
+    branches: [develop, main]
+  pull_request:
+    branches: [develop, main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  build:
+    name: ${{ matrix.name }}
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - name: linux-gcc
+            os: ubuntu-26.04
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install the toolchain (Linux)
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends -o Acquire::Retries=3 \
+            gcc-16 g++-16 cmake ninja-build pkg-config curl \
+            libwebkitgtk-6.0-dev libvulkan-dev glslc
+          echo "CC=gcc-16" >> "$GITHUB_ENV"
+          echo "CXX=g++-16" >> "$GITHUB_ENV"
+          cmake --version
+
+      - name: Set up cppmcache
+        id: cppmcache
+        uses: ambroise-leclerc/cppmcache@v0.7.0
+        with:
+          # Pull requests restore what the branch they target saved and save nothing.
+          save: develop
+
+      # -march=native would tie the binaries to the CPU of whichever runner built them.
+      - name: Configure
+        run: >-
+          cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release
+          -DLOCALMIND_NATIVE=OFF
+          -DLOCALMIND_CPPMCACHE="${{ steps.cppmcache.outputs.path }}"
+
+      - name: Build
+        run: cmake --build build
+
+      - name: Test
+        run: ctest --test-dir build --output-on-failure
+
+      - name: Compiler cache statistics
+        if: always()
+        run: cppmcache -s
