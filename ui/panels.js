@@ -8,6 +8,7 @@
 // LLM: The events are those of onGeneration (Api.hpp): token, phase, stats, tool_call, tool_result, done. A panel only reads them; it never calls the services except to ask for a tool decision
 
 import { fr, fr0, h } from "/dom.js";
+import { icon } from "/machine.js";
 
 const panels = [];
 let service = async () => { throw new Error("services not connected"); };
@@ -151,7 +152,7 @@ definePanel({
         const box = h("div", { class: "panel-body" },
             e.title, e.bar, e.phases,
             h("h4", {}, "Prompt"), e.promptBar, e.promptText,
-            h("h4", {}, "Cache d'experts"), e.cache, e.cacheText,
+            h("h4", { class: "with-icon" }, icon("gpu", "small-icon"), "Cache d'experts"), e.cache, e.cacheText,
             h("h4", {}, "Historique"),
             h("div", { class: "history-actions" }, exportButton, clearButton,
                 h("label", { class: "dim", for: "history-text", title: "Les conversations sont des données personnelles : elles ne quittent la mémoire que si vous le demandez" }, e.text, " avec les conversations")),

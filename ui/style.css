@@ -225,3 +225,5 @@ html.detached .panel .detach { display: none; }
   .bus.active .wire { background-size: 6px 15px; animation-name: flow-down; }
   .bus .label { justify-content: flex-start; text-align: left; }
 }
+.small-icon { width: 20px; height: 20px; }
+h4.with-icon { display: flex; align-items: center; gap: 6px; }
