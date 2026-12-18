@@ -25,8 +25,13 @@ jobs:
         include:
           - name: linux-gcc
             os: ubuntu-26.04
+            compiler: g++-16
           - name: windows-msvc
             os: windows-2025
+            compiler: cl
+          - name: macos-clang
+            os: macos-26
+            compiler: ''   # the CXX of the toolchain step
     steps:
       - uses: actions/checkout@v4
 
@@ -42,6 +47,20 @@ jobs:
           cmake --version
 
       # The headers, the loader and glslc come from the SDK of LunarG, installed without a window.
+      # Apple Clang cannot scan C++23 modules: the Clang of Homebrew builds, with its own libc++, which the link must use too.
+      # The Vulkan headers, MoltenVK and glslc (shaderc) come from Homebrew as well.
+      - name: Install the toolchain (macOS)
+        if: runner.os == 'macOS'
+        run: |
+          brew install llvm ninja molten-vk vulkan-headers vulkan-loader shaderc
+          llvm="$(brew --prefix llvm)"
+          echo "CC=$llvm/bin/clang" >> "$GITHUB_ENV"
+          echo "CXX=$llvm/bin/clang++" >> "$GITHUB_ENV"
+          echo "CMAKE_PREFIX_PATH=$(brew --prefix)" >> "$GITHUB_ENV"
+          echo "LDFLAGS=-L$llvm/lib/c++ -Wl,-rpath,$llvm/lib/c++" >> "$GITHUB_ENV"
+          "$llvm/bin/clang++" --version
+          cmake --version
+
       - name: Install the Vulkan SDK (Windows)
         if: runner.os == 'Windows'
         shell: pwsh
@@ -61,7 +80,7 @@ jobs:
         id: cppmcache
         uses: ambroise-leclerc/cppmcache@v0.7.0
         with:
-          compiler: ${{ runner.os == 'Windows' && 'cl' || 'g++-16' }}
+          compiler: ${{ matrix.compiler }}
           # Pull requests restore what the branch they target saved and save nothing.
           save: develop
 
@@ -80,6 +99,16 @@ jobs:
       - name: Test
         shell: bash
         run: ctest --test-dir build --output-on-failure -C Release
+
+      - name: Upload the executable
+        uses: actions/upload-artifact@v4
+        with:
+          name: localmind-${{ matrix.name }}
+          path: |
+            build/localmind
+            build/localmind.exe
+          if-no-files-found: error
+          retention-days: 14
 
       - name: Compiler cache statistics
         if: always()

@@ -1,5 +1,7 @@
 # LocalMind
 
+[![CI](https://github.com/BareNative/LocalMind/actions/workflows/ci.yml/badge.svg)](https://github.com/BareNative/LocalMind/actions/workflows/ci.yml)
+
 Inférence locale de grands modèles de langage sur du matériel courant : une carte graphique de 16 à 32 Go, la mémoire
 vive de la machine et son SSD. LocalMind mesure ce que la machine sait réellement faire (débits mémoire, PCIe, SSD),
 répartit les poids du modèle entre VRAM, RAM et SSD d'après ces mesures, et montre tout dans une interface en direct.
