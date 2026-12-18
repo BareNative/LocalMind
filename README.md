@@ -53,6 +53,8 @@ ctest --test-dir build
 Deux contrôles s'ajoutent quand leur variable d'environnement est donnée :
 
 - `LOCALMIND_TEST_TEKKEN=<tekken.json>` : le tokenizer est comparé jeton à jeton aux ids de `mistral-common` (la CI le fait) ;
+- `LOCALMIND_TEST_SOFTWARE_GPU=1` : les produits Vulkan sont aussi comparés à ceux du CPU sur un rastériseur logiciel (lavapipe, avec
+  `VK_DRIVER_FILES=/usr/share/vulkan/icd.d/lvp_icd.json`) ; sans GPU, c'est ce que fait la CI sous Linux ;
 - `LOCALMIND_TEST_MODEL=<owner/name>` : une course longue avec le vrai modèle (par défaut 2 600 tokens, donc au-delà de
   `dsa.topk`, où l'indexeur de l'attention sparse intervient) ; `LOCALMIND_TEST_GPU=<index Vulkan>` (sinon le CPU) et
   `LOCALMIND_TEST_CONTEXT=<tokens>` la règlent ; elle vérifie la sélection de l'indexeur, le cache en FP8 et la réponse.
@@ -124,5 +126,11 @@ for chunk in client.chat.completions.create(model="mistralai/NemoChonk-Nano-95B-
 ## Documentation
 
 - [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) : organisation du code, placement, moteur, feuille de route.
+- [docs/adr/](docs/adr) : les décisions d'architecture et leurs raisons.
 - [docs/spec/](docs/spec) : spécifications du modèle tirées de l'implémentation de référence de Mistral
   (attention linéaire GDP, attention sparse, MXFP8, MTP).
+
+## Licence
+
+Apache License 2.0 ou CeCILL-B, au choix (`SPDX-License-Identifier: Apache-2.0 OR CECILL-B`), comme WebFront : voir [LICENSE](LICENSE)
+et l'[ADR 0005](docs/adr/0005-licence.md). Les poids des modèles ont la licence de leurs auteurs.

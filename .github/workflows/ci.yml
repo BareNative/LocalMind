@@ -41,7 +41,7 @@ jobs:
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends -o Acquire::Retries=3 \
             gcc-16 g++-16 cmake ninja-build pkg-config curl \
-            libwebkitgtk-6.0-dev libvulkan-dev glslc
+            libwebkitgtk-6.0-dev libvulkan-dev glslc mesa-vulkan-drivers
           echo "CC=gcc-16" >> "$GITHUB_ENV"
           echo "CXX=g++-16" >> "$GITHUB_ENV"
           # The C++ runtime of GCC 16 is not on most machines: the artifact carries it. Vulkan and WebKitGTK stay system libraries.
@@ -122,6 +122,17 @@ jobs:
       - name: Test
         shell: bash
         run: ctest --test-dir build --output-on-failure -C Release
+
+      # The Vulkan products (matrices, experts) are compared with the CPU ones on lavapipe, the software rasteriser of Mesa: no GPU
+      # is needed. The variable makes the test run on it (it skips software adapters otherwise) and fail when it finds no adapter.
+      - name: Vulkan tests on lavapipe
+        if: runner.os == 'Linux'
+        shell: bash
+        run: |
+          VK_DRIVER_FILES=/usr/share/vulkan/icd.d/lvp_icd.json vulkaninfo --summary | grep -E "deviceName|deviceType"
+          VK_DRIVER_FILES=/usr/share/vulkan/icd.d/lvp_icd.json LOCALMIND_TEST_SOFTWARE_GPU=1 build/localmind_tests | tee lavapipe.log
+          grep -q "^GPU product on llvmpipe" lavapipe.log
+          grep -q "^GPU experts: " lavapipe.log
 
       # The OpenAI client holds conversations with the server and a scripted model (the real tokenizer, canned answers): on the
       # local machine without a token, with a token that was given, and beyond the local machine, where the server makes one up.
