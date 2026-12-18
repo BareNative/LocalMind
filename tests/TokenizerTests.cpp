@@ -1,4 +1,12 @@
-// LocalMind - scenarios of the Tekken tokenizer.
+// SPDX-License-Identifier: Apache-2.0 OR CECILL-B
+// Author: Ambroise Leclerc
+// Created: 2026-12-18
+//
+// LocalMind — tests
+// Role: Scenarios of the Tekken tokenizer: the pre-split, the real vocabulary and the comparison with mistral-common.
+// Thread: main thread | Alloc: heap
+// LLM: The scenarios that need tekken.json skip without LOCALMIND_TEST_TEKKEN; the CI sets it
+
 #include <algorithm>
 #include <cmath>
 #include <cstdint>

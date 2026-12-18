@@ -27,3 +27,4 @@ qui suit les choix existants n'en demande pas.
 | [0004](0004-chemin-de-reference-et-egalite-binaire.md) | Garder un chemin de référence et comparer bit à bit | acceptée |
 | [0005](0005-licence.md) | Licence : Apache 2.0 ou CeCILL-B, au choix | acceptée |
 | [0006](0006-tests-bdd-de-webfront.md) | Tests écrits avec le framework BDD de WebFront | acceptée |
+| [0007](0007-en-tete-des-fichiers-sources.md) | En-tête des fichiers sources | acceptée |

@@ -1,4 +1,12 @@
-// LocalMind - scenarios of the OpenAI protocol.
+// SPDX-License-Identifier: Apache-2.0 OR CECILL-B
+// Author: Ambroise Leclerc
+// Created: 2026-12-18
+//
+// LocalMind — tests
+// Role: Scenarios of the OpenAI protocol: requests, and the scripted model through the assembler.
+// Thread: main thread | Alloc: heap
+// LLM: The scripted model needs LOCALMIND_TEST_TEKKEN
+
 #include <algorithm>
 #include <cmath>
 #include <cstdint>

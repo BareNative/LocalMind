@@ -1,5 +1,12 @@
-// LocalMind - Hugging Face hub client. HTTP goes through the curl executable every target system ships
-// (Windows 10+, macOS, Linux): no TLS stack to build, proxies and certificates follow the system configuration.
+// SPDX-License-Identifier: Apache-2.0 OR CECILL-B
+// Author: Ambroise Leclerc
+// Created: 2026-12-18
+//
+// LocalMind — core
+// Role: Hugging Face hub client; HTTP goes through the curl executable, so there is no TLS stack to build.
+// Thread: downloads on worker threads; state guarded by a mutex | Alloc: heap
+// LLM: Proxies and certificates follow the system configuration through curl; a download resumes from its .part file
+
 module;
 #include <algorithm>
 #include <atomic>

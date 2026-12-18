@@ -1,4 +1,12 @@
-// LocalMind - what the test files share.
+// SPDX-License-Identifier: Apache-2.0 OR CECILL-B
+// Author: Ambroise Leclerc
+// Created: 2026-12-18
+//
+// LocalMind — tests
+// Role: What the test files share: expect(), the parameters of Mistral 5 Nano and a SHA-256.
+// Thread: any (inline helpers) | Alloc: heap
+// LLM: expect() puts the message of a check in the failure report next to the line of the call
+
 #pragma once
 #include <algorithm>
 #include <cstdint>

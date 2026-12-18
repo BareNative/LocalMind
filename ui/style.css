@@ -1,3 +1,14 @@
+/*
+ * SPDX-License-Identifier: Apache-2.0 OR CECILL-B
+ * Author: Ambroise Leclerc
+ * Created: 2026-12-18
+ *
+ * LocalMind — ui
+ * Role: Style of the interface (dark theme, colours of the three memory tiers).
+ * Thread: browser | Alloc: none
+ * LLM: Colours of the tiers (--vram, --ram, --ssd) are shared by the charts of app.js
+ */
+
 :root {
   --bg: #0d1016; --panel: #151a23; --panel2: #1b2230; --line: #263043; --text: #e7ecf3; --dim: #8b97aa;
   --vram: #ff8a3d; --ram: #4da3ff; --ssd: #9a7bff; --ok: #3ecf8e; --warn: #f2c14e; --bad: #ef5f5f; --accent: #ff8a3d;

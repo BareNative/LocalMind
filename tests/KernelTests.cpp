@@ -1,4 +1,12 @@
-// LocalMind - scenarios of the kernels, the GPU products and the sparse attention.
+// SPDX-License-Identifier: Apache-2.0 OR CECILL-B
+// Author: Ambroise Leclerc
+// Created: 2026-12-18
+//
+// LocalMind — tests
+// Role: Scenarios of the kernels, the Vulkan products, the FP8 attention cache and the sparse attention indexer.
+// Thread: main thread | Alloc: heap
+// LLM: LOCALMIND_TEST_SOFTWARE_GPU=1 runs the Vulkan products on lavapipe and fails when none is found
+
 #include <algorithm>
 #include <cmath>
 #include <cstdint>

@@ -1,5 +1,12 @@
-// LocalMind - Mistral 5 (NemoChonk) on the CPU: the reference forward pass, one token at a time.
+// SPDX-License-Identifier: Apache-2.0 OR CECILL-B
+// Author: Ambroise Leclerc
+// Created: 2026-12-18
 //
+// LocalMind — core
+// Role: Mistral 5 (NemoChonk) engine: the reference forward pass on the CPU, with the GPU products and the expert cache.
+// Thread: single (one generation at a time); the kernels use their own worker pool | Alloc: heap-init (state, caches and arenas at load)
+// LLM: The CPU, token-by-token path is the reference (docs/adr/0004): change the arithmetic only with the bit-for-bit scenarios; the model is described in docs/spec
+
 // The model, as its checkpoint and Mistral's reference implementation define it (docs/spec):
 //   - three residual streams; every sublayer reads a learned mix of them through an RMSNorm and writes its output
 //     back with a learned gain and retention per stream;

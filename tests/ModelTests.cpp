@@ -1,4 +1,12 @@
-// LocalMind - scenarios that need the real model (LOCALMIND_TEST_MODEL).
+// SPDX-License-Identifier: Apache-2.0 OR CECILL-B
+// Author: Ambroise Leclerc
+// Created: 2026-12-18
+//
+// LocalMind — tests
+// Role: Scenarios that need the real model: a long context beyond dsa.topk, and the prompt in chunks.
+// Thread: main thread | Alloc: heap
+// LLM: Skipped without LOCALMIND_TEST_MODEL; the model weighs 59 GB, run it only on a machine that has it
+
 #include <algorithm>
 #include <cmath>
 #include <cstdint>

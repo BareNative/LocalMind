@@ -1,6 +1,12 @@
-// LocalMind - the OpenAI chat completions protocol: a request into messages and sampling options, what the model says into
-// the JSON of a completion or of a stream of chunks. No network here (the HTTP side is in Api.cpp and Main.cpp), so that
-// every rule can be tested with a scripted model.
+// SPDX-License-Identifier: Apache-2.0 OR CECILL-B
+// Author: Ambroise Leclerc
+// Created: 2026-12-18
+//
+// LocalMind — core
+// Role: The OpenAI chat completions protocol: a request into messages and sampling options, what the model says into the JSON of a completion or of a stream of chunks.
+// Thread: any (pure; one Assembler per request) | Alloc: heap
+// LLM: No network here (the HTTP side is in Api.cpp and Main.cpp), so that every rule can be tested with the scripted model
+
 module;
 #include <algorithm>
 #include <chrono>

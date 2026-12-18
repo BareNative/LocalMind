@@ -1,4 +1,12 @@
-// LocalMind - minimal JSON value, parser and writer (params.json, safetensors headers, Hugging Face API, interface).
+// SPDX-License-Identifier: Apache-2.0 OR CECILL-B
+// Author: Ambroise Leclerc
+// Created: 2026-12-18
+//
+// LocalMind — core
+// Role: Minimal JSON value, parser and writer (params.json, safetensors headers, Hugging Face API, interface).
+// Thread: thread-safe (a value type, no shared state) | Alloc: heap
+// LLM: No dependency: keep the number formatting stable, the tests and the API compare the text
+
 module;
 #include <charconv>
 #include <cmath>

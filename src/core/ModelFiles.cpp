@@ -1,4 +1,12 @@
-// LocalMind - model repositories: safetensors headers, architecture detection, weight classes.
+// SPDX-License-Identifier: Apache-2.0 OR CECILL-B
+// Author: Ambroise Leclerc
+// Created: 2026-12-18
+//
+// LocalMind — core
+// Role: Model repositories: safetensors headers, architecture detection, weight classes.
+// Thread: any (pure functions) | Alloc: heap
+// LLM: A new family of models starts with detectArchitecture and classify; the planner reads only their result
+
 module;
 #include <algorithm>
 #include <charconv>

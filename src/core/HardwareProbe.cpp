@@ -1,5 +1,12 @@
-// LocalMind - hardware inventory and live sampling. Linux reads procfs/sysfs; Windows and macOS use their system
-// calls for the CPU and the memory, and Vulkan for the adapters.
+// SPDX-License-Identifier: Apache-2.0 OR CECILL-B
+// Author: Ambroise Leclerc
+// Created: 2026-12-18
+//
+// LocalMind — core
+// Role: Hardware inventory and live sampling: procfs/sysfs on Linux, system calls on Windows and macOS, Vulkan for the adapters.
+// Thread: single (live sampling keeps state between calls) | Alloc: heap
+// LLM: Three platform branches; the Windows and macOS ones compile in CI but are not yet measured on real machines (#15)
+
 module;
 #include <algorithm>
 #include <array>

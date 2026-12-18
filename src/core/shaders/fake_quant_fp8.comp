@@ -1,5 +1,12 @@
-// LocalMind - rounds a region of the scratch buffer to FP8 E4M3 with one power-of-two scale per 32 values: the
-// activation quantisation of the MXFP8 / W4A8 layers. One invocation per block of 32.
+// SPDX-License-Identifier: Apache-2.0 OR CECILL-B
+// Author: Ambroise Leclerc
+// Created: 2026-12-18
+//
+// LocalMind — shaders
+// Role: Rounds a region of the scratch buffer to FP8 E4M3 with one power-of-two scale per 32 values: the activation quantisation of the MXFP8 / W4A8 layers.
+// Thread: GPU invocations (64 per workgroup) | Alloc: none
+// LLM: Must round exactly as lm::kernels::fakeQuantFp8 does
+
 #version 450
 layout(local_size_x = 64) in;
 layout(std430, set = 0, binding = 0) readonly buffer Weights { uint w[]; };

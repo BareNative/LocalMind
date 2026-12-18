@@ -1,5 +1,12 @@
-// LocalMind - Mistral "Tekken" tokeniser (tekken.json): a byte-pair encoder over a Unicode-aware pre-split, with the
-// control tokens of the chat format in front of the vocabulary. Written from the file format; no dependency.
+// SPDX-License-Identifier: Apache-2.0 OR CECILL-B
+// Author: Ambroise Leclerc
+// Created: 2026-12-18
+//
+// LocalMind — core
+// Role: Mistral "Tekken" tokeniser (tekken.json): a byte-pair encoder over a Unicode-aware pre-split, with the control tokens of the chat format.
+// Thread: any (read-only after construction) | Alloc: heap
+// LLM: Written from the file format, no dependency; checked token by token against mistral-common (tests/data/tokenizer_reference.json)
+
 module;
 #include <algorithm>
 #include <cstdint>

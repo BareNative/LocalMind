@@ -1,5 +1,12 @@
-// LocalMind - GPU compute device: weight matrices kept in VRAM and the products the engine runs on them.
-// One implementation, Vulkan compute, for every vendor LocalMind targets (AMD, NVIDIA, Intel; Apple through MoltenVK).
+// SPDX-License-Identifier: Apache-2.0 OR CECILL-B
+// Author: Ambroise Leclerc
+// Created: 2026-12-18
+//
+// LocalMind — core
+// Role: GPU compute device: weight matrices kept in VRAM and the products the engine runs on them, Vulkan for every vendor.
+// Thread: single (the engine serialises its calls) | Alloc: heap-init (arenas at load)
+// LLM: Implemented by ComputeVulkan.cpp; every product must match the CPU kernels of Kernels.cppm (scenario "Vulkan products against the CPU")
+
 module;
 #include <cstdint>
 #include <memory>
