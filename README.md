@@ -1,5 +1,7 @@
 # LocalMind
 
+[![CI](https://github.com/BareNative/LocalMind/actions/workflows/ci.yml/badge.svg)](https://github.com/BareNative/LocalMind/actions/workflows/ci.yml)
+
 Inférence locale de grands modèles de langage sur du matériel courant : une carte graphique de 16 à 32 Go, la mémoire
 vive de la machine et son SSD. LocalMind mesure ce que la machine sait réellement faire (débits mémoire, PCIe, SSD),
 répartit les poids du modèle entre VRAM, RAM et SSD d'après ces mesures, et montre tout dans une interface en direct.
@@ -49,6 +51,12 @@ ctest --test-dir build
 
 WebFront est pris dans `../WebFront` s'il existe, sinon téléchargé. cppmcache est utilisé comme lanceur de
 compilateur s'il est trouvé (`-DLOCALMIND_CPPMCACHE=<chemin>` pour le désigner, `OFF` pour s'en passer).
+
+Les exécutables produits par la CI (artefacts de chaque exécution, 14 jours) sont des archives `tar.gz` pour Linux et macOS
+et un dossier pour Windows. Ce sont des binaires d'essai, pas des versions : celui de Linux est construit sur Ubuntu 26.04 et demande une glibc au moins
+aussi récente. Le runtime C++ de GCC y est lié statiquement ; il faut le chargeur Vulkan
+(`libvulkan1`) et, pour la fenêtre native, WebKitGTK 6.0. Sous macOS, les bibliothèques de LLVM, le chargeur Vulkan et
+MoltenVK sont dans l'archive. Sous Windows, le pilote Vulkan est celui de la carte graphique.
 
 ## Utiliser
 

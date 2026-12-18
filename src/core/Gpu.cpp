@@ -10,6 +10,11 @@ module;
 #include <vector>
 #if defined(LOCALMIND_VULKAN)
 #include <vulkan/vulkan.h>
+#if defined(__APPLE__)
+#include <mach-o/dyld.h>
+#include <cstdlib>
+#include <filesystem>
+#endif
 #endif
 module lm.hw;
 import lm.util;
@@ -52,6 +57,19 @@ namespace {
         static Instance       shared;
         static std::once_flag once;
         std::call_once(once, [] {
+#if defined(__APPLE__)
+            // A packaged build carries its own MoltenVK next to the executable: the loader must be told, since it looks
+            // for drivers in system folders only.
+            if (!std::getenv("VK_DRIVER_FILES") && !std::getenv("VK_ICD_FILENAMES")) {
+                char          buffer[4096];
+                std::uint32_t size = sizeof buffer;
+                if (_NSGetExecutablePath(buffer, &size) == 0) {
+                    std::error_code    error;
+                    const auto         manifest = std::filesystem::weakly_canonical(buffer, error).parent_path() / "MoltenVK_icd.json";
+                    if (!error && std::filesystem::exists(manifest, error)) ::setenv("VK_DRIVER_FILES", manifest.c_str(), 0);
+                }
+            }
+#endif
             VkApplicationInfo app{};
             app.sType            = VK_STRUCTURE_TYPE_APPLICATION_INFO;
             app.pApplicationName = "LocalMind";

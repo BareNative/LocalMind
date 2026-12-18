@@ -25,8 +25,13 @@ jobs:
         include:
           - name: linux-gcc
             os: ubuntu-26.04
+            compiler: g++-16
           - name: windows-msvc
             os: windows-2025
+            compiler: cl
+          - name: macos-clang
+            os: macos-26
+            compiler: ''   # the CXX of the toolchain step
     steps:
       - uses: actions/checkout@v4
 
@@ -39,9 +44,25 @@ jobs:
             libwebkitgtk-6.0-dev libvulkan-dev glslc
           echo "CC=gcc-16" >> "$GITHUB_ENV"
           echo "CXX=g++-16" >> "$GITHUB_ENV"
+          # The C++ runtime of GCC 16 is not on most machines: the artifact carries it. Vulkan and WebKitGTK stay system libraries.
+          echo "LDFLAGS=-static-libstdc++ -static-libgcc" >> "$GITHUB_ENV"
           cmake --version
 
       # The headers, the loader and glslc come from the SDK of LunarG, installed without a window.
+      # Apple Clang cannot scan C++23 modules: the Clang of Homebrew builds, with its own libc++, which the link must use too.
+      # The Vulkan headers, MoltenVK and glslc (shaderc) come from Homebrew as well.
+      - name: Install the toolchain (macOS)
+        if: runner.os == 'macOS'
+        run: |
+          brew install llvm ninja molten-vk vulkan-headers vulkan-loader shaderc
+          llvm="$(brew --prefix llvm)"
+          echo "CC=$llvm/bin/clang" >> "$GITHUB_ENV"
+          echo "CXX=$llvm/bin/clang++" >> "$GITHUB_ENV"
+          echo "CMAKE_PREFIX_PATH=$(brew --prefix)" >> "$GITHUB_ENV"
+          echo "LDFLAGS=-L$llvm/lib/c++ -Wl,-rpath,$llvm/lib/c++" >> "$GITHUB_ENV"
+          "$llvm/bin/clang++" --version
+          cmake --version
+
       - name: Install the Vulkan SDK (Windows)
         if: runner.os == 'Windows'
         shell: pwsh
@@ -61,7 +82,7 @@ jobs:
         id: cppmcache
         uses: ambroise-leclerc/cppmcache@v0.7.0
         with:
-          compiler: ${{ runner.os == 'Windows' && 'cl' || 'g++-16' }}
+          compiler: ${{ matrix.compiler }}
           # Pull requests restore what the branch they target saved and save nothing.
           save: develop
 
@@ -80,6 +101,90 @@ jobs:
       - name: Test
         shell: bash
         run: ctest --test-dir build --output-on-failure -C Release
+
+      # On macOS the executable is linked against libraries of Homebrew (the libc++ of LLVM, the Vulkan loader), by absolute
+      # path. Copy those libraries, and theirs, next to it and point every reference at its own folder, so that the
+      # artifact runs on a machine that has no Homebrew.
+      - name: Package the executable
+        shell: bash
+        run: |
+          mkdir dist
+          if [ "$RUNNER_OS" = Windows ]; then
+            cp build/localmind.exe dist/
+          else
+            cp build/localmind dist/
+          fi
+          if [ "$RUNNER_OS" = macOS ]; then
+            bundle() {   # bundle <file in dist>: copy what it needs from outside the system, and relink it
+              local file="$1" dependency name
+              while read -r dependency; do
+                case "$dependency" in
+                  /usr/lib/*|/System/*|@executable_path/*|"") continue ;;
+                esac
+                name="$(basename "$dependency")"
+                if [ ! -f "dist/$name" ]; then
+                  source="$dependency"
+                  case "$dependency" in
+                    @rpath/*) source="$(find "$(brew --prefix llvm)/lib" -name "$name" -print -quit)" ;;
+                  esac
+                  cp -L "$source" "dist/$name"
+                  chmod u+w "dist/$name"
+                  install_name_tool -id "@executable_path/$name" "dist/$name"
+                  bundle "dist/$name"
+                fi
+                install_name_tool -change "$dependency" "@executable_path/$name" "$file"
+              done < <(otool -L "$file" | tail -n +2 | awk '{print $1}')
+            }
+            bundle dist/localmind
+            # The Vulkan loader finds its driver at run time, so the driver and its manifest are not in the list above.
+            # The program points the loader at the manifest next to it (Gpu.cpp).
+            molten="$(brew --prefix molten-vk)"
+            cp -L "$molten/lib/libMoltenVK.dylib" dist/
+            chmod u+w dist/libMoltenVK.dylib
+            install_name_tool -id "@executable_path/libMoltenVK.dylib" dist/libMoltenVK.dylib
+            # The manifest of the Homebrew package is not always where a search would find it: write the one the loader needs.
+            cat > dist/MoltenVK_icd.json <<'JSON'
+          {
+            "file_format_version": "1.0.0",
+            "ICD": {
+              "library_path": "./libMoltenVK.dylib",
+              "api_version": "1.2.0"
+            }
+          }
+          JSON
+            codesign --force --sign - dist/*.dylib dist/localmind
+            otool -L dist/localmind
+            # It must start without Homebrew in its way.
+            DYLD_PRINT_LIBRARIES=1 dist/localmind --version 2>&1 | grep -c "/opt/homebrew" || true
+          fi
+          ls -l dist
+
+      # The packaged executable must start where it is, and report the machine (no GPU is needed to do so).
+      - name: Run the packaged executable
+        shell: bash
+        run: |
+          probe=$(dist/localmind* --probe 2>&1 || true)
+          echo "$probe" | head -c 3000
+          dist/localmind* --probe > /dev/null
+
+      # actions/upload-artifact does not keep the permissions of files: the Unix systems upload a tar archive.
+      - name: Archive the executable
+        shell: bash
+        run: |
+          if [ "$RUNNER_OS" = Windows ]; then
+            echo "ARTIFACT=dist/" >> "$GITHUB_ENV"
+          else
+            tar -czf "localmind-${{ matrix.name }}.tar.gz" -C dist .
+            echo "ARTIFACT=localmind-${{ matrix.name }}.tar.gz" >> "$GITHUB_ENV"
+          fi
+
+      - name: Upload the executable
+        uses: actions/upload-artifact@v4
+        with:
+          name: localmind-${{ matrix.name }}
+          path: ${{ env.ARTIFACT }}
+          if-no-files-found: error
+          retention-days: 14
 
       - name: Compiler cache statistics
         if: always()
