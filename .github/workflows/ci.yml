@@ -98,6 +98,27 @@ jobs:
         shell: bash
         run: cmake --build build
 
+      # The tokenizer tests compare the ids of tests/data/tokenizer_reference.json with tekken.json: the file of a public
+      # revision of the model, checked against the digest the reference was made from.
+      - name: Cache tekken.json
+        uses: actions/cache@v4
+        with:
+          path: tekken-cache
+          key: tekken-27aeaa4a09f0
+
+      - name: Fetch tekken.json
+        shell: bash
+        run: |
+          expected=27aeaa4a09f008272de4fb4636d39e11822ac0fe6b6c7431344a191d8f1bb70c
+          mkdir -p tekken-cache
+          if [ ! -f tekken-cache/tekken.json ]; then
+            curl -fsSL --retry 5 -o tekken-cache/tekken.json \
+              https://huggingface.co/mistralai/NemoChonk-Nano-95B-A7B-Preview/resolve/734979ee6f2e51b194a223139ce58b00f7a6dde2/tekken.json
+          fi
+          actual="$(cmake -E sha256sum tekken-cache/tekken.json | cut -d' ' -f1)"
+          if [ "$actual" != "$expected" ]; then echo "tekken.json has the digest $actual, not $expected"; exit 1; fi
+          echo "LOCALMIND_TEST_TEKKEN=$GITHUB_WORKSPACE/tekken-cache/tekken.json" >> "$GITHUB_ENV"
+
       - name: Test
         shell: bash
         run: ctest --test-dir build --output-on-failure -C Release

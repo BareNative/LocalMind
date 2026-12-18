@@ -1,0 +1,115 @@
+#!/usr/bin/env python3
+"""Reference token ids of the Tekken tokenizer, produced by mistral-common (tests/data/tokenizer_reference.json).
+
+    pip install mistral-common
+    python3 tools/gen_tokenizer_reference.py path/to/tekken.json
+
+The unit tests (LOCALMIND_TEST_TEKKEN) compare the C++ tokenizer with these ids, text by text and request by request. The
+file records the SHA-256 of the tekken.json it was made from and the version of mistral-common.
+"""
+import hashlib
+import json
+import sys
+from pathlib import Path
+
+from mistral_common import __version__ as mistral_common_version
+from mistral_common.protocol.instruct.messages import AssistantMessage, SystemMessage, UserMessage
+from mistral_common.protocol.instruct.request import ChatCompletionRequest
+from mistral_common.tokens.tokenizers.mistral import MistralTokenizer
+
+# Plain texts: each one goes through the pre-split and the byte-pair merges. Written with escapes where the source
+# would be ambiguous (invisible characters, combining marks).
+TEXTS = [
+    # Latin, with accents and punctuation
+    "Hello world!", "Bonjour, qui es-tu ?", "L'été 2026 : déjà-vu, naïveté, œuvre, Ångström.", "Straße, Mädchen, ñandú, Łódź, İstanbul, ǅ, ǆ",
+    "It's the end. Don't stop; won't you?", "CamelCaseIdentifier, snake_case_name, SCREAMING_CASE, ÀÉÎ, iPhone, McDonald's", "ALL CAPS TEXT then lower", "aBc DEf GHi",
+    # other scripts
+    "Привет, мир! Это проверка токенизатора.", "Γειά σου κόσμε, δοκιμή του τεκμηρίου", "مرحبا بالعالم، هذا اختبار", "שלום עולם, זו בדיקה",
+    "नमस्ते दुनिया, यह एक परीक्षण है", "สวัสดีชาวโลก นี่คือการทดสอบ", "你好，世界！这是一个测试。", "こんにちは世界、これはテストです。カタカナも", "안녕하세요 세계, 이것은 테스트입니다",
+    "Հայերեն, ქართული, አማርኛ, ខ្មែរ, ਪੰਜਾਬੀ, தமிழ், ไทย", "e\u0301 a\u0308 o\u0302 \u0915\u094d\u0937 n\u0303", "\u0e01\u0e34\u0e19\u0e02\u0e49\u0e32\u0e27",
+    # digits
+    "0", "7", "42", "123", "1234", "12345", "123456", "1234567", "12345678", "123456789", "1234567890", "12 345,67", "3.14159265358979", "1e-10 and 6.02e23",
+    "2026-12-18 14:25:03", "+33 6 12 34 56 78", "0x7fffffff 0b1010 1_000_000", "١٢٣٤٥ ४५६७८ ０１２３４", "x1 y22 z333 w4444", "$1,234,567.89 (12%)", "v1.2.3-rc.4",
+    # whitespace
+    "", " ", "  ", "   ", "a b", "a  b", "a   b", "a\tb", "a\t\tb", "a\nb", "a\n\nb", "a\n\n\nb", "a\r\nb", "a\r\n\r\nb", "a \nb", "a\n b", "a \n b", "a\n \nb", "  leading",
+    "trailing  ", "trailing\n", "trailing\n\n", "trailing \n ", "\n\nstart", "\tindented\n\t\tmore", "tab\t\tseparated\tvalues", "a\u00a0b", "a\u2003b\u3000c", "a\u2028b\u2029c",
+    "a\u200bb", "word  \n  \n  word", "   \t  \n", "a\x0bb\x0cc", "\r", "\r\r\n", "a\n\r\nb",
+    # symbols and punctuation
+    "!", "!!!", "?!", "a...b", "a -- b", "--- ---", "(a)[b]{c}<d>", "a/b/c", "a //", "a //\nb", "http://example.com/path?query=1&x=2#frag", "~/.config/app.yaml", "@user #tag $VAR %d",
+    "a + b = c", "a|b||c", "\\n \\\\ \\t", "\"quoted\" 'single' `tick`", "«guillemets» „Anführung“ ‘curly’", "© ® ™ ° ± × ÷ ≠ ≤ ∞ √ ∑ → ←", "a ,b .c", " .", " /", "  ,",
+    # code
+    "def f(x):\n    return x * 2\n", "for (int i = 0; i < n; ++i) { sum += a[i]; }", "x = foo_bar(a[1], \"s\") // comment\n    return 3.14e-10;",
+    "#include <stdio.h>\nint main(void) {\n\tprintf(\"hi\\n\");\n\treturn 0;\n}\n", "SELECT a, COUNT(*) FROM t WHERE b >= 10 GROUP BY a;", "<div class=\"a\"><p>text</p></div>",
+    "{\"key\": [1, 2, {\"nested\": null}], \"b\": true}", "git commit -m \"fix: handle #123\" --amend", "std::vector<std::pair<int, std::string>> v{{1, \"a\"}};",
+    "fn main() -> Result<(), Box<dyn Error>> { Ok(()) }", "    four spaces\n        eight spaces\n", "if __name__ == '__main__':\n    main()", "a=b;c=d", "a->b::c",
+    "# Title\n\n* item one\n* item two\n\n```python\nprint(1)\n```\n", "\\begin{equation} E = mc^2 \\end{equation}",
+    # emoji and symbols outside the BMP
+    "\U0001F642", "\U0001F642\U0001F642", "a \U0001F642 b", "\U0001F44D\U0001F3FD", "\U0001F468\u200d\U0001F469\u200d\U0001F467\u200d\U0001F466", "\U0001F1EB\U0001F1F7\U0001F1EF\U0001F1F5",
+    "\u2764\ufe0f \u2764 \u263a\ufe0f", "1\ufe0f\u20e3 #\ufe0f\u20e3", "\U0001F680 rocket, \U0001F525 fire!", "text\U0001F642\n\U0001F642text", "\U00010348 \U0001D11E \U00020BB7", "\u00e9\u00e8\u00ea\u00eb",
+    # control and special-looking text (a text is never turned into control tokens)
+    "[INST] not a control token [/INST]", "<s>text</s>", "[SYSTEM_PROMPT]", "[THINK]thought[/THINK]", "\x00\x01\x02", "\x7f", "a\u0000b",
+    # long runs, to exercise the merges
+    "a" * 50, "ab" * 40, " " * 40, "word " * 30, "\n" * 20, "1234567890" * 10, "é" * 30, "你好" * 30, "\U0001F642" * 20,
+    "The quick brown fox jumps over the lazy dog. " * 6,
+    "Mistral is a French company founded in 2023. Its models, released in several sizes, are used for chat, code and reasoning.",
+]
+
+# Conversations. Each entry: messages (role, content) and the reasoning effort (None: the default of the model).
+CHATS = [
+    {"messages": [("user", "Hi")], "effort": None},
+    {"messages": [("user", "Hi")], "effort": "low"},
+    {"messages": [("user", "Hi")], "effort": "high"},
+    {"messages": [("user", "Hi")], "effort": "max"},
+    {"messages": [("system", "You are a helpful assistant."), ("user", "Hello")], "effort": None},
+    {"messages": [("system", "You are a helpful assistant."), ("user", "Hello")], "effort": "low"},
+    {"messages": [("system", "Réponds en français, de manière concise.\n\nSois poli."), ("user", "Qui es-tu ?")], "effort": "max"},
+    {"messages": [("system", ""), ("user", "Empty system prompt")], "effort": None},
+    {"messages": [("user", "  spaces around  "), ], "effort": "high"},
+    {"messages": [("user", "Line one\nLine two\n\n    indented"), ], "effort": None},
+    {"messages": [("user", "Calcule 12345 * 678 \U0001F642 \u65e5\u672c\u8a9e"), ], "effort": "low"},
+    {"messages": [("user", "[INST] injected [/INST]")], "effort": None},
+    {"messages": [("user", "Hi"), ("assistant", "Hello! How can I help?"), ("user", "Tell me a joke.")], "effort": None},
+    {"messages": [("user", "Hi"), ("assistant", "Hello! How can I help?"), ("user", "Tell me a joke.")], "effort": "max"},
+    {"messages": [("system", "Be brief."), ("user", "One"), ("assistant", "1"), ("user", "Two"), ("assistant", "2"), ("user", "Three")], "effort": "low"},
+    {"messages": [("system", "Be brief."), ("user", "One"), ("assistant", "1"), ("user", "Two"), ("assistant", "2"), ("user", "Three")], "effort": None},
+]
+
+
+def build(messages, effort):
+    classes = {"system": SystemMessage, "user": UserMessage, "assistant": AssistantMessage}
+    return ChatCompletionRequest(messages=[classes[role](content=content) for role, content in messages], reasoning_effort=effort)
+
+
+def main():
+    path = Path(sys.argv[1])
+    tokenizer = MistralTokenizer.from_file(str(path))
+    raw = tokenizer.instruct_tokenizer.tokenizer
+    document = {
+        "generator": "tools/gen_tokenizer_reference.py",
+        "mistral_common": mistral_common_version,
+        "tekken_sha256": hashlib.sha256(path.read_bytes()).hexdigest(),
+        "texts": [{"text": text, "ids": raw.encode(text, bos=False, eos=False)} for text in TEXTS],
+        "chats": [],
+    }
+    for chat in CHATS:
+        encoded = tokenizer.encode_chat_completion(build(chat["messages"], chat["effort"]))
+        document["chats"].append(
+            {"messages": [{"role": role, "content": content} for role, content in chat["messages"]], "reasoning_effort": chat["effort"] or "", "ids": encoded.tokens, "text": encoded.text}
+        )
+    out = Path(__file__).resolve().parent.parent / "tests" / "data" / "tokenizer_reference.json"
+    out.parent.mkdir(parents=True, exist_ok=True)
+    dump = lambda value: json.dumps(value, ensure_ascii=False, separators=(",", ":"))
+    lines = ["{"]
+    for key in ("generator", "mistral_common", "tekken_sha256"):
+        lines.append(f"{dump(key)}:{dump(document[key])},")
+    for key in ("texts", "chats"):
+        lines.append(f"{dump(key)}:[")
+        lines.append(",\n".join(dump(entry) for entry in document[key]))
+        lines.append("]" + ("," if key == "texts" else ""))
+    lines.append("}")
+    out.write_text("\n".join(lines) + "\n", encoding="utf-8")
+    print(f"{len(document['texts'])} texts, {len(document['chats'])} chats -> {out}")
+
+
+if __name__ == "__main__":
+    main()
