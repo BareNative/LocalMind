@@ -483,14 +483,31 @@ namespace {
                 for (Matrix* m : {&b.wq, &b.wk, &b.wv, &b.wo, &b.woGate, &b.wDecay, &b.wBeta, &b.indexQuery, &b.indexKey, &b.indexHeadWeights, &b.w1, &b.w2, &b.gate, &b.down, &b.up})
                     upload(*m, budget);
             }
-            // What is left of the budget becomes the expert cache. It starts empty and fills as the router asks:
-            // no waiting at load, and the cache holds what this conversation uses.
+            // What is left of the budget becomes the expert cache. Unless it holds every expert, it starts empty and
+            // fills as the router asks: no waiting at load, and the cache holds what this conversation uses.
             const std::uint64_t expertBytes = g.expertHidden * g.latent + g.expertHidden * g.latent / 16;
             const auto          wanted      = static_cast<std::uint32_t>(std::min<std::uint64_t>(budget / expertBytes, usage.size() * g.experts));
             if (wanted > 0 && g.expertsPerToken <= 16) {
                 device->configureExperts(g.latent, g.expertHidden, g.clampScale, quantize, wanted);
                 slotOf.assign(usage.size(), std::vector<std::int32_t>(g.experts, -1));
                 slotOwner.assign(device->expertSlots(), UINT32_MAX);
+                // When every expert fits there is nothing to choose: copy them all now, rather than have the CPU compute
+                // each one the first time the router asks for it.
+                if (slotOwner.size() >= usage.size() * g.experts) {
+                    std::vector<compute::Device::ExpertUpload> uploads(g.experts);
+                    for (const Block& b : blocks) {
+                        if (b.feedForward != 2) continue;
+                        const auto layer = static_cast<std::size_t>(b.moeIndex);
+                        if (progress) progress(static_cast<double>(layer) / static_cast<double>(usage.size()), "copying the experts to the GPU");
+                        for (std::size_t e = 0; e < g.experts; ++e) {
+                            const std::uint32_t slot = slotsUsed++;
+                            slotOf[layer][e]         = static_cast<std::int32_t>(slot);
+                            slotOwner[slot]          = static_cast<std::uint32_t>(layer * g.experts + e);
+                            uploads[e]               = {slot, b.experts[e].w1, b.experts[e].s1, b.experts[e].w2, b.experts[e].s2};
+                        }
+                        device->storeExperts(uploads);
+                    }
+                }
             }
         }
 

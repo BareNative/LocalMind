@@ -111,7 +111,8 @@ mémoire, le cache disque du système tenant lieu de niveau RAM. C'est la réfé
   seule soumission (six pour un mixer GDP), entrées et sorties dans des tampons que le GPU projette, sans commande
   de copie ;
 - le reste de la VRAM devient le **cache d'experts**, dimensionné en octets. Il démarre vide et se remplit à la
-  demande : aucun temps de chargement, et il contient ce que la conversation utilise. Les experts présents sont
+  demande : aucun temps de chargement, et il contient ce que la conversation utilise. S'il peut contenir tous les
+  experts, ils y sont copiés au chargement et le CPU n'en calcule plus aucun. Les experts présents sont
   évalués sur le GPU (deux produits MXFP4, activation et arrondi FP8 en trois étapes d'une même soumission) pendant
   que le CPU calcule sur place ceux qui manquent ;
 - un expert manquant prend un emplacement libre, sinon celui d'un expert moins sollicité (le moins utilisé parmi
