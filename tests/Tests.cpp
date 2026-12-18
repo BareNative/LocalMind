@@ -261,7 +261,7 @@ int main() {
     // The GPU product against the CPU one, on every adapter that is not a software rasteriser. With LOCALMIND_TEST_SOFTWARE_GPU=1 (the
     // lavapipe job of the CI) the software rasterisers are tested too, and a missing or unusable one is a failure, not a skip.
     const bool softwareGpu = std::getenv("LOCALMIND_TEST_SOFTWARE_GPU") != nullptr;
-    int        gpusTested  = 0;
+    int        softwareTested = 0;   // the software rasterisers that went through the tests
     if (lm::compute::available()) {
         for (const auto& gpu : lm::hw::enumerateVulkan()) {
             if (gpu.kind == lm::hw::GpuKind::software && !softwareGpu) continue;
@@ -319,7 +319,7 @@ int main() {
                 }
                 check(scale > 0 && worstExpert / scale < 2e-2, "GPU experts match the CPU");
                 std::printf("GPU experts: largest difference %.2e for outputs up to %.2e\n", worstExpert, scale);
-                ++gpusTested;
+                if (gpu.kind == lm::hw::GpuKind::software) ++softwareTested;
             }
             catch (const std::exception& e) {
                 if (softwareGpu) check(false, "the GPU tests ran on the software rasteriser");
@@ -327,7 +327,7 @@ int main() {
             }
         }
     }
-    if (softwareGpu) check(gpusTested > 0, "a Vulkan adapter was tested (LOCALMIND_TEST_SOFTWARE_GPU is set)");
+    if (softwareGpu) check(softwareTested > 0, "a software rasteriser was tested (LOCALMIND_TEST_SOFTWARE_GPU is set)");
     {   // OpenAI chat completions requests
         using lm::openai::Error;
         const auto refused = [](const char* body) {
