@@ -91,6 +91,13 @@ CHATS = [
     {"messages": [("user", "Weather and time in Paris?"),
                   {"role": "assistant", "content": None, "tool_calls": [{"id": "aaaaaaaaa", "name": "get_weather", "arguments": '{"city": "Paris"}'}, {"id": "bbbbbbbbb", "name": "get_time", "arguments": "{}"}]},
                   {"role": "tool", "content": "sunny", "tool_call_id": "aaaaaaaaa"}, {"role": "tool", "content": "14:00", "tool_call_id": "bbbbbbbbb"}], "effort": None, "tools": [WEATHER, CLOCK]},
+    {"messages": [("user", "Weather and time in Paris?"),
+                  {"role": "assistant", "content": None, "tool_calls": [{"id": "aaaaaaaaa", "name": "get_weather", "arguments": '{"city": "Paris"}'}, {"id": "bbbbbbbbb", "name": "get_time", "arguments": "{}"}]},
+                  {"role": "tool", "content": "14:00", "tool_call_id": "bbbbbbbbb"}, {"role": "tool", "content": "sunny", "tool_call_id": "aaaaaaaaa"}], "effort": None, "tools": [WEATHER, CLOCK]},
+    {"messages": [("user", "Three things?"),
+                  {"role": "assistant", "content": "On it.", "tool_calls": [{"id": "ccccccccc", "name": "ping", "arguments": "{}"}, {"id": "ddddddddd", "name": "get_time", "arguments": "{}"}, {"id": "eeeeeeeee", "name": "get_weather", "arguments": '{"city": "Oslo"}'}]},
+                  {"role": "tool", "content": "rd", "tool_call_id": "ddddddddd"}, {"role": "tool", "content": "re", "tool_call_id": "eeeeeeeee"}, {"role": "tool", "content": "rc", "tool_call_id": "ccccccccc"},
+                  ("assistant", "Done."), ("user", "Thanks")], "effort": "low", "tools": [WEATHER, CLOCK, BARE]},
     {"messages": [("system", "S"), ("user", "Weather in Paris?"), {"role": "assistant", "content": None, "tool_calls": [{"id": "abc123xyz", "name": "get_weather", "arguments": '{"city": "Zürich ☃"}'}]},
                   {"role": "tool", "content": "Schnee \u2603\nline two", "tool_call_id": "abc123xyz"}, ("assistant", "Snow."), ("user", "Thanks")], "effort": "max", "tools": [WEATHER]},
 ]

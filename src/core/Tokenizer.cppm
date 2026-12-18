@@ -353,7 +353,27 @@ std::vector<std::int32_t> Tokenizer::encodeChat(const std::vector<ChatMessage>& 
     };
     const bool settings = control("[MODEL_SETTINGS]") >= 0 && !defaultEffort.empty();   // v15 and later
     bool       firstUser = true;
-    for (const auto& message : messages) {
+    // The results of parallel calls are written in the order of the calls, whichever order they came back in (as mistral-common
+    // does): the format does not carry the id of the call a result answers.
+    std::vector<const ChatMessage*> ordered;
+    for (std::size_t i = 0; i < messages.size(); ++i) {
+        ordered.push_back(&messages[i]);
+        if (messages[i].role != "assistant" || messages[i].toolCalls.empty()) continue;
+        std::size_t end = i + 1;
+        while (end < messages.size() && messages[end].role == "tool") ++end;
+        std::vector<const ChatMessage*> results;
+        for (std::size_t r = i + 1; r < end; ++r) results.push_back(&messages[r]);
+        const auto position = [&](const ChatMessage* result) {
+            for (std::size_t c = 0; c < messages[i].toolCalls.size(); ++c)
+                if (messages[i].toolCalls[c].id == result->toolCallId) return c;
+            return messages[i].toolCalls.size();   // not a call of this message: after the others
+        };
+        std::stable_sort(results.begin(), results.end(), [&](const ChatMessage* l, const ChatMessage* r) { return position(l) < position(r); });
+        ordered.insert(ordered.end(), results.begin(), results.end());
+        i = end - 1;
+    }
+    for (const auto* current : ordered) {
+        const auto& message = *current;
         if (message.role == "system") {
             ids.push_back(need("[SYSTEM_PROMPT]"));
             append(message.content);

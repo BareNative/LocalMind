@@ -2,6 +2,7 @@
 // the JSON of a completion or of a stream of chunks. No network here (the HTTP side is in Api.cpp and Main.cpp), so that
 // every rule can be tested with a scripted model.
 module;
+#include <algorithm>
 #include <chrono>
 #include <cstdint>
 #include <random>
@@ -128,6 +129,7 @@ ChatRequest parseChatRequest(const Json& body) {
     ChatRequest request;
     request.model = body["model"].asString();
     if (!body["messages"].isArray() || body["messages"].items().empty()) throw Error(400, "invalid_request_error", "messages must be a non-empty list", "messages");
+    std::vector<std::string> awaited;   // the calls of the last assistant message that have no result yet
     for (const auto& m : body["messages"].items()) {
         auto role = m["role"].asString();
         if (role == "developer") role = "system";
@@ -145,6 +147,14 @@ ChatRequest parseChatRequest(const Json& body) {
         if (role == "tool") {
             message.toolCallId = m["tool_call_id"].asString();
             if (message.toolCallId.empty()) throw Error(400, "invalid_request_error", "a tool message needs the tool_call_id of the call it answers", "messages");
+            // It answers one of the calls of the assistant message before it (or before the other results), once.
+            if (std::find(awaited.begin(), awaited.end(), message.toolCallId) == awaited.end())
+                throw Error(400, "invalid_request_error", "the tool message answers '" + message.toolCallId + "', which is not a call waiting for its result", "messages");
+            awaited.erase(std::find(awaited.begin(), awaited.end(), message.toolCallId));
+        }
+        else {
+            awaited.clear();
+            for (const auto& call : message.toolCalls) awaited.push_back(call.id);
         }
         request.messages.push_back(std::move(message));
     }
@@ -253,9 +263,11 @@ std::vector<Json> Assembler::feed(const engine::TokenEvent& event, const Tokeniz
 
 std::vector<Json> Assembler::finish() {
     std::vector<Json> deltas;
-    if (part == Part::name && !toolCalls.empty()) {   // the name came, the arguments did not
+    // The name came and the arguments did not, or [ARGS] came and nothing after it: the arguments are an empty object, the same
+    // whole or streamed.
+    if (part != Part::text && !toolCalls.empty() && toolCalls.back().arguments.empty()) {
+        if (part == Part::name) deltas.push_back(announce(toolCalls.size() - 1));
         toolCalls.back().arguments = "{}";
-        deltas.push_back(announce(toolCalls.size() - 1));
         Json entry = Json::object();
         entry.set("index", toolCalls.size() - 1).set("function", Json::object().set("arguments", "{}"));
         deltas.push_back(Json::object().set("tool_calls", Json::array().push(std::move(entry))));

@@ -336,6 +336,13 @@ int main() {
                       refused(R"({"messages":[{"role":"user","content":"x"}],"tools":[{"type":"function","function":{}}]})") == 400 &&
                       refused(R"({"messages":[{"role":"tool","content":"x"}]})") == 400,
                   "a forced tool choice, a nameless function and a tool message without its call are refused");
+            const char* calls = R"({"role":"assistant","content":null,"tool_calls":[{"id":"a1","function":{"name":"f","arguments":"{}"}},{"id":"b2","function":{"name":"g","arguments":"{}"}}]})";
+            check(refused((std::string(R"({"messages":[{"role":"user","content":"x"},)") + calls + R"(,{"role":"tool","tool_call_id":"b2","content":"r"},{"role":"tool","tool_call_id":"a1","content":"r"}]})").c_str()) == 0,
+                  "results of parallel calls may come back in any order");
+            check(refused((std::string(R"({"messages":[{"role":"user","content":"x"},)") + calls + R"(,{"role":"tool","tool_call_id":"zz","content":"r"}]})").c_str()) == 400 &&
+                      refused((std::string(R"({"messages":[{"role":"user","content":"x"},)") + calls + R"(,{"role":"tool","tool_call_id":"a1","content":"r"},{"role":"tool","tool_call_id":"a1","content":"r"}]})").c_str()) == 400 &&
+                      refused(R"({"messages":[{"role":"user","content":"x"},{"role":"tool","tool_call_id":"a1","content":"r"}]})") == 400,
+                  "a result for a call that is not waiting for one is refused");
         }
     }
     {   // FP8 attention cache: every code round trips, and a stored row reads back as fakeQuantFp8 makes it
@@ -489,6 +496,21 @@ int main() {
                                          return true;
                                      });
                 check(answering.content() == "The function said: sunny" && answering.calls().empty(), "the model answers from the result of the function");
+                // A call that stops after [ARGS], or before it, is completed with an empty object, whole and streamed alike.
+                for (const bool withArgs : {false, true}) {
+                    lm::openai::Assembler cutShort;
+                    std::string           streamed;
+                    const auto            feedControl = [&](const char* name) {
+                        for (const auto& delta : cutShort.feed({mock->tokenizer().control(name), {}, false}, mock->tokenizer()))
+                            for (const auto& call : delta["tool_calls"].items()) streamed += call["function"]["arguments"].asString();
+                    };
+                    feedControl("[TOOL_CALLS]");
+                    for (const auto& delta : cutShort.feed({mock->tokenizer().encode("f")[0], "f", false}, mock->tokenizer())) (void)delta;
+                    if (withArgs) feedControl("[ARGS]");
+                    for (const auto& delta : cutShort.finish())
+                        for (const auto& call : delta["tool_calls"].items()) streamed += call["function"]["arguments"].asString();
+                    check(cutShort.calls().size() == 1 && cutShort.calls()[0].arguments == "{}" && streamed == "{}", "an interrupted call has {} arguments, whole and streamed");
+                }
             }
             check(lm::openai::serverSentEvent(Json::object().set("a", 1)) == "data: {\"a\":1}\n\n", "server-sent event framing");
         }
