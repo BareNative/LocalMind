@@ -548,12 +548,14 @@ namespace {
         MatrixId place(std::initializer_list<Part> parts, std::size_t rows, std::size_t columns, bool fp8) {
             VkDeviceSize bytes = 0;
             for (const auto& part : parts) bytes += part.bytes;
-            if (bytes > maxRange) throw std::runtime_error("matrix larger than the device accepts in one buffer");
+            // The shaders read 32-bit words: a matrix that fills its own arena must not end in the middle of one.
+            const VkDeviceSize words = (bytes + 3) / 4 * 4;
+            if (words > maxRange) throw std::runtime_error("matrix larger than the device accepts in one buffer");
             // Matrices are packed in arenas of device memory: few allocations, one descriptor set each.
             if (arenas.empty() || arenas.back().used + bytes > arenas.back().size) {
                 if (arenas.size() >= maxArenas) throw std::runtime_error("too many device memory arenas");
                 Arena arena;
-                arena.size   = std::max<VkDeviceSize>(bytes, arenaBytes);
+                arena.size   = std::max<VkDeviceSize>(words, arenaBytes);
                 arena.buffer = makeBuffer(arena.size, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT,
                                           VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT);
                 VkDescriptorSetAllocateInfo setInfo{};
