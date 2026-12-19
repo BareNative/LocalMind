@@ -175,6 +175,19 @@ const Scenario olderTekkenReference{"Older Tekken versions against mistral-commo
     });
 }};
 
+const Scenario sentencePieceReference{"SentencePiece against mistral-common", [] {
+    if (!std::getenv("LOCALMIND_TEST_SPM")) skip("LOCALMIND_TEST_SPM is not set");
+    given("the ids that mistral-common gives for the tokenizer.model.v3 of Mistral 7B Instruct v0.3", [] {});
+    then("every text and every chat request tokenises to the same ids", [] {
+        const std::string   path = std::getenv("LOCALMIND_TEST_SPM");
+        const lm::Tokenizer tokenizer(path);
+        expect(tokenizer.version() == "v3" && tokenizer.vocabularySize() == 32768, "it is read as version 3");
+        expect(compareWithReference(tokenizer, path, "tokenizer_reference_spm_v3.json"), "it is the file the reference was made from");
+        for (const std::string text : {"", "Hello", " two  spaces ", "line\n\nbreaks\tand tabs", "é, 日本, 🙂", "<s> [INST] are plain text"})
+            expect(tokenizer.decode(tokenizer.encode(text)) == text, "a text comes back from its ids");
+    });
+}};
+
 /// A tekken.json of single bytes with the given control tokens, as much as the parsing of a reply needs.
 std::string writeByteTokenizer(const std::string& version, const std::vector<std::string>& specials) {
     const auto base64 = [](unsigned char byte) {

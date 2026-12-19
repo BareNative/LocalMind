@@ -6,7 +6,7 @@
 # LocalMind — tools
 # Role: Reference token ids of the Tekken tokenizer, produced by mistral-common.
 # Thread: single process | Alloc: heap
-# LLM: Writes tests/data/tokenizer_reference.json (v15) or tokenizer_reference_<version>.json; rerun it when a tekken.json or mistral-common changes
+# LLM: Writes tests/data/tokenizer_reference.json (v15), tokenizer_reference_<version>.json or tokenizer_reference_spm_v3.json; rerun it when a tokeniser file or mistral-common changes
 """Reference token ids of the Tekken tokenizer, produced by mistral-common (tests/data/tokenizer_reference.json).
 
     pip install mistral-common
@@ -14,7 +14,8 @@
 
 A tekken.json of version v3, v7, v11 or v13 gives tests/data/tokenizer_reference_<version>.json, with the conversations
 of OLDER_CHATS: those versions have no reasoning effort and write tools, calls and results their own way. The files the
-references were made from are those the CI downloads (.github/workflows/ci.yml).
+references were made from are those the CI downloads (.github/workflows/ci.yml). A SentencePiece model of version v3
+(tokenizer.model.v3 of Mistral 7B Instruct v0.3) gives tests/data/tokenizer_reference_spm_v3.json.
 
 The unit tests (LOCALMIND_TEST_TEKKEN) compare the C++ tokenizer with these ids, text by text and request by request. The
 file records the SHA-256 of the tekken.json it was made from and the version of mistral-common.
@@ -194,7 +195,8 @@ def main():
                     entry["tool_call_id"] = message["tool_call_id"]
             messages.append(entry)
         document["chats"].append({"messages": messages, "reasoning_effort": chat["effort"] or "", "tools": tools, "ids": encoded.tokens, "text": encoded.text})
-    name = "tokenizer_reference.json" if version == "v15" else f"tokenizer_reference_{version}.json"
+    kind = version if path.suffix == ".json" else f"spm_{version}"
+    name = "tokenizer_reference.json" if kind == "v15" else f"tokenizer_reference_{kind}.json"
     out = Path(__file__).resolve().parent.parent / "tests" / "data" / name
     out.parent.mkdir(parents=True, exist_ok=True)
     dump = lambda value: json.dumps(value, ensure_ascii=False, separators=(",", ":"))

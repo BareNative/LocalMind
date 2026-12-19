@@ -143,6 +143,25 @@ jobs:
           fetch v13 mistralai/Magistral-Small-2509 a31cc96ab10cf19bc42c628fedf1e359e0853c49 05e051a32ae9d6333459da0083d36507116334fc85378321cfb32dfff7187531
           echo "LOCALMIND_TEST_TEKKEN_DIR=$GITHUB_WORKSPACE/tekken-older" >> "$GITHUB_ENV"
 
+      # The SentencePiece tokeniser of Mistral 7B Instruct v0.3, for tests/data/tokenizer_reference_spm_v3.json.
+      - name: Cache tokenizer.model.v3
+        uses: actions/cache@v4
+        with:
+          path: spm-cache
+          key: spm-v3-37f00374dea48658
+
+      - name: Fetch tokenizer.model.v3
+        shell: bash
+        run: |
+          mkdir -p spm-cache
+          if [ ! -f spm-cache/tokenizer.model.v3 ]; then
+            curl -fsSL --retry 5 -o spm-cache/tokenizer.model.v3 "https://huggingface.co/mistralai/Mistral-7B-Instruct-v0.3/resolve/c170c708c41dac9275d15a8fff4eca08d52bab71/tokenizer.model.v3"
+          fi
+          actual="$(cmake -E sha256sum spm-cache/tokenizer.model.v3 | cut -d' ' -f1)"
+          expected=37f00374dea48658ee8f5d0f21895b9bc55cb0103939607c8185bfd1c6ca1f89
+          if [ "$actual" != "$expected" ]; then echo "tokenizer.model.v3 has the digest $actual, not $expected"; exit 1; fi
+          echo "LOCALMIND_TEST_SPM=$GITHUB_WORKSPACE/spm-cache/tokenizer.model.v3" >> "$GITHUB_ENV"
+
       - name: Test
         shell: bash
         run: ctest --test-dir build --output-on-failure -C Release

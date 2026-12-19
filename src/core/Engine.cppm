@@ -223,6 +223,7 @@ private:
     const std::function<bool(const TokenEvent&)>& onToken;
     std::int32_t                                  thinkBegin, thinkEnd;
     bool                                          reasoning = false;
+    bool                                          wrote     = false;   // some text has been handed over
     double                                        start;
 };
 

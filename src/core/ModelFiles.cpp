@@ -80,9 +80,9 @@ namespace {
             a.supportNote = "le moteur dense lit des poids safetensors : placement et téléchargement disponibles";
             return;
         }
-        const bool tekken = std::any_of(files.begin(), files.end(), [](const File& f) { return f.name == "tekken.json"; });
-        if (!tekken) {
-            a.supportNote = "seuls les tokenizers Tekken sont lus : placement et téléchargement disponibles";
+        const bool tokenizer = std::any_of(files.begin(), files.end(), [](const File& f) { return f.name == "tekken.json" || f.name == "tokenizer.model.v3"; });
+        if (!tokenizer) {
+            a.supportNote = "aucun tokenizer lu (tekken.json ou tokenizer.model.v3) : placement et téléchargement disponibles";
             return;
         }
         a.engineSupported = true;
