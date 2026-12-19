@@ -17,7 +17,7 @@ C++23 (modules), [WebFront](https://github.com/ambroise-leclerc/WebFront) pour l
 
 | Partie | État |
 | --- | --- |
-| Inventaire matériel, télémétrie, sondes de débit (RAM, PCIe, SSD) | fonctionne sous Linux ; Windows et macOS écrits, pas encore compilés |
+| Inventaire matériel, télémétrie, sondes de débit (RAM, PCIe, SSD) | fonctionne sous Linux, Windows et macOS |
 | Hugging Face : recherche, lecture d'un dépôt sans le télécharger, téléchargements reprenables | fonctionne |
 | Planificateur de placement VRAM / RAM / SSD | fonctionne ; vitesses estimées à partir des débits |
 | Tokenizer Tekken (v15) et format de conversation | fonctionne ; comparé jeton à jeton à `mistral-common` (tests/data, `tools/gen_tokenizer_reference.py`) |
