@@ -8,7 +8,9 @@
 // LLM: The weights are random: a scenario compares paths of the engine with each other, never an answer with an expected text
 
 // Every standard header TinyModel.hpp uses comes before the first import (GCC rejects them after it).
+#include <algorithm>
 #include <bit>
+#include <cmath>
 #include <cstddef>
 #include <cstdint>
 #include <cstdio>
@@ -180,6 +182,100 @@ const Scenario tinyRollBack{"Tokens read together can be taken back", [] {
                 refused = true;
             }
             expect(refused, "there is nothing to take back after a token read alone");
+        });
+    });
+}};
+
+const Scenario acceptanceRule{"The acceptance rule keeps the distribution of the trunk", [] {
+    given("logits of the trunk and of a drafter that disagree, filtered as a request asks", [&] {
+        then("a token drawn from the drafter and judged by the rule is distributed as one drawn from the trunk", [&] {
+            const std::vector<float> trunkLogits{2.0F, 1.0F, 0.5F, 0.0F, -1.0F, -6.0F}, draftLogits{0.0F, 2.0F, -1.0F, 1.5F, 0.5F, 1.0F};
+            for (const float temperature : {1.0F, 0.6F}) {
+                lm::engine::SamplingOptions options;
+                options.temperature = temperature;
+                options.topP        = 0.98F;
+                options.minP        = 0.01F;
+                const auto          target = lm::engine::distribution(trunkLogits, options), proposal = lm::engine::distribution(draftLogits, options);
+                std::mt19937_64     random(7);
+                std::vector<double> seen(trunkLogits.size(), 0);
+                constexpr int       draws    = 200000;
+                int                 accepted = 0;
+                bool                kept     = true;
+                for (int i = 0; i < draws; ++i) {
+                    const auto drafted = lm::engine::draw(proposal, random);
+                    const auto verdict = lm::engine::speculate(drafted, proposal, target, random);
+                    kept = kept && (!verdict.accepted || verdict.token == drafted);
+                    accepted += verdict.accepted ? 1 : 0;
+                    seen[static_cast<std::size_t>(verdict.token)] += 1.0 / draws;
+                }
+                double worst = 0;
+                for (std::size_t t = 0; t < seen.size(); ++t) worst = std::max(worst, std::fabs(seen[t] - target.probability(static_cast<std::int32_t>(t))));
+                expect(kept, "an accepted token is the drafted one");
+                expect(worst < 0.006, "the frequencies are those of the trunk");
+                expect(accepted > 0 && accepted < draws, "some proposals are accepted and some refused");
+            }
+            lm::engine::SamplingOptions greedy;
+            greedy.temperature = 0;
+            std::mt19937_64 random(7), untouched(7);
+            const auto      target = lm::engine::distribution(trunkLogits, greedy);
+            const auto      right = lm::engine::speculate(0, lm::engine::distribution(trunkLogits, greedy), target, random);
+            const auto      wrong = lm::engine::speculate(1, lm::engine::distribution(draftLogits, greedy), target, random);
+            expect(right.accepted && right.token == 0 && !wrong.accepted && wrong.token == 0, "greedy: accepted on an exact match, otherwise the choice of the trunk");
+            expect(random() == untouched(), "a greedy verdict draws no random number");
+        });
+    });
+}};
+
+const Scenario tinySpeculation{"Greedy generation is the same with and without multi-token prediction", [] {
+    given("a synthetic checkpoint with its drafter", [&] {
+        then("whatever share of the proposals is accepted, the tokens are those of the trunk alone", [&] {
+            const tiny::Checkpoint  checkpoint;
+            lm::engine::LoadOptions load;
+            load.drafter       = true;
+            const auto plain   = lm::engine::load(checkpoint.info());
+            const auto engine  = lm::engine::load(checkpoint.info(), load);
+            const std::string question = "When is the library open?";
+            const auto        reference = ask(*plain, question, 24);
+            expect(reference.ids.size() == 24 && reference.stats.draftedTokens == 0, "without a drafter nothing is proposed");
+
+            engine->reset();
+            const auto drafted = ask(*engine, question, 24);
+            expect(drafted.ids == reference.ids && drafted.stats.draftedTokens > 0, "with the drafter of the checkpoint");
+
+            // Proposals taken from the reference: all right, then right up to a depth that changes from one pass to the next.
+            const auto promptTokens = static_cast<std::size_t>(reference.stats.promptTokens);
+            // A token the trunk does not choose here: what it does choose depends on the last bits of the platform's libm.
+            std::int32_t wrong = 16;
+            while (std::find(reference.ids.begin(), reference.ids.end(), wrong) != reference.ids.end()) ++wrong;
+            for (const std::size_t pattern : {3U, 0U, 1U, 2U, 7U}) {
+                lm::engine::SamplingOptions options;
+                options.temperature = 0;
+                std::size_t passes  = 0;
+                options.reviseDraft = [&](std::vector<std::int32_t>& proposals) {
+                    // The next token to choose follows the one the trunk is about to read.
+                    const std::size_t next  = engine->position() - promptTokens + 2;
+                    const std::size_t right = pattern == 7 ? passes++ % 4 : pattern;
+                    for (std::size_t i = 0; i < proposals.size(); ++i)
+                        proposals[i] = i < right && next - 1 + i < reference.ids.size() ? reference.ids[next - 1 + i] : wrong;
+                };
+                engine->reset();
+                const auto judged = ask(*engine, question, 24, options);
+                expect(judged.ids == reference.ids, "the tokens of the trunk alone");
+                if (pattern == 3) expect(judged.stats.acceptedTokens > 12, "right proposals are accepted");
+                if (pattern == 0) expect(judged.stats.acceptedTokens == 0, "wrong proposals are refused");
+                if (pattern != 0) expect(judged.stats.acceptedTokens > 0 && judged.stats.acceptedTokens <= judged.stats.draftedTokens, "drafted and accepted tokens are counted");
+
+                // The state after the turn serves the next one as a full reading does.
+                const auto follow = ask(*engine, "How long may I keep a book?", 8);
+                plain->reset();
+                expect(follow.ids == ask(*plain, "How long may I keep a book?", 8).ids, "the next turn after a speculative one");
+            }
+            for (std::uint32_t tokens = 1; tokens <= 6; ++tokens) {
+                engine->reset();
+                const auto limited = ask(*engine, question, tokens);
+                expect(limited.ids.size() == tokens && std::equal(limited.ids.begin(), limited.ids.end(), reference.ids.begin()) && limited.stats.generatedTokens == tokens,
+                       "a limit on the length falls where it falls without the drafter");
+            }
         });
     });
 }};

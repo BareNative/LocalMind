@@ -5,7 +5,7 @@
 // LocalMind — core
 // Role: Inference engine interface: one Engine holds one loaded model and one conversation state.
 // Thread: single (one generation at a time; Api.cpp serialises) | Alloc: heap
-// LLM: Implementations: EngineNemoChonk.cpp (reference) and EngineMock.cpp (scripted)
+// LLM: Implementations: EngineNemoChonk.cpp (reference) and EngineMock.cpp (scripted); Sampling.cpp holds the choice of tokens
 
 module;
 #include <algorithm>
@@ -13,9 +13,11 @@ module;
 #include <cstdint>
 #include <functional>
 #include <memory>
+#include <random>
 #include <span>
 #include <stdexcept>
 #include <string>
+#include <utility>
 #include <vector>
 export module lm.engine;
 import lm.json;
@@ -47,6 +49,11 @@ struct SamplingOptions {
     /// Polled before every token, those of the prompt included: true ends the generation with the stop reason `cancelled`.
     std::function<bool()> cancelled;
     Json          tools;                  // the functions the model may call, in the form Tokenizer::encodeChat takes; null: none
+    /// With a drafter: how many tokens it proposes before each pass of the trunk (at most its depth; 0: none). The generation
+    /// is distributed as without it, and with temperature 0 is the same, only faster or slower.
+    std::uint32_t draftTokens = 3;
+    /// For tests, with temperature 0: may replace what the drafter proposed before the trunk judges it.
+    std::function<void(std::vector<std::int32_t>&)> reviseDraft;
 };
 
 /// Time and traffic of the last generation: what the interface shows while tokens stream.
@@ -66,6 +73,9 @@ struct Stats {
     // Sparse attention: bytes of the attention cache (FP8 keys, values and indexer keys), selections made by the indexer
     // (only when the context is longer than dsa.topk), and those that were not topK distinct cached positions.
     std::uint64_t attentionCacheBytes = 0, indexerRuns = 0, selectionFaults = 0;
+    // Multi-token prediction: tokens the drafter proposed to the trunk, those the trunk accepted, and the time the drafter took.
+    std::uint64_t draftedTokens = 0, acceptedTokens = 0;
+    double        draftSeconds = 0;
     std::string   stopReason;               // eos, length, cancelled
 };
 
@@ -74,6 +84,26 @@ struct TokenEvent {
     std::string  text;        // bytes of the token (may end in the middle of a UTF-8 character)
     bool         reasoning = false;   // inside [THINK] ... [/THINK]
 };
+
+/// What a token is drawn from: the candidates the sampling options leave, most likely first, with weights of sum `total`.
+struct Distribution {
+    std::vector<std::pair<float, std::int32_t>> candidates;
+    double                                      total  = 0;
+    bool                                        greedy = false;   // one candidate, taken without drawing
+    double                                      probability(std::int32_t token) const;
+};
+
+Distribution distribution(const std::vector<float>& logits, const SamplingOptions& options);
+std::int32_t draw(const Distribution& from, std::mt19937_64& random);
+
+/// The verdict of the trunk on one drafted token (docs/spec, F.6). Accepted: `token` is the drafted one. Refused: `token`
+/// takes its place, and what was drafted after it is dropped.
+struct Speculation {
+    bool         accepted = false;
+    std::int32_t token    = 0;
+};
+/// `drafted` was drawn from `draft`; the result is distributed as `target`, whatever `draft` is.
+Speculation speculate(std::int32_t drafted, const Distribution& draft, const Distribution& target, std::mt19937_64& random);
 
 /// Where to resume a conversation: how many tokens of `prompt` need not be fed again. The state follows `fed`, the
 /// tokens it has seen; the recurrent memories cannot step back, except to `checkpoint`, a saved position of `fed`

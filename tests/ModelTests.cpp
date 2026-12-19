@@ -231,4 +231,48 @@ const Scenario verificationPass{"Several tokens in one pass of the real model, a
     });
 }};
 
+// Multi-token prediction on the real model (same variables): the greedy generation with and without the drafter.
+const Scenario speculativeGeneration{"Greedy generation of the real model with multi-token prediction", [] {
+    const char* repository = std::getenv("LOCALMIND_TEST_MODEL");
+    if (!repository) skip("LOCALMIND_TEST_MODEL is not set");
+    given("Mistral 5 Nano on this machine with its drafter", [&] {
+        then("the tokens are the same with and without multi-token prediction", [&] {
+            const char*          gpu    = std::getenv("LOCALMIND_TEST_GPU");
+            const char*          count  = std::getenv("LOCALMIND_TEST_DRAFT_TOKENS");
+            const auto           wanted = static_cast<std::uint32_t>(count ? std::atoi(count) : 80);
+            lm::hub::Hub         hub(lm::util::env("LOCALMIND_MODELS"));
+            lm::model::ModelInfo info;
+            expect(hub.findLocal(repository, info), "the model of the speculative run is on this machine");
+            if (!info.complete) return;
+            lm::engine::LoadOptions load;
+            load.gpu          = gpu ? std::atoi(gpu) : -1;
+            load.drafter      = true;
+            const auto engine = lm::engine::load(info, load);
+            const auto run    = [&](const std::string& question, std::uint32_t draftTokens) {
+                lm::engine::SamplingOptions options;
+                options.temperature     = 0;
+                options.maxTokens       = wanted;
+                options.reasoningEffort = "low";
+                options.draftTokens     = draftTokens;
+                std::vector<std::int32_t> ids;
+                engine->reset();
+                const auto stats = engine->generate({{"user", question}}, options, [&](const lm::engine::TokenEvent& event) {
+                    ids.push_back(event.id);
+                    return true;
+                });
+                return std::make_pair(stats, ids);
+            };
+            for (const char* question : {"Explain in a short paragraph why the sky is blue.", "Write a C++ function that returns the factorial of a number, then explain it."}) {
+                run(question, 0);   // the first reading of the experts it uses fetches them from the file
+                const auto alone = run(question, 0), with = run(question, 3);
+                std::printf("speculation: %u tokens, %.2f tokens/s alone, %.2f with the drafter (%llu of %llu proposals accepted, %.1f s of drafting)\n", with.first.generatedTokens,
+                            alone.first.generatedTokens / alone.first.generationSeconds, with.first.generatedTokens / with.first.generationSeconds,
+                            static_cast<unsigned long long>(with.first.acceptedTokens), static_cast<unsigned long long>(with.first.draftedTokens), with.first.draftSeconds);
+                expect(with.second == alone.second && !with.second.empty(), "the same tokens with and without multi-token prediction");
+                expect(with.first.acceptedTokens > 0, "some proposals are accepted");
+            }
+        });
+    });
+}};
+
 }   // namespace
