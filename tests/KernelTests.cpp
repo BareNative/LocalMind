@@ -14,6 +14,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <limits>
 #include <random>
 #include <string>
 #include <vector>
@@ -92,14 +93,15 @@ const Scenario numberFormats{"Number formats and products", [] {
     });
 }};
 
-// The integer products against their definition written out in plain C++: whatever instructions the build uses, the result
-// is that one, bit for bit.
+// The integer products against their definition written out in plain C++: every path the processor can run gives that
+// result, bit for bit.
 const Scenario integerProducts{"W4A8 integer products", [] {
     given("activations of very different magnitudes and MXFP4 matrices", [&] {
         then("the int8 activations and the products are those of their definition, together as one by one, and close to the float ones", [&] {
             using namespace lm::kernels;
             std::mt19937                    random(13);
             std::normal_distribution<float> normal(0.0F, 1.0F);
+            // Five groups: the 512-bit path takes them two by two, then the last on its own. Nineteen: fours, then ones.
             const std::size_t rows = 37, columns = 160, count = 19, groups = columns / 32;
             std::vector<std::uint8_t> codes(rows * columns / 2), scales(rows * groups);
             for (auto& c : codes) c = static_cast<std::uint8_t>(random());
@@ -111,54 +113,66 @@ const Scenario integerProducts{"W4A8 integer products", [] {
             x[64] = 127.0F, x[65] = 0.5F, x[66] = 1.5F, x[67] = -2.5F;   // with a scale of 1: ties, to even
             for (std::size_t i = 68; i < 96; ++i) x[i] = 0.0F;
 
-            std::vector<std::int8_t> values(x.size());
-            std::vector<float>       xScales(count * groups);
-            for (std::size_t t = 0; t < count; ++t) quantizeInt8(x.data() + t * columns, columns, values.data() + t * columns, xScales.data() + t * groups);
-            bool quantised = true;
-            for (std::size_t g = 0; g < count * groups; ++g) {
-                float amax = 0;
-                for (std::size_t i = g * 32; i < g * 32 + 32; ++i) amax = std::max(amax, std::fabs(x[i]));
-                const float divisor = std::max(amax, 127e-12F);
-                quantised           = quantised && xScales[g] == divisor / 127.0F;
-                for (std::size_t i = g * 32; i < g * 32 + 32; ++i)
-                    quantised = quantised && values[i] == static_cast<int>(std::nearbyint(std::clamp(x[i] * 127.0F / divisor, -127.0F, 127.0F)));
-            }
-            expect(quantised, "one scale per 32 values, rounded to the nearest int8");
-            expect(values[64] == 127 && values[65] == 0 && values[66] == 2 && values[67] == -2, "ties go to the even value, the largest to 127");
+            x[96] = std::numeric_limits<float>::quiet_NaN();   // never produced by the model; every path must still agree on it
 
-            std::vector<float> together(count * rows), alone(rows), inFloats(rows);
-            matmulW4A8(codes.data(), scales.data(), rows, columns, values.data(), xScales.data(), count, together.data());
-            static const int doubled[8] = {0, 1, 2, 3, 4, 6, 8, 12};
-            bool defined = true, identical = true;
-            double worst = 0, largest = 0;
-            for (std::size_t t = 0; t < count; ++t) {
-                matvecW4A8(codes.data(), scales.data(), rows, columns, values.data() + t * columns, xScales.data() + t * groups, alone.data());
-                identical = identical && std::equal(alone.begin(), alone.end(), together.begin() + static_cast<std::ptrdiff_t>(t * rows));
-                matvecMxfp4(codes.data(), scales.data(), rows, columns, x.data() + t * columns, inFloats.data());
-                for (std::size_t r = 0; r < rows; ++r) {
-                    float lane[8] = {};
-                    for (std::size_t g = 0; g < groups; ++g) {
-                        const std::uint8_t exponent = scales[r * groups + g];
-                        const float        scale    = (exponent == 0 ? 0.0F : std::ldexp(1.0F, static_cast<int>(exponent) - 128)) * xScales[t * groups + g];
-                        for (std::size_t j = 0; j < 8; ++j) {
-                            int sum = 0;
-                            for (std::size_t c = g * 32 + 4 * j; c < g * 32 + 4 * j + 4; ++c) {
-                                const std::uint8_t byte = codes[r * columns / 2 + c / 2];
-                                const unsigned     code = c % 2 == 0 ? byte & 0x0FU : byte >> 4;
-                                sum += (code & 8U ? -1 : 1) * doubled[code & 7U] * values[t * columns + c];
-                            }
-                            lane[j] = std::fma(static_cast<float>(sum), scale, lane[j]);
-                        }
-                    }
-                    const float expected = ((lane[0] + lane[4]) + (lane[2] + lane[6])) + ((lane[1] + lane[5]) + (lane[3] + lane[7]));
-                    defined              = defined && alone[r] == expected;
-                    worst                = std::max(worst, static_cast<double>(std::fabs(alone[r] - inFloats[r])));
-                    largest              = std::max(largest, static_cast<double>(std::fabs(inFloats[r])));
+            const auto paths = integerPaths();
+            expect(!paths.empty() && paths.front() == IntegerPath::scalar && integerPath() == paths.back(), "the fastest path of the processor is chosen");
+            for (const auto path : paths) {
+                setIntegerPath(path);
+                const auto context = webfront::bdd::info(integerPathName(path));
+                std::printf("W4A8 kernels checked: %s\n", integerPathName(path));
+                std::vector<std::int8_t> values(x.size());
+                std::vector<float>       xScales(count * groups);
+                for (std::size_t t = 0; t < count; ++t) quantizeInt8(x.data() + t * columns, columns, values.data() + t * columns, xScales.data() + t * groups);
+                bool quantised = true;
+                for (std::size_t g = 0; g < count * groups; ++g) {
+                    float amax = 0;
+                    for (std::size_t i = g * 32; i < g * 32 + 32; ++i) amax = std::fmax(amax, std::fabs(x[i]));
+                    const float divisor = std::max(amax, 127e-12F);
+                    quantised           = quantised && xScales[g] == divisor / 127.0F;
+                    for (std::size_t i = g * 32; i < g * 32 + 32; ++i)
+                        quantised = quantised && values[i] == static_cast<int>(std::nearbyint(std::fmax(-127.0F, std::fmin(127.0F, x[i] * 127.0F / divisor))));
                 }
+                expect(quantised, "one scale per 32 values, rounded to the nearest int8");
+                expect(values[64] == 127 && values[65] == 0 && values[66] == 2 && values[67] == -2, "ties go to the even value, the largest to 127");
+
+                std::vector<float> together(count * rows), alone(rows), inFloats(rows);
+                matmulW4A8(codes.data(), scales.data(), rows, columns, values.data(), xScales.data(), count, together.data());
+                static const int doubled[8] = {0, 1, 2, 3, 4, 6, 8, 12};
+                bool defined = true, identical = true;
+                double worst = 0, largest = 0;
+                for (std::size_t t = 0; t < count; ++t) {
+                    matvecW4A8(codes.data(), scales.data(), rows, columns, values.data() + t * columns, xScales.data() + t * groups, alone.data());
+                    identical = identical && std::equal(alone.begin(), alone.end(), together.begin() + static_cast<std::ptrdiff_t>(t * rows));
+                    matvecMxfp4(codes.data(), scales.data(), rows, columns, x.data() + t * columns, inFloats.data());
+                    const bool finite = t != 0;   // the NaN is in the first activation
+                    for (std::size_t r = 0; r < rows; ++r) {
+                        float lane[8] = {};
+                        for (std::size_t g = 0; g < groups; ++g) {
+                            const std::uint8_t exponent = scales[r * groups + g];
+                            const float        scale    = (exponent == 0 ? 0.0F : std::ldexp(1.0F, static_cast<int>(exponent) - 128)) * xScales[t * groups + g];
+                            for (std::size_t j = 0; j < 8; ++j) {
+                                int sum = 0;
+                                for (std::size_t c = g * 32 + 4 * j; c < g * 32 + 4 * j + 4; ++c) {
+                                    const std::uint8_t byte = codes[r * columns / 2 + c / 2];
+                                    const unsigned     code = c % 2 == 0 ? byte & 0x0FU : byte >> 4;
+                                    sum += (code & 8U ? -1 : 1) * doubled[code & 7U] * values[t * columns + c];
+                                }
+                                lane[j] = std::fma(static_cast<float>(sum), scale, lane[j]);
+                            }
+                        }
+                        const float expected = ((lane[0] + lane[4]) + (lane[2] + lane[6])) + ((lane[1] + lane[5]) + (lane[3] + lane[7]));
+                        defined              = defined && alone[r] == expected;
+                        if (!finite) continue;
+                        worst   = std::max(worst, static_cast<double>(std::fabs(alone[r] - inFloats[r])));
+                        largest = std::max(largest, static_cast<double>(std::fabs(inFloats[r])));
+                    }
+                }
+                expect(defined, "the integer product is the one of its definition, bit for bit");
+                expect(identical, "matmulW4A8 gives every activation the result of matvecW4A8, bit for bit");
+                expect(largest > 0 && worst / largest < 2e-2, "and stays close to the float product of the same activation");
             }
-            expect(defined, "the integer product is the one of its definition, bit for bit");
-            expect(identical, "matmulW4A8 gives every activation the result of matvecW4A8, bit for bit");
-            expect(largest > 0 && worst / largest < 2e-2, "and stays close to the float product of the same activation");
+            setIntegerPath(paths.back());
         });
     });
 }};
@@ -205,15 +219,22 @@ const Scenario integerSpeed{"Speed of the expert products", [] {
                 matvecMxfp4(w2.data(), s2.data(), latent, hidden, mid.data(), out.data());
             });
             const double first = out[0];
-            const double inIntegers = best([&] {
+            const auto integers = [&] {
                 quantizeInt8(in.data(), latent, in8.data(), scalesIn.data());
                 matvecW4A8(w1.data(), s1.data(), hidden, latent, in8.data(), scalesIn.data(), mid.data());
                 activation();
                 quantizeInt8(mid.data(), hidden, mid8.data(), scalesMid.data());
                 matvecW4A8(w2.data(), s2.data(), latent, hidden, mid8.data(), scalesMid.data(), out.data());
-            });
-            expect(std::isfinite(first) && std::isfinite(out[0]), "both paths ran");
-            std::printf("expert on one thread: float %.0f us, W4A8 %.0f us (%.2f times as fast)\n", inFloats, inIntegers, inFloats / inIntegers);
+            };
+            std::printf("expert on one thread: float %.0f us\n", inFloats);
+            for (const auto path : integerPaths()) {
+                setIntegerPath(path);
+                const double took = best(integers);
+                std::printf("expert on one thread: W4A8 %s %.0f us (%.2f times as fast as float)\n", integerPathName(path), took, inFloats / took);
+                expect(std::isfinite(out[0]), "the path ran");
+            }
+            setIntegerPath(integerPaths().back());
+            expect(std::isfinite(first), "the float path ran");
         });
     });
 }};

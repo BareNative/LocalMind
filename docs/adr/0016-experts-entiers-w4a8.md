@@ -2,7 +2,7 @@
 
 - **Statut** : proposée
 - **Date** : 2026-12-19
-- **Tickets et PR liés** : #6, #50
+- **Tickets et PR liés** : #6, #50, #51
 
 ## Contexte
 
@@ -23,7 +23,9 @@ Un chemin entier est **proposé** (`--int8-experts`, `integerExperts`) ; le chem
   (`amax / 2`) et dépend de l'arrondi de la division.
 - **Pas de FP8 avant l'int8** : le chemin entier part de l'activation non arrondie, comme le noyau de référence, au lieu
   d'enchaîner deux arrondis.
-- **Contrat d'accumulation**, que chaque version (AVX2, scalaire, puis VNNI et NEON) reproduit au bit près : huit
+- **Version choisie à l'exécution** selon le processeur (AVX-512 VNNI, AVX2, NEON avec produits scalaires, C++ simple), les
+  instructions étant activées fonction par fonction : un binaire compilé sans `-march=native` profite de ce que la machine a.
+- **Contrat d'accumulation**, que chaque version (AVX2, AVX-512 VNNI, NEON, scalaire) reproduit au bit près : huit
   accumulateurs flottants, l'accumulateur `j` recevant pour chaque groupe la somme entière des poids `4j` à `4j+3` multipliée
   (FMA) par le produit de l'échelle des poids et de celle de l'activation ; les huit s'additionnent dans l'ordre du produit
   flottant.
@@ -55,6 +57,21 @@ Dans le moteur, le gain est bien plus petit : `--run --cpu --mtp off --no-prefet
 répétitions, les experts routés passent de 63 à 65 ms par token à 57 à 58 ms (1,1 fois), et la génération de 3,5 à 3,6 tokens/s
 à 3,6 à 3,7. Sur douze fils, les experts ne sont manifestement pas limités par le seul calcul d'un cœur ; la part de la
 mémoire et de la répartition entre les fils n'a pas été mesurée.
+
+**Par version.** Même scénario, un expert sur un fil, sur le Ryzen et sur les machines de la CI qui ont les autres
+instructions (binaires sans `-march=native`, machines virtuelles partagées : à lire ligne par ligne, pas d'une ligne à
+l'autre).
+
+| Processeur | C++ simple | AVX2 | AVX-512 VNNI | NEON dotprod |
+| --- | --- | --- | --- | --- |
+| AMD Ryzen 9 3900X (`-march=native`) | 3 629 µs | 331 µs | — | — |
+| Intel Xeon Platinum 8573C (CI Linux) | 3 542 µs | 475 µs | 456 µs | — |
+| AMD EPYC 7763 (CI Windows) | 7 476 µs | 416 µs | — | — |
+| Apple M1 virtualisé (CI macOS) | 2 215 µs | — | — | 277 µs |
+
+AVX-512 VNNI ne gagne presque rien sur AVX2 (4 % ici) : le temps passe surtout à décoder les poids et à accumuler en
+flottants, ce que les deux font de la même façon. La version en C++ simple ne sert que de repli, et peut être plus lente que
+le produit flottant. Windows sur ARM n'a été ni compilé ni essayé.
 
 **Écart des sorties.** Trois prompts (anglais, français, code), 453 positions de réponse générées par la référence puis relues
 par chaque chemin (les mêmes tokens). Mesuré avec l'arrondi `x / échelle`, qui ne donne d'autres entiers que près des égalités. La divergence est celle de Kullback-Leibler depuis la référence (flottants, activations
