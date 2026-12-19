@@ -7,7 +7,7 @@
   LocalMind — app
   Role: Windows only: the process code page is UTF-8, so that arguments, environment and file names given as char are.
   Thread: none | Alloc: none
-  LLM: Every executable that calls the core needs it (ADR 0020); the core assumes its narrow strings are UTF-8
+  LLM: Every executable that calls the core needs it (ADR 0021); the core assumes its narrow strings are UTF-8
 -->
 <assembly xmlns="urn:schemas-microsoft-com:asm.v1" manifestVersion="1.0">
   <application xmlns="urn:schemas-microsoft-com:asm.v3">

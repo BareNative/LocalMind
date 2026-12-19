@@ -114,7 +114,7 @@ webfront_embed_directory(localmind ui CLASS AppUI NAMESPACE lmui EXCLUDE "(^|/)[
 webfront_disable_module_scan(localmind)
 localmind_enable_cache(localmind)
 if(WIN32)
-    target_sources(localmind PRIVATE src/app/utf8.manifest)   # char is UTF-8 in the whole process (ADR 0020)
+    target_sources(localmind PRIVATE src/app/utf8.manifest)   # char is UTF-8 in the whole process (ADR 0021)
 endif()
 
 if(LOCALMIND_BUILD_TESTS)

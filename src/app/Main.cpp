@@ -30,6 +30,9 @@
 #include <thread>
 #include <vector>
 #if defined(_WIN32)
+#ifndef NOMINMAX
+#define NOMINMAX   // whatever the headers above pulled in, std::min and std::max stay functions
+#endif
 #include <windows.h>
 #endif
 
