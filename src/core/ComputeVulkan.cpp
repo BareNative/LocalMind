@@ -184,6 +184,8 @@ namespace {
                 queryInfo.queryCount = maxMarks;
                 check(vkCreateQueryPool(device, &queryInfo, nullptr, &queryPool), "vkCreateQueryPool");
                 tickSeconds = static_cast<double>(properties.limits.timestampPeriod) * 1e-9;
+                const std::uint32_t valid = families[family].timestampValidBits;
+                tickMask                  = valid >= 64 ? ~std::uint64_t{0} : (std::uint64_t{1} << valid) - 1;
             }
 
             VkCommandPoolCreateInfo poolInfo{};
@@ -505,7 +507,7 @@ namespace {
                 check(vkGetQueryPoolResults(device, queryPool, 0, static_cast<std::uint32_t>(ticks.size()), ticks.size() * sizeof(std::uint64_t), ticks.data(), sizeof(std::uint64_t),
                                             VK_QUERY_RESULT_64_BIT | VK_QUERY_RESULT_WAIT_BIT),
                       "vkGetQueryPoolResults");
-                for (std::size_t i = 0; i + 1 < ticks.size(); ++i) seconds[marked[i]] += static_cast<double>(ticks[i + 1] - ticks[i]) * tickSeconds;
+                for (std::size_t i = 0; i + 1 < ticks.size(); ++i) seconds[marked[i]] += static_cast<double>((ticks[i + 1] - ticks[i]) & tickMask) * tickSeconds;
             }
             received = 0;
             for (const auto& step : program.steps())
@@ -822,7 +824,8 @@ namespace {
                 const std::size_t size = r.space == 0 ? workFloats : stores.at(r.space - 1).floats;
                 if (r.begin > r.end || r.end > size) throw std::runtime_error("a step of the program leaves its buffer");
             };
-            bool needed = false;
+            // A stopping step reads the flag, whatever else it reads: a transfer that set it must be over.
+            bool needed = recording.stops && overlap(recording.written, {0, 0, 1});
             for (const auto& r : reads) {
                 check_(r);
                 needed = needed || overlap(recording.written, r);
@@ -1307,6 +1310,7 @@ namespace {
         std::vector<std::pair<VkPipeline, VkPipeline>> haltingOf;
         VkQueryPool                        queryPool   = VK_NULL_HANDLE;
         double                             tickSeconds = 0;
+        std::uint64_t                      tickMask    = 0;   // the counter wraps at its valid bits
         std::vector<std::uint32_t>         marked;   // the part of each timestamp of the program
         std::array<double, Program::parts> seconds{};
         std::vector<Store>               stores;
