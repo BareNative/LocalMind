@@ -132,9 +132,12 @@ public:
         std::size_t       first = messages.size();
         while (first > 0 && messages[first - 1].role == "tool") --first;
         for (std::size_t i = first; i < messages.size(); ++i) {
-            const auto& content = messages[i].content;
-            events.push_back(Json::object().set("type", "tool_result").set("requestId", requestId).set("callId", messages[i].toolCallId).set("content", content.size() > 20000 ? content.substr(0, 20000) : content)
-                                 .set("truncated", content.size() > 20000));
+            const auto&       content = messages[i].content;
+            constexpr std::size_t limit = 20000;
+            std::size_t           cut   = std::min(content.size(), limit);
+            while (cut > 0 && cut < content.size() && (static_cast<unsigned char>(content[cut]) & 0xC0) == 0x80) --cut;   // not inside a UTF-8 character
+            events.push_back(Json::object().set("type", "tool_result").set("requestId", requestId).set("callId", messages[i].toolCallId).set("content", content.substr(0, cut))
+                                 .set("truncated", cut < content.size()));
         }
         return events;
     }

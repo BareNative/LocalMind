@@ -146,6 +146,11 @@ const Scenario toolCalls{"The follow-up shows the calls the model makes and thei
             const auto events = lm::trace::Recorder::results("req-2", {{"user", "What is the weather?"}, {"assistant", "", {{"abc123xyz", "get_weather", "{}"}}, ""}, {"tool", "sunny", {}, "abc123xyz"}});
             expect(events.size() == 1 && events[0]["type"].asString() == "tool_result" && events[0]["callId"].asString() == "abc123xyz" && events[0]["content"].asString() == "sunny", "the trailing results are events");
             expect(lm::trace::Recorder::results("req-3", {{"user", "Hello"}}).empty(), "a request without results has none");
+            std::string long_;   // a character of two bytes across the limit
+            while (long_.size() < 19999) long_ += 'a';
+            long_ += "\xC3\xA9 and more";
+            const auto cut = lm::trace::Recorder::results("req-4", {{"tool", long_, {}, "x"}});
+            expect(cut[0]["truncated"].asBool() && cut[0]["content"].asString().size() == 19999 && Json::parse(cut[0].dump())["content"].asString() == cut[0]["content"].asString(), "a long result is cut between characters, not inside one");
         });
     });
 }};

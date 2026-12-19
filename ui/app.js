@@ -464,6 +464,7 @@ function renderConversation() {
         h("div", { class: "who" }, m.role === "user" ? "Vous" : "Modèle"),
         m.reasoning ? h("details", { class: "reasoning", open: m.streaming && !m.content }, h("summary", {}, "Raisonnement"), h("div", {}, m.reasoning)) : null,
         h("div", { class: "text" }, m.content || (m.streaming && !m.reasoning ? "…" : "")),
+        m.toolCalls?.length ? h("div", { class: "dim note" }, `Appel : ${m.toolCalls.map(c => c.name).join(", ")}`) : null,
         m.note ? h("div", { class: "dim note" }, m.note) : null)));
     box.scrollTop = box.scrollHeight;
 }
@@ -471,6 +472,10 @@ function renderConversation() {
 function onGeneration(event) {
     publish(event);   // the panels follow every request, whoever made it
     if (!currentAnswer || event.requestId !== currentRequest) return;
+    if (event.type === "tool_call" && event.complete) {   // kept in the conversation: the next request shows the model the call it made
+        (currentAnswer.toolCalls ??= []).push({ id: event.callId, name: event.name, arguments: event.arguments });
+        renderConversation();
+    }
     if (event.type === "token") {
         if (event.reasoning) currentAnswer.reasoning += event.text;
         else currentAnswer.content += event.text;
@@ -491,14 +496,14 @@ async function send() {
     try {
         const stats = await call("chat", {
             requestId: currentRequest,
-            messages: conversation.filter(m => m !== answer).map(m => ({ role: m.role, content: m.content })),
+            messages: conversation.filter(m => m !== answer).map(m => ({ role: m.role, content: m.content, toolCalls: m.toolCalls })),
             tools: offeredTools(),
             maxTokens: Number($("max-tokens").value) || 512, temperature: Number($("temperature").value), reasoningEffort: $("effort").value,
         });
         answer.note = `${stats.generatedTokens} tokens · ${fr.format(stats.tokensPerSecond)} tokens/s` + (stats.stopReason === "length" ? " · limite de longueur atteinte" : stats.stopReason === "cancelled" ? " · interrompu" : "");
     } catch (error) { answer.note = `Erreur : ${error.message}`; }
     answer.streaming = false;
-    if (!answer.content && !answer.reasoning) conversation.splice(conversation.indexOf(answer), 1);
+    if (!answer.content && !answer.reasoning && !answer.toolCalls?.length) conversation.splice(conversation.indexOf(answer), 1);
     currentAnswer = null;
     renderConversation();
 }
