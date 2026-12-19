@@ -919,12 +919,11 @@ namespace {
                 const auto scores = in(at[0], n), scratch = in(at[1], Program::topKScratch(n)), out = in(at[2], k);
                 apart(scratch, {scores});
                 apart(out, {scores, scratch});
-                order(recording, {}, {in(at[1], 256)});
-                vkCmdFillBuffer(command, work.buffer, VkDeviceSize{at[1]} * sizeof(float), 256 * sizeof(float), 0);
                 const auto pass = [&](std::uint32_t which, std::uint32_t byte, std::uint32_t items) {
                     order(recording, {scores, scratch}, {scratch, out});
                     dispatch(recording, topStep.pipeline, any, {which, n, k, byte, at[0], at[1], at[2]}, items);
                 };
+                pass(5, 0, 256);
                 for (std::uint32_t byte = 4; byte-- > 0;) {
                     pass(0, byte, n);
                     pass(1, byte, 1);

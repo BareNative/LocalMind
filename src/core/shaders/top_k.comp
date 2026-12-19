@@ -5,13 +5,14 @@
 // LocalMind — shaders
 // Role: The k highest of n scores, ties to the lowest index, written as indices in increasing order: a radix selection of the k-th score byte by byte, then a compaction by blocks of 64.
 // Thread: GPU invocations (64 per workgroup) | Alloc: none
-// LLM: The selection of lm::kernels::indexerSelect; needs n >= k > 0, and scratch of 259 + 2 blocks words whose first 256 are zero
+// LLM: The selection of lm::kernels::indexerSelect; needs n >= k > 0, and scratch of 259 + 2 blocks words. No vkCmdFillBuffer within a program: MoltenVK then lost
+// the dispatches that followed
 
 #version 450
 layout(local_size_x = 64) in;
 layout(std430, set = 0, binding = 1) buffer Work { uint s[]; };   // floats as their bits
 layout(push_constant) uniform Parameters {
-    uint pass;        // 0: histogram of a byte; 1: pick its bin; 2: count a block; 3: offsets of the blocks; 4: write a block
+    uint pass;        // 5: clear the histogram; 0: histogram of a byte; 1: pick its bin; 2: count a block; 3: offsets of the blocks; 4: write a block
     uint count;
     uint k;
     uint byteIndex;   // 3 first
@@ -31,6 +32,10 @@ void main() {
     const uint i      = gl_GlobalInvocationID.x;
     const uint prefix = p.scratchAt + 256u, remaining = p.scratchAt + 257u, blocksAt = p.scratchAt + 259u;
     const uint blocks = (p.count + 63u) / 64u;
+    if (p.pass == 5u) {
+        if (i < 256u) s[p.scratchAt + i] = 0u;
+        return;
+    }
     if (p.pass == 0u) {
         if (i >= p.count) return;
         const uint value = key(i);
