@@ -56,3 +56,9 @@ des carrés en float et non en double, ordre des additions) ; les feed-forwards 
 modèle amplifie ces écarts jusqu'à changer des tokens, comme il amplifie déjà ceux entre experts calculés par le CPU et par le
 GPU (#118). Le CPU reste la référence ; on compare couche par couche ou sur le checkpoint synthétique, pas sur une génération.
 
+Attention parcimonieuse (#55) : le cache FP8 d'une couche est écrit sur le périphérique, dans la mémoire de travail, pour au
+plus `deviceCachePositions` positions (32 768 par défaut, comptées dans le budget de VRAM) ; l'hôte en garde une copie, que
+le programme lui rend à la fin. Les points de reprise et les préfixes gardés restent donc ceux de l'hôte, les lignes
+manquantes sont renvoyées au périphérique avant le programme suivant, et une conversation plus longue que le cache continue
+sur le CPU. Sur le vrai modèle, l'attention parcimonieuse passe de 6,2 à 5,7 ms par token sous `dsa.topk`.
+

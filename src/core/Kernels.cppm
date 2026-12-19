@@ -177,6 +177,10 @@ public:
     void          truncate(std::size_t number);
     /// Appends a row. In BF16 mode the values must already be on the BF16 grid.
     void push(const float* row);
+    /// The same row as another memory holds it (FP8 only): `width` codes and `width / block` scale exponents.
+    void                pushEncoded(const std::uint8_t* rowCodes, const std::uint8_t* rowScales);
+    const std::uint8_t* codesOf(std::size_t j) const { return codes.data() + j * rowWidth; }
+    const std::uint8_t* scalesOf(std::size_t j) const { return scales.data() + j * (rowWidth / blockSize); }
     /// Writes row `j` as floats.
     void decode(std::size_t j, float* out) const;
     /// Writes the rows listed in `which`, one after the other.
@@ -753,6 +757,12 @@ void QuantizedRows::truncate(std::size_t number) {
     }
     else
         halves.resize(number * rowWidth);
+}
+
+void QuantizedRows::pushEncoded(const std::uint8_t* rowCodes, const std::uint8_t* rowScales) {
+    codes.insert(codes.end(), rowCodes, rowCodes + rowWidth);
+    scales.insert(scales.end(), rowScales, rowScales + rowWidth / blockSize);
+    ++count;
 }
 
 void QuantizedRows::push(const float* row) {

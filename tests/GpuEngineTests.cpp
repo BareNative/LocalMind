@@ -103,6 +103,7 @@ void everyReading(const lm::model::ModelInfo& info, int gpu) {
     const auto device           = lm::engine::load(info, options);
     expect(device->description()["mixersOnDevice"].asNumber() == 2, "both GDP mixers of the checkpoint run on the adapter");
     expect(device->description()["feedForwardsOnDevice"].asNumber() > 0, "and its feed-forward sublayers");
+    expect(device->description()["attentionsOnDevice"].asNumber() > 0, "and its sparse attention layers");
     options.devicePrograms = false;
     const auto onHost      = lm::engine::load(info, options);
     expect(onHost->description()["mixersOnDevice"].asNumber() == 0 && onHost->description()["feedForwardsOnDevice"].asNumber() == 0, "and on the host on request");
@@ -135,6 +136,17 @@ void everyReading(const lm::model::ModelInfo& info, int gpu) {
     for (const char* question : {"When is the library open?", "How long may I keep a book?", "How long may I keep a book?", "When is the library open?"})
         same = generate(*cpu, question) == generate(*device, question) && same;
     expect(same, "conversations that reuse the state, saved and restored, generate what the CPU generates");
+
+    // Beyond the positions the device holds, the attention goes on on the host, from the rows the device wrote.
+    lm::engine::LoadOptions small = options;
+    small.devicePrograms          = true;
+    small.deviceCachePositions    = 24;
+    const auto overflowing        = lm::engine::load(info, small);
+    const double beyond           = difference(reference, feed(*overflowing, ids));
+    overflowing->reset();
+    const double beyondTogether = difference(reference, overflowing->forwardMany(ids));
+    std::printf("GPU attention beyond the cache of the device: %.2e, %.2e\n", beyond, beyondTogether);
+    expect(beyond < 1e-3 && beyondTogether < 1e-3, "a conversation longer than the cache of the device reads the same");
 
     // The drafter has tokens read together and taken back at every step of a generation.
     options.devicePrograms = true;
