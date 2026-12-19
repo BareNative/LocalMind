@@ -1,6 +1,6 @@
 # 0009. Annuler les tokens refusés en restaurant une copie des mémoires récurrentes
 
-- **Statut** : proposée
+- **Statut** : acceptée
 - **Date** : 2026-12-19
 - **Tickets et PR liés** : #2, #46
 

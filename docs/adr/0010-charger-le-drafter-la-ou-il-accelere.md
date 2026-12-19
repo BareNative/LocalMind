@@ -1,6 +1,6 @@
 # 0010. Charger le drafter seulement là où la mesure montre un gain
 
-- **Statut** : proposée
+- **Statut** : acceptée
 - **Date** : 2026-12-19
 - **Tickets et PR liés** : #2, #49
 
@@ -24,7 +24,8 @@ fois un token seul (255 à 333 ms contre 75 ms), alors qu'environ 1,5 propositio
 ## Décision
 
 Le planificateur ne charge le drafter que sur une machine qui calcule sur son CPU et dont la RAM contient tous les experts
-routés avec lui. La façade applique le plan au chargement ; `--mtp on|off` (et l'argument `drafter` de `load`) permet de
+routés avec lui : c'est le seul cas où un gain a été mesuré. Partout ailleurs il ne le charge pas, par prudence et non parce
+qu'une perte y a été mesurée, le GPU ci-dessus excepté. La façade applique le plan au chargement ; `--mtp on|off` (et l'argument `drafter` de `load`) permet de
 forcer.
 
 ## Alternatives écartées
@@ -42,4 +43,7 @@ forcer.
   le GPU et le même calculé par le CPU diffèrent aux derniers bits, et la spéculation change ce que le cache contient. Sans
   cache d'experts, les sorties redeviennent identiques.
 - Le gain sur GPU demande une passe qui groupe vraiment le travail de ses tokens (experts, mémoires récurrentes, attention).
-  Quand elle existera, cette décision sera à remesurer. Les machines à mémoire unifiée n'ont pas été mesurées.
+  Quand elle existera, cette décision sera à remesurer.
+- Restent supposés, faute de mesure : la perte quand des experts sont lus sur le SSD ; la perte sur les autres GPU que la
+  R9700, petits GPU et mémoire unifiée compris ; la vitesse en génération échantillonnée et en long contexte. Une mesure
+  qui contredit l'une de ces suppositions appelle une ADR qui remplace celle-ci.
