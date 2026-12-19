@@ -1472,14 +1472,8 @@ namespace {
         b.values.push(value);
 
         // Indexer key of this position: LayerNorm of its projection, stored in FP8 with one scale.
-        double mean = 0, variance = 0;
-        for (std::size_t i = 0; i < g.indexDim; ++i) mean += indexed[i];
-        mean /= static_cast<double>(g.indexDim);
-        for (std::size_t i = 0; i < g.indexDim; ++i) variance += (indexed[i] - mean) * (indexed[i] - mean);
-        const float inverse = 1.0F / std::sqrt(static_cast<float>(variance / static_cast<double>(g.indexDim)) + g.indexEpsilon);
         std::vector<float> normedKey(g.indexDim);
-        for (std::size_t i = 0; i < g.indexDim; ++i)
-            normedKey[i] = roundBf16((indexed[i] - static_cast<float>(mean)) * inverse * bf16ToFloat(b.indexKeyNormGain[i]) + bf16ToFloat(b.indexKeyNormBias[i]));
+        kernels::layerNorm(indexed, b.indexKeyNormGain, b.indexKeyNormBias, g.indexDim, g.indexEpsilon, normedKey.data());
         b.indexKeys.push(normedKey.data());
     }
 
@@ -1498,13 +1492,7 @@ namespace {
         if (positions > g.topK) {
             // Query side of the indexer: its own LayerNorm, an FP8 projection to indexHeads x indexDim, one scale per head.
             std::vector<float> queryInput(g.dim), indexQuery(g.indexHeads * g.indexDim);
-            double             mean = 0, variance = 0;
-            for (std::size_t i = 0; i < g.dim; ++i) mean += x[i];
-            mean /= static_cast<double>(g.dim);
-            for (std::size_t i = 0; i < g.dim; ++i) variance += (x[i] - mean) * (x[i] - mean);
-            const float inverse = 1.0F / std::sqrt(static_cast<float>(variance / static_cast<double>(g.dim)) + g.indexEpsilon);
-            for (std::size_t i = 0; i < g.dim; ++i)
-                queryInput[i] = roundBf16((x[i] - static_cast<float>(mean)) * inverse * bf16ToFloat(b.indexQueryNormGain[i]) + bf16ToFloat(b.indexQueryNormBias[i]));
+            kernels::layerNorm(x, b.indexQueryNormGain, b.indexQueryNormBias, g.dim, g.indexEpsilon, queryInput.data());
             linear(b.indexQuery, queryInput.data(), indexQuery.data());
             if (quantize) kernels::fakeQuantFp8(indexQuery.data(), indexQuery.size(), g.indexDim);
             const float        headScale = 1.0F / std::sqrt(static_cast<float>(g.indexDim)) / std::sqrt(static_cast<float>(g.indexHeads));
@@ -1526,33 +1514,8 @@ namespace {
         b.keys.gather(selected.data(), selected.size(), keyRows.data());
         b.values.gather(selected.data(), selected.size(), valueRows.data());
 
-        float* attended = attendedOut;
-        const float        scale = 1.0F / std::sqrt(static_cast<float>(d));
         kernels::parallelFor(g.queryHeads, selected.size() > 256 ? 1 : g.queryHeads, [&](std::size_t begin, std::size_t end) {
-            std::vector<float> weight(selected.size());
-            for (std::size_t h = begin; h < end; ++h) {
-                const float* q       = query + h * d;
-                float        maximum = -INFINITY;
-                for (std::size_t n = 0; n < selected.size(); ++n) {
-                    weight[n] = kernels::dot(q, keyRows.data() + n * d, d) * scale;
-                    maximum   = std::max(maximum, weight[n]);
-                }
-                double total = 0;
-                for (auto& w : weight) {
-                    w = std::exp(w - maximum);
-                    total += w;
-                }
-                float* o = attended + h * d;
-                std::fill(o, o + d, 0.0F);
-                for (std::size_t n = 0; n < selected.size(); ++n) {
-                    const float  p = roundBf16(weight[n]);
-                    const float* v = valueRows.data() + n * d;
-                    if (p != 0.0F)
-                        for (std::size_t i = 0; i < d; ++i) o[i] += p * v[i];
-                }
-                const float inverse = static_cast<float>(1.0 / total);
-                for (std::size_t i = 0; i < d; ++i) o[i] = roundBf16(o[i] * inverse);
-            }
+            for (std::size_t h = begin; h < end; ++h) kernels::attendHead(query + h * d, keyRows.data(), valueRows.data(), selected.size(), d, attendedOut + h * d);
         });
     }
 

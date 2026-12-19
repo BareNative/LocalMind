@@ -84,6 +84,21 @@ namespace {
     const std::uint32_t addCode[] = {
 #include "add.spv.inc"
     };
+    const std::uint32_t sparseAttendCode[] = {
+#include "sparse_attend.spv.inc"
+    };
+    const std::uint32_t topKCode[] = {
+#include "top_k.spv.inc"
+    };
+    const std::uint32_t indexerScoresCode[] = {
+#include "indexer_scores.spv.inc"
+    };
+    const std::uint32_t layerNormCode[] = {
+#include "layer_norm.spv.inc"
+    };
+    const std::uint32_t fp8RowsCode[] = {
+#include "fp8_rows.spv.inc"
+    };
 
     void check(VkResult result, const char* what) {
         if (result != VK_SUCCESS) throw std::runtime_error(std::string("Vulkan: ") + what + " failed (" + std::to_string(result) + ")");
@@ -224,6 +239,11 @@ namespace {
             stepPipeline(rmsNormCode, sizeof rmsNormCode, normStep);
             stepPipeline(clampedRelu2Code, sizeof clampedRelu2Code, activationStep);
             stepPipeline(addCode, sizeof addCode, addStep);
+            stepPipeline(fp8RowsCode, sizeof fp8RowsCode, rowsStep);
+            stepPipeline(layerNormCode, sizeof layerNormCode, layerStep);
+            stepPipeline(indexerScoresCode, sizeof indexerScoresCode, scoreStep);
+            stepPipeline(topKCode, sizeof topKCode, topStep);
+            stepPipeline(sparseAttendCode, sizeof sparseAttendCode, attendStep);
 
             // Expert pipelines: the arena of expert slots and a scratch buffer for the activations.
             layoutInfo.bindingCount = 2;
@@ -285,7 +305,7 @@ namespace {
             destroy(hostUpload);
             destroy(hostDownload);
             for (auto& store : stores) destroy(store.buffer);
-            for (const StepShader& step : {roundStep, quantStep, convolveStep, recurStep, gateStep, mixStep, writeStep, normStep, activationStep, addStep}) {
+            for (const StepShader& step : {roundStep, quantStep, convolveStep, recurStep, gateStep, mixStep, writeStep, normStep, activationStep, addStep, rowsStep, layerStep, scoreStep, topStep, attendStep}) {
                 if (step.pipeline != VK_NULL_HANDLE) vkDestroyPipeline(device, step.pipeline, nullptr);
                 if (step.module != VK_NULL_HANDLE) vkDestroyShaderModule(device, step.module, nullptr);
             }
@@ -855,6 +875,74 @@ namespace {
                 order(recording, {in(at[0], n), in(at[1], n)}, {in(at[1], n)});
                 dispatch(recording, addStep.pipeline, any, {n, at[0], at[1]}, n);
                 return;
+            case Kind::fp8Rows: {
+                const std::uint32_t block = at[3];
+                if (block == 0 || block % 4 != 0) throw std::runtime_error("an FP8 cache goes by blocks of a multiple of 4 values");
+                const auto from = in(at[0], n * block), codes = in(at[1], n * (block / 4)), scales = in(at[2], n);
+                apart(codes, {from});
+                apart(scales, {from, codes});
+                order(recording, {from}, {codes, scales});
+                dispatch(recording, rowsStep.pipeline, any, {n, block, at[0], at[1], at[2]}, n);
+                return;
+            }
+            case Kind::layerNorm: {
+                const Matrix&       m        = matrices.at(step.matrix.value);
+                const std::uint32_t blocks   = (n + 63) / 64;
+                const auto          partials = in(at[2], 2 * blocks);
+                apart(partials, {in(at[0], n), in(at[1], n)});
+                if (at[0] != at[1]) apart(in(at[1], n), {in(at[0], n)});
+                for (std::uint32_t pass = 0; pass < 3; ++pass) {
+                    order(recording, {in(at[0], n), partials}, {pass < 2 ? in(at[2] + pass * blocks, blocks) : in(at[1], n)});
+                    dispatch(recording, layerStep.pipeline, m.arena, {pass, n, m.wordOffset, n, at[0], at[1], at[2], bits(step.epsilon)}, pass < 2 ? blocks : n);
+                }
+                return;
+            }
+            case Kind::indexerScores: {
+                const std::uint32_t heads = at[5], width = at[6];
+                const auto          codes = in(at[0], n * (width / 4)), scales = in(at[1], n), queries = in(at[2], heads * width), weights = in(at[3], heads), out = in(at[4], n);
+                apart(out, {codes, scales, queries, weights});
+                order(recording, {codes, scales, queries, weights}, {out});
+                dispatch(recording, scoreStep.pipeline, any, {n, heads, width, at[0], at[1], at[2], at[3], at[4], bits(step.epsilon)}, n);
+                return;
+            }
+            case Kind::topK: {
+                const std::uint32_t k = at[3], blocks = (n + 63) / 64;
+                if (k == 0 || k > n) throw std::runtime_error("a selection keeps between one and all of its scores");
+                const auto scores = in(at[0], n), scratch = in(at[1], Program::topKScratch(n)), out = in(at[2], k);
+                apart(scratch, {scores});
+                apart(out, {scores, scratch});
+                order(recording, {}, {in(at[1], 256)});
+                vkCmdFillBuffer(command, work.buffer, VkDeviceSize{at[1]} * sizeof(float), 256 * sizeof(float), 0);
+                const auto pass = [&](std::uint32_t which, std::uint32_t byte, std::uint32_t items) {
+                    order(recording, {scores, scratch}, {scratch, out});
+                    dispatch(recording, topStep.pipeline, any, {which, n, k, byte, at[0], at[1], at[2]}, items);
+                };
+                for (std::uint32_t byte = 4; byte-- > 0;) {
+                    pass(0, byte, n);
+                    pass(1, byte, 1);
+                }
+                pass(2, 0, blocks);
+                pass(3, 0, 1);
+                pass(4, 0, blocks);
+                return;
+            }
+            case Kind::sparseAttend: {
+                const std::uint32_t heads = step.gdp.heads, width = step.gdp.valueDim;
+                if (n == 0 || width == 0 || width % 8 != 0) throw std::runtime_error("sparse attention needs positions, and keys of a multiple of 8 values");
+                const bool all     = at[5] == Program::everyPosition;
+                const auto queries = in(at[0], heads * width), scratch = in(at[6], heads * (n + 1)), out = in(at[7], heads * width);
+                // The cache is read where the selected positions are, which the host does not know: its extent is that of `count`
+                // rows at least, and the whole working memory once positions are chosen.
+                const auto cache = [&](Address begin, std::uint32_t perRow) { return all ? in(begin, n * perRow) : in(0, static_cast<std::uint32_t>(workFloats)); };
+                apart(scratch, {queries});
+                apart(out, {queries, scratch});
+                const std::uint32_t items[3] = {heads * n, heads, heads * width};
+                for (std::uint32_t pass = 0; pass < 3; ++pass) {
+                    order(recording, {queries, scratch, cache(at[1], width / 4), cache(at[2], 2), cache(at[3], width / 4), cache(at[4], 2)}, {pass < 2 ? scratch : out});
+                    dispatch(recording, attendStep.pipeline, any, {pass, heads, width, n, at[0], at[1], at[2], at[3], at[4], at[5], at[6], at[7]}, items[pass]);
+                }
+                return;
+            }
             case Kind::gdpConvolve: {
                 const Matrix& m = matrices.at(step.matrix.value);
                 apart(in(at[2], n), {in(at[0], n), in(at[1], n * 3)});
@@ -1070,7 +1158,7 @@ namespace {
         std::size_t                      workFloats = 0, uploadFloats = 0, downloadFloats = 0;
         VkDescriptorSet                  plainSet = VK_NULL_HANDLE;
         std::vector<Store>               stores;
-        StepShader                       roundStep, quantStep, convolveStep, recurStep, gateStep, mixStep, writeStep, normStep, activationStep, addStep;
+        StepShader                       roundStep, quantStep, convolveStep, recurStep, gateStep, mixStep, writeStep, normStep, activationStep, addStep, rowsStep, layerStep, scoreStep, topStep, attendStep;
         VkDeviceSize                     maxRange = 0;
         std::uint32_t                    maxGroups = 0;
         std::string                      deviceName;
