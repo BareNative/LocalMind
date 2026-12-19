@@ -3,7 +3,7 @@
 // Created: 2026-12-18
 //
 // LocalMind — app
-// Role: Entry point: a native window (WebKitGTK, WebView2, WKWebView through WebFront) or --headless, the HTTP server alone; routes /v1 to the API.
+// Role: Entry point: a native window (WebKitGTK, WebView2, WKWebView through WebFront) or --headless, the HTTP server alone, which a window that cannot open falls back to; routes /v1 to the API.
 // Thread: main thread, plus one worker per API exchange | Alloc: heap
 // LLM: Sees only Api.hpp: WebFront is header-only and must not be scanned as a module with GCC 16 (webfront_disable_module_scan)
 
@@ -365,33 +365,49 @@ int main(int argc, char** argv) {
     if (!port.empty()) config.port = port;
     if (!ui.empty()) config.documentRoot = ui;
 
-    if (headless) {
-        if (!address.empty()) config.address = address;
-        if (!origin.empty()) config.contentPolicy.bridgeAllowedOrigins = {origin};
-        App<HeadlessFrontend> app{config};
-        bind(app);
-        const auto api = bindApi(app);
-        app.start();
-        const auto bound = app.port();
-        std::printf("LocalMind: interface on http://%s:%.*s/  (Ctrl+C to stop)\n", config.address.c_str(), static_cast<int>(bound.size()), bound.data());
-        std::fflush(stdout);
-        std::signal(SIGINT, [](int) { interrupted = true; });
-        std::signal(SIGTERM, [](int) { interrupted = true; });
-        while (!interrupted) std::this_thread::sleep_for(std::chrono::milliseconds(100));
-        exchangesClosing = true;
-        lm::api::quiesce();   // the services stop calling the application, the requests in flight leave
-        app.shutdown();       // no request arrives any more
-        lm::api::stop();      // the services wait for the tickets of the requests, then go
+    if (!headless) {
+        {
+            App<WindowFrontend> app{config};
+            bind(app);
+            const auto api = bindApi(app);
+            try {
+                app.show();   // returns when the window is closed
+            }
+            catch (const std::exception& e) {   // no web engine on this machine, or one that fails
+                std::fprintf(stderr, "localmind: the window cannot open: %s\n", e.what());
+                headless = true;
+            }
+            exchangesClosing = true;
+            lm::api::quiesce();
+            app.shutdown();
+            lm::api::stop();
+        }
+        if (!headless) return 0;
+        std::puts("LocalMind: starting in headless mode.");
+        exchangesClosing = false;
+        try {
+            lm::api::start(options);
+        }
+        catch (const std::exception& e) {
+            std::fprintf(stderr, "localmind: %s\n", e.what());
+            return 2;
+        }
     }
-    else {
-        App<WindowFrontend> app{config};
-        bind(app);
-        const auto api = bindApi(app);
-        app.show();        // returns when the window is closed
-        exchangesClosing = true;
-        lm::api::quiesce();
-        app.shutdown();
-        lm::api::stop();
-    }
+    if (!address.empty()) config.address = address;
+    if (!origin.empty()) config.contentPolicy.bridgeAllowedOrigins = {origin};
+    App<HeadlessFrontend> app{config};
+    bind(app);
+    const auto api = bindApi(app);
+    app.start();
+    const auto bound = app.port();
+    std::printf("LocalMind: interface on http://%s:%.*s/  (Ctrl+C to stop)\n", config.address.c_str(), static_cast<int>(bound.size()), bound.data());
+    std::fflush(stdout);
+    std::signal(SIGINT, [](int) { interrupted = true; });
+    std::signal(SIGTERM, [](int) { interrupted = true; });
+    while (!interrupted) std::this_thread::sleep_for(std::chrono::milliseconds(100));
+    exchangesClosing = true;
+    lm::api::quiesce();   // the services stop calling the application, the requests in flight leave
+    app.shutdown();       // no request arrives any more
+    lm::api::stop();      // the services wait for the tickets of the requests, then go
     return 0;
 }
