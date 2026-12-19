@@ -1,0 +1,70 @@
+# 0016. Calculer au choix les experts routés en entiers (W4A8)
+
+- **Statut** : proposée
+- **Date** : 2026-12-19
+- **Tickets et PR liés** : #6, #50
+
+## Contexte
+
+Les experts routés sont des matrices MXFP4 : des codes E2M1 et une échelle par groupe de 32 poids. Le chemin de référence les
+décode en flottants. Les codes E2M1 doublés tiennent exactement dans un int8, et l'implémentation de référence de Mistral a des
+noyaux (`csrc/rocm/mxfp4_w4a8_gemv_rdna3.cu`) qui quantifient l'activation en int8 et réduisent chaque groupe avec des
+produits scalaires entiers. Les activations int8 ne sont pas les activations FP8 de l'entraînement : ce chemin change les
+sorties.
+
+## Décision
+
+Un chemin entier est **proposé** (`--int8-experts`, `integerExperts`) ; le chemin flottant reste le défaut et la référence.
+
+- **Activation** : par groupe de 32, `m = max(amax, 127e-12)`, `échelle = m / 127`, `q = arrondi(127 x / m)` (au plus proche,
+  pair en cas d'égalité) dans [-127, 127]. C'est la règle du noyau de référence, `arrondi(x / échelle)`, écrite pour que
+  toute machine donne les mêmes entiers : les activations des experts sont en BF16, donc `127 x` est exact et le quotient est
+  soit une égalité, soit loin d'une égalité, alors que `x / échelle` tombe près de `.5` pour des valeurs courantes
+  (`amax / 2`) et dépend de l'arrondi de la division.
+- **Pas de FP8 avant l'int8** : le chemin entier part de l'activation non arrondie, comme le noyau de référence, au lieu
+  d'enchaîner deux arrondis.
+- **Contrat d'accumulation**, que chaque version (AVX2, scalaire, puis VNNI et NEON) reproduit au bit près : huit
+  accumulateurs flottants, l'accumulateur `j` recevant pour chaque groupe la somme entière des poids `4j` à `4j+3` multipliée
+  (FMA) par le produit de l'échelle des poids et de celle de l'activation ; les huit s'additionnent dans l'ordre du produit
+  flottant.
+- **GPU** : tant qu'il n'a pas de noyau entier, le chemin entier garde tous les experts sur le processeur, pour que ce qui est
+  calculé ne dépende pas du contenu du cache.
+
+## Alternatives écartées
+
+- **Arrondir en FP8 puis en int8** : garde l'émulation de l'entraînement, mais perd deux fois de la précision et s'écarte du
+  noyau de référence. Mesuré ci-dessous.
+- **Remplacer le chemin flottant** : il n'y aurait plus de référence pour mesurer l'écart (ADR 0004).
+- **Échelles d'activation en puissances de 2** : la multiplication par l'échelle resterait nécessaire pour l'échelle des
+  poids, et la précision de l'int8 serait moins bien utilisée.
+
+## Conséquences
+
+Deux arithmétiques à maintenir pour les experts. Une conversation générée avec les experts entiers ne se compare pas bit à bit
+à la référence ; les chemins entiers se comparent entre eux.
+
+## Mesures
+
+Ryzen 9 3900X (AVX2, sans VNNI), Mistral 5 Nano.
+
+**Vitesse.** Un expert (768 × 4 096 puis 4 096 × 768, poids aléatoires) sur un fil, meilleure de 40 passes, scénario
+`Speed of the expert products` avec `LOCALMIND_TEST_TIMING=1` : 669 µs en flottants, 344 µs en entiers (1,95 fois plus vite,
+quantification des activations comprise).
+
+Dans le moteur, le gain est bien plus petit : `--run --cpu --mtp off --no-prefetch`, 40 tokens, température 0, trois
+répétitions, les experts routés passent de 63 à 65 ms par token à 57 à 58 ms (1,1 fois), et la génération de 3,5 à 3,6 tokens/s
+à 3,6 à 3,7. Sur douze fils, les experts ne sont manifestement pas limités par le seul calcul d'un cœur ; la part de la
+mémoire et de la répartition entre les fils n'a pas été mesurée.
+
+**Écart des sorties.** Trois prompts (anglais, français, code), 453 positions de réponse générées par la référence puis relues
+par chaque chemin (les mêmes tokens). Mesuré avec l'arrondi `x / échelle`, qui ne donne d'autres entiers que près des égalités. La divergence est celle de Kullback-Leibler depuis la référence (flottants, activations
+FP8).
+
+| Chemin | même token le plus probable | divergence moyenne | la plus grande |
+| --- | --- | --- | --- |
+| Experts entiers (retenu) | 429 / 453 (94,7 %) | 0,0138 | 0,17 |
+| Experts entiers après arrondi FP8 (écarté) | 431 / 453 (95,1 %) | 0,0154 | 0,68 |
+| Pour comparaison : tout le modèle sans émulation FP8 (`--full-precision`) | 434 / 453 (95,8 %) | 0,0111 | 0,15 |
+
+Le chemin entier s'écarte de la référence à peu près autant que le mode sans émulation FP8, qui existe déjà. Ces chiffres ne
+disent rien de la qualité des réponses, qui n'a pas été évaluée.

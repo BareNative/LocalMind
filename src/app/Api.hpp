@@ -57,7 +57,7 @@ void onGeneration(std::function<void(const std::string& json)> sink);
 ///   inspect   {repository, contextTokens, drafter, vision}
 ///                                              repository content and placement, here and on reference machines
 ///   download  {repository}   /   cancel {repository}
-///   load      {repository, trainedQuantization, gpu, contextTokens, drafter}
+///   load      {repository, trainedQuantization, integerExperts, gpu, contextTokens, drafter}
 ///                                              loads a local model in the engine (one at a time); the drafter of multi-token
 ///                                              prediction is loaded when the plan says so; drafter true or false forces it
 ///   unload
@@ -101,6 +101,7 @@ struct RunOptions {
     int         gpu = -2;   // Vulkan index; -1: CPU only; -2: the adapter the planner chose
     int         drafter = -1;   // multi-token prediction: 1 on, 0 off, -1 as the plan says
     bool        prefetch = true;       // start the routed experts of a block before its mixer
+    bool        integerExperts = false;   // W4A8 products for the routed experts instead of the float reference
     double      expertArenaGiB = -1;   // experts read directly from the storage into an arena of this size; 0: files mapped; < 0: as the plan says
 };
 /// Returns the statistics of the run as JSON ({"error": ...} on failure). `out(text, reasoning)` gets each piece.

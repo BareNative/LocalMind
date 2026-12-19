@@ -52,6 +52,7 @@ target_sources(localmind_core
         src/core/Tools.cppm
     PRIVATE
         src/core/HardwareProbe.cpp
+        src/core/KernelsW4A8.cpp
         src/core/HardwareBench.cpp
         src/core/Gpu.cpp
         src/core/HubClient.cpp

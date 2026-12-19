@@ -234,6 +234,7 @@ namespace {
                 .set("expertsTotal", static_cast<std::uint64_t>(usage.size() * g.experts))
                 .set("expertArenaSlots", store ? static_cast<std::uint64_t>(store->capacity()) : 0)
                 .set("threads", kernels::threads())
+                .set("integerExperts", integerExperts)
                 .set("drafter", drafter != nullptr);
         }
         const std::vector<std::vector<std::uint32_t>>& expertUsage() const override { return usage; }
@@ -411,6 +412,7 @@ namespace {
 
         Geometry                                          g;
         bool                                              quantize = true;
+        bool                                              integerExperts = false;
         std::vector<std::unique_ptr<MappedFile>>          files;
         std::vector<std::vector<std::uint16_t>>           owned;   // FP8-rounded matrices
         std::unique_ptr<compute::Device>                  device;
@@ -758,7 +760,8 @@ namespace {
 
     NemoChonk::NemoChonk(const model::ModelInfo& info, const LoadOptions& options, const std::function<void(double, const std::string&)>& progress) {
         if (!info.complete || info.tensors.empty()) throw std::runtime_error("the model is not completely present on this machine");
-        quantize = options.trainedQuantization;
+        quantize       = options.trainedQuantization;
+        integerExperts = options.integerExperts;
         if (options.threads > 0) kernels::setThreads(options.threads);
         tensors = info.tensors;
         for (const auto& t : tensors) byName.emplace(t.name, &t);
@@ -883,7 +886,9 @@ namespace {
             // fills as the router asks: no waiting at load, and the cache holds what this conversation uses.
             const std::uint64_t expertBytes = g.expertHidden * g.latent + g.expertHidden * g.latent / 16;
             const auto          wanted      = static_cast<std::uint32_t>(std::min<std::uint64_t>(budget / expertBytes, usage.size() * g.experts));
-            if (wanted > 0 && g.expertsPerToken <= 16) {
+            // The device has no integer products yet: with them asked for, every expert stays on the CPU, so that what is
+            // computed does not depend on what the cache holds.
+            if (wanted > 0 && g.expertsPerToken <= 16 && !integerExperts) {
                 device->configureExperts(g.latent, g.expertHidden, g.clampScale, quantize, wanted);
                 slotOf.assign(usage.size(), std::vector<std::int32_t>(g.experts, -1));
                 slotOwner.assign(device->expertSlots(), UINT32_MAX);
@@ -1409,14 +1414,32 @@ namespace {
         float total = 0;
         for (std::size_t k = 0; k < g.expertsPerToken; ++k) total += weight[k] = kernels::sigmoid(routerLogits[order[k]]);
         for (auto& w : weight) w = w / total * g.routedScale;
-        if (quantize) kernels::fakeQuantFp8(latent.data(), g.latent, 32);   // W4A8: the experts read an FP8 activation
+        // The experts read an FP8 activation, unless they quantise it to int8 themselves: not both roundings in a row.
+        if (quantize && !integerExperts) kernels::fakeQuantFp8(latent.data(), g.latent, 32);
     }
 
     /// One expert on the CPU: latent -> hidden -> latent.
     void NemoChonk::computeExpert(const Expert& expert, const float* latent, float* hidden, float* out) {
-        kernels::matvecMxfp4(expert.w1, expert.s1, g.expertHidden, g.latent, latent, hidden);
+        std::vector<std::int8_t> values;
+        std::vector<float>       scales;
+        const auto quantizeFor = [&](const float* x, std::size_t count) {
+            values.resize(count);
+            scales.resize(count / 32);
+            kernels::quantizeInt8(x, count, values.data(), scales.data());
+        };
+        if (integerExperts) {
+            quantizeFor(latent, g.latent);
+            kernels::matvecW4A8(expert.w1, expert.s1, g.expertHidden, g.latent, values.data(), scales.data(), hidden);
+        }
+        else
+            kernels::matvecMxfp4(expert.w1, expert.s1, g.expertHidden, g.latent, latent, hidden);
         for (std::size_t i = 0; i < g.expertHidden; ++i) hidden[i] = roundBf16(hidden[i]);
         kernels::clampedRelu2(hidden, g.expertHidden, g.clampScale);
+        if (integerExperts) {
+            quantizeFor(hidden, g.expertHidden);
+            kernels::matvecW4A8(expert.w2, expert.s2, g.latent, g.expertHidden, values.data(), scales.data(), out);
+            return;
+        }
         if (quantize) kernels::fakeQuantFp8(hidden, g.expertHidden, 32);
         kernels::matvecMxfp4(expert.w2, expert.s2, g.latent, g.expertHidden, hidden, out);
     }
@@ -1631,14 +1654,31 @@ namespace {
                     // The tokens that chose this expert go through it together: its weights are decoded once for all of them.
                     std::vector<float> latents(n * g.latent), hidden(n * g.expertHidden), results(n * g.latent);
                     for (std::size_t i = 0; i < n; ++i) std::copy_n(routes[list[i].first].latent.data(), g.latent, latents.data() + i * g.latent);
-                    kernels::matmulMxfp4(expert.w1, expert.s1, g.expertHidden, g.latent, latents.data(), n, hidden.data());
+                    std::vector<std::int8_t> values;
+                    std::vector<float>       scales;
+                    const auto quantizeAll = [&](const std::vector<float>& x, std::size_t width) {   // the n activations of `x`
+                        values.resize(x.size());
+                        scales.resize(x.size() / 32);
+                        for (std::size_t i = 0; i < n; ++i) kernels::quantizeInt8(x.data() + i * width, width, values.data() + i * width, scales.data() + i * width / 32);
+                    };
+                    if (integerExperts) {
+                        quantizeAll(latents, g.latent);
+                        kernels::matmulW4A8(expert.w1, expert.s1, g.expertHidden, g.latent, values.data(), scales.data(), n, hidden.data());
+                    }
+                    else
+                        kernels::matmulMxfp4(expert.w1, expert.s1, g.expertHidden, g.latent, latents.data(), n, hidden.data());
                     for (std::size_t i = 0; i < n; ++i) {
                         float* h = hidden.data() + i * g.expertHidden;
                         for (std::size_t e = 0; e < g.expertHidden; ++e) h[e] = roundBf16(h[e]);
                         kernels::clampedRelu2(h, g.expertHidden, g.clampScale);
-                        if (quantize) kernels::fakeQuantFp8(h, g.expertHidden, 32);
+                        if (quantize && !integerExperts) kernels::fakeQuantFp8(h, g.expertHidden, 32);
                     }
-                    kernels::matmulMxfp4(expert.w2, expert.s2, g.latent, g.expertHidden, hidden.data(), n, results.data());
+                    if (integerExperts) {
+                        quantizeAll(hidden, g.expertHidden);
+                        kernels::matmulW4A8(expert.w2, expert.s2, g.latent, g.expertHidden, values.data(), scales.data(), n, results.data());
+                    }
+                    else
+                        kernels::matmulMxfp4(expert.w2, expert.s2, g.latent, g.expertHidden, hidden.data(), n, results.data());
                     for (std::size_t i = 0; i < n; ++i) std::copy_n(results.data() + i * g.latent, g.latent, routes[list[i].first].outputs.data() + list[i].second * g.latent);
                 }
             });

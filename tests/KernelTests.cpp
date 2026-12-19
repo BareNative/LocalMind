@@ -8,6 +8,7 @@
 // LLM: LOCALMIND_TEST_SOFTWARE_GPU=1 runs the Vulkan products on lavapipe and fails when none is found
 
 #include <algorithm>
+#include <chrono>
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
@@ -87,6 +88,132 @@ const Scenario numberFormats{"Number formats and products", [] {
             double expected = 0;
             for (std::size_t c = 0; c < 40; ++c) expected += static_cast<double>(bf16ToFloat(w[40 + c])) * in[c];
             expect(std::fabs(expected - out[1]) < 1e-4, "BF16 product");
+        });
+    });
+}};
+
+// The integer products against their definition written out in plain C++: whatever instructions the build uses, the result
+// is that one, bit for bit.
+const Scenario integerProducts{"W4A8 integer products", [] {
+    given("activations of very different magnitudes and MXFP4 matrices", [&] {
+        then("the int8 activations and the products are those of their definition, together as one by one, and close to the float ones", [&] {
+            using namespace lm::kernels;
+            std::mt19937                    random(13);
+            std::normal_distribution<float> normal(0.0F, 1.0F);
+            const std::size_t rows = 37, columns = 160, count = 19, groups = columns / 32;
+            std::vector<std::uint8_t> codes(rows * columns / 2), scales(rows * groups);
+            for (auto& c : codes) c = static_cast<std::uint8_t>(random());
+            for (auto& s : scales) s = static_cast<std::uint8_t>(120 + random() % 8);
+            scales[3] = 0;   // the exponent of a group of zeros
+            std::vector<float> x(count * columns);
+            for (std::size_t i = 0; i < x.size(); ++i) x[i] = normal(random) * ((i / 32) % 3 == 0 ? 100.0F : (i / 32) % 3 == 1 ? 1.0F : 0.001F);
+            std::fill(x.begin() + 32, x.begin() + 64, 0.0F);
+            x[64] = 127.0F, x[65] = 0.5F, x[66] = 1.5F, x[67] = -2.5F;   // with a scale of 1: ties, to even
+            for (std::size_t i = 68; i < 96; ++i) x[i] = 0.0F;
+
+            std::vector<std::int8_t> values(x.size());
+            std::vector<float>       xScales(count * groups);
+            for (std::size_t t = 0; t < count; ++t) quantizeInt8(x.data() + t * columns, columns, values.data() + t * columns, xScales.data() + t * groups);
+            bool quantised = true;
+            for (std::size_t g = 0; g < count * groups; ++g) {
+                float amax = 0;
+                for (std::size_t i = g * 32; i < g * 32 + 32; ++i) amax = std::max(amax, std::fabs(x[i]));
+                const float divisor = std::max(amax, 127e-12F);
+                quantised           = quantised && xScales[g] == divisor / 127.0F;
+                for (std::size_t i = g * 32; i < g * 32 + 32; ++i)
+                    quantised = quantised && values[i] == static_cast<int>(std::nearbyint(std::clamp(x[i] * 127.0F / divisor, -127.0F, 127.0F)));
+            }
+            expect(quantised, "one scale per 32 values, rounded to the nearest int8");
+            expect(values[64] == 127 && values[65] == 0 && values[66] == 2 && values[67] == -2, "ties go to the even value, the largest to 127");
+
+            std::vector<float> together(count * rows), alone(rows), inFloats(rows);
+            matmulW4A8(codes.data(), scales.data(), rows, columns, values.data(), xScales.data(), count, together.data());
+            static const int doubled[8] = {0, 1, 2, 3, 4, 6, 8, 12};
+            bool defined = true, identical = true;
+            double worst = 0, largest = 0;
+            for (std::size_t t = 0; t < count; ++t) {
+                matvecW4A8(codes.data(), scales.data(), rows, columns, values.data() + t * columns, xScales.data() + t * groups, alone.data());
+                identical = identical && std::equal(alone.begin(), alone.end(), together.begin() + static_cast<std::ptrdiff_t>(t * rows));
+                matvecMxfp4(codes.data(), scales.data(), rows, columns, x.data() + t * columns, inFloats.data());
+                for (std::size_t r = 0; r < rows; ++r) {
+                    float lane[8] = {};
+                    for (std::size_t g = 0; g < groups; ++g) {
+                        const std::uint8_t exponent = scales[r * groups + g];
+                        const float        scale    = (exponent == 0 ? 0.0F : std::ldexp(1.0F, static_cast<int>(exponent) - 128)) * xScales[t * groups + g];
+                        for (std::size_t j = 0; j < 8; ++j) {
+                            int sum = 0;
+                            for (std::size_t c = g * 32 + 4 * j; c < g * 32 + 4 * j + 4; ++c) {
+                                const std::uint8_t byte = codes[r * columns / 2 + c / 2];
+                                const unsigned     code = c % 2 == 0 ? byte & 0x0FU : byte >> 4;
+                                sum += (code & 8U ? -1 : 1) * doubled[code & 7U] * values[t * columns + c];
+                            }
+                            lane[j] = std::fma(static_cast<float>(sum), scale, lane[j]);
+                        }
+                    }
+                    const float expected = ((lane[0] + lane[4]) + (lane[2] + lane[6])) + ((lane[1] + lane[5]) + (lane[3] + lane[7]));
+                    defined              = defined && alone[r] == expected;
+                    worst                = std::max(worst, static_cast<double>(std::fabs(alone[r] - inFloats[r])));
+                    largest              = std::max(largest, static_cast<double>(std::fabs(inFloats[r])));
+                }
+            }
+            expect(defined, "the integer product is the one of its definition, bit for bit");
+            expect(identical, "matmulW4A8 gives every activation the result of matvecW4A8, bit for bit");
+            expect(largest > 0 && worst / largest < 2e-2, "and stays close to the float product of the same activation");
+        });
+    });
+}};
+
+// Times one expert with each arithmetic on one thread. It checks nothing a build could fail: only run when asked.
+const Scenario integerSpeed{"Speed of the expert products", [] {
+    const bool asked = std::getenv("LOCALMIND_TEST_TIMING") != nullptr;
+    given("one expert of Mistral 5 Nano with random weights", [&] {
+        then("the time of each path is printed", [&] {
+            if (!asked) skip("LOCALMIND_TEST_TIMING is not set");
+            using namespace lm::kernels;
+            constexpr std::size_t latent = 768, hidden = 4096;
+            std::mt19937                    random(17);
+            std::normal_distribution<float> normal(0.0F, 1.0F);
+            std::vector<std::uint8_t> w1(hidden * latent / 2), s1(hidden * latent / 32), w2(latent * hidden / 2), s2(latent * hidden / 32);
+            for (auto* codes : {&w1, &w2})
+                for (auto& c : *codes) c = static_cast<std::uint8_t>(random());
+            for (auto* scales : {&s1, &s2})
+                for (auto& e : *scales) e = static_cast<std::uint8_t>(120 + random() % 4);
+            std::vector<float> in(latent), mid(hidden), out(latent), scalesIn(latent / 32), scalesMid(hidden / 32);
+            std::vector<std::int8_t> in8(latent), mid8(hidden);
+            for (auto& v : in) v = normal(random);
+
+            // The best of several passes: a disturbance can only slow one down.
+            const auto best = [](const auto& pass) {
+                double fastest = 1e9;
+                for (int i = 0; i < 40; ++i) {
+                    const auto start = std::chrono::steady_clock::now();
+                    pass();
+                    fastest = std::min(fastest, std::chrono::duration<double>(std::chrono::steady_clock::now() - start).count());
+                }
+                return fastest * 1e6;
+            };
+            const auto activation = [&] {
+                for (auto& v : mid) v = roundBf16(v);
+                clampedRelu2(mid.data(), hidden, 16.0F);
+            };
+            const double inFloats = best([&] {
+                std::vector<float> rounded = in;
+                fakeQuantFp8(rounded.data(), latent, 32);
+                matvecMxfp4(w1.data(), s1.data(), hidden, latent, rounded.data(), mid.data());
+                activation();
+                fakeQuantFp8(mid.data(), hidden, 32);
+                matvecMxfp4(w2.data(), s2.data(), latent, hidden, mid.data(), out.data());
+            });
+            const double first = out[0];
+            const double inIntegers = best([&] {
+                quantizeInt8(in.data(), latent, in8.data(), scalesIn.data());
+                matvecW4A8(w1.data(), s1.data(), hidden, latent, in8.data(), scalesIn.data(), mid.data());
+                activation();
+                quantizeInt8(mid.data(), hidden, mid8.data(), scalesMid.data());
+                matvecW4A8(w2.data(), s2.data(), latent, hidden, mid8.data(), scalesMid.data(), out.data());
+            });
+            expect(std::isfinite(first) && std::isfinite(out[0]), "both paths ran");
+            std::printf("expert on one thread: float %.0f us, W4A8 %.0f us (%.2f times as fast)\n", inFloats, inIntegers, inFloats / inIntegers);
         });
     });
 }};

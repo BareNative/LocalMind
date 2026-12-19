@@ -219,6 +219,8 @@ void usage() {
               "      [--threads n] [--full-precision] [--cpu | --gpu <vulkan index>]\n"
               "      [--mtp auto|on|off]        multi-token prediction (default: as the placement plan says)\n"
               "      [--no-prefetch]            start the routed experts after the mixer of their block, not beside it\n"
+              "      [--int8-experts]           integer W4A8 products for the routed experts (the outputs differ; default:\n"
+              "                                 the float reference)\n"
               "      [--expert-ram <GiB>]       read the routed experts with direct I/O into this much memory (0: map the\n"
               "                                 files; default: as the placement plan says)\n"
               "\n"
@@ -269,6 +271,7 @@ int main(int argc, char** argv) {
         else if (a == "--cpu") run.gpu = -1;
         else if (a == "--gpu") run.gpu = std::stoi(next());
         else if (a == "--no-prefetch") run.prefetch = false;
+        else if (a == "--int8-experts") run.integerExperts = true;
         else if (a == "--expert-ram") run.expertArenaGiB = std::max(0.0, std::stod(next()));
         else if (a == "--mtp") {
             const auto value = next();

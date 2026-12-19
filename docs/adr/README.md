@@ -36,3 +36,4 @@ qui suit les choix existants n'en demande pas.
 | [0013](0013-lectures-directes-des-experts.md) | Lire par E/S directes les experts qui ne tiennent pas en RAM | proposée |
 | [0014](0014-profil-d-usage-des-experts.md) | Garder un profil d'usage des experts d'une session à l'autre | proposée |
 | [0015](0015-experts-lances-avant-le-melangeur.md) | Lancer les experts routés d'un bloc avant son mélangeur | proposée |
+| [0016](0016-experts-entiers-w4a8.md) | Calculer au choix les experts routés en entiers (W4A8) | proposée |
