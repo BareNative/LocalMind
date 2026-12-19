@@ -84,6 +84,9 @@ namespace {
     const std::uint32_t addCode[] = {
 #include "add.spv.inc"
     };
+    const std::uint32_t fakeQuantBlocksCode[] = {
+#include "fake_quant_blocks.spv.inc"
+    };
     const std::uint32_t sparseAttendCode[] = {
 #include "sparse_attend.spv.inc"
     };
@@ -239,6 +242,7 @@ namespace {
             stepPipeline(rmsNormCode, sizeof rmsNormCode, normStep);
             stepPipeline(clampedRelu2Code, sizeof clampedRelu2Code, activationStep);
             stepPipeline(addCode, sizeof addCode, addStep);
+            stepPipeline(fakeQuantBlocksCode, sizeof fakeQuantBlocksCode, blockQuantStep);
             stepPipeline(fp8RowsCode, sizeof fp8RowsCode, rowsStep);
             stepPipeline(layerNormCode, sizeof layerNormCode, layerStep);
             stepPipeline(indexerScoresCode, sizeof indexerScoresCode, scoreStep);
@@ -305,7 +309,7 @@ namespace {
             destroy(hostUpload);
             destroy(hostDownload);
             for (auto& store : stores) destroy(store.buffer);
-            for (const StepShader& step : {roundStep, quantStep, convolveStep, recurStep, gateStep, mixStep, writeStep, normStep, activationStep, addStep, rowsStep, layerStep, scoreStep, topStep, attendStep}) {
+            for (const StepShader& step : {roundStep, quantStep, convolveStep, recurStep, gateStep, mixStep, writeStep, normStep, activationStep, addStep, rowsStep, layerStep, scoreStep, topStep, attendStep, blockQuantStep}) {
                 if (step.pipeline != VK_NULL_HANDLE) vkDestroyPipeline(device, step.pipeline, nullptr);
                 if (step.module != VK_NULL_HANDLE) vkDestroyShaderModule(device, step.module, nullptr);
             }
@@ -833,12 +837,16 @@ namespace {
                 order(recording, {in(at[0], n)}, {in(at[0], n)});
                 dispatch(recording, roundStep.pipeline, any, {n, at[0]}, n);
                 return;
-            case Kind::fakeQuantFp8:
-                if (n % 32 != 0) throw std::runtime_error("FP8 rounding goes by blocks of 32");
+            case Kind::fakeQuantFp8: {
+                const std::uint32_t block = at[2];
+                if (block == 0 || n % block != 0) throw std::runtime_error("FP8 rounding goes by whole blocks");
                 if (at[0] != at[1]) apart(in(at[1], n), {in(at[0], n)});   // in place, a block is read before it is written
                 order(recording, {in(at[0], n)}, {in(at[1], n)});
-                dispatch(recording, quantStep.pipeline, any, {n / 32, at[0], at[1]}, n / 32);
+                // Blocks of 32, those of the matrices, have a shader the experts share.
+                if (block == 32) dispatch(recording, quantStep.pipeline, any, {n / 32, at[0], at[1]}, n / 32);
+                else dispatch(recording, blockQuantStep.pipeline, any, {n / block, at[0], at[1], block}, n / block);
                 return;
+            }
             case Kind::mixStreams: {
                 const auto streams = in(at[0], n * 3);
                 apart(in(at[1], n), {streams});
@@ -1158,7 +1166,7 @@ namespace {
         std::size_t                      workFloats = 0, uploadFloats = 0, downloadFloats = 0;
         VkDescriptorSet                  plainSet = VK_NULL_HANDLE;
         std::vector<Store>               stores;
-        StepShader                       roundStep, quantStep, convolveStep, recurStep, gateStep, mixStep, writeStep, normStep, activationStep, addStep, rowsStep, layerStep, scoreStep, topStep, attendStep;
+        StepShader                       roundStep, quantStep, convolveStep, recurStep, gateStep, mixStep, writeStep, normStep, activationStep, addStep, rowsStep, layerStep, scoreStep, topStep, attendStep, blockQuantStep;
         VkDeviceSize                     maxRange = 0;
         std::uint32_t                    maxGroups = 0;
         std::string                      deviceName;

@@ -272,6 +272,15 @@ void sparseAttention(lm::compute::Device& device) {
     // selection is compared on the same cached keys.
     for (std::size_t j = 0; j < positions; ++j) indexCache.push(gotNormed.data() + j * indexWidth);
 
+    // The indexer's query is rounded by blocks of its own size, not of 32.
+    std::vector<float> rounded(indexQueries), gotRounded(indexQueries.size());
+    lm::kernels::fakeQuantFp8(rounded.data(), rounded.size(), indexWidth / 2);
+    program.clear();
+    program.fakeQuantFp8(indexQueriesAt, normedAt, indexHeads * indexWidth, indexWidth / 2);
+    program.download(normedAt, gotRounded.data(), indexHeads * indexWidth);
+    device.run(program);
+    expect(gotRounded == rounded, "FP8 rounding by blocks of any size is that of the CPU");
+
     for (const std::uint32_t topK : {few, many}) {
         const auto count    = std::min(topK, positions);
         const auto selected = lm::kernels::indexerSelect(indexQueries.data(), scaled.data(), indexHeads, indexCache, topK);

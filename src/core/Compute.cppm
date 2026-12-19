@@ -81,8 +81,8 @@ public:
     void matvec(MatrixId matrix, Address x, Address y) { add({.kind = Kind::matvec, .matrix = matrix, .at = {x, y}}); }
     /// lm::kernels::roundBf16 on each value, in place.
     void roundBf16(Address at, std::uint32_t count) { add({.kind = Kind::roundBf16, .at = {at}, .count = count}); }
-    /// lm::kernels::fakeQuantFp8 by blocks of 32: `count` is a multiple of 32.
-    void fakeQuantFp8(Address from, Address to, std::uint32_t count) { add({.kind = Kind::fakeQuantFp8, .at = {from, to}, .count = count}); }
+    /// lm::kernels::fakeQuantFp8 by blocks of `block` values: `count` is a multiple of it.
+    void fakeQuantFp8(Address from, Address to, std::uint32_t count, std::uint32_t block = 32) { add({.kind = Kind::fakeQuantFp8, .at = {from, to, block}, .count = count}); }
     /// lm::kernels::gdpConvolve: `filter` holds channels x 4 BF16 values (Device::addData).
     void gdpConvolve(MatrixId filter, Address raw, Address state, Address out, std::uint32_t channels) {
         add({.kind = Kind::gdpConvolve, .matrix = filter, .at = {raw, state, out}, .count = channels});
