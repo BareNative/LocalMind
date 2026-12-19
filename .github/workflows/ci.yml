@@ -123,8 +123,9 @@ jobs:
         shell: bash
         run: ctest --test-dir build --output-on-failure -C Release
 
-      # The Vulkan products (matrices, experts) are compared with the CPU ones on lavapipe, the software rasteriser of Mesa: no GPU
-      # is needed. The variable makes the test run on it (it skips software adapters otherwise) and fail when it finds no adapter.
+      # The Vulkan products (matrices, experts), then the whole GPU engine on a synthetic checkpoint, are compared with the CPU ones
+      # on lavapipe, the software rasteriser of Mesa: no GPU is needed. The variable makes the tests run on it (they skip software
+      # adapters otherwise) and fail when they find no adapter.
       - name: Vulkan tests on lavapipe
         if: runner.os == 'Linux'
         shell: bash
@@ -133,6 +134,8 @@ jobs:
           VK_DRIVER_FILES=/usr/share/vulkan/icd.d/lvp_icd.json LOCALMIND_TEST_SOFTWARE_GPU=1 build/localmind_tests --exact "Vulkan products against the CPU" | tee lavapipe.log
           grep -q "^GPU product on llvmpipe" lavapipe.log
           grep -q "^GPU experts: " lavapipe.log
+          VK_DRIVER_FILES=/usr/share/vulkan/icd.d/lvp_icd.json LOCALMIND_TEST_SOFTWARE_GPU=1 build/localmind_tests --exact "The GPU engine against the CPU on a synthetic checkpoint" | tee lavapipe-engine.log
+          grep -q "^GPU engine on llvmpipe" lavapipe-engine.log
 
       # The OpenAI client holds conversations with the server and a scripted model (the real tokenizer, canned answers): on the
       # local machine without a token, with a token that was given, and beyond the local machine, where the server makes one up.
