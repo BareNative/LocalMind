@@ -512,3 +512,44 @@ const Scenario engineThroughTheArena{"The engine reading experts through the are
 }};
 
 }   // namespace
+
+const Scenario tinyPackedTrunk{"The trunk on one byte per weight computes what BF16 computes, bit for bit", [] {
+    given("a synthetic checkpoint with a scale drawn for each block of its FP8 matrices", [&] {
+        then("on the CPU and on the device, token by token, in chunks and with the drafter, every logit is the same", [&] {
+            const tiny::Checkpoint checkpoint{tiny::Shape{.variedScales = true}};
+            const auto             info = checkpoint.info();
+            std::vector<std::int32_t> ids;
+            for (std::int32_t i = 0; i < 24; ++i) ids.push_back(16 + (i * 37) % 250);
+
+            // The CPU first, then every adapter the tests use.
+            std::vector<int> devices{-1};
+            const bool       softwareGpu = std::getenv("LOCALMIND_TEST_SOFTWARE_GPU") != nullptr;
+            if (lm::compute::available())
+                for (const auto& gpu : lm::hw::enumerateVulkan())
+                    if (gpu.kind != lm::hw::GpuKind::software || softwareGpu) devices.push_back(gpu.vulkanIndex);
+
+            for (const int gpu : devices) {
+                lm::engine::LoadOptions options;
+                options.gpu         = gpu;
+                options.drafter     = true;
+                options.packedTrunk = false;
+                const auto halves   = lm::engine::load(info, options);
+                options.packedTrunk = true;
+                const auto bytes    = lm::engine::load(info, options);
+
+                const auto reference = feed(*halves, ids, true);
+                const auto packed    = feed(*bytes, ids, true);
+                expect(packed.first == reference.first && packed.second == reference.second, "token by token, the same logits and the same proposals");
+                halves->reset();
+                bytes->reset();
+                expect(bytes->forwardMany(ids) == halves->forwardMany(ids), "in one chunk, the same logits");
+
+                if (gpu >= 0) {
+                    const auto onHalves = halves->description(), onBytes = bytes->description();
+                    expect(onBytes["matricesOnDevice"].asInt() == onHalves["matricesOnDevice"].asInt() && onBytes["matricesOnDevice"].asInt() > 0, "the same matrices are on the device");
+                    expect(onBytes["matrixBytes"].asInt() < onHalves["matrixBytes"].asInt(), "and they take less of its memory");
+                }
+            }
+        });
+    });
+}};

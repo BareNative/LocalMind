@@ -9,6 +9,7 @@
 
 #pragma once
 #include <bit>
+#include <cmath>
 #include <cstdint>
 #include <cstring>
 #include <filesystem>
@@ -36,6 +37,7 @@ struct Shape {
     /// Two blocks of each mixer, with a dense feed-forward and a mixture of experts behind each kind.
     std::string pattern = "M-*EME*-";
     bool        scattered = false;   // another tensor between the two matrices of each expert
+    bool        variedScales = false;   // a scale drawn for each block of the scaled matrices, instead of one for all
 };
 
 class Checkpoint {
@@ -140,7 +142,9 @@ private:
     void matrix(const std::string& prefix, std::size_t rows, std::size_t columns, float spread, bool scaled = false) {
         half(prefix + ".weight", {rows, columns}, spread);
         if (!scaled) return;
-        const std::vector<float> scales(rows * (columns / 32), 1.0F / 512.0F);
+        std::vector<float> scales(rows * (columns / 32), 1.0F / 512.0F);
+        if (s.variedScales)   // from a generator of their own: the weights are those of the checkpoint with one scale
+            for (auto& scale : scales) scale = std::ldexp(1.0F, -11 + static_cast<int>(scaleRandom() % 5));
         add(prefix + ".qscale_weight", "F32", {rows, columns / 32}, scales.data(), scales.size() * 4);
     }
     void mxfp4(const std::string& prefix, std::size_t rows, std::size_t columns) {
@@ -263,7 +267,7 @@ private:
         data.clear();
     }
 
-    std::mt19937 random;
+    std::mt19937 random, scaleRandom{97};
     std::string  header, data;
 };
 
