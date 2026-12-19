@@ -347,8 +347,11 @@ namespace {
         void finishAttention(Block& b, const Attending& run);
         /// A token computed by one program over all the blocks, the residual streams staying on the device: the host comes in only
         /// where the router asks for an expert the device does not hold. `residual` receives the streams after the last block.
-        bool        wholeTokenOnDevice() const;
-        void        tokenOnDevice();
+        bool        wholeTokenOnDevice(std::size_t tokens) const;
+        /// With `keep`: the state of the mixers after this token, number *keep of a chunk of `chunk`, goes to the journal.
+        void        tokenOnDevice(std::optional<std::size_t> keep, std::size_t chunk);
+        /// The body of forward(), its token number *keep of a chunk whose journal is being kept, if any.
+        const std::vector<float>* readToken(std::int32_t token, bool wantLogits, std::optional<std::size_t> keep, std::size_t chunk);
         /// Floats a token keeps in the working memory across the sublayers.
         std::size_t tokenFloats() const;
         std::size_t channels(const Block& b) const { return b.wq.rows + b.wk.rows + b.wv.rows; }
@@ -1992,17 +1995,17 @@ namespace {
         return streams * g.dim + 5 * g.dim + (g.dim + 63) / 64 + 2 * g.experts + 3 * k + k * (g.expertHidden + g.latent) + 4 * g.latent + 2 * ((g.latent + 63) / 64) + compute::Program::routedScratch(static_cast<std::uint32_t>(k));
     }
 
-    bool NemoChonk::wholeTokenOnDevice() const {
+    bool NemoChonk::wholeTokenOnDevice(std::size_t tokens) const {
         if (!tokenPrograms) return false;
         for (const auto& b : blocks) {
-            if (!b.linearAttention && b.keys.rows() >= deviceCapacity) return false;
+            if (!b.linearAttention && b.keys.rows() + tokens > deviceCapacity) return false;
             // The programs compute float experts, and need their cache.
             if (b.feedForward == 2 && (slotOf.empty() || integerExperts)) return false;
         }
         return true;
     }
 
-    void NemoChonk::tokenOnDevice() {
+    void NemoChonk::tokenOnDevice(std::optional<std::size_t> keep, std::size_t chunk) {
         enum Part : std::uint32_t { residualPart, linearPart, sparsePart, routedPart, sharedPart };
         const auto u   = [](std::size_t v) { return static_cast<std::uint32_t>(v); };
         const auto dim = u(g.dim), width = u(streams * g.dim), experts = u(g.experts), k = u(g.expertsPerToken), latent = u(g.latent), hidden = u(g.expertHidden);
@@ -2042,7 +2045,7 @@ namespace {
                     readNormOf(b.attention.read, b.attentionGain, normedAt);
                     if (b.feedForward == 2) readNormOf(b.shortcutRead, b.shortcutGain, shortcutAt);
                     program.mark(b.linearAttention ? linearPart : sparsePart);
-                    if (b.linearAttention) appendMixer(program, b, 1, normedAt, updateAt, deviceScratch, std::nullopt, 1);
+                    if (b.linearAttention) appendMixer(program, b, 1, normedAt, updateAt, deviceScratch, keep, chunk);
                     else appendAttention(program, b, 1, normedAt, updateAt, deviceScratch, attending[i] = {});
                     if (b.feedForward == 2) {
                         program.mark(routedPart);
@@ -2258,8 +2261,12 @@ namespace {
     const std::vector<float>* NemoChonk::forward(std::int32_t token, bool wantLogits) {
         if (token < 0 || static_cast<std::size_t>(token) >= g.vocabulary) throw std::runtime_error("token id out of range");
         if (fed.size() >= g.maxPositions) throw std::runtime_error("the context window of " + std::to_string(g.maxPositions) + " tokens is full");
+        journal.tokens = 0;
+        return readToken(token, wantLogits, std::nullopt, 1);
+    }
+
+    const std::vector<float>* NemoChonk::readToken(std::int32_t token, bool wantLogits, std::optional<std::size_t> keep, std::size_t chunk) {
         midToken                 = true;
-        journal.tokens           = 0;
         replacementsLeft         = 24;   // experts that may replace cached ones while this token is computed
         const std::uint16_t* row = embedding + static_cast<std::size_t>(token) * g.dim;
         for (std::size_t s = 0; s < streams; ++s)
@@ -2268,8 +2275,8 @@ namespace {
         // The token that follows the previous position is now known: the drafter caches it.
         if (drafter && !fed.empty()) drafterCommit(token, drafter->hidden.data());
 
-        const bool whole = wholeTokenOnDevice();
-        if (whole) tokenOnDevice();
+        const bool whole = wholeTokenOnDevice(1);
+        if (whole) tokenOnDevice(keep, chunk);
         for (std::size_t i = 0; i < blocks.size() && !whole; ++i) {
             Block& b = blocks[i];
             {
@@ -2363,6 +2370,19 @@ namespace {
         }
         midToken                 = true;
         allowance.assign(count, 24);   // experts that may replace cached ones while each token is computed
+        // Tokens whose logits are wanted are few (multi-token prediction): each goes in its own program when it can, with the
+        // arithmetic of forward(); a prompt goes layer by layer, its experts read once.
+        if (logitsOut != nullptr && wholeTokenOnDevice(count)) {
+            logitsOut->resize(count);
+            if (drafter) journal.hidden.resize(count);
+            for (std::size_t t = 0; t < count; ++t) {
+                replacementsLeft = 24;
+                (*logitsOut)[t]  = *readToken(chunk[t], true, t, count);
+                if (drafter) journal.hidden[t] = drafter->hidden;
+            }
+            journal.tokens = count;
+            return;
+        }
         const std::size_t   width = streams * g.dim;
         std::vector<float>  state(count * width), shortcuts(count * g.dim), mixes(count * g.dim), updates(count * g.dim), extras(count * g.dim);
         for (std::size_t t = 0; t < count; ++t) {

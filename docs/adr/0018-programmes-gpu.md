@@ -41,6 +41,9 @@ enregistrée dans une seule soumission.
   sont lancés par des dispatchs indirects dans les seules arènes qui les portent. Si un expert choisi n'est pas en VRAM, un
   drapeau (le float 0 de la mémoire de travail) arrête le programme : les étapes suivantes ne calculent rien, l'hôte calcule
   les experts de ce bloc comme avant, puis un nouveau programme reprend à sa sous-couche feed-forward.
+- Les petits lots dont on veut les logits (la vérification de la prédiction multi-tokens) passent eux aussi par ce
+  programme, un token après l'autre : `forward` et `forwardMany` font ainsi la même arithmétique, au bit près. Un prompt
+  reste lu couche par couche, ses experts lus une fois.
 - Le temps par partie du modèle vient des horodatages Vulkan du programme, plus de chronomètres de l'hôte autour de chaque
   sous-couche.
 - `LoadOptions::devicePrograms = false` garde les étapes sur l'hôte, comme référence des scénarios.
