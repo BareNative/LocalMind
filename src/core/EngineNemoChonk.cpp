@@ -253,6 +253,10 @@ namespace {
             if (lost) throw std::runtime_error("cannot read the routed experts from the weight files");
         }
         experts::Store::Heat heat() const;
+        /// How much an expert is worth keeping in a cache: what the saved profile gives it and what this session asked of it.
+        std::uint64_t        worth(std::size_t key) const { return (prior.empty() ? 0 : prior[key]) + std::uint64_t{usage[key / g.experts][key % g.experts]}; }
+        /// The saved profile, scaled to the weight of a couple of hundred tokens, so that a new workload soon overtakes it.
+        void                 seedProfile(const std::vector<float>& profile);
         void                 forgetCachedExperts();
         /// Starts the figures of a generation over, those of the store included.
         void                 resetCounters();
@@ -380,6 +384,7 @@ namespace {
         std::uint64_t                           clock = 0;
         Stats                                   counters;
         std::vector<std::vector<std::uint32_t>> usage;
+        std::vector<std::uint32_t>              prior;   // [layer * experts + expert], from the saved profile
     };
 
     // --- Loading ----------------------------------------------------------------------------------------------------
@@ -571,7 +576,18 @@ namespace {
     }
 
     experts::Store::Heat NemoChonk::heat() const {
-        return [this](std::uint32_t key) -> std::uint64_t { return usage[key / g.experts][key % g.experts]; };
+        return [this](std::uint32_t key) { return worth(key); };
+    }
+
+    void NemoChonk::seedProfile(const std::vector<float>& profile) {
+        if (profile.size() != usage.size() * g.experts) return;
+        double total = 0;
+        for (const float w : profile) total += w;
+        if (!(total > 0)) return;
+        constexpr double weight = 56000;   // 200 tokens of Mistral 5 Nano
+        const double     scale  = std::min(1.0, weight / total);
+        prior.resize(profile.size());
+        for (std::size_t i = 0; i < profile.size(); ++i) prior[i] = static_cast<std::uint32_t>(std::lround(profile[i] * scale));
     }
 
     std::vector<Block*> NemoChonk::cachedBlocks() {
@@ -680,6 +696,7 @@ namespace {
         const auto read = floats("wide_residual_readout.read_logit");
         for (std::size_t s = 0; s < streams; ++s) readout[s] = roundBf16(kernels::sigmoid(read[s]));
         if (options.drafter && has("mtp_linear.weight")) loadDrafter(p);
+        seedProfile(options.expertProfile);
         if (options.expertArenaBytes > 0 && !usage.empty()) openStore(info, options.expertArenaBytes);
 
         if (options.gpu >= 0) {
@@ -1280,16 +1297,17 @@ namespace {
                 std::int32_t        slot   = -1;
                 if (slotsUsed < slotOwner.size()) slot = static_cast<std::int32_t>(slotsUsed++);
                 else if (replacementsLeft > 0) {
-                    std::uint32_t victim = UINT32_MAX, victimUse = UINT32_MAX;
+                    std::uint32_t victim = UINT32_MAX;
+                    std::uint64_t victimUse = UINT64_MAX;
                     for (int draw = 0; draw < 8; ++draw) {
                         const auto          candidate = static_cast<std::uint32_t>(cacheRandom() % slotOwner.size());
                         const std::uint32_t owner     = slotOwner[candidate];
                         if (owner / g.experts == layer && std::find(order.begin(), order.begin() + static_cast<std::ptrdiff_t>(g.expertsPerToken), owner % g.experts) != order.begin() + static_cast<std::ptrdiff_t>(g.expertsPerToken))
                             continue;   // in use by this very token
-                        const std::uint32_t use = usage[owner / g.experts][owner % g.experts];
+                        const std::uint64_t use = worth(owner);
                         if (use < victimUse) victim = candidate, victimUse = use;
                     }
-                    if (victim != UINT32_MAX && victimUse < usage[layer][expert] + 1) {
+                    if (victim != UINT32_MAX && victimUse < worth(layer * g.experts + expert) + 1) {
                         slotOf[slotOwner[victim] / g.experts][slotOwner[victim] % g.experts] = -1;
                         slot                                                                 = static_cast<std::int32_t>(victim);
                         --replacementsLeft;
