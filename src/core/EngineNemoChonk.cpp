@@ -1014,6 +1014,7 @@ namespace {
             b->keys.clear();
             b->values.clear();
             b->indexKeys.clear();
+            b->deviceRows = 0;
         }
         if (drafter) drafter->hidden.assign(g.dim, 0.0F);
     }

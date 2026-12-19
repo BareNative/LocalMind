@@ -148,6 +148,17 @@ void everyReading(const lm::model::ModelInfo& info, int gpu) {
     std::printf("GPU attention beyond the cache of the device: %.2e, %.2e\n", beyond, beyondTogether);
     expect(beyond < 1e-3 && beyondTogether < 1e-3, "a conversation longer than the cache of the device reads the same");
 
+    // After a reset, a chunk read on the host and cut back below the cache: the device must not attend the rows it had of the
+    // conversation before.
+    overflowing->reset();
+    feed(*overflowing, std::vector<std::int32_t>(ids.rbegin(), ids.rend()));
+    overflowing->reset();
+    overflowing->forwardMany(ids);
+    overflowing->rollBack(10);
+    const double cut = difference(Logits(reference.begin() + 10, reference.end()), feed(*overflowing, std::span(ids).subspan(10)));
+    std::printf("GPU attention after a reset and a cut: %.2e\n", cut);
+    expect(cut < 1e-3, "and the device forgets the rows of the conversation before");
+
     // The drafter has tokens read together and taken back at every step of a generation.
     options.devicePrograms = true;
     options.drafter        = true;
