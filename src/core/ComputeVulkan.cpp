@@ -11,6 +11,7 @@ module;
 #include <algorithm>
 #include <cstdint>
 #include <cstring>
+#include <initializer_list>
 #include <memory>
 #include <span>
 #include <stdexcept>
@@ -39,6 +40,9 @@ namespace {
 
     const std::uint32_t matvecBf16Code[] = {
 #include "matvec_bf16.spv.inc"
+    };
+    const std::uint32_t matvecFp8Code[] = {
+#include "matvec_fp8.spv.inc"
     };
     const std::uint32_t matvecMxfp4Code[] = {
 #include "matvec_mxfp4.spv.inc"
@@ -167,6 +171,11 @@ namespace {
             pipelineInfo.stage.pName  = "main";
             pipelineInfo.layout       = pipelineLayout;
             check(vkCreateComputePipelines(device, VK_NULL_HANDLE, 1, &pipelineInfo, nullptr, &pipeline), "vkCreateComputePipelines");
+            moduleInfo.codeSize = sizeof matvecFp8Code;
+            moduleInfo.pCode    = matvecFp8Code;
+            check(vkCreateShaderModule(device, &moduleInfo, nullptr, &fp8Shader), "vkCreateShaderModule");
+            pipelineInfo.stage.module = fp8Shader;
+            check(vkCreateComputePipelines(device, VK_NULL_HANDLE, 1, &pipelineInfo, nullptr, &fp8Pipeline), "vkCreateComputePipelines");
 
             // Expert pipelines: the arena of expert slots and a scratch buffer for the activations.
             layoutInfo.bindingCount = 2;
@@ -241,6 +250,8 @@ namespace {
             if (descriptorPool != VK_NULL_HANDLE) vkDestroyDescriptorPool(device, descriptorPool, nullptr);
             if (pipeline != VK_NULL_HANDLE) vkDestroyPipeline(device, pipeline, nullptr);
             if (shader != VK_NULL_HANDLE) vkDestroyShaderModule(device, shader, nullptr);
+            if (fp8Pipeline != VK_NULL_HANDLE) vkDestroyPipeline(device, fp8Pipeline, nullptr);
+            if (fp8Shader != VK_NULL_HANDLE) vkDestroyShaderModule(device, fp8Shader, nullptr);
             if (pipelineLayout != VK_NULL_HANDLE) vkDestroyPipelineLayout(device, pipelineLayout, nullptr);
             if (setLayout != VK_NULL_HANDLE) vkDestroyDescriptorSetLayout(device, setLayout, nullptr);
             if (fence != VK_NULL_HANDLE) vkDestroyFence(device, fence, nullptr);
@@ -250,50 +261,13 @@ namespace {
 
         MatrixId addMatrix(const std::uint16_t* weights, std::size_t rows, std::size_t columns) override {
             if (columns % 8 != 0) throw std::runtime_error("matrix width must be a multiple of 8");
-            const VkDeviceSize bytes = static_cast<VkDeviceSize>(rows) * columns * 2;
-            if (bytes > maxRange) throw std::runtime_error("matrix larger than the device accepts in one buffer");
-            // Matrices are packed in arenas of device memory: few allocations, one descriptor set each.
-            if (arenas.empty() || arenas.back().used + bytes > arenas.back().size) {
-                if (arenas.size() >= maxArenas) throw std::runtime_error("too many device memory arenas");
-                Arena arena;
-                arena.size   = std::max<VkDeviceSize>(bytes, arenaBytes);
-                arena.buffer = makeBuffer(arena.size, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT,
-                                          VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT);
-                VkDescriptorSetAllocateInfo setInfo{};
-                setInfo.sType              = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO;
-                setInfo.descriptorPool     = descriptorPool;
-                setInfo.descriptorSetCount = 1;
-                setInfo.pSetLayouts        = &setLayout;
-                check(vkAllocateDescriptorSets(device, &setInfo, &arena.set), "vkAllocateDescriptorSets");
-                VkDescriptorBufferInfo buffers[3] = {{arena.buffer.buffer, 0, VK_WHOLE_SIZE}, {inputs.buffer, 0, VK_WHOLE_SIZE}, {outputs.buffer, 0, VK_WHOLE_SIZE}};
-                VkWriteDescriptorSet   writes[3]{};
-                for (std::uint32_t i = 0; i < 3; ++i) {
-                    writes[i].sType           = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
-                    writes[i].dstSet          = arena.set;
-                    writes[i].dstBinding      = i;
-                    writes[i].descriptorCount = 1;
-                    writes[i].descriptorType  = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
-                    writes[i].pBufferInfo     = &buffers[i];
-                }
-                vkUpdateDescriptorSets(device, 3, writes, 0, nullptr);
-                arenas.push_back(arena);
-            }
-            Arena&             arena  = arenas.back();
-            const VkDeviceSize offset = arena.used;
-            const auto*        source = reinterpret_cast<const std::uint8_t*>(weights);
-            for (VkDeviceSize done = 0; done < bytes;) {
-                const VkDeviceSize chunk = std::min<VkDeviceSize>(stagingBytes, bytes - done);
-                std::memcpy(stagingData, source + done, static_cast<std::size_t>(chunk));
-                begin();
-                VkBufferCopy region{0, offset + done, chunk};
-                vkCmdCopyBuffer(command, staging.buffer, arena.buffer.buffer, 1, &region);
-                submitAndWait();
-                done += chunk;
-            }
-            arena.used += (bytes + 15) / 16 * 16;
-            total += bytes;
-            matrices.push_back({static_cast<std::uint32_t>(arenas.size() - 1), static_cast<std::uint32_t>(offset / 4), static_cast<std::uint32_t>(rows), static_cast<std::uint32_t>(columns)});
-            return {static_cast<std::uint32_t>(matrices.size() - 1)};
+            const std::size_t bytes = rows * columns * 2;
+            return place({{reinterpret_cast<const std::uint8_t*>(weights), bytes}}, rows, columns, false);
+        }
+
+        MatrixId addMatrixFp8(const std::uint8_t* codes, const std::uint8_t* exponents, std::size_t rows, std::size_t columns) override {
+            if (columns % 32 != 0) throw std::runtime_error("the width of an FP8 matrix must be a multiple of 32");
+            return place({{codes, rows * columns}, {exponents, rows * (columns / 32)}}, rows, columns, true);
         }
 
         void run(std::span<const Operation> operations) override {
@@ -321,10 +295,15 @@ namespace {
                 outputUsed += m.rows;
             }
             begin();
-            vkCmdBindPipeline(command, VK_PIPELINE_BIND_POINT_COMPUTE, pipeline);
-            std::uint32_t bound = UINT32_MAX;
+            std::uint32_t bound   = UINT32_MAX;
+            VkPipeline    running = VK_NULL_HANDLE;
             for (std::size_t i = 0; i < operations.size(); ++i) {
-                const Matrix& m = matrices[operations[i].matrix.value];
+                const Matrix&    m      = matrices[operations[i].matrix.value];
+                const VkPipeline wanted = m.fp8 ? fp8Pipeline : pipeline;
+                if (wanted != running) {
+                    vkCmdBindPipeline(command, VK_PIPELINE_BIND_POINT_COMPUTE, wanted);
+                    running = wanted;
+                }
                 if (m.arena != bound) {
                     vkCmdBindDescriptorSets(command, VK_PIPELINE_BIND_POINT_COMPUTE, pipelineLayout, 0, 1, &arenas[m.arena].set, 0, nullptr);
                     bound = m.arena;
@@ -542,6 +521,12 @@ namespace {
         };
         struct Matrix {
             std::uint32_t arena, wordOffset, rows, columns;
+            bool          fp8;
+        };
+        /// A part of the weights of a matrix, as the device keeps it: the parts follow each other.
+        struct Part {
+            const std::uint8_t* data;
+            std::size_t         bytes;
         };
         struct Push {
             std::uint32_t rows, columns, weightOffset, inputOffset, outputOffset;
@@ -558,6 +543,59 @@ namespace {
         static constexpr VkDeviceSize  arenaBytes   = VkDeviceSize{1} << 30;
         static constexpr VkDeviceSize  stagingBytes = VkDeviceSize{64} << 20;
         static constexpr std::uint32_t ioFloats     = 1U << 20;
+
+        /// Copies the parts of a matrix, one after the other, to the end of the last arena.
+        MatrixId place(std::initializer_list<Part> parts, std::size_t rows, std::size_t columns, bool fp8) {
+            VkDeviceSize bytes = 0;
+            for (const auto& part : parts) bytes += part.bytes;
+            // The shaders read 32-bit words: a matrix that fills its own arena must not end in the middle of one.
+            const VkDeviceSize words = (bytes + 3) / 4 * 4;
+            if (words > maxRange) throw std::runtime_error("matrix larger than the device accepts in one buffer");
+            // Matrices are packed in arenas of device memory: few allocations, one descriptor set each.
+            if (arenas.empty() || arenas.back().used + bytes > arenas.back().size) {
+                if (arenas.size() >= maxArenas) throw std::runtime_error("too many device memory arenas");
+                Arena arena;
+                arena.size   = std::max<VkDeviceSize>(words, arenaBytes);
+                arena.buffer = makeBuffer(arena.size, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT,
+                                          VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT);
+                VkDescriptorSetAllocateInfo setInfo{};
+                setInfo.sType              = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO;
+                setInfo.descriptorPool     = descriptorPool;
+                setInfo.descriptorSetCount = 1;
+                setInfo.pSetLayouts        = &setLayout;
+                check(vkAllocateDescriptorSets(device, &setInfo, &arena.set), "vkAllocateDescriptorSets");
+                VkDescriptorBufferInfo buffers[3] = {{arena.buffer.buffer, 0, VK_WHOLE_SIZE}, {inputs.buffer, 0, VK_WHOLE_SIZE}, {outputs.buffer, 0, VK_WHOLE_SIZE}};
+                VkWriteDescriptorSet   writes[3]{};
+                for (std::uint32_t i = 0; i < 3; ++i) {
+                    writes[i].sType           = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
+                    writes[i].dstSet          = arena.set;
+                    writes[i].dstBinding      = i;
+                    writes[i].descriptorCount = 1;
+                    writes[i].descriptorType  = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
+                    writes[i].pBufferInfo     = &buffers[i];
+                }
+                vkUpdateDescriptorSets(device, 3, writes, 0, nullptr);
+                arenas.push_back(arena);
+            }
+            Arena&             arena  = arenas.back();
+            const VkDeviceSize offset = arena.used;
+            VkDeviceSize       at     = offset;
+            for (const auto& part : parts)
+                for (std::size_t done = 0; done < part.bytes;) {
+                    const std::size_t chunk = std::min<std::size_t>(stagingBytes, part.bytes - done);
+                    std::memcpy(stagingData, part.data + done, chunk);
+                    begin();
+                    VkBufferCopy region{0, at, chunk};
+                    vkCmdCopyBuffer(command, staging.buffer, arena.buffer.buffer, 1, &region);
+                    submitAndWait();
+                    done += chunk;
+                    at += chunk;
+                }
+            arena.used += (bytes + 15) / 16 * 16;
+            total += bytes;
+            matrices.push_back({static_cast<std::uint32_t>(arenas.size() - 1), static_cast<std::uint32_t>(offset / 4), static_cast<std::uint32_t>(rows), static_cast<std::uint32_t>(columns), fp8});
+            return {static_cast<std::uint32_t>(matrices.size() - 1)};
+        }
 
         Buffer makeBuffer(VkDeviceSize size, VkBufferUsageFlags usage, VkMemoryPropertyFlags preferred, VkMemoryPropertyFlags required) {
             Buffer             out;
@@ -622,6 +660,8 @@ namespace {
         VkPipelineLayout                 pipelineLayout = VK_NULL_HANDLE;
         VkShaderModule                   shader         = VK_NULL_HANDLE;
         VkPipeline                       pipeline       = VK_NULL_HANDLE;
+        VkShaderModule                   fp8Shader      = VK_NULL_HANDLE;
+        VkPipeline                       fp8Pipeline    = VK_NULL_HANDLE;
         VkDescriptorPool                 descriptorPool = VK_NULL_HANDLE;
         VkCommandBuffer                  expertCommand = VK_NULL_HANDLE;
         VkFence                          expertFence   = VK_NULL_HANDLE;
