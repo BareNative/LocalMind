@@ -76,6 +76,31 @@ const Scenario safetensorsHeader{"Safetensors header", [] {
     });
 }};
 
+const Scenario densePlacement{"A dense model puts its head and layers in VRAM and its attention cache in RAM", [] {
+    given("the parameters of Mistral Nemo, on a card too small for all of its layers", [] {});
+    then("the layers are shared between VRAM and RAM, and the keys and values are counted in RAM", [] {
+        constexpr std::uint64_t GiB = std::uint64_t{1} << 30;
+        lm::model::ModelInfo    info;
+        info.parameters = lm::Json::parse(R"({"dim":5120,"n_layers":40,"vocab_size":131072,"n_heads":32,"n_kv_heads":8,"head_dim":160,"hidden_dim":14336})");
+        info.files        = {{"consolidated.safetensors", 24 * GiB}, {"tekken.json", 1}};
+        info.architecture = lm::model::detectArchitecture(info.parameters, info.files);
+        info.weights      = lm::model::estimate(info.architecture, info.parameters, info.files);
+        lm::plan::Machine machine;
+        machine.hasGpu = true, machine.vramBytes = 16 * GiB, machine.ramBytes = 64 * GiB;
+        machine.ramGBps = 50, machine.gpuGBps = 500, machine.ssdGBps = 3;
+        const auto    plan  = lm::plan::place(info, machine, {.contextTokens = 8192});
+        std::uint64_t cache = 0, onGpu = 0, onCpu = 0;
+        for (const auto& a : plan.allocations) {
+            if (a.what.starts_with("Cache d'attention")) cache = a.tier == lm::plan::Tier::ram ? a.bytes : 0;
+            if (a.what == "Couches sur le GPU") onGpu = a.bytes;
+            if (a.what == "Couches sur le CPU") onCpu = a.bytes;
+        }
+        expect(plan.fits && onGpu > 0 && onCpu > 0, "the layers are shared between the card and the memory");
+        expect(cache == 8192ULL * 40 * 8 * 160 * 2 * 2, "keys and values of every position, in BF16, in RAM");
+        expect(plan.vramBytes <= plan.vramBudget, "VRAM budget respected");
+    });
+}};
+
 const Scenario nanoPlacement{"Placement of Mistral 5 Nano", [] {
     given("the parameters of Mistral 5 Nano and the machines the planner knows", [&] {
         then("the architecture is detected and the planner places every expert once, within the budgets", [&] {

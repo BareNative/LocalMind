@@ -57,7 +57,7 @@ la répartition sur trois niveaux de stockage praticable.
 | Profil d'usage des experts gardé d'une session à l'autre utilisé par le planificateur et pour remplir les caches d'experts au chargement ([ADR 0014](adr/0014-profil-d-usage-des-experts.md)) | fonctionne |
 | Experts routés d'un bloc lancés avant son mélangeur, pendant la génération ([ADR 0015](adr/0015-experts-lances-avant-le-melangeur.md)) | fonctionne ; 8 à 14 % de tokens/s en plus avec un GPU, aucun gain sans |
 | Image | à faire |
-| Modèles Mistral denses (7B v0.3, Nemo, Small, Ministral) | s'exécutent sur le CPU ; logits comparés à `transformers`. Pas encore les quantifiés (Ministral 3) |
+| Modèles Mistral denses (7B v0.3, Nemo, Small, Ministral) | s'exécutent sur le CPU, les couches qui tiennent en VRAM sur le GPU ; logits comparés à `transformers`. Pas encore les quantifiés (Ministral 3) |
 
 ## Performances
 
@@ -129,6 +129,8 @@ Les modèles sont cherchés dans le cache Hugging Face (`~/.cache/huggingface/hu
 
 Quand les experts routés ne tiennent pas tous en mémoire, ils sont lus par E/S directes, selon le plan de placement ;
 `--expert-ram <Gio>` fixe la taille de cette arène pour `--run` (0 : les fichiers de poids restent projetés en mémoire).
+
+`--vram <Gio>` limite la mémoire du périphérique qu'utilise `--run` ; ce qui n'y tient pas reste sur le CPU.
 
 `--int8-experts` calcule les experts routés avec des produits entiers W4A8 (activations int8), plus rapides sur le
 processeur mais qui ne sont pas l'arithmétique de l'entraînement : les sorties diffèrent. Une carte dont le pilote a les produits

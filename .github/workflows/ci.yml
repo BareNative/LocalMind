@@ -193,6 +193,8 @@ jobs:
           grep -q "^GPU integer experts: " lavapipe.log
           VK_DRIVER_FILES=/usr/share/vulkan/icd.d/lvp_icd.json LOCALMIND_TEST_SOFTWARE_GPU=1 build/localmind_tests --exact "The integer experts give the same outputs token by token, in chunks and through the arena" | tee lavapipe-integer.log
           grep -q "^integer experts on llvmpipe" lavapipe-integer.log
+          VK_DRIVER_FILES=/usr/share/vulkan/icd.d/lvp_icd.json LOCALMIND_TEST_SOFTWARE_GPU=1 build/localmind_tests --exact "A dense model split between the device and the CPU computes what the CPU computes" | tee lavapipe-dense.log
+          grep -q "^GPU dense on llvmpipe" lavapipe-dense.log
           VK_DRIVER_FILES=/usr/share/vulkan/icd.d/lvp_icd.json LOCALMIND_TEST_SOFTWARE_GPU=1 build/localmind_tests --exact "The engine reading experts through the arena computes what the mapped one does"
           for scenario in "Routed experts in one GPU program compute what the CPU computes" "A sparse attention in GPU programs computes what the CPU computes" "A feed-forward sublayer in one GPU program computes what the CPU computes" "A GDP mixer in one GPU program computes what the CPU computes" "The steps of a GPU program see what the steps before them wrote"; do
             VK_DRIVER_FILES=/usr/share/vulkan/icd.d/lvp_icd.json LOCALMIND_TEST_SOFTWARE_GPU=1 build/localmind_tests --exact "$scenario" | tee lavapipe-steps.log

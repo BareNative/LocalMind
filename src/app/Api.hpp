@@ -102,6 +102,7 @@ struct RunOptions {
     int         drafter = -1;   // multi-token prediction: 1 on, 0 off, -1 as the plan says
     bool        prefetch = true;       // start the routed experts of a block before its mixer
     bool        integerExperts = false;   // W4A8 products for the routed experts instead of the float reference
+    double      vramGiB = 0;   // device memory the engine may use; 0: what the adapter reports as free
     double      expertArenaGiB = -1;   // experts read directly from the storage into an arena of this size; 0: files mapped; < 0: as the plan says
 };
 /// Returns the statistics of the run as JSON ({"error": ...} on failure). `out(text, reasoning)` gets each piece.
