@@ -43,4 +43,11 @@ bloc (scénario « The packed trunk of the real model gives the logits of the BF
 Sur une matrice de 12 288 × 3 072 (meilleur de 40 passes), le produit prend 1,1 ms contre 1,35 ms en BF16 sur un Ryzen 9
 3900X (AVX2), et environ 0,25 ms contre 0,27 ms sur la R9700, mesures GPU bruitées : le décodage ne coûte rien de visible.
 
+`precise` a un effet : le produit BF16 sur GPU n'a plus tout à fait les mêmes derniers bits qu'avant (la garantie porte sur les
+deux formats entre eux, pas sur l'ancien shader). Sur le vrai modèle, cela peut déplacer un quasi ex æquo. Le scénario « Long
+context and prompt chunks with the real model » le montre avec le GPU : la lecture token par token et la lecture par blocs ne
+calculent pas forcément les mêmes experts sur la carte, dont les résultats diffèrent un peu de ceux du CPU, et la génération
+gloutonne peut alors différer selon la taille du cache d'experts. Avec 7 230 experts en cache, le cinquième token diffère ;
+`develop` avec le seul ajout de `precise` au shader BF16 donne les mêmes tokens que le tronc compact.
+
 Le planificateur supposait déjà cette taille pour le tronc ; il la compte maintenant aussi pour la tête MTP.
