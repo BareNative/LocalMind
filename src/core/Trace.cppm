@@ -116,6 +116,7 @@ public:
         if (stats.generatedTokens > 0 || stats.promptTokens > 0) latest = stats;   // the final figures, which may come after the last token
         (void)assembler.finish();   // a call whose arguments never came is completed with {}
         const bool cut = stats.stopReason == "length" || stats.stopReason == "cancelled" || stats.stopReason == "error";
+        cutShort = cut && completed < assembler.calls().size();
         for (std::size_t i = completed; i < assembler.calls().size(); ++i) events.push_back(callEvent(i, true, cut && i + 1 == assembler.calls().size(), t));
         completed = assembler.calls().size();
         close(t);
@@ -140,6 +141,23 @@ public:
                                  .set("truncated", cut < content.size()));
         }
         return events;
+    }
+
+    /// The calls that are whole and can be answered, once finish() has run: not those with arguments that are no JSON, nor the
+    /// one the generation was cut in.
+    std::vector<ToolCall> readyCalls() const {
+        std::vector<ToolCall> ready;
+        const auto&           calls = assembler.calls();
+        for (std::size_t i = 0; i < calls.size(); ++i) {
+            if (cutShort && i + 1 == calls.size()) break;
+            try {
+                (void)Json::parse(calls[i].arguments.empty() ? "{}" : calls[i].arguments);
+                ready.push_back(calls[i]);
+            }
+            catch (const std::exception&) {
+            }
+        }
+        return ready;
     }
 
     /// What the engine reports while it works (its running statistics): the next stats events carry the prompt tokens reused and
@@ -250,7 +268,7 @@ private:
     std::uint32_t        limit;
     Clock                clock;
     double               origin = 0, lastStats = 0, reasoned = 0;   // reasoned: seconds of the reasoning stretches already closed
-    bool                 began = false, closed = false;
+    bool                 began = false, closed = false, cutShort = false;
     Phase                current = Phase::prompt;
     std::vector<Segment> segments;
     std::uint32_t        generated = 0, reasoningTokens = 0, answerTokens = 0, toolTokens = 0;

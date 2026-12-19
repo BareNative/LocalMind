@@ -20,6 +20,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <deque>
+#include <exception>
 #include <memory>
 #include <mutex>
 #include <random>
@@ -209,6 +210,7 @@ void usage() {
               "  --models <dir>                 where downloaded models are stored\n"
               "  --api-token <token>            bearer token the OpenAI-compatible API (/v1) requires (or LOCALMIND_API_TOKEN);\n"
               "                                 beyond the local machine one is required, and made up when none is given\n"
+              "  --tools-dir <dir>              the folder the built-in tools may list and read, each call once you approve it\n"
               "  --mock-model <tekken.json>     serve a scripted model instead of loading one (development, tests)\n"
               "  --ui <dir>                     serve the interface files from a directory (development)\n"
               "\n"
@@ -247,6 +249,7 @@ int main(int argc, char** argv) {
         else if (a == "--models") options.modelsDirectory = next();
         else if (a == "--api-token") options.apiToken = next();
         else if (a == "--mock-model") options.mockTokenizer = next();
+        else if (a == "--tools-dir") options.toolsDirectory = next();
         else if (a == "--ui") ui = next();
         else if (a == "--probe") oneShot = "hardware";
         else if (a == "--bench") oneShot = "bench";
@@ -300,7 +303,14 @@ int main(int argc, char** argv) {
         std::printf("LocalMind: the server listens on %s: the API token is %s\n", address.c_str(), token);
         std::fflush(stdout);   // a supervisor or a log file reads the token from a pipe: it must not wait in a buffer
     }
-    lm::api::start(options);
+    if (options.remote && !options.toolsDirectory.empty()) std::puts("LocalMind: the server listens beyond this machine: the built-in tools are not run.");
+    try {
+        lm::api::start(options);
+    }
+    catch (const std::exception& e) {
+        std::fprintf(stderr, "localmind: %s\n", e.what());
+        return 2;
+    }
     if (!run.repository.empty()) {
         if (run.prompt.empty()) {
             std::fputs("localmind: --run needs --prompt\n", stderr);
