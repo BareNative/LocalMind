@@ -278,8 +278,7 @@ namespace {
                 m.onDevice = device->addMatrix(m.data, m.rows, m.columns);
             }
             catch (const std::exception&) {
-                budget = 0;   // the device is full: everything else stays on the CPU
-                return false;
+                return false;   // too large for one buffer of the device, or no memory left: it stays on the CPU, others may still fit
             }
             budget -= m.bytes();
             matrixBytesOnDevice += m.bytes();

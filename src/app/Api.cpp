@@ -667,6 +667,7 @@ std::string run(const RunOptions& options, const std::function<void(const std::s
         load.vramBudgetBytes     = static_cast<std::uint64_t>(options.vramGiB * static_cast<double>(1U << 30));
         plan::Request wanted;
         wanted.trainedQuantization = load.trainedQuantization;
+        wanted.vramLimitBytes      = load.vramBudgetBytes;
         const auto placement       = planFor(*services, info, wanted, load.gpu);
         if (const auto saved = profile::load(profilePath(info.repository))) load.expertProfile = saved->weight;
         load.drafter             = options.drafter < 0 ? placement.drafter : options.drafter > 0;

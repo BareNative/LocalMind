@@ -158,18 +158,23 @@ Plan place(const model::ModelInfo& model, const Machine& machine, const Request&
     if (machine.hasGpu && !machine.unified) vram = machine.vramBytes > machine.vramBytes / 25 + 512 * MiB ? machine.vramBytes - machine.vramBytes / 25 - 512 * MiB : 0;
     // Unified memory: one pool. The GPU-visible part is taken out of the same budget as the RAM.
     if (machine.unified) vram = ram;
-    plan.vramBudget = vram;
+    std::uint64_t vramLeft = request.vramLimitBytes > 0 ? request.vramLimitBytes : UINT64_MAX;   // what the caller lets the device have
+    vram                   = std::min(vram, vramLeft);
+    plan.vramBudget        = vram;
     plan.ramBudget  = ram;
     const auto take = [&](std::uint64_t& budget, std::uint64_t bytes) {
+        const bool onDevice = &budget == &vram;
+        if (onDevice && bytes > vramLeft) return false;
         if (machine.unified) {   // both tiers draw on the pool
             if (bytes > ram) return false;
             ram -= bytes;
-            vram = ram;
-            (void)budget;
-            return true;
         }
-        if (bytes > budget) return false;
-        budget -= bytes;
+        else {
+            if (bytes > budget) return false;
+            budget -= bytes;
+        }
+        if (onDevice) vramLeft -= bytes;
+        if (machine.unified) vram = std::min(ram, vramLeft);
         return true;
     };
 
