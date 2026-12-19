@@ -365,25 +365,35 @@ int main(int argc, char** argv) {
     if (!port.empty()) config.port = port;
     if (!ui.empty()) config.documentRoot = ui;
 
-    if (!headless) {
-        {
+    const bool windowWanted = !headless;
+    if (windowWanted) {
+        const auto cannotOpen = [&](const std::exception& e) {   // no web engine on this machine, or one that fails
+            std::fprintf(stderr, "localmind: the window cannot open: %s\n", e.what());
+            headless = true;
+        };
+        try {
             App<WindowFrontend> app{config};
             bind(app);
             const auto api = bindApi(app);
             try {
                 app.show();   // returns when the window is closed
             }
-            catch (const std::exception& e) {   // no web engine on this machine, or one that fails
-                std::fprintf(stderr, "localmind: the window cannot open: %s\n", e.what());
-                headless = true;
+            catch (const std::exception& e) {
+                cannotOpen(e);
             }
             exchangesClosing = true;
             lm::api::quiesce();
             app.shutdown();
-            lm::api::stop();
         }
+        catch (const std::exception& e) {
+            cannotOpen(e);
+            lm::api::quiesce();
+        }
+        lm::api::stop();
         if (!headless) return 0;
-        std::puts("LocalMind: starting in headless mode.");
+        // The services were started for a window: local use only. The fallback stays on this machine whatever --address says,
+        // since no access token was asked for and the built-in tools are on.
+        std::puts("LocalMind: starting in headless mode, on this machine only.");
         exchangesClosing = false;
         try {
             lm::api::start(options);
@@ -393,8 +403,10 @@ int main(int argc, char** argv) {
             return 2;
         }
     }
-    if (!address.empty()) config.address = address;
-    if (!origin.empty()) config.contentPolicy.bridgeAllowedOrigins = {origin};
+    else {
+        if (!address.empty()) config.address = address;
+        if (!origin.empty()) config.contentPolicy.bridgeAllowedOrigins = {origin};
+    }
     App<HeadlessFrontend> app{config};
     bind(app);
     const auto api = bindApi(app);
