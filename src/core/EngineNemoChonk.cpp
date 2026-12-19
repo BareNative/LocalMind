@@ -450,7 +450,7 @@ namespace {
         bool                                              devicePrograms = true;
         std::size_t                                       mixersOnDevice = 0, deviceStateSize = 0;
         compute::Address                                  deviceScratch = 0;   // of the working memory, after the states
-        std::vector<compute::StoreId>                     journalStores;       // one per token of a chunk that can be taken back
+        std::vector<compute::StoreId>                     journalStores;       // reserved at load: the journal of multi-token prediction
         std::unique_ptr<experts::Store>                   store;   // none: the experts are read from the mapped files
         experts::Traffic                                  storeBefore;   // what the store had read when the figures started
         std::uint32_t                                     matricesOnDevice = 0;
@@ -485,7 +485,10 @@ namespace {
         /// and the drafter's hidden state after each token.
         struct Journal {
             std::size_t                     tokens = 0;   // 0: nothing to take back
-            std::vector<std::vector<float>> recurrent;
+            std::vector<std::vector<float>> recurrent;   // of the blocks on the host
+            /// Of the blocks on the device, when the chunk is longer than the stores reserved there (journalStores).
+            std::vector<std::vector<float>> device;
+            bool                            onHost = false;
             std::vector<std::vector<float>> hidden;
         };
         Journal                                 journal;
@@ -1039,7 +1042,8 @@ namespace {
         }
         if (mixersOnDevice == 0) return;
         compute::Program program;
-        program.restore(journalStores[token], 0, 0, static_cast<std::uint32_t>(deviceStateSize));
+        if (journal.onHost) program.upload(journal.device[token].data(), 0, static_cast<std::uint32_t>(deviceStateSize));
+        else program.restore(journalStores[token], 0, 0, static_cast<std::uint32_t>(deviceStateSize));
         device->run(program);
     }
 
@@ -1343,7 +1347,10 @@ namespace {
             program.gdpConvolve(b.convFilters, mixedAt + t * all, convState, convAt, all);
             program.gdpRecur(b.decayParameters, sizes, b.stateAt, convAt, convAt + qDim, convAt + qDim + kDim, logitsAt + t * logits, readAt);
             program.gdpGate(b.gains, sizes, g.normEpsilon, readAt, gateAt + t * outDim, gatedAt + t * outDim);
-            if (keepFrom && *keepFrom + t + 1 < chunk) program.save(b.stateAt, journalStores[*keepFrom + t], b.stateAt, u(stateSize(b)));
+            if (keepFrom && *keepFrom + t + 1 < chunk) {
+                if (journal.onHost) program.download(b.stateAt, journal.device[*keepFrom + t].data() + b.stateAt, u(stateSize(b)));
+                else program.save(b.stateAt, journalStores[*keepFrom + t], b.stateAt, u(stateSize(b)));
+            }
         }
         compute::Address woIn = gatedAt;
         if (b.wo.scaled && quantize) {
@@ -1374,8 +1381,10 @@ namespace {
     /// recurrence goes token after token.
     void NemoChonk::linearAttentionChunk(Block& b, std::size_t count, const float* x, float* out, std::vector<std::vector<float>>* states, std::size_t offset) {
         if (b.onDevice) {
-            for (std::size_t first = 0; first < count; first += devicePiece)
-                linearAttentionOnDevice(b, std::min(devicePiece, count - first), x + first * g.dim, out + first * g.dim, states != nullptr ? std::optional(first) : std::nullopt, count);
+            // States that go to the host leave through the transfer buffer: one token at a time keeps that one small.
+            const std::size_t piece = states != nullptr && journal.onHost ? 1 : devicePiece;
+            for (std::size_t first = 0; first < count; first += piece)
+                linearAttentionOnDevice(b, std::min(piece, count - first), x + first * g.dim, out + first * g.dim, states != nullptr ? std::optional(first) : std::nullopt, count);
             return;
         }
         const std::size_t qDim = b.wq.rows, kDim = b.wk.rows, vDim = b.wv.rows, channels = qDim + kDim + vDim, outDim = g.heads * g.valueDim;
@@ -1918,7 +1927,12 @@ namespace {
                 if (b.linearAttention && !b.onDevice) size += stateSize(b);
             if (journal.recurrent.size() < count - 1) journal.recurrent.resize(count - 1);
             for (auto& state : journal.recurrent) state.resize(size);
-            while (mixersOnDevice > 0 && journalStores.size() < count - 1) journalStores.push_back(device->addStore(deviceStateSize));
+            // Beyond the stores the budget reserved, the states of the device go through the host rather than take more VRAM.
+            journal.onHost = mixersOnDevice > 0 && count - 1 > journalStores.size();
+            if (journal.onHost) {
+                if (journal.device.size() < count - 1) journal.device.resize(count - 1);
+                for (auto& state : journal.device) state.resize(deviceStateSize);
+            }
         }
         midToken                 = true;
         allowance.assign(count, 24);   // experts that may replace cached ones while each token is computed
