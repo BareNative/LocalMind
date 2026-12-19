@@ -29,6 +29,9 @@
 #include <string_view>
 #include <thread>
 #include <vector>
+#if defined(_WIN32)
+#include <windows.h>
+#endif
 
 namespace {
 
@@ -234,6 +237,14 @@ void usage() {
 }   // namespace
 
 int main(int argc, char** argv) {
+#if defined(_WIN32)
+    // The manifest makes the process speak UTF-8; a console has its own code page, given back on the way out.
+    static const struct Utf8Console {
+        UINT previous = GetConsoleOutputCP();
+        Utf8Console() { SetConsoleOutputCP(CP_UTF8); }
+        ~Utf8Console() { SetConsoleOutputCP(previous); }
+    } utf8Console;
+#endif
     const std::vector<std::string_view> arguments(argv + 1, argv + argc);
     bool                                headless = false;
     std::string                         port, address, origin, ui, oneShot, oneShotArguments = "{}";

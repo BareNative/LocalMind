@@ -13,6 +13,8 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <filesystem>
+#include <fstream>
 #include <random>
 #include <string>
 #include <vector>
@@ -25,6 +27,7 @@ import lm.compute;
 import lm.engine;
 import lm.hub;
 import lm.hw;
+import lm.io;
 import lm.json;
 import lm.kernels;
 import lm.model;
@@ -255,3 +258,15 @@ const Scenario conversationResume{"Resuming a conversation", [] {
 }};
 
 }   // namespace
+
+const Scenario utf8Names{"A file whose name has accents is opened from that name written in UTF-8", [] {
+    given("a file the system created under an accented name, as a user folder or a model directory may have", [&] {
+        const auto path = std::filesystem::temp_directory_path() / u8"localmind-été-Ωmega.bin";
+        std::ofstream(path, std::ios::binary) << "x";
+        then("its UTF-8 name, as the interface and the command line give it, opens it", [&] {
+            const auto name = path.u8string();
+            expect(lm::io::DirectFile(std::string(name.begin(), name.end()), false).valid(), "the file opens from its UTF-8 name");
+        });
+        std::filesystem::remove(path);
+    });
+}};
