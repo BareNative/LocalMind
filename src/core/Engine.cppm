@@ -5,7 +5,7 @@
 // LocalMind — core
 // Role: Inference engine interface: one Engine holds one loaded model and one conversation state.
 // Thread: single (one generation at a time; Api.cpp serialises) | Alloc: heap
-// LLM: Implementations: EngineNemoChonk.cpp (reference) and EngineMock.cpp (scripted); Sampling.cpp holds the choice of tokens
+// LLM: Implementations: EngineNemoChonk.cpp (Mistral 5), EngineDense.cpp (dense Mistral) and EngineMock.cpp (scripted); Sampling.cpp holds the choice and the delivery of tokens
 
 module;
 #include <algorithm>
@@ -187,6 +187,9 @@ public:
     virtual const std::vector<std::vector<std::uint32_t>>& expertUsage() const = 0;
 };
 
+/// A seed for the draws of a generation: the one asked for, or the clock.
+std::uint64_t seedOf(const SamplingOptions& options);
+
 /// Loads a model LocalMind has an engine for; throws std::runtime_error otherwise or when a tensor is missing.
 /// `progress` receives a fraction and a stage while the files are mapped.
 std::unique_ptr<Engine> load(const model::ModelInfo& model, const LoadOptions& options = {}, const std::function<void(double, const std::string&)>& progress = {});
@@ -196,5 +199,34 @@ std::unique_ptr<Engine> load(const model::ModelInfo& model, const LoadOptions& o
 std::unique_ptr<Engine> loadMock(const std::string& tekkenPath);
 
 Json toJson(const Stats& stats);
+
+}   // namespace lm::engine
+
+// What the engines share, not exported.
+namespace lm::engine {
+
+/// The reply of one generation as its tokens are chosen: handed over one by one, counted, and ended by the end of sequence,
+/// the length asked for, the caller or a cancellation. The reason goes to `stats.stopReason`.
+class Reply {
+public:
+    Reply(const Tokenizer& tokenizer, const SamplingOptions& options, Stats& stats, const std::function<bool(const TokenEvent&)>& onToken);
+    bool cancelled();
+    /// Hands a chosen token over; false when the generation ends with it.
+    bool emit(std::int32_t id);
+    /// Records how long the generation took.
+    void close();
+
+private:
+    const Tokenizer&                              tokenizer;
+    const SamplingOptions&                        options;
+    Stats&                                        stats;
+    const std::function<bool(const TokenEvent&)>& onToken;
+    std::int32_t                                  thinkBegin, thinkEnd;
+    bool                                          reasoning = false;
+    double                                        start;
+};
+
+/// The engine of the dense Mistral models (EngineDense.cpp).
+std::unique_ptr<Engine> loadDense(const model::ModelInfo& model, const LoadOptions& options, const std::function<void(double, const std::string&)>& progress);
 
 }   // namespace lm::engine

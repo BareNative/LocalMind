@@ -1,0 +1,1 @@
+{"dim": 64, "n_layers": 3, "head_dim": 24, "hidden_dim": 96, "n_heads": 4, "n_kv_heads": 2, "norm_eps": 1e-05, "vocab_size": 273, "rope_theta": 10000.0, "max_position_embeddings": 4096, "sliding_window": [null, 5, 5]}

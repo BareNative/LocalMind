@@ -3,19 +3,23 @@
 // Created: 2026-12-19
 //
 // LocalMind — core
-// Role: Choice of a token from logits, and the acceptance rule of multi-token prediction (docs/spec, F.6).
-// Thread: any (pure functions; the caller owns the generator) | Alloc: heap
+// Role: Choice of a token from logits, the acceptance rule of multi-token prediction (docs/spec, F.6) and the delivery of a reply.
+// Thread: any (pure functions, the caller owns the generator; a Reply belongs to one generation) | Alloc: heap
 // LLM: What speculate() returns must be distributed as the target alone; a greedy choice draws no random number
 
 module;
 #include <algorithm>
+#include <chrono>
 #include <cmath>
 #include <cstdint>
+#include <functional>
 #include <random>
 #include <unordered_map>
 #include <utility>
 #include <vector>
 module lm.engine;
+import lm.tokenizer;
+import lm.util;
 
 namespace lm::engine {
 
@@ -79,6 +83,41 @@ Speculation speculate(std::int32_t drafted, const Distribution& draft, const Dis
         residual.total += static_cast<float>(more);
     }
     return {false, draw(residual.candidates.empty() ? target : residual, random)};
+}
+
+std::uint64_t seedOf(const SamplingOptions& options) {
+    return options.seed != 0 ? options.seed : static_cast<std::uint64_t>(std::chrono::steady_clock::now().time_since_epoch().count());
+}
+
+Reply::Reply(const Tokenizer& tokenizer, const SamplingOptions& options, Stats& stats, const std::function<bool(const TokenEvent&)>& onToken)
+    : tokenizer(tokenizer), options(options), stats(stats), onToken(onToken), thinkBegin(tokenizer.control("[THINK]")), thinkEnd(tokenizer.control("[/THINK]")), start(util::seconds()) {
+    stats.stopReason = "length";
+}
+
+bool Reply::cancelled() {
+    if (!options.cancelled || !options.cancelled()) return false;
+    stats.stopReason = "cancelled";
+    return true;
+}
+
+bool Reply::emit(std::int32_t id) {
+    ++stats.generatedTokens;
+    close();
+    if (id == tokenizer.eos()) {
+        stats.stopReason = "eos";
+        return false;
+    }
+    if (id == thinkBegin) reasoning = true;
+    else if (id == thinkEnd) reasoning = false;
+    else if (onToken && !onToken({id, tokenizer.piece(id), reasoning})) {
+        stats.stopReason = "cancelled";
+        return false;
+    }
+    return stats.generatedTokens < options.maxTokens;
+}
+
+void Reply::close() {
+    stats.generationSeconds = util::seconds() - start;
 }
 
 }   // namespace lm::engine

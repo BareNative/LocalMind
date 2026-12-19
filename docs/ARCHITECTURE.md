@@ -23,6 +23,7 @@ src/core/            le cœur, en modules C++23 (aucun en-tête propre ; les en-
   Tools.cppm           lm.tools      outils intégrés (date, lecture d'un dossier) et appels en attente d'approbation (ADR 0012)
   Engine.cppm          lm.engine     interface du moteur
     EngineNemoChonk.cpp                Mistral 5 : passage avant, cache d'experts
+    EngineDense.cpp                    Mistral denses (7B, Nemo, Small, Ministral) : décodeur, dispositions Mistral et Hugging Face
     EngineMock.cpp                     moteur scripté (vrai tokenizer, réponses fixes) pour les tests
   Compute.cppm         lm.compute    périphérique de calcul GPU
     ComputeVulkan.cpp                  Vulkan : arènes de poids, produits, programmes d'étapes enchaînées (ADR 0018), experts
@@ -164,6 +165,18 @@ directes ; le profil d'usage des experts n'est pas conservé d'une session à l'
 
 Où part le temps avec le GPU (Radeon AI PRO R9700, par token) : experts routés 28 ms, mixers GDP 20 ms, experts
 partagés et FFN 15 ms, tête 8 ms, attention sparse 4 ms. Les produits du tronc lisent environ 160 Go/s de poids.
+
+## Mistral denses
+
+`EngineDense.cpp` lit les deux dispositions d'un même modèle : celle de Mistral (`params.json`,
+`consolidated.safetensors`) et celle de Hugging Face (`config.json`, `model.layers.*`). Elles diffèrent par les noms des
+tenseurs et par l'ordre des lignes de `wq` et `wk`, donc par la paire de composantes que la RoPE fait tourner. Une couche
+est une attention causale à requêtes groupées (avec la fenêtre glissante des modèles qui en ont une) puis une SwiGLU,
+chacune précédée d'une RMSNorm. Les poids sont lus en BF16 dans les fichiers projetés en mémoire, les calculs sont en
+FP32, et le cache d'attention est en BF16 (FP32 avec `trainedQuantization` désactivé). Un prompt se lit par blocs de 32
+tokens. La référence est `MistralForCausalLM` (`MinistralForCausalLM` pour la fenêtre glissante) de `transformers` :
+`tools/gen_dense_reference.py` écrit de petits checkpoints aléatoires dans les deux dispositions, avec leurs logits
+(`tests/data/dense`), que les tests comparent à ceux du moteur.
 
 ## Feuille de route
 

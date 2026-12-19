@@ -3,7 +3,7 @@
 // Created: 2026-12-19
 //
 // LocalMind — core
-// Role: Reads that bypass the page cache (O_DIRECT, F_NOCACHE, FILE_FLAG_NO_BUFFERING) and the aligned memory they need.
+// Role: Reads that bypass the page cache (O_DIRECT, F_NOCACHE, FILE_FLAG_NO_BUFFERING), the aligned memory they need, and mapped files.
 // Thread: one DirectFile per reading thread (a synchronous Windows handle serialises its reads) | Alloc: heap
 // LLM: Offset, length and destination of a read are multiples of directAlignment; past an unaligned end nothing more is asked
 
@@ -12,12 +12,15 @@ module;
 #include <cstdint>
 #include <cstdlib>
 #include <memory>
+#include <stdexcept>
 #include <string>
 #if defined(_WIN32)
 #include <malloc.h>
 #include <windows.h>
 #else
 #include <fcntl.h>
+#include <sys/mman.h>
+#include <sys/stat.h>
 #include <unistd.h>
 #endif
 export module lm.io;
@@ -120,6 +123,53 @@ private:
     HANDLE handle = INVALID_HANDLE_VALUE;
 #else
     int fd = -1;
+#endif
+};
+
+/// A weight file mapped read-only. Pages come from the page cache: the system memory is the RAM tier, the
+/// file the SSD tier, with no copy between the two.
+class MappedFile {
+public:
+    explicit MappedFile(const std::string& path) {
+#if defined(_WIN32)
+        file = CreateFileA(path.c_str(), GENERIC_READ, FILE_SHARE_READ, nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
+        if (file == INVALID_HANDLE_VALUE) throw std::runtime_error("cannot open " + path);
+        LARGE_INTEGER length{};
+        GetFileSizeEx(file, &length);
+        bytes   = static_cast<std::size_t>(length.QuadPart);
+        mapping = CreateFileMappingA(file, nullptr, PAGE_READONLY, 0, 0, nullptr);
+        data    = mapping != nullptr ? static_cast<const std::uint8_t*>(MapViewOfFile(mapping, FILE_MAP_READ, 0, 0, 0)) : nullptr;
+        if (data == nullptr) throw std::runtime_error("cannot map " + path);
+#else
+        const int fd = ::open(path.c_str(), O_RDONLY);
+        if (fd < 0) throw std::runtime_error("cannot open " + path);
+        struct stat st {};
+        fstat(fd, &st);
+        bytes      = static_cast<std::size_t>(st.st_size);
+        void* base = mmap(nullptr, bytes, PROT_READ, MAP_SHARED, fd, 0);
+        ::close(fd);
+        if (base == MAP_FAILED) throw std::runtime_error("cannot map " + path);
+        data = static_cast<const std::uint8_t*>(base);
+#endif
+    }
+    ~MappedFile() {
+#if defined(_WIN32)
+        if (data != nullptr) UnmapViewOfFile(data);
+        if (mapping != nullptr) CloseHandle(mapping);
+        if (file != INVALID_HANDLE_VALUE) CloseHandle(file);
+#else
+        if (data != nullptr) munmap(const_cast<std::uint8_t*>(data), bytes);
+#endif
+    }
+    MappedFile(const MappedFile&)            = delete;
+    MappedFile& operator=(const MappedFile&) = delete;
+
+    const std::uint8_t* data  = nullptr;
+    std::size_t         bytes = 0;
+
+private:
+#if defined(_WIN32)
+    HANDLE file = INVALID_HANDLE_VALUE, mapping = nullptr;
 #endif
 };
 

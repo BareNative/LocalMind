@@ -79,6 +79,10 @@ void fakeQuantFp8(float* x, std::size_t count, std::size_t block);
 // --- Vector operations ---------------------------------------------------------------------------------------------
 
 float dot(const float* a, const float* b, std::size_t count);
+/// The product of one BF16 row with x, on the calling thread: for callers that already run on the workers.
+float dotBf16(const std::uint16_t* weights, const float* x, std::size_t count);
+/// y += factor * bf16(row), on the calling thread.
+void addScaledBf16(const std::uint16_t* row, float factor, float* y, std::size_t count);
 /// y = bf16(W) x for a row-major BF16 matrix (rows x columns); FP32 accumulation; multi-threaded.
 void matvecBf16(const std::uint16_t* weights, std::size_t rows, std::size_t columns, const float* x, float* y);
 /// The same product for `count` vectors (x: count x columns, y: count x rows, contiguous): a row of weights is read once for all of
@@ -365,7 +369,7 @@ namespace detail {
 #endif
     }
 
-    inline float dotBf16(const std::uint16_t* w, const float* x, std::size_t count) {
+    inline float dotRowBf16(const std::uint16_t* w, const float* x, std::size_t count) {
 #if defined(LM_AVX2)
         const auto eight = [w](std::size_t i) {
             return _mm256_castsi256_ps(_mm256_slli_epi32(_mm256_cvtepu16_epi32(_mm_loadu_si128(reinterpret_cast<const __m128i*>(w + i))), 16));
@@ -451,17 +455,25 @@ float dot(const float* a, const float* b, std::size_t count) {
 #endif
 }
 
+float dotBf16(const std::uint16_t* weights, const float* x, std::size_t count) {
+    return dotRowBf16(weights, x, count);
+}
+
+void addScaledBf16(const std::uint16_t* row, float factor, float* y, std::size_t count) {
+    for (std::size_t i = 0; i < count; ++i) y[i] += factor * bf16ToFloat(row[i]);
+}
+
 void matvecBf16(const std::uint16_t* weights, std::size_t rows, std::size_t columns, const float* x, float* y) {
     // About 64k weights per task: enough work to amortise the wake-up of a thread.
     parallelFor(rows, std::max<std::size_t>(1, 65536 / std::max<std::size_t>(1, columns)), [&](std::size_t begin, std::size_t end) {
-        for (std::size_t r = begin; r < end; ++r) y[r] = dotBf16(weights + r * columns, x, columns);
+        for (std::size_t r = begin; r < end; ++r) y[r] = dotRowBf16(weights + r * columns, x, columns);
     });
 }
 
 void matmulBf16(const std::uint16_t* weights, std::size_t rows, std::size_t columns, const float* x, std::size_t count, float* y) {
     parallelFor(rows, std::max<std::size_t>(1, 65536 / std::max<std::size_t>(1, columns)), [&](std::size_t begin, std::size_t end) {
         for (std::size_t r = begin; r < end; ++r)
-            for (std::size_t t = 0; t < count; ++t) y[t * rows + r] = dotBf16(weights + r * columns, x + t * columns, columns);
+            for (std::size_t t = 0; t < count; ++t) y[t * rows + r] = dotRowBf16(weights + r * columns, x + t * columns, columns);
     });
 }
 
@@ -505,7 +517,7 @@ void matmulFp8(const std::uint8_t* codes, const std::uint8_t* exponents, std::si
 }
 
 void matvecBf16Rows(const std::uint16_t* weights, std::size_t columns, const std::uint32_t* rowIndices, std::size_t count, const float* x, float* y) {
-    for (std::size_t i = 0; i < count; ++i) y[i] = dotBf16(weights + static_cast<std::size_t>(rowIndices[i]) * columns, x, columns);
+    for (std::size_t i = 0; i < count; ++i) y[i] = dotRowBf16(weights + static_cast<std::size_t>(rowIndices[i]) * columns, x, columns);
 }
 
 void matvecMxfp4(const std::uint8_t* codes, const std::uint8_t* scales, std::size_t rows, std::size_t columns, const float* x, float* y) {

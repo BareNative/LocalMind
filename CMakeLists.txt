@@ -59,6 +59,7 @@ target_sources(localmind_core
         src/core/ModelFiles.cpp
         src/core/PlannerImpl.cpp
         src/core/EngineNemoChonk.cpp
+        src/core/EngineDense.cpp
         src/core/EngineMock.cpp
         src/core/Sampling.cpp
         src/core/ComputeVulkan.cpp)
@@ -122,6 +123,7 @@ if(LOCALMIND_BUILD_TESTS)
         tests/TraceTests.cpp
         tests/ToolTests.cpp
         tests/EngineTests.cpp
+        tests/DenseTests.cpp
         tests/GpuStepTests.cpp
         tests/GpuEngineTests.cpp
         tests/ExpertStoreTests.cpp
