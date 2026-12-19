@@ -50,7 +50,7 @@ struct GdpSizes {
 /// (Device::reserveWorkingMemory). The pointers given to upload() and download() must stay valid until run() returns.
 class Program {
 public:
-    enum class Kind { upload, download, zero, copy, save, restore, matvec, roundBf16, fakeQuantFp8, gdpConvolve, gdpRecur, gdpGate };
+    enum class Kind { upload, download, zero, copy, save, restore, matvec, roundBf16, fakeQuantFp8, gdpConvolve, gdpRecur, gdpGate, mixStreams, writeStreams, rmsNorm, clampedRelu2, add };
     struct Step {
         Kind          kind{};
         MatrixId      matrix{};   // of a product, or the constants of a step
@@ -58,7 +58,8 @@ public:
         Address       at[6]{};
         std::uint32_t count = 0;
         GdpSizes      gdp{};
-        float         epsilon = 0;
+        float         epsilon = 0;    // or the scale of an activation
+        float         factors[6]{};   // of the residual streams
         const float*  from    = nullptr;
         float*        to      = nullptr;
     };
@@ -89,6 +90,24 @@ public:
     void gdpGate(MatrixId gain, const GdpSizes& sizes, float epsilon, Address read, Address gate, Address out) {
         add({.kind = Kind::gdpGate, .matrix = gain, .at = {read, gate, out}, .gdp = sizes, .epsilon = epsilon});
     }
+
+    /// lm::kernels::mixStreams: three streams of `dim` floats from `streams` on.
+    void mixStreams(Address streams, const float* factors, Address out, std::uint32_t dim) {
+        add({.kind = Kind::mixStreams, .at = {streams, out}, .count = dim, .factors = {factors[0], factors[1], factors[2]}});
+    }
+    /// lm::kernels::writeStreams.
+    void writeStreams(Address update, const float* write, const float* retention, Address streams, std::uint32_t dim) {
+        add({.kind = Kind::writeStreams, .at = {update, streams}, .count = dim, .factors = {write[0], write[1], write[2], retention[0], retention[1], retention[2]}});
+    }
+    /// lm::kernels::rmsNorm, its sum of squares in floats: `gain` holds `count` BF16 values, `partials` is room for one float
+    /// per 64 values. `out` may be `in`.
+    void rmsNorm(MatrixId gain, Address in, Address out, Address partials, std::uint32_t count, float epsilon) {
+        add({.kind = Kind::rmsNorm, .matrix = gain, .at = {in, out, partials}, .count = count, .epsilon = epsilon});
+    }
+    /// lm::kernels::clampedRelu2, in place.
+    void clampedRelu2(Address at, std::uint32_t count, float scale) { add({.kind = Kind::clampedRelu2, .at = {at}, .count = count, .epsilon = scale}); }
+    /// to[i] += from[i].
+    void add(Address from, Address to, std::uint32_t count) { add({.kind = Kind::add, .at = {from, to}, .count = count}); }
 
     const std::vector<Step>& steps() const { return list; }
     bool                     empty() const { return list.empty(); }

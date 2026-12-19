@@ -136,6 +136,13 @@ void matmulW4A8(const std::uint8_t* codes, const std::uint8_t* scales, std::size
 /// out = rmsNorm(in) * gain, FP32 with a BF16 gain; the result is rounded to BF16 as the reference stores it.
 void rmsNorm(const float* in, const std::uint16_t* gain, std::size_t count, float epsilon, float* out);
 
+/// The residual streams a sublayer reads and writes: `streams` holds residualStreams vectors of `dim` values, one after the other.
+constexpr std::size_t residualStreams = 3;
+/// out = the streams weighted by `factors`, rounded to BF16: what a sublayer's RMSNorm reads.
+void mixStreams(const float* factors, const float* streams, std::size_t dim, float* out);
+/// What a sublayer writes back: stream s becomes BF16(update * write[s] + stream s * retention[s]).
+void writeStreams(const float* update, const float* write, const float* retention, std::size_t dim, float* streams);
+
 /// relu(scale * tanh(x / scale))^2, rounded to BF16: the activation of every feed-forward of Mistral 5.
 void clampedRelu2(float* x, std::size_t count, float scale);
 
@@ -581,6 +588,21 @@ void rmsNorm(const float* in, const std::uint16_t* gain, std::size_t count, floa
     for (std::size_t i = 0; i < count; ++i) sum += static_cast<double>(in[i]) * in[i];
     const float inverse = 1.0F / std::sqrt(static_cast<float>(sum / static_cast<double>(count)) + epsilon);
     for (std::size_t i = 0; i < count; ++i) out[i] = roundBf16(in[i] * inverse * bf16ToFloat(gain[i]));
+}
+
+void mixStreams(const float* factors, const float* streams, std::size_t dim, float* out) {
+    for (std::size_t i = 0; i < dim; ++i) {
+        float mix = 0;
+        for (std::size_t s = 0; s < residualStreams; ++s) mix = std::fma(factors[s], streams[s * dim + i], mix);
+        out[i] = roundBf16(mix);
+    }
+}
+
+void writeStreams(const float* update, const float* write, const float* retention, std::size_t dim, float* streams) {
+    for (std::size_t s = 0; s < residualStreams; ++s) {
+        float* stream = streams + s * dim;
+        for (std::size_t i = 0; i < dim; ++i) stream[i] = roundBf16(std::fma(update[i], write[s], stream[i] * retention[s]));
+    }
 }
 
 void clampedRelu2(float* x, std::size_t count, float scale) {

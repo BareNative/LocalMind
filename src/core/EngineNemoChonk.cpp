@@ -127,7 +127,7 @@ namespace {
 
     // --- Model description ------------------------------------------------------------------------------------------
 
-    constexpr std::size_t streams = 3;
+    constexpr std::size_t streams = kernels::residualStreams;
 
     /// A matrix of the trunk, row-major. `scaled`: the checkpoint carries FP8 block scales for it, so its input
     /// activation is quantised (MXFP8) and its weights are held rounded to FP8: `codes` and `exponents`, one byte per
@@ -1219,20 +1219,11 @@ namespace {
 
     void NemoChonk::readNorm(const float* factors, const std::uint16_t* gain, float* out) {
         scratch.resize(g.dim);
-        for (std::size_t i = 0; i < g.dim; ++i) {
-            float mix = 0;
-            for (std::size_t s = 0; s < streams; ++s) mix = std::fma(factors[s], residual[s * g.dim + i], mix);
-            scratch[i] = roundBf16(mix);
-        }
+        kernels::mixStreams(factors, residual.data(), g.dim, scratch.data());
         kernels::rmsNorm(scratch.data(), gain, g.dim, g.normEpsilon, out);
     }
 
-    void NemoChonk::write(const Connection& c, const float* u) {
-        for (std::size_t s = 0; s < streams; ++s) {
-            float* stream = residual.data() + s * g.dim;
-            for (std::size_t i = 0; i < g.dim; ++i) stream[i] = roundBf16(std::fma(u[i], c.write[s], stream[i] * c.retention[s]));
-        }
-    }
+    void NemoChonk::write(const Connection& c, const float* u) { kernels::writeStreams(u, c.write, c.retention, g.dim, residual.data()); }
 
     void NemoChonk::feedForward(const Matrix& w1, const Matrix& w2, const float* in, float* out) {
         std::vector<float> hidden(w1.rows);

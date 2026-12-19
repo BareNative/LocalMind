@@ -69,6 +69,21 @@ namespace {
     const std::uint32_t gdpGateCode[] = {
 #include "gdp_gate.spv.inc"
     };
+    const std::uint32_t mixStreamsCode[] = {
+#include "mix_streams.spv.inc"
+    };
+    const std::uint32_t writeStreamsCode[] = {
+#include "write_streams.spv.inc"
+    };
+    const std::uint32_t rmsNormCode[] = {
+#include "rms_norm.spv.inc"
+    };
+    const std::uint32_t clampedRelu2Code[] = {
+#include "clamped_relu2.spv.inc"
+    };
+    const std::uint32_t addCode[] = {
+#include "add.spv.inc"
+    };
 
     void check(VkResult result, const char* what) {
         if (result != VK_SUCCESS) throw std::runtime_error(std::string("Vulkan: ") + what + " failed (" + std::to_string(result) + ")");
@@ -204,6 +219,11 @@ namespace {
             stepPipeline(gdpConvolveCode, sizeof gdpConvolveCode, convolveStep);
             stepPipeline(gdpRecurCode, sizeof gdpRecurCode, recurStep);
             stepPipeline(gdpGateCode, sizeof gdpGateCode, gateStep);
+            stepPipeline(mixStreamsCode, sizeof mixStreamsCode, mixStep);
+            stepPipeline(writeStreamsCode, sizeof writeStreamsCode, writeStep);
+            stepPipeline(rmsNormCode, sizeof rmsNormCode, normStep);
+            stepPipeline(clampedRelu2Code, sizeof clampedRelu2Code, activationStep);
+            stepPipeline(addCode, sizeof addCode, addStep);
 
             // Expert pipelines: the arena of expert slots and a scratch buffer for the activations.
             layoutInfo.bindingCount = 2;
@@ -265,7 +285,7 @@ namespace {
             destroy(hostUpload);
             destroy(hostDownload);
             for (auto& store : stores) destroy(store.buffer);
-            for (const StepShader& step : {roundStep, quantStep, convolveStep, recurStep, gateStep}) {
+            for (const StepShader& step : {roundStep, quantStep, convolveStep, recurStep, gateStep, mixStep, writeStep, normStep, activationStep, addStep}) {
                 if (step.pipeline != VK_NULL_HANDLE) vkDestroyPipeline(device, step.pipeline, nullptr);
                 if (step.module != VK_NULL_HANDLE) vkDestroyShaderModule(device, step.module, nullptr);
             }
@@ -732,6 +752,7 @@ namespace {
         void record(const Program::Step& step, Recording& recording, std::size_t& sent, std::size_t& received) {
             using Kind            = Program::Kind;
             const auto*        at = step.at;
+            const auto         bits = [](float value) { return std::bit_cast<std::uint32_t>(value); };
             const auto         n  = step.count;
             const auto         in = [](Address begin, std::uint32_t count) { return Range{0, begin, begin + count}; };
             const std::uint32_t any = recording.arena != UINT32_MAX ? recording.arena : noConstants;   // any set does for them
@@ -797,6 +818,42 @@ namespace {
                 if (at[0] != at[1]) apart(in(at[1], n), {in(at[0], n)});   // in place, a block is read before it is written
                 order(recording, {in(at[0], n)}, {in(at[1], n)});
                 dispatch(recording, quantStep.pipeline, any, {n / 32, at[0], at[1]}, n / 32);
+                return;
+            case Kind::mixStreams: {
+                const auto streams = in(at[0], n * 3);
+                apart(in(at[1], n), {streams});
+                order(recording, {streams}, {in(at[1], n)});
+                dispatch(recording, mixStep.pipeline, any, {n, at[0], at[1], bits(step.factors[0]), bits(step.factors[1]), bits(step.factors[2])}, n);
+                return;
+            }
+            case Kind::writeStreams: {
+                const auto streams = in(at[1], n * 3);
+                apart(streams, {in(at[0], n)});
+                order(recording, {in(at[0], n), streams}, {streams});
+                const float* f = step.factors;
+                dispatch(recording, writeStep.pipeline, any, {n, at[0], at[1], bits(f[0]), bits(f[1]), bits(f[2]), bits(f[3]), bits(f[4]), bits(f[5])}, n);
+                return;
+            }
+            case Kind::rmsNorm: {
+                const Matrix&       m      = matrices.at(step.matrix.value);
+                const std::uint32_t blocks = (n + 63) / 64;
+                const auto          partials = in(at[2], blocks);
+                apart(partials, {in(at[0], n), in(at[1], n)});
+                if (at[0] != at[1]) apart(in(at[1], n), {in(at[0], n)});
+                order(recording, {in(at[0], n)}, {partials});
+                dispatch(recording, normStep.pipeline, m.arena, {0, n, m.wordOffset, at[0], at[1], at[2], bits(step.epsilon)}, blocks);
+                order(recording, {in(at[0], n), partials}, {in(at[1], n)});
+                dispatch(recording, normStep.pipeline, m.arena, {1, n, m.wordOffset, at[0], at[1], at[2], bits(step.epsilon)}, n);
+                return;
+            }
+            case Kind::clampedRelu2:
+                order(recording, {in(at[0], n)}, {in(at[0], n)});
+                dispatch(recording, activationStep.pipeline, any, {n, at[0], bits(step.epsilon)}, n);
+                return;
+            case Kind::add:
+                if (at[0] != at[1]) apart(in(at[1], n), {in(at[0], n)});
+                order(recording, {in(at[0], n), in(at[1], n)}, {in(at[1], n)});
+                dispatch(recording, addStep.pipeline, any, {n, at[0], at[1]}, n);
                 return;
             case Kind::gdpConvolve: {
                 const Matrix& m = matrices.at(step.matrix.value);
@@ -1013,7 +1070,7 @@ namespace {
         std::size_t                      workFloats = 0, uploadFloats = 0, downloadFloats = 0;
         VkDescriptorSet                  plainSet = VK_NULL_HANDLE;
         std::vector<Store>               stores;
-        StepShader                       roundStep, quantStep, convolveStep, recurStep, gateStep;
+        StepShader                       roundStep, quantStep, convolveStep, recurStep, gateStep, mixStep, writeStep, normStep, activationStep, addStep;
         VkDeviceSize                     maxRange = 0;
         std::uint32_t                    maxGroups = 0;
         std::string                      deviceName;
