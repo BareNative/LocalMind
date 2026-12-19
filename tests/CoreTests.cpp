@@ -202,13 +202,14 @@ const Scenario pcieLinks{"The PCIe links of the discrete adapters and of the NVM
                 (void)gpu;   // macOS does not tell
 #else
                 if (gpu.kind != lm::hw::GpuKind::discrete || gpu.pciAddress.empty()) continue;
+                if (gpu.linkSpeedGTs == 0 && gpu.linkWidth == 0) continue;   // a virtual machine may not tell
                 ++adapters;
                 std::printf("%s: PCIe %g GT/s x%u (now %g GT/s x%u)\n", gpu.name.c_str(), gpu.linkMaxSpeedGTs, gpu.linkWidth, gpu.linkSpeedGTs, gpu.linkWidth);
                 expect(isSpeed(gpu.linkSpeedGTs) && isSpeed(gpu.linkMaxSpeedGTs) && isWidth(gpu.linkWidth), "the link of a discrete adapter");
                 expect(gpu.linkTheoreticalGBps > 0, "and the throughput it allows");
 #endif
             }
-            if (adapters == 0) skip("no discrete adapter with a PCI address");
+            if (adapters == 0) skip("no discrete adapter whose PCIe link the system tells");
         });
     });
 }};

@@ -466,7 +466,10 @@ namespace {
             const double speed = pcieSpeed(static_cast<std::uint32_t>(std::strtoul(fields[1].c_str(), nullptr, 10)));
             const auto   width = static_cast<unsigned>(std::strtoul(fields[2].c_str(), nullptr, 10));
             if (speed > 0) link.maxSpeed = std::min(link.maxSpeed, speed);
-            if (width > 0) link.maxWidth = std::min(link.maxWidth, width);
+            if (width > 0) {   // the throughput is worked out from the width in use: never more lanes than the slot has
+                link.maxWidth = std::min(link.maxWidth, width);
+                link.width    = std::min(link.width, width);
+            }
         }
     }
 
