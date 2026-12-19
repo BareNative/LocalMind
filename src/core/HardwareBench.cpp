@@ -5,7 +5,7 @@
 // LocalMind — core
 // Role: Throughput probes of the memory and of the storage; each keeps the best of several runs.
 // Thread: call from one thread; it starts its own probe workers | Alloc: heap (large buffers)
-// LLM: A disturbance can only slow a copy down, so keep the best pass, never the mean; the SSD probe reads with direct I/O
+// LLM: A disturbance can only slow a copy down, so keep the best pass, never the mean; the SSD probe reads with direct I/O, and on macOS drops the file from the page cache first (F_NOCACHE alone reads cached pages from memory)
 
 module;
 #include <algorithm>
@@ -24,6 +24,9 @@ module;
 #else
 #include <fcntl.h>
 #include <unistd.h>
+#endif
+#if defined(__APPLE__)
+#include <sys/mman.h>
 #endif
 module lm.hw;
 import lm.util;
@@ -55,6 +58,21 @@ namespace {
 #endif
         return AlignedBuffer(static_cast<std::uint8_t*>(p));
     }
+
+#if defined(__APPLE__)
+    /// F_NOCACHE only keeps new data out of the page cache: a read still comes from memory when the pages are already there
+    /// (the scratch file just written, a weight file read before). Invalidating a mapping of the file drops them.
+    bool dropFromCache(const std::string& path, std::size_t size) {
+        const int fd = ::open(path.c_str(), O_RDONLY);
+        if (fd < 0) return false;
+        void* mapped = ::mmap(nullptr, size, PROT_READ, MAP_SHARED, fd, 0);
+        ::close(fd);
+        if (mapped == MAP_FAILED) return false;
+        const bool dropped = ::msync(mapped, size, MS_INVALIDATE) == 0;
+        ::munmap(mapped, size);
+        return dropped;
+    }
+#endif
 
     /// File opened for reads that bypass the page cache when the platform allows it.
     class DirectFile {
@@ -207,6 +225,9 @@ DiskBench benchDisk(const std::string& path, std::uint64_t bytes, const Progress
         return bench;
     }
     bytes = std::min(bytes, fileSize);
+#if defined(__APPLE__)
+    const bool dropped = dropFromCache(file, fileSize);
+#endif
     {
         DirectFile input(file);
         if (!input.valid()) {
@@ -215,6 +236,9 @@ DiskBench benchDisk(const std::string& path, std::uint64_t bytes, const Progress
             return bench;
         }
         bench.direct            = input.direct;
+#if defined(__APPLE__)
+        bench.direct = bench.direct && dropped;
+#endif
         const std::size_t chunk = 8 << 20;
         auto              buffer = allocate(chunk);
         if (progress) progress(0.2, "disk: sequential read");
