@@ -179,4 +179,56 @@ const Scenario drafterProposals{"The drafter of the real model proposes what the
     });
 }};
 
+// Verification of drafted tokens on the real model (same variables): several tokens in one pass, against one by one, and what
+// taking back the last ones costs next to a pass.
+const Scenario verificationPass{"Several tokens in one pass of the real model, and back", [] {
+    const char* repository = std::getenv("LOCALMIND_TEST_MODEL");
+    if (!repository) skip("LOCALMIND_TEST_MODEL is not set");
+    given("Mistral 5 Nano on this machine", [&] {
+        then("four tokens read together give the logits of one by one, and taken back they leave the state they found", [&] {
+            const char*          gpu = std::getenv("LOCALMIND_TEST_GPU");
+            lm::hub::Hub         hub(lm::util::env("LOCALMIND_MODELS"));
+            lm::model::ModelInfo info;
+            expect(hub.findLocal(repository, info), "the model of the verification run is on this machine");
+            if (!info.complete) return;
+            lm::engine::LoadOptions load;
+            load.gpu          = gpu ? std::atoi(gpu) : -1;
+            const auto engine = lm::engine::load(info, load);
+            const auto prompt = engine->tokenizer().encodeChat({{"user", "Name the planets of the solar system, from the closest to the Sun."}}, "low", {});
+            const auto tail   = engine->tokenizer().encode(" Mercury, Venus, Earth, Mars and Jupiter");
+            const std::vector<std::int32_t> together(tail.begin(), tail.begin() + 4);
+            for (const auto id : prompt) engine->forward(id, false);
+            const auto timed = [](const auto& work) {
+                const double start = lm::util::seconds();
+                work();
+                return lm::util::seconds() - start;
+            };
+            // Once before timing: the first reading of these experts fetches them from the file and fills the cache of the device.
+            engine->forwardMany(together);
+            engine->rollBack(1);
+            std::vector<std::vector<float>> logits;
+            double                          pass = 0, back = 0, single = 0;
+            std::vector<std::vector<float>> alone;
+            for (int round = 0; round < 3; ++round) {
+                engine->reset();
+                for (const auto id : prompt) engine->forward(id, false);
+                pass += timed([&] { logits = engine->forwardMany(together); });
+                back += timed([&] { engine->rollBack(1); });
+                alone = {logits.front()};   // the token kept
+                single += timed([&] {
+                    for (std::size_t t = 1; t < together.size(); ++t) alone.push_back(*engine->forward(together[t], true));
+                });
+            }
+            double worst = 0;
+            for (std::size_t t = 0; t < together.size(); ++t)
+                for (std::size_t i = 0; i < logits[t].size(); ++i) worst = std::max(worst, static_cast<double>(std::fabs(logits[t][i] - alone[t][i])));
+            std::printf("verification: 4 tokens in one pass %.0f ms, one token alone %.0f ms, taking three back %.1f ms; largest difference of logits %.3g\n", 1000 * pass / 3,
+                        1000 * single / 9, 1000 * back / 3, worst);
+            // The CPU does the same arithmetic in the same order. With a device, an expert it holds is summed in another order
+            // than on the CPU, and which experts it holds depends on what was read before.
+            expect(load.gpu < 0 ? worst == 0 : worst < 0.5, "a pass gives the logits of the token-by-token path");
+        });
+    });
+}};
+
 }   // namespace

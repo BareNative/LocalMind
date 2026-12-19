@@ -14,6 +14,7 @@ module;
 #include <functional>
 #include <memory>
 #include <span>
+#include <stdexcept>
 #include <string>
 #include <vector>
 export module lm.engine;
@@ -96,6 +97,12 @@ public:
     /// is false (the head is then skipped: prompt tokens but the last do not need it).
     virtual const std::vector<float>* forward(std::int32_t token, bool wantLogits) = 0;
     virtual std::uint64_t position() const = 0;   // tokens fed since reset()
+    /// Feeds several tokens in one pass and returns the logits after each of them: what forward() gives token by token. The
+    /// tokens after the first may be guesses, to be taken back with rollBack().
+    virtual std::vector<std::vector<float>> forwardMany(std::span<const std::int32_t> /*tokens*/) { throw std::runtime_error("this engine reads one token at a time"); }
+    /// Takes back the end of the last forwardMany(): the state becomes the one after its first `kept` tokens (at least one).
+    /// Allowed once, before anything else changes the state.
+    virtual void rollBack(std::size_t /*kept*/) { throw std::runtime_error("there is nothing to take back"); }
     /// The tokens the drafter proposes after `next`, the token that follows those fed so far (and is not fed yet): the most
     /// likely one at each of the next positions, as many as the depth of the drafter. Leaves the state as it was. Empty
     /// without a drafter or before any token was fed.

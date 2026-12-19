@@ -9,6 +9,7 @@
 
 // Every standard header TinyModel.hpp uses comes before the first import (GCC rejects them after it).
 #include <bit>
+#include <cstddef>
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
@@ -133,6 +134,52 @@ const Scenario tinyDrafter{"The drafter proposes three tokens after each positio
             const auto resumed = after(1, "How long may I keep a book?");
             engine->reset();
             expect(after(1, "How long may I keep a book?") == resumed, "starting from a kept prefix leaves the drafter as a full reading does");
+        });
+    });
+}};
+
+const Scenario tinyRollBack{"Tokens read together can be taken back", [] {
+    given("a synthetic checkpoint and a sequence longer than the positions the indexer keeps", [&] {
+        then("the logits and the state after a partly taken back pass are, bit for bit, those of the token-by-token path", [&] {
+            const tiny::Checkpoint  checkpoint;
+            lm::engine::LoadOptions options;
+            options.drafter       = true;
+            const auto engine     = lm::engine::load(checkpoint.info(), options);
+            const auto prefix     = engine->tokenizer().encode("The library opens at nine.");
+            const auto together   = engine->tokenizer().encode(" Shut");
+            const auto afterwards = engine->tokenizer().encode("on Sunday.");
+            expect(prefix.size() > checkpoint.s.topK && together.size() == 5, "a prefix beyond dsa.topk and five tokens to read together");
+
+            for (std::size_t kept = 1; kept <= together.size(); ++kept) {
+                // The reference: the prefix and the tokens kept, one by one, then what follows.
+                auto reference = prefix;
+                reference.insert(reference.end(), together.begin(), together.begin() + static_cast<std::ptrdiff_t>(kept));
+                const auto oneByOne = feed(*engine, reference, false).first;
+                std::vector<std::vector<float>> expectedAfter;
+                const auto                      expectedDraft = engine->draft(afterwards.front());
+                for (const auto id : afterwards) expectedAfter.push_back(*engine->forward(id, true));
+
+                feed(*engine, prefix, false);
+                const auto logits = engine->forwardMany(together);
+                bool       same   = logits.size() == together.size();
+                for (std::size_t t = 0; t < kept; ++t) same = same && logits[t] == oneByOne[prefix.size() + t];
+                expect(same, "the pass gives after each token the logits of reading it alone");
+                engine->rollBack(kept);
+                expect(engine->position() == reference.size(), "the tokens taken back are forgotten");
+                expect(engine->draft(afterwards.front()) == expectedDraft, "the drafter is where it was after the tokens kept");
+                std::vector<std::vector<float>> after;
+                for (const auto id : afterwards) after.push_back(*engine->forward(id, true));
+                expect(after == expectedAfter, "what follows is computed as if the tokens taken back had never been read");
+            }
+
+            bool refused = false;
+            try {
+                engine->rollBack(1);
+            }
+            catch (const std::exception&) {
+                refused = true;
+            }
+            expect(refused, "there is nothing to take back after a token read alone");
         });
     });
 }};
