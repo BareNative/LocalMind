@@ -133,6 +133,26 @@ const Scenario toolCalls{"The follow-up shows the calls the model makes and thei
             });
             expect(first.calls().size() == 1 && first.calls()[0].id == second.calls()[0].id && first.calls()[0].id.size() == 9 && first.calls()[0].id != other.calls()[0].id, "same seed, same id; another request, another id");
         });
+        then("a generation that throws in the middle of a call leaves it failed", [&] {
+            const auto                  mock = lm::engine::loadMock(path);
+            lm::trace::Recorder         recorder("req-err", 256, [] { return 0.0; });
+            lm::engine::SamplingOptions sampling;
+            sampling.tools = tools;
+            std::vector<Json> events;
+            std::uint32_t     seen = 0;
+            bool              writing = false;
+            (void)mock->generate({{"user", "What is the weather?"}}, sampling, [&](const lm::engine::TokenEvent& event) {
+                for (auto& e : recorder.feed(event, mock->tokenizer())) events.push_back(std::move(e));
+                writing = writing || recorder.writingCall();
+                return ++seen < 12;   // the generation is interrupted before the arguments are whole
+            });
+            lm::engine::Stats failed;
+            failed.stopReason = "error";
+            for (auto& e : recorder.finish(failed)) events.push_back(std::move(e));
+            bool failedCall = false;
+            for (const auto& e : events) failedCall = failedCall || (e["type"].asString() == "tool_call" && e["complete"].asBool() && e["state"].asString() == "failed");
+            expect(writing && failedCall, "an error while the call is written marks it failed, and the text of the call is told apart from the answer");
+        });
         then("a generation cut short in the middle of a call makes it failed", [&] {
             // Control tokens count as tokens: a limit of three stops inside the call (two tokens of reasoning, then the call).
             for (std::uint32_t limit = 1; limit < 40; ++limit) {

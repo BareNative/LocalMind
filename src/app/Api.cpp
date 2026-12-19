@@ -259,14 +259,16 @@ namespace {
                     s.liveStats = s.engine->stats();
                 }
                 // The text goes to the panels for every request, the interface's own or a client's of the API.
-                if (!out.text.empty()) publish({Json::object().set("type", "token").set("requestId", traceId).set("text", out.text).set("reasoning", out.reasoning)});
+                if (!out.text.empty()) publish({Json::object().set("type", "token").set("requestId", traceId).set("text", out.text).set("reasoning", out.reasoning).set("call", recorder.writingCall())});
                 const bool keepGoing = sink(out, s.engine->tokenizer());
                 return keepGoing && !s.stopGeneration.load();
             });
         }
         catch (...) {
-            const auto closing = recorder.finish(engine::Stats{});
-            remember(s, recorder, engine::Stats{});
+            engine::Stats failed;
+            failed.stopReason  = "error";
+            const auto closing = recorder.finish(failed);
+            remember(s, recorder, failed);
             publish(closing);   // after the record is kept: a panel that refreshes at the end finds it
             const std::scoped_lock lock(s.mutex);
             s.generating = false;

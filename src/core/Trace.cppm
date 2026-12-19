@@ -115,7 +115,7 @@ public:
         const double      t      = elapsed();
         if (stats.generatedTokens > 0 || stats.promptTokens > 0) latest = stats;   // the final figures, which may come after the last token
         (void)assembler.finish();   // a call whose arguments never came is completed with {}
-        const bool cut = stats.stopReason == "length" || stats.stopReason == "cancelled";
+        const bool cut = stats.stopReason == "length" || stats.stopReason == "cancelled" || stats.stopReason == "error";
         for (std::size_t i = completed; i < assembler.calls().size(); ++i) events.push_back(callEvent(i, true, cut && i + 1 == assembler.calls().size(), t));
         completed = assembler.calls().size();
         close(t);
@@ -189,6 +189,8 @@ public:
 
     const std::vector<Segment>& timeline() const { return segments; }
     const std::string&          requestId() const { return id; }
+    /// True while the model writes a call: its text belongs to the call, not to the answer.
+    bool writingCall() const { return current == Phase::tools; }
     std::uint32_t               generatedTokens() const { return generated; }
 
     /// Seconds spent reasoning so far (the stretch in progress counts up to now).

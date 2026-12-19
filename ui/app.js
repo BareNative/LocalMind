@@ -476,7 +476,7 @@ function onGeneration(event) {
         (currentAnswer.toolCalls ??= []).push({ id: event.callId, name: event.name, arguments: event.arguments });
         renderConversation();
     }
-    if (event.type === "token") {
+    if (event.type === "token" && !event.call) {   // the text of a call is shown by the tools panel, not as part of the answer
         if (event.reasoning) currentAnswer.reasoning += event.text;
         else currentAnswer.content += event.text;
         renderConversation();
