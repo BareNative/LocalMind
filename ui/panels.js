@@ -5,9 +5,9 @@
 // LocalMind — ui
 // Role: The panels that follow a request live (reasoning, tools, engine): one event stream in, one view per panel; a panel can be detached into a window of its own.
 // Thread: browser main thread | Alloc: heap
-// LLM: The events are those of onGeneration (Api.hpp): token, phase, stats, tool_call, tool_result, done. A panel only reads them; it never calls the services except to ask for a tool decision
+// LLM: The events are those of onGeneration (Api.hpp): token, phase, stats, tool_call, tool_result, done. A panel only reads them; the services are called for the history and for the tools: what can run, what waits, and the decision
 
-import { fr, fr0, h } from "/dom.js";
+import { fr, fr0, h, visible } from "/dom.js";
 import { icon } from "/machine.js";
 
 const panels = [];
@@ -268,8 +268,37 @@ function paintCache(request) {
 
 // --- Tools: the calls the model makes ------------------------------------------------------------------------------------
 
-const toolStates = { requested: "demandé", approved: "approuvé", running: "en cours", done: "terminé", failed: "échec", streaming: "en cours d'écriture" };
-const tools = { calls: [], elements: null };
+const toolStates = { requested: "demandé", waiting: "à approuver", approved: "approuvé", running: "en cours", done: "terminé", failed: "échec", refused: "refusé", streaming: "en cours d'écriture" };
+const tools = { calls: [], elements: null, builtins: null };
+const builtinsKey = "localmind.builtinTools";
+
+/** Whether the conversation offers the functions LocalMind runs itself: the user's choice, else yes when a folder was given. */
+export function offersBuiltins() {
+    const chosen = localStorage.getItem(builtinsKey);
+    return !!tools.builtins?.enabled && (chosen === null ? !!tools.builtins.directory : chosen === "true");
+}
+
+/** The user's decision on a call that waits; what runs is the services' copy of it. */
+export async function decide(callId, approve) {
+    const call = tools.calls.find(c => c.callId === callId);
+    if (call) { call.state = approve ? "approved" : call.state; call.waiting = false; paintTools(); }
+    try { await service(approve ? "runTool" : "refuseTool", { callId }); }
+    catch (error) { alert(`Décision impossible : ${error.message}`); }
+}
+
+/** The calls that waited before this window was opened, and what LocalMind can run. */
+export async function loadTools() {
+    try {
+        tools.builtins = await service("builtinTools");
+        for (const waiting of (await service("pendingTools")).calls) {
+            let call = tools.calls.find(c => c.callId === waiting.callId);
+            if (!call) tools.calls.push(call = { ...waiting, seen: performance.now(), result: null });
+            Object.assign(call, { state: "waiting", waiting: true });
+        }
+    } catch (error) { console.error(error); }
+    paintBuiltins();
+    paintTools();
+}
 // Kept in the storage of the page, which the windows of the interface share: a detached panel edits what the conversation sends.
 const toolsKey = "localmind.tools";
 const sampleTools = JSON.stringify([{ type: "function", function: { name: "get_weather", description: "Météo d'une ville", parameters: { type: "object", properties: { city: { type: "string" } }, required: ["city"] } } }], null, 2);
@@ -290,12 +319,16 @@ definePanel({
         const e = tools.elements = {
             definition: h("textarea", { rows: 6, spellcheck: "false", "aria-label": "Outils proposés au modèle, en JSON", oninput: event => localStorage.setItem(toolsKey, event.target.value), placeholder: "[ { \"type\": \"function\", \"function\": { \"name\": …, \"parameters\": … } } ]" }),
             list: h("ol", { class: "calls", "aria-label": "Appels d'outils" }),
+            builtins: h("input", { type: "checkbox", id: "builtin-tools", onchange: event => localStorage.setItem(builtinsKey, event.target.checked) }),
+            folder: h("p", { class: "dim" }, ""),
         };
         e.definition.value = localStorage.getItem(toolsKey) ?? "";
         const example = h("button", { type: "button", onclick: () => { e.definition.value = sampleTools; localStorage.setItem(toolsKey, sampleTools); } }, "Exemple");
         const box = h("div", { class: "panel-body" },
-            h("details", {}, h("summary", {}, "Outils proposés au modèle"), h("p", { class: "dim" }, "Liste de fonctions au format de l'API OpenAI. Elles sont envoyées avec chaque message de la conversation. LocalMind affiche les appels du modèle ; il ne les exécute pas."), e.definition, example),
+            h("label", { class: "builtins", for: "builtin-tools" }, e.builtins, " Outils de LocalMind (lecture seule, chaque appel à approuver)"), e.folder,
+            h("details", {}, h("summary", {}, "Vos fonctions"), h("p", { class: "dim" }, "Liste de fonctions au format de l'API OpenAI. Elles sont envoyées avec chaque message de la conversation. LocalMind affiche leurs appels ; il ne les exécute pas."), e.definition, example),
             e.list);
+        paintBuiltins();
         paintTools();
         return box;
     },
@@ -306,13 +339,38 @@ definePanel({
             Object.assign(call, { name: event.name, arguments: event.arguments, complete: event.complete, state: event.complete ? event.state : "streaming", error: event.error });
             if (event.complete) call.completedAt = performance.now();
             if (tools.calls.length > 200) tools.calls.shift();
+        } else if (event.type === "tool_approval") {
+            for (const asked of event.calls) {
+                const call = tools.calls.find(c => c.callId === asked.callId);
+                if (call) Object.assign(call, { state: "waiting", waiting: true });
+                else tools.calls.push({ ...asked, requestId: event.requestId, seen: performance.now(), result: null, state: "waiting", waiting: true });
+            }
+        } else if (event.type === "tool_state") {
+            const call = tools.calls.find(c => c.callId === event.callId);
+            if (call) Object.assign(call, { state: event.state, waiting: false });
         } else if (event.type === "tool_result") {
             const call = tools.calls.find(c => c.callId === event.callId);
-            if (call) Object.assign(call, { result: event.content, truncated: event.truncated, state: call.state === "failed" ? "failed" : "done", duration: (performance.now() - (call.completedAt ?? call.seen)) / 1000 });
+            // The first result stands: the next request brings it back, cut shorter.
+            if (!call || call.result != null) return;
+            Object.assign(call, { result: event.content, truncated: event.truncated, waiting: false, state: event.state ?? (call.state === "failed" ? "failed" : "done"),
+                duration: event.duration ?? (performance.now() - (call.completedAt ?? call.seen)) / 1000 });
         } else return;
         paintTools();
     },
 });
+
+function paintBuiltins() {
+    const e = tools.elements, b = tools.builtins;
+    if (!e) return;
+    e.builtins.disabled = !b?.enabled;
+    e.builtins.checked = offersBuiltins();
+    e.folder.textContent = !b ? "" : !b.enabled ? "Désactivés : le serveur écoute au-delà de cette machine." : b.directory ? `Date, et lecture du dossier ${visible(b.directory)}` : "Date seulement : lancez LocalMind avec --tools-dir pour donner un dossier à lire.";
+}
+
+/** The two buttons of a call that waits. */
+export const approval = callId => h("div", { class: "approval" },
+    h("button", { type: "button", class: "primary", onclick: () => decide(callId, true) }, "Approuver"),
+    h("button", { type: "button", onclick: () => decide(callId, false) }, "Refuser"));
 
 function paintTools() {
     const e = tools.elements;
@@ -321,7 +379,8 @@ function paintTools() {
     e.list.replaceChildren(...[...tools.calls].reverse().map(call => h("li", { class: `call ${call.state}` },
         h("div", { class: "call-head" }, h("b", { class: "call-name" }, call.name || "…"), h("span", { class: "pill" }, toolStates[call.state] ?? call.state),
             call.duration != null ? h("span", { class: "dim" }, seconds(call.duration)) : null),
-        h("code", { class: "args" }, call.arguments || "(arguments à venir)"),
+        h("code", { class: "args" }, call.arguments ? visible(call.arguments) : "(arguments à venir)"),
+        call.waiting ? approval(call.callId) : null,
         call.error ? h("p", { class: "warning" }, `Échec : ${call.error}`) : null,
         call.result != null ? h("pre", { class: "result", "aria-label": "Résultat" }, call.result + (call.truncated ? "\n[tronqué]" : "")) : null)));
 }

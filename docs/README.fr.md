@@ -124,6 +124,18 @@ un jeton, voir plus bas).
 Les modèles sont cherchés dans le cache Hugging Face (`~/.cache/huggingface/hub`) et dans le dossier de LocalMind
 (`--models <dossier>` ou `LOCALMIND_MODELS`). Un jeton `HF_TOKEN` est transmis pour les dépôts à accès restreint.
 
+### Outils
+
+L'interface peut proposer au modèle quelques fonctions intégrées, en lecture seule : la date et l'heure et, avec
+`--tools-dir <dossier>`, la liste et la lecture de ce dossier (les liens ne sont pas suivis). Chaque appel attend que vous
+l'approuviez ou le refusiez ; un appel refusé ne s'exécute jamais. Elles sont désactivées quand le serveur écoute au-delà de
+la machine locale. Vos propres fonctions, écrites dans le panneau des outils, sont seulement affichées : un client de l'API
+exécute les siennes.
+
+```sh
+build/localmind --tools-dir ~/notes
+```
+
 ## API compatible OpenAI
 
 Le modèle chargé dans l'interface est servi sur le même port, sous `/v1` :

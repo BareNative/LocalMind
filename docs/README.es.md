@@ -126,6 +126,18 @@ más abajo).
 Los modelos se buscan en la caché de Hugging Face (`~/.cache/huggingface/hub`) y en la carpeta de LocalMind
 (`--models <carpeta>` o `LOCALMIND_MODELS`). Un `HF_TOKEN` se transmite para los repositorios de acceso restringido.
 
+### Herramientas
+
+La interfaz puede ofrecer al modelo algunas funciones integradas de solo lectura: la fecha y la hora y, con
+`--tools-dir <carpeta>`, el listado y la lectura de esa carpeta (no se siguen los enlaces). Cada llamada espera a que usted
+la apruebe o la rechace; una llamada rechazada nunca se ejecuta. Se desactivan cuando el servidor escucha más allá de esta
+máquina. Sus propias funciones, escritas en el panel de herramientas, solo se muestran: un cliente de la API ejecuta las
+suyas.
+
+```sh
+build/localmind --tools-dir ~/notes
+```
+
 ## API compatible con OpenAI
 
 El modelo cargado en la interfaz se sirve en el mismo puerto, bajo `/v1`:

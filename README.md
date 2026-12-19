@@ -126,6 +126,17 @@ see below).
 Models are looked up in the Hugging Face cache (`~/.cache/huggingface/hub`) and in LocalMind's folder (`--models <dir>`
 or `LOCALMIND_MODELS`). An `HF_TOKEN` is passed on for gated repositories.
 
+### Tools
+
+The interface can offer the model a few built-in, read-only functions: the date and time and, with `--tools-dir <folder>`,
+the listing and reading of that folder (links are not followed). Each call waits until you approve or refuse it; a refused
+call never runs. They are switched off when the server listens beyond this machine. Functions of your own, written in the
+tools panel, are only shown: an API client runs its own.
+
+```sh
+build/localmind --tools-dir ~/notes
+```
+
 ## OpenAI-compatible API
 
 The model loaded in the interface is served on the same port, under `/v1`:

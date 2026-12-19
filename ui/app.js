@@ -8,8 +8,8 @@
 // LLM: No dependency, no build step: the folder is embedded in the executable; the calls follow Api.cpp
 
 
-import { $, fr, fr0, css, h } from "/dom.js";
-import { connect, mountPanels, offeredTools, publish } from "/panels.js";
+import { $, fr, fr0, css, h, visible } from "/dom.js";
+import { approval, connect, decide, loadTools, mountPanels, offeredTools, offersBuiltins, publish } from "/panels.js";
 import { createMachineView, loadIcons } from "/machine.js";
 
 const GiB = 2 ** 30;
@@ -261,7 +261,7 @@ function renderEngine(state) {
     }
     $("engine-model").textContent = state.repository ? state.repository : "aucun modèle chargé";
     $("unload").hidden = !state.repository;
-    $("send").disabled = !state.repository || state.generating;
+    $("send").disabled = !state.repository || state.generating || awaiting();
     $("stop").hidden = !state.generating;
     const stats = state.stats;
     if (!stats) return;
@@ -297,19 +297,68 @@ function renderEngine(state) {
     }
 }
 
+/** True while a call of the last answer waits for the user: the conversation cannot go on without its result. */
+function awaiting() {
+    return !!conversation.at(-1)?.toolCalls?.some(c => c.waiting && c.result == null);
+}
+
+const callStates = { done: "terminé", failed: "échec", refused: "refusé" };
+
+function callView(call) {
+    if (call.waiting && call.result == null)
+        return h("div", { class: "note call-ask" }, h("div", {}, "Le modèle demande ", h("b", {}, call.name)), h("code", { class: "args" }, visible(call.arguments || "{}")), approval(call.id));
+    return h("div", { class: "dim note" }, `Appel : ${call.name}${call.state ? ` (${callStates[call.state] ?? call.state})` : ""}`);
+}
+
 function renderConversation() {
     const box = $("messages");
     box.replaceChildren(...conversation.map(m => h("div", { class: `message ${m.role}` },
         h("div", { class: "who" }, m.role === "user" ? "Vous" : "Modèle"),
         m.reasoning ? h("details", { class: "reasoning", open: m.streaming && !m.content }, h("summary", {}, "Raisonnement"), h("div", {}, m.reasoning)) : null,
         h("div", { class: "text" }, m.content || (m.streaming && !m.reasoning ? "…" : "")),
-        m.toolCalls?.length ? h("div", { class: "dim note" }, `Appel : ${m.toolCalls.map(c => c.name).join(", ")}`) : null,
+        ...(m.toolCalls ?? []).map(callView),
         m.note ? h("div", { class: "dim note" }, m.note) : null)));
     box.scrollTop = box.scrollHeight;
+    $("send").disabled = !engineState.repository || engineState.generating || !!currentAnswer || awaiting();
+}
+
+/** The calls the approval events name are the ones the user decides on; a result may come from any window. */
+function onToolEvent(event) {
+    const calls = conversation.flatMap(m => m.toolCalls ?? []);
+    if (event.type === "tool_approval") {
+        for (const asked of event.calls) {
+            const call = calls.find(c => c.id === asked.callId);
+            if (call) call.waiting = true;
+        }
+    } else {
+        // The first result stands: the next request brings it back, cut shorter. An echo has no state.
+        const call = calls.find(c => c.id === event.callId);
+        if (!call || call.result != null || !event.state) return;
+        Object.assign(call, { result: event.content, state: event.state });
+    }
+    renderConversation();
+    resume();
+}
+
+/** Gives the model the results once every call it waits for is decided. */
+function resume() {
+    const last = conversation.at(-1);
+    if (currentAnswer || !last?.toolCalls?.some(c => c.waiting) || !last.toolCalls.every(c => c.result != null) || last.resumed) return;
+    last.resumed = true;   // once: a continuation stopped before its first token leaves this message the last again
+    generate();
+}
+
+/** Forgets the conversation; a call still waiting is refused, so that it never runs. */
+function forget() {
+    const waiting = conversation.flatMap(m => m.toolCalls ?? []).filter(c => c.waiting && c.result == null);
+    conversation = [];
+    for (const call of waiting) decide(call.id, false);
+    renderConversation();
 }
 
 function onGeneration(event) {
     publish(event);   // the panels follow every request, whoever made it
+    if (event.type === "tool_approval" || event.type === "tool_result") onToolEvent(event);
     if (!currentAnswer || event.requestId !== currentRequest) return;
     if (event.type === "tool_call" && event.complete && event.state !== "failed") {   // kept in the conversation: the next request shows the model the call it made
         (currentAnswer.toolCalls ??= []).push({ id: event.callId, name: event.name, arguments: event.arguments });
@@ -322,46 +371,57 @@ function onGeneration(event) {
     }
 }
 
-async function send() {
+/** The conversation as the services read it. A call goes back to the model only with its result, which follows it. */
+function chatMessages(history) {
+    return history.flatMap(m => {
+        const answered = (m.toolCalls ?? []).filter(c => c.result != null);
+        const message = { role: m.role, content: m.content, toolCalls: answered.length ? answered.map(({ id, name, arguments: args }) => ({ id, name, arguments: args })) : undefined };
+        return [message, ...answered.map(c => ({ role: "tool", content: c.result, toolCallId: c.id }))];
+    }).filter(m => m.content || m.toolCalls);
+}
+
+function send() {
     const text = $("prompt").value.trim();
-    if (!text || !engineState.repository) return;
+    if (!text || !engineState.repository || currentAnswer || awaiting()) return;
     $("prompt").value = "";
     conversation.push({ role: "user", content: text });
+    generate();
+}
+
+async function generate() {
     currentAnswer = { role: "assistant", content: "", reasoning: "", streaming: true };
-    conversation.push(currentAnswer);
+    const answer = currentAnswer, history = [...conversation];
+    conversation.push(answer);
     renderConversation();
     currentRequest = `${pageKey}-chat-${++sequence}`;
-    const answer = currentAnswer;
-    const history = conversation.filter(m => m !== answer);
     try {
         const stats = await call("chat", {
             requestId: currentRequest,
-            messages: history.map((m, i) => ({ role: m.role, content: m.content,
-                // A call is sent back only with its result: the interface runs no tool yet (see the discussion in #27), an unanswered call would mislead the model.
-                toolCalls: history[i + 1]?.role === "tool" ? m.toolCalls : undefined, toolCallId: m.toolCallId })).filter(m => m.content || m.toolCalls),
+            messages: chatMessages(history),
             tools: offeredTools(),
+            builtinTools: offersBuiltins(),
             maxTokens: Number($("max-tokens").value) || 512, temperature: Number($("temperature").value), reasoningEffort: $("effort").value,
         });
         answer.note = `${stats.generatedTokens} tokens · ${fr.format(stats.tokensPerSecond)} tokens/s` + (stats.draftedTokens ? ` · MTP : ${stats.acceptedTokens} propositions acceptées sur ${stats.draftedTokens}` : "") + (stats.stopReason === "length" ? " · limite de longueur atteinte" : stats.stopReason === "cancelled" ? " · interrompu" : "");
     } catch (error) { answer.note = `Erreur : ${error.message}`; }
     answer.streaming = false;
-    if (!answer.content && !answer.reasoning && !answer.toolCalls?.length) conversation.splice(conversation.indexOf(answer), 1);
+    if (!answer.content && !answer.reasoning && !answer.toolCalls?.length && !answer.note?.startsWith("Erreur")) conversation.splice(conversation.indexOf(answer), 1);
     currentAnswer = null;
     renderConversation();
+    resume();   // the calls may have been decided while the answer was being written
 }
 $("chat-form").addEventListener("submit", event => { event.preventDefault(); send(); });
 $("prompt").addEventListener("keydown", event => { if (event.key === "Enter" && !event.shiftKey) { event.preventDefault(); send(); } });
 $("stop").addEventListener("click", () => call("stop").catch(() => {}));
 $("unload").addEventListener("click", () => call("unload").catch(error => alert(error.message)));
-$("clear").addEventListener("click", () => { if (!currentAnswer) { conversation = []; renderConversation(); } });
+$("clear").addEventListener("click", () => { if (!currentAnswer) forget(); });
 $("temperature").addEventListener("input", event => { $("temperature-value").textContent = fr.format(Number(event.target.value)); });
 
 async function loadModel(id) {
     try {
         document.getElementById("chat").scrollIntoView();
         await call("load", { repository: id, contextTokens: settings.contextTokens, drafter: settings.drafter ? undefined : false });   // unchecked forbids the drafter, checked leaves it to the plan
-        conversation = [];
-        renderConversation();
+        forget();
     } catch (error) { alert(`Chargement impossible : ${error.message}`); }
 }
 
@@ -373,6 +433,7 @@ webFront.onConnectionChange?.(() => {
 });
 connect(call);
 mountPanels($("panel-grid"));
+loadTools();
 
 try {
     await webFront.ready;
