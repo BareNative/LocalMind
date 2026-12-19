@@ -180,6 +180,11 @@ namespace {
         // Feed-forward on the device: the residual streams go there from the mixer's write to the sublayer's.
         bool                 feedForwardOnDevice = false;
         compute::MatrixId    ffnGain;
+        // Sparse attention on the device: its cache there mirrors the host's, the first `deviceRows` rows of which it holds.
+        bool                 cacheOnDevice = false;
+        std::size_t          deviceRows    = 0;
+        compute::CacheAt     keysAt, valuesAt, indexAt;
+        compute::MatrixId    indexKeyNorm, indexQueryNorm;   // gains then biases
         // Sparse attention (wq, wk, wv, wo shared with the fields above)
         Matrix               indexQuery, indexKey, indexHeadWeights;
         const std::uint16_t *indexKeyNormGain = nullptr, *indexKeyNormBias = nullptr, *indexQueryNormGain = nullptr, *indexQueryNormBias = nullptr;
@@ -245,6 +250,7 @@ namespace {
                 .set("matricesOnDevice", matricesOnDevice)
                 .set("mixersOnDevice", static_cast<std::uint64_t>(mixersOnDevice))
                 .set("feedForwardsOnDevice", static_cast<std::uint64_t>(feedForwardsOnDevice))
+                .set("attentionsOnDevice", static_cast<std::uint64_t>(attentionsOnDevice))
                 .set("matrixBytes", matrixBytesOnDevice)
                 .set("expertSlots", static_cast<std::uint64_t>(slotOwner.size()))
                 .set("expertsTotal", static_cast<std::uint64_t>(usage.size() * g.experts))
@@ -313,7 +319,8 @@ namespace {
 
         // --- Mixers on the device ------------------------------------------------------------------------------------
         /// Gives the sublayers whose matrices are on the device their place in its working memory, within `budget`.
-        void        placePrograms(std::uint64_t& budget);
+        /// The attention caches take at most `capacity` positions each.
+        void        placePrograms(std::uint64_t& budget, std::size_t capacity);
         /// For `count` tokens whose residual streams are `streamsOf` (count x streams x dim): the write of the mixer's output
         /// `mixed` (count x dim), then the feed-forward sublayer, its shared expert added to the routed ones (`routed`, or
         /// null), as programs on the device. `streamsOf` receives the streams written back.
@@ -325,6 +332,12 @@ namespace {
         /// A mixer of `count` tokens (at most devicePiece) as one program. With `keepFrom`, the state after each token t but
         /// the last of the whole chunk is kept in journal store keepFrom + t.
         void linearAttentionOnDevice(Block& b, std::size_t count, const float* x, float* out, std::optional<std::size_t> keepFrom, std::size_t chunk);
+        /// sparseAttention() of `count` tokens (at most devicePiece) as one program: their rows written in the cache of the
+        /// device, then each token attends what comes before it and itself. The host's cache receives the new rows.
+        void sparseAttentionOnDevice(Block& b, std::size_t count, const float* x, float* out);
+        /// Floats a row of the three caches takes on the device.
+        std::size_t                  cacheRowFloats() const { return 2 * (g.headDim / 4 + 2) + g.indexDim / 4 + 1; }
+        std::size_t                  attentionPiece(std::size_t capacity) const;
         static constexpr std::size_t devicePiece = 32;   // tokens a mixer program takes at once: what the working memory holds
 
         /// Brings the state to the longest usable prefix of `prompt` and returns its length.
@@ -456,7 +469,8 @@ namespace {
         std::uint64_t                                     matrixBytesOnDevice = 0;
         std::unique_ptr<compute::Device>                  device;
         bool                                              devicePrograms = true;
-        std::size_t                                       mixersOnDevice = 0, feedForwardsOnDevice = 0, deviceStateSize = 0;
+        std::size_t                                       mixersOnDevice = 0, feedForwardsOnDevice = 0, attentionsOnDevice = 0, deviceStateSize = 0;
+        std::size_t                                       deviceCachePositions = 0, deviceCapacity = 0;   // asked for, and reserved
         compute::Address                                  deviceScratch = 0;   // of the working memory, after the states
         std::vector<compute::StoreId>                     journalStores;       // reserved at load: the journal of multi-token prediction
         std::unique_ptr<experts::Store>                   store;   // none: the experts are read from the mapped files
@@ -817,6 +831,7 @@ namespace {
         integerExperts = options.integerExperts;
         packedTrunk    = options.packedTrunk;
         devicePrograms = options.devicePrograms;
+        deviceCachePositions = options.deviceCachePositions;
         if (options.threads > 0) kernels::setThreads(options.threads);
         tensors = info.tensors;
         for (const auto& t : tensors) byName.emplace(t.name, &t);
@@ -937,7 +952,7 @@ namespace {
                 Block& b = drafter->block;
                 for (Matrix* m : {&drafter->input, &b.wq, &b.wk, &b.wv, &b.wo, &b.indexQuery, &b.indexKey, &b.indexHeadWeights, &b.w1, &b.w2, &b.gate, &b.down, &b.up}) upload(*m, budget);
             }
-            if (devicePrograms) placePrograms(budget);
+            if (devicePrograms) placePrograms(budget, std::min<std::size_t>(deviceCachePositions, g.maxPositions));
             // What is left of the budget becomes the expert cache. Unless it holds every expert, it starts empty and
             // fills as the router asks: no waiting at load, and the cache holds what this conversation uses.
             const std::uint64_t expertBytes = g.expertHidden * g.latent + g.expertHidden * g.latent / 16;
@@ -1000,6 +1015,7 @@ namespace {
             b->keys.clear();
             b->values.clear();
             b->indexKeys.clear();
+            b->deviceRows = 0;
         }
         if (drafter) drafter->hidden.assign(g.dim, 0.0F);
     }
@@ -1062,6 +1078,7 @@ namespace {
             b->keys.truncate(rows);
             b->values.truncate(rows);
             b->indexKeys.truncate(rows);
+            b->deviceRows = std::min(b->deviceRows, rows);
         }
     }
 
@@ -1112,6 +1129,7 @@ namespace {
                 b->keys      = best->caches[cache++];
                 b->values    = best->caches[cache++];
                 b->indexKeys = best->caches[cache++];
+                b->deviceRows = 0;   // other rows than the device holds
             }
             if (drafter) drafter->hidden = best->hidden;
             fed                 = best->tokens;
@@ -1263,8 +1281,8 @@ namespace {
 
     /// Gated DeltaProduct: per head, a matrix memory S (value x key). Each token decays S once, writes three
     /// (key, value) pairs with the delta rule, then reads with its query.
-    void NemoChonk::placePrograms(std::uint64_t& budget) {
-        std::vector<Block*> mixers, feedForwards;
+    void NemoChonk::placePrograms(std::uint64_t& budget, std::size_t capacity) {
+        std::vector<Block*> mixers, feedForwards, attentions;
         std::size_t         states = 0, piece = 0;
         std::uint64_t       constants = 0;
         const std::size_t   outDim = g.heads * g.valueDim, partials = (g.dim + 63) / 64;
@@ -1273,7 +1291,15 @@ namespace {
         };
         // The FP8 rounding of the shader goes by whole blocks of 32 values.
         const auto rounds = [&](const Matrix& m) { return !(m.scaled && quantize) || m.columns % 32 == 0; };
+        // What the shaders of the sparse attention ask of its shapes; the cache is FP8, the emulation the model was trained with.
+        const bool attendable = quantize && capacity > 0 && g.dim % 32 == 0 && g.queryHeads * g.headDim % 32 == 0 && g.headDim % 8 == 0 && g.indexDim % 4 == 0;
         for (auto& b : blocks) {
+            if (!b.linearAttention && attendable && b.keys.fp8() && there({&b.wq, &b.wk, &b.wv, &b.wo, &b.indexQuery, &b.indexKey, &b.indexHeadWeights})) {
+                attentions.push_back(&b);
+                constants += g.indexDim * 4 + g.dim * 4;
+                states += capacity * cacheRowFloats();
+                piece = std::max(piece, attentionPiece(capacity));
+            }
             if (b.linearAttention && g.keyDim <= 256 && there({&b.wq, &b.wk, &b.wv, &b.woGate, &b.wDecay, &b.wBeta, &b.wo})) {
                 mixers.push_back(&b);
                 states += stateSize(b);
@@ -1288,10 +1314,17 @@ namespace {
                 piece = std::max(piece, devicePiece * ((streams + 6) * g.dim + 2 * b.w1.rows) + partials);
             }
         }
-        if (mixers.empty() && feedForwards.empty()) return;
+        if (mixers.empty() && feedForwards.empty() && attentions.empty()) return;
+        // The journal of multi-token prediction keeps the states of the mixers, not the caches, which only grow.
+        std::size_t recurrent = 0;
+        for (const Block* b : mixers) recurrent += stateSize(*b);
         const std::size_t   kept  = drafter ? draftDepth : 0;   // journal stores of multi-token prediction
-        const std::uint64_t bytes = (states * (1 + kept) + piece) * sizeof(float) + constants;
-        if (bytes > budget) return;
+        const std::uint64_t bytes = (states + recurrent * kept + piece) * sizeof(float) + constants;
+        if (bytes > budget) {
+            // The caches are what takes room: shorter ones first, then none, rather than leave the other sublayers on the host.
+            if (!attentions.empty()) placePrograms(budget, capacity > 1024 ? capacity / 2 : 0);
+            return;
+        }
         try {
             for (Block* b : mixers) {
                 std::vector<std::uint16_t> filters(channels(*b) * g.convWidth);
@@ -1305,8 +1338,17 @@ namespace {
                 b->decayParameters = device->addData(parameters.data(), parameters.size() * 4);
             }
             for (Block* b : feedForwards) b->ffnGain = device->addData(b->ffnNorm, g.dim * 2);
+            const auto pair = [&](const std::uint16_t* gain, const std::uint16_t* bias, std::size_t size) {
+                std::vector<std::uint16_t> both(gain, gain + size);
+                both.insert(both.end(), bias, bias + size);
+                return device->addData(both.data(), both.size() * 2);
+            };
+            for (Block* b : attentions) {
+                b->indexKeyNorm   = pair(b->indexKeyNormGain, b->indexKeyNormBias, g.indexDim);
+                b->indexQueryNorm = pair(b->indexQueryNormGain, b->indexQueryNormBias, g.dim);
+            }
             device->reserveWorkingMemory(states + piece);
-            for (std::size_t i = 0; i < kept && states > 0; ++i) journalStores.push_back(device->addStore(states));
+            for (std::size_t i = 0; i < kept && recurrent > 0; ++i) journalStores.push_back(device->addStore(recurrent));
         }
         catch (const std::exception&) {
             budget = 0;   // the device is full: these steps stay on the host, and the experts too
@@ -1318,10 +1360,24 @@ namespace {
             b->stateAt  = at;
             at += static_cast<compute::Address>(stateSize(*b));
         }
+        // The states of the mixers come first: what clearState, the checkpoints and the journal move is one region.
+        for (Block* b : attentions) {
+            const auto column = [&](std::size_t floats) {
+                const compute::Address here = at;
+                at += static_cast<compute::Address>(capacity * floats);
+                return here;
+            };
+            b->keysAt        = {column(g.headDim / 4), column(2)};
+            b->valuesAt      = {column(g.headDim / 4), column(2)};
+            b->indexAt       = {column(g.indexDim / 4), column(1)};
+            b->cacheOnDevice = true;
+        }
         for (Block* b : feedForwards) b->feedForwardOnDevice = true;
         mixersOnDevice       = mixers.size();
         feedForwardsOnDevice = feedForwards.size();
-        deviceStateSize      = states;
+        attentionsOnDevice   = attentions.size();
+        deviceCapacity       = capacity;
+        deviceStateSize      = recurrent;
         deviceScratch        = at;
         budget -= bytes;
     }
@@ -1366,6 +1422,148 @@ namespace {
             }
             program.download(streamsAt, streamsOf + first * width, n * width);
             device->run(program);
+        }
+    }
+
+    std::size_t NemoChonk::attentionPiece(std::size_t capacity) const {
+        const std::size_t queryDim = g.queryHeads * g.headDim, partials = 2 * ((g.dim + 63) / 64) + 2 * ((g.indexDim + 63) / 64);
+        // As many as sparseAttentionOnDevice takes: what each token of the piece keeps, then what one token at a time needs.
+        const std::size_t row = 3 * g.dim + 3 * queryDim + 2 * g.headDim + 2 * g.indexDim + g.indexHeads + g.topK;
+        return devicePiece * row + partials + 2 * g.dim + g.indexHeads * g.indexDim + capacity + compute::Program::topKScratch(static_cast<std::uint32_t>(capacity)) + g.queryHeads * (g.topK + 1);
+    }
+
+    void NemoChonk::sparseAttentionOnDevice(Block& b, std::size_t count, const float* x, float* out) {
+        const auto u = [](std::size_t v) { return static_cast<std::uint32_t>(v); };
+        const auto n = u(count), dim = u(g.dim), d = u(g.headDim), queryDim = u(g.queryHeads * g.headDim), indexDim = u(g.indexDim), indexHeads = u(g.indexHeads), topK = u(g.topK),
+                   heads = u(g.queryHeads);
+        const std::size_t rows = b.keys.rows(), base = rows;
+        compute::Address  at   = deviceScratch;
+        const auto        take = [&](std::size_t floats) {
+            const compute::Address here = at;
+            at += u(floats);
+            return here;
+        };
+        const auto xAt = take(n * dim), quantizedAt = take(n * dim), queryAt = take(n * queryDim), keyAt = take(n * d), valueAt = take(n * d), indexKeyAt = take(n * indexDim),
+                   headAt = take(n * indexHeads), normedAt = take(n * indexDim), attendedAt = take(n * queryDim), roundedAt = take(n * queryDim), outAt = take(n * dim), pickedAt = take(n * topK),
+                   partialsAt = take(2 * ((g.dim + 63) / 64) + 2 * ((g.indexDim + 63) / 64)), queryInAt = take(dim), queryQuantAt = take(dim), indexQueryAt = take(indexHeads * indexDim),
+                   scoresAt = take(deviceCapacity), topScratchAt = take(compute::Program::topKScratch(u(deviceCapacity))), attendAt = take(g.queryHeads * (g.topK + 1));
+
+        // A column of a cache: the codes (four per float) and the scales (one float each, the host keeping their exponents).
+        struct Column {
+            kernels::QuantizedRows* host;
+            compute::CacheAt        device;
+            std::uint32_t           codes, blocks;   // floats of codes and of scales a row takes
+        };
+        const Column columns[] = {{&b.keys, b.keysAt, d / 4, 2}, {&b.values, b.valuesAt, d / 4, 2}, {&b.indexKeys, b.indexAt, indexDim / 4, 1}};
+
+        compute::Program   program;
+        std::vector<float> stale[6], fresh[6];
+        for (std::size_t c = 0; c < 3 && b.deviceRows < rows; ++c) {   // the rows the device has not, or has no longer
+            const Column&     column  = columns[c];
+            const std::size_t missing = rows - b.deviceRows;
+            auto&             codes   = stale[2 * c];
+            auto&             scales  = stale[2 * c + 1];
+            codes.resize(missing * column.codes);
+            scales.resize(missing * column.blocks);
+            for (std::size_t j = 0; j < missing; ++j) {
+                std::memcpy(codes.data() + j * column.codes, column.host->codesOf(b.deviceRows + j), column.codes * 4);
+                for (std::size_t s = 0; s < column.blocks; ++s) scales[j * column.blocks + s] = std::bit_cast<float>(std::uint32_t{column.host->scalesOf(b.deviceRows + j)[s]} << 23);
+            }
+            program.upload(codes.data(), column.device.codes + u(b.deviceRows * column.codes), u(codes.size()));
+            program.upload(scales.data(), column.device.scales + u(b.deviceRows * column.blocks), u(scales.size()));
+        }
+
+        // The projections: q, k and v share one quantisation of the input, the indexer reads it as it is.
+        program.upload(x, xAt, n * dim);
+        compute::Address input = xAt;
+        if (b.wq.scaled) {
+            program.fakeQuantFp8(xAt, quantizedAt, n * dim);
+            input = quantizedAt;
+        }
+        for (std::uint32_t t = 0; t < n; ++t) {
+            program.matvec(b.wq.onDevice, input + t * dim, queryAt + t * queryDim);
+            program.matvec(b.wk.onDevice, input + t * dim, keyAt + t * d);
+            program.matvec(b.wv.onDevice, input + t * dim, valueAt + t * d);
+            program.matvec(b.indexKey.onDevice, xAt + t * dim, indexKeyAt + t * indexDim);
+            program.matvec(b.indexHeadWeights.onDevice, xAt + t * dim, headAt + t * indexHeads);
+        }
+        program.roundBf16(queryAt, n * queryDim);
+        program.roundBf16(keyAt, n * d);
+        program.roundBf16(valueAt, n * d);
+        program.roundBf16(indexKeyAt, n * indexDim);
+        program.roundBf16(headAt, n * indexHeads);
+        for (std::uint32_t t = 0; t < n; ++t) program.layerNorm(b.indexKeyNorm, indexKeyAt + t * indexDim, normedAt + t * indexDim, partialsAt, indexDim, g.indexEpsilon);
+        const compute::Address sources[] = {keyAt, valueAt, normedAt};
+        for (std::size_t c = 0; c < 3; ++c) {
+            const Column& column = columns[c];
+            program.fp8Rows(sources[c], {column.device.codes + u(base * column.codes), column.device.scales + u(base * column.blocks)}, n * column.blocks, column.codes * 4 / column.blocks);
+        }
+
+        const float headScale = 1.0F / std::sqrt(static_cast<float>(g.indexDim)) / std::sqrt(static_cast<float>(g.indexHeads));
+        for (std::uint32_t t = 0; t < n; ++t) {
+            const std::uint32_t positions = u(base) + t + 1;
+            std::uint32_t       attended  = positions;
+            compute::Address    selected  = compute::Program::everyPosition;
+            if (positions > topK) {
+                program.layerNorm(b.indexQueryNorm, xAt + t * dim, queryInAt, partialsAt, dim, g.indexEpsilon);
+                compute::Address normed = queryInAt;
+                if (b.indexQuery.scaled) {
+                    program.fakeQuantFp8(queryInAt, queryQuantAt, dim);
+                    normed = queryQuantAt;
+                }
+                program.matvec(b.indexQuery.onDevice, normed, indexQueryAt);
+                program.roundBf16(indexQueryAt, indexHeads * indexDim);
+                program.fakeQuantFp8(indexQueryAt, indexQueryAt, indexHeads * indexDim, indexDim);
+                program.indexerScores(b.indexAt, positions, indexQueryAt, headAt + t * indexHeads, indexHeads, indexDim, headScale, scoresAt);
+                program.topK(scoresAt, positions, topK, topScratchAt, pickedAt + t * topK);
+                selected = pickedAt + t * topK;
+                attended = topK;
+            }
+            program.sparseAttend(queryAt + t * queryDim, b.keysAt, b.valuesAt, selected, attended, positions, heads, d, attendAt, attendedAt + t * queryDim);
+        }
+
+        compute::Address woIn = attendedAt;
+        if (b.wo.scaled) {
+            program.fakeQuantFp8(attendedAt, roundedAt, n * queryDim);
+            woIn = roundedAt;
+        }
+        for (std::uint32_t t = 0; t < n; ++t) program.matvec(b.wo.onDevice, woIn + t * queryDim, outAt + t * dim);
+        program.roundBf16(outAt, n * dim);
+        program.download(outAt, out, n * dim);
+        for (std::size_t c = 0; c < 3; ++c) {
+            const Column& column = columns[c];
+            fresh[2 * c].resize(std::size_t{n} * column.codes);
+            fresh[2 * c + 1].resize(std::size_t{n} * column.blocks);
+            program.download(column.device.codes + u(base * column.codes), fresh[2 * c].data(), n * column.codes);
+            program.download(column.device.scales + u(base * column.blocks), fresh[2 * c + 1].data(), n * column.blocks);
+        }
+        // The selections come back to be checked, as those of the CPU are.
+        std::vector<float> picked;
+        const std::size_t  first = base >= g.topK ? 0 : std::min<std::size_t>(count, g.topK - base);   // the first token that selects
+        if (first < count) {
+            picked.resize((count - first) * g.topK);
+            program.download(pickedAt + u(first) * topK, picked.data(), u(picked.size()));
+        }
+        device->run(program);
+
+        for (std::size_t c = 0; c < 3; ++c) {
+            const Column&             column = columns[c];
+            std::vector<std::uint8_t> exponents(column.blocks);
+            for (std::size_t j = 0; j < count; ++j) {
+                for (std::size_t s = 0; s < column.blocks; ++s) exponents[s] = static_cast<std::uint8_t>(std::bit_cast<std::uint32_t>(fresh[2 * c + 1][j * column.blocks + s]) >> 23);
+                column.host->pushEncoded(reinterpret_cast<const std::uint8_t*>(fresh[2 * c].data() + j * column.codes), exponents.data());
+            }
+        }
+        b.deviceRows = b.keys.rows();
+        for (std::size_t t = first; t < count; ++t) {
+            ++counters.indexerRuns;
+            const float* chosen = picked.data() + (t - first) * g.topK;
+            bool         sound  = true;
+            for (std::size_t k = 0; k < g.topK && sound; ++k) {
+                const auto position = std::bit_cast<std::uint32_t>(chosen[k]);
+                sound               = position <= base + t && (k == 0 || std::bit_cast<std::uint32_t>(chosen[k - 1]) < position);
+            }
+            if (!sound) ++counters.selectionFaults;
         }
     }
 
@@ -1520,6 +1718,7 @@ namespace {
     }
 
     void NemoChonk::sparseAttention(Block& b, const float* x, float* out) {
+        if (b.cacheOnDevice && b.keys.rows() < deviceCapacity) return sparseAttentionOnDevice(b, 1, x, out);
         const std::size_t d = g.headDim, queryDim = g.queryHeads * d;
         // q, k and v share one quantisation of the input.
         std::vector<float> xq(x, x + g.dim);
@@ -1541,6 +1740,10 @@ namespace {
     /// The same for `count` tokens: the projections are made together, then each token in turn is stored, selects and attends
     /// (causal: it sees the tokens before it, and itself), then the output projection is made together.
     void NemoChonk::sparseAttentionChunk(Block& b, std::size_t count, const float* x, float* out) {
+        if (b.cacheOnDevice && b.keys.rows() + count <= deviceCapacity) {
+            for (std::size_t first = 0; first < count; first += devicePiece) sparseAttentionOnDevice(b, std::min(devicePiece, count - first), x + first * g.dim, out + first * g.dim);
+            return;
+        }
         const std::size_t d = g.headDim, queryDim = g.queryHeads * d, indexedDim = g.indexDim + g.indexHeads;
         // q, k and v share one quantisation of the input.
         std::vector<float> xq(x, x + count * g.dim);
