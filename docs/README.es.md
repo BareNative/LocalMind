@@ -132,6 +132,10 @@ Los modelos se buscan en la caché de Hugging Face (`~/.cache/huggingface/hub`) 
 Cuando los expertos enrutados no caben todos en la memoria, se leen con E/S directa, según el plan de colocación;
 `--expert-ram <GiB>` fija el tamaño de esa arena para `--run` (0: los ficheros de pesos quedan proyectados en memoria).
 
+`--int8-experts` calcula los expertos enrutados con productos enteros W4A8 (activaciones int8): más rápidos en el
+procesador, pero no son la aritmética del entrenamiento, así que las salidas difieren. Los productos en coma flotante siguen
+siendo el ajuste por defecto y la referencia.
+
 ### Herramientas
 
 La interfaz puede ofrecer al modelo algunas funciones integradas de solo lectura: la fecha y la hora y, con

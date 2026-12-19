@@ -133,6 +133,10 @@ Wenn nicht alle gerouteten Experten in den Speicher passen, werden sie gemäß d
 gelesen; `--expert-ram <GiB>` legt die Größe dieser Arena für `--run` fest (0: Gewichtsdateien bleiben in den Speicher
 eingeblendet).
 
+`--int8-experts` berechnet die gerouteten Experten mit ganzzahligen W4A8-Produkten (int8-Aktivierungen): auf dem Prozessor
+schneller, aber nicht die Arithmetik des Trainings, die Ausgaben weichen also ab. Die Gleitkommaprodukte bleiben die
+Voreinstellung und die Referenz.
+
 ### Werkzeuge
 
 Die Oberfläche kann dem Modell einige eingebaute, nur lesende Funktionen anbieten: Datum und Uhrzeit sowie, mit

@@ -350,6 +350,59 @@ const Scenario tinySpeculation{"Greedy generation is the same with and without m
     });
 }};
 
+const Scenario engineIntegerExperts{"The integer experts give the same outputs token by token, in chunks and through the arena", [] {
+    given("a synthetic checkpoint read with integer experts", [&] {
+        then("its paths agree bit for bit with each other, and not with the float reference", [&] {
+            const tiny::Checkpoint  checkpoint;
+            const auto              info = checkpoint.info();
+            lm::engine::LoadOptions options;
+            options.integerExperts = true;
+            const auto integer     = lm::engine::load(info, options);
+            options.expertArenaBytes = 1;
+            const auto streamed      = lm::engine::load(info, options);
+            const auto reference     = lm::engine::load(info);
+            expect(integer->description()["integerExperts"].asBool(false) && !reference->description()["integerExperts"].asBool(true), "the description says which path computes the experts");
+
+            const auto prefix = integer->tokenizer().encode("The library opens at nine and closes at five.");
+            std::vector<std::vector<float>> oneByOne;
+            bool                            same = true, differs = false;
+            double                          worst = 0, largest = 0;
+            for (const auto id : prefix) {
+                oneByOne.push_back(*integer->forward(id, true));
+                same                = same && *streamed->forward(id, true) == oneByOne.back();
+                const auto& inFloat = *reference->forward(id, true);
+                differs             = differs || inFloat != oneByOne.back();
+                for (std::size_t i = 0; i < inFloat.size(); ++i) {
+                    worst   = std::max(worst, static_cast<double>(std::fabs(inFloat[i] - oneByOne.back()[i])));
+                    largest = std::max(largest, static_cast<double>(std::fabs(inFloat[i])));
+                }
+            }
+            expect(same, "the arena gives the logits of the mapped file");
+            expect(differs && worst < 0.5 * largest, "the integer path is a different arithmetic, not a different model");
+
+            const auto ask = [](lm::engine::Engine& engine, std::size_t chunk) {
+                engine.reset();
+                engine.setPromptChunk(chunk);
+                lm::engine::SamplingOptions sampling;
+                sampling.temperature = 0;
+                sampling.maxTokens   = 12;
+                std::vector<std::int32_t> ids;
+                engine.generate({{"user", "How long may I keep a book?"}}, sampling, [&](const lm::engine::TokenEvent& event) {
+                    ids.push_back(event.id);
+                    return true;
+                });
+                return ids;
+            };
+            const auto expected = ask(*integer, 1);
+            expect(ask(*integer, 7) == expected && ask(*streamed, 1) == expected && ask(*streamed, 7) == expected, "in chunks and through the arena, the same tokens");
+
+            integer->reset();
+            const auto together = integer->forwardMany(prefix);
+            expect(together == oneByOne, "tokens read together have the logits of tokens read one by one");
+        });
+    });
+}};
+
 const Scenario engineThroughTheArena{"The engine reading experts through the arena computes what the mapped one does", [] {
     given("a synthetic checkpoint and an arena far smaller than its experts", [&] {
         then("the generations are the same, token by token and in chunks, and the experts come from direct reads", [&] {

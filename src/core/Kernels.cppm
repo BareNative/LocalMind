@@ -95,6 +95,19 @@ void matvecMxfp4(const std::uint8_t* codes, const std::uint8_t* scales, std::siz
 /// all of them. Each vector gets exactly what matvecMxfp4 gives it.
 void matmulMxfp4(const std::uint8_t* codes, const std::uint8_t* scales, std::size_t rows, std::size_t columns, const float* x, std::size_t count, float* y);
 
+// --- W4A8: the integer path of the experts (docs/adr/0016) ------------------------------------------------------------
+// MXFP4 weights as int8 (twice their E2M1 value) and int8 activations, both in groups of 32. The float products above
+// stay the reference; every version of these gives the same result, bit for bit.
+
+/// The int8 form of an activation: per 32 values, scales[g] = max(amax / 127, 1e-12) and values[i] = x[i] / scales[g]
+/// rounded to nearest (ties to even), in [-127, 127]. `count` is a multiple of 32; `scales` holds count / 32 floats.
+void quantizeInt8(const float* x, std::size_t count, std::int8_t* values, float* scales);
+/// y = W x for a packed MXFP4 matrix (as matvecMxfp4) and an activation in the form quantizeInt8 gives. Single-threaded.
+void matvecW4A8(const std::uint8_t* codes, const std::uint8_t* scales, std::size_t rows, std::size_t columns, const std::int8_t* x, const float* xScales, float* y);
+/// The same product for `count` activations (x: count x columns, xScales: count x columns/32, y: count x rows, all
+/// contiguous): every weight is decoded once for all of them. Each gets exactly what matvecW4A8 gives it.
+void matmulW4A8(const std::uint8_t* codes, const std::uint8_t* scales, std::size_t rows, std::size_t columns, const std::int8_t* x, const float* xScales, std::size_t count, float* y);
+
 /// out = rmsNorm(in) * gain, FP32 with a BF16 gain; the result is rounded to BF16 as the reference stores it.
 void rmsNorm(const float* in, const std::uint16_t* gain, std::size_t count, float epsilon, float* out);
 

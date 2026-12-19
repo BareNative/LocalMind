@@ -490,6 +490,7 @@ namespace {
             options.drafter             = arguments["drafter"].isNull() ? placement.drafter : arguments["drafter"].asBool(false);
             if (const auto saved = profile::load(profilePath(repository))) options.expertProfile = saved->weight;
             options.prefetch            = arguments["prefetch"].asBool(true);
+            options.integerExperts      = arguments["integerExperts"].asBool(false);
             options.expertArenaBytes    = arguments["expertArenaGiB"].isNumber() ? arenaOfGiB(arguments["expertArenaGiB"].asNumber()) : arenaOf(placement, info);
             try {
                 s.engine = engine::load(info, options, [&](double fraction, const std::string& stage) {
@@ -666,6 +667,7 @@ std::string run(const RunOptions& options, const std::function<void(const std::s
         if (const auto saved = profile::load(profilePath(info.repository))) load.expertProfile = saved->weight;
         load.drafter             = options.drafter < 0 ? placement.drafter : options.drafter > 0;
         load.prefetch            = options.prefetch;
+        load.integerExperts      = options.integerExperts;
         load.expertArenaBytes    = options.expertArenaGiB < 0 ? arenaOf(placement, info) : arenaOfGiB(options.expertArenaGiB);
         const auto model = engine::load(info, load, progress);
         // One prompt is all this run has: the caches are filled before it rather than beside it.

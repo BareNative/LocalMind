@@ -45,6 +45,9 @@ struct LoadOptions {
     std::vector<float> expertProfile;
     /// Route and start the experts of a block before its mixer, so that both run at once. What is computed does not change.
     bool prefetch = true;
+    /// Compute the routed experts with integer W4A8 products: int8 activations in place of the FP8 ones of training, so
+    /// the outputs differ (docs/adr/0016). Off: the float products, which are the reference.
+    bool integerExperts = false;
 };
 
 struct SamplingOptions {

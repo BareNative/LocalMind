@@ -118,6 +118,11 @@ et la course longue (`LOCALMIND_TEST_MODEL`, voir plus bas) compte les sélectio
 mémoire, le cache disque du système tenant lieu de niveau RAM. C'est la référence à laquelle le moteur GPU est comparé
 (tests unitaires des produits et des experts, sorties identiques en génération gloutonne pour le tronc).
 
+**Experts entiers (W4A8).** Sur demande (`--int8-experts`), les experts routés sont calculés avec des produits entiers : poids
+E2M1 doublés en int8, activations quantifiées en int8 par groupes de 32, chaque groupe réduit par des produits scalaires
+entiers (ADR 0016). Les sorties diffèrent de celles du chemin flottant, qui reste la référence et le réglage par défaut. Avec
+un GPU, les experts restent alors sur le CPU.
+
 **Avec un GPU**, l'orchestration reste sur le CPU et les calculs lourds passent par `lm.compute` :
 
 - le tronc et la tête sont copiés en VRAM dans des arènes de 1 Gio ; chaque sous-couche regroupe ses produits dans une
