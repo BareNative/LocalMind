@@ -3,13 +3,14 @@
 // Created: 2026-12-18
 //
 // LocalMind — tests
-// Role: Scenarios of the kernels, the Vulkan products, the FP8 attention cache and the sparse attention indexer.
+// Role: Scenarios of the kernels (FP8 packed products included), the Vulkan products, the FP8 attention cache and the sparse attention indexer.
 // Thread: main thread | Alloc: heap
 // LLM: LOCALMIND_TEST_SOFTWARE_GPU=1 runs the Vulkan products on lavapipe and fails when none is found
 
 #include <algorithm>
 #include <chrono>
 #include <cmath>
+#include <bit>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
@@ -369,6 +370,71 @@ const Scenario vulkanProducts{"Vulkan products against the CPU", [] {
             }
             if (softwareGpu) expect(softwareTested > 0, "a software rasteriser was tested (LOCALMIND_TEST_SOFTWARE_GPU is set)");
             else if (gpusTested == 0) skip("no Vulkan adapter other than a software rasteriser");
+        });
+    });
+}};
+
+const Scenario packedFp8Products{"Packed FP8 products give the bits of the BF16 products", [] {
+    given("latent weights with their block scales, and the BF16 weights they round to", [&] {
+        then("the products on one byte per weight are those on the BF16 weights, bit for bit", [&] {
+            using namespace lm::kernels;
+            constexpr std::size_t rows = 67, columns = 160, blocks = columns / 32, count = 3;
+            std::mt19937                          random(23);
+            std::uniform_real_distribution<float> latentValue(-600.0F, 600.0F), activation(-3.0F, 3.0F);
+            std::vector<std::uint16_t> latent(rows * columns), effective(rows * columns);
+            std::vector<float>         scales(rows * blocks), x(count * columns);
+            for (std::size_t r = 0; r < rows; ++r)
+                for (std::size_t b = 0; b < blocks; ++b) {
+                    // Magnitudes from the subnormals of E4M3 to beyond its largest value; one block without a scale.
+                    const float scale = r == 5 && b == 1 ? 0.0F : std::ldexp(1.0F, static_cast<int>(random() % 24) - 16);
+                    scales[r * blocks + b] = scale;
+                    for (std::size_t i = b * 32; i < b * 32 + 32; ++i) {
+                        const float drawn    = latentValue(random) * (i % 3 == 0 ? 1.0F / 4096.0F : 1.0F);
+                        latent[r * columns + i] = static_cast<std::uint16_t>(std::bit_cast<std::uint32_t>(drawn * scale) >> 16);
+                        const float inverse     = scale > 0 ? 1.0F / scale : 0.0F;
+                        const float rounded     = roundE4M3(bf16ToFloat(latent[r * columns + i]) * inverse) * scale;
+                        effective[r * columns + i] = static_cast<std::uint16_t>(std::bit_cast<std::uint32_t>(rounded) >> 16);
+                    }
+                }
+            for (auto& v : x) v = activation(random);
+
+            std::vector<std::uint8_t> codes(rows * columns), exponents(rows * blocks);
+            expect(packFp8(latent.data(), scales.data(), rows, columns, codes.data(), exponents.data()), "power-of-two scales are packed");
+            bool sameWeights = true;
+            for (std::size_t r = 0; r < rows; ++r)
+                for (std::size_t i = 0; i < columns; ++i) {
+                    const float scale = std::bit_cast<float>(static_cast<std::uint32_t>(exponents[r * blocks + i / 32]) << 23);
+                    sameWeights       = sameWeights && decodeE4M3(codes[r * columns + i]) * scale == bf16ToFloat(effective[r * columns + i]);
+                }
+            expect(sameWeights, "a code and the scale of its block are the rounded weight");
+
+            std::vector<float> reference(rows), packed(rows), together(count * rows), alone(rows);
+            matvecBf16(effective.data(), rows, columns, x.data(), reference.data());
+            matvecFp8(codes.data(), exponents.data(), rows, columns, x.data(), packed.data());
+            expect(std::memcmp(reference.data(), packed.data(), rows * sizeof(float)) == 0, "matvecFp8 gives the bits of matvecBf16");
+            matmulFp8(codes.data(), exponents.data(), rows, columns, x.data(), count, together.data());
+            bool batched = true;
+            for (std::size_t t = 0; t < count; ++t) {
+                matvecBf16(effective.data(), rows, columns, x.data() + t * columns, alone.data());
+                batched = batched && std::memcmp(alone.data(), together.data() + t * rows, rows * sizeof(float)) == 0;
+            }
+            expect(batched, "matmulFp8 gives every vector the bits of matvecBf16");
+
+            // Every code but the two NaNs, one per column, against a one-hot vector: each is read back exactly.
+            std::vector<std::uint8_t> all(256), one(8, 127);
+            for (std::size_t c = 0; c < 256; ++c) all[c] = (c & 0x7F) == 0x7F ? 0 : static_cast<std::uint8_t>(c);
+            bool decoded = true;
+            for (std::size_t c = 0; c < 256; ++c) {
+                std::vector<float> hot(256, 0.0F);
+                hot[c] = 1.0F;
+                float out = 0;
+                matvecFp8(all.data(), one.data(), 1, 256, hot.data(), &out);
+                decoded = decoded && out == decodeE4M3(all[c]);
+            }
+            expect(decoded, "every code is read back as decodeE4M3 gives it");
+
+            scales[0] = 0.75F;
+            expect(!packFp8(latent.data(), scales.data(), rows, columns, codes.data(), exponents.data()), "a scale that is not a power of two is refused");
         });
     });
 }};
