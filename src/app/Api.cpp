@@ -21,9 +21,11 @@
 #include <memory>
 #include <mutex>
 #include <optional>
+#include <set>
 #include <string>
 #include <string_view>
 #include <thread>
+#include <utility>
 #include <vector>
 
 import lm.engine;
@@ -55,6 +57,7 @@ namespace {
         trace::History                history;   // the last requests, in memory only (docs/adr/0008)
         std::optional<tools::Builtins> builtins;   // set once at start; none beyond the local machine (docs/adr/0012)
         tools::Approvals               approvals;  // the calls of the interface that wait for the user
+        std::set<std::string>          chats;      // request ids of the chats in progress, guarded by `mutex`
 
         // Engine: one model, one generation at a time.
         std::mutex                      engineMutex;        // held while loading or generating
@@ -297,6 +300,28 @@ namespace {
         return stats;
     }
 
+    /// Holds a request id while its chat runs. The calls are named after their request: the same name again, at once or while
+    /// a call of it waits, would put a new call in the place of one the user sees.
+    class RequestName {
+    public:
+        RequestName(Services& services, std::string requestId) : s(services), id(std::move(requestId)) {
+            const std::scoped_lock lock(s.mutex);
+            for (const auto& waiting : s.approvals.list())
+                if (waiting.requestId == id) throw std::runtime_error("the request id still has calls waiting for a decision");
+            if (!s.chats.insert(id).second) throw std::runtime_error("the request id is that of a chat in progress");
+        }
+        ~RequestName() {
+            const std::scoped_lock lock(s.mutex);
+            s.chats.erase(id);
+        }
+        RequestName(const RequestName&)            = delete;
+        RequestName& operator=(const RequestName&) = delete;
+
+    private:
+        Services&   s;
+        std::string id;
+    };
+
     void notify(Services& s, const Json& event) {
         std::function<void(const std::string&)> sink;
         {
@@ -502,9 +527,7 @@ namespace {
             }
             auto requestId = arguments["requestId"].asString();
             if (requestId.empty()) requestId = openai::newCompletionId();   // the panels and the history follow a request by its name
-            // The calls are named after their request: the same name again would put a new call in the place of one the user sees.
-            for (const auto& waiting : s.approvals.list())
-                if (waiting.requestId == requestId) throw std::runtime_error("the request id still has calls waiting for a decision");
+            const RequestName name(s, requestId);   // until the calls of the answer wait, which then holds the name
             std::vector<ToolCall> calls;
             const auto stats     = generate(s, messages, sampling, [&](const engine::TokenEvent&, const Tokenizer&) {
                 return true;
