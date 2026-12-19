@@ -60,7 +60,7 @@ Die Oberfläche ist derzeit auf Französisch.
 
 | Teil | Stand |
 | --- | --- |
-| Hardware-Inventar, Telemetrie, Durchsatzmessungen (RAM, PCIe, SSD) | funktioniert unter Linux; Windows und macOS werden in der CI gebaut und getestet, aber noch nicht auf echter Hardware erprobt |
+| Hardware-Inventar, Telemetrie, Durchsatzmessungen (RAM, PCIe, SSD) | funktioniert unter Linux und Windows (unter Windows ohne Prozessortemperatur); macOS wird in der CI gebaut und getestet, aber noch nicht auf echter Hardware erprobt |
 | Hugging Face: Suche, Lesen eines Repositorys ohne Download, fortsetzbare Downloads | funktioniert |
 | Platzierungsplaner für VRAM / RAM / SSD | funktioniert; Geschwindigkeiten werden aus dem Durchsatz geschätzt |
 | Tekken-Tokenizer (v3 bis v15) und SentencePiece (v3) mit ihren Gesprächsformaten | funktioniert; Token für Token mit `mistral-common` verglichen |
