@@ -4,7 +4,7 @@
 //
 // LocalMind — core
 // Role: The RAM tier of the routed experts that do not all fit in memory: an arena of expert-sized slots filled by direct reads from the weight files.
-// Thread: one owner calls request() and drops the batches; any thread may wait() on a batch; the reader threads are internal | Alloc: heap (a slot on its first use)
+// Thread: one owner calls request() and drops the batches; any thread may wait() on a batch; the reader threads are internal | Alloc: heap-init (the arena, when the store is opened)
 // LLM: A slot is never reused while a batch holds it or a read writes it; the bytes of an expert are those of the file (docs/adr/0013)
 
 module;
@@ -13,6 +13,7 @@ module;
 #include <condition_variable>
 #include <cstddef>
 #include <cstdint>
+#include <cstring>
 #include <deque>
 #include <functional>
 #include <memory>
@@ -60,6 +61,7 @@ public:
         const auto fitting = slotBytes > 0 ? static_cast<std::size_t>(arenaBytes / slotBytes) : 0;
         slots.resize(std::min(std::max({fitting, atLeast, std::size_t{1}}), std::max<std::size_t>(extents.size(), 1)));
         resident.assign(extents.size(), none);
+        prepare();
         for (unsigned r = 0; r < std::max(1U, readers); ++r) threads.emplace_back([this] { readLoop(); });
     }
     ~Store() {
@@ -141,13 +143,6 @@ public:
                     throw std::runtime_error("the expert arena is too small for this batch");   // the batch releases what it holds
                 }
                 Slot& slot = slots[chosen];
-                if (!slot.memory) {
-                    slot.memory = io::allocateAligned(slotBytes);
-                    if (!slot.memory) {
-                        lock.unlock();
-                        throw std::runtime_error("not enough memory for the expert arena");
-                    }
-                }
                 if (slot.expert != noExpert) resident[slot.expert] = none;
                 slot.expert      = expert;
                 slot.state       = State::reading;
@@ -177,6 +172,22 @@ private:
     /// Bytes of the aligned range that covers an expert.
     static std::uint64_t span(const Extent& e) { return (e.offset + e.bytes + io::directAlignment - 1) / io::directAlignment * io::directAlignment - first(e); }
     static double elapsed(std::chrono::steady_clock::time_point since) { return std::chrono::duration<double>(std::chrono::steady_clock::now() - since).count(); }
+
+    /// The whole arena is allocated and written once before the first read: the page faults of a buffer met for the first
+    /// time by a direct read would halve its throughput.
+    void prepare() {
+        for (auto& slot : slots) {
+            slot.memory = io::allocateAligned(slotBytes);
+            if (!slot.memory) throw std::runtime_error("not enough memory for the expert arena");
+        }
+        const std::size_t        parts = std::min<std::size_t>(slots.size(), std::max(1U, std::thread::hardware_concurrency()));
+        std::vector<std::thread> touching;
+        for (std::size_t part = 0; part < parts; ++part)
+            touching.emplace_back([this, part, parts] {
+                for (std::size_t s = part; s < slots.size(); s += parts) std::memset(slots[s].memory.get(), 0, slotBytes);
+            });
+        for (auto& t : touching) t.join();
+    }
 
     /// A slot never used, else the least worthy of a few drawn at random among those nothing holds. `mutex` held.
     std::size_t freeSlot(const Heat& heat) {
