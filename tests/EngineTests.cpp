@@ -100,6 +100,41 @@ std::pair<std::vector<std::vector<float>>, std::vector<std::vector<std::int32_t>
     return {logits, drafts};
 }
 
+const Scenario tinyWarmUp{"The expert caches are filled from the profile before anything is asked", [] {
+    given("a synthetic checkpoint and the profile an earlier session left of it", [&] {
+        then("warm() brings the experts in a few at a time, what is computed stays the same, and the arena serves them without reading again", [&] {
+            const tiny::Checkpoint checkpoint;
+            const auto             info    = checkpoint.info();
+            const auto             earlier = lm::engine::load(info);
+            expect(!earlier->warm(4), "without a profile there is nothing to bring in");
+            const auto reference = ask(*earlier, "When is the library open?");
+            std::vector<float> profile;
+            for (const auto& layer : earlier->expertUsage())
+                for (const auto count : layer) profile.push_back(static_cast<float>(count));
+
+            lm::engine::LoadOptions options;
+            options.expertProfile    = profile;
+            options.expertArenaBytes = std::uint64_t{1} << 24;   // room for every expert of the tiny model
+            const auto engine        = lm::engine::load(info, options);
+            std::size_t calls = 1;
+            while (engine->warm(3)) ++calls;
+            expect(calls > 1 && !engine->warm(3), "the experts come in several calls, then there are none left");
+            const auto again = ask(*engine, "When is the library open?");
+            expect(again.ids == reference.ids, "the generation is that of a cold engine");
+            expect(again.stats.ssdReads == 0 && again.stats.expertBytesRam > 0, "every expert this session needs was already in the arena");
+
+            options.expertArenaBytes = 0;
+            const auto mapped        = lm::engine::load(info, options);
+            while (mapped->warm(3)) {
+            }
+            expect(ask(*mapped, "When is the library open?").ids == reference.ids, "with mapped files, whose pages are brought in, too");
+
+            options.expertProfile.resize(3);
+            expect(!lm::engine::load(info, options)->warm(3), "the profile of another model is ignored");
+        });
+    });
+}};
+
 const Scenario tinyDrafter{"The drafter proposes three tokens after each position", [] {
     given("a synthetic checkpoint with a drafter, loaded on request", [&] {
         then("it proposes three tokens at every position, without changing what the trunk computes, however the prompt was read", [&] {
@@ -339,6 +374,16 @@ const Scenario engineThroughTheArena{"The engine reading experts through the are
                 const auto figures = streamed->stats();
                 expect(figures.expertUploads > 0, "experts were uploaded from the arena");
                 expect(figures.expertBytesVram > 0 && figures.expertBytesRam > 0 && figures.expertBytesSsd > 0, "each of the three tiers was read");
+
+                // The same adapter, its cache filled from the profile of the session above.
+                onGpu.expertProfile.clear();
+                for (const auto& layer : streamed->expertUsage())
+                    for (const auto count : layer) onGpu.expertProfile.push_back(static_cast<float>(count));
+                const auto warmedUp = lm::engine::load(info, onGpu);
+                while (warmedUp->warm(3)) {
+                }
+                const auto before = ask(*some, 1);
+                expect(ask(*warmedUp, 1) == before && warmedUp->stats().expertUploads <= figures.expertUploads, "a cache filled from the profile generates the same");
             }
         });
     });

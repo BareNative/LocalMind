@@ -54,7 +54,7 @@ la répartition sur trois niveaux de stockage praticable.
 | Moteur GPU Vulkan : tronc et tête en VRAM, cache d'experts rempli à la demande, experts absents calculés par le CPU | fonctionne sur Radeon (RADV) ; pas encore essayé sur NVIDIA, Intel ni Apple |
 | Prédiction multi-tokens (MTP) : brouillon de trois tokens jugé par le tronc | fonctionne ; accélère sur CPU, ralentit sur GPU, où elle n'est donc pas chargée ([ADR 0010](adr/0010-charger-le-drafter-la-ou-il-accelere.md)) |
 | Niveau SSD : les experts qui ne tiennent pas en RAM sont lus par E/S directes dans une arène en RAM ([ADR 0013](adr/0013-lectures-directes-des-experts.md)) | fonctionne sous Linux ; compilé et testé sous Windows et macOS par la CI |
-| Profil d'usage des experts gardé d'une session à l'autre et utilisé par le planificateur ([ADR 0014](adr/0014-profil-d-usage-des-experts.md)) | fonctionne |
+| Profil d'usage des experts gardé d'une session à l'autre utilisé par le planificateur et pour remplir les caches d'experts au chargement ([ADR 0014](adr/0014-profil-d-usage-des-experts.md)) | fonctionne |
 | Image | à faire |
 | Anciens modèles Mistral (denses) | détectés et planifiés, pas encore exécutés |
 

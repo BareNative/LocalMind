@@ -69,6 +69,8 @@ namespace {
         double                          engineFraction = -1;
         bool                            generating     = false;
         std::atomic<bool>               stopGeneration{false};
+        std::atomic<int>                engineWanted{0};   // requests waiting for engineMutex: the warm-up gives way to them
+        std::uint64_t                   engineEpoch = 0;   // which engine is loaded, guarded by engineMutex
         engine::Stats                   liveStats;           // guarded by `mutex`
         Json                            engineDescription;   // guarded by `mutex`
         double                          liveTokensPerSecond = 0;
@@ -105,6 +107,34 @@ namespace {
 
     std::filesystem::path profilePath(const std::string& repository) {
         return profile::pathOf(util::dataDirectory(), repository);
+    }
+
+    /// Says that a request waits for the engine, for as long as it lives.
+    struct Wanted {
+        explicit Wanted(Services& s) : count(s.engineWanted) { ++count; }
+        ~Wanted() { --count; }
+        Wanted(const Wanted&)            = delete;
+        Wanted& operator=(const Wanted&) = delete;
+        std::atomic<int>& count;
+    };
+
+    /// Fills the expert caches of the engine of that epoch from its profile, a few experts at a time while no request wants
+    /// the engine.
+    void warmUp(Services& s, std::uint64_t epoch) {
+        while (!s.shuttingDown) {
+            if (s.engineWanted == 0) {
+                const std::scoped_lock engineLock(s.engineMutex);
+                if (s.engineEpoch != epoch || !s.engine) return;
+                try {
+                    if (!s.engine->warm(32)) return;
+                }
+                catch (const std::exception& e) {
+                    std::fprintf(stderr, "LocalMind: the expert caches could not be filled: %s\n", e.what());
+                    return;
+                }
+            }
+            std::this_thread::sleep_for(std::chrono::milliseconds(s.engineWanted == 0 ? 1 : 20));
+        }
     }
 
     /// Adds what the loaded model selected to its saved profile; called once, before the engine goes. `engineMutex` held.
@@ -236,6 +266,7 @@ namespace {
         engine::SamplingOptions sampling = request;
         sampling.cancelled               = [&s, outer = request.cancelled] { return s.stopGeneration.load() || s.shuttingDown.load() || (outer && outer()); };
         // A request queued behind another leaves the queue when its client goes.
+        const Wanted     wanted(s);
         std::unique_lock engineLock(s.engineMutex, std::defer_lock);
         while (!engineLock.try_lock()) {
             if (start) start();   // it waits for its turn: the answer starts, to notice that its client goes
@@ -420,7 +451,9 @@ namespace {
             const auto       repository = arguments["repository"].asString();
             model::ModelInfo info;
             if (!s.hub->findLocal(repository, info)) throw std::runtime_error(repository + " is not on this machine");
+            const Wanted           wanted(s);
             const std::scoped_lock engineLock(s.engineMutex);
+            ++s.engineEpoch;
             {
                 const std::scoped_lock lock(s.mutex);
                 s.engineFraction = 0;
@@ -460,11 +493,16 @@ namespace {
             s.engineDescription = s.engine->description();
             s.promptTokenizer   = std::make_shared<const Tokenizer>(s.engine->tokenizer());
             s.promptWindow      = s.engine->contextWindow();
+            // The model is usable at once; its expert caches fill behind it.
+            s.queue.push_back([&s, epoch = s.engineEpoch] { warmUp(s, epoch); });
+            s.wake.notify_all();
             return Json::object().set("loaded", repository).set("engine", s.engineDescription);
         }
         if (method == "unload") {
             s.stopGeneration = true;
+            const Wanted           wanted(s);
             const std::scoped_lock engineLock(s.engineMutex);
+            ++s.engineEpoch;
             saveProfile(s);
             s.engine.reset();
             const std::scoped_lock lock(s.mutex);
@@ -612,6 +650,10 @@ std::string run(const RunOptions& options, const std::function<void(const std::s
         load.drafter             = options.drafter < 0 ? placement.drafter : options.drafter > 0;
         load.expertArenaBytes    = options.expertArenaGiB < 0 ? arenaOf(placement, info) : arenaOfGiB(options.expertArenaGiB);
         const auto model = engine::load(info, load, progress);
+        // One prompt is all this run has: the caches are filled before it rather than beside it.
+        if (progress) progress(1.0, "filling the expert caches from the profile");
+        while (model->warm(64)) {
+        }
         std::vector<ChatMessage> messages;
         if (!options.system.empty()) messages.push_back({"system", options.system});
         messages.push_back({"user", options.prompt});
@@ -893,6 +935,7 @@ void stop() {
         services->httpIdle.wait(lock, [&] { return services->httpActive == 0; });
     }
     {
+        const Wanted           wanted(*services);
         const std::scoped_lock engineLock(services->engineMutex);   // waits for a generation in progress
         saveProfile(*services);
         services->engine.reset();
