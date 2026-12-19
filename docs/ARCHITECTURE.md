@@ -81,8 +81,8 @@ Trois propriétés du modèle servent le placement :
 
 Ordre de remplissage : tête, tronc et état d'attention sur le niveau le plus rapide ; table d'embeddings en RAM ;
 puis les experts, les plus sollicités d'abord, en VRAM, en RAM, enfin sur le SSD. Un expert absent de la VRAM est
-calculé sur place par le CPU ou envoyé par le lien PCIe, selon les débits mesurés. La tête MTP n'est chargée que si elle
-ne chasse pas d'experts du niveau rapide. Sur une machine à mémoire unifiée, VRAM et RAM puisent dans le même budget.
+calculé sur place par le CPU ou envoyé par le lien PCIe, selon les débits mesurés. La tête MTP n'est chargée que là où
+elle accélère : calcul sur CPU et tous les experts en mémoire avec elle (ADR 0010). Sur une machine à mémoire unifiée, VRAM et RAM puisent dans le même budget.
 
 La vitesse annoncée est une estimation : octets de poids lus par token sur chaque niveau, divisés par le débit du
 niveau. La part des lectures servie par les experts en cache suit une loi tirée des mesures de Strata sur un modèle de
@@ -93,7 +93,9 @@ même forme (512 experts, 10 par token) ; elle sera remplacée par le profil d'u
 `EngineNemoChonk.cpp` suit l'implémentation de référence de Mistral point par point (voir `docs/spec`) : résiduel large à
 trois flux, GDP (mémoire associative par tête, trois écritures par token), attention sparse sans encodage de position
 avec indexeur, MoE latent, et l'émulation du FP8 de l'entraînement (activations par blocs de 32, cache d'attention,
-indexeur). Les matrices accompagnées d'échelles sont arrondies en FP8 au chargement. Il traite un token à la fois.
+indexeur). Les matrices accompagnées d'échelles sont arrondies en FP8 au chargement. Il génère un token à la fois, ou,
+avec le drafter, juge en une passe jusqu'à quatre tokens : le dernier retenu et trois proposés (`Sampling.cpp` pour
+l'acceptation, ADR 0009 pour le retour en arrière).
 
 Le cache des couches d'attention sparse est stocké en FP8 comme pendant l'entraînement : un octet par valeur et un octet
 d'échelle (puissance de 2) par demi-vecteur de clé ou de valeur et par clé d'indexeur, soit 645 octets par token et par
@@ -142,7 +144,7 @@ qui précède le premier `[INST]`) est conservé à part, avec les mémoires GDP
 préfixes au plus (le moins récemment utilisé part). Un prompt qui commence par l'un d'eux repart de là, même si l'état
 courant suit une autre conversation. `reset()` les oublie.
 
-Limites actuelles : pas d'image, pas de MTP ; le niveau SSD passe par le cache disque du système et non par des lectures
+Limites actuelles : pas d'image ; le niveau SSD passe par le cache disque du système et non par des lectures
 directes ; le profil d'usage des experts n'est pas conservé d'une session à l'autre ; une seule conversation est gardée
 « vivante » (les autres ne reprennent que de leur préfixe).
 
@@ -156,6 +158,7 @@ partagés et FFN 15 ms, tête 8 ms, attention sparse 4 ms. Les produits du tronc
    (codes E2M1 doublés en int8, activations int8) comme les noyaux RDNA de l'implémentation de référence.
 2. **Tronc** : matrices FP8 stockées sur un octet (moitié moins de VRAM et de lecture), fusion des étapes d'une
    sous-couche sur le GPU pour réduire les allers-retours, noyaux mieux adaptés à chaque architecture de GPU.
-3. **Prédiction multi-tokens** : brouillon de trois tokens vérifié en une passe.
+3. **Prédiction multi-tokens sur GPU** : grouper vraiment le travail des tokens d'une passe, pour que le brouillon y
+   paie comme sur CPU.
 4. **Anciens modèles Mistral** (denses) pour les petites configurations ; image ; API compatible OpenAI.
 5. Validation sous Windows (RTX 4060 Ti 16 Go) et macOS (M2 16 Go, MoltenVK), puis Strix Halo.

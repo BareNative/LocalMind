@@ -631,6 +631,10 @@ namespace {
                 for (Matrix* m : {&b.wq, &b.wk, &b.wv, &b.wo, &b.woGate, &b.wDecay, &b.wBeta, &b.indexQuery, &b.indexKey, &b.indexHeadWeights, &b.w1, &b.w2, &b.gate, &b.down, &b.up})
                     upload(*m, budget);
             }
+            if (drafter) {   // its matrices too; its experts stay on the CPU
+                Block& b = drafter->block;
+                for (Matrix* m : {&drafter->input, &b.wq, &b.wk, &b.wv, &b.wo, &b.indexQuery, &b.indexKey, &b.indexHeadWeights, &b.w1, &b.w2, &b.gate, &b.down, &b.up}) upload(*m, budget);
+            }
             // What is left of the budget becomes the expert cache. Unless it holds every expert, it starts empty and
             // fills as the router asks: no waiting at load, and the cache holds what this conversation uses.
             const std::uint64_t expertBytes = g.expertHidden * g.latent + g.expertHidden * g.latent / 16;

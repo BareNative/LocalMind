@@ -213,19 +213,19 @@ Plan place(const model::ModelInfo& model, const Machine& machine, const Request&
         else if (w.visionBytes > 0)
             add("Encodeur vision", Tier::ssd, w.visionBytes, "non chargé (pas d'image)");
 
-        // Experts: hottest first. The drafter costs a trunk-sized slice and its own experts: worth it only when it
-        // does not push routed experts off the fast tier (Strata: MTP slows a machine that streams its experts).
-        const std::uint64_t per       = w.bytesPerExpert;
-        const std::uint64_t drafterCost = w.drafterTrunkBytes / 2 + w.drafterExpertBytes;
-        std::uint64_t       fastBudget = trunkOnGpu ? vram : 0;
-        if (request.drafter && a.drafter && trunkOnGpu && fastBudget > drafterCost && (fastBudget - drafterCost) / per >= w.expertCount * 3 / 10) {
-            take(vram, drafterCost);
-            fastBudget -= drafterCost;
+        // Experts: hottest first. The drafter of multi-token prediction is loaded only where it was measured to pay (ADR
+        // 0010): a machine that computes on its CPU and keeps every routed expert in memory beside it. On a GPU the pass
+        // that judges the proposals costs as much as reading them one by one, and streamed experts make it worse.
+        const std::uint64_t per         = w.bytesPerExpert;
+        const std::uint64_t drafterCost = w.drafterTrunkBytes + w.drafterExpertBytes;
+        const std::uint64_t fastBudget  = trunkOnGpu ? vram : 0;
+        if (request.drafter && a.drafter && !machine.hasGpu && plan.fits && ram >= drafterCost + std::uint64_t{w.expertCount} * per && take(ram, drafterCost)) {
             plan.drafter = true;
-            add("Tête MTP (prédiction multi-tokens)", Tier::vram, drafterCost, "brouillon de " + std::to_string(a.drafterDepth) + " tokens, vérifié en une passe");
+            add("Tête MTP (prédiction multi-tokens)", Tier::ram, drafterCost, "brouillon de " + std::to_string(a.drafterDepth) + " tokens, vérifié en une passe");
         }
         else if (a.drafter)
-            add("Tête MTP (prédiction multi-tokens)", Tier::ssd, drafterCost, "non chargée : la mémoire rapide va aux experts");
+            add("Tête MTP (prédiction multi-tokens)", Tier::ssd, drafterCost,
+                machine.hasGpu ? "non chargée : sur GPU, elle ralentit la génération" : "non chargée : elle n'est utile que si tous les experts restent en mémoire avec elle");
 
         plan.expertsVram = static_cast<std::uint32_t>(std::min<std::uint64_t>(w.expertCount, fastBudget / per));
         take(vram, std::uint64_t{plan.expertsVram} * per);
@@ -268,7 +268,7 @@ Plan place(const model::ModelInfo& model, const Machine& machine, const Request&
         if (plan.expertsSsd > 0)
             plan.notes.push_back(std::to_string(plan.expertsSsd) + " experts restent sur le SSD : environ " + std::to_string(static_cast<int>(plan.hitSsd * 100)) +
                                  " % des lectures d'experts passent par des lectures directes.");
-        if (plan.drafter && seconds > 0) seconds /= 1.6;   // 2.4 to 3.2 tokens accepted per verified pass, for about 1.6x
+        if (plan.drafter && seconds > 0) seconds /= 1.1;   // measured on a Ryzen 9 3900X (README)
     }
     else if (!w.layerBytes.empty()) {
         std::uint64_t gpuBytes = 0, cpuBytes = 0, ssdBytes = 0;

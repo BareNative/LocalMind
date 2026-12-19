@@ -215,6 +215,7 @@ void usage() {
               "  --run <owner/name> --prompt <text>   answer one prompt in the terminal with a local model\n"
               "      [--system <text>] [--effort low|high|max] [--max-tokens n] [--temperature t] [--seed n]\n"
               "      [--threads n] [--full-precision] [--cpu | --gpu <vulkan index>]\n"
+              "      [--mtp auto|on|off]        multi-token prediction (default: as the placement plan says)\n"
               "\n"
               "  --probe                        print the hardware inventory as JSON and exit\n"
               "  --bench                        run the throughput probes (memory, PCIe, SSD), print them and exit\n"
@@ -261,6 +262,14 @@ int main(int argc, char** argv) {
         else if (a == "--full-precision") run.trainedQuantization = false;
         else if (a == "--cpu") run.gpu = -1;
         else if (a == "--gpu") run.gpu = std::stoi(next());
+        else if (a == "--mtp") {
+            const auto value = next();
+            if (value != "auto" && value != "on" && value != "off") {
+                std::fprintf(stderr, "localmind: --mtp takes auto, on or off\n");
+                return 2;
+            }
+            run.drafter = value == "on" ? 1 : value == "off" ? 0 : -1;
+        }
         else if (a == "--inspect") {
             oneShot          = "inspect";
             oneShotArguments = "{\"repository\":\"" + next() + "\"}";

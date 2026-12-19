@@ -342,7 +342,7 @@ async function send() {
             tools: offeredTools(),
             maxTokens: Number($("max-tokens").value) || 512, temperature: Number($("temperature").value), reasoningEffort: $("effort").value,
         });
-        answer.note = `${stats.generatedTokens} tokens · ${fr.format(stats.tokensPerSecond)} tokens/s` + (stats.stopReason === "length" ? " · limite de longueur atteinte" : stats.stopReason === "cancelled" ? " · interrompu" : "");
+        answer.note = `${stats.generatedTokens} tokens · ${fr.format(stats.tokensPerSecond)} tokens/s` + (stats.draftedTokens ? ` · MTP : ${stats.acceptedTokens} propositions acceptées sur ${stats.draftedTokens}` : "") + (stats.stopReason === "length" ? " · limite de longueur atteinte" : stats.stopReason === "cancelled" ? " · interrompu" : "");
     } catch (error) { answer.note = `Erreur : ${error.message}`; }
     answer.streaming = false;
     if (!answer.content && !answer.reasoning && !answer.toolCalls?.length) conversation.splice(conversation.indexOf(answer), 1);
@@ -359,7 +359,7 @@ $("temperature").addEventListener("input", event => { $("temperature-value").tex
 async function loadModel(id) {
     try {
         document.getElementById("chat").scrollIntoView();
-        await call("load", { repository: id });
+        await call("load", { repository: id, contextTokens: settings.contextTokens, drafter: settings.drafter ? undefined : false });   // unchecked forbids the drafter, checked leaves it to the plan
         conversation = [];
         renderConversation();
     } catch (error) { alert(`Chargement impossible : ${error.message}`); }

@@ -53,7 +53,9 @@ void onGeneration(std::function<void(const std::string& json)> sink);
 ///   inspect   {repository, contextTokens, drafter, vision}
 ///                                              repository content and placement, here and on reference machines
 ///   download  {repository}   /   cancel {repository}
-///   load      {repository, trainedQuantization, gpu}   loads a local model in the engine (one at a time)
+///   load      {repository, trainedQuantization, gpu, contextTokens, drafter}
+///                                              loads a local model in the engine (one at a time); the drafter of multi-token
+///                                              prediction is loaded when the plan says so; drafter true or false forces it
 ///   unload
 ///   chat      {messages: [{role, content, toolCallId, toolCalls: [{id, name, arguments}]}], tools, maxTokens, temperature, reasoningEffort, seed}
 ///                                              answers with the loaded model; the text streams through
@@ -88,6 +90,7 @@ struct RunOptions {
     unsigned long long seed = 0;
     bool        trainedQuantization = true;
     int         gpu = -2;   // Vulkan index; -1: CPU only; -2: the adapter the planner chose
+    int         drafter = -1;   // multi-token prediction: 1 on, 0 off, -1 as the plan says
 };
 /// Returns the statistics of the run as JSON ({"error": ...} on failure). `out(text, reasoning)` gets each piece.
 std::string run(const RunOptions& options, const std::function<void(const std::string& text, bool reasoning)>& out,
