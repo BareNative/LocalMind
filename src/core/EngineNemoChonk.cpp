@@ -177,6 +177,9 @@ namespace {
         bool                 onDevice = false;
         compute::Address     stateAt  = 0;
         compute::MatrixId    convFilters, gains, decayParameters;
+        // Feed-forward on the device: the residual streams go there from the mixer's write to the sublayer's.
+        bool                 feedForwardOnDevice = false;
+        compute::MatrixId    ffnGain;
         // Sparse attention (wq, wk, wv, wo shared with the fields above)
         Matrix               indexQuery, indexKey, indexHeadWeights;
         const std::uint16_t *indexKeyNormGain = nullptr, *indexKeyNormBias = nullptr, *indexQueryNormGain = nullptr, *indexQueryNormBias = nullptr;
@@ -241,6 +244,7 @@ namespace {
                 .set("vramBytes", device ? device->allocatedBytes() : 0)
                 .set("matricesOnDevice", matricesOnDevice)
                 .set("mixersOnDevice", static_cast<std::uint64_t>(mixersOnDevice))
+                .set("feedForwardsOnDevice", static_cast<std::uint64_t>(feedForwardsOnDevice))
                 .set("matrixBytes", matrixBytesOnDevice)
                 .set("expertSlots", static_cast<std::uint64_t>(slotOwner.size()))
                 .set("expertsTotal", static_cast<std::uint64_t>(usage.size() * g.experts))
@@ -308,8 +312,12 @@ namespace {
         void upload(Matrix& m, std::uint64_t& budget);
 
         // --- Mixers on the device ------------------------------------------------------------------------------------
-        /// Gives the GDP mixers whose matrices are on the device their place in its working memory, within `budget`.
-        void        placeMixers(std::uint64_t& budget);
+        /// Gives the sublayers whose matrices are on the device their place in its working memory, within `budget`.
+        void        placePrograms(std::uint64_t& budget);
+        /// For `count` tokens whose residual streams are `streamsOf` (count x streams x dim): the write of the mixer's output
+        /// `mixed` (count x dim), then the feed-forward sublayer, its shared expert added to the routed ones (`routed`, or
+        /// null), as programs on the device. `streamsOf` receives the streams written back.
+        void        feedForwardSublayerOnDevice(Block& b, std::size_t count, float* streamsOf, const float* mixed, const float* routed);
         std::size_t channels(const Block& b) const { return b.wq.rows + b.wk.rows + b.wv.rows; }
         std::size_t memorySize() const { return g.heads * g.valueDim * g.keyDim; }
         /// Floats of the recurrent state of a GDP block: its memory, then its convolution.
@@ -448,7 +456,7 @@ namespace {
         std::uint64_t                                     matrixBytesOnDevice = 0;
         std::unique_ptr<compute::Device>                  device;
         bool                                              devicePrograms = true;
-        std::size_t                                       mixersOnDevice = 0, deviceStateSize = 0;
+        std::size_t                                       mixersOnDevice = 0, feedForwardsOnDevice = 0, deviceStateSize = 0;
         compute::Address                                  deviceScratch = 0;   // of the working memory, after the states
         std::vector<compute::StoreId>                     journalStores;       // reserved at load: the journal of multi-token prediction
         std::unique_ptr<experts::Store>                   store;   // none: the experts are read from the mapped files
@@ -929,7 +937,7 @@ namespace {
                 Block& b = drafter->block;
                 for (Matrix* m : {&drafter->input, &b.wq, &b.wk, &b.wv, &b.wo, &b.indexQuery, &b.indexKey, &b.indexHeadWeights, &b.w1, &b.w2, &b.gate, &b.down, &b.up}) upload(*m, budget);
             }
-            if (devicePrograms) placeMixers(budget);
+            if (devicePrograms) placePrograms(budget);
             // What is left of the budget becomes the expert cache. Unless it holds every expert, it starts empty and
             // fills as the router asks: no waiting at load, and the cache holds what this conversation uses.
             const std::uint64_t expertBytes = g.expertHidden * g.latent + g.expertHidden * g.latent / 16;
@@ -1255,26 +1263,37 @@ namespace {
 
     /// Gated DeltaProduct: per head, a matrix memory S (value x key). Each token decays S once, writes three
     /// (key, value) pairs with the delta rule, then reads with its query.
-    void NemoChonk::placeMixers(std::uint64_t& budget) {
-        std::vector<Block*> fit;
+    void NemoChonk::placePrograms(std::uint64_t& budget) {
+        std::vector<Block*> mixers, feedForwards;
         std::size_t         states = 0, piece = 0;
+        std::uint64_t       constants = 0;
+        const std::size_t   outDim = g.heads * g.valueDim, partials = (g.dim + 63) / 64;
+        const auto          there  = [](std::initializer_list<const Matrix*> matrices) {
+            return std::all_of(matrices.begin(), matrices.end(), [](const Matrix* m) { return m->onDevice.valid(); });
+        };
+        // The FP8 rounding of the shader goes by whole blocks of 32 values.
+        const auto rounds = [&](const Matrix& m) { return !(m.scaled && quantize) || m.columns % 32 == 0; };
         for (auto& b : blocks) {
-            if (!b.linearAttention || g.keyDim > 256) continue;
-            bool there = true;
-            for (const Matrix* m : {&b.wq, &b.wk, &b.wv, &b.woGate, &b.wDecay, &b.wBeta, &b.wo}) there = there && m->onDevice.valid();
-            if (!there) continue;
-            fit.push_back(&b);
-            states += stateSize(b);
-            const std::size_t outDim = g.heads * g.valueDim;
-            // x, the projections, the two logits and the gated reads of every token; the convolution, the read and the output.
-            piece = std::max(piece, devicePiece * (g.dim + channels(b) + outDim + g.heads * (1 + g.updates) + 2 * outDim + g.dim) + channels(b) + outDim);
+            if (b.linearAttention && g.keyDim <= 256 && there({&b.wq, &b.wk, &b.wv, &b.woGate, &b.wDecay, &b.wBeta, &b.wo})) {
+                mixers.push_back(&b);
+                states += stateSize(b);
+                constants += channels(b) * 8 + g.heads * (g.valueDim * 2 + 8);
+                // x, the projections, the two logits and the gated reads of every token; the convolution and the read.
+                piece = std::max(piece, devicePiece * (g.dim + channels(b) + outDim + g.heads * (1 + g.updates) + 2 * outDim + g.dim) + channels(b) + outDim);
+            }
+            if (b.feedForward != 0 && there({&b.w1, &b.w2}) && rounds(b.w1) && rounds(b.w2)) {
+                feedForwards.push_back(&b);
+                constants += g.dim * 2;
+                // As many rows as feedForwardSublayerOnDevice takes.
+                piece = std::max(piece, devicePiece * ((streams + 6) * g.dim + 2 * b.w1.rows) + partials);
+            }
         }
-        if (fit.empty()) return;
+        if (mixers.empty() && feedForwards.empty()) return;
         const std::size_t   kept  = drafter ? draftDepth : 0;   // journal stores of multi-token prediction
-        const std::uint64_t bytes = (states * (1 + kept) + piece) * sizeof(float) + std::uint64_t{fit.size()} * (channels(*fit.front()) * 8 + g.heads * (g.valueDim * 2 + 8));
+        const std::uint64_t bytes = (states * (1 + kept) + piece) * sizeof(float) + constants;
         if (bytes > budget) return;
         try {
-            for (Block* b : fit) {
+            for (Block* b : mixers) {
                 std::vector<std::uint16_t> filters(channels(*b) * g.convWidth);
                 std::copy_n(b->convQ, b->wq.rows * g.convWidth, filters.data());
                 std::copy_n(b->convK, b->wk.rows * g.convWidth, filters.data() + b->wq.rows * g.convWidth);
@@ -1282,26 +1301,72 @@ namespace {
                 std::vector<float> parameters(b->aLog);
                 parameters.insert(parameters.end(), b->dtBias.begin(), b->dtBias.end());
                 b->convFilters     = device->addData(filters.data(), filters.size() * 2);
-                b->gains           = device->addData(b->outputNorm, g.heads * g.valueDim * 2);
+                b->gains           = device->addData(b->outputNorm, outDim * 2);
                 b->decayParameters = device->addData(parameters.data(), parameters.size() * 4);
             }
+            for (Block* b : feedForwards) b->ffnGain = device->addData(b->ffnNorm, g.dim * 2);
             device->reserveWorkingMemory(states + piece);
-            for (std::size_t i = 0; i < kept; ++i) journalStores.push_back(device->addStore(states));
+            for (std::size_t i = 0; i < kept && states > 0; ++i) journalStores.push_back(device->addStore(states));
         }
         catch (const std::exception&) {
-            budget = 0;   // the device is full: the mixers stay on the host, and the experts too
+            budget = 0;   // the device is full: these steps stay on the host, and the experts too
             return;
         }
         compute::Address at = 0;
-        for (Block* b : fit) {
+        for (Block* b : mixers) {
             b->onDevice = true;
             b->stateAt  = at;
             at += static_cast<compute::Address>(stateSize(*b));
         }
-        mixersOnDevice  = fit.size();
-        deviceStateSize = states;
-        deviceScratch   = at;
+        for (Block* b : feedForwards) b->feedForwardOnDevice = true;
+        mixersOnDevice       = mixers.size();
+        feedForwardsOnDevice = feedForwards.size();
+        deviceStateSize      = states;
+        deviceScratch        = at;
         budget -= bytes;
+    }
+
+    void NemoChonk::feedForwardSublayerOnDevice(Block& b, std::size_t count, float* streamsOf, const float* mixed, const float* routed) {
+        const auto u = [](std::size_t v) { return static_cast<std::uint32_t>(v); };
+        const auto dim = u(g.dim), width = u(streams * g.dim), hidden = u(b.w1.rows);
+        for (std::size_t first = 0; first < count; first += devicePiece) {
+            const std::uint32_t n  = u(std::min(devicePiece, count - first));
+            compute::Address    at = deviceScratch;
+            const auto          take = [&](std::uint32_t floats) {
+                const compute::Address here = at;
+                at += floats;
+                return here;
+            };
+            const auto streamsAt = take(n * width), mixedAt = take(n * dim), routedAt = take(n * dim), readAt = take(n * dim), normedAt = take(n * dim), quantAt = take(n * dim),
+                       innerAt = take(n * hidden), quantInnerAt = take(n * hidden), outAt = take(n * dim), partialsAt = take(u((g.dim + 63) / 64));
+
+            compute::Program program;
+            program.upload(streamsOf + first * width, streamsAt, n * width);
+            program.upload(mixed + first * g.dim, mixedAt, n * dim);
+            if (routed != nullptr) program.upload(routed + first * g.dim, routedAt, n * dim);
+            // As linear(): the input rounded for a scaled matrix, the product rounded to BF16.
+            const auto product = [&](const Matrix& m, compute::Address x, compute::Address rounded, compute::Address y) {
+                if (m.scaled && quantize) {
+                    program.fakeQuantFp8(x, rounded, u(m.columns));
+                    x = rounded;
+                }
+                program.matvec(m.onDevice, x, y);
+                program.roundBf16(y, u(m.rows));
+            };
+            for (std::uint32_t t = 0; t < n; ++t) {
+                const compute::Address stream = streamsAt + t * width, normed = normedAt + t * dim, inner = innerAt + t * hidden, out = outAt + t * dim;
+                program.writeStreams(mixedAt + t * dim, b.attention.write, b.attention.retention, stream, dim);
+                program.mixStreams(stream, b.ffn.read, readAt + t * dim, dim);
+                program.rmsNorm(b.ffnGain, readAt + t * dim, normed, partialsAt, dim, g.normEpsilon);
+                product(b.w1, normed, quantAt + t * dim, inner);
+                program.clampedRelu2(inner, hidden, g.clampScale);
+                product(b.w2, inner, quantInnerAt + t * hidden, out);
+                if (routed != nullptr) program.add(routedAt + t * dim, out, dim);
+                program.writeStreams(out, b.ffn.write, b.ffn.retention, stream, dim);
+            }
+            program.download(streamsAt, streamsOf + first * width, n * width);
+            device->run(program);
+        }
     }
 
     void NemoChonk::linearAttentionOnDevice(Block& b, std::size_t count, const float* x, float* out, std::optional<std::size_t> keepFrom, std::size_t chunk) {
@@ -1869,8 +1934,20 @@ namespace {
             }
             {
                 const Timer timer(counters.residualSeconds);
-                write(b.attention, update.data());
-                if (b.feedForward != 0) readNorm(b.ffn.read, b.ffnNorm, normed.data());
+                if (!b.feedForwardOnDevice) {
+                    write(b.attention, update.data());
+                    if (b.feedForward != 0) readNorm(b.ffn.read, b.ffnNorm, normed.data());
+                }
+            }
+            if (b.feedForwardOnDevice) {
+                if (b.feedForward == 2) {
+                    const Timer timer(counters.routedExpertSeconds);
+                    if (!routed) beginExperts(b, shortcut.data(), routed.emplace(), false);
+                    endExperts(b, *routed, extra.data());
+                }
+                const Timer timer(counters.sharedExpertSeconds);
+                feedForwardSublayerOnDevice(b, 1, residual.data(), update.data(), b.feedForward == 2 ? extra.data() : nullptr);
+                continue;
             }
             if (b.feedForward == 1) {
                 const Timer timer(counters.sharedExpertSeconds);
@@ -1959,7 +2036,7 @@ namespace {
                 const Timer timer(counters.sparseAttentionSeconds);
                 sparseAttentionChunk(b, count, inputs.data(), updates.data());
             }
-            for (std::size_t t = 0; t < count; ++t) {
+            for (std::size_t t = 0; t < count && !b.feedForwardOnDevice; ++t) {
                 load(t);
                 const Timer timer(counters.residualSeconds);
                 write(b.attention, updates.data() + t * g.dim);
@@ -1973,6 +2050,11 @@ namespace {
             if (b.feedForward == 2) {
                 const Timer timer(counters.routedExpertSeconds);
                 routedExpertsChunk(b, count, shortcuts.data(), extras.data());
+            }
+            if (b.feedForwardOnDevice) {
+                const Timer timer(counters.sharedExpertSeconds);
+                feedForwardSublayerOnDevice(b, count, state.data(), updates.data(), b.feedForward == 2 ? extras.data() : nullptr);
+                continue;
             }
             {
                 const Timer timer(counters.sharedExpertSeconds);
