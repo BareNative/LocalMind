@@ -16,8 +16,9 @@ par le modèle, donc influencés par tout ce qu'il a lu : un fichier ou une page
 - LocalMind exécute **un petit jeu fixe d'outils écrits en C++**, et aucun autre : `current_date_time`, `list_directory`,
   `read_file`. Aucun n'écrit, ne lance de programme ni n'ouvre de connexion.
 - Les outils de fichiers ne voient **qu'un dossier, donné au lancement** (`--tools-dir`) ; sans lui seule la date est proposée.
-  Un chemin absolu ou contenant `..` est refusé avant tout accès au disque, et le chemin réel (liens résolus) doit rester dans
-  le dossier. Un fichier absent et un chemin qui sort reçoivent la même réponse.
+  Un chemin absolu ou contenant `..` est refusé avant tout accès au disque, et **aucun lien symbolique ni jonction n'est suivi**,
+  même pour savoir ce qu'il désigne (sous Windows, regarder une cible réseau ouvre une connexion). Un fichier absent et un
+  chemin refusé reçoivent la même réponse.
 - Les résultats sont bornés (64 Kio d'un fichier texte UTF-8, 200 noms d'un dossier) ; seuls les fichiers ordinaires sont lus.
 - **Chaque appel est approuvé ou refusé par l'utilisateur**, un par un. Les services gardent l'appel tel que le modèle l'a
   écrit : la page ne fait que le désigner, et une seule fois. Un refus est dit au modèle.
@@ -36,5 +37,6 @@ par le modèle, donc influencés par tout ce qu'il a lu : un fichier ou une page
 
 - Aucune dépendance nouvelle, et un comportement identique sur Linux, Windows et macOS.
 - Ce que le modèle lit dans le dossier entre dans la conversation, secrets compris : le choix du dossier est celui de l'utilisateur.
+- Un lien placé dans le dossier ne sert à rien, même s'il pointe à l'intérieur.
 - Un autre programme local qui remplacerait un fichier par un lien entre la vérification et la lecture pourrait sortir du dossier : il a déjà les droits de l'utilisateur.
 - Sur une machine partagée, l'interface est ouverte aux autres comptes locaux, comme le reste de LocalMind : ne donner `--tools-dir` que si cela convient.

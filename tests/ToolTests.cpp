@@ -76,6 +76,13 @@ const Scenario confinement{"The file tools never leave the shared folder", [] {
             std::error_code ec;
             std::filesystem::create_symlink(box.base / "secret.txt", box.shared / "link.txt", ec);
             if (!ec) expect(!tools.run("read_file", arguments("link.txt")).ok, "a link that points outside is not followed");
+            std::error_code folderError;
+            std::filesystem::create_directory_symlink(box.base, box.shared / "up", folderError);
+            if (!folderError) {
+                expect(!tools.run("read_file", arguments("up/secret.txt")).ok && !tools.run("list_directory", arguments("up")).ok, "a linked folder is not gone through");
+                const auto listing = tools.run("list_directory", "{}").content;
+                expect(listing.find("up\n") != std::string::npos && listing.find("up/") == std::string::npos, "the listing does not look where a link leads");
+            }
         });
     });
 }};

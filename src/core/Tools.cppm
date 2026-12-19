@@ -139,19 +139,24 @@ private:
         return {true, buffer};
     }
 
-    /// The real path of `relative` inside the folder, or nothing. The text is checked before the file system is touched (on
-    /// Windows, merely looking at a path of the network connects to it), then the result of the links is checked again.
+    /// The file or folder `relative` names inside the folder, or nothing. The text is checked before the file system is
+    /// touched (on Windows, merely looking at a path of the network connects to it), then each step without following it: a
+    /// link or a junction, which could lead anywhere, is never gone through.
     std::optional<std::filesystem::path> resolve(const std::string& relative) const {
         if (relative.find('\0') != std::string::npos) return std::nullopt;
         const std::filesystem::path asked(std::u8string(relative.begin(), relative.end()));
         if (asked.has_root_name() || asked.has_root_directory()) return std::nullopt;
         for (const auto& part : asked)
             if (part == "..") return std::nullopt;
-        std::error_code ec;
-        const auto      real = std::filesystem::canonical(asked.empty() ? root : root / asked, ec);
-        if (ec) return std::nullopt;
-        if (std::mismatch(root.begin(), root.end(), real.begin(), real.end()).first != root.end()) return std::nullopt;
-        return real;
+        std::filesystem::path current = root;
+        for (const auto& part : asked) {
+            if (part.empty() || part == ".") continue;
+            current /= part;
+            std::error_code ec;
+            const auto      type = std::filesystem::symlink_status(current, ec).type();
+            if (ec || (type != std::filesystem::file_type::directory && type != std::filesystem::file_type::regular)) return std::nullopt;
+        }
+        return current;
     }
 
     /// One answer for a path that does not exist and one that leads outside: the model learns nothing of what is elsewhere.
@@ -167,7 +172,7 @@ private:
         for (std::filesystem::directory_iterator it(*folder, ec), end; !ec && it != end; it.increment(ec)) {
             std::error_code ignored;
             auto            name = printable(text(it->path().filename()));
-            if (it->is_directory(ignored)) name += '/';
+            if (it->symlink_status(ignored).type() == std::filesystem::file_type::directory) name += '/';   // a link is not followed, even to look at it
             names.insert(std::upper_bound(names.begin(), names.end(), name), std::move(name));
             if (names.size() > maxListEntries) names.pop_back(), more = true;
         }
