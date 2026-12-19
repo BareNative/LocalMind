@@ -55,7 +55,8 @@ The interface is currently in French.
 | OpenAI-compatible HTTP API (streaming, separate reasoning, function calling) | works locally; tested with OpenAI's Python client |
 | Vulkan GPU engine: trunk and head in VRAM, expert cache filled on demand, missing experts computed by the CPU | works on Radeon (RADV); not yet tried on NVIDIA, Intel or Apple |
 | Multi-token prediction (MTP): three drafted tokens judged by the trunk | works; faster on the CPU, slower on the GPU, where it is therefore not loaded ([ADR 0010](docs/adr/0010-charger-le-drafter-la-ou-il-accelere.md)) |
-| Explicit SSD tier (direct reads), persistent usage profile, image input | to do |
+| SSD tier: experts that do not fit in RAM read with direct I/O into a RAM arena ([ADR 0013](docs/adr/0013-lectures-directes-des-experts.md)) | works on Linux; built and tested on Windows and macOS in CI |
+| Persistent usage profile, image input | to do |
 | Older (dense) Mistral models | detected and planned, not yet run |
 
 ## Performance
@@ -125,6 +126,9 @@ see below).
 
 Models are looked up in the Hugging Face cache (`~/.cache/huggingface/hub`) and in LocalMind's folder (`--models <dir>`
 or `LOCALMIND_MODELS`). An `HF_TOKEN` is passed on for gated repositories.
+
+When the routed experts do not all fit in memory, they are read with direct I/O, as the placement plan says;
+`--expert-ram <GiB>` sets the size of that arena for `--run` (0: leave the weight files memory-mapped).
 
 ### Tools
 

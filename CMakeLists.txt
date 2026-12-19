@@ -36,6 +36,8 @@ target_sources(localmind_core
     PUBLIC FILE_SET CXX_MODULES BASE_DIRS src/core FILES
         src/core/Json.cppm
         src/core/Util.cppm
+        src/core/DirectIo.cppm
+        src/core/ExpertStore.cppm
         src/core/Hardware.cppm
         src/core/Hub.cppm
         src/core/Model.cppm
@@ -112,6 +114,7 @@ if(LOCALMIND_BUILD_TESTS)
         tests/TraceTests.cpp
         tests/ToolTests.cpp
         tests/EngineTests.cpp
+        tests/ExpertStoreTests.cpp
         tests/ModelTests.cpp)
     target_link_libraries(localmind_tests PRIVATE localmind_api localmind_core WebFront::Bdd)
     target_compile_definitions(localmind_tests PRIVATE LOCALMIND_TEST_DATA="${CMAKE_CURRENT_SOURCE_DIR}/tests/data")

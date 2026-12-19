@@ -14,6 +14,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <filesystem>
 #include <fstream>
@@ -30,7 +31,9 @@
 #include "Support.hpp"
 #include "TinyModel.hpp"
 
+import lm.compute;
 import lm.engine;
+import lm.hw;
 import lm.tokenizer;
 
 using namespace webfront::bdd;
@@ -275,6 +278,60 @@ const Scenario tinySpeculation{"Greedy generation is the same with and without m
                 const auto limited = ask(*engine, question, tokens);
                 expect(limited.ids.size() == tokens && std::equal(limited.ids.begin(), limited.ids.end(), reference.ids.begin()) && limited.stats.generatedTokens == tokens,
                        "a limit on the length falls where it falls without the drafter");
+            }
+        });
+    });
+}};
+
+const Scenario engineThroughTheArena{"The engine reading experts through the arena computes what the mapped one does", [] {
+    given("a synthetic checkpoint and an arena far smaller than its experts", [&] {
+        then("the generations are the same, token by token and in chunks, and the experts come from direct reads", [&] {
+            const tiny::Checkpoint checkpoint;
+            const auto             info   = checkpoint.info();
+            const auto             mapped = lm::engine::load(info);
+            lm::engine::LoadOptions options;
+            options.expertArenaBytes = 1;   // the smallest the engine takes: the experts of one token and one layer
+            const auto direct        = lm::engine::load(info, options);
+            expect(direct->description()["expertArenaSlots"].asInt() == static_cast<std::int64_t>(checkpoint.s.expertsPerToken), "an arena of the experts of one token");
+
+            const auto prefix = mapped->tokenizer().encode("The library opens at nine and closes at five.");
+            bool       same   = true;
+            for (const auto id : prefix) same = same && *mapped->forward(id, true) == *direct->forward(id, true);
+            expect(same, "the logits of every token are bit for bit those of the mapped file");
+
+            const auto ask = [](lm::engine::Engine& engine, std::size_t chunk) {
+                engine.reset();
+                engine.setPromptChunk(chunk);
+                lm::engine::SamplingOptions sampling;
+                sampling.temperature = 0;
+                sampling.maxTokens   = 12;
+                std::vector<std::int32_t> ids;
+                engine.generate({{"user", "How long may I keep a book?"}}, sampling, [&](const lm::engine::TokenEvent& event) {
+                    ids.push_back(event.id);
+                    return true;
+                });
+                return ids;
+            };
+            expect(ask(*mapped, 1) == ask(*direct, 1), "token by token");
+            expect(ask(*mapped, 7) == ask(*direct, 7), "with a prompt read in chunks, more experts per layer than the arena holds");
+
+            // On an adapter whose memory holds the trunk and only a few experts, the others are read through the arena and uploaded from it.
+            if (!lm::compute::available()) return;
+            const bool softwareGpu = std::getenv("LOCALMIND_TEST_SOFTWARE_GPU") != nullptr;
+            for (const auto& gpu : lm::hw::enumerateVulkan()) {
+                if (gpu.kind == lm::hw::GpuKind::software && !softwareGpu) continue;
+                lm::engine::LoadOptions onGpu;
+                onGpu.gpu                = gpu.vulkanIndex;
+                const auto   all         = lm::engine::load(info, onGpu);
+                const auto   description = all->description();
+                const double expertBytes = static_cast<double>(checkpoint.s.hidden * checkpoint.s.latent) * 17 / 16;
+                const double slots       = description["expertSlots"].asNumber();
+                onGpu.vramBudgetBytes    = static_cast<std::uint64_t>(description["vramBytes"].asNumber() - (slots - 5) * expertBytes);
+                const auto some          = lm::engine::load(info, onGpu);
+                onGpu.expertArenaBytes   = 1;
+                const auto streamed      = lm::engine::load(info, onGpu);
+                expect(ask(*some, 1) == ask(*streamed, 1) && ask(*some, 7) == ask(*streamed, 7), "the generations of the adapter are the same with its experts read through the arena");
+                expect(streamed->stats().expertUploads > 0, "experts were uploaded from the arena");
             }
         });
     });
