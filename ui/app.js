@@ -9,7 +9,7 @@
 
 
 import { $, fr, fr0, css, h } from "/dom.js";
-import { connect, mountPanels, publish } from "/panels.js";
+import { connect, mountPanels, offeredTools, publish } from "/panels.js";
 
 const GiB = 2 ** 30;
 const gio = bytes => `${fr.format(bytes / GiB)} Gio`;
@@ -464,6 +464,7 @@ function renderConversation() {
         h("div", { class: "who" }, m.role === "user" ? "Vous" : "Modèle"),
         m.reasoning ? h("details", { class: "reasoning", open: m.streaming && !m.content }, h("summary", {}, "Raisonnement"), h("div", {}, m.reasoning)) : null,
         h("div", { class: "text" }, m.content || (m.streaming && !m.reasoning ? "…" : "")),
+        m.toolCalls?.length ? h("div", { class: "dim note" }, `Appel : ${m.toolCalls.map(c => c.name).join(", ")}`) : null,
         m.note ? h("div", { class: "dim note" }, m.note) : null)));
     box.scrollTop = box.scrollHeight;
 }
@@ -471,7 +472,11 @@ function renderConversation() {
 function onGeneration(event) {
     publish(event);   // the panels follow every request, whoever made it
     if (!currentAnswer || event.requestId !== currentRequest) return;
-    if (event.type === "token") {
+    if (event.type === "tool_call" && event.complete && event.state !== "failed") {   // kept in the conversation: the next request shows the model the call it made
+        (currentAnswer.toolCalls ??= []).push({ id: event.callId, name: event.name, arguments: event.arguments });
+        renderConversation();
+    }
+    if (event.type === "token" && !event.call) {   // the text of a call is shown by the tools panel, not as part of the answer
         if (event.reasoning) currentAnswer.reasoning += event.text;
         else currentAnswer.content += event.text;
         renderConversation();
@@ -488,16 +493,20 @@ async function send() {
     renderConversation();
     currentRequest = `${pageKey}-chat-${++sequence}`;
     const answer = currentAnswer;
+    const history = conversation.filter(m => m !== answer);
     try {
         const stats = await call("chat", {
             requestId: currentRequest,
-            messages: conversation.filter(m => m !== answer).map(m => ({ role: m.role, content: m.content })),
+            messages: history.map((m, i) => ({ role: m.role, content: m.content,
+                // A call is sent back only with its result: the interface runs no tool yet (see the discussion in #27), an unanswered call would mislead the model.
+                toolCalls: history[i + 1]?.role === "tool" ? m.toolCalls : undefined, toolCallId: m.toolCallId })).filter(m => m.content || m.toolCalls),
+            tools: offeredTools(),
             maxTokens: Number($("max-tokens").value) || 512, temperature: Number($("temperature").value), reasoningEffort: $("effort").value,
         });
         answer.note = `${stats.generatedTokens} tokens · ${fr.format(stats.tokensPerSecond)} tokens/s` + (stats.stopReason === "length" ? " · limite de longueur atteinte" : stats.stopReason === "cancelled" ? " · interrompu" : "");
     } catch (error) { answer.note = `Erreur : ${error.message}`; }
     answer.streaming = false;
-    if (!answer.content && !answer.reasoning) conversation.splice(conversation.indexOf(answer), 1);
+    if (!answer.content && !answer.reasoning && !answer.toolCalls?.length) conversation.splice(conversation.indexOf(answer), 1);
     currentAnswer = null;
     renderConversation();
 }

@@ -18,6 +18,7 @@
 
 import lm.engine;
 import lm.json;
+import lm.openai;
 import lm.tokenizer;
 import lm.trace;
 
@@ -102,6 +103,74 @@ const Scenario phases{"The follow-up of a generation tells its phases and figure
             expect(phases == std::vector<std::string>{"prompt", "reasoning", "tools", "done"}, "reasoning, then tools, then done");
             const auto* last = lastStats(events);
             expect(last && (*last)["toolTokens"].asInt() > 0, "the tokens of the call are counted apart");
+        });
+    });
+}};
+
+const Scenario toolCalls{"The follow-up shows the calls the model makes and their results", [] {
+    const char* path = std::getenv("LOCALMIND_TEST_TEKKEN");
+    if (!path) skip("LOCALMIND_TEST_TEKKEN is not set");
+    given("the scripted model asked about the weather, with a function on offer", [&] {
+        const Json tools = Json::parse(R"([{"type":"function","function":{"name":"get_weather","description":"","parameters":{}}}])");
+        then("a call is announced with its name, then completed with its arguments, and matches what the API assembles", [&] {
+            std::vector<Json> calls;
+            for (const auto& e : follow(path, "What is the weather?", 256, 0.1, tools))
+                if (e["type"].asString() == "tool_call") calls.push_back(e);
+            expect(calls.size() == 2, "two events for one call: its name, then its arguments");
+            expect(!calls[0]["complete"].asBool() && calls[0]["name"].asString() == "get_weather" && calls[0]["arguments"].asString().empty(), "first the name is known");
+            expect(calls[1]["complete"].asBool() && calls[1]["state"].asString() == "requested" && calls[1]["arguments"].asString() == "{\"city\": \"Paris\"}" && calls[1]["callId"].asString() == calls[0]["callId"].asString(), "then the arguments are whole, the call is requested");
+        });
+        then("two assemblers under the same seed name the calls alike, so that a client's results find them", [&] {
+            const auto mock = lm::engine::loadMock(path);
+            lm::engine::SamplingOptions sampling;
+            sampling.tools = tools;
+            lm::openai::Assembler first("chatcmpl-seed"), second("chatcmpl-seed"), other("chatcmpl-other");
+            (void)mock->generate({{"user", "What is the weather?"}}, sampling, [&](const lm::engine::TokenEvent& event) {
+                (void)first.feed(event, mock->tokenizer());
+                (void)second.feed(event, mock->tokenizer());
+                (void)other.feed(event, mock->tokenizer());
+                return true;
+            });
+            expect(first.calls().size() == 1 && first.calls()[0].id == second.calls()[0].id && first.calls()[0].id.size() == 9 && first.calls()[0].id != other.calls()[0].id, "same seed, same id; another request, another id");
+        });
+        then("a generation that throws in the middle of a call leaves it failed", [&] {
+            const auto                  mock = lm::engine::loadMock(path);
+            lm::trace::Recorder         recorder("req-err", 256, [] { return 0.0; });
+            lm::engine::SamplingOptions sampling;
+            sampling.tools = tools;
+            std::vector<Json> events;
+            std::uint32_t     seen = 0;
+            bool              writing = false;
+            (void)mock->generate({{"user", "What is the weather?"}}, sampling, [&](const lm::engine::TokenEvent& event) {
+                for (auto& e : recorder.feed(event, mock->tokenizer())) events.push_back(std::move(e));
+                writing = writing || recorder.writingCall();
+                return ++seen < 12;   // the generation is interrupted before the arguments are whole
+            });
+            lm::engine::Stats failed;
+            failed.stopReason = "error";
+            for (auto& e : recorder.finish(failed)) events.push_back(std::move(e));
+            bool failedCall = false;
+            for (const auto& e : events) failedCall = failedCall || (e["type"].asString() == "tool_call" && e["complete"].asBool() && e["state"].asString() == "failed");
+            expect(writing && failedCall, "an error while the call is written marks it failed, and the text of the call is told apart from the answer");
+        });
+        then("a generation cut short in the middle of a call makes it failed", [&] {
+            // Control tokens count as tokens: a limit of three stops inside the call (two tokens of reasoning, then the call).
+            for (std::uint32_t limit = 1; limit < 40; ++limit) {
+                const auto events = follow(path, "What is the weather?", limit, 0.1, tools);
+                for (const auto& e : events)
+                    if (e["type"].asString() == "tool_call" && e["complete"].asBool() && e["arguments"].asString() != "{\"city\": \"Paris\"}")
+                        expect(e["state"].asString() == "failed" && !e["error"].asString().empty(), "a call that was cut is marked failed, with the reason");
+            }
+        });
+        then("the results the client sends back are matched with their calls", [&] {
+            const auto events = lm::trace::Recorder::results("req-2", {{"user", "What is the weather?"}, {"assistant", "", {{"abc123xyz", "get_weather", "{}"}}, ""}, {"tool", "sunny", {}, "abc123xyz"}});
+            expect(events.size() == 1 && events[0]["type"].asString() == "tool_result" && events[0]["callId"].asString() == "abc123xyz" && events[0]["content"].asString() == "sunny", "the trailing results are events");
+            expect(lm::trace::Recorder::results("req-3", {{"user", "Hello"}}).empty(), "a request without results has none");
+            std::string long_;   // a character of two bytes across the limit
+            while (long_.size() < 19999) long_ += 'a';
+            long_ += "\xC3\xA9 and more";
+            const auto cut = lm::trace::Recorder::results("req-4", {{"tool", long_, {}, "x"}});
+            expect(cut[0]["truncated"].asBool() && cut[0]["content"].asString().size() == 19999 && Json::parse(cut[0].dump())["content"].asString() == cut[0]["content"].asString(), "a long result is cut between characters, not inside one");
         });
     });
 }};

@@ -48,6 +48,9 @@ ChatRequest parseChatRequest(const Json& body);
 /// totals for the final message. Reasoning (inside [THINK]) is kept apart from the answer, in `reasoning_content`.
 class Assembler {
 public:
+    /// With a seed, the identifiers of the calls follow from it (and from the rank of the call): two assemblers that read the same
+    /// events under the same seed name the calls alike, which is how the panels follow the calls a client of the API receives.
+    explicit Assembler(std::string idSeed = {}) : seed(std::move(idSeed)) {}
 
     /// The deltas (objects for the `delta` field of a chunk) this event produces, none for a control token.
     std::vector<Json> feed(const engine::TokenEvent& event, const Tokenizer& tokenizer);
@@ -65,7 +68,7 @@ public:
 
 private:
     enum class Part { text, name, arguments };
-    std::string           answer, thought;
+    std::string           seed, answer, thought;
     std::vector<ToolCall> toolCalls;   // the calls the model makes: [TOOL_CALLS]name[ARGS]{arguments}, one block per call
     Part                  part = Part::text;
     std::int32_t          callsId = -2, argsId = -2;   // control tokens of the tokeniser, looked up once
@@ -218,9 +221,10 @@ ChatRequest parseChatRequest(const Json& body) {
 
 namespace {
     /// An identifier of nine letters and digits, as Mistral's models name their calls.
-    std::string newCallId() {
+    std::string newCallId(const std::string& seed, std::size_t rank) {
         static constexpr char alphabet[] = "0123456789abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ";
         thread_local std::mt19937_64 random{std::random_device{}()};
+        if (!seed.empty()) random.seed(std::hash<std::string>{}(seed + "/" + std::to_string(rank)));
         std::string id;
         for (int i = 0; i < 9; ++i) id += alphabet[random() % (sizeof alphabet - 1)];
         return id;
@@ -242,7 +246,7 @@ std::vector<Json> Assembler::feed(const engine::TokenEvent& event, const Tokeniz
     }
     if (callsId >= 0 && event.id == callsId) {   // a call begins; the previous one, if it had no arguments, is completed
         for (auto& delta : finish()) deltas.push_back(std::move(delta));
-        toolCalls.push_back({newCallId(), {}, {}});
+        toolCalls.push_back({newCallId(seed, toolCalls.size()), {}, {}});
         part = Part::name;
         return deltas;
     }

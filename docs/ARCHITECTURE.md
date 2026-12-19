@@ -16,7 +16,7 @@ src/core/            le cœur, en modules C++23 (aucun en-tête propre ; les en-
   Tokenizer.cppm       lm.tokenizer  Tekken (BPE + pré-découpage Unicode), format de conversation
   Kernels.cppm         lm.kernels    formats BF16 / FP8 E4M3 / MXFP4 et produits associés (AVX2)
   OpenAi.cppm          lm.openai     protocole OpenAI : requête, réponse, flux de chunks, raisonnement séparé
-  Trace.cppm           lm.trace      suivi d'une génération : phases (prompt, raisonnement, outils, réponse) et chiffres, en événements
+  Trace.cppm           lm.trace      suivi d'une génération : phases, chiffres, appels d'outils, historique des requêtes (événements pour l'interface)
   Engine.cppm          lm.engine     interface du moteur
     EngineNemoChonk.cpp                Mistral 5 : passage avant, cache d'experts
     EngineMock.cpp                     moteur scripté (vrai tokenizer, réponses fixes) pour les tests

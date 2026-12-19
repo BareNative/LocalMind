@@ -235,6 +235,7 @@ namespace {
                 for (const auto& e : list) events(e.dump());
         };
         publish(recorder.begin());
+        publish(trace::Recorder::results(traceId, messages));
         std::string pending;   // bytes of an unfinished UTF-8 character
         engine::Stats stats;
         try {
@@ -258,14 +259,16 @@ namespace {
                     s.liveStats = s.engine->stats();
                 }
                 // The text goes to the panels for every request, the interface's own or a client's of the API.
-                if (!out.text.empty()) publish({Json::object().set("type", "token").set("requestId", traceId).set("text", out.text).set("reasoning", out.reasoning)});
+                if (!out.text.empty()) publish({Json::object().set("type", "token").set("requestId", traceId).set("text", out.text).set("reasoning", out.reasoning).set("call", recorder.writingCall())});
                 const bool keepGoing = sink(out, s.engine->tokenizer());
                 return keepGoing && !s.stopGeneration.load();
             });
         }
         catch (...) {
-            const auto closing = recorder.finish(engine::Stats{});
-            remember(s, recorder, engine::Stats{});
+            engine::Stats failed;
+            failed.stopReason  = "error";
+            const auto closing = recorder.finish(failed);
+            remember(s, recorder, failed);
             publish(closing);   // after the record is kept: a panel that refreshes at the end finds it
             const std::scoped_lock lock(s.mutex);
             s.generating = false;
@@ -389,9 +392,23 @@ namespace {
         }
         if (method == "chat") {
             std::vector<ChatMessage> messages;
-            for (const auto& m : arguments["messages"].items()) messages.push_back({m["role"].asString(), m["content"].asString()});
+            for (const auto& m : arguments["messages"].items()) {
+                ChatMessage message{m["role"].asString(), m["content"].asString(), {}, m["toolCallId"].asString()};
+                for (const auto& call : m["toolCalls"].items()) message.toolCalls.push_back({call["id"].asString(), call["name"].asString(), call["arguments"].asString()});
+                messages.push_back(std::move(message));
+            }
             if (messages.empty()) throw std::runtime_error("no message");
             engine::SamplingOptions sampling;
+            // The functions the model may call: checked and normalised by the parser of the HTTP API, so that both offer the same.
+            if (!arguments["tools"].isNull() && !arguments["tools"].items().empty()) {
+                Json probe = Json::object().set("tools", arguments["tools"]).set("messages", Json::array().push(Json::object().set("role", "user").set("content", "x")));
+                try {
+                    sampling.tools = openai::parseChatRequest(probe).sampling.tools;
+                }
+                catch (const openai::Error& e) {
+                    throw std::runtime_error(std::string("tools: ") + e.what());
+                }
+            }
             sampling.maxTokens       = static_cast<std::uint32_t>(arguments["maxTokens"].asInt(512));
             sampling.temperature     = static_cast<float>(arguments["temperature"].asNumber(1.0));
             sampling.seed            = static_cast<std::uint64_t>(arguments["seed"].asInt(0));
@@ -562,7 +579,7 @@ namespace {
         }
         const auto id      = openai::newCompletionId();
         const auto created = openai::now();
-        openai::Assembler assembler;
+        openai::Assembler assembler(id);   // the calls are named as the panels name them: a client's results find their call
         engine::Stats     stats;
         bool              gone = false;
         // The answer starts when the model is about to work, or as soon as the request has to wait for its turn: a client that goes
