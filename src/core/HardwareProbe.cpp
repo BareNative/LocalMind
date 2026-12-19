@@ -45,6 +45,7 @@ module;
 #include <pciprop.h>
 #include <psapi.h>
 #include <winioctl.h>
+#include <winternl.h>
 #elif defined(__APPLE__)
 #include <mach/mach.h>
 #include <sys/mount.h>
@@ -764,6 +765,15 @@ struct Sampler::State {
     std::map<std::string, DiskTimes> diskTimes;
     std::vector<std::optional<fs::path>> gpuHwmon;
     std::optional<fs::path>              cpuTemperature;
+#elif defined(_WIN32)
+    struct CpuTimes {
+        std::uint64_t idle = 0, total = 0;
+    };
+    std::vector<CpuTimes> cpuTimes;   // [0] is the whole machine, then one per logical processor
+    struct DiskTimes {
+        std::uint64_t read = 0, written = 0, idle = 0, query = 0;   // bytes, and times in the unit of QueryTime
+    };
+    std::map<std::string, DiskTimes> diskTimes;
 #endif
     double        nvidiaLastQuery = 0;
     std::vector<GpuSample> nvidiaCache;
@@ -829,7 +839,7 @@ namespace {
 Sample Sampler::sample() {
     Sample       out;
     const double now     = util::seconds();
-    [[maybe_unused]] const double elapsed = state->lastTime > 0 ? now - state->lastTime : 0;   // only the Linux disk counters use it
+    [[maybe_unused]] const double elapsed = state->lastTime > 0 ? now - state->lastTime : 0;   // the disk counters use it
     out.timestamp        = now;
 
 #if defined(__linux__)
@@ -900,24 +910,54 @@ Sample Sampler::sample() {
     if (GlobalMemoryStatusEx(&status)) {
         out.memoryAvailableBytes = status.ullAvailPhys;
         out.memoryUsedBytes      = status.ullTotalPhys - status.ullAvailPhys;
-        out.cpuPercent           = 0;
     }
-    static ULARGE_INTEGER lastIdle{}, lastKernel{}, lastUser{};
-    FILETIME              idleTime, kernelTime, userTime;
-    if (GetSystemTimes(&idleTime, &kernelTime, &userTime)) {
-        const auto toInt = [](FILETIME f) {
-            ULARGE_INTEGER u;
-            u.LowPart  = f.dwLowDateTime;
-            u.HighPart = f.dwHighDateTime;
-            return u;
+    PERFORMANCE_INFORMATION performance{};
+    if (GetPerformanceInfo(&performance, sizeof performance)) out.memoryCachedBytes = std::uint64_t{performance.SystemCache} * performance.PageSize;
+    {   // CPU load: the whole machine, then each processor of the group this thread runs in (up to 64)
+        const auto load = [&](std::size_t index, std::uint64_t idle, std::uint64_t total) {   // kernel time includes idle time
+            if (state->cpuTimes.size() <= index) state->cpuTimes.resize(index + 1);
+            auto&        previous = state->cpuTimes[index];
+            const double dTotal   = static_cast<double>(total - previous.total);
+            const double percent  = previous.total > 0 && dTotal > 0 ? std::clamp(100.0 * (dTotal - static_cast<double>(idle - previous.idle)) / dTotal, 0.0, 100.0) : 0.0;
+            previous              = {idle, total};
+            return percent;
         };
-        const auto idle = toInt(idleTime), kernel = toInt(kernelTime), user = toInt(userTime);
-        const auto total = (kernel.QuadPart - lastKernel.QuadPart) + (user.QuadPart - lastUser.QuadPart);
-        if (lastKernel.QuadPart != 0 && total > 0) out.cpuPercent = 100.0 * static_cast<double>(total - (idle.QuadPart - lastIdle.QuadPart)) / static_cast<double>(total);
-        lastIdle = idle, lastKernel = kernel, lastUser = user;
+        const auto toInt = [](FILETIME f) { return (std::uint64_t{f.dwHighDateTime} << 32) | f.dwLowDateTime; };
+        FILETIME   idleTime, kernelTime, userTime;
+        if (GetSystemTimes(&idleTime, &kernelTime, &userTime)) out.cpuPercent = load(0, toInt(idleTime), toInt(kernelTime) + toInt(userTime));
+        std::array<SYSTEM_PROCESSOR_PERFORMANCE_INFORMATION, 64> processors{};
+        ULONG                                                    length = 0;
+        if (NtQuerySystemInformation(SystemProcessorPerformanceInformation, processors.data(), sizeof processors, &length) >= 0)
+            for (std::size_t i = 0; i < length / sizeof processors[0]; ++i)
+                out.corePercent.push_back(load(i + 1, static_cast<std::uint64_t>(processors[i].IdleTime.QuadPart),
+                                               static_cast<std::uint64_t>(processors[i].KernelTime.QuadPart + processors[i].UserTime.QuadPart)));
     }
     PROCESS_MEMORY_COUNTERS counters{};
     if (GetProcessMemoryInfo(GetCurrentProcess(), &counters, sizeof counters)) out.processResidentBytes = counters.WorkingSetSize;
+    std::set<std::string> drives;   // several volumes may share a drive
+    for (const auto& disk : state->inventory.disks)
+        if (disk.device.starts_with("PhysicalDrive")) drives.insert(disk.device);
+    for (const auto& name : drives) {   // no access right is asked for: the counters need none
+        const HANDLE drive = CreateFileA(("\\\\.\\" + name).c_str(), 0, FILE_SHARE_READ | FILE_SHARE_WRITE, nullptr, OPEN_EXISTING, 0, nullptr);
+        if (drive == INVALID_HANDLE_VALUE) continue;
+        DISK_PERFORMANCE disk{};
+        DWORD            returned = 0;
+        if (DeviceIoControl(drive, IOCTL_DISK_PERFORMANCE, nullptr, 0, &disk, sizeof disk, &returned, nullptr)) {
+            const State::DiskTimes now_{static_cast<std::uint64_t>(disk.BytesRead.QuadPart), static_cast<std::uint64_t>(disk.BytesWritten.QuadPart),
+                                        static_cast<std::uint64_t>(disk.IdleTime.QuadPart), static_cast<std::uint64_t>(disk.QueryTime.QuadPart)};
+            auto&      previous = state->diskTimes[name];
+            DiskSample s;
+            s.device = name;
+            if (elapsed > 0 && now_.query > previous.query && previous.query > 0) {
+                s.readBytesPerSecond  = static_cast<double>(now_.read - previous.read) / elapsed;
+                s.writeBytesPerSecond = static_cast<double>(now_.written - previous.written) / elapsed;
+                s.busyPercent         = std::clamp(100.0 * (1.0 - static_cast<double>(now_.idle - previous.idle) / static_cast<double>(now_.query - previous.query)), 0.0, 100.0);
+            }
+            previous = now_;
+            out.disks.push_back(s);
+        }
+        CloseHandle(drive);
+    }
 #elif defined(__APPLE__)
     vm_statistics64_data_t vm{};
     mach_msg_type_number_t count = HOST_VM_INFO64_COUNT;
