@@ -151,6 +151,10 @@ jobs:
           VK_DRIVER_FILES=/usr/share/vulkan/icd.d/lvp_icd.json LOCALMIND_TEST_SOFTWARE_GPU=1 build/localmind_tests --exact "The integer experts give the same outputs token by token, in chunks and through the arena" | tee lavapipe-integer.log
           grep -q "^integer experts on llvmpipe" lavapipe-integer.log
           VK_DRIVER_FILES=/usr/share/vulkan/icd.d/lvp_icd.json LOCALMIND_TEST_SOFTWARE_GPU=1 build/localmind_tests --exact "The engine reading experts through the arena computes what the mapped one does"
+          for scenario in "A GDP mixer in one GPU program computes what the CPU computes" "The steps of a GPU program see what the steps before them wrote"; do
+            VK_DRIVER_FILES=/usr/share/vulkan/icd.d/lvp_icd.json LOCALMIND_TEST_SOFTWARE_GPU=1 build/localmind_tests --exact "$scenario" | tee lavapipe-steps.log
+            grep -q "^GPU steps on llvmpipe" lavapipe-steps.log
+          done
 
       # The OpenAI client holds conversations with the server and a scripted model (the real tokenizer, canned answers): on the
       # local machine without a token, with a token that was given, and beyond the local machine, where the server makes one up.

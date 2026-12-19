@@ -3,15 +3,17 @@
 // Created: 2026-12-18
 //
 // LocalMind — core
-// Role: GPU compute device: weight matrices kept in VRAM and the products the engine runs on them, Vulkan for every vendor.
+// Role: GPU compute device: weight matrices kept in VRAM, the products the engine runs on them and the programs that chain those products with
+// the steps between them without coming back to the host, Vulkan for every vendor.
 // Thread: single (the engine serialises its calls) | Alloc: heap-init (arenas at load)
-// LLM: Implemented by ComputeVulkan.cpp; every product must match the CPU kernels of Kernels.cppm (scenario "Vulkan products against the CPU")
+// LLM: Implemented by ComputeVulkan.cpp; every product and every step of a program must match the CPU kernels of Kernels.cppm (tests/KernelTests.cpp, tests/GpuStepTests.cpp)
 
 module;
 #include <cstdint>
 #include <memory>
 #include <span>
 #include <string>
+#include <vector>
 export module lm.compute;
 
 export namespace lm::compute {
@@ -28,6 +30,74 @@ struct Operation {
     float*       y = nullptr;
 };
 
+/// An offset, in floats, in the working memory of the device.
+using Address = std::uint32_t;
+
+/// A buffer of the device that keeps a copy of a part of the working memory (Program::save and restore).
+struct StoreId {
+    std::uint32_t value = UINT32_MAX;
+    bool          valid() const { return value != UINT32_MAX; }
+};
+
+/// The sizes of a GDP mixer: `heads` memories of valueDim x keyDim, `updates` writes per token.
+struct GdpSizes {
+    std::uint32_t heads = 0, keyDim = 0, valueDim = 0, updates = 0;
+};
+
+/// What the device does in one submission (Device::run): transfers, products and the steps between them, in order. A step
+/// sees what the steps before it wrote; those that share nothing may run at once. A step must not write over what it reads,
+/// apart from the rounding steps, which may work in place (run() refuses it). Addresses are in the working memory
+/// (Device::reserveWorkingMemory). The pointers given to upload() and download() must stay valid until run() returns.
+class Program {
+public:
+    enum class Kind { upload, download, copy, save, restore, matvec, roundBf16, fakeQuantFp8, gdpConvolve, gdpRecur, gdpGate };
+    struct Step {
+        Kind          kind{};
+        MatrixId      matrix{};   // of a product, or the constants of a step
+        StoreId       store{};
+        Address       at[6]{};
+        std::uint32_t count = 0;
+        GdpSizes      gdp{};
+        float         epsilon = 0;
+        const float*  from    = nullptr;
+        float*        to      = nullptr;
+    };
+
+    /// `count` floats of the host into the working memory, and back.
+    void upload(const float* from, Address to, std::uint32_t count) { add({.kind = Kind::upload, .at = {to}, .count = count, .from = from}); }
+    void download(Address from, float* to, std::uint32_t count) { add({.kind = Kind::download, .at = {from}, .count = count, .to = to}); }
+    void copy(Address from, Address to, std::uint32_t count) { add({.kind = Kind::copy, .at = {from, to}, .count = count}); }
+    void save(Address from, StoreId store, std::uint32_t offset, std::uint32_t count) { add({.kind = Kind::save, .store = store, .at = {from, offset}, .count = count}); }
+    void restore(StoreId store, std::uint32_t offset, Address to, std::uint32_t count) { add({.kind = Kind::restore, .store = store, .at = {offset, to}, .count = count}); }
+    /// y = W x, both in the working memory.
+    void matvec(MatrixId matrix, Address x, Address y) { add({.kind = Kind::matvec, .matrix = matrix, .at = {x, y}}); }
+    /// lm::kernels::roundBf16 on each value, in place.
+    void roundBf16(Address at, std::uint32_t count) { add({.kind = Kind::roundBf16, .at = {at}, .count = count}); }
+    /// lm::kernels::fakeQuantFp8 by blocks of 32: `count` is a multiple of 32.
+    void fakeQuantFp8(Address from, Address to, std::uint32_t count) { add({.kind = Kind::fakeQuantFp8, .at = {from, to}, .count = count}); }
+    /// lm::kernels::gdpConvolve: `filter` holds channels x 4 BF16 values (Device::addData).
+    void gdpConvolve(MatrixId filter, Address raw, Address state, Address out, std::uint32_t channels) {
+        add({.kind = Kind::gdpConvolve, .matrix = filter, .at = {raw, state, out}, .count = channels});
+    }
+    /// lm::kernels::gdpRecur on every head: `parameters` holds aLog then dtBias, one float per head; `memory` is
+    /// heads x valueDim x keyDim; keys, values, decay and beta logits and the read are laid out head after head.
+    void gdpRecur(MatrixId parameters, const GdpSizes& sizes, Address memory, Address query, Address keys, Address values, Address decayAndBeta, Address read) {
+        add({.kind = Kind::gdpRecur, .matrix = parameters, .at = {memory, query, keys, values, decayAndBeta, read}, .gdp = sizes});
+    }
+    /// lm::kernels::gdpGate on every head: `gain` holds heads x valueDim BF16 values.
+    void gdpGate(MatrixId gain, const GdpSizes& sizes, float epsilon, Address read, Address gate, Address out) {
+        add({.kind = Kind::gdpGate, .matrix = gain, .at = {read, gate, out}, .gdp = sizes, .epsilon = epsilon});
+    }
+
+    const std::vector<Step>& steps() const { return list; }
+    bool                     empty() const { return list.empty(); }
+    void                     clear() { list.clear(); }
+
+private:
+    void              add(const Step& step) { list.push_back(step); }
+    std::vector<Step> list;
+};
+
 class Device {
 public:
     virtual ~Device() = default;
@@ -40,6 +110,18 @@ public:
     virtual MatrixId addMatrixFp8(const std::uint8_t* codes, const std::uint8_t* exponents, std::size_t rows, std::size_t columns) = 0;
     /// Runs the products in one submission and waits for their results.
     virtual void run(std::span<const Operation> operations) = 0;
+
+    // --- Programs: steps chained in device memory -------------------------------------------------------------------
+
+    /// Copies constants of the steps of a program (filters, gains, parameters) into the device memory, among the matrices.
+    virtual MatrixId addData(const void* data, std::size_t bytes) = 0;
+    /// Allocates the working memory of the programs, `floats` floats; once, before the first run(Program). Its content is
+    /// whatever the programs write, and stays from one to the next.
+    virtual void reserveWorkingMemory(std::size_t floats) = 0;
+    /// Allocates a buffer of `floats` floats that save() and restore() use.
+    virtual StoreId addStore(std::size_t floats) = 0;
+    /// Runs the steps in one submission and waits; the downloads are then in the host.
+    virtual void run(const Program& program) = 0;
 
     // --- Routed experts: a cache of MXFP4 experts in device memory --------------------------------------------------
 

@@ -25,7 +25,7 @@ src/core/            le cœur, en modules C++23 (aucun en-tête propre ; les en-
     EngineNemoChonk.cpp                Mistral 5 : passage avant, cache d'experts
     EngineMock.cpp                     moteur scripté (vrai tokenizer, réponses fixes) pour les tests
   Compute.cppm         lm.compute    périphérique de calcul GPU
-    ComputeVulkan.cpp                  Vulkan : arènes de poids, produits, experts
+    ComputeVulkan.cpp                  Vulkan : arènes de poids, produits, programmes d'étapes enchaînées (ADR 0018), experts
     shaders/*.comp                     noyaux GLSL, compilés en SPIR-V par glslc et embarqués
 src/app/
   Api.hpp / Api.cpp    façade : la seule unité qui importe les modules et que du code à en-têtes peut appeler

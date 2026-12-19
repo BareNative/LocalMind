@@ -1,0 +1,258 @@
+// SPDX-License-Identifier: Apache-2.0 OR CECILL-B
+// Author: Ambroise Leclerc
+// Created: 2026-12-19
+//
+// LocalMind — tests
+// Role: Scenarios of the programs of the GPU device: each step, and their chaining in one submission, against the CPU kernels.
+// Thread: main thread | Alloc: heap
+// LLM: LOCALMIND_TEST_SOFTWARE_GPU=1 runs them on lavapipe and fails when none is found (the CI does); name a new scenario in ci.yml
+
+#include <algorithm>
+#include <bit>
+#include <cmath>
+#include <cstddef>
+#include <cstdint>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <memory>
+#include <random>
+#include <string>
+#include <vector>
+
+#include <webfront/testing/bdd/Core.hpp>
+
+#include "Support.hpp"
+
+import lm.compute;
+import lm.hw;
+import lm.kernels;
+
+using namespace webfront::bdd;
+
+namespace {
+
+/// Runs `check` on every Vulkan adapter, software ones only on request, and says how it went: the scenario is skipped
+/// without an adapter, and fails on request without a software one.
+void onEveryAdapter(void (*check)(lm::compute::Device&)) {
+    const bool softwareGpu    = std::getenv("LOCALMIND_TEST_SOFTWARE_GPU") != nullptr;
+    int        tested         = 0;
+    int        softwareTested = 0;
+    if (lm::compute::available())
+        for (const auto& gpu : lm::hw::enumerateVulkan()) {
+            if (gpu.kind == lm::hw::GpuKind::software && !softwareGpu) continue;
+            const auto device = lm::compute::open(gpu.vulkanIndex);
+            std::printf("GPU steps on %s\n", gpu.name.c_str());
+            check(*device);
+            ++tested;
+            if (gpu.kind == lm::hw::GpuKind::software) ++softwareTested;
+        }
+    if (softwareGpu) expect(softwareTested > 0, "a software rasteriser was tested (LOCALMIND_TEST_SOFTWARE_GPU is set)");
+    else if (tested == 0) skip("no Vulkan adapter other than a software rasteriser");
+}
+
+/// The largest difference, relative to the largest value of the reference; infinite when a value is not finite.
+double difference(const float* reference, const float* other, std::size_t count) {
+    double worst = 0, scale = 0;
+    for (std::size_t i = 0; i < count; ++i) {
+        if (!std::isfinite(reference[i]) || !std::isfinite(other[i])) return INFINITY;
+        worst = std::max(worst, static_cast<double>(std::fabs(reference[i] - other[i])));
+        scale = std::max(scale, static_cast<double>(std::fabs(reference[i])));
+    }
+    return scale > 0 ? worst / scale : worst;
+}
+
+std::vector<float> drawn(std::mt19937& random, std::size_t count, float spread) {
+    std::uniform_real_distribution<float> value(-spread, spread);
+    std::vector<float>                    out(count);
+    for (auto& v : out) v = lm::kernels::roundBf16(value(random));
+    return out;
+}
+std::vector<std::uint16_t> halves(std::mt19937& random, std::size_t count, float spread, float centre = 0) {
+    std::uniform_real_distribution<float> value(centre - spread, centre + spread);
+    std::vector<std::uint16_t>            out(count);
+    for (auto& v : out) v = static_cast<std::uint16_t>(std::bit_cast<std::uint32_t>(value(random)) >> 16);
+    return out;
+}
+
+/// Three tokens of a GDP mixer between its projections and its output projection, in one program, then on the CPU.
+void gdpMixer(lm::compute::Device& device) {
+    using namespace lm::kernels;
+    constexpr std::uint32_t heads = 5, keyDim = 24, valueDim = 40, updates = 3, tokens = 3;
+    constexpr std::uint32_t q = heads * keyDim, k = q * updates, v = heads * valueDim * updates, channels = q + k + v;
+    constexpr std::uint32_t out = heads * valueDim, decays = heads * (1 + updates);
+    std::mt19937 random(31);
+
+    const auto filter = halves(random, std::size_t{channels} * 4, 0.5F);
+    const auto gain   = halves(random, out, 0.2F, 1.0F);
+    std::vector<float> parameters(2 * heads);   // aLog, then dtBias
+    for (std::uint32_t h = 0; h < heads; ++h) {
+        parameters[h]         = -1.5F + 0.2F * static_cast<float>(h);
+        parameters[heads + h] = h % 2 == 0 ? 0.3F : -9.0F;   // one softplus far down, where 1 + exp(x) loses x
+    }
+    // Raw projections, gate and decay logits of each token; one decay logit beyond the linear threshold of softplus.
+    std::vector<float> raw = drawn(random, std::size_t{tokens} * channels, 2.0F), gate = drawn(random, std::size_t{tokens} * out, 3.0F), logits = drawn(random, std::size_t{tokens} * decays, 3.0F);
+    logits[1] = 40.0F;
+
+    // The CPU.
+    std::vector<float> state(std::size_t{channels} * 3, 0.0F), memory(std::size_t{heads} * valueDim * keyDim, 0.0F), conv(channels), read(out), expected(std::size_t{tokens} * out);
+    const GdpShape     shape{keyDim, valueDim, updates};
+    for (std::uint32_t t = 0; t < tokens; ++t) {
+        gdpConvolve(filter.data(), raw.data() + std::size_t{t} * channels, state.data(), conv.data(), channels);
+        const float* tokenLogits = logits.data() + std::size_t{t} * decays;
+        for (std::uint32_t h = 0; h < heads; ++h) {
+            gdpRecur(shape, memory.data() + std::size_t{h} * valueDim * keyDim, conv.data() + q + std::size_t{h} * updates * keyDim, conv.data() + q + k + std::size_t{h} * updates * valueDim,
+                     conv.data() + std::size_t{h} * keyDim, parameters[h], parameters[heads + h], tokenLogits[h], tokenLogits + heads + std::size_t{h} * updates, read.data() + std::size_t{h} * valueDim);
+            gdpGate(read.data() + std::size_t{h} * valueDim, gate.data() + std::size_t{t} * out + std::size_t{h} * valueDim, gain.data() + std::size_t{h} * valueDim, valueDim, 1e-5F,
+                    expected.data() + std::size_t{t} * out + std::size_t{h} * valueDim);
+        }
+    }
+
+    // The device: state and memory stay in its working memory from token to token.
+    const auto filterId = device.addData(filter.data(), filter.size() * 2);
+    const auto gainId   = device.addData(gain.data(), gain.size() * 2);
+    const auto paramId  = device.addData(parameters.data(), parameters.size() * 4);
+    constexpr std::uint32_t stateAt = 0, memoryAt = stateAt + channels * 3, rawAt = memoryAt + heads * valueDim * keyDim, convAt = rawAt + channels, logitAt = convAt + channels,
+                            gateAt = logitAt + decays, readAt = gateAt + out, outAt = readAt + out, end = outAt + out;
+    device.reserveWorkingMemory(end);
+    lm::compute::Program program;
+    const std::vector<float> zeros(std::size_t{rawAt}, 0.0F);
+    program.upload(zeros.data(), stateAt, rawAt);
+    const lm::compute::GdpSizes sizes{heads, keyDim, valueDim, updates};
+    std::vector<float>          got(std::size_t{tokens} * out), finalState(std::size_t{channels} * 3), finalMemory(memory.size());
+    for (std::uint32_t t = 0; t < tokens; ++t) {
+        program.upload(raw.data() + std::size_t{t} * channels, rawAt, channels);
+        program.upload(logits.data() + std::size_t{t} * decays, logitAt, decays);
+        program.upload(gate.data() + std::size_t{t} * out, gateAt, out);
+        program.gdpConvolve(filterId, rawAt, stateAt, convAt, channels);
+        program.gdpRecur(paramId, sizes, memoryAt, convAt, convAt + q, convAt + q + k, logitAt, readAt);
+        program.gdpGate(gainId, sizes, 1e-5F, readAt, gateAt, outAt);
+        program.download(outAt, got.data() + std::size_t{t} * out, out);
+    }
+    program.download(stateAt, finalState.data(), channels * 3);
+    program.download(memoryAt, finalMemory.data(), static_cast<std::uint32_t>(memory.size()));
+    device.run(program);
+
+    const double output = difference(expected.data(), got.data(), expected.size()), kept = difference(memory.data(), finalMemory.data(), memory.size());
+    std::printf("GPU GDP mixer: outputs differ from the CPU's by %.2e, the memory by %.2e\n", output, kept);
+    expect(finalState == state, "the convolution keeps the raw values of the last three tokens");
+    expect(kept < 1e-5, "the recurrent memory is that of the CPU");
+    // A BF16 step is 2^-8 of a value: two roundings that fall on either side of a midpoint differ by that.
+    expect(output < 1e-2, "the outputs of the mixer are those of the CPU");
+}
+
+/// Products, rounding, FP8 quantisation and copies chained in a program, then in a second one that finds what the first left.
+/// Rounding needs no matrix on the device.
+void roundingAlone(lm::compute::Device& device) {
+    std::vector<float> values(64), expected, got(64);
+    for (std::size_t i = 0; i < values.size(); ++i) values[i] = 0.1F * static_cast<float>(i + 1);
+    expected = values;
+    for (auto& v : expected) v = lm::kernels::roundBf16(v);
+    device.reserveWorkingMemory(values.size());
+    lm::compute::Program program;
+    program.upload(values.data(), 0, 64);
+    program.roundBf16(0, 64);
+    program.download(0, got.data(), 64);
+    device.run(program);
+    expect(got == expected, "a program runs on a device that holds no matrix");
+}
+
+void chainedSteps(lm::compute::Device& device) {
+    using namespace lm::kernels;
+    constexpr std::uint32_t rows = 96, columns = 64;
+    std::mt19937 random(5);
+    const auto   weights = halves(random, std::size_t{rows} * columns, 1.0F);
+    auto         x       = drawn(random, columns, 4.0F);
+    x[3]                 = 0.0F;
+
+    std::vector<float> product(rows), rounded(rows);
+    matvecBf16(weights.data(), rows, columns, x.data(), product.data());
+    const auto matrix = device.addMatrix(weights.data(), rows, columns);
+    constexpr std::uint32_t xAt = 0, yAt = 64, quantAt = 160, copyAt = 256, end = 352;
+    device.reserveWorkingMemory(end);
+    const auto store = device.addStore(rows);
+
+    // Values around the ties of BF16 and of E4M3.
+    std::vector<float> ties(rows);
+    for (std::uint32_t i = 0; i < rows; ++i) ties[i] = std::bit_cast<float>(0x3F800000U + i * 0x4000U) * (i % 2 == 0 ? 1.0F : -3.0F);
+    std::vector<float> tiesRounded = ties, tiesQuantised = ties;
+    for (auto& v : tiesRounded) v = roundBf16(v);
+    fakeQuantFp8(tiesQuantised.data(), rows, 32);
+
+    std::vector<float> gotProduct(rows), gotRounded(rows), gotQuantised(rows), restored(rows);
+    lm::compute::Program program;
+    program.upload(x.data(), xAt, columns);
+    program.matvec(matrix, xAt, yAt);
+    program.download(yAt, gotProduct.data(), rows);
+    program.upload(ties.data(), yAt, rows);
+    program.fakeQuantFp8(yAt, quantAt, rows);
+    program.roundBf16(yAt, rows);
+    program.download(yAt, gotRounded.data(), rows);
+    program.download(quantAt, gotQuantised.data(), rows);
+    program.copy(yAt, copyAt, rows);
+    program.save(copyAt, store, 0, rows);
+    device.run(program);
+    expect(difference(product.data(), gotProduct.data(), rows) < 1e-6, "a product in a program is the product of the CPU");
+    expect(gotRounded == tiesRounded, "roundBf16 gives the bits of the CPU, ties included");
+    expect(gotQuantised == tiesQuantised, "fakeQuantFp8 gives the values of the CPU");
+
+    program.clear();
+    const std::vector<float> zeros(rows, 0.0F);
+    program.upload(zeros.data(), copyAt, rows);
+    program.restore(store, 0, copyAt, rows);
+    program.download(copyAt, restored.data(), rows);
+    device.run(program);
+    expect(restored == tiesRounded, "a store keeps a part of the working memory from one program to the next");
+
+    program.clear();
+    program.download(end, restored.data(), 1);
+    bool refused = false;
+    try {
+        device.run(program);
+    }
+    catch (const std::exception&) {
+        refused = true;
+    }
+    expect(refused, "a step that leaves the working memory is refused");
+
+    const auto refuses = [&](const auto& step) {
+        program.clear();
+        step();
+        try {
+            device.run(program);
+        }
+        catch (const std::exception&) {
+            return true;
+        }
+        return false;
+    };
+    expect(refuses([&] { program.matvec(matrix, 0, 32); }), "a product that writes over its input is refused");
+    expect(refuses([&] { program.copy(0, 32, 64); }), "a copy onto a part of its source is refused");
+    expect(refuses([&] { program.fakeQuantFp8(0, 16, 64); }), "an FP8 rounding shifted over its input is refused");
+    expect(refuses([&] { program.gdpConvolve(matrix, 0, 32, 160, 64); }), "a convolution whose state covers its input is refused");
+
+    program.clear();
+    program.upload(x.data(), xAt, columns);
+    program.matvec(matrix, xAt, yAt);
+    program.download(yAt, gotProduct.data(), rows);
+    std::fill(gotProduct.begin(), gotProduct.end(), 0.0F);
+    device.run(program);
+    expect(difference(product.data(), gotProduct.data(), rows) < 1e-6, "a refused program leaves the device able to run the next one");
+}
+
+const Scenario gpuGdpMixer{"A GDP mixer in one GPU program computes what the CPU computes", [] {
+    given("every Vulkan adapter and three tokens of random projections", [&] {
+        then("the convolution, the recurrence and the gate give the values of the CPU kernels, the state staying on the adapter", [&] { onEveryAdapter(gdpMixer); });
+    });
+}};
+
+const Scenario gpuChainedSteps{"The steps of a GPU program see what the steps before them wrote", [] {
+    given("every Vulkan adapter", [&] {
+        then("products, BF16 and FP8 rounding, copies and stores give the bits of the CPU", [&] {
+            onEveryAdapter(roundingAlone);
+            onEveryAdapter(chainedSteps);
+        });
+    });
+}};
+
+}   // namespace
