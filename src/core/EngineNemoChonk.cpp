@@ -235,6 +235,7 @@ namespace {
                 .set("expertArenaSlots", store ? static_cast<std::uint64_t>(store->capacity()) : 0)
                 .set("threads", kernels::threads())
                 .set("integerExperts", integerExperts)
+                .set("integerKernel", integerExperts ? kernels::integerPathName(kernels::integerPath()) : "")
                 .set("drafter", drafter != nullptr);
         }
         const std::vector<std::vector<std::uint32_t>>& expertUsage() const override { return usage; }

@@ -99,6 +99,16 @@ void matmulMxfp4(const std::uint8_t* codes, const std::uint8_t* scales, std::siz
 // MXFP4 weights as int8 (twice their E2M1 value) and int8 activations, both in groups of 32. The float products above
 // stay the reference; every version of these gives the same result, bit for bit.
 
+/// The instructions the integer products can use. The best one the processor has is chosen at run time, whatever the
+/// build was tuned for.
+enum class IntegerPath { scalar, avx2, avx512Vnni, neonDotProduct };
+/// Those this build and this processor can run, the fastest last.
+std::vector<IntegerPath> integerPaths();
+IntegerPath              integerPath();
+/// For tests and measurements; throws std::invalid_argument for a path that integerPaths() does not list.
+void        setIntegerPath(IntegerPath path);
+const char* integerPathName(IntegerPath path);
+
 /// The int8 form of an activation: per 32 values, with m = max(amax, 127e-12), scales[g] = m / 127 and values[i] =
 /// 127 x[i] / m rounded to nearest (ties to even), in [-127, 127]. For BF16 activations, as the experts read, 127 x is
 /// exact and a quotient is either a tie or far from one: a device whose division is not correctly rounded can give the
