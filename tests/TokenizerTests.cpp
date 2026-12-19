@@ -96,7 +96,7 @@ bool compareWithReference(const lm::Tokenizer& tokenizer, const std::string& pat
             const auto reference  = referenceText ? Json::parse(*referenceText) : Json();
             // The ids belong to one tekken.json; another valid vocabulary would fail the comparison for reasons that are not the tokenizer's.
             const bool sameFile = referenceText && tekkenText && sha256(*tekkenText) == reference["tekken_sha256"].asString();
-            if (referenceText && !sameFile) std::printf("tokeniser reference skipped: %s is not the tekken.json it was made from (%s)\n", path, reference["tekken_sha256"].asString().c_str());
+            if (referenceText && !sameFile) std::printf("tokeniser reference skipped: %s is not the tekken.json it was made from (%s)\n", path.c_str(), reference["tekken_sha256"].asString().c_str());
             if (sameFile) {
                 compared = true;
                 const auto idsOf     = [](const Json& list) {
