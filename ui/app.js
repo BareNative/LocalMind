@@ -472,7 +472,7 @@ function renderConversation() {
 function onGeneration(event) {
     publish(event);   // the panels follow every request, whoever made it
     if (!currentAnswer || event.requestId !== currentRequest) return;
-    if (event.type === "tool_call" && event.complete) {   // kept in the conversation: the next request shows the model the call it made
+    if (event.type === "tool_call" && event.complete && event.state !== "failed") {   // kept in the conversation: the next request shows the model the call it made
         (currentAnswer.toolCalls ??= []).push({ id: event.callId, name: event.name, arguments: event.arguments });
         renderConversation();
     }
@@ -493,10 +493,13 @@ async function send() {
     renderConversation();
     currentRequest = `${pageKey}-chat-${++sequence}`;
     const answer = currentAnswer;
+    const history = conversation.filter(m => m !== answer);
     try {
         const stats = await call("chat", {
             requestId: currentRequest,
-            messages: conversation.filter(m => m !== answer).map(m => ({ role: m.role, content: m.content, toolCalls: m.toolCalls })),
+            messages: history.map((m, i) => ({ role: m.role, content: m.content,
+                // A call is sent back only with its result: the interface runs no tool yet (see the discussion in #27), an unanswered call would mislead the model.
+                toolCalls: history[i + 1]?.role === "tool" ? m.toolCalls : undefined, toolCallId: m.toolCallId })).filter(m => m.content || m.toolCalls),
             tools: offeredTools(),
             maxTokens: Number($("max-tokens").value) || 512, temperature: Number($("temperature").value), reasoningEffort: $("effort").value,
         });
