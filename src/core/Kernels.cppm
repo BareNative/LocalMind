@@ -143,6 +143,12 @@ void mixStreams(const float* factors, const float* streams, std::size_t dim, flo
 /// What a sublayer writes back: stream s becomes BF16(update * write[s] + stream s * retention[s]).
 void writeStreams(const float* update, const float* write, const float* retention, std::size_t dim, float* streams);
 
+/// out = BF16((in - mean) / sqrt(variance + epsilon) * gain + bias): the LayerNorms of the indexer, with BF16 gain and bias.
+void layerNorm(const float* in, const std::uint16_t* gain, const std::uint16_t* bias, std::size_t count, float epsilon, float* out);
+/// The sparse attention of one query head over `count` decoded key and value rows of `width` values: scaled dot products,
+/// softmax with its weights rounded to BF16, and the weighted values, rounded to BF16.
+void attendHead(const float* query, const float* keys, const float* values, std::size_t count, std::size_t width, float* out);
+
 /// relu(scale * tanh(x / scale))^2, rounded to BF16: the activation of every feed-forward of Mistral 5.
 void clampedRelu2(float* x, std::size_t count, float scale);
 
@@ -603,6 +609,39 @@ void writeStreams(const float* update, const float* write, const float* retentio
         float* stream = streams + s * dim;
         for (std::size_t i = 0; i < dim; ++i) stream[i] = roundBf16(std::fma(update[i], write[s], stream[i] * retention[s]));
     }
+}
+
+void layerNorm(const float* in, const std::uint16_t* gain, const std::uint16_t* bias, std::size_t count, float epsilon, float* out) {
+    double mean = 0, variance = 0;
+    for (std::size_t i = 0; i < count; ++i) mean += in[i];
+    mean /= static_cast<double>(count);
+    for (std::size_t i = 0; i < count; ++i) variance += (in[i] - mean) * (in[i] - mean);
+    const float inverse = 1.0F / std::sqrt(static_cast<float>(variance / static_cast<double>(count)) + epsilon);
+    for (std::size_t i = 0; i < count; ++i) out[i] = roundBf16((in[i] - static_cast<float>(mean)) * inverse * bf16ToFloat(gain[i]) + bf16ToFloat(bias[i]));
+}
+
+void attendHead(const float* query, const float* keys, const float* values, std::size_t count, std::size_t width, float* out) {
+    const float        scale = 1.0F / std::sqrt(static_cast<float>(width));
+    std::vector<float> weight(count);
+    float              maximum = -INFINITY;
+    for (std::size_t n = 0; n < count; ++n) {
+        weight[n] = dot(query, keys + n * width, width) * scale;
+        maximum   = std::max(maximum, weight[n]);
+    }
+    double total = 0;
+    for (auto& w : weight) {
+        w = std::exp(w - maximum);
+        total += w;
+    }
+    std::fill(out, out + width, 0.0F);
+    for (std::size_t n = 0; n < count; ++n) {
+        const float  p = roundBf16(weight[n]);
+        const float* v = values + n * width;
+        if (p != 0.0F)
+            for (std::size_t i = 0; i < width; ++i) out[i] += p * v[i];
+    }
+    const float inverse = static_cast<float>(1.0 / total);
+    for (std::size_t i = 0; i < width; ++i) out[i] = roundBf16(out[i] * inverse);
 }
 
 void clampedRelu2(float* x, std::size_t count, float scale) {

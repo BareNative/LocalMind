@@ -40,6 +40,12 @@ struct StoreId {
 };
 
 /// The sizes of a GDP mixer: `heads` memories of valueDim x keyDim, `updates` writes per token.
+/// Where an FP8 cache keeps a column of rows in the working memory: the codes, a quarter of a word per value, and the scales,
+/// one float per block.
+struct CacheAt {
+    Address codes = 0, scales = 0;
+};
+
 struct GdpSizes {
     std::uint32_t heads = 0, keyDim = 0, valueDim = 0, updates = 0;
 };
@@ -50,12 +56,12 @@ struct GdpSizes {
 /// (Device::reserveWorkingMemory). The pointers given to upload() and download() must stay valid until run() returns.
 class Program {
 public:
-    enum class Kind { upload, download, zero, copy, save, restore, matvec, roundBf16, fakeQuantFp8, gdpConvolve, gdpRecur, gdpGate, mixStreams, writeStreams, rmsNorm, clampedRelu2, add };
+    enum class Kind { upload, download, zero, copy, save, restore, matvec, roundBf16, fakeQuantFp8, gdpConvolve, gdpRecur, gdpGate, mixStreams, writeStreams, rmsNorm, clampedRelu2, add, fp8Rows, layerNorm, indexerScores, topK, sparseAttend };
     struct Step {
         Kind          kind{};
         MatrixId      matrix{};   // of a product, or the constants of a step
         StoreId       store{};
-        Address       at[6]{};
+        Address       at[8]{};
         std::uint32_t count = 0;
         GdpSizes      gdp{};
         float         epsilon = 0;    // or the scale of an activation
@@ -75,8 +81,8 @@ public:
     void matvec(MatrixId matrix, Address x, Address y) { add({.kind = Kind::matvec, .matrix = matrix, .at = {x, y}}); }
     /// lm::kernels::roundBf16 on each value, in place.
     void roundBf16(Address at, std::uint32_t count) { add({.kind = Kind::roundBf16, .at = {at}, .count = count}); }
-    /// lm::kernels::fakeQuantFp8 by blocks of 32: `count` is a multiple of 32.
-    void fakeQuantFp8(Address from, Address to, std::uint32_t count) { add({.kind = Kind::fakeQuantFp8, .at = {from, to}, .count = count}); }
+    /// lm::kernels::fakeQuantFp8 by blocks of `block` values: `count` is a multiple of it.
+    void fakeQuantFp8(Address from, Address to, std::uint32_t count, std::uint32_t block = 32) { add({.kind = Kind::fakeQuantFp8, .at = {from, to, block}, .count = count}); }
     /// lm::kernels::gdpConvolve: `filter` holds channels x 4 BF16 values (Device::addData).
     void gdpConvolve(MatrixId filter, Address raw, Address state, Address out, std::uint32_t channels) {
         add({.kind = Kind::gdpConvolve, .matrix = filter, .at = {raw, state, out}, .count = channels});
@@ -108,6 +114,31 @@ public:
     void clampedRelu2(Address at, std::uint32_t count, float scale) { add({.kind = Kind::clampedRelu2, .at = {at}, .count = count, .epsilon = scale}); }
     /// to[i] += from[i].
     void add(Address from, Address to, std::uint32_t count) { add({.kind = Kind::add, .at = {from, to}, .count = count}); }
+
+    /// lm::kernels::QuantizedRows::push of `blocks` blocks of `block` values (a multiple of 4).
+    void fp8Rows(Address from, const CacheAt& to, std::uint32_t blocks, std::uint32_t block) {
+        add({.kind = Kind::fp8Rows, .at = {from, to.codes, to.scales, block}, .count = blocks});
+    }
+    /// lm::kernels::layerNorm, its sums in floats: `constants` holds `count` BF16 gains then `count` BF16 biases, `partials`
+    /// is room for two floats per 64 values.
+    void layerNorm(MatrixId constants, Address in, Address out, Address partials, std::uint32_t count, float epsilon) {
+        add({.kind = Kind::layerNorm, .matrix = constants, .at = {in, out, partials}, .count = count, .epsilon = epsilon});
+    }
+    /// The scores lm::kernels::indexerSelect gives `positions` cached keys of `width` values, its head weights multiplied by
+    /// `headScale`.
+    void indexerScores(const CacheAt& keys, std::uint32_t positions, Address queries, Address weights, std::uint32_t heads, std::uint32_t width, float headScale, Address out) {
+        add({.kind = Kind::indexerScores, .at = {keys.codes, keys.scales, queries, weights, out, heads, width}, .count = positions, .epsilon = headScale});
+    }
+    /// The indices lm::kernels::indexerSelect keeps of `count` scores, k <= count, in increasing order. `scratch` is room for
+    /// topKScratch(count) floats.
+    void topK(Address scores, std::uint32_t count, std::uint32_t k, Address scratch, Address out) { add({.kind = Kind::topK, .at = {scores, scratch, out, k}, .count = count}); }
+    static std::uint32_t topKScratch(std::uint32_t count) { return 259 + 2 * ((count + 63) / 64); }
+    /// lm::kernels::attendHead for every head over `count` of the `cached` rows: those listed in `selected`, or the first
+    /// ones when `selected` is everyPosition (then `count` is `cached`). `width` is a multiple of 8; `scratch` is room for heads x (count + 1) floats.
+    void sparseAttend(Address queries, const CacheAt& keys, const CacheAt& values, Address selected, std::uint32_t count, std::uint32_t cached, std::uint32_t heads, std::uint32_t width, Address scratch, Address out) {
+        add({.kind = Kind::sparseAttend, .at = {queries, keys.codes, keys.scales, values.codes, values.scales, selected, scratch, out}, .count = count, .gdp = {.heads = heads, .valueDim = width, .updates = cached}});
+    }
+    static constexpr Address everyPosition = 0xFFFFFFFF;
 
     const std::vector<Step>& steps() const { return list; }
     bool                     empty() const { return list.empty(); }

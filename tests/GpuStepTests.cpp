@@ -16,6 +16,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <memory>
+#include <numeric>
 #include <random>
 #include <string>
 #include <vector>
@@ -201,6 +202,140 @@ void feedForwardSublayer(lm::compute::Device& device) {
     expect(out < 1e-2, "the streams written back are those of the CPU");
 }
 
+/// The sparse attention of one token as one program: the cache rows written in FP8, the indexer's LayerNorm, scores and
+/// selection, then the attention, against the CPU kernels. `topK` below the positions runs the selection.
+void sparseAttention(lm::compute::Device& device) {
+    constexpr std::uint32_t positions = 700, width = 64, indexWidth = 32, heads = 3, indexHeads = 2, few = 1000, many = 96;
+    constexpr float         headScale = 0.125F, epsilon = 1e-6F;
+    std::mt19937                          random(11);
+    std::uniform_real_distribution<float> value(-1.0F, 1.0F);
+    const auto                            values = [&](std::size_t count, float scale) {
+        std::vector<float> out(count);
+        for (auto& v : out) v = lm::kernels::roundBf16(value(random) * scale);
+        return out;
+    };
+    const auto halves = [&](std::size_t count, float scale) {
+        std::vector<std::uint16_t> out(count);
+        for (auto& h : out) h = static_cast<std::uint16_t>(std::bit_cast<std::uint32_t>(lm::kernels::roundBf16(value(random) * scale)) >> 16);
+        return out;
+    };
+    auto       keys = values(positions * width, 3.0F), rowValues = values(positions * width, 600.0F);
+    auto       raw     = values(positions * indexWidth, 2.0F);
+    const auto queries = values(heads * width, 1.0F), indexQueries = values(indexHeads * indexWidth, 1.0F);
+    const std::vector<float> weights = {0.7F, 0.4F};
+    std::fill_n(keys.begin(), width / 2, 0.0F);   // a block of zeros has no scale
+    for (std::size_t j = 5; j < positions; j += 5) std::copy_n(raw.begin(), indexWidth, raw.begin() + static_cast<std::ptrdiff_t>(j * indexWidth));   // ties
+    const auto gain = halves(indexWidth, 1.0F), bias = halves(indexWidth, 0.2F);
+    std::vector<std::uint16_t> constants(gain);
+    constants.insert(constants.end(), bias.begin(), bias.end());
+
+    lm::kernels::QuantizedRows keyCache(width, width / 2, true), valueCache(width, width / 2, true), indexCache(indexWidth, indexWidth, true);
+    std::vector<float>         normed(positions * indexWidth);
+    for (std::size_t j = 0; j < positions; ++j) {
+        keyCache.push(keys.data() + j * width);
+        valueCache.push(rowValues.data() + j * width);
+        lm::kernels::layerNorm(raw.data() + j * indexWidth, gain.data(), bias.data(), indexWidth, epsilon, normed.data() + j * indexWidth);
+    }
+    std::vector<float> scaled(weights);
+    for (auto& w : scaled) w *= headScale;
+
+    const auto matrix = device.addData(constants.data(), constants.size() * 2);
+    lm::compute::Address at = 0;
+    const auto           take = [&](std::uint32_t floats) {
+        const auto here = at;
+        at += floats;
+        return here;
+    };
+    const auto keysAt = take(positions * width), valuesAt = take(positions * width), rawAt = take(positions * indexWidth), normedAt = take(positions * indexWidth), partialsAt = take(2),
+               queriesAt = take(heads * width), indexQueriesAt = take(indexHeads * indexWidth), weightsAt = take(indexHeads);
+    const lm::compute::CacheAt keyRows{take(positions * width / 4), take(positions * 2)}, valueRows{take(positions * width / 4), take(positions * 2)},
+        indexRows{take(positions * indexWidth / 4), take(positions)};
+    const auto scoresAt = take(positions), scratchAt = take(lm::compute::Program::topKScratch(positions)), selectedAt = take(positions), attendAt = take(heads * (positions + 1)),
+               outAt = take(heads * width);
+    device.reserveWorkingMemory(at);
+
+    lm::compute::Program program;
+    program.upload(keys.data(), keysAt, positions * width);
+    program.upload(rowValues.data(), valuesAt, positions * width);
+    program.upload(raw.data(), rawAt, positions * indexWidth);
+    program.upload(queries.data(), queriesAt, heads * width);
+    program.upload(indexQueries.data(), indexQueriesAt, indexHeads * indexWidth);
+    program.upload(weights.data(), weightsAt, indexHeads);
+    program.fp8Rows(keysAt, keyRows, positions * 2, width / 2);
+    program.fp8Rows(valuesAt, valueRows, positions * 2, width / 2);
+    for (std::uint32_t j = 0; j < positions; ++j) program.layerNorm(matrix, rawAt + j * indexWidth, normedAt + j * indexWidth, partialsAt, indexWidth, epsilon);
+    program.fp8Rows(normedAt, indexRows, positions, indexWidth);
+    std::vector<float> gotNormed(positions * indexWidth);
+    program.download(normedAt, gotNormed.data(), positions * indexWidth);
+    device.run(program);
+    expect(difference(normed.data(), gotNormed.data(), normed.size()) < 1e-2, "the LayerNorm of the indexer keys is that of the CPU");
+    // The sums in floats leave a value in ten thousand one BF16 step away, which may fall on the other side of an FP8 tie: the
+    // selection is compared on the same cached keys.
+    for (std::size_t j = 0; j < positions; ++j) indexCache.push(gotNormed.data() + j * indexWidth);
+
+    // The indexer's query is rounded by blocks of its own size, not of 32.
+    std::vector<float> rounded(indexQueries), gotRounded(indexQueries.size());
+    lm::kernels::fakeQuantFp8(rounded.data(), rounded.size(), indexWidth / 2);
+    program.clear();
+    program.fakeQuantFp8(indexQueriesAt, normedAt, indexHeads * indexWidth, indexWidth / 2);
+    program.download(normedAt, gotRounded.data(), indexHeads * indexWidth);
+    device.run(program);
+    expect(gotRounded == rounded, "FP8 rounding by blocks of any size is that of the CPU");
+
+    // The scores, and the selection of scores given by the host, each on its own: a driver that gets one wrong is named.
+    std::vector<float> reference(positions), gotScores(positions), gotPicked(many);
+    for (std::size_t j = 0; j < positions; ++j) {
+        std::vector<float> key(indexWidth);
+        indexCache.decode(j, key.data());
+        for (std::size_t h = 0; h < indexHeads; ++h) reference[j] += scaled[h] * std::max(0.0F, lm::kernels::dot(indexQueries.data() + h * indexWidth, key.data(), indexWidth));
+    }
+    std::vector<std::uint32_t> highest(positions);
+    std::iota(highest.begin(), highest.end(), 0U);
+    std::stable_sort(highest.begin(), highest.end(), [&](std::uint32_t l, std::uint32_t r) { return reference[l] > reference[r]; });
+    highest.resize(many);
+    std::sort(highest.begin(), highest.end());
+    program.clear();
+    program.upload(reference.data(), scoresAt, positions);
+    program.topK(scoresAt, positions, many, scratchAt, selectedAt);
+    program.download(selectedAt, gotPicked.data(), many);
+    program.indexerScores(indexRows, positions, indexQueriesAt, weightsAt, indexHeads, indexWidth, headScale, scoresAt);
+    program.download(scoresAt, gotScores.data(), positions);
+    device.run(program);
+    std::size_t agreeing = 0;
+    for (std::size_t i = 0; i < many; ++i) agreeing += std::bit_cast<std::uint32_t>(gotPicked[i]) == highest[i];
+    std::printf("selection of given scores: %zu of %u as expected; scores differ from the CPU's by %.2e\n", agreeing, many, difference(reference.data(), gotScores.data(), positions));
+    expect(agreeing == many, "the selection keeps the highest scores, ties to the lowest position");
+    expect(difference(reference.data(), gotScores.data(), positions) < 1e-4, "the scores of the indexer are those of the CPU");
+
+    for (const std::uint32_t topK : {few, many}) {
+        const auto count    = std::min(topK, positions);
+        const auto selected = lm::kernels::indexerSelect(indexQueries.data(), scaled.data(), indexHeads, indexCache, topK);
+        std::vector<float> keyFloats(count * width), valueFloats(count * width), expected(heads * width), got(heads * width), picked(count);
+        keyCache.gather(selected.data(), selected.size(), keyFloats.data());
+        valueCache.gather(selected.data(), selected.size(), valueFloats.data());
+        for (std::size_t h = 0; h < heads; ++h) lm::kernels::attendHead(queries.data() + h * width, keyFloats.data(), valueFloats.data(), count, width, expected.data() + h * width);
+
+        program.clear();
+        const bool all = topK >= positions;
+        if (!all) {
+            program.indexerScores(indexRows, positions, indexQueriesAt, weightsAt, indexHeads, indexWidth, headScale, scoresAt);
+            program.topK(scoresAt, positions, count, scratchAt, selectedAt);
+            program.download(selectedAt, picked.data(), count);
+        }
+        program.sparseAttend(queriesAt, keyRows, valueRows, all ? lm::compute::Program::everyPosition : selectedAt, count, all ? count : positions, heads, width, attendAt, outAt);
+        program.download(outAt, got.data(), heads * width);
+        device.run(program);
+        if (!all) {
+            std::size_t same = 0;
+            for (std::size_t i = 0; i < count; ++i) same += std::bit_cast<std::uint32_t>(picked[i]) == selected[i];
+            expect(same == count, "the selection is that of the CPU, ties to the lowest position");
+        }
+        const double out = difference(expected.data(), got.data(), expected.size());
+        std::printf("sparse attention over %u of %u positions: differs from the CPU's by %.2e\n", count, positions, out);
+        expect(out < 1e-2, "the attention over the cached rows is that of the CPU");
+    }
+}
+
 /// Rounding needs no matrix on the device.
 void roundingAlone(lm::compute::Device& device) {
     std::vector<float> values(64), expected, got(64);
@@ -294,6 +429,11 @@ void chainedSteps(lm::compute::Device& device) {
     expect(refuses([&] { program.writeStreams(32, factors, factors, 0, 64); }), "a write whose update lies in the streams is refused");
     expect(refuses([&] { program.rmsNorm(matrix, 0, 32, 160, 64, 1e-5F); }), "an RMSNorm shifted over its input is refused");
     expect(refuses([&] { program.add(0, 16, 64); }), "a sum shifted over what it adds is refused");
+    expect(refuses([&] { program.fp8Rows(0, {32, 160}, 2, 32); }), "cache rows written over their source are refused");
+    expect(refuses([&] { program.topK(0, 64, 65, 96, 512); }), "a selection of more scores than there are is refused");
+    expect(refuses([&] { program.layerNorm(matrix, 0, 32, 160, 64, 1e-5F); }), "a LayerNorm shifted over its input is refused");
+    expect(refuses([&] { program.sparseAttend(0, {64, 96}, {128, 160}, 224, 4, 8, 1, 8, 192, 64); }), "an attention that writes over its cached keys is refused");
+    expect(refuses([&] { program.sparseAttend(0, {64, 96}, {128, 160}, 224, 9, 8, 1, 8, 192, 232); }), "an attention over more positions than cached is refused");
 
     program.clear();
     program.upload(x.data(), xAt, columns);
@@ -322,6 +462,12 @@ const Scenario gpuChainedSteps{"The steps of a GPU program see what the steps be
 const Scenario gpuFeedForward{"A feed-forward sublayer in one GPU program computes what the CPU computes", [] {
     given("every Vulkan adapter, random residual streams and weights", [] {
         then("read, RMSNorm, products, activation and write give the streams of the CPU kernels", [&] { onEveryAdapter(feedForwardSublayer); });
+    });
+}};
+
+const Scenario gpuSparseAttention{"A sparse attention in GPU programs computes what the CPU computes", [] {
+    given("every Vulkan adapter and random keys, values and indexer keys", [] {
+        then("the FP8 cache, the selection below the positions and the attention are those of the CPU kernels", [&] { onEveryAdapter(sparseAttention); });
     });
 }};
 
