@@ -138,3 +138,26 @@ footer { text-align: center; padding: 22px; font-size: 12px; }
 #chat-form input[type=number] { width: 84px; }
 #chat-form input[type=range] { width: 110px; accent-color: var(--accent); }
 #engine-model { color: var(--text); font-weight: 600; }
+
+/* --- Panels that follow a request ---------------------------------------------------------------------------------- */
+.panel-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(340px, 1fr)); gap: 14px; align-items: stretch; }
+.panel { display: flex; flex-direction: column; height: min(60vh, 520px); }
+.panel > header { margin-bottom: 10px; gap: 8px; }
+.panel .detach { font-size: 12px; padding: 2px 8px; }
+.panel-body { display: flex; flex-direction: column; gap: 8px; min-height: 0; flex: 1; }
+.panel .figures { display: flex; flex-wrap: wrap; gap: 4px 14px; font-size: 12px; color: var(--dim); }
+.panel .figures b { color: var(--text); font-variant-numeric: tabular-nums; font-weight: 600; }
+.bar.budget .used { background: var(--accent); }
+.bar.budget.warn .used { background: var(--bad); }
+.panel .warning { margin: 0; padding: 6px 10px; border-radius: 8px; border: 1px solid var(--bad); color: var(--bad); font-size: 12px; }
+.panel .warning[hidden] { display: none; }
+/* Only the text of a panel scrolls, never the page. */
+.panel .stream { flex: 1; min-height: 0; margin: 0; overflow: auto; white-space: pre-wrap; overflow-wrap: anywhere; font: 13px/1.5 ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; background: var(--panel2); border: 1px solid var(--line); border-radius: 8px; padding: 10px; }
+.panel .stream:empty::before { content: attr(data-empty); color: var(--dim); font-family: inherit; }
+/* A panel detached into its own window fills it. */
+html.detached body > header.top, html.detached main > section:not(#panels), html.detached main > .section-head, html.detached footer, html.detached #panels .section-head { display: none; }
+html.detached main { padding: 8px; max-width: none; }
+html.detached #panels { margin-top: 0; }
+html.detached .panel { height: calc(100vh - 24px); }
+html.detached .panel .detach { display: none; }
+@media (prefers-reduced-motion: reduce) { .bar i { transition: none; } * { scroll-behavior: auto; } }

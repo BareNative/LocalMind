@@ -33,6 +33,7 @@ import lm.model;
 import lm.openai;
 import lm.plan;
 import lm.tokenizer;
+import lm.trace;
 import lm.util;
 
 namespace lm::api {
@@ -174,7 +175,7 @@ namespace {
     /// Runs one generation on the loaded model, one at a time, and hands `sink` the events with whole characters only
     /// (a token may end in the middle of a UTF-8 character; control tokens arrive with an empty text). `sink` returns
     /// false to stop. Throws when no model is loaded.
-    engine::Stats generate(Services& s, const std::vector<ChatMessage>& messages, const engine::SamplingOptions& request, const std::function<bool(const engine::TokenEvent&, const Tokenizer&)>& sink, const std::string& expectedModel = {}, const std::function<void()>& start = {}) {
+    engine::Stats generate(Services& s, const std::vector<ChatMessage>& messages, const engine::SamplingOptions& request, const std::function<bool(const engine::TokenEvent&, const Tokenizer&)>& sink, const std::string& expectedModel = {}, const std::function<void()>& start = {}, const std::string& traceId = {}) {
         // The stop of the interface and the departure of a client of the API both interrupt a generation, even while it reads its prompt.
         engine::SamplingOptions sampling = request;
         sampling.cancelled               = [&s, outer = request.cancelled] { return s.stopGeneration.load() || s.shuttingDown.load() || (outer && outer()); };
@@ -209,10 +210,23 @@ namespace {
             s.liveTokensPerSecond = 0;
         }
         s.stopGeneration = false;
+        // The phases and figures of the request go to the panels of the interface, whoever asked (the interface or a client of the API).
+        std::function<void(const std::string&)> events;
+        {
+            const std::scoped_lock lock(s.mutex);
+            events = s.generationSink;
+        }
+        trace::Recorder recorder(traceId, sampling.maxTokens);
+        const auto      publish = [&](const std::vector<Json>& list) {
+            if (events && !traceId.empty())
+                for (const auto& e : list) events(e.dump());
+        };
+        publish(recorder.begin());
         std::string pending;   // bytes of an unfinished UTF-8 character
         engine::Stats stats;
         try {
             stats = s.engine->generate(messages, sampling, [&](const engine::TokenEvent& event) {
+                publish(recorder.feed(event, s.engine->tokenizer()));
                 pending += event.text;
                 std::size_t whole = pending.size();
                 for (std::size_t back = 1; back <= 3 && back <= pending.size(); ++back) {
@@ -229,15 +243,19 @@ namespace {
                     const std::scoped_lock lock(s.mutex);
                     s.liveStats = s.engine->stats();
                 }
+                // The text goes to the panels for every request, the interface's own or a client's of the API.
+                if (!out.text.empty()) publish({Json::object().set("type", "token").set("requestId", traceId).set("text", out.text).set("reasoning", out.reasoning)});
                 const bool keepGoing = sink(out, s.engine->tokenizer());
                 return keepGoing && !s.stopGeneration.load();
             });
         }
         catch (...) {
+            publish(recorder.finish(engine::Stats{}));
             const std::scoped_lock lock(s.mutex);
             s.generating = false;
             throw;
         }
+        publish(recorder.finish(stats));
         const std::scoped_lock lock(s.mutex);
         s.generating = false;
         s.liveStats  = stats;
@@ -355,12 +373,11 @@ namespace {
                 const std::scoped_lock lock(s.mutex);
                 sink = s.generationSink;
             }
-            const auto requestId = arguments["requestId"].asString();
+            auto requestId = arguments["requestId"].asString();
+            if (requestId.empty()) requestId = openai::newCompletionId();   // the panels and the history follow a request by its name
             const auto stats     = generate(s, messages, sampling, [&](const engine::TokenEvent& event, const Tokenizer&) {
-                if (!event.text.empty() && sink)
-                    sink(Json::object().set("type", "token").set("requestId", requestId).set("text", event.text).set("reasoning", event.reasoning).dump());
                 return true;
-            });
+            }, {}, {}, requestId);
             Json result = engine::toJson(stats);
             result.set("requestId", requestId);
             if (sink) sink(Json(result).set("type", "done").dump());
@@ -541,7 +558,7 @@ namespace {
                     gone = !write(openai::serverSentEvent(openai::chunk(id, created, model, delta, {})));
                 }
                 return !gone;   // the client left: stop the generation
-            }, model, start);
+            }, model, start, id);
         }
         catch (const std::exception& e) {
             if (!started) throw;   // nothing has left yet: the error has its status
