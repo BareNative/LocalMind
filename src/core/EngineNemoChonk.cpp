@@ -3,7 +3,7 @@
 // Created: 2026-12-18
 //
 // LocalMind — core
-// Role: Mistral 5 (NemoChonk) engine: the reference forward pass on the CPU, with the GPU products and the expert cache.
+// Role: Mistral 5 (NemoChonk) engine: the reference forward pass on the CPU, with the GPU products, the expert cache and the drafter of multi-token prediction.
 // Thread: single (one generation at a time); the kernels use their own worker pool | Alloc: heap-init (state, caches and arenas at load)
 // LLM: The CPU, token-by-token path is the reference (docs/adr/0004): change the arithmetic only with the bit-for-bit scenarios; the model is described in docs/spec
 
@@ -15,6 +15,8 @@
 //     heads over one shared key/value head, restricted to the 2048 positions an indexer scores highest);
 //   - 28 feed-forwards are latent mixtures of experts: the router and the 10 routed experts (of 512, MXFP4) read
 //     the block input - before the mixer - projected to 768 dimensions; a shared expert reads the mixer output;
+//   - a drafter (one sparse attention block with its own experts, one residual stream) proposes the next tokens from the
+//     trunk's last hidden states, for multi-token prediction;
 //   - FP8 (E4M3) is part of the model: the activations entering the matrices that carry scales, the attention
 //     cache and the indexer are rounded to it, as during training.
 module;
@@ -147,7 +149,8 @@ namespace {
     struct Block {
         bool linearAttention = true;
         int  feedForward     = 0;   // 0 none, 1 dense, 2 mixture of experts
-        int  moeIndex        = -1;
+        int  moeIndex        = -1;   // of a mixture of experts of the trunk; -1: none, or the drafter's (kept off the device)
+        bool drafter         = false;
 
         Connection           attention;
         const std::uint16_t* attentionNorm = nullptr;
@@ -184,6 +187,16 @@ namespace {
         bool        biasOnScores = true;
     };
 
+    /// Multi-token prediction (docs/spec, F): one block of the trunk's kind without the wide residual, fed by the embedding of
+    /// the token that follows a position and the trunk's hidden state at it. Its attention cache holds one row per position
+    /// whose following token is known, one fewer than the tokens fed.
+    struct Drafter {
+        const std::uint16_t *embeddingNorm = nullptr, *hiddenNorm = nullptr, *norm = nullptr;
+        Matrix               input;
+        Block                block;
+        std::vector<float>   hidden;   // the trunk's at the last token fed, not in the cache yet
+    };
+
     class NemoChonk final : public Engine {
     public:
         NemoChonk(const model::ModelInfo& info, const LoadOptions& options, const std::function<void(double, const std::string&)>& progress);
@@ -195,6 +208,7 @@ namespace {
         void                      clearState();
         const std::vector<float>* forward(std::int32_t token, bool wantLogits) override;
         std::uint64_t             position() const override { return fed.size(); }
+        std::vector<std::int32_t> draft(std::int32_t next) override;
         void                      setPromptChunk(std::size_t tokens) override { promptChunk = tokens; }
         Stats                     generate(const std::vector<ChatMessage>& messages, const SamplingOptions& options, const std::function<bool(const TokenEvent&)>& onToken) override;
         const Tokenizer&          tokenizer() const override { return *tokens; }
@@ -208,7 +222,8 @@ namespace {
                 .set("matricesOnDevice", matricesOnDevice)
                 .set("expertSlots", static_cast<std::uint64_t>(slotOwner.size()))
                 .set("expertsTotal", static_cast<std::uint64_t>(usage.size() * g.experts))
-                .set("threads", kernels::threads());
+                .set("threads", kernels::threads())
+                .set("drafter", drafter != nullptr);
         }
         const std::vector<std::vector<std::uint32_t>>& expertUsage() const override { return usage; }
 
@@ -220,6 +235,11 @@ namespace {
         Matrix               matrix(const std::string& prefix);
         std::vector<float>   floats(const std::string& name) const;
         Connection           connection(const std::string& prefix) const;
+        void                 loadSparseAttention(Block& b, const std::string& attention, bool fp8Cache);
+        void                 loadExperts(Block& b, const std::string& ffn);
+        void                 loadDrafter(const Json& parameters);
+        /// The sparse attention blocks, whose caches grow with the context: those of the trunk, then the drafter's.
+        std::vector<Block*>  cachedBlocks();
 
         /// Runs products together: those whose matrix is on the device go in one submission, the others on the CPU.
         void products(std::initializer_list<Product> batch);
@@ -234,6 +254,7 @@ namespace {
         void feedForwardChunk(const Matrix& w1, const Matrix& w2, std::size_t count, const float* in, float* out);
         void linearMix(Block& b, const float* mixed, const float* gateLogits, const float* decayLogits, const float* betaLogits, float* gated);
         void linearAttentionChunk(Block& b, std::size_t count, const float* x, float* out);
+        void cacheAttention(Block& b, const float* key, const float* value, const float* indexed);
         void sparseAttend(Block& b, const float* x, const float* query, const float* key, const float* value, const float* indexed, float* attended);
         void sparseAttentionChunk(Block& b, std::size_t count, const float* x, float* out);
         void upload(Matrix& m, std::uint64_t& budget);
@@ -261,6 +282,15 @@ namespace {
         void admit(Block& b, std::size_t layer, const std::vector<std::uint32_t>& order, const std::vector<std::uint32_t>& missing);
         void mixExperts(Block& b, const std::vector<std::uint32_t>& order, const std::vector<float>& weight, const std::vector<float>& outputs, float* out);
         void routedExpertsChunk(Block& b, std::size_t count, const float* in, float* out);
+        /// The hidden state the trunk's head reads, from the residual streams: what the drafter is fed.
+        void readOut(float* out);
+        /// The input of the drafter at a position: what its mixer reads (`normed`) and its residual stream (`stream`).
+        void drafterInput(std::int32_t following, const float* hidden, std::vector<float>& stream, std::vector<float>& normed);
+        /// Writes the drafter's attention cache at a position, without computing what it would propose there.
+        void drafterCommit(std::int32_t following, const float* hidden);
+        /// A full pass of the drafter at a position (its cache included): its hidden state there, which the trunk's head reads.
+        void drafterPass(std::int32_t following, const float* hidden, float* out);
+        std::size_t                draftDepth = 0;
         std::vector<std::uint32_t> allowance;   // replacements each token of the chunk may still make in the expert cache
 
         Geometry                                          g;
@@ -278,6 +308,8 @@ namespace {
         std::vector<model::Tensor>                        tensors;
         std::unique_ptr<Tokenizer>                        tokens;
         std::vector<Block>                                blocks;
+        std::unique_ptr<Drafter>                          drafter;
+        std::vector<float>                                draftLogits;
         const std::uint16_t *                             embedding = nullptr, *finalNorm = nullptr;
         Matrix                                            head;
         float                                             readout[streams]{};
@@ -291,6 +323,7 @@ namespace {
         struct Checkpoint {
             std::size_t        position = 0;   // 0: none
             std::vector<float> recurrent;      // memory then convState of every GDP block
+            std::vector<float> hidden;         // the drafter's pending hidden state
         };
         Checkpoint                              checkpoint;
         std::size_t                             promptChunk = 32;   // tokens of the prompt processed together; 0 or 1: one by one
@@ -299,7 +332,8 @@ namespace {
         struct Snapshot {
             std::vector<std::int32_t>           tokens;
             std::vector<float>                  recurrent;
-            std::vector<kernels::QuantizedRows> caches;   // keys, values, indexer keys of every sparse attention block
+            std::vector<kernels::QuantizedRows> caches;   // keys, values, indexer keys of every block of cachedBlocks()
+            std::vector<float>                  hidden;   // the drafter's pending hidden state
             std::uint64_t                       lastUse = 0;
         };
         std::vector<Snapshot>                   snapshots;
@@ -385,6 +419,83 @@ namespace {
         return c;
     }
 
+    void NemoChonk::loadSparseAttention(Block& b, const std::string& attention, bool fp8Cache) {
+        b.indexQuery         = matrix(attention + ".indexer.wq_b");
+        b.indexKey           = matrix(attention + ".indexer.wk");
+        b.indexHeadWeights   = matrix(attention + ".indexer.weights_proj");
+        b.indexKeyNormGain   = vector16(attention + ".indexer.k_norm.weight", g.indexDim);
+        b.indexKeyNormBias   = vector16(attention + ".indexer.k_norm.bias", g.indexDim);
+        b.indexQueryNormGain = vector16(attention + ".indexer.q_input_norm.weight", g.dim);
+        b.indexQueryNormBias = vector16(attention + ".indexer.q_input_norm.bias", g.dim);
+        if (b.wq.rows != g.queryHeads * g.headDim || b.wk.rows != g.headDim) throw std::runtime_error("unexpected sparse attention shapes in " + attention);
+        // The cache holds FP8 with one scale per half vector for keys and values, one per key for the indexer.
+        b.keys      = kernels::QuantizedRows(g.headDim, g.headDim / 2, fp8Cache);
+        b.values    = kernels::QuantizedRows(g.headDim, g.headDim / 2, fp8Cache);
+        b.indexKeys = kernels::QuantizedRows(g.indexDim, g.indexDim, quantize);
+    }
+
+    void NemoChonk::loadExperts(Block& b, const std::string& ffn) {
+        b.feedForward  = 2;
+        b.w1           = matrix(ffn + ".shared_experts.w1");
+        b.w2           = matrix(ffn + ".shared_experts.w2");
+        b.gate         = matrix(ffn + ".gate");
+        b.down         = matrix(ffn + ".routed_expert_down_proj");
+        b.up           = matrix(ffn + ".routed_expert_up_proj");
+        b.latentNorm   = vector16(ffn + ".routed_expert_norm.weight", g.latent);
+        b.shortcutNorm = vector16(ffn + ".shortcut_moe_pre_norm.weight", g.dim);
+        if (!b.drafter) {   // the drafter has one residual stream: nothing to mix
+            const auto read = floats(ffn + ".shortcut_moe_reader.read_logit");
+            for (std::size_t s = 0; s < streams; ++s) b.shortcutRead[s] = roundBf16(kernels::sigmoid(read[s]));
+        }
+        const auto& bias = tensor(ffn + ".router_biases");
+        if (bias.dtype != model::DType::f32) throw std::runtime_error("router biases are expected in FP32");
+        b.routerBias = reinterpret_cast<const float*>(files[bias.shard]->data + bias.offset);
+        b.experts.resize(g.experts);
+        for (std::size_t e = 0; e < g.experts; ++e) {
+            const auto expert = ffn + ".experts." + std::to_string(e);
+            const auto& w1    = tensor(expert + ".w1.weight");
+            if (w1.dtype != model::DType::u8 || w1.shape.size() != 2 || w1.shape[0] != g.expertHidden || w1.shape[1] * 2 != g.latent)
+                throw std::runtime_error("unexpected MXFP4 expert shape in " + expert);
+            b.experts[e] = {bytes(expert + ".w1.weight"), bytes(expert + ".w1.weight_scale"), bytes(expert + ".w2.weight"), bytes(expert + ".w2.weight_scale")};
+        }
+    }
+
+    void NemoChonk::loadDrafter(const Json& parameters) {
+        const Json& dsa = parameters["mtp"]["dsa"];
+        if (static_cast<std::size_t>(dsa["topk"].asInt(static_cast<std::int64_t>(g.topK))) != g.topK || static_cast<std::size_t>(dsa["n_heads"].asInt(static_cast<std::int64_t>(g.indexHeads))) != g.indexHeads ||
+            static_cast<std::size_t>(dsa["head_dim"].asInt(static_cast<std::int64_t>(g.indexDim))) != g.indexDim)
+            throw std::runtime_error("unsupported drafter indexer geometry");
+        draftDepth       = static_cast<std::size_t>(std::clamp<std::int64_t>(parameters["mtp"]["depth"].asInt(3), 1, 3));
+        auto d           = std::make_unique<Drafter>();
+        d->embeddingNorm = vector16("mtp_norm_e.weight", g.dim);
+        d->hiddenNorm    = vector16("mtp_norm_h.weight", g.dim);
+        d->norm          = vector16("mtp_norm.weight", g.dim);
+        d->input         = matrix("mtp_linear");
+        if (d->input.rows != g.dim || d->input.columns != 2 * g.dim) throw std::runtime_error("unexpected drafter input projection");
+        const std::string layer = "mtp_layers.0", attention = layer + ".attention";
+        Block&            b     = d->block;
+        b.drafter               = true;
+        b.linearAttention       = false;
+        b.attentionNorm         = vector16(layer + ".attention_norm.weight", g.dim);
+        b.ffnNorm               = vector16(layer + ".ffn_norm.weight", g.dim);
+        b.wq                    = matrix(attention + ".wq");
+        b.wk                    = matrix(attention + ".wk");
+        b.wv                    = matrix(attention + ".wv");
+        b.wo                    = matrix(attention + ".wo");
+        // params.json asks for a full-precision attention cache in the drafter (docs/spec, G-12).
+        loadSparseAttention(b, attention, quantize && dsa["fp8_kv_cache"].asBool(true));
+        loadExperts(b, layer);
+        drafter = std::move(d);
+    }
+
+    std::vector<Block*> NemoChonk::cachedBlocks() {
+        std::vector<Block*> cached;
+        for (auto& b : blocks)
+            if (!b.linearAttention) cached.push_back(&b);
+        if (drafter) cached.push_back(&drafter->block);
+        return cached;
+    }
+
     NemoChonk::NemoChonk(const model::ModelInfo& info, const LoadOptions& options, const std::function<void(double, const std::string&)>& progress) {
         if (!info.complete || info.tensors.empty()) throw std::runtime_error("the model is not completely present on this machine");
         quantize = options.trainedQuantization;
@@ -455,20 +566,8 @@ namespace {
                 b.dtBias     = floats(attention + ".decay.dt_bias");
                 if (b.wq.rows != q || b.wk.rows != k || b.wv.rows != v) throw std::runtime_error("unexpected linear attention shapes in " + layer);
             }
-            else {
-                b.indexQuery         = matrix(attention + ".indexer.wq_b");
-                b.indexKey           = matrix(attention + ".indexer.wk");
-                b.indexHeadWeights   = matrix(attention + ".indexer.weights_proj");
-                b.indexKeyNormGain   = vector16(attention + ".indexer.k_norm.weight", g.indexDim);
-                b.indexKeyNormBias   = vector16(attention + ".indexer.k_norm.bias", g.indexDim);
-                b.indexQueryNormGain = vector16(attention + ".indexer.q_input_norm.weight", g.dim);
-                b.indexQueryNormBias = vector16(attention + ".indexer.q_input_norm.bias", g.dim);
-                if (b.wq.rows != g.queryHeads * g.headDim || b.wk.rows != g.headDim) throw std::runtime_error("unexpected sparse attention shapes in " + layer);
-                // The cache holds FP8 with one scale per half vector for keys and values, one per key for the indexer.
-                b.keys      = kernels::QuantizedRows(g.headDim, g.headDim / 2, quantize);
-                b.values    = kernels::QuantizedRows(g.headDim, g.headDim / 2, quantize);
-                b.indexKeys = kernels::QuantizedRows(g.indexDim, g.indexDim, quantize);
-            }
+            else
+                loadSparseAttention(b, attention, quantize);
             if (i + 1 < pattern.size() && (pattern[i + 1] == '-' || pattern[i + 1] == 'E')) {
                 // Megatron naming: a dense feed-forward is a sublayer of its own, a mixture of experts is stored
                 // under the sublayer of its mixer (the index of the E sublayer stays empty).
@@ -481,29 +580,9 @@ namespace {
                     b.w2          = matrix(ffn + ".ffn.ffn.w2");
                 }
                 else {
-                    b.feedForward = 2;
-                    b.moeIndex    = static_cast<int>(usage.size());
+                    b.moeIndex = static_cast<int>(usage.size());
                     usage.emplace_back(g.experts, 0U);
-                    b.w1         = matrix(ffn + ".shared_experts.w1");
-                    b.w2         = matrix(ffn + ".shared_experts.w2");
-                    b.gate       = matrix(ffn + ".gate");
-                    b.down       = matrix(ffn + ".routed_expert_down_proj");
-                    b.up         = matrix(ffn + ".routed_expert_up_proj");
-                    b.latentNorm = vector16(ffn + ".routed_expert_norm.weight", g.latent);
-                    b.shortcutNorm = vector16(ffn + ".shortcut_moe_pre_norm.weight", g.dim);
-                    const auto read = floats(ffn + ".shortcut_moe_reader.read_logit");
-                    for (std::size_t s = 0; s < streams; ++s) b.shortcutRead[s] = roundBf16(kernels::sigmoid(read[s]));
-                    const auto& bias = tensor(ffn + ".router_biases");
-                    if (bias.dtype != model::DType::f32) throw std::runtime_error("router biases are expected in FP32");
-                    b.routerBias = reinterpret_cast<const float*>(files[bias.shard]->data + bias.offset);
-                    b.experts.resize(g.experts);
-                    for (std::size_t e = 0; e < g.experts; ++e) {
-                        const auto expert = ffn + ".experts." + std::to_string(e);
-                        const auto& w1    = tensor(expert + ".w1.weight");
-                        if (w1.dtype != model::DType::u8 || w1.shape.size() != 2 || w1.shape[0] != g.expertHidden || w1.shape[1] * 2 != g.latent)
-                            throw std::runtime_error("unexpected MXFP4 expert shape in " + expert);
-                        b.experts[e] = {bytes(expert + ".w1.weight"), bytes(expert + ".w1.weight_scale"), bytes(expert + ".w2.weight"), bytes(expert + ".w2.weight_scale")};
-                    }
+                    loadExperts(b, ffn);
                 }
                 ++i;
             }
@@ -514,6 +593,7 @@ namespace {
         head      = matrix("output");
         const auto read = floats("wide_residual_readout.read_logit");
         for (std::size_t s = 0; s < streams; ++s) readout[s] = roundBf16(kernels::sigmoid(read[s]));
+        if (options.drafter && has("mtp_linear.weight")) loadDrafter(p);
 
         if (options.gpu >= 0) {
             // The trunk and the head go to the device memory, in the order the layers run; what does not fit the
@@ -576,16 +656,16 @@ namespace {
         checkpoint.position = 0;
         counters            = Stats{};
         for (auto& b : blocks) {
-            if (b.linearAttention) {
-                b.memory.assign(g.heads * g.valueDim * g.keyDim, 0.0F);
-                b.convState.assign((b.wq.rows + b.wk.rows + b.wv.rows) * (g.convWidth - 1), 0.0F);
-            }
-            else {
-                b.keys.clear();
-                b.values.clear();
-                b.indexKeys.clear();
-            }
+            if (!b.linearAttention) continue;
+            b.memory.assign(g.heads * g.valueDim * g.keyDim, 0.0F);
+            b.convState.assign((b.wq.rows + b.wk.rows + b.wv.rows) * (g.convWidth - 1), 0.0F);
         }
+        for (Block* b : cachedBlocks()) {
+            b->keys.clear();
+            b->values.clear();
+            b->indexKeys.clear();
+        }
+        if (drafter) drafter->hidden.assign(g.dim, 0.0F);
     }
 
     void NemoChonk::saveCheckpoint() {
@@ -596,6 +676,7 @@ namespace {
             checkpoint.recurrent.insert(checkpoint.recurrent.end(), b.convState.begin(), b.convState.end());
         }
         checkpoint.position = fed.size();
+        if (drafter) checkpoint.hidden = drafter->hidden;
     }
 
     void NemoChonk::restoreRecurrent(const float* from) {
@@ -610,12 +691,14 @@ namespace {
 
     void NemoChonk::restoreCheckpoint() {
         restoreRecurrent(checkpoint.recurrent.data());
-        for (auto& b : blocks) {
-            if (b.linearAttention) continue;
-            b.keys.truncate(checkpoint.position);
-            b.values.truncate(checkpoint.position);
-            b.indexKeys.truncate(checkpoint.position);
+        for (Block* b : cachedBlocks()) {
+            // The drafter's row of a position needs the token that follows it: the last one is not written yet.
+            const std::size_t rows = b->drafter && checkpoint.position > 0 ? checkpoint.position - 1 : checkpoint.position;
+            b->keys.truncate(rows);
+            b->values.truncate(rows);
+            b->indexKeys.truncate(rows);
         }
+        if (drafter && checkpoint.position > 0) drafter->hidden = checkpoint.hidden;
         fed.resize(checkpoint.position);
     }
 
@@ -636,12 +719,13 @@ namespace {
                 snap.recurrent.insert(snap.recurrent.end(), b.memory.begin(), b.memory.end());
                 snap.recurrent.insert(snap.recurrent.end(), b.convState.begin(), b.convState.end());
             }
-            else {
-                snap.caches.push_back(b.keys);
-                snap.caches.push_back(b.values);
-                snap.caches.push_back(b.indexKeys);
-            }
         }
+        for (const Block* b : cachedBlocks()) {
+            snap.caches.push_back(b->keys);
+            snap.caches.push_back(b->values);
+            snap.caches.push_back(b->indexKeys);
+        }
+        if (drafter) snap.hidden = drafter->hidden;
         snap.lastUse = ++clock;
         snapshots.push_back(std::move(snap));
     }
@@ -658,12 +742,12 @@ namespace {
         if (best != nullptr) {
             restoreRecurrent(best->recurrent.data());
             std::size_t cache = 0;
-            for (auto& b : blocks) {
-                if (b.linearAttention) continue;
-                b.keys      = best->caches[cache++];
-                b.values    = best->caches[cache++];
-                b.indexKeys = best->caches[cache++];
+            for (Block* b : cachedBlocks()) {
+                b->keys      = best->caches[cache++];
+                b->values    = best->caches[cache++];
+                b->indexKeys = best->caches[cache++];
             }
+            if (drafter) drafter->hidden = best->hidden;
             fed                 = best->tokens;
             checkpoint.position = 0;
             midToken            = false;
@@ -893,6 +977,24 @@ namespace {
         linearChunk(b.wo, count, gated.data(), out);
     }
 
+    /// Appends a position to the attention cache: its key and value, and its indexer key.
+    void NemoChonk::cacheAttention(Block& b, const float* key, const float* value, const float* indexed) {
+        // The attention cache is FP8 with one scale per half vector; the current token is read back from it like the others.
+        b.keys.push(key);
+        b.values.push(value);
+
+        // Indexer key of this position: LayerNorm of its projection, stored in FP8 with one scale.
+        double mean = 0, variance = 0;
+        for (std::size_t i = 0; i < g.indexDim; ++i) mean += indexed[i];
+        mean /= static_cast<double>(g.indexDim);
+        for (std::size_t i = 0; i < g.indexDim; ++i) variance += (indexed[i] - mean) * (indexed[i] - mean);
+        const float inverse = 1.0F / std::sqrt(static_cast<float>(variance / static_cast<double>(g.indexDim)) + g.indexEpsilon);
+        std::vector<float> normedKey(g.indexDim);
+        for (std::size_t i = 0; i < g.indexDim; ++i)
+            normedKey[i] = roundBf16((indexed[i] - static_cast<float>(mean)) * inverse * bf16ToFloat(b.indexKeyNormGain[i]) + bf16ToFloat(b.indexKeyNormBias[i]));
+        b.indexKeys.push(normedKey.data());
+    }
+
     /// Sparse multi-query attention without positional encoding: the indexer chooses at most topK past positions;
     /// below topK tokens every position is taken and this is plain causal attention.
     void NemoChonk::sparseAttend(Block& b, const float* x, const float* queryIn, const float* keyIn, const float* valueIn, const float* indexedIn, float* attendedOut) {
@@ -901,22 +1003,7 @@ namespace {
         const float* key = keyIn;
         const float* value = valueIn;
         const float* indexed = indexedIn;
-        // The attention cache is FP8 with one scale per half vector; the current token is read back from it like the others.
-        b.keys.push(key);
-        b.values.push(value);
-
-        // Indexer key of this position: LayerNorm of its projection, stored in FP8 with one scale.
-        {
-            double mean = 0, variance = 0;
-            for (std::size_t i = 0; i < g.indexDim; ++i) mean += indexed[i];
-            mean /= static_cast<double>(g.indexDim);
-            for (std::size_t i = 0; i < g.indexDim; ++i) variance += (indexed[i] - mean) * (indexed[i] - mean);
-            const float inverse = 1.0F / std::sqrt(static_cast<float>(variance / static_cast<double>(g.indexDim)) + g.indexEpsilon);
-            std::vector<float> normedKey(g.indexDim);
-            for (std::size_t i = 0; i < g.indexDim; ++i)
-                normedKey[i] = roundBf16((indexed[i] - static_cast<float>(mean)) * inverse * bf16ToFloat(b.indexKeyNormGain[i]) + bf16ToFloat(b.indexKeyNormBias[i]));
-            b.indexKeys.push(normedKey.data());
-        }
+        cacheAttention(b, key, value, indexed);
 
         const std::size_t          positions = b.keys.rows();
         std::vector<std::uint32_t> selected;
@@ -937,7 +1024,7 @@ namespace {
             for (std::size_t h = 0; h < g.indexHeads; ++h) headWeights[h] = indexed[g.indexDim + h] * headScale;
             selected = kernels::indexerSelect(indexQuery.data(), headWeights.data(), g.indexHeads, b.indexKeys, g.topK);
             // The selection must be topK distinct cached positions, in increasing order.
-            ++counters.indexerRuns;
+            if (!b.drafter) ++counters.indexerRuns;
             if (selected.size() != g.topK || selected.back() >= positions || std::adjacent_find(selected.begin(), selected.end(), std::greater_equal<>{}) != selected.end())
                 ++counters.selectionFaults;
         }
@@ -1122,12 +1209,14 @@ namespace {
     void NemoChonk::mixExperts(Block& b, const std::vector<std::uint32_t>& order, const std::vector<float>& weight, const std::vector<float>& outputs, float* out) {
         std::vector<float> mixed(g.latent, 0.0F);
         for (std::size_t k = 0; k < g.expertsPerToken; ++k) {
-            ++usage[static_cast<std::size_t>(b.moeIndex)][order[k]];
+            if (!b.drafter) ++usage[static_cast<std::size_t>(b.moeIndex)][order[k]];
             for (std::size_t i = 0; i < g.latent; ++i) mixed[i] += weight[k] * outputs[k * g.latent + i];
         }
         for (auto& m : mixed) m = roundBf16(m);
-        counters.expertReads += g.expertsPerToken;
-        counters.expertBytes += g.expertsPerToken * (g.expertHidden * g.latent + g.expertHidden * g.latent / 16);
+        if (!b.drafter) {
+            counters.expertReads += g.expertsPerToken;
+            counters.expertBytes += g.expertsPerToken * (g.expertHidden * g.latent + g.expertHidden * g.latent / 16);
+        }
 
         std::vector<float> normedLatent(g.latent);
         kernels::rmsNorm(mixed.data(), b.latentNorm, g.latent, g.normEpsilon, normedLatent.data());
@@ -1142,14 +1231,21 @@ namespace {
         std::vector<float>         weight, latent;
         route(b, in, order, weight, latent);
         std::vector<float> outputs(g.expertsPerToken * g.latent);
-        const auto         layer = static_cast<std::size_t>(b.moeIndex);
-        cachedExperts(layer, order, latent.data(), outputs, missing, true, [&] {
+        const auto         computeMissing = [&] {
             kernels::parallelFor(missing.size(), 1, [&](std::size_t begin, std::size_t end) {
                 std::vector<float> hidden(g.expertHidden);
                 for (std::size_t m = begin; m < end; ++m) computeExpert(b.experts[order[missing[m]]], latent.data(), hidden.data(), outputs.data() + missing[m] * g.latent);
             });
-        });
-        admit(b, layer, order, missing);
+        };
+        if (b.drafter) {
+            for (std::uint32_t k = 0; k < g.expertsPerToken; ++k) missing.push_back(k);
+            computeMissing();
+        }
+        else {
+            const auto layer = static_cast<std::size_t>(b.moeIndex);
+            cachedExperts(layer, order, latent.data(), outputs, missing, true, computeMissing);
+            admit(b, layer, order, missing);
+        }
         mixExperts(b, order, weight, outputs, out);
     }
 
@@ -1212,6 +1308,9 @@ namespace {
         for (std::size_t s = 0; s < streams; ++s)
             for (std::size_t i = 0; i < g.dim; ++i) residual[s * g.dim + i] = bf16ToFloat(row[i]);
 
+        // The token that follows the previous position is now known: the drafter caches it.
+        if (drafter && !fed.empty()) drafterCommit(token, drafter->hidden.data());
+
         for (auto& b : blocks) {
             {
                 const Timer timer(counters.residualSeconds);
@@ -1249,14 +1348,14 @@ namespace {
                 write(b.ffn, update.data());
             }
         }
+        if (drafter) readOut(drafter->hidden.data());
         fed.push_back(token);
         midToken = false;
         counters.attentionCacheBytes = 0;
-        for (const auto& b : blocks)
-            if (!b.linearAttention) counters.attentionCacheBytes += b.keys.bytes() + b.values.bytes() + b.indexKeys.bytes();
+        for (const Block* b : cachedBlocks()) counters.attentionCacheBytes += b->keys.bytes() + b->values.bytes() + b->indexKeys.bytes();
         if (!wantLogits) return nullptr;
         const Timer timer(counters.headSeconds);
-        readNorm(readout, finalNorm, normed.data());
+        readOut(normed.data());
         products({{&head, normed.data(), logits.data()}});   // the head works in FP32
         return &logits;
     }
@@ -1329,11 +1428,85 @@ namespace {
                 store(t);
             }
         }
+        if (drafter) {
+            for (std::size_t t = 0; t < count; ++t) {
+                if (!fed.empty() || t > 0) drafterCommit(chunk[t], drafter->hidden.data());
+                load(t);
+                readOut(drafter->hidden.data());
+            }
+        }
         fed.insert(fed.end(), chunk.begin(), chunk.end());
         midToken                     = false;
         counters.attentionCacheBytes = 0;
-        for (const auto& b : blocks)
-            if (!b.linearAttention) counters.attentionCacheBytes += b.keys.bytes() + b.values.bytes() + b.indexKeys.bytes();
+        for (const Block* b : cachedBlocks()) counters.attentionCacheBytes += b->keys.bytes() + b->values.bytes() + b->indexKeys.bytes();
+    }
+
+    // --- Drafter ----------------------------------------------------------------------------------------------------
+
+    void NemoChonk::readOut(float* out) {
+        readNorm(readout, finalNorm, out);
+    }
+
+    void NemoChonk::drafterInput(std::int32_t following, const float* hidden, std::vector<float>& stream, std::vector<float>& mixerInput) {
+        const std::uint16_t* row = embedding + static_cast<std::size_t>(following) * g.dim;
+        std::vector<float>   embedded(g.dim), joined(2 * g.dim);
+        for (std::size_t i = 0; i < g.dim; ++i) embedded[i] = bf16ToFloat(row[i]);
+        kernels::rmsNorm(embedded.data(), drafter->embeddingNorm, g.dim, g.normEpsilon, joined.data());   // [embedding | hidden state]
+        kernels::rmsNorm(hidden, drafter->hiddenNorm, g.dim, g.normEpsilon, joined.data() + g.dim);
+        stream.resize(g.dim);
+        mixerInput.resize(g.dim);
+        linear(drafter->input, joined.data(), stream.data());
+        kernels::rmsNorm(stream.data(), drafter->block.attentionNorm, g.dim, g.normEpsilon, mixerInput.data());
+    }
+
+    void NemoChonk::drafterCommit(std::int32_t following, const float* hidden) {
+        std::vector<float> stream, mixerInput;
+        drafterInput(following, hidden, stream, mixerInput);
+        Block&             b = drafter->block;
+        std::vector<float> key(g.headDim), value(g.headDim), indexed(g.indexDim + g.indexHeads), quantizedInput(mixerInput);
+        if (quantize && b.wq.scaled) kernels::fakeQuantFp8(quantizedInput.data(), g.dim, 32);
+        products({{&b.wk, quantizedInput.data(), key.data()}, {&b.wv, quantizedInput.data(), value.data()}, {&b.indexKey, mixerInput.data(), indexed.data()}});
+        for (auto* v : {&key, &value, &indexed})
+            for (auto& e : *v) e = roundBf16(e);
+        cacheAttention(b, key.data(), value.data(), indexed.data());
+    }
+
+    void NemoChonk::drafterPass(std::int32_t following, const float* hidden, float* out) {
+        std::vector<float> stream, mixerInput, attended(g.dim), routedInput(g.dim), routed(g.dim), shared(g.dim);
+        drafterInput(following, hidden, stream, mixerInput);
+        Block& b = drafter->block;
+        sparseAttention(b, mixerInput.data(), attended.data());
+        // The routed experts read the block's input, before the attention was added (docs/spec, F.5).
+        kernels::rmsNorm(stream.data(), b.shortcutNorm, g.dim, g.normEpsilon, routedInput.data());
+        for (std::size_t i = 0; i < g.dim; ++i) stream[i] = roundBf16(stream[i] + attended[i]);
+        kernels::rmsNorm(stream.data(), b.ffnNorm, g.dim, g.normEpsilon, mixerInput.data());
+        routedExperts(b, routedInput.data(), routed.data());
+        feedForward(b.w1, b.w2, mixerInput.data(), shared.data());
+        for (std::size_t i = 0; i < g.dim; ++i) stream[i] += roundBf16(routed[i] + shared[i]);
+        kernels::rmsNorm(stream.data(), drafter->norm, g.dim, g.normEpsilon, out);
+    }
+
+    std::vector<std::int32_t> NemoChonk::draft(std::int32_t next) {
+        if (!drafter || fed.empty()) return {};
+        if (next < 0 || static_cast<std::size_t>(next) >= g.vocabulary) throw std::runtime_error("token id out of range");
+        std::vector<std::int32_t> proposed;
+        std::vector<float>        hidden = drafter->hidden, out(g.dim);
+        Block&                    b      = drafter->block;
+        const std::size_t         rows   = b.keys.rows();
+        std::int32_t              token  = next;
+        draftLogits.resize(g.vocabulary);
+        while (proposed.size() < draftDepth && fed.size() + proposed.size() < g.maxPositions) {
+            drafterPass(token, hidden.data(), out.data());
+            products({{&head, out.data(), draftLogits.data()}});
+            token = static_cast<std::int32_t>(std::max_element(draftLogits.begin(), draftLogits.end()) - draftLogits.begin());
+            proposed.push_back(token);
+            hidden = out;   // the drafter feeds itself at the positions the trunk has not reached
+        }
+        // What it cached rests on proposals: the positions are written again once the trunk has been there.
+        b.keys.truncate(rows);
+        b.values.truncate(rows);
+        b.indexKeys.truncate(rows);
+        return proposed;
     }
 
     /// Feeds the prompt from `from`: in chunks, except the last token (alone, for its logits, after the checkpoint of the turn) and

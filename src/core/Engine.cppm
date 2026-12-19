@@ -32,6 +32,8 @@ struct LoadOptions {
     int           gpu = -1;
     /// Device memory the engine may use; 0: what the adapter reports as free, minus a margin.
     std::uint64_t vramBudgetBytes = 0;
+    /// Load the drafter of multi-token prediction when the checkpoint has one.
+    bool          drafter = false;
 };
 
 struct SamplingOptions {
@@ -94,6 +96,10 @@ public:
     /// is false (the head is then skipped: prompt tokens but the last do not need it).
     virtual const std::vector<float>* forward(std::int32_t token, bool wantLogits) = 0;
     virtual std::uint64_t position() const = 0;   // tokens fed since reset()
+    /// The tokens the drafter proposes after `next`, the token that follows those fed so far (and is not fed yet): the most
+    /// likely one at each of the next positions, as many as the depth of the drafter. Leaves the state as it was. Empty
+    /// without a drafter or before any token was fed.
+    virtual std::vector<std::int32_t> draft(std::int32_t /*next*/) { return {}; }
 
     /// Runs a conversation: tokenises `messages`, feeds the prompt, samples until end of sequence or `maxTokens`.
     /// `onToken` returns false to stop. What the prompt shares with the conversation so far is not fed again
