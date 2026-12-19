@@ -18,6 +18,7 @@
 #include <limits>
 #include <random>
 #include <string>
+#include <utility>
 #include <vector>
 
 #include <webfront/testing/bdd/Core.hpp>
@@ -295,6 +296,37 @@ const Scenario vulkanProducts{"Vulkan products against the CPU", [] {
                         for (std::size_t r = 0; r < rows; ++r) worst = std::max({worst, static_cast<double>(std::fabs(cpu[r] - fromDevice[r])), static_cast<double>(std::fabs(cpu[r] - second[r]))});
                         expect(worst < 2e-3, "GPU BF16 product matches the CPU");
                         std::printf("GPU product on %s: largest difference %.2e\n", device->name().c_str(), worst);
+
+                        // The same weights in FP8: the device gives the bits it gives on the BF16 they round to. 257 rows
+                        // leave a partial workgroup and 96 columns fewer pairs than it has invocations.
+                        for (const auto& [fp8Rows, fp8Columns] : {std::pair<std::size_t, std::size_t>{1000, 3072}, {257, 96}, {3, 64}}) {
+                            const std::size_t          blocks = fp8Columns / 32;
+                            std::vector<std::uint8_t>  codes(fp8Rows * fp8Columns), exponents(fp8Rows * blocks);
+                            std::vector<std::uint16_t> rounded(fp8Rows * fp8Columns);
+                            for (auto& e : exponents) e = static_cast<std::uint8_t>(115 + random() % 10);
+                            for (std::size_t i = 0; i < codes.size(); ++i) {
+                                codes[i] = static_cast<std::uint8_t>(random());
+                                if ((codes[i] & 0x7F) == 0x7F) codes[i] = 0;
+                                const float scale = std::bit_cast<float>(static_cast<std::uint32_t>(exponents[i / fp8Columns * blocks + i % fp8Columns / 32]) << 23);
+                                rounded[i]        = static_cast<std::uint16_t>(std::bit_cast<std::uint32_t>(lm::kernels::decodeE4M3(codes[i]) * scale) >> 16);
+                            }
+                            const auto         half = device->addMatrix(rounded.data(), fp8Rows, fp8Columns);
+                            const auto         byte = device->addMatrixFp8(codes.data(), exponents.data(), fp8Rows, fp8Columns);
+                            std::vector<float> fromHalf(fp8Rows), fromByte(fp8Rows), again(fp8Rows);
+                            // In one submission, the two formats in turn.
+                            const lm::compute::Operation both[] = {{byte, x.data(), fromByte.data()}, {half, x.data(), fromHalf.data()}, {byte, x.data(), again.data()}};
+                            device->run(both);
+                            expect(std::memcmp(fromByte.data(), fromHalf.data(), fp8Rows * sizeof(float)) == 0 && std::memcmp(again.data(), fromHalf.data(), fp8Rows * sizeof(float)) == 0,
+                                   "the FP8 product of the device gives the bits of its BF16 product");
+                            std::vector<float> onCpu(fp8Rows);
+                            lm::kernels::matvecFp8(codes.data(), exponents.data(), fp8Rows, fp8Columns, x.data(), onCpu.data());
+                            float worstFp8 = 0, largest = 0;
+                            for (std::size_t r = 0; r < fp8Rows; ++r) {
+                                worstFp8 = std::max(worstFp8, std::fabs(onCpu[r] - fromByte[r]));
+                                largest  = std::max(largest, std::fabs(onCpu[r]));
+                            }
+                            expect(largest > 0 && worstFp8 / largest < 1e-3F, "GPU FP8 product matches the CPU");
+                        }
 
                         // Experts: two MXFP4 matrices with the activation and its FP8 rounding in between.
                         const std::size_t latent = 768, hidden = 4096;

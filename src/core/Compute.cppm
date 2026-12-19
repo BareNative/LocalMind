@@ -35,6 +35,9 @@ public:
     /// Copies a row-major BF16 matrix to the device memory. `columns` must be a multiple of 8.
     /// Throws std::runtime_error when the device memory is exhausted.
     virtual MatrixId addMatrix(const std::uint16_t* weights, std::size_t rows, std::size_t columns) = 0;
+    /// The same for a matrix held as FP8 (lm::kernels::packFp8): rows x columns codes and rows x columns / 32 scale
+    /// exponents. `columns` must be a multiple of 32. Its products give the bits of those of the same weights in BF16.
+    virtual MatrixId addMatrixFp8(const std::uint8_t* codes, const std::uint8_t* exponents, std::size_t rows, std::size_t columns) = 0;
     /// Runs the products in one submission and waits for their results.
     virtual void run(std::span<const Operation> operations) = 0;
 
