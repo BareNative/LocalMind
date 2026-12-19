@@ -3,13 +3,15 @@
 // Created: 2026-12-18
 //
 // LocalMind — core
-// Role: Mistral "Tekken" tokeniser (tekken.json): a byte-pair encoder over a Unicode-aware pre-split, with the control tokens of the chat format.
+// Role: Mistral "Tekken" tokeniser (tekken.json): a byte-pair encoder over a Unicode-aware pre-split, and the chat formats of versions v3 to v15.
 // Thread: any (read-only after construction) | Alloc: heap
-// LLM: Written from the file format, no dependency; checked token by token against mistral-common (tests/data/tokenizer_reference.json)
+// LLM: Written from the file format, no dependency; every version checked token by token against mistral-common (tests/data/tokenizer_reference*.json)
 
 module;
 #include <algorithm>
 #include <cstdint>
+#include <cstdlib>
+#include <iterator>
 #include <stdexcept>
 #include <string>
 #include <string_view>
@@ -45,11 +47,16 @@ public:
     std::string decode(const std::vector<std::int32_t>& ids, bool withControl = false) const;
     std::string piece(std::int32_t id, bool withControl = false) const;
 
-    /// A conversation in the instruct format of the tokeniser version (v15: model settings before the first user
-    /// message, `[SYSTEM_PROMPT]`, `[INST]`), ready for the model to continue as the assistant.
-    /// `reasoningEffort`: low, high or max; empty for the default of the model.
+    /// A conversation in the instruct format of the tokeniser version, as mistral-common writes it, ready for the model to
+    /// continue as the assistant:
+    ///   v3   the system prompt is written at the head of the last user message; `[TOOL_CALLS]` then a JSON list of calls;
+    ///   v7   `[SYSTEM_PROMPT]` in place; tool results carry their call id before `[TOOL_CONTENT]`;
+    ///   v11  `[TOOL_CALLS]name[CALL_ID]id[ARGS]{arguments}`, one block per call;
+    ///   v13  `[TOOL_CALLS]name[ARGS]{arguments}`, results without ids, the tools before the first user message;
+    ///   v15  v13 with the model settings.
+    /// `reasoningEffort`: low, high or max; empty for the default of the model; only v15 writes it.
     /// `tools`: the functions the model may call, an array of {type: "function", function: {name, description, parameters}}
-    /// (null: none); they are written as the model settings are, before the first user message.
+    /// (null: none); written before the last user message up to v11, before the first one from v13 on.
     std::vector<std::int32_t> encodeChat(const std::vector<ChatMessage>& messages, const std::string& reasoningEffort = {}, const Json& tools = {}) const;
 
     std::int32_t control(std::string_view name) const;   // id of "[INST]", "</s>", ...; -1 when absent
@@ -69,6 +76,8 @@ private:
     std::unordered_map<std::string, std::uint32_t, Hash, std::equal_to<>> ranks;     // bytes -> rank
     std::string                                                          versionName, defaultEffort;
     std::int32_t                                                         bosId = 1, eosId = 2;
+    int                                                                  format = 0;   // 15 for "v15"
+
 
     void encodePiece(std::string_view piece, std::vector<std::int32_t>& out) const;
 };
@@ -267,6 +276,13 @@ Tokenizer::Tokenizer(const std::string& path) {
     defaultEffort       = document["model_settings_builder"]["reasoning_effort"]["default"].asString();
     const auto specialCount = static_cast<std::size_t>(document["config"]["default_num_special_tokens"].asInt(0));
     specials.assign(specialCount, {});
+    format = versionName.size() > 1 && versionName[0] == 'v' ? std::atoi(versionName.c_str() + 1) : 0;
+    // The files of v3 and v7 leave the control tokens out: they are those mistral-common falls back to.
+    if (document["special_tokens"].items().empty()) {
+        static constexpr const char* standard[] = {"<unk>", "<s>", "</s>", "[INST]", "[/INST]", "[AVAILABLE_TOOLS]", "[/AVAILABLE_TOOLS]", "[TOOL_RESULTS]", "[/TOOL_RESULTS]", "[TOOL_CALLS]",
+                                                   "[IMG]", "<pad>", "[IMG_BREAK]", "[IMG_END]", "[PREFIX]", "[MIDDLE]", "[SUFFIX]", "[SYSTEM_PROMPT]", "[/SYSTEM_PROMPT]", "[TOOL_CONTENT]"};
+        for (std::size_t i = 0; i < std::size(standard) && i < specials.size(); ++i) specials[i] = standard[i];
+    }
     for (const auto& s : document["special_tokens"].items()) {
         const auto rank = static_cast<std::size_t>(s["rank"].asInt());
         if (rank >= specials.size()) specials.resize(rank + 1);
@@ -347,7 +363,22 @@ std::string Tokenizer::decode(const std::vector<std::int32_t>& ids, bool withCon
     return out;
 }
 
+namespace tokenizerDetail {
+
+/// What json.dumps() writes of a text that is JSON; the text itself when it is not.
+std::string asPythonJson(const std::string& text) {
+    try {
+        return Json::parse(text).dumpSpaced();
+    }
+    catch (const std::exception&) {
+        return text;
+    }
+}
+
+}   // namespace tokenizerDetail
+
 std::vector<std::int32_t> Tokenizer::encodeChat(const std::vector<ChatMessage>& messages, const std::string& reasoningEffort, const Json& tools) const {
+    if (format < 3) throw std::runtime_error("the chat format of tokeniser version '" + versionName + "' is not supported");
     std::vector<std::int32_t> ids{bosId};
     const auto                append = [&](std::string_view text) {
         const auto encoded = encode(text);
@@ -363,9 +394,10 @@ std::vector<std::int32_t> Tokenizer::encodeChat(const std::vector<ChatMessage>& 
     // The results of parallel calls are written in the order of the calls, whichever order they came back in (as mistral-common
     // does): the format does not carry the id of the call a result answers.
     std::vector<const ChatMessage*> ordered;
+    // From v11 on mistral-common writes the results in the order of the calls; v3 and v7 keep the order they came in.
     for (std::size_t i = 0; i < messages.size(); ++i) {
         ordered.push_back(&messages[i]);
-        if (messages[i].role != "assistant" || messages[i].toolCalls.empty()) continue;
+        if (format < 11 || messages[i].role != "assistant" || messages[i].toolCalls.empty()) continue;
         std::size_t end = i + 1;
         while (end < messages.size() && messages[end].role == "tool") ++end;
         std::vector<const ChatMessage*> results;
@@ -379,19 +411,46 @@ std::vector<std::int32_t> Tokenizer::encodeChat(const std::vector<ChatMessage>& 
         ordered.insert(ordered.end(), results.begin(), results.end());
         i = end - 1;
     }
-    for (const auto* current : ordered) {
-        const auto& message = *current;
+    // Before v7 there is no system prompt token: the system messages, together, head the last user message. Before v15,
+    // consecutive messages of one user or assistant are one message, as mistral-common merges them.
+    std::vector<ChatMessage> merged;
+    std::string              system;
+    if (format < 15) {
+        for (const auto* current : ordered) {
+            if (format < 7 && current->role == "system") {
+                if (!current->content.empty()) system += (system.empty() ? "" : "\n\n") + current->content;
+                continue;
+            }
+            if (!merged.empty() && current->role == merged.back().role && (current->role == "user" || current->role == "assistant")) {
+                auto& last = merged.back();
+                if (!current->content.empty()) last.content += (last.content.empty() ? "" : "\n\n") + current->content;
+                last.toolCalls.insert(last.toolCalls.end(), current->toolCalls.begin(), current->toolCalls.end());
+                continue;
+            }
+            merged.push_back(*current);
+        }
+        if (format < 7 && (merged.empty() || merged.front().role != "user")) merged.insert(merged.begin(), ChatMessage{"user", "", {}, {}});
+        ordered.clear();
+        for (const auto& message : merged) ordered.push_back(&message);
+    }
+    std::size_t lastUser = ordered.size();
+    for (std::size_t i = 0; i < ordered.size(); ++i)
+        if (ordered[i]->role == "user") lastUser = i;
+    const auto appendTools = [&] {
+        if (tools.items().empty()) return;
+        ids.push_back(need("[AVAILABLE_TOOLS]"));
+        append(tools.dumpSpaced());
+        ids.push_back(need("[/AVAILABLE_TOOLS]"));
+    };
+    for (std::size_t index = 0; index < ordered.size(); ++index) {
+        const auto& message = *ordered[index];
         if (message.role == "system") {
             ids.push_back(need("[SYSTEM_PROMPT]"));
             append(message.content);
             ids.push_back(need("[/SYSTEM_PROMPT]"));
         }
         else if (message.role == "user") {
-            if (firstUser && !tools.items().empty()) {
-                ids.push_back(need("[AVAILABLE_TOOLS]"));
-                append(tools.dumpSpaced());
-                ids.push_back(need("[/AVAILABLE_TOOLS]"));
-            }
+            if (format >= 13 ? firstUser : index == lastUser) appendTools();
             if (firstUser && settings) {
                 // The settings are the JSON text json.dumps() writes: one space after the colon.
                 ids.push_back(need("[MODEL_SETTINGS]"));
@@ -400,22 +459,62 @@ std::vector<std::int32_t> Tokenizer::encodeChat(const std::vector<ChatMessage>& 
             }
             firstUser = false;
             ids.push_back(need("[INST]"));
-            append(message.content);
+            append(index == lastUser && !system.empty() ? system + "\n\n" + message.content : message.content);
             ids.push_back(need("[/INST]"));
         }
         else if (message.role == "assistant") {
-            append(message.content);
-            for (const auto& call : message.toolCalls) {   // [TOOL_CALLS]name[ARGS]{arguments}, one block per call
+            std::string_view text = message.content;
+            while (!text.empty() && text.back() == ' ') text.remove_suffix(1);
+            append(format < 15 ? text : std::string_view(message.content));
+            if (format < 11 && !message.toolCalls.empty()) {   // [TOOL_CALLS] then the list of the calls
+                Json calls = Json::array();
+                for (const auto& call : message.toolCalls) {
+                    Json entry = Json::object();
+                    Json arguments;
+                    try {
+                        arguments = Json::parse(call.arguments.empty() ? "{}" : call.arguments);
+                    }
+                    catch (const std::exception&) {
+                        arguments = Json(call.arguments);
+                    }
+                    entry.set("name", call.name).set("arguments", std::move(arguments));
+                    if (!call.id.empty()) entry.set("id", call.id);
+                    calls.push(std::move(entry));
+                }
                 ids.push_back(need("[TOOL_CALLS]"));
-                append(call.name);
-                ids.push_back(need("[ARGS]"));
-                append(call.arguments);
+                append(calls.dumpSpaced());
             }
+            else
+                for (const auto& call : message.toolCalls) {   // one block per call
+                    ids.push_back(need("[TOOL_CALLS]"));
+                    append(call.name);
+                    if (format == 11 && !call.id.empty()) {
+                        ids.push_back(need("[CALL_ID]"));
+                        append(call.id);
+                    }
+                    ids.push_back(need("[ARGS]"));
+                    append(format < 15 ? asPythonJson(call.arguments.empty() ? "{}" : call.arguments) : call.arguments);
+                }
             ids.push_back(eosId);
         }
         else if (message.role == "tool") {
             ids.push_back(need("[TOOL_RESULTS]"));
-            append(message.content);
+            if (format >= 13) append(message.content);
+            else if (format >= 7) {
+                append(message.toolCallId);
+                ids.push_back(need("[TOOL_CONTENT]"));
+                append(message.content);
+            }
+            else {   // v3: the result and its call id, as one JSON object; a result that is JSON stays so
+                Json content;
+                try {
+                    content = Json::parse(message.content.empty() ? "{}" : message.content);
+                }
+                catch (const std::exception&) {
+                    content = Json(message.content);
+                }
+                append(Json::object().set("content", std::move(content)).set("call_id", message.toolCallId).dumpSpaced());
+            }
             ids.push_back(need("[/TOOL_RESULTS]"));
         }
         else

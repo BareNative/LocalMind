@@ -50,7 +50,7 @@ The interface is currently in French.
 | Hardware inventory, telemetry, throughput probes (RAM, PCIe, SSD) | works on Linux; Windows and macOS build and pass the tests in CI, but have not been tried on real hardware |
 | Hugging Face: search, reading a repository without downloading it, resumable downloads | works |
 | VRAM / RAM / SSD placement planner | works; speeds are estimated from the throughput figures |
-| Tekken tokeniser (v15) and conversation format | works; compared token by token with `mistral-common` |
+| Tekken tokeniser (v3 to v15) and their conversation formats | works; compared token by token with `mistral-common` |
 | Mistral 5 Nano engine on the CPU (reference) | works: text, reasoning, FP8 emulation of the training |
 | OpenAI-compatible HTTP API (streaming, separate reasoning, function calling) | works locally; tested with OpenAI's Python client |
 | Vulkan GPU engine: trunk and head in VRAM, expert cache filled on demand, missing experts computed by the CPU | works on Radeon (RADV); not yet tried on NVIDIA, Intel or Apple |
@@ -59,7 +59,7 @@ The interface is currently in French.
 | Expert usage profile kept from one session to the next used by the planner and to fill the expert caches at load ([ADR 0014](docs/adr/0014-profil-d-usage-des-experts.md)) | works |
 | Routed experts of a block started before its mixer, while generating ([ADR 0015](docs/adr/0015-experts-lances-avant-le-melangeur.md)) | works; 8 to 14 % more tokens/s with a GPU, no gain without |
 | Image input | to do |
-| Older (dense) Mistral models | detected and planned, not yet run |
+| Dense Mistral models (Nemo, Small, Ministral) with a Tekken tokeniser | run on the CPU; logits compared with `transformers`. Quantised ones (Ministral 3) not yet |
 
 ## Performance
 
@@ -201,6 +201,7 @@ The tests are scenarios of WebFront's BDD framework; CTest counts one per scenar
 `build/localmind_tests --list` lists them, `--exact "<title>"` runs one. Extra checks are enabled by environment variables:
 
 - `LOCALMIND_TEST_TEKKEN=<tekken.json>`: the tokeniser is compared token by token with the ids of `mistral-common` (CI does this);
+- `LOCALMIND_TEST_TEKKEN_DIR=<folder>`: the same for the versions v3 to v13, each read from `<version>/tekken.json`;
 - `LOCALMIND_TEST_SOFTWARE_GPU=1`: the Vulkan products are also compared with the CPU ones on a software rasteriser
   (lavapipe, with `VK_DRIVER_FILES=/usr/share/vulkan/icd.d/lvp_icd.json`), which is what CI does on Linux;
 - `LOCALMIND_TEST_MODEL=<owner/name>`: a long run with the real model (2,600 tokens by default, past `dsa.topk`, where the

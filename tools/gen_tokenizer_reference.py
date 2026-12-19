@@ -6,11 +6,15 @@
 # LocalMind — tools
 # Role: Reference token ids of the Tekken tokenizer, produced by mistral-common.
 # Thread: single process | Alloc: heap
-# LLM: Writes tests/data/tokenizer_reference.json; rerun it when tekken.json or mistral-common changes
+# LLM: Writes tests/data/tokenizer_reference.json (v15) or tokenizer_reference_<version>.json; rerun it when a tekken.json or mistral-common changes
 """Reference token ids of the Tekken tokenizer, produced by mistral-common (tests/data/tokenizer_reference.json).
 
     pip install mistral-common
     python3 tools/gen_tokenizer_reference.py path/to/tekken.json
+
+A tekken.json of version v3, v7, v11 or v13 gives tests/data/tokenizer_reference_<version>.json, with the conversations
+of OLDER_CHATS: those versions have no reasoning effort and write tools, calls and results their own way. The files the
+references were made from are those the CI downloads (.github/workflows/ci.yml).
 
 The unit tests (LOCALMIND_TEST_TEKKEN) compare the C++ tokenizer with these ids, text by text and request by request. The
 file records the SHA-256 of the tekken.json it was made from and the version of mistral-common.
@@ -111,6 +115,32 @@ CHATS = [
 ]
 
 
+CALL = {"role": "assistant", "content": None, "tool_calls": [{"id": "abc123xyz", "name": "get_weather", "arguments": '{"city":"Paris","days":2}'}]}
+TWO_CALLS = {"role": "assistant", "content": None, "tool_calls": [{"id": "aaaaaaaaa", "name": "get_weather", "arguments": '{"city": "Paris"}'}, {"id": "bbbbbbbbb", "name": "get_time", "arguments": ""}]}
+
+
+def result(call, content):
+    return {"role": "tool", "content": content, "tool_call_id": call}
+
+
+# What the older versions do differently: where the system prompt and the tools go, how consecutive messages of one role
+# are merged, how arguments and results are rewritten, the order of the results of parallel calls.
+OLDER_CHATS = [{**chat, "effort": None} for chat in CHATS] + [{"messages": messages, "effort": None, "tools": tools} for messages, tools in [
+    ([("system", "A"), ("system", "B"), ("user", "Hi")], []),
+    ([("user", "One"), ("user", "Two")], []),
+    ([("user", "Hi"), ("assistant", "A"), ("assistant", "B"), ("user", "Go")], []),
+    ([("user", "Hi"), ("assistant", "trailing spaces   "), ("user", "Go")], []),
+    ([("system", "S"), ("user", "One"), ("assistant", "1"), ("system", "T"), ("user", "Two")], []),
+    ([("assistant", "I start."), ("user", "Go")], []),
+    ([("user", "Weather?"), CALL, result("abc123xyz", "sunny")], [WEATHER]),
+    ([("user", "Weather?"), CALL, result("abc123xyz", '{"temp":18.5,"sky":"clear","wind":null}')], [WEATHER]),
+    ([("user", "Weather?"), CALL, result("abc123xyz", "")], [WEATHER]),
+    ([("user", "Both?"), TWO_CALLS, result("aaaaaaaaa", "sunny"), result("bbbbbbbbb", "14:00")], [WEATHER, CLOCK]),
+    ([("user", "Both?"), TWO_CALLS, result("bbbbbbbbb", "14:00"), result("aaaaaaaaa", "sunny"), ("assistant", "Done."), ("user", "Thanks")], [WEATHER, CLOCK]),
+    ([("system", "S"), ("user", "Weather?"), CALL, result("abc123xyz", "sunny"), ("assistant", "Sunny."), ("user", "Again")], [WEATHER]),
+]]
+
+
 def build(messages, effort, tools):
     converted = []
     for message in messages:
@@ -138,9 +168,21 @@ def main():
         "texts": [{"text": text, "ids": raw.encode(text, bos=False, eos=False)} for text in TEXTS],
         "chats": [],
     }
-    for chat in CHATS:
+    version = f"v{raw.version.value[1:]}" if str(raw.version.value).startswith("v") else str(raw.version.value)
+    seen = set()
+    for chat in CHATS if version == "v15" else OLDER_CHATS:
         tools = chat.get("tools", [])
-        encoded = tokenizer.encode_chat_completion(build(chat["messages"], chat["effort"], tools))
+        key = json.dumps([chat["messages"], chat["effort"], tools], sort_keys=True)
+        if key in seen:
+            continue
+        seen.add(key)
+        try:
+            encoded = tokenizer.encode_chat_completion(build(chat["messages"], chat["effort"], tools))
+        except Exception as refusal:  # what mistral-common refuses for this version has no reference
+            if version == "v15":
+                raise
+            print(f"skipped ({version}): {str(refusal)[:100]}")
+            continue
         messages = []
         for message in chat["messages"]:
             role, content = (message["role"], message["content"]) if isinstance(message, dict) else message
@@ -152,7 +194,8 @@ def main():
                     entry["tool_call_id"] = message["tool_call_id"]
             messages.append(entry)
         document["chats"].append({"messages": messages, "reasoning_effort": chat["effort"] or "", "tools": tools, "ids": encoded.tokens, "text": encoded.text})
-    out = Path(__file__).resolve().parent.parent / "tests" / "data" / "tokenizer_reference.json"
+    name = "tokenizer_reference.json" if version == "v15" else f"tokenizer_reference_{version}.json"
+    out = Path(__file__).resolve().parent.parent / "tests" / "data" / name
     out.parent.mkdir(parents=True, exist_ok=True)
     dump = lambda value: json.dumps(value, ensure_ascii=False, separators=(",", ":"))
     lines = ["{"]

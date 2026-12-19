@@ -50,7 +50,7 @@ Die Oberfläche ist derzeit auf Französisch.
 | Hardware-Inventar, Telemetrie, Durchsatzmessungen (RAM, PCIe, SSD) | funktioniert unter Linux; Windows und macOS werden in der CI gebaut und getestet, aber noch nicht auf echter Hardware erprobt |
 | Hugging Face: Suche, Lesen eines Repositorys ohne Download, fortsetzbare Downloads | funktioniert |
 | Platzierungsplaner für VRAM / RAM / SSD | funktioniert; Geschwindigkeiten werden aus dem Durchsatz geschätzt |
-| Tekken-Tokenizer (v15) und Gesprächsformat | funktioniert; Token für Token mit `mistral-common` verglichen |
+| Tekken-Tokenizer (v3 bis v15) und ihre Gesprächsformate | funktioniert; Token für Token mit `mistral-common` verglichen |
 | Mistral-5-Nano-Engine auf der CPU (Referenz) | funktioniert: Text, Gedankengang, FP8-Emulation des Trainings |
 | OpenAI-kompatible HTTP-API (Streaming, getrennter Gedankengang, Funktionsaufrufe) | funktioniert lokal; mit dem Python-Client von OpenAI getestet |
 | Vulkan-GPU-Engine: Rumpf und Kopf im VRAM, Experten-Cache bei Bedarf gefüllt, fehlende Experten rechnet die CPU | funktioniert auf Radeon (RADV); noch nicht auf NVIDIA, Intel oder Apple erprobt |
@@ -59,7 +59,7 @@ Die Oberfläche ist derzeit auf Französisch.
 | Nutzungsprofil der Experten, von Sitzung zu Sitzung gespeichert vom Planer und zum Füllen der Experten-Caches beim Laden verwendet ([ADR 0014](adr/0014-profil-d-usage-des-experts.md)) | funktioniert |
 | Geroutete Experten eines Blocks werden beim Generieren vor seinem Mixer gestartet ([ADR 0015](adr/0015-experts-lances-avant-le-melangeur.md)) | funktioniert; mit GPU 8 bis 14 % mehr Tokens/s, ohne kein Gewinn |
 | Bildeingabe | offen |
-| Ältere (dichte) Mistral-Modelle | werden erkannt und eingeplant, noch nicht ausgeführt |
+| Dichte Mistral-Modelle (Nemo, Small, Ministral) mit Tekken-Tokenizer | laufen auf der CPU; Logits mit `transformers` verglichen. Quantisierte (Ministral 3) noch nicht |
 
 ## Leistung
 
@@ -204,6 +204,7 @@ Maschine nicht ausführen kann. `build/localmind_tests --list` listet sie, `--ex
 Prüfungen werden über Umgebungsvariablen aktiviert:
 
 - `LOCALMIND_TEST_TEKKEN=<tekken.json>`: Vergleich des Tokenizers Token für Token mit den IDs von `mistral-common` (in der CI);
+- `LOCALMIND_TEST_TEKKEN_DIR=<Ordner>`: dasselbe für die Versionen v3 bis v13, jede aus `<Version>/tekken.json` gelesen;
 - `LOCALMIND_TEST_SOFTWARE_GPU=1`: Vergleich der Vulkan-Produkte mit denen der CPU auf einem Software-Rasterizer
   (lavapipe, mit `VK_DRIVER_FILES=/usr/share/vulkan/icd.d/lvp_icd.json`), wie in der CI unter Linux;
 - `LOCALMIND_TEST_MODEL=<owner/name>`: ein langer Lauf mit dem echten Modell (standardmäßig 2.600 Token, jenseits von

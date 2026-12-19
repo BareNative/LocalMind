@@ -50,7 +50,7 @@ La interfaz está por ahora en francés.
 | Inventario de hardware, telemetría, sondas de caudal (RAM, PCIe, SSD) | funciona en Linux; Windows y macOS se compilan y prueban en la CI, pero no se han probado en hardware real |
 | Hugging Face: búsqueda, lectura de un repositorio sin descargarlo, descargas reanudables | funciona |
 | Planificador de colocación VRAM / RAM / SSD | funciona; las velocidades se estiman a partir de los caudales |
-| Tokenizador Tekken (v15) y formato de conversación | funciona; comparado token a token con `mistral-common` |
+| Tokenizador Tekken (v3 a v15) y sus formatos de conversación | funciona; comparado token a token con `mistral-common` |
 | Motor Mistral 5 Nano en CPU (referencia) | funciona: texto, razonamiento, emulación FP8 del entrenamiento |
 | API HTTP compatible con OpenAI (flujo, razonamiento aparte, llamada a funciones) | funciona en local; probada con el cliente Python de OpenAI |
 | Motor GPU Vulkan: tronco y cabeza en VRAM, caché de expertos llenada bajo demanda, expertos ausentes calculados por la CPU | funciona en Radeon (RADV); aún no probado en NVIDIA, Intel ni Apple |
@@ -59,7 +59,7 @@ La interfaz está por ahora en francés.
 | Perfil de uso de los expertos, conservado de una sesión a otra usado por el planificador y para llenar las cachés de expertos al cargar ([ADR 0014](adr/0014-profil-d-usage-des-experts.md)) | funciona |
 | Expertos enrutados de un bloque lanzados antes de su mezclador, durante la generación ([ADR 0015](adr/0015-experts-lances-avant-le-melangeur.md)) | funciona; con GPU, de un 8 a un 14 % más de tokens/s, sin ella ninguna ganancia |
 | Imagen | pendiente |
-| Modelos Mistral antiguos (densos) | detectados y planificados, todavía no ejecutados |
+| Modelos Mistral densos (Nemo, Small, Ministral) con tokenizador Tekken | se ejecutan en la CPU; logits comparados con `transformers`. Los cuantizados (Ministral 3) todavía no |
 
 ## Rendimiento
 
@@ -202,6 +202,7 @@ puede ejecutar. `build/localmind_tests --list` los enumera y `--exact "<título>
 que se activan con variables de entorno:
 
 - `LOCALMIND_TEST_TEKKEN=<tekken.json>`: el tokenizador se compara token a token con los ids de `mistral-common` (lo hace la CI);
+- `LOCALMIND_TEST_TEKKEN_DIR=<carpeta>`: lo mismo para las versiones v3 a v13, cada una leída de `<versión>/tekken.json`;
 - `LOCALMIND_TEST_SOFTWARE_GPU=1`: los productos Vulkan se comparan además con los de la CPU en un rasterizador por software
   (lavapipe, con `VK_DRIVER_FILES=/usr/share/vulkan/icd.d/lvp_icd.json`), como hace la CI en Linux;
 - `LOCALMIND_TEST_MODEL=<owner/name>`: una ejecución larga con el modelo real (2.600 tokens por defecto, más allá de

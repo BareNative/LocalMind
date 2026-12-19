@@ -16,8 +16,8 @@ ctest --test-dir build --output-on-failure
   macOS) ou MSVC 19.40+. Le SDK Vulkan est facultatif (`-DLOCALMIND_VULKAN=OFF` pour s'en passer).
 - `-DLOCALMIND_NATIVE=OFF` retire `-march=native` : c'est ce que fait la CI, pour que les binaires ne dépendent pas du processeur du poste qui les a construits.
 - WebFront est pris dans `../WebFront` s'il existe, sinon téléchargé. cppmcache sert de cache de compilation s'il est trouvé.
-- Deux contrôles s'ajoutent quand leur variable d'environnement est donnée : `LOCALMIND_TEST_TEKKEN=<tekken.json>` (le tokenizer
-  contre `mistral-common`) et `LOCALMIND_TEST_MODEL=<owner/name>` (une course longue avec le vrai modèle, qui pèse 59 Gio : à ne
+- Des contrôles s'ajoutent quand leur variable d'environnement est donnée : `LOCALMIND_TEST_TEKKEN=<tekken.json>` (le tokenizer
+  contre `mistral-common`), `LOCALMIND_TEST_TEKKEN_DIR=<dossier>` (les versions v3 à v13, un `<version>/tekken.json` chacune) et `LOCALMIND_TEST_MODEL=<owner/name>` (une course longue avec le vrai modèle, qui pèse 59 Gio : à ne
   lancer que sur une machine qui l'a). Les scénarios qui en ont besoin sont sautés sans elles.
 - Le moteur de Mistral 5 se teste sans le vrai modèle : `tests/TinyModel.hpp` écrit un checkpoint NemoChonk de quelques centaines
   de Kio aux poids aléatoires. Ses scénarios comparent les chemins du moteur entre eux, jamais une réponse à un texte attendu.
