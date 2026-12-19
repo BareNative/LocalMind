@@ -10,6 +10,8 @@
 import { fr, fr0, h, visible } from "/dom.js";
 import { icon } from "/machine.js";
 
+const gio = bytes => `${fr.format(bytes / 2 ** 30)} Gio`;
+
 const panels = [];
 let service = async () => { throw new Error("services not connected"); };
 
@@ -144,6 +146,7 @@ definePanel({
             promptText: h("p", { class: "dim" }, ""),
             cache: h("div", { class: "cache-chart" }),
             cacheText: h("p", { class: "dim" }, ""),
+            tierText: h("p", { class: "dim" }, ""),
             list: h("ul", { class: "history", "aria-label": "Historique des requêtes" }),
             text: h("input", { type: "checkbox", id: "history-text", onchange: event => { engineView.includeText = event.target.checked; } }),
         };
@@ -152,7 +155,7 @@ definePanel({
         const box = h("div", { class: "panel-body" },
             e.title, e.bar, e.phases,
             h("h4", {}, "Prompt"), e.promptBar, e.promptText,
-            h("h4", { class: "with-icon" }, icon("gpu", "small-icon"), "Cache d'experts"), e.cache, e.cacheText,
+            h("h4", { class: "with-icon" }, icon("gpu", "small-icon"), "Cache d'experts"), e.cache, e.cacheText, e.tierText,
             h("h4", {}, "Historique"),
             h("div", { class: "history-actions" }, exportButton, clearButton,
                 h("label", { class: "dim", for: "history-text", title: "Les conversations sont des données personnelles : elles ne quittent la mémoire que si vous le demandez" }, e.text, " avec les conversations")),
@@ -180,6 +183,7 @@ definePanel({
             if (last && !live.done) last.end = event.t;
             live.prompt = { tokens: event.promptTokens, reused: event.reusedTokens };
             live.samples.push({ t: event.t, hits: event.expertHits, misses: event.expertMisses });
+            live.tiers = { vram: event.expertBytesVram, ram: event.expertBytesRam, ssd: event.expertBytesSsd, seconds: event.ssdReadSeconds };
             // The figures are totals per phase: the part not yet counted goes to the last stretch of that phase, so a phase that comes back is not counted twice.
             const per = { reasoning: event.reasoningTokens, answer: event.answerTokens, tools: event.toolTokens };
             live.counted ??= {};
@@ -211,18 +215,20 @@ async function exportHistory() {
     setTimeout(() => URL.revokeObjectURL(link.href), 10_000);
 }
 
+const tiersOf = record => ({ vram: record.result.expertBytesVram, ram: record.result.expertBytesRam, ssd: record.result.expertBytesSsd, seconds: record.result.ssdReadSeconds });
+
 /** The request the panel draws: the one chosen in the history, else the one being followed, else the last of the history. */
 function shown() {
     const view = engineView;
     if (view.selected) {
         const record = view.records.find(r => r.requestId === view.selected);
         if (record) return { requestId: record.requestId, source: record.source, segments: record.timeline, samples: record.samples.map(s => ({ t: s.t, hits: s.expertHits, misses: s.expertMisses })),
-            prompt: { tokens: record.prompt.tokens, reused: record.prompt.reused }, done: true, record };
+            prompt: { tokens: record.prompt.tokens, reused: record.prompt.reused }, tiers: tiersOf(record), done: true, record };
     }
     if (view.live) return view.live;
     const last = view.records.at(-1);
     return last ? { requestId: last.requestId, source: last.source, segments: last.timeline, samples: last.samples.map(s => ({ t: s.t, hits: s.expertHits, misses: s.expertMisses })),
-        prompt: { tokens: last.prompt.tokens, reused: last.prompt.reused }, done: true, record: last } : null;
+        prompt: { tokens: last.prompt.tokens, reused: last.prompt.reused }, tiers: tiersOf(last), done: true, record: last } : null;
 }
 
 const phaseTitles = { prompt: "Prompt", reasoning: "Raisonnement", tools: "Outils", answer: "Réponse" };
@@ -251,6 +257,10 @@ function paintEngine() {
 
 function paintCache(request) {
     const e = engineView.elements;
+    const tiers = request?.tiers;
+    e.tierText.textContent = tiers && tiers.vram + tiers.ram + tiers.ssd > 0
+        ? `Experts lus : ${gio(tiers.vram)} en VRAM · ${gio(tiers.ram)} en RAM · ${gio(tiers.ssd)} sur le SSD` + (tiers.seconds > 0 ? ` (${fr.format(tiers.ssd / tiers.seconds / 1e9)} Go/s)` : "")
+        : "";
     const samples = request?.samples ?? [];
     const last = samples.at(-1);
     const reads = last ? last.hits + last.misses : 0;

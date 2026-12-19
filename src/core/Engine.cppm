@@ -69,6 +69,11 @@ struct Stats {
     std::uint64_t expertReads = 0;          // routed experts evaluated
     std::uint64_t expertBytes = 0;          // weight bytes they read
     std::uint64_t distinctExperts = 0;      // different (layer, expert) pairs touched so far
+    // Weight bytes of routed experts read from each tier: evaluated on the device from its memory, evaluated by the CPU from
+    // the system memory (mapped files or arena: a page the system reads from storage behind the mapping counts here), and
+    // read from the storage into the arena, with the time during which such reads were in flight.
+    std::uint64_t expertBytesVram = 0, expertBytesRam = 0, expertBytesSsd = 0, ssdReads = 0;
+    double        ssdReadSeconds = 0;
     // Expert cache in device memory (zero on the CPU engine)
     std::uint64_t expertHits = 0, expertMisses = 0;   // reads served by the cache / computed by the CPU
     std::uint64_t expertUploads = 0, expertUploadBytes = 0;   // experts copied to the device

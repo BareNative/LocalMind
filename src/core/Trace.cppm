@@ -203,6 +203,7 @@ public:
         out.set("requestId", id).set("source", origin_).set("model", modelName).set("startedAt", startedAt).set("durationSeconds", total);
         out.set("request", params).set("prompt", std::move(prompt)).set("timeline", std::move(timelineJson)).set("samples", std::move(sampleJson));
         out.set("result", Json::object().set("generatedTokens", result.generatedTokens).set("stopReason", result.stopReason).set("expertHits", result.expertHits).set("expertMisses", result.expertMisses)
+                              .set("expertBytesVram", result.expertBytesVram).set("expertBytesRam", result.expertBytesRam).set("expertBytesSsd", result.expertBytesSsd).set("ssdReadSeconds", result.ssdReadSeconds)
                               .set("tokensPerSecond", result.generationSeconds > 0 ? result.generatedTokens / result.generationSeconds : 0.0));
         if (includeText) out.set("messages", conversation).set("tools", offered).set("reasoning", thoughtText).set("answer", answerText).set("toolCalls", toolText);
         return out;
@@ -261,6 +262,7 @@ private:
         event.set("generatedTokens", total).set("reasoningTokens", reasoningTokens).set("answerTokens", answerTokens).set("toolTokens", toolTokens).set("maxTokens", limit);
         event.set("budgetShare", share).set("reasoningSeconds", reasoningSeconds());
         event.set("promptTokens", latest.promptTokens).set("reusedTokens", latest.reusedTokens).set("expertHits", latest.expertHits).set("expertMisses", latest.expertMisses);
+        event.set("expertBytesVram", latest.expertBytesVram).set("expertBytesRam", latest.expertBytesRam).set("expertBytesSsd", latest.expertBytesSsd).set("ssdReadSeconds", latest.ssdReadSeconds);
         samples.push_back({t, generated, latest.expertHits, latest.expertMisses});
         if (samples.size() > 1200) samples.erase(samples.begin());   // a long answer keeps its last five minutes at four a second
         event.set("budgetWarning", current == Phase::reasoning && share >= budgetWarningShare);
