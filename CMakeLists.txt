@@ -108,6 +108,7 @@ if(LOCALMIND_BUILD_TESTS)
         tests/KernelTests.cpp
         tests/OpenAiTests.cpp
         tests/TraceTests.cpp
+        tests/EngineTests.cpp
         tests/ModelTests.cpp)
     target_link_libraries(localmind_tests PRIVATE localmind_core WebFront::Bdd)
     target_compile_definitions(localmind_tests PRIVATE LOCALMIND_TEST_DATA="${CMAKE_CURRENT_SOURCE_DIR}/tests/data")
