@@ -53,6 +53,7 @@ public:
     virtual void storeExperts(std::span<const ExpertUpload> uploads) = 0;
     /// Starts the evaluation of the experts in `slots` on `latent` (already quantised when the model asks for it)
     /// and returns at once; collectExperts() waits and gives one output of `latent` floats per slot, in order.
+    /// Between the two, run() may be called: the experts share nothing with the products.
     virtual void submitExperts(std::span<const std::uint32_t> slots, const float* latent) = 0;
     virtual void collectExperts(float* outputs) = 0;
 

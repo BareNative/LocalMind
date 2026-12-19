@@ -43,6 +43,8 @@ struct LoadOptions {
     /// The usage profile saved by earlier sessions, [moeLayer * experts + expert] (profile::Profile::weight): what it
     /// ranks high is kept in the expert caches in preference. Empty, or of another size: every expert starts equal.
     std::vector<float> expertProfile;
+    /// Route and start the experts of a block before its mixer, so that both run at once. What is computed does not change.
+    bool prefetch = true;
 };
 
 struct SamplingOptions {
