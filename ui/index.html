@@ -29,38 +29,11 @@ LLM: Embedded in the executable with the other files of ui/
   <section id="machine">
     <div class="section-head">
       <h2>Machine</h2>
-      <p class="dim">État en direct du matériel sur lequel les modèles s'exécutent.</p>
-    </div>
-    <div class="grid cards">
-      <article class="card" id="card-cpu">
-        <header><h3>Processeur</h3><span class="value" id="cpu-load">–</span></header>
-        <p class="name" id="cpu-name">–</p>
-        <canvas class="spark" id="cpu-spark" height="56"></canvas>
-        <div class="cores" id="cpu-cores"></div>
-        <div class="chips" id="cpu-features"></div>
-      </article>
-      <article class="card" id="card-ram">
-        <header><h3>Mémoire vive</h3><span class="value" id="ram-used">–</span></header>
-        <p class="name" id="ram-name">–</p>
-        <div class="bar" id="ram-bar"><i class="used"></i><i class="cached"></i></div>
-        <div class="legend"><span><b class="sw used"></b>utilisée</span><span><b class="sw cached"></b>cache disque</span><span><b class="sw free"></b>libre</span></div>
-        <canvas class="spark" id="ram-spark" height="56"></canvas>
-      </article>
-      <div id="gpu-cards" class="contents"></div>
-      <div id="disk-cards" class="contents"></div>
-    </div>
-  </section>
-
-  <section id="flows">
-    <div class="section-head">
-      <h2>Débits entre les niveaux de stockage</h2>
-      <p class="dim">Les poids d'un modèle circulent du SSD vers la RAM puis la VRAM. Le placement se décide à partir de ces débits mesurés, pas des débits annoncés.</p>
+      <p class="dim">Le matériel sur lequel les modèles s'exécutent, avec les bus qui relient ses composants. Les poids d'un modèle circulent du SSD vers la RAM puis vers le GPU : le placement se décide à partir des débits mesurés, pas des débits annoncés.</p>
       <button id="bench" class="primary">Mesurer les débits</button>
     </div>
-    <div class="card pipeline">
-      <div class="progress" id="bench-progress" hidden><i></i><span></span></div>
-      <svg id="pipeline" viewBox="0 0 1000 190" role="img" aria-label="Débits SSD, RAM, VRAM"></svg>
-    </div>
+    <div class="progress" id="bench-progress" hidden><i></i><span></span></div>
+    <div id="machine-view" class="machine-view" aria-live="off"></div>
   </section>
 
   <section id="models">

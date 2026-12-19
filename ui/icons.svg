@@ -1,0 +1,88 @@
+<!-- SPDX-License-Identifier: Apache-2.0 OR CECILL-B
+     Author: Ambroise Leclerc
+     Created: 2026-12-19
+
+     LocalMind — ui
+     Role: The illustrations of the machine (CPU, RAM, GPU, integrated GPU, SSD) and of the buses that link them (memory bus, PCIe, NVMe), as symbols.
+     Thread: browser | Alloc: none
+     LLM: One style for all: 96 x 96 for the components, 72 x 28 for the buses, a 3-unit stroke with round joins, the colours of the style sheet
+          (the custom properties icon-line, icon-fill and icon-accent) so that they follow the light and dark themes. Original drawings, no manufacturer logo.
+          app.js inserts this file in the page and refers to the symbols by id (#icon-cpu...). Every use is decorative (aria-hidden): the text beside it names the part. -->
+<svg xmlns="http://www.w3.org/2000/svg" width="0" height="0" style="position:absolute" aria-hidden="true" focusable="false">
+  <defs>
+    <style>
+      .ln { fill: none; stroke: var(--icon-line, currentColor); stroke-width: 3; stroke-linecap: round; stroke-linejoin: round; }
+      .bd { fill: var(--icon-fill, #1b2230); stroke: var(--icon-line, currentColor); stroke-width: 3; stroke-linecap: round; stroke-linejoin: round; }
+      .ac { fill: var(--icon-accent, #4da3ff); stroke: var(--icon-line, currentColor); stroke-width: 3; stroke-linejoin: round; }
+      .ak { fill: none; stroke: var(--icon-accent, #4da3ff); stroke-width: 3; stroke-linecap: round; }
+    </style>
+  </defs>
+
+  <!-- Processor: a package with pins on its four sides, and its die -->
+  <symbol id="icon-cpu" viewBox="0 0 96 96">
+    <path class="ln" d="M32 6v14M48 6v14M64 6v14M32 76v14M48 76v14M64 76v14M6 32h14M6 48h14M6 64h14M76 32h14M76 48h14M76 64h14"/>
+    <rect class="bd" x="20" y="20" width="56" height="56" rx="8"/>
+    <rect class="ac" x="34" y="34" width="28" height="28" rx="4"/>
+    <path class="ln" d="M42 42h12M42 48h12M42 54h6"/>
+  </symbol>
+
+  <!-- Memory module: a board, four chips, its contacts and the notch -->
+  <symbol id="icon-ram" viewBox="0 0 96 96">
+    <rect class="bd" x="6" y="26" width="84" height="40" rx="5"/>
+    <rect class="ac" x="14" y="34" width="14" height="16" rx="2"/>
+    <rect class="ac" x="32" y="34" width="14" height="16" rx="2"/>
+    <rect class="ac" x="50" y="34" width="14" height="16" rx="2"/>
+    <rect class="ac" x="68" y="34" width="14" height="16" rx="2"/>
+    <path class="ln" d="M14 66v10M22 66v10M30 66v10M38 66v10M58 66v10M66 66v10M74 66v10M82 66v10"/>
+    <path class="ln" d="M16 58h64"/>
+  </symbol>
+
+  <!-- Graphics card: a body with its fan, a bracket and the edge connector -->
+  <symbol id="icon-gpu" viewBox="0 0 96 96">
+    <path class="ln" d="M14 24v44"/>
+    <rect class="bd" x="18" y="22" width="72" height="46" rx="6"/>
+    <circle class="ac" cx="44" cy="45" r="15"/>
+    <path class="ln" d="M44 33v24M32 45h24M35.5 36.5l17 17M52.5 36.5l-17 17"/>
+    <rect class="ln" x="68" y="32" width="14" height="26" rx="3"/>
+    <path class="ln" d="M24 68v10h40v-10M70 68v10h14v-10M32 78v4M40 78v4M48 78v4M56 78v4"/>
+  </symbol>
+
+  <!-- Integrated graphics: the package of the processor, with a block of its own on the die -->
+  <symbol id="icon-igpu" viewBox="0 0 96 96">
+    <path class="ln" d="M32 6v14M48 6v14M64 6v14M32 76v14M48 76v14M64 76v14M6 32h14M6 48h14M6 64h14M76 32h14M76 48h14M76 64h14"/>
+    <rect class="bd" x="20" y="20" width="56" height="56" rx="8"/>
+    <rect class="ln" x="27" y="27" width="20" height="42" rx="3"/>
+    <rect class="ac" x="52" y="27" width="17" height="42" rx="3"/>
+    <circle class="ln" cx="60.500" cy="48" r="4.500"/>
+  </symbol>
+
+  <!-- Solid state drive (M.2): a stick with its controller and flash chips, and the notched connector -->
+  <symbol id="icon-ssd" viewBox="0 0 96 96">
+    <rect class="bd" x="8" y="30" width="72" height="36" rx="5"/>
+    <rect class="ac" x="14" y="37" width="14" height="22" rx="2"/>
+    <rect class="ac" x="33" y="37" width="14" height="22" rx="2"/>
+    <rect class="ln" x="52" y="40" width="20" height="16" rx="2"/>
+    <path class="ln" d="M80 40h6M80 48h6M80 56h6"/>
+    <path class="ak" d="M8 74h80"/>
+  </symbol>
+
+  <!-- Memory bus: parallel lanes with a clock tick -->
+  <symbol id="icon-bus-memory" viewBox="0 0 72 28">
+    <path class="ln" d="M2 6h68M2 14h68M2 22h68"/>
+    <path class="ak" d="M14 2v24M30 2v24M46 2v24M62 2v24"/>
+  </symbol>
+
+  <!-- PCIe: the slot, with its short and long sections -->
+  <symbol id="icon-bus-pcie" viewBox="0 0 72 28">
+    <rect class="bd" x="3" y="6" width="66" height="14" rx="3"/>
+    <path class="ln" d="M24 6v14"/>
+    <path class="ak" d="M9 10v6M14 10v6M19 10v6M30 10v6M35 10v6M40 10v6M45 10v6M50 10v6M55 10v6M60 10v6"/>
+    <path class="ln" d="M6 24h60"/>
+  </symbol>
+
+  <!-- NVMe link: the connector of the stick, a notch between two key positions -->
+  <symbol id="icon-bus-nvme" viewBox="0 0 72 28">
+    <path class="bd" d="M3 6h26v4a4 4 0 0 0 8 0V6h32v14H3z"/>
+    <path class="ak" d="M9 12v6M15 12v6M21 12v6M44 12v6M50 12v6M56 12v6M62 12v6"/>
+  </symbol>
+</svg>
