@@ -4,7 +4,7 @@
 //
 // LocalMind — core
 // Role: Mistral 5 (NemoChonk) engine: the reference forward pass on the CPU, with the GPU products, the expert cache and the drafter of multi-token prediction.
-// Thread: single (one generation at a time); the kernels use their own worker pool | Alloc: heap-init (state, caches and arenas at load)
+// Thread: single (one generation at a time), with a helper thread for the experts started ahead of a mixer; the kernels use their own pool | Alloc: heap-init (state, caches and arenas at load)
 // LLM: The CPU, token-by-token path is the reference (docs/adr/0004): change the arithmetic only with the bit-for-bit scenarios; the model is described in docs/spec
 
 // The model, as its checkpoint and Mistral's reference implementation define it (docs/spec):
@@ -25,6 +25,11 @@ module;
 #include <bit>
 #include <chrono>
 #include <cmath>
+#include <optional>
+#include <thread>
+#include <mutex>
+#include <exception>
+#include <condition_variable>
 #include <cstdint>
 #include <cstring>
 #include <filesystem>
@@ -308,10 +313,84 @@ namespace {
         void feedForward(const Matrix& w1, const Matrix& w2, const float* in, float* out);
         void linearAttention(Block& b, const float* x, float* out);
         void sparseAttention(Block& b, const float* x, float* out);
+        /// A second thread of the engine, for the work that goes on while the mixer of a block runs.
+        class Helper {
+        public:
+            Helper() : thread([this] { loop(); }) {}
+            ~Helper() {
+                {
+                    const std::scoped_lock lock(mutex);
+                    stopping = true;
+                }
+                wake.notify_one();
+                thread.join();
+            }
+            Helper(const Helper&)            = delete;
+            Helper& operator=(const Helper&) = delete;
+
+            void start(std::function<void()> work) {
+                {
+                    const std::scoped_lock lock(mutex);
+                    job     = std::move(work);
+                    failure = nullptr;
+                }
+                wake.notify_one();
+            }
+            void wait() noexcept {
+                std::unique_lock lock(mutex);
+                done.wait(lock, [this] { return !job; });
+            }
+            /// What the last job threw, once it has been waited for.
+            std::exception_ptr error() const { return failure; }
+
+        private:
+            void loop() {
+                std::unique_lock lock(mutex);
+                while (true) {
+                    wake.wait(lock, [this] { return stopping || job; });
+                    if (stopping) return;
+                    lock.unlock();
+                    std::exception_ptr thrown;
+                    try {
+                        job();
+                    }
+                    catch (...) {
+                        thrown = std::current_exception();
+                    }
+                    lock.lock();
+                    job     = nullptr;
+                    failure = thrown;
+                    done.notify_all();
+                }
+            }
+            std::mutex              mutex;
+            std::condition_variable wake, done;
+            std::function<void()>   job;
+            std::exception_ptr      failure;
+            bool                    stopping = false;
+            std::thread             thread;
+        };
+
+        /// The routed experts of one token at one layer, between their start and the use of their outputs.
+        struct Routed {
+            ~Routed() {   // the helper writes here: it is waited for whatever happens
+                if (helper != nullptr) helper->wait();
+            }
+            std::vector<std::uint32_t> order, missing, cached;   // experts; positions in `order` computed here, and on the device
+            std::vector<float>         weight, latent, outputs;
+            experts::Store::Batch      held;                     // of `missing`, when the experts come through the store
+            std::atomic<bool>          lost{false};
+            Helper*                    helper = nullptr;         // when it computes `missing`
+        };
+        /// Routes and starts the experts: on the device those it holds, on the CPU the others, here or (`ahead`) on the helper.
+        void beginExperts(Block& b, const float* shortcut, Routed& routed, bool ahead);
+        /// Waits for them, admits the missed ones into the device cache and mixes their outputs.
+        void endExperts(Block& b, Routed& routed, float* out);
         void routedExperts(Block& b, const float* shortcut, float* out);
         void route(Block& b, const float* in, std::vector<std::uint32_t>& order, std::vector<float>& weight, std::vector<float>& latent);
         void computeExpert(const Expert& expert, const float* latent, float* hidden, float* out);
-        void cachedExperts(std::size_t layer, const std::vector<std::uint32_t>& order, const float* latent, std::vector<float>& outputs, std::vector<std::uint32_t>& missing, bool overlap, const std::function<void()>& meanwhile);
+        void submitCached(std::size_t layer, const std::vector<std::uint32_t>& order, const float* latent, std::vector<std::uint32_t>& cached, std::vector<std::uint32_t>& missing);
+        void collectCached(const std::vector<std::uint32_t>& cached, std::vector<float>& outputs);
         /// With `held`: the experts of `missing`, in its order, as the store holds them; else they are asked for again.
         void admit(Block& b, std::size_t layer, const std::vector<std::uint32_t>& order, const std::vector<std::uint32_t>& missing, const experts::Store::Batch* held);
         void mixExperts(Block& b, const std::vector<std::uint32_t>& order, const std::vector<float>& weight, const std::vector<float>& outputs, float* out);
@@ -390,6 +469,7 @@ namespace {
         std::vector<std::uint32_t>              prior;   // [layer * experts + expert], from the saved profile
         std::vector<std::uint32_t>              ranking;   // what warm() has to bring in: keys, most used first
         std::size_t                             warmed = 0;
+        std::optional<Helper>                   helper;   // last: it stops before what its jobs use goes
     };
 
     // --- Loading ----------------------------------------------------------------------------------------------------
@@ -775,6 +855,7 @@ namespace {
         for (std::size_t s = 0; s < streams; ++s) readout[s] = roundBf16(kernels::sigmoid(read[s]));
         if (options.drafter && has("mtp_linear.weight")) loadDrafter(p);
         seedProfile(options.expertProfile);
+        if (options.prefetch) helper.emplace();
         if (options.expertArenaBytes > 0 && !usage.empty()) openStore(info, options.expertArenaBytes);
 
         if (options.gpu >= 0) {
@@ -1340,27 +1421,28 @@ namespace {
         kernels::matvecMxfp4(expert.w2, expert.s2, g.latent, g.expertHidden, hidden, out);
     }
 
-    /// Experts of the token present in the device cache are evaluated there; the others are listed in `missing` (indices into `order`).
-    void NemoChonk::cachedExperts(std::size_t layer, const std::vector<std::uint32_t>& order, const float* latent, std::vector<float>& outputs, std::vector<std::uint32_t>& missing, bool overlap, const std::function<void()>& meanwhile) {
-        std::vector<std::uint32_t> cachedSlots, cachedIndex;
+    /// Experts of the token present in the device cache are started there; `cached` and `missing` are indices into `order`.
+    void NemoChonk::submitCached(std::size_t layer, const std::vector<std::uint32_t>& order, const float* latent, std::vector<std::uint32_t>& cached, std::vector<std::uint32_t>& missing) {
+        std::vector<std::uint32_t> slots;
         for (std::size_t k = 0; k < g.expertsPerToken; ++k) {
             if (!slotOf.empty() && slotOf[layer][order[k]] >= 0) {
-                cachedSlots.push_back(static_cast<std::uint32_t>(slotOf[layer][order[k]]));
-                cachedIndex.push_back(static_cast<std::uint32_t>(k));
+                slots.push_back(static_cast<std::uint32_t>(slotOf[layer][order[k]]));
+                cached.push_back(static_cast<std::uint32_t>(k));
             }
             else
                 missing.push_back(static_cast<std::uint32_t>(k));
         }
-        if (!cachedSlots.empty()) device->submitExperts(cachedSlots, latent);
-        if (overlap && meanwhile) meanwhile();   // the CPU computes the others while the device works
-        if (!cachedSlots.empty()) {
-            std::vector<float> fromDevice(cachedSlots.size() * g.latent);
-            device->collectExperts(fromDevice.data());
-            for (std::size_t i = 0; i < cachedIndex.size(); ++i) std::copy_n(fromDevice.data() + i * g.latent, g.latent, outputs.data() + cachedIndex[i] * g.latent);
-        }
-        counters.expertHits += cachedSlots.size();
-        counters.expertBytesVram += cachedSlots.size() * bytesPerExpert();
+        if (!slots.empty()) device->submitExperts(slots, latent);
+        counters.expertHits += slots.size();
+        counters.expertBytesVram += slots.size() * bytesPerExpert();
         counters.expertMisses += slotOf.empty() ? 0 : missing.size();
+    }
+
+    void NemoChonk::collectCached(const std::vector<std::uint32_t>& cached, std::vector<float>& outputs) {
+        if (cached.empty()) return;
+        std::vector<float> fromDevice(cached.size() * g.latent);
+        device->collectExperts(fromDevice.data());
+        for (std::size_t i = 0; i < cached.size(); ++i) std::copy_n(fromDevice.data() + i * g.latent, g.latent, outputs.data() + cached[i] * g.latent);
     }
 
     /// A missed expert takes a free slot, or the slot of a less used expert (the least used of a few drawn at random), within a
@@ -1444,45 +1526,62 @@ namespace {
 
     /// The routed half of a mixture of experts: sigmoid router with load-balancing biases, top-k experts evaluated
     /// in the 768-dimensional latent space, weighted sum, norm, projection back to the model width.
-    void NemoChonk::routedExperts(Block& b, const float* in, float* out) {
-        std::vector<std::uint32_t> order, missing;
-        std::vector<float>         weight, latent;
-        route(b, in, order, weight, latent);
-        std::vector<float>    outputs(g.expertsPerToken * g.latent);
-        experts::Store::Batch held;   // of `missing`, when the experts come through the store
-        const bool            fromStore = store && !b.drafter;
-        std::atomic<bool>     lost{false};
-        const auto            computeMissing = [&] {
+    void NemoChonk::beginExperts(Block& b, const float* in, Routed& r, bool ahead) {
+        route(b, in, r.order, r.weight, r.latent);
+        r.outputs.assign(g.expertsPerToken * g.latent, 0.0F);
+        const bool fromStore = store && !b.drafter;
+        if (b.drafter)
+            for (std::uint32_t k = 0; k < g.expertsPerToken; ++k) r.missing.push_back(k);
+        else
+            submitCached(static_cast<std::size_t>(b.moeIndex), r.order, r.latent.data(), r.cached, r.missing);
+        if (r.missing.empty()) return;
+        // Touches nothing that the mixer or its products use: the store, the weights and `r`.
+        const auto compute = [this, &b, &r, fromStore] {
             if (fromStore) {
                 std::vector<std::uint32_t> keys;
-                for (const auto k : missing) keys.push_back(static_cast<std::uint32_t>(static_cast<std::size_t>(b.moeIndex) * g.experts + order[k]));
-                held = store->request(keys, heat());
+                for (const auto k : r.missing) keys.push_back(static_cast<std::uint32_t>(static_cast<std::size_t>(b.moeIndex) * g.experts + r.order[k]));
+                r.held = store->request(keys, heat());
             }
-            kernels::parallelFor(missing.size(), 1, [&](std::size_t begin, std::size_t end) {
+            kernels::parallelFor(r.missing.size(), 1, [&](std::size_t begin, std::size_t end) {
                 std::vector<float> hidden(g.expertHidden);
                 for (std::size_t m = begin; m < end; ++m) {
-                    const std::uint8_t* read = fromStore ? held.wait(m) : nullptr;
+                    const std::uint8_t* read = fromStore ? r.held.wait(m) : nullptr;
                     if (fromStore && read == nullptr) {
-                        lost = true;
+                        r.lost = true;
                         continue;
                     }
-                    computeExpert(fromStore ? expertAt(read) : b.experts[order[missing[m]]], latent.data(), hidden.data(), outputs.data() + missing[m] * g.latent);
+                    computeExpert(fromStore ? expertAt(read) : b.experts[r.order[r.missing[m]]], r.latent.data(), hidden.data(), r.outputs.data() + r.missing[m] * g.latent);
                 }
             });
         };
-        if (b.drafter) {
-            for (std::uint32_t k = 0; k < g.expertsPerToken; ++k) missing.push_back(k);
-            computeMissing();
+        if (!ahead) {
+            compute();   // the device works meanwhile
+            return;
         }
-        else {
+        r.helper = &*helper;
+        helper->start(compute);
+    }
+
+    void NemoChonk::endExperts(Block& b, Routed& r, float* out) {
+        if (r.helper != nullptr) {
+            r.helper->wait();
+            if (const auto failure = r.helper->error()) std::rethrow_exception(failure);
+        }
+        if (!b.drafter) {
             const auto layer = static_cast<std::size_t>(b.moeIndex);
-            cachedExperts(layer, order, latent.data(), outputs, missing, true, computeMissing);
-            checkRead(lost);
-            counters.expertBytesRam += missing.size() * bytesPerExpert();
-            admit(b, layer, order, missing, fromStore ? &held : nullptr);
+            collectCached(r.cached, r.outputs);
+            checkRead(r.lost);
+            counters.expertBytesRam += r.missing.size() * bytesPerExpert();
+            admit(b, layer, r.order, r.missing, store ? &r.held : nullptr);
             countStorageReads();
         }
-        mixExperts(b, order, weight, outputs, out);
+        mixExperts(b, r.order, r.weight, r.outputs, out);
+    }
+
+    void NemoChonk::routedExperts(Block& b, const float* in, float* out) {
+        Routed routed;
+        beginExperts(b, in, routed, false);
+        endExperts(b, routed, out);
     }
 
     /// The routed experts of a chunk of tokens at once: every expert the chunk needs is read once and applied to all the tokens that
@@ -1498,7 +1597,9 @@ namespace {
             auto& r = routes[t];
             route(b, in + t * g.dim, r.order, r.weight, r.latent);
             r.outputs.assign(g.expertsPerToken * g.latent, 0.0F);
-            cachedExperts(layer, r.order, r.latent.data(), r.outputs, r.missing, false, {});
+            std::vector<std::uint32_t> cached;
+            submitCached(layer, r.order, r.latent.data(), cached, r.missing);
+            collectCached(cached, r.outputs);
         }
         // Expert by expert: (token, position among its experts) of every use of an expert the device does not hold.
         std::map<std::uint32_t, std::vector<std::pair<std::uint32_t, std::uint32_t>>> uses;
@@ -1574,6 +1675,12 @@ namespace {
                 readNorm(b.attention.read, b.attentionNorm, normed.data());
                 if (b.feedForward == 2) readNorm(b.shortcutRead, b.shortcutNorm, shortcut.data());   // before the mixer writes
             }
+            // The router reads the input of the block, not what the mixer makes of it: the experts can start before the mixer.
+            std::optional<Routed> routed;
+            if (helper && b.feedForward == 2) {
+                const Timer timer(counters.routedExpertSeconds);
+                beginExperts(b, shortcut.data(), routed.emplace(), true);
+            }
             if (b.linearAttention) {
                 const Timer timer(counters.linearAttentionSeconds);
                 linearAttention(b, normed.data(), update.data());
@@ -1594,7 +1701,8 @@ namespace {
             else if (b.feedForward == 2) {
                 {
                     const Timer timer(counters.routedExpertSeconds);
-                    routedExperts(b, shortcut.data(), extra.data());
+                    if (!routed) beginExperts(b, shortcut.data(), routed.emplace(), false);
+                    endExperts(b, *routed, extra.data());
                 }
                 const Timer timer(counters.sharedExpertSeconds);
                 feedForward(b.w1, b.w2, normed.data(), update.data());

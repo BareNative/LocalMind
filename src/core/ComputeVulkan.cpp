@@ -179,6 +179,9 @@ namespace {
             const VkMemoryPropertyFlags visible = VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT;
             inputs  = makeBuffer(ioFloats * sizeof(float), VK_BUFFER_USAGE_STORAGE_BUFFER_BIT, visible | VK_MEMORY_PROPERTY_HOST_CACHED_BIT, visible);
             outputs = makeBuffer(ioFloats * sizeof(float), VK_BUFFER_USAGE_STORAGE_BUFFER_BIT, visible | VK_MEMORY_PROPERTY_HOST_CACHED_BIT, visible);
+            // The experts have buffers of their own: products run between their submission and the collection of their outputs.
+            expertInputs  = makeBuffer(expertIoFloats * sizeof(float), VK_BUFFER_USAGE_TRANSFER_SRC_BIT, visible, visible);
+            expertOutputs = makeBuffer(maxBatch * expertIoFloats * sizeof(float), VK_BUFFER_USAGE_TRANSFER_DST_BIT, visible | VK_MEMORY_PROPERTY_HOST_CACHED_BIT, visible);
             staging = makeBuffer(stagingBytes, VK_BUFFER_USAGE_TRANSFER_SRC_BIT, visible, visible);
             void* mapped = nullptr;
             check(vkMapMemory(device, inputs.memory, 0, VK_WHOLE_SIZE, 0, &mapped), "vkMapMemory");
@@ -187,6 +190,10 @@ namespace {
             outputData = static_cast<float*>(mapped);
             check(vkMapMemory(device, staging.memory, 0, VK_WHOLE_SIZE, 0, &mapped), "vkMapMemory");
             stagingData = static_cast<std::uint8_t*>(mapped);
+            check(vkMapMemory(device, expertInputs.memory, 0, VK_WHOLE_SIZE, 0, &mapped), "vkMapMemory");
+            expertInputData = static_cast<float*>(mapped);
+            check(vkMapMemory(device, expertOutputs.memory, 0, VK_WHOLE_SIZE, 0, &mapped), "vkMapMemory");
+            expertOutputData = static_cast<float*>(mapped);
         }
 
         ~VulkanDevice() override {
@@ -205,6 +212,8 @@ namespace {
             destroy(inputs);
             destroy(outputs);
             destroy(staging);
+            destroy(expertInputs);
+            destroy(expertOutputs);
             if (descriptorPool != VK_NULL_HANDLE) vkDestroyDescriptorPool(device, descriptorPool, nullptr);
             if (pipeline != VK_NULL_HANDLE) vkDestroyPipeline(device, pipeline, nullptr);
             if (shader != VK_NULL_HANDLE) vkDestroyShaderModule(device, shader, nullptr);
@@ -317,6 +326,7 @@ namespace {
             slotWords   = 2 * codeWords + scaleWords1 + scaleWords2;
             const VkDeviceSize slotBytes = VkDeviceSize{slotWords} * 4;
             slotsPerArena                = static_cast<std::uint32_t>(std::min<VkDeviceSize>(arenaBytes, maxRange) / slotBytes);
+            if (latent > expertIoFloats) throw std::runtime_error("unsupported expert geometry");
             if (slotsPerArena == 0 || latent % 32 != 0 || hidden % 32 != 0) throw std::runtime_error("unsupported expert geometry");
             // Scratch: the latent input, then per expert its hidden activation (raw and quantised) and its output.
             scratch = makeBuffer(VkDeviceSize{latent + maxBatch * (2 * hidden + latent)} * sizeof(float),
@@ -379,9 +389,11 @@ namespace {
 
         void submitExperts(std::span<const std::uint32_t> slots, const float* latentInput) override {
             if (slots.size() > maxBatch) throw std::runtime_error("too many experts in one submission");
+            // A submission nobody collected (an error came in between) must be over before its command buffer is reused.
+            if (pendingExperts != 0) check(vkWaitForFences(device, 1, &expertFence, VK_TRUE, UINT64_MAX), "vkWaitForFences");
             pendingExperts = static_cast<std::uint32_t>(slots.size());
             if (pendingExperts == 0) return;
-            std::memcpy(inputData, latentInput, latent * sizeof(float));
+            std::memcpy(expertInputData, latentInput, latent * sizeof(float));
             const std::uint32_t rawBase = latent, quantBase = rawBase + maxBatch * hidden, outBase = quantBase + maxBatch * hidden;
             VkCommandBufferBeginInfo info{};
             info.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO;
@@ -396,7 +408,7 @@ namespace {
                                      0, 1, &b, 0, nullptr, 0, nullptr);
             };
             VkBufferCopy in{0, 0, latent * sizeof(float)};
-            vkCmdCopyBuffer(expertCommand, inputs.buffer, scratch.buffer, 1, &in);
+            vkCmdCopyBuffer(expertCommand, expertInputs.buffer, scratch.buffer, 1, &in);
             barrier();
             const auto bind = [&](std::uint32_t slot) { vkCmdBindDescriptorSets(expertCommand, VK_PIPELINE_BIND_POINT_COMPUTE, expertPipelineLayout, 0, 1, &expertArenas.at(slot / slotsPerArena).set, 0, nullptr); };
             vkCmdBindPipeline(expertCommand, VK_PIPELINE_BIND_POINT_COMPUTE, expertMatvec);
@@ -427,7 +439,7 @@ namespace {
             }
             barrier();
             VkBufferCopy out{VkDeviceSize{outBase} * sizeof(float), 0, VkDeviceSize{pendingExperts} * latent * sizeof(float)};
-            vkCmdCopyBuffer(expertCommand, scratch.buffer, outputs.buffer, 1, &out);
+            vkCmdCopyBuffer(expertCommand, scratch.buffer, expertOutputs.buffer, 1, &out);
             check(vkEndCommandBuffer(expertCommand), "vkEndCommandBuffer");
             VkSubmitInfo submit{};
             submit.sType              = VK_STRUCTURE_TYPE_SUBMIT_INFO;
@@ -440,7 +452,7 @@ namespace {
         void collectExperts(float* out) override {
             if (pendingExperts == 0) return;
             check(vkWaitForFences(device, 1, &expertFence, VK_TRUE, UINT64_MAX), "vkWaitForFences");
-            std::memcpy(out, outputData, std::size_t{pendingExperts} * latent * sizeof(float));
+            std::memcpy(out, expertOutputData, std::size_t{pendingExperts} * latent * sizeof(float));
             pendingExperts = 0;
         }
 
@@ -468,6 +480,7 @@ namespace {
             float         clampScale;
         };
         static constexpr std::uint32_t maxBatch = 16;   // experts evaluated per submission
+        static constexpr std::size_t expertIoFloats = 4096;   // the widest latent space of an expert
 
         static constexpr std::uint32_t maxArenas    = 128;
         static constexpr VkDeviceSize  arenaBytes   = VkDeviceSize{1} << 30;
@@ -550,7 +563,8 @@ namespace {
         std::uint32_t                    pendingExperts = 0;
         float                            clampScale = 16.0F;
         bool                             quantize   = true;
-        Buffer                           inputs, outputs, staging;
+        Buffer                           inputs, outputs, staging, expertInputs, expertOutputs;
+        float *                          expertInputData = nullptr, *expertOutputData = nullptr;
         float *                          inputData = nullptr, *outputData = nullptr;
         std::uint8_t*                    stagingData = nullptr;
         std::vector<Arena>               arenas;
