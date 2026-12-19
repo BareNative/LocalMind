@@ -60,6 +60,7 @@ namespace {
         DenseMatrix          wq, wk, wv, wo, w1, w2, w3;   // w1: the gate, w2: back to the model width, w3: up
         const std::uint16_t *attentionNorm = nullptr, *ffnNorm = nullptr;
         std::size_t          window = 0;   // positions a token attends to, itself included; 0: all of them
+        // The cache keeps the positions that left the window too: a conversation is taken up again by cutting it anywhere.
         // One row per position, the heads of the key/value side one after the other: in BF16, as the model is served, or in
         // FP32 with full-precision intermediates (LoadOptions::trainedQuantization off). One of each pair stays empty.
         std::vector<std::uint16_t> keys, values;
@@ -172,7 +173,9 @@ namespace {
             files.push_back(std::make_unique<io::MappedFile>(info.shards[i]));
         }
         if (progress) progress(0.5, "loading the tokeniser");
-        tokens = std::make_unique<Tokenizer>((std::filesystem::path(info.directory) / "tekken.json").string());
+        const auto tekken = std::filesystem::path(info.directory) / "tekken.json";
+        if (!std::filesystem::exists(tekken)) throw std::runtime_error("this engine reads Tekken tokenisers only, and the model has no tekken.json");
+        tokens = std::make_unique<Tokenizer>(tekken.string());
 
         // params.json (Mistral) and config.json (Hugging Face) name the same things differently.
         const auto number = [&](const char* mistral, const char* hugging, std::int64_t fallback = 0) {

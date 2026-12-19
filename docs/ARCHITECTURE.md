@@ -173,7 +173,8 @@ partagés et FFN 15 ms, tête 8 ms, attention sparse 4 ms. Les produits du tronc
 tenseurs et par l'ordre des lignes de `wq` et `wk`, donc par la paire de composantes que la RoPE fait tourner. Une couche
 est une attention causale à requêtes groupées (avec la fenêtre glissante des modèles qui en ont une) puis une SwiGLU,
 chacune précédée d'une RMSNorm. Les poids sont lus en BF16 dans les fichiers projetés en mémoire, les calculs sont en
-FP32, et le cache d'attention est en BF16 (FP32 avec `trainedQuantization` désactivé). Un prompt se lit par blocs de 32
+FP32, et le cache d'attention est en BF16 (FP32 avec `trainedQuantization` désactivé). Il garde toutes les positions,
+y compris celles qu'une fenêtre glissante ne lit plus : la reprise d'une conversation le coupe à n'importe laquelle. Un prompt se lit par blocs de 32
 tokens. La référence est `MistralForCausalLM` (`MinistralForCausalLM` pour la fenêtre glissante) de `transformers` :
 `tools/gen_dense_reference.py` écrit de petits checkpoints aléatoires dans les deux dispositions, avec leurs logits
 (`tests/data/dense`), que les tests comparent à ceux du moteur.
