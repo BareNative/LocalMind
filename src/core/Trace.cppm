@@ -164,10 +164,12 @@ private:
 
     Json statsEvent(double t) {
         lastStats = t;
-        const double share = limit > 0 ? static_cast<double>(generated) / limit : 0;
+        // The engine counts the tokens it consumed that it does not hand over (the delimiters of the reasoning, the end of sequence).
+        const std::uint32_t total = std::max(generated, latest.generatedTokens);
+        const double share = limit > 0 ? static_cast<double>(total) / limit : 0;
         Json         event = Json::object();
         event.set("type", "stats").set("requestId", id).set("t", t).set("phase", name(current));
-        event.set("generatedTokens", generated).set("reasoningTokens", reasoningTokens).set("answerTokens", answerTokens).set("toolTokens", toolTokens).set("maxTokens", limit);
+        event.set("generatedTokens", total).set("reasoningTokens", reasoningTokens).set("answerTokens", answerTokens).set("toolTokens", toolTokens).set("maxTokens", limit);
         event.set("budgetShare", share).set("reasoningSeconds", reasoningSeconds());
         event.set("promptTokens", latest.promptTokens).set("reusedTokens", latest.reusedTokens).set("expertHits", latest.expertHits).set("expertMisses", latest.expertMisses);
         samples.push_back({t, generated, latest.expertHits, latest.expertMisses});

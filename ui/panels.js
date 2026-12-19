@@ -147,7 +147,7 @@ definePanel({
             text: h("input", { type: "checkbox", id: "history-text", onchange: event => { engineView.includeText = event.target.checked; } }),
         };
         const exportButton = h("button", { type: "button", onclick: exportHistory }, "Exporter en JSONL");
-        const clearButton = h("button", { type: "button", onclick: async () => { await service("clearHistory"); engineView.records = []; engineView.selected = null; paintEngine(); } }, "Effacer");
+        const clearButton = h("button", { type: "button", onclick: async () => { await service("clearHistory"); engineView.records = []; engineView.selected = null; engineView.live = null; paintEngine(); } }, "Effacer");
         const box = h("div", { class: "panel-body" },
             e.title, e.bar, e.phases,
             h("h4", {}, "Prompt"), e.promptBar, e.promptText,
