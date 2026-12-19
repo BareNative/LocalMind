@@ -111,8 +111,8 @@ namespace {
         return request;
     }
 
-    /// Whether to load the drafter: what the request forces (`drafter` true or false with `force`), else what the plan says
-    /// for the way the engine will compute (on the adapter `gpu`, or on the CPU alone when negative).
+    /// What the plan says about the drafter for the way the engine will compute: on the adapter `gpu`, or on the CPU alone
+    /// when negative. A caller that names `drafter` does not ask.
     bool planDrafter(Services& s, const model::ModelInfo& info, const plan::Request& request, int gpu) {
         auto machine = s.machine();
         if (gpu < 0) machine.hasGpu = false, machine.unified = false;
@@ -353,7 +353,7 @@ namespace {
             engine::LoadOptions options;
             options.trainedQuantization = arguments["trainedQuantization"].asBool(true);
             options.gpu                 = arguments["gpu"].isNumber() ? static_cast<int>(arguments["gpu"].asInt()) : s.defaultGpu();
-            options.drafter             = planDrafter(s, info, requestFrom(arguments), options.gpu);
+            options.drafter             = arguments["drafter"].isNull() ? planDrafter(s, info, requestFrom(arguments), options.gpu) : arguments["drafter"].asBool(false);
             try {
                 s.engine = engine::load(info, options, [&](double fraction, const std::string& stage) {
                     const std::scoped_lock lock(s.mutex);

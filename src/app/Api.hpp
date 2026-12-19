@@ -55,7 +55,7 @@ void onGeneration(std::function<void(const std::string& json)> sink);
 ///   download  {repository}   /   cancel {repository}
 ///   load      {repository, trainedQuantization, gpu, contextTokens, drafter}
 ///                                              loads a local model in the engine (one at a time); the drafter of multi-token
-///                                              prediction is loaded when the plan says so, never with drafter false
+///                                              prediction is loaded when the plan says so; drafter true or false forces it
 ///   unload
 ///   chat      {messages: [{role, content, toolCallId, toolCalls: [{id, name, arguments}]}], tools, maxTokens, temperature, reasoningEffort, seed}
 ///                                              answers with the loaded model; the text streams through

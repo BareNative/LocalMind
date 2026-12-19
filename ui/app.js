@@ -359,7 +359,7 @@ $("temperature").addEventListener("input", event => { $("temperature-value").tex
 async function loadModel(id) {
     try {
         document.getElementById("chat").scrollIntoView();
-        await call("load", { repository: id, contextTokens: settings.contextTokens, drafter: settings.drafter });
+        await call("load", { repository: id, contextTokens: settings.contextTokens, drafter: settings.drafter ? undefined : false });   // unchecked forbids the drafter, checked leaves it to the plan
         conversation = [];
         renderConversation();
     } catch (error) { alert(`Chargement impossible : ${error.message}`); }
