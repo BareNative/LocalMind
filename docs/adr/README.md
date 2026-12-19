@@ -34,3 +34,4 @@ qui suit les choix existants n'en demande pas.
 | [0011](0011-readme-en-anglais-et-traductions.md) | README en anglais britannique, traduit dans docs | acceptée |
 | [0012](0012-outils-integres-en-lecture-seule.md) | Exécuter quelques outils intégrés, en lecture seule, après approbation | acceptée |
 | [0013](0013-lectures-directes-des-experts.md) | Lire par E/S directes les experts qui ne tiennent pas en RAM | proposée |
+| [0014](0014-profil-d-usage-des-experts.md) | Garder un profil d'usage des experts d'une session à l'autre | proposée |

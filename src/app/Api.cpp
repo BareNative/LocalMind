@@ -33,6 +33,7 @@ import lm.json;
 import lm.model;
 import lm.openai;
 import lm.plan;
+import lm.profile;
 import lm.tokenizer;
 import lm.tools;
 import lm.trace;
@@ -102,6 +103,26 @@ namespace {
 
     std::unique_ptr<Services> services;
 
+    std::filesystem::path profilePath(const std::string& repository) {
+        return profile::pathOf(util::dataDirectory(), repository);
+    }
+
+    /// Adds what the loaded model selected to its saved profile; called once, before the engine goes. `engineMutex` held.
+    void saveProfile(Services& s) {
+        std::string repository;
+        {
+            const std::scoped_lock lock(s.mutex);
+            repository = s.engineRepository;
+        }
+        if (s.engine && !repository.empty()) profile::record(profilePath(repository), s.engine->expertUsage());
+    }
+
+    /// The request with the hit rates measured on this model, when a profile of it was saved.
+    plan::Request profiled(const model::ModelInfo& info, plan::Request request) {
+        if (const auto saved = profile::load(profilePath(info.repository))) request.expertShare = saved->cumulativeShare();
+        return request;
+    }
+
     Json benchmarksJson(Services& s) {
         const std::scoped_lock lock(s.mutex);
         return Json::object().set("memory", s.memoryBench).set("gpu", s.gpuBench).set("disk", s.diskBench);
@@ -119,7 +140,7 @@ namespace {
     plan::Plan planFor(Services& s, const model::ModelInfo& info, const plan::Request& request, int gpu) {
         auto machine = s.machine();
         if (gpu < 0) machine.hasGpu = false, machine.unified = false;
-        return plan::place(info, machine, request);
+        return plan::place(info, machine, profiled(info, request));
     }
 
     /// The memory of the expert arena: none while every routed expert fits in memory, else what the plan leaves for them.
@@ -134,17 +155,18 @@ namespace {
     }
 
     Json describeModel(Services& s, const model::ModelInfo& info, const plan::Request& request, bool withPresets) {
-        const auto machine = s.machine();
-        Json       out     = Json::object();
+        const auto machine  = s.machine();
+        const auto measured = profiled(info, request);
+        Json       out      = Json::object();
         out.set("info", model::toJson(info));
         out.set("machine", plan::toJson(machine));
-        out.set("plan", plan::toJson(plan::place(info, machine, request)));
+        out.set("plan", plan::toJson(plan::place(info, machine, measured)));
         if (withPresets) {
             Json presets = Json::array();
             for (const auto& preset : plan::presets()) {
                 model::ModelInfo remote = info;
                 remote.complete         = true;   // disk space of a reference machine is not this machine's
-                presets.push(Json::object().set("machine", plan::toJson(preset)).set("plan", plan::toJson(plan::place(remote, preset, request))));
+                presets.push(Json::object().set("machine", plan::toJson(preset)).set("plan", plan::toJson(plan::place(remote, preset, measured))));
             }
             out.set("presets", std::move(presets));
         }
@@ -404,12 +426,20 @@ namespace {
                 s.engineFraction = 0;
                 s.engineStage    = "starting";
             }
+            saveProfile(s);
+            {   // nothing is loaded while the next model comes, so that nothing is saved twice if it fails
+                const std::scoped_lock lock(s.mutex);
+                s.engineRepository.clear();
+                s.promptTokenizer.reset();
+                s.promptWindow = 0;
+            }
             s.engine.reset();
             engine::LoadOptions options;
             options.trainedQuantization = arguments["trainedQuantization"].asBool(true);
             options.gpu                 = arguments["gpu"].isNumber() ? static_cast<int>(arguments["gpu"].asInt()) : s.defaultGpu();
             const auto placement        = planFor(s, info, requestFrom(arguments), options.gpu);
             options.drafter             = arguments["drafter"].isNull() ? placement.drafter : arguments["drafter"].asBool(false);
+            if (const auto saved = profile::load(profilePath(repository))) options.expertProfile = saved->weight;
             options.expertArenaBytes    = arguments["expertArenaGiB"].isNumber() ? arenaOfGiB(arguments["expertArenaGiB"].asNumber()) : arenaOf(placement, info);
             try {
                 s.engine = engine::load(info, options, [&](double fraction, const std::string& stage) {
@@ -435,6 +465,7 @@ namespace {
         if (method == "unload") {
             s.stopGeneration = true;
             const std::scoped_lock engineLock(s.engineMutex);
+            saveProfile(s);
             s.engine.reset();
             const std::scoped_lock lock(s.mutex);
             s.engineRepository.clear();
@@ -577,6 +608,7 @@ std::string run(const RunOptions& options, const std::function<void(const std::s
         load.threads             = options.threads;
         load.gpu                 = options.gpu == -2 ? services->defaultGpu() : options.gpu;
         const auto placement     = planFor(*services, info, plan::Request{}, load.gpu);
+        if (const auto saved = profile::load(profilePath(info.repository))) load.expertProfile = saved->weight;
         load.drafter             = options.drafter < 0 ? placement.drafter : options.drafter > 0;
         load.expertArenaBytes    = options.expertArenaGiB < 0 ? arenaOf(placement, info) : arenaOfGiB(options.expertArenaGiB);
         const auto model = engine::load(info, load, progress);
@@ -592,6 +624,7 @@ std::string run(const RunOptions& options, const std::function<void(const std::s
             if (out) out(event.text, event.reasoning);
             return true;
         });
+        profile::record(profilePath(info.repository), model->expertUsage());
         return engine::toJson(stats).set("engine", model->description()).dump();
     }
     catch (const std::exception& e) {
@@ -861,6 +894,7 @@ void stop() {
     }
     {
         const std::scoped_lock engineLock(services->engineMutex);   // waits for a generation in progress
+        saveProfile(*services);
         services->engine.reset();
     }
     services->wake.notify_all();

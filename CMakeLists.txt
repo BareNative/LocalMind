@@ -41,6 +41,7 @@ target_sources(localmind_core
         src/core/Hardware.cppm
         src/core/Hub.cppm
         src/core/Model.cppm
+        src/core/Profile.cppm
         src/core/Planner.cppm
         src/core/Tokenizer.cppm
         src/core/Kernels.cppm
@@ -115,6 +116,7 @@ if(LOCALMIND_BUILD_TESTS)
         tests/ToolTests.cpp
         tests/EngineTests.cpp
         tests/ExpertStoreTests.cpp
+        tests/ProfileTests.cpp
         tests/ModelTests.cpp)
     target_link_libraries(localmind_tests PRIVATE localmind_api localmind_core WebFront::Bdd)
     target_compile_definitions(localmind_tests PRIVATE LOCALMIND_TEST_DATA="${CMAKE_CURRENT_SOURCE_DIR}/tests/data")
