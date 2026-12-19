@@ -142,6 +142,65 @@ void gdpMixer(lm::compute::Device& device) {
 }
 
 /// Products, rounding, FP8 quantisation and copies chained in a program, then in a second one that finds what the first left.
+/// A feed-forward sublayer as one program, from the read of the residual streams to their write, against the CPU kernels.
+void feedForwardSublayer(lm::compute::Device& device) {
+    constexpr std::uint32_t dim = 192, hidden = 320;
+    std::mt19937                          random(7);
+    std::uniform_real_distribution<float> value(-1.0F, 1.0F);
+    const auto                            values = [&](std::size_t count, float scale) {
+        std::vector<float> out(count);
+        for (auto& v : out) v = lm::kernels::roundBf16(value(random) * scale);
+        return out;
+    };
+    const auto halves = [&](std::size_t count, float scale) {
+        std::vector<std::uint16_t> out(count);
+        for (auto& h : out) h = static_cast<std::uint16_t>(std::bit_cast<std::uint32_t>(lm::kernels::roundBf16(value(random) * scale)) >> 16);
+        return out;
+    };
+    const auto        w1 = halves(hidden * dim, 0.2F), w2 = halves(dim * hidden, 0.2F), gain = halves(dim, 2.0F);
+    const float       read[3] = {0.7F, 0.2F, 0.4F}, write[3] = {0.3F, 0.9F, 0.5F}, retention[3] = {0.8F, 0.6F, 1.0F}, scale = 4.0F, epsilon = 1e-5F;
+    auto              streams = values(3 * dim, 2.0F);
+    const auto        extra   = values(dim, 0.5F);
+
+    // The CPU engine's way: read, two products with the activation between them, the experts' output added, write.
+    std::vector<float> mixed(dim), normed(dim), inner(hidden), update(dim), expected = streams;
+    lm::kernels::mixStreams(read, expected.data(), dim, mixed.data());
+    lm::kernels::rmsNorm(mixed.data(), gain.data(), dim, epsilon, normed.data());
+    lm::kernels::matvecBf16(w1.data(), hidden, dim, normed.data(), inner.data());
+    for (auto& v : inner) v = lm::kernels::roundBf16(v);
+    lm::kernels::clampedRelu2(inner.data(), inner.size(), scale);
+    lm::kernels::matvecBf16(w2.data(), dim, hidden, inner.data(), update.data());
+    for (std::size_t i = 0; i < dim; ++i) update[i] = lm::kernels::roundBf16(update[i]) + extra[i];
+    lm::kernels::writeStreams(update.data(), write, retention, dim, expected.data());
+
+    const auto first  = device.addMatrix(w1.data(), hidden, dim);
+    const auto second = device.addMatrix(w2.data(), dim, hidden);
+    const auto gains  = device.addData(gain.data(), gain.size() * 2);
+    constexpr lm::compute::Address streamsAt = 0, mixedAt = 3 * dim, normedAt = 4 * dim, partialsAt = 5 * dim, innerAt = 6 * dim, updateAt = innerAt + hidden, extraAt = updateAt + dim;
+    device.reserveWorkingMemory(extraAt + dim);
+    std::vector<float>   got(streams.size()), gotNormed(dim);
+    lm::compute::Program program;
+    program.upload(streams.data(), streamsAt, 3 * dim);
+    program.upload(extra.data(), extraAt, dim);
+    program.mixStreams(streamsAt, read, mixedAt, dim);
+    program.rmsNorm(gains, mixedAt, normedAt, partialsAt, dim, epsilon);
+    program.matvec(first, normedAt, innerAt);
+    program.roundBf16(innerAt, hidden);
+    program.clampedRelu2(innerAt, hidden, scale);
+    program.matvec(second, innerAt, updateAt);
+    program.roundBf16(updateAt, dim);
+    program.add(extraAt, updateAt, dim);
+    program.writeStreams(updateAt, write, retention, streamsAt, dim);
+    program.download(streamsAt, got.data(), 3 * dim);
+    program.download(normedAt, gotNormed.data(), dim);
+    device.run(program);
+    const double norm = difference(normed.data(), gotNormed.data(), dim);
+    const double out  = difference(expected.data(), got.data(), expected.size());
+    std::printf("feed-forward sublayer: the normalised read differs from the CPU's by %.2e, the streams by %.2e\n", norm, out);
+    expect(norm < 1e-2, "the read and its RMSNorm are those of the CPU, to the last bits of BF16");
+    expect(out < 1e-2, "the streams written back are those of the CPU");
+}
+
 /// Rounding needs no matrix on the device.
 void roundingAlone(lm::compute::Device& device) {
     std::vector<float> values(64), expected, got(64);
@@ -230,6 +289,11 @@ void chainedSteps(lm::compute::Device& device) {
     expect(refuses([&] { program.copy(0, 32, 64); }), "a copy onto a part of its source is refused");
     expect(refuses([&] { program.fakeQuantFp8(0, 16, 64); }), "an FP8 rounding shifted over its input is refused");
     expect(refuses([&] { program.gdpConvolve(matrix, 0, 32, 160, 64); }), "a convolution whose state covers its input is refused");
+    const float factors[3] = {1.0F, 1.0F, 1.0F};
+    expect(refuses([&] { program.mixStreams(0, factors, 64, 32); }), "a mix that writes into its streams is refused");
+    expect(refuses([&] { program.writeStreams(32, factors, factors, 0, 64); }), "a write whose update lies in the streams is refused");
+    expect(refuses([&] { program.rmsNorm(matrix, 0, 32, 160, 64, 1e-5F); }), "an RMSNorm shifted over its input is refused");
+    expect(refuses([&] { program.add(0, 16, 64); }), "a sum shifted over what it adds is refused");
 
     program.clear();
     program.upload(x.data(), xAt, columns);
@@ -252,6 +316,12 @@ const Scenario gpuChainedSteps{"The steps of a GPU program see what the steps be
             onEveryAdapter(roundingAlone);
             onEveryAdapter(chainedSteps);
         });
+    });
+}};
+
+const Scenario gpuFeedForward{"A feed-forward sublayer in one GPU program computes what the CPU computes", [] {
+    given("every Vulkan adapter, random residual streams and weights", [] {
+        then("read, RMSNorm, products, activation and write give the streams of the CPU kernels", [&] { onEveryAdapter(feedForwardSublayer); });
     });
 }};
 
