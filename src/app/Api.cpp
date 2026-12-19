@@ -317,12 +317,14 @@ namespace {
 
     /// The calls of an answer of the interface that offered the built-in tools. When one of them is a built-in, every call of
     /// the answer needs a result before the model can go on: the built-in ones wait for the user, the others fail at once.
+    /// A call that is not whole, or whose arguments are no JSON, is not among `calls`: the interface leaves it out of the
+    /// conversation it sends back, so it needs no result.
     void awaitApproval(Services& s, const std::string& requestId, const std::vector<ToolCall>& calls) {
-        std::vector<tools::Pending> others;
+        std::vector<tools::Pending> others, evicted;
         Json                        waiting = Json::array();
         for (const auto& call : calls)
             if (s.builtins->has(call.name)) {
-                s.approvals.add(requestId, call);
+                for (auto& old : s.approvals.add(requestId, call)) evicted.push_back(std::move(old));
                 waiting.push(Json::object().set("callId", call.id).set("name", call.name).set("arguments", call.arguments));
             }
             else
@@ -330,6 +332,7 @@ namespace {
         if (waiting.items().empty()) return;
         notify(s, Json::object().set("type", "tool_approval").set("requestId", requestId).set("calls", std::move(waiting)));
         for (const auto& other : others) settle(s, other, {false, "LocalMind cannot run this function"}, "failed", 0);
+        for (const auto& old : evicted) settle(s, old, {false, "too many calls were waiting for a decision: this one was not run"}, "failed", 0);
     }
 
     Json dispatch(Services& s, const std::string& method, const Json& arguments) {

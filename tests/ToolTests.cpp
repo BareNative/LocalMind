@@ -196,7 +196,9 @@ const Scenario approvals{"A call waits for the user and is decided once", [] {
         });
         then("the oldest leave when too many wait", [] {
             lm::tools::Approvals approvals(2);
-            for (const char* id : {"c1", "c2", "c3"}) approvals.add("r", {id, "read_file", "{}"});
+            expect(approvals.add("r", {"c1", "read_file", "{}"}).empty() && approvals.add("r", {"c2", "read_file", "{}"}).empty(), "there is room for two");
+            const auto evicted = approvals.add("r", {"c3", "read_file", "{}"});
+            expect(evicted.size() == 1 && evicted.front().call.id == "c1", "the one that leaves is given back, to be answered");
             expect(!approvals.take("c1") && approvals.take("c2") && approvals.take("c3"), "the two newest remain");
         });
     });
