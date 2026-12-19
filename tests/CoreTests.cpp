@@ -109,6 +109,11 @@ const Scenario densePlacement{"A dense model puts its head and layers in VRAM an
         bool       layers  = false;
         for (const auto& a : without.allocations) layers = layers || (a.what == "Couches sur le GPU" && a.bytes > 0);
         expect(layers, "layers in VRAM without the head");
+        small.weights.headBytes = 200 * GiB;
+        const auto nowhere = lm::plan::place(small, machine, {.contextTokens = 8192});
+        bool       listed  = false;
+        for (const auto& a : nowhere.allocations) listed = listed || (a.what == "Tête de sortie" && a.tier == lm::plan::Tier::ssd);
+        expect(!nowhere.fits && listed, "a head that fits nowhere is listed, and the model does not fit");
         const auto limited = lm::plan::place(info, machine, {.contextTokens = 8192, .vramLimitBytes = 2 * GiB});
         expect(limited.vramBudget == 2 * GiB && limited.vramBytes <= 2 * GiB, "a limit on the device memory is respected");
     });

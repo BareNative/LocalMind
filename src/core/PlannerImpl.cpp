@@ -293,8 +293,15 @@ Plan place(const model::ModelInfo& model, const Machine& machine, const Request&
         const std::int64_t  headDim = number("head_dim", "head_dim", heads > 0 ? a.dim / heads : 0);
         const std::uint64_t cache   = request.contextTokens * a.layers * static_cast<std::uint64_t>(std::max<std::int64_t>(0, kvHeads * headDim)) * 2 * (request.trainedQuantization ? 2 : 4);
         const bool          gpu     = machine.hasGpu && take(vram, w.headBytes);
+        bool                headPaged = false;
         if (gpu) add("Tête de sortie", Tier::vram, w.headBytes);
         else if (take(ram, w.headBytes)) add("Tête de sortie", Tier::ram, w.headBytes);
+        else {
+            add("Tête de sortie", Tier::ssd, w.headBytes, "chaque token la relit");
+            headPaged = true;
+            plan.fits = false;
+            plan.notes.push_back("La tête de sortie ne tient ni en VRAM ni en RAM.");
+        }
         if (take(ram, cache)) add("Cache d'attention (" + std::to_string(request.contextTokens) + " tokens)", Tier::ram, cache, "clés et valeurs, lues par le CPU");
         else {
             plan.fits = false;
@@ -312,8 +319,8 @@ Plan place(const model::ModelInfo& model, const Machine& machine, const Request&
         add("Couches paginées depuis le SSD", Tier::ssd, ssdBytes, "chaque token relit ces couches");
         if (take(ram, w.embeddingBytes)) add("Table d'embeddings", Tier::ram, w.embeddingBytes);
         plan.bytesPerTokenVram = static_cast<double>(gpuBytes + (gpu ? w.headBytes : 0));
-        plan.bytesPerTokenRam  = static_cast<double>(cpuBytes + (gpu ? 0 : w.headBytes));
-        plan.bytesPerTokenSsd  = static_cast<double>(ssdBytes);
+        plan.bytesPerTokenRam  = static_cast<double>(cpuBytes + (gpu || headPaged ? 0 : w.headBytes));
+        plan.bytesPerTokenSsd  = static_cast<double>(ssdBytes + (headPaged ? w.headBytes : 0));
         if (plan.bytesPerTokenVram > 0) seconds += plan.bytesPerTokenVram / gpuRate;
         seconds += plan.bytesPerTokenRam / ramRate + plan.bytesPerTokenSsd / ssdRate;
         if (ssdBytes > 0) plan.notes.push_back("Un modèle dense relit toutes ses couches à chaque token : celles laissées sur le SSD dominent le temps.");
