@@ -203,6 +203,17 @@ std::string writeByteTokenizer(const std::string& version, const std::vector<std
     return path.string();
 }
 
+const Scenario tekkenBlankStart{"A tekken.json that opens with blank lines is still read as one", [] {
+    given("a tekken.json preceded by a new line, as the tag of a SentencePiece model reads", [] {});
+    then("it loads as Tekken", [] {
+        const auto path = writeByteTokenizer("v3", {"<unk>", "<s>", "</s>"});
+        const auto text = lm::util::readFile(path);
+        std::ofstream(path, std::ios::binary) << "\n  " << text.value_or(std::string{});
+        expect(lm::Tokenizer(path).vocabularySize() == 259, "every token is there");
+        std::filesystem::remove(path);
+    });
+}};
+
 const Scenario olderToolCalls{"The calls of the older formats are read back", [] {
     given("a reply with a list of calls (v3, v7), and one with call ids (v11)", [] {});
     then("both give the functions, their arguments and their ids", [] {

@@ -287,9 +287,11 @@ std::vector<std::string_view> tekkenSplit(std::string_view text) {
 Tokenizer::Tokenizer(const std::string& path) {
     const auto text = util::readFile(path);
     if (!text) throw std::runtime_error("cannot read " + path);
-    // A tekken.json is a JSON object; a SentencePiece model is a protocol buffer, whose first byte is the tag of its pieces.
-    if (!text->empty() && text->front() == '\n') loadSentencePiece(path, *text);
-    else loadTekken(path, *text);
+    // A tekken.json is a JSON object, maybe after some blank space. A SentencePiece model is a protocol buffer: the tag of its
+    // first piece reads as a new line, but what follows is the length of that piece, never a brace.
+    const auto first = text->find_first_not_of(" \t\r\n");
+    if (first != std::string::npos && (*text)[first] == '{') loadTekken(path, *text);
+    else loadSentencePiece(path, *text);
     if (tokens.empty()) throw std::runtime_error("empty vocabulary in " + path);
     bosId = control("<s>");
     eosId = control("</s>");
