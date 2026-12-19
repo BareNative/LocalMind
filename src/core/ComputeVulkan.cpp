@@ -390,6 +390,9 @@ namespace {
             grow(hostDownload, downloadData, downloadFloats, downloaded, VK_BUFFER_USAGE_TRANSFER_DST_BIT,
                  VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT | VK_MEMORY_PROPERTY_HOST_CACHED_BIT);
             begin();
+            // What earlier programs wrote in the working memory and the stores: the fence their run waited on made it available,
+            // not yet visible to the steps of this one.
+            barrier();
             Recording recording;
             std::size_t sent = 0, received = 0;
             try {
@@ -675,6 +678,16 @@ namespace {
                 if (input.space == output.space && input.begin < output.end && output.begin < input.end) throw std::runtime_error("a step of the program writes over what it reads");
         }
 
+        /// What compute shaders and transfers wrote before it is seen by those after it.
+        void barrier() {
+            VkMemoryBarrier b{};
+            b.sType         = VK_STRUCTURE_TYPE_MEMORY_BARRIER;
+            b.srcAccessMask = VK_ACCESS_SHADER_WRITE_BIT | VK_ACCESS_TRANSFER_WRITE_BIT;
+            b.dstAccessMask = VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT | VK_ACCESS_TRANSFER_READ_BIT | VK_ACCESS_TRANSFER_WRITE_BIT;
+            vkCmdPipelineBarrier(command, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_TRANSFER_BIT, 0, 1, &b, 0,
+                                 nullptr, 0, nullptr);
+        }
+
         /// A barrier when the step touches what an earlier one wrote, or writes what an earlier one read.
         void order(Recording& recording, std::initializer_list<Range> reads, std::initializer_list<Range> writes) {
             const auto check_ = [&](const Range& r) {
@@ -691,12 +704,7 @@ namespace {
                 needed = needed || overlap(recording.written, r) || overlap(recording.read, r);
             }
             if (needed) {
-                VkMemoryBarrier b{};
-                b.sType         = VK_STRUCTURE_TYPE_MEMORY_BARRIER;
-                b.srcAccessMask = VK_ACCESS_SHADER_WRITE_BIT | VK_ACCESS_TRANSFER_WRITE_BIT;
-                b.dstAccessMask = VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT | VK_ACCESS_TRANSFER_READ_BIT | VK_ACCESS_TRANSFER_WRITE_BIT;
-                vkCmdPipelineBarrier(command, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_TRANSFER_BIT, 0,
-                                     1, &b, 0, nullptr, 0, nullptr);
+                barrier();
                 recording.read.clear();
                 recording.written.clear();
             }
