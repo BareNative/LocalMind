@@ -133,7 +133,7 @@ Wenn nicht alle gerouteten Experten in den Speicher passen, werden sie gemäß d
 gelesen; `--expert-ram <GiB>` legt die Größe dieser Arena für `--run` fest (0: Gewichtsdateien bleiben in den Speicher
 eingeblendet).
 
-`--vram <GiB>` begrenzt den Gerätespeicher, den `--run` nutzt; was nicht hineinpasst, bleibt auf der CPU.
+`--vram <GiB>` begrenzt den Gerätespeicher, den `--run` für die Gewichte nutzt; was nicht hineinpasst, bleibt auf der CPU.
 
 `--int8-experts` berechnet die gerouteten Experten mit ganzzahligen W4A8-Produkten (int8-Aktivierungen): auf dem Prozessor
 schneller, aber nicht die Arithmetik des Trainings, die Ausgaben weichen also ab. Eine Grafikkarte, deren Treiber gepackte ganzzahlige

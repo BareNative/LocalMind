@@ -221,7 +221,7 @@ void usage() {
               "      [--no-prefetch]            start the routed experts after the mixer of their block, not beside it\n"
               "      [--int8-experts]           integer W4A8 products for the routed experts (the outputs differ; default:\n"
               "                                 the float reference)\n"
-              "      [--vram <GiB>]             device memory the engine may use (default: what is free)\n"
+              "      [--vram <GiB>]             device memory given to the weights (default: what is free)\n"
               "      [--expert-ram <GiB>]       read the routed experts with direct I/O into this much memory (0: map the\n"
               "                                 files; default: as the placement plan says)\n"
               "\n"

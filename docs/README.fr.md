@@ -130,7 +130,7 @@ Les modèles sont cherchés dans le cache Hugging Face (`~/.cache/huggingface/hu
 Quand les experts routés ne tiennent pas tous en mémoire, ils sont lus par E/S directes, selon le plan de placement ;
 `--expert-ram <Gio>` fixe la taille de cette arène pour `--run` (0 : les fichiers de poids restent projetés en mémoire).
 
-`--vram <Gio>` limite la mémoire du périphérique qu'utilise `--run` ; ce qui n'y tient pas reste sur le CPU.
+`--vram <Gio>` limite la mémoire du périphérique que `--run` donne aux poids ; ce qui n'y tient pas reste sur le CPU.
 
 `--int8-experts` calcule les experts routés avec des produits entiers W4A8 (activations int8), plus rapides sur le
 processeur mais qui ne sont pas l'arithmétique de l'entraînement : les sorties diffèrent. Une carte dont le pilote a les produits

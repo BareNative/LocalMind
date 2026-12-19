@@ -132,7 +132,7 @@ or `LOCALMIND_MODELS`). An `HF_TOKEN` is passed on for gated repositories.
 When the routed experts do not all fit in memory, they are read with direct I/O, as the placement plan says;
 `--expert-ram <GiB>` sets the size of that arena for `--run` (0: leave the weight files memory-mapped).
 
-`--vram <GiB>` limits the device memory `--run` uses; what does not fit stays on the CPU.
+`--vram <GiB>` limits the device memory `--run` gives to the weights; what does not fit stays on the CPU.
 
 `--int8-experts` computes the routed experts with integer W4A8 products (int8 activations), faster on the processor but not
 the arithmetic the model was trained with: the outputs differ. An adapter whose driver has packed integer

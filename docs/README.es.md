@@ -132,7 +132,7 @@ Los modelos se buscan en la caché de Hugging Face (`~/.cache/huggingface/hub`) 
 Cuando los expertos enrutados no caben todos en la memoria, se leen con E/S directa, según el plan de colocación;
 `--expert-ram <GiB>` fija el tamaño de esa arena para `--run` (0: los ficheros de pesos quedan proyectados en memoria).
 
-`--vram <GiB>` limita la memoria del dispositivo que usa `--run`; lo que no cabe se queda en la CPU.
+`--vram <GiB>` limita la memoria del dispositivo que `--run` dedica a los pesos; lo que no cabe se queda en la CPU.
 
 `--int8-experts` calcula los expertos enrutados con productos enteros W4A8 (activaciones int8): más rápidos en el
 procesador, pero no son la aritmética del entrenamiento, así que las salidas difieren. Una tarjeta cuyo controlador ofrece productos escalares
