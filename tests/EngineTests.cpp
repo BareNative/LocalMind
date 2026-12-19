@@ -314,6 +314,11 @@ const Scenario engineThroughTheArena{"The engine reading experts through the are
             };
             expect(ask(*mapped, 1) == ask(*direct, 1), "token by token");
             expect(ask(*mapped, 7) == ask(*direct, 7), "with a prompt read in chunks, more experts per layer than the arena holds");
+            const auto fromMemory = mapped->stats(), fromStorage = direct->stats();
+            expect(fromMemory.expertBytesSsd == 0 && fromMemory.ssdReads == 0 && fromMemory.expertBytesRam > 0 && fromMemory.expertBytesVram == 0, "the mapped files count as memory");
+            expect(fromStorage.expertBytesRam == fromMemory.expertBytesRam, "the CPU computes the same experts either way");
+            expect(fromStorage.ssdReads > 0 && fromStorage.expertBytesSsd >= fromStorage.ssdReads * fromStorage.expertBytes / fromStorage.expertReads && fromStorage.ssdReadSeconds > 0,
+                   "and what the arena read from the storage is counted, with the time it took");
 
             // On an adapter whose memory holds the trunk and only a few experts, the others are read through the arena and uploaded from it.
             if (!lm::compute::available()) return;
@@ -331,7 +336,9 @@ const Scenario engineThroughTheArena{"The engine reading experts through the are
                 onGpu.expertArenaBytes   = 1;
                 const auto streamed      = lm::engine::load(info, onGpu);
                 expect(ask(*some, 1) == ask(*streamed, 1) && ask(*some, 7) == ask(*streamed, 7), "the generations of the adapter are the same with its experts read through the arena");
-                expect(streamed->stats().expertUploads > 0, "experts were uploaded from the arena");
+                const auto figures = streamed->stats();
+                expect(figures.expertUploads > 0, "experts were uploaded from the arena");
+                expect(figures.expertBytesVram > 0 && figures.expertBytesRam > 0 && figures.expertBytesSsd > 0, "each of the three tiers was read");
             }
         });
     });

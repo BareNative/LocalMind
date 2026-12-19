@@ -281,6 +281,15 @@ function renderEngine(state) {
         ? `${fr0.format(stats.expertReads)} lectures d'experts · ${fr.format(stats.expertBytes / GiB / Math.max(1, tokens))} Gio d'experts lus par token` +
           (stats.distinctExperts ? ` · ${fr0.format(stats.distinctExperts)} experts distincts sollicités depuis le chargement` : "")
         : "";
+    const tiers = [["VRAM", stats.expertBytesVram, "--vram"], ["RAM", stats.expertBytesRam, "--ram"], ["SSD", stats.expertBytesSsd, "--ssd"]];
+    const read = tiers.reduce((sum, t) => sum + (t[1] || 0), 0);
+    $("tier-box").hidden = !read;
+    if (read) {
+        $("tier-stack").replaceChildren(...tiers.map(t => h("i", { style: `width:${100 * t[1] / read}%;background:${css(t[2])}`, title: `${t[0]} : ${gio(t[1])}` })));
+        $("tier-text").textContent = tiers.map(t => `${t[0]} ${gio(t[1])}`).join(" · ") +
+            (stats.ssdReadSeconds > 0 ? ` · SSD lu à ${fr.format(stats.expertBytesSsd / stats.ssdReadSeconds / 1e9)} Go/s` : "") +
+            (state.description && !state.description.expertArenaSlots ? " · fichiers projetés en mémoire : les lectures du SSD par le système ne sont pas comptées" : "");
+    }
     const d = state.description;
     $("engine-backend").textContent = d ? (d.backend === "vulkan" ? `GPU · ${d.device.replace(/\s*\(.*\)/, "")} · ${gio(d.vramBytes)} en VRAM` : `CPU · ${d.threads} fils d'exécution`) : "";
     const served = stats.expertHits + stats.expertMisses;

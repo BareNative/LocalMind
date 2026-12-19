@@ -36,3 +36,19 @@ cache.
 
 LocalMind choisit ce qui reste en RAM et lit les experts en parallèle. En contrepartie, l'arène est de la mémoire que le système
 ne peut pas reprendre, contrairement au cache de pages, et les experts que le cache de pages détenait déjà sont relus.
+
+## Mesures
+
+Ryzen 9 3900X, Radeon AI PRO R9700, modèle sur un NVMe PCIe 4.0 ; Mistral 5 Nano, 128 tokens générés, arène de 1 à 20 Gio,
+20,6 Gio lus sur le SSD en 6 595 lectures. La sonde du disque (`--bench`) donne 6,6 Go/s avec huit lectures en parallèle.
+
+| Ce qui est mesuré | Débit |
+| --- | --- |
+| Pendant la génération (ligne de commande) | 3,6 à 3,9 Go/s |
+| Arène préparée, 2 à 3 experts demandés à la fois, sans pause (micro-mesure) | 4,7 à 5,5 Go/s |
+| Les mêmes, après 10 ms sans lecture (micro-mesure) | 2,0 à 2,4 Go/s |
+| Emplacements neufs, dont les défauts de page tombent pendant la lecture (micro-mesure) | 2,4 Go/s |
+
+Une couche n'a que deux ou trois experts absents en moyenne, et le mixer sépare ces rafales : le disque n'est pas occupé en
+continu et repart d'un état de repos. Le débit de la sonde n'est donc pas atteint. L'arène est préparée à l'ouverture pour que
+les défauts de page ne s'y ajoutent pas.
