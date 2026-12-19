@@ -206,6 +206,7 @@ private:
         // that complete a character cut by it, so that it is checked like the others.
         std::string content(maxFileBytes + 4, '\0');
         in.read(content.data(), static_cast<std::streamsize>(content.size()));
+        if (in.bad()) return {false, "the file cannot be read"};   // a part must not pass for the whole
         content.resize(static_cast<std::size_t>(in.gcount()));
         const bool  truncated = content.size() > maxFileBytes;
         std::size_t kept      = 0;
