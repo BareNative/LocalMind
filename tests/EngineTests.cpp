@@ -559,12 +559,15 @@ const Scenario engineThroughTheArena{"The engine reading experts through the are
                 const auto some          = lm::engine::load(info, onGpu);
                 onGpu.expertArenaBytes   = 1;
                 const auto streamed      = lm::engine::load(info, onGpu);
-                expect(ask(*some, 1) == ask(*streamed, 1) && ask(*some, 7) == ask(*streamed, 7), "the generations of the adapter are the same with its experts read through the arena");
+                const bool sameTokenByToken = ask(*some, 1) == ask(*streamed, 1);
+                // Of the cold cache: once it holds what these questions ask for most, a generation may upload nothing.
+                const auto cold = streamed->stats();
+                expect(sameTokenByToken && ask(*some, 7) == ask(*streamed, 7), "the generations of the adapter are the same with its experts read through the arena");
                 auto inTurn     = onGpu;
                 inTurn.prefetch = false;
                 expect(ask(*lm::engine::load(info, inTurn), 1) == ask(*streamed, 1), "and those of experts started before the mixer, whose products run meanwhile");
                 const auto figures = streamed->stats();
-                expect(figures.expertUploads > 0, "experts were uploaded from the arena");
+                expect(cold.expertUploads > 0, "experts were uploaded from the arena");
                 expect(figures.expertBytesVram > 0 && figures.expertBytesRam > 0 && figures.expertBytesSsd > 0, "each of the three tiers was read");
 
                 // The same adapter, its cache filled from the profile of the session above.
@@ -575,7 +578,7 @@ const Scenario engineThroughTheArena{"The engine reading experts through the are
                 while (warmedUp->warm(3)) {
                 }
                 const auto before = ask(*some, 1);
-                expect(ask(*warmedUp, 1) == before && warmedUp->stats().expertUploads <= figures.expertUploads, "a cache filled from the profile generates the same");
+                expect(ask(*warmedUp, 1) == before && warmedUp->stats().expertUploads <= cold.expertUploads, "a cache filled from the profile generates the same");
             }
         });
     });
