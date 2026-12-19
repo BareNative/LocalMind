@@ -56,7 +56,8 @@ Die Oberfläche ist derzeit auf Französisch.
 | Vulkan-GPU-Engine: Rumpf und Kopf im VRAM, Experten-Cache bei Bedarf gefüllt, fehlende Experten rechnet die CPU | funktioniert auf Radeon (RADV); noch nicht auf NVIDIA, Intel oder Apple erprobt |
 | Multi-Token-Vorhersage (MTP): drei Entwurfstoken, die der Rumpf prüft | funktioniert; schneller auf der CPU, langsamer auf der GPU, wo sie deshalb nicht geladen wird ([ADR 0010](adr/0010-charger-le-drafter-la-ou-il-accelere.md)) |
 | SSD-Ebene: Experten, die nicht in den RAM passen, werden per Direktzugriff in eine RAM-Arena gelesen ([ADR 0013](adr/0013-lectures-directes-des-experts.md)) | funktioniert unter Linux; unter Windows und macOS in der CI gebaut und getestet |
-| Dauerhaftes Nutzungsprofil, Bildeingabe | offen |
+| Nutzungsprofil der Experten, von Sitzung zu Sitzung gespeichert und vom Planer verwendet ([ADR 0014](adr/0014-profil-d-usage-des-experts.md)) | funktioniert |
+| Bildeingabe | offen |
 | Ältere (dichte) Mistral-Modelle | werden erkannt und eingeplant, noch nicht ausgeführt |
 
 ## Leistung

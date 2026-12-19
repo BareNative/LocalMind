@@ -40,6 +40,9 @@ struct LoadOptions {
     /// System memory for the routed experts that do not all fit in it: they are read from the weight files with direct I/O
     /// into an arena of this size (docs/adr/0013). 0: the weight files stay mapped, and the page cache is the RAM tier.
     std::uint64_t expertArenaBytes = 0;
+    /// The usage profile saved by earlier sessions, [moeLayer * experts + expert] (profile::Profile::weight): what it
+    /// ranks high is kept in the expert caches in preference. Empty, or of another size: every expert starts equal.
+    std::vector<float> expertProfile;
 };
 
 struct SamplingOptions {
