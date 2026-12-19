@@ -31,3 +31,4 @@ qui suit les choix existants n'en demande pas.
 | [0008](0008-historique-des-requetes-en-memoire.md) | Historique des requêtes en mémoire, exporté à la demande | acceptée |
 | [0009](0009-annuler-les-tokens-refuses-par-copie-des-memoires.md) | Annuler les tokens refusés en restaurant une copie des mémoires récurrentes | acceptée |
 | [0010](0010-charger-le-drafter-la-ou-il-accelere.md) | Charger le drafter seulement là où la mesure montre un gain | acceptée |
+| [0011](0011-readme-en-anglais-et-traductions.md) | README en anglais britannique, traduit dans docs | acceptée |
