@@ -3,7 +3,7 @@
 // Created: 2026-12-18
 //
 // LocalMind — core
-// Role: CPU kernels: the number formats of the Mistral 5 checkpoints (BF16, FP8 E4M3, MXFP4) and the products built on them; the reference the GPU is checked against.
+// Role: CPU kernels: the number formats of the Mistral 5 checkpoints (BF16, FP8 E4M3 and its one-byte matrices, MXFP4) and the products built on them; the reference the GPU is checked against.
 // Thread: worker-safe (a shared pool of worker threads) | Alloc: heap-init (the pool, at first use)
 // LLM: Portable C++ with AVX2/FMA paths; the order of the arithmetic is part of the contract (docs/adr/0004)
 
@@ -86,6 +86,19 @@ void matvecBf16(const std::uint16_t* weights, std::size_t rows, std::size_t colu
 void matmulBf16(const std::uint16_t* weights, std::size_t rows, std::size_t columns, const float* x, std::size_t count, float* y);
 /// Same, for the rows listed in `rowIndices` only (y has one entry per listed row).
 void matvecBf16Rows(const std::uint16_t* weights, std::size_t columns, const std::uint32_t* rowIndices, std::size_t count, const float* x, float* y);
+
+// --- Trunk matrices in FP8: one byte per weight ----------------------------------------------------------------------
+// A weight is an E4M3 code, and 32 consecutive weights of a row share a power-of-two scale, kept as the exponent field of
+// that float (0: the block is zero). Rows of `columns` codes (a multiple of 32) and of columns / 32 scales.
+
+/// Packs the latent weights a checkpoint keeps in BF16 into the FP8 weights the model runs with: each is rounded to E4M3
+/// under the scale of its block (`scales`: rows x columns / 32 floats). Returns false, leaving the output unusable, when a
+/// positive scale is not a power of two one byte can hold.
+bool packFp8(const std::uint16_t* latent, const float* scales, std::size_t rows, std::size_t columns, std::uint8_t* codes, std::uint8_t* exponents);
+/// y = W x. The same bits as matvecBf16 gives on the same weights held in BF16: the arithmetic and its order are its own.
+void matvecFp8(const std::uint8_t* codes, const std::uint8_t* exponents, std::size_t rows, std::size_t columns, const float* x, float* y);
+/// The same for `count` vectors, as matmulBf16.
+void matmulFp8(const std::uint8_t* codes, const std::uint8_t* exponents, std::size_t rows, std::size_t columns, const float* x, std::size_t count, float* y);
 
 /// y = W x for a packed MXFP4 matrix: `codes` holds two E2M1 codes per byte (low nibble first), rows x columns/2
 /// bytes; `scales` one E8M0 exponent per 32 weights, rows x columns/32 bytes. Single-threaded: callers run experts
@@ -281,31 +294,68 @@ namespace detail {
         bool                     stopping = false;
     };
 
-    inline float dotBf16(const std::uint16_t* w, const float* x, std::size_t count) {
+    /// The dot product of every trunk matrix, whatever holds its weights: `eight(i)` gives the weights i to i + 7,
+    /// `one(i)` the weight i. One order of the arithmetic, so that two formats of the same weights give the same bits.
+    template <class Eight, class One>
+    inline float dotWeights(const float* x, std::size_t count, [[maybe_unused]] const Eight& eight, const One& one) {
 #if defined(LM_AVX2)
         __m256      acc0 = _mm256_setzero_ps(), acc1 = _mm256_setzero_ps(), acc2 = _mm256_setzero_ps(), acc3 = _mm256_setzero_ps();
         std::size_t i = 0;
-        const auto  load = [](const std::uint16_t* p) {
-            return _mm256_castsi256_ps(_mm256_slli_epi32(_mm256_cvtepu16_epi32(_mm_loadu_si128(reinterpret_cast<const __m128i*>(p))), 16));
-        };
         for (; i + 32 <= count; i += 32) {
-            acc0 = _mm256_fmadd_ps(load(w + i), _mm256_loadu_ps(x + i), acc0);
-            acc1 = _mm256_fmadd_ps(load(w + i + 8), _mm256_loadu_ps(x + i + 8), acc1);
-            acc2 = _mm256_fmadd_ps(load(w + i + 16), _mm256_loadu_ps(x + i + 16), acc2);
-            acc3 = _mm256_fmadd_ps(load(w + i + 24), _mm256_loadu_ps(x + i + 24), acc3);
+            acc0 = _mm256_fmadd_ps(eight(i), _mm256_loadu_ps(x + i), acc0);
+            acc1 = _mm256_fmadd_ps(eight(i + 8), _mm256_loadu_ps(x + i + 8), acc1);
+            acc2 = _mm256_fmadd_ps(eight(i + 16), _mm256_loadu_ps(x + i + 16), acc2);
+            acc3 = _mm256_fmadd_ps(eight(i + 24), _mm256_loadu_ps(x + i + 24), acc3);
         }
-        for (; i + 8 <= count; i += 8) acc0 = _mm256_fmadd_ps(load(w + i), _mm256_loadu_ps(x + i), acc0);
+        for (; i + 8 <= count; i += 8) acc0 = _mm256_fmadd_ps(eight(i), _mm256_loadu_ps(x + i), acc0);
         __m256 acc  = _mm256_add_ps(_mm256_add_ps(acc0, acc1), _mm256_add_ps(acc2, acc3));
         __m128 low  = _mm_add_ps(_mm256_castps256_ps128(acc), _mm256_extractf128_ps(acc, 1));
         low         = _mm_add_ps(low, _mm_movehl_ps(low, low));
         float total = _mm_cvtss_f32(_mm_add_ss(low, _mm_shuffle_ps(low, low, 1)));
-        for (; i < count; ++i) total += bf16ToFloat(w[i]) * x[i];
+        for (; i < count; ++i) total += one(i) * x[i];
         return total;
 #else
         float total = 0;
-        for (std::size_t i = 0; i < count; ++i) total += bf16ToFloat(w[i]) * x[i];
+        for (std::size_t i = 0; i < count; ++i) total += one(i) * x[i];
         return total;
 #endif
+    }
+
+    inline float dotBf16(const std::uint16_t* w, const float* x, std::size_t count) {
+#if defined(LM_AVX2)
+        const auto eight = [w](std::size_t i) {
+            return _mm256_castsi256_ps(_mm256_slli_epi32(_mm256_cvtepu16_epi32(_mm_loadu_si128(reinterpret_cast<const __m128i*>(w + i))), 16));
+        };
+#else
+        const auto eight = [](std::size_t) {};
+#endif
+        return dotWeights(x, count, eight, [w](std::size_t i) { return bf16ToFloat(w[i]); });
+    }
+
+    /// The value of an E4M3 code, without a table: the SIMD path below does the same eight at a time.
+    inline float e4m3Value(std::uint8_t code) {
+        const std::uint32_t magnitude = code & 0x7FU;
+        // Below 8, a subnormal: a multiple of 2^-9. Above, the exponent and mantissa only move, the bias from 7 to 127.
+        const float value = magnitude < 8 ? static_cast<float>(magnitude) * 0.001953125F : std::bit_cast<float>((magnitude << 20) + (120U << 23));
+        return (code & 0x80U) != 0 ? -value : value;
+    }
+
+    inline float dotFp8(const std::uint8_t* codes, const std::uint8_t* exponents, const float* x, std::size_t count) {
+        const auto scale = [exponents](std::size_t i) { return std::bit_cast<float>(static_cast<std::uint32_t>(exponents[i / 32]) << 23); };
+#if defined(LM_AVX2)
+        const auto eight = [&](std::size_t i) {
+            const __m256i code      = _mm256_cvtepu8_epi32(_mm_loadl_epi64(reinterpret_cast<const __m128i*>(codes + i)));
+            const __m256i magnitude = _mm256_and_si256(code, _mm256_set1_epi32(0x7F));
+            const __m256  normal    = _mm256_castsi256_ps(_mm256_add_epi32(_mm256_slli_epi32(magnitude, 20), _mm256_set1_epi32(120 << 23)));
+            const __m256  subnormal = _mm256_mul_ps(_mm256_cvtepi32_ps(magnitude), _mm256_set1_ps(0.001953125F));
+            const __m256  value     = _mm256_blendv_ps(normal, subnormal, _mm256_castsi256_ps(_mm256_cmpgt_epi32(_mm256_set1_epi32(8), magnitude)));
+            const __m256  sign      = _mm256_castsi256_ps(_mm256_slli_epi32(_mm256_and_si256(code, _mm256_set1_epi32(0x80)), 24));
+            return _mm256_mul_ps(_mm256_xor_ps(value, sign), _mm256_set1_ps(scale(i)));
+        };
+#else
+        const auto eight = [](std::size_t) {};
+#endif
+        return dotWeights(x, count, eight, [&](std::size_t i) { return e4m3Value(codes[i]) * scale(i); });
     }
 }   // namespace detail
 
@@ -368,6 +418,45 @@ void matmulBf16(const std::uint16_t* weights, std::size_t rows, std::size_t colu
     parallelFor(rows, std::max<std::size_t>(1, 65536 / std::max<std::size_t>(1, columns)), [&](std::size_t begin, std::size_t end) {
         for (std::size_t r = begin; r < end; ++r)
             for (std::size_t t = 0; t < count; ++t) y[t * rows + r] = dotBf16(weights + r * columns, x + t * columns, columns);
+    });
+}
+
+bool packFp8(const std::uint16_t* latent, const float* scales, std::size_t rows, std::size_t columns, std::uint8_t* codes, std::uint8_t* exponents) {
+    const std::size_t blocks = columns / 32;
+    std::atomic<bool> exact{true};
+    parallelFor(rows, 8, [&](std::size_t begin, std::size_t end) {
+        for (std::size_t r = begin; r < end; ++r)
+            for (std::size_t block = 0; block < blocks; ++block) {
+                const float         scale    = scales[r * blocks + block];
+                const std::uint32_t bits     = std::bit_cast<std::uint32_t>(scale);
+                std::uint32_t       exponent = 0;   // a scale that is not positive: the block is zero
+                if (scale > 0) {
+                    exponent = bits >> 23;
+                    // Within these bounds every weight, 2^-9 to 448 times the scale, is a finite normal float.
+                    if ((bits & 0x007FFFFFU) != 0 || exponent < 16 || exponent > 240) {
+                        exact.store(false, std::memory_order_relaxed);
+                        exponent = 0;
+                    }
+                }
+                const float inverse = exponent == 0 ? 0.0F : 1.0F / scale;
+                exponents[r * blocks + block] = static_cast<std::uint8_t>(exponent);
+                for (std::size_t i = block * 32; i < block * 32 + 32; ++i)
+                    codes[r * columns + i] = exponent == 0 ? std::uint8_t{0} : encodeE4M3(bf16ToFloat(latent[r * columns + i]) * inverse);
+            }
+    });
+    return exact.load(std::memory_order_relaxed);
+}
+
+void matvecFp8(const std::uint8_t* codes, const std::uint8_t* exponents, std::size_t rows, std::size_t columns, const float* x, float* y) {
+    parallelFor(rows, std::max<std::size_t>(1, 65536 / std::max<std::size_t>(1, columns)), [&](std::size_t begin, std::size_t end) {
+        for (std::size_t r = begin; r < end; ++r) y[r] = dotFp8(codes + r * columns, exponents + r * (columns / 32), x, columns);
+    });
+}
+
+void matmulFp8(const std::uint8_t* codes, const std::uint8_t* exponents, std::size_t rows, std::size_t columns, const float* x, std::size_t count, float* y) {
+    parallelFor(rows, std::max<std::size_t>(1, 65536 / std::max<std::size_t>(1, columns)), [&](std::size_t begin, std::size_t end) {
+        for (std::size_t r = begin; r < end; ++r)
+            for (std::size_t t = 0; t < count; ++t) y[t * rows + r] = dotFp8(codes + r * columns, exponents + r * (columns / 32), x + t * columns, columns);
     });
 }
 
