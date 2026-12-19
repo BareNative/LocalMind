@@ -20,6 +20,8 @@ module;
 #include <thread>
 #include <vector>
 #if defined(_WIN32)
+#include <cstdio>
+#include <io.h>
 #include <windows.h>
 #else
 #include <unistd.h>
@@ -126,7 +128,10 @@ DiskBench benchDisk(const std::string& path, std::uint64_t bytes, const Progress
             }
         }
         std::fflush(out);
-#if !defined(_WIN32)
+        // On the disk before the reads are timed: what is left in the cache would be written back under them.
+#if defined(_WIN32)
+        _commit(_fileno(out));
+#else
         fsync(fileno(out));
 #endif
         std::fclose(out);
