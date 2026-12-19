@@ -98,6 +98,10 @@ const Scenario limits{"The tools bound what they give and say why they fail", []
             const auto result = lm::tools::Builtins(box.shared).run("read_file", arguments("long.txt"));
             expect(result.ok && result.truncated, "the file is given in part");
             expect(result.content.starts_with(long_.substr(0, lm::tools::maxFileBytes - 1)) && result.content[lm::tools::maxFileBytes - 1] == '\n', "no half character is left before the notice");
+            for (const std::string tail : {"\xFF", "\xC3 ", "\x80", "\xED\xA0\x80"}) {
+                Sandbox::write(box.shared / "bad.txt", std::string(lm::tools::maxFileBytes - 2, 'a') + tail + std::string(8, 'b'));
+                expect(!lm::tools::Builtins(box.shared).run("read_file", arguments("bad.txt")).ok, "bytes that are no UTF-8 at the cut are still refused");
+            }
         });
         then("a binary file is refused and an empty one is named as such", [] {
             const Sandbox box;
@@ -131,7 +135,8 @@ const Scenario withoutFolder{"Without a shared folder only the date is offered",
             expect(tools.definitions().items().size() == 1 && !tools.has("read_file") && tools.folder().empty(), "one function, no folder");
             expect(!tools.run("read_file", arguments("hello.txt")).ok, "a file tool does not run");
             const auto date = tools.run("current_date_time", "{}");
-            expect(date.ok && date.content.size() > 24 && date.content[4] == '-' && date.content[10] == 'T', "an ISO 8601 date and time");
+            expect(date.ok && date.content.size() > 27 && date.content[4] == '-' && date.content[10] == 'T', "an ISO 8601 date and time");
+            expect((date.content[19] == '+' || date.content[19] == '-') && date.content[22] == ':' && date.content[25] == ' ', "with its offset from UTC");
         });
         then("a folder that does not exist is refused at once", [] {
             bool refused = false;

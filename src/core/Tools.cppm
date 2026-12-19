@@ -12,6 +12,7 @@ module;
 #include <cstddef>
 #include <cstdint>
 #include <cstdio>
+#include <cstdlib>
 #include <ctime>
 #include <deque>
 #include <exception>
@@ -134,9 +135,19 @@ private:
 #else
         if (localtime_r(&time, &local) == nullptr) return {false, "the clock cannot be read"};
 #endif
-        char buffer[64];
-        if (std::strftime(buffer, sizeof buffer, "%Y-%m-%dT%H:%M:%S%z (%A)", &local) == 0) return {false, "the clock cannot be read"};
-        return {true, buffer};
+        // The offset is worked out here: the Microsoft runtime writes %z as the name of the time zone. The local time read as if
+        // it were universal is that far from the instant.
+        std::tm copy = local;
+#if defined(_WIN32)
+        const std::time_t shifted = _mkgmtime(&copy);
+#else
+        const std::time_t shifted = timegm(&copy);
+#endif
+        const long minutes = static_cast<long>(std::difftime(shifted, time)) / 60;
+        char       date[32], day[32], offset[48];
+        if (std::strftime(date, sizeof date, "%Y-%m-%dT%H:%M:%S", &local) == 0 || std::strftime(day, sizeof day, "%A", &local) == 0) return {false, "the clock cannot be read"};
+        std::snprintf(offset, sizeof offset, "%c%02ld:%02ld", minutes < 0 ? '-' : '+', std::labs(minutes) / 60, std::labs(minutes) % 60);
+        return {true, std::string(date) + offset + " (" + day + ")"};
     }
 
     /// The file or folder `relative` names inside the folder, or nothing. The text is checked before the file system is
@@ -191,21 +202,20 @@ private:
         if (!file || !std::filesystem::is_regular_file(*file, ec)) return notThere();
         std::ifstream in(*file, std::ios::binary);
         if (!in) return {false, "the file cannot be read"};
-        // The size the file system announces is not trusted: the reading itself is bounded.
-        std::string content(maxFileBytes + 1, '\0');
+        // The size the file system announces is not trusted: the reading itself is bounded. The bytes past the bound are those
+        // that complete a character cut by it, so that it is checked like the others.
+        std::string content(maxFileBytes + 4, '\0');
         in.read(content.data(), static_cast<std::streamsize>(content.size()));
         content.resize(static_cast<std::size_t>(in.gcount()));
-        const bool truncated = content.size() > maxFileBytes;
-        if (truncated) content.resize(maxFileBytes);
-        for (std::size_t i = 0; i < content.size();) {
-            const auto length = utf8Length(content, i);
-            if (length == 0 && truncated && i + 4 > content.size()) {   // the cut fell inside a character
-                content.resize(i);
-                break;
-            }
-            if (length == 0 || content[i] == '\0') return {false, "the file is not a UTF-8 text file"};
-            i += length;
+        const bool  truncated = content.size() > maxFileBytes;
+        std::size_t kept      = 0;
+        while (kept < content.size() && kept < maxFileBytes) {
+            const auto length = utf8Length(content, kept);
+            if (length == 0 || content[kept] == '\0') return {false, "the file is not a UTF-8 text file"};
+            if (kept + length > maxFileBytes) break;
+            kept += length;
         }
+        content.resize(kept);
         if (truncated) content += "\n[the file is longer: only its beginning is shown]";
         if (content.empty()) content = "(empty file)";
         return {true, content, truncated};
