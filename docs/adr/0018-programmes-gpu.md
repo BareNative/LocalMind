@@ -47,3 +47,12 @@ réserves sont prises sur la VRAM, donc sur le cache d'experts.
 Mélangeurs GDP (#53), Mistral 5 Nano sur une Radeon AI PRO R9700 (RADV), 154 tokens, tronc en VRAM : l'attention linéaire
 passe de 30,3 à 28,4 ms par token et la génération de 13,1 à 13,6 tokens/s, avec les mêmes douze premiers tokens. Le gain reste
 petit, et le chronomètre du mélangeur compte aussi l'attente des experts soumis avant lui sur la même file (ADR 0015).
+
+Sous-couches feed-forward (#54), même machine et même mesure : « experts partagés et FFN » passe de 19,0 à 16,7 ms par token,
+le résiduel de 0,49 à 0,27 ms, la génération à 14,3 tokens/s.
+
+Exactitude : sur le vrai modèle, une couche GDP calculée par le programme s'écarte de l'hôte d'au plus quelques ulp BF16 (somme
+des carrés en float et non en double, ordre des additions) ; les feed-forwards sont le plus souvent identiques au bit près. Le
+modèle amplifie ces écarts jusqu'à changer des tokens, comme il amplifie déjà ceux entre experts calculés par le CPU et par le
+GPU (#118). Le CPU reste la référence ; on compare couche par couche ou sur le checkpoint synthétique, pas sur une génération.
+

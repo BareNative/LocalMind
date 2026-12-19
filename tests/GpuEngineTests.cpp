@@ -102,8 +102,10 @@ void everyReading(const lm::model::ModelInfo& info, int gpu) {
     options.gpu                 = gpu;
     const auto device           = lm::engine::load(info, options);
     expect(device->description()["mixersOnDevice"].asNumber() == 2, "both GDP mixers of the checkpoint run on the adapter");
+    expect(device->description()["feedForwardsOnDevice"].asNumber() > 0, "and its feed-forward sublayers");
     options.devicePrograms = false;
-    expect(lm::engine::load(info, options)->description()["mixersOnDevice"].asNumber() == 0, "and on the host on request");
+    const auto onHost      = lm::engine::load(info, options);
+    expect(onHost->description()["mixersOnDevice"].asNumber() == 0 && onHost->description()["feedForwardsOnDevice"].asNumber() == 0, "and on the host on request");
 
     // Longer than the piece a program takes, so that a chunk is split.
     const auto ids = cpu->tokenizer().encode("A library opens at nine and closes at five; a book is lent for three weeks and renewed once.");
