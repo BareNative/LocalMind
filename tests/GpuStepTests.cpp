@@ -142,6 +142,21 @@ void gdpMixer(lm::compute::Device& device) {
 }
 
 /// Products, rounding, FP8 quantisation and copies chained in a program, then in a second one that finds what the first left.
+/// Rounding needs no matrix on the device.
+void roundingAlone(lm::compute::Device& device) {
+    std::vector<float> values(64), expected, got(64);
+    for (std::size_t i = 0; i < values.size(); ++i) values[i] = 0.1F * static_cast<float>(i + 1);
+    expected = values;
+    for (auto& v : expected) v = lm::kernels::roundBf16(v);
+    device.reserveWorkingMemory(values.size());
+    lm::compute::Program program;
+    program.upload(values.data(), 0, 64);
+    program.roundBf16(0, 64);
+    program.download(0, got.data(), 64);
+    device.run(program);
+    expect(got == expected, "a program runs on a device that holds no matrix");
+}
+
 void chainedSteps(lm::compute::Device& device) {
     using namespace lm::kernels;
     constexpr std::uint32_t rows = 96, columns = 64;
@@ -199,6 +214,17 @@ void chainedSteps(lm::compute::Device& device) {
         refused = true;
     }
     expect(refused, "a step that leaves the working memory is refused");
+
+    program.clear();
+    program.matvec(matrix, 0, 32);   // 64 inputs from 0, 96 outputs from 32
+    refused = false;
+    try {
+        device.run(program);
+    }
+    catch (const std::exception&) {
+        refused = true;
+    }
+    expect(refused, "a product that writes over its input is refused");
 }
 
 const Scenario gpuGdpMixer{"A GDP mixer in one GPU program computes what the CPU computes", [] {
@@ -209,7 +235,10 @@ const Scenario gpuGdpMixer{"A GDP mixer in one GPU program computes what the CPU
 
 const Scenario gpuChainedSteps{"The steps of a GPU program see what the steps before them wrote", [] {
     given("every Vulkan adapter", [&] {
-        then("products, BF16 and FP8 rounding, copies and stores give the bits of the CPU", [&] { onEveryAdapter(chainedSteps); });
+        then("products, BF16 and FP8 rounding, copies and stores give the bits of the CPU", [&] {
+            onEveryAdapter(roundingAlone);
+            onEveryAdapter(chainedSteps);
+        });
     });
 }};
 

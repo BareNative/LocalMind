@@ -226,10 +226,10 @@ namespace {
                 expertPipeline(quantizeInt8Code, sizeof quantizeInt8Code, integerQuantShader, integerQuant);
             }
 
-            VkDescriptorPoolSize       poolSize{VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 8 * maxArenas};
+            VkDescriptorPoolSize       poolSize{VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 8 * maxArenas + 3};
             VkDescriptorPoolCreateInfo descriptorPoolInfo{};
             descriptorPoolInfo.sType         = VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO;
-            descriptorPoolInfo.maxSets       = 3 * maxArenas;
+            descriptorPoolInfo.maxSets       = 3 * maxArenas + 1;
             descriptorPoolInfo.poolSizeCount = 1;
             descriptorPoolInfo.pPoolSizes    = &poolSize;
             check(vkCreateDescriptorPool(device, &descriptorPoolInfo, nullptr, &descriptorPool), "vkCreateDescriptorPool");
@@ -364,7 +364,8 @@ namespace {
                               VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT);
             workFloats = floats;
             total += bytes;
-            for (auto& arena : arenas) bindProgramSet(arena);
+            for (auto& arena : arenas) bindProgramSet(arena.buffer.buffer, arena.programSet);
+            bindProgramSet(work.buffer, plainSet);   // the steps without constants run before any matrix too
         }
 
         StoreId addStore(std::size_t floats) override {
@@ -651,6 +652,7 @@ namespace {
         static constexpr std::uint32_t maxBatch = 16;   // experts evaluated per submission
         static constexpr std::size_t expertIoFloats = 4096;   // the widest latent space of an expert
 
+        static constexpr std::uint32_t noConstants  = UINT32_MAX - 1;   // the set of the steps that read no matrix
         static constexpr std::uint32_t maxArenas    = 128;
         static constexpr VkDeviceSize  arenaBytes   = VkDeviceSize{1} << 30;
         static constexpr VkDeviceSize  stagingBytes = VkDeviceSize{64} << 20;
@@ -658,6 +660,12 @@ namespace {
 
         static bool overlap(const std::vector<Range>& ranges, const Range& wanted) {
             return std::any_of(ranges.begin(), ranges.end(), [&](const Range& r) { return r.space == wanted.space && r.begin < wanted.end && wanted.begin < r.end; });
+        }
+
+        /// Invocations of one dispatch run in any order: an output that others still read is a race, so it is refused.
+        static void apart(const Range& output, std::initializer_list<Range> inputs) {
+            for (const auto& input : inputs)
+                if (input.space == output.space && input.begin < output.end && output.begin < input.end) throw std::runtime_error("a step of the program writes over what it reads");
         }
 
         /// A barrier when the step touches what an earlier one wrote, or writes what an earlier one read.
@@ -695,7 +703,8 @@ namespace {
                 recording.pipeline = wanted;
             }
             if (arena != recording.arena) {
-                vkCmdBindDescriptorSets(command, VK_PIPELINE_BIND_POINT_COMPUTE, pipelineLayout, 0, 1, &arenas.at(arena).programSet, 0, nullptr);
+                const VkDescriptorSet set = arena == noConstants ? plainSet : arenas.at(arena).programSet;
+                vkCmdBindDescriptorSets(command, VK_PIPELINE_BIND_POINT_COMPUTE, pipelineLayout, 0, 1, &set, 0, nullptr);
                 recording.arena = arena;
             }
             StepPush push{};
@@ -709,7 +718,7 @@ namespace {
             const auto*        at = step.at;
             const auto         n  = step.count;
             const auto         in = [](Address begin, std::uint32_t count) { return Range{0, begin, begin + count}; };
-            const std::uint32_t any = recording.arena != UINT32_MAX ? recording.arena : 0;   // for the steps without constants
+            const std::uint32_t any = recording.arena != UINT32_MAX ? recording.arena : noConstants;   // any set does for them
             switch (step.kind) {
             case Kind::upload: {
                 if (n == 0) return;
@@ -751,6 +760,7 @@ namespace {
             }
             case Kind::matvec: {
                 const Matrix& m = matrices.at(step.matrix.value);
+                apart(in(at[1], m.rows), {in(at[0], m.columns)});
                 order(recording, {in(at[0], m.columns)}, {in(at[1], m.rows)});
                 dispatch(recording, m.fp8 ? fp8Pipeline : pipeline, m.arena, {m.rows, m.columns, m.wordOffset, at[0], at[1]}, m.rows);
                 return;
@@ -776,6 +786,9 @@ namespace {
                 if (z.keyDim > 256) throw std::runtime_error("keys wider than the recurrence shader holds");
                 const Address decay = at[4], beta = at[4] + z.heads;
                 const auto    memory = in(at[0], z.heads * z.valueDim * z.keyDim);
+                for (const auto& written : {memory, in(at[5], z.heads * z.valueDim)})
+                    apart(written, {in(at[1], z.heads * z.keyDim), in(at[2], z.heads * z.updates * z.keyDim), in(at[3], z.heads * z.updates * z.valueDim), in(decay, z.heads * (1 + z.updates))});
+                apart(in(at[5], z.heads * z.valueDim), {memory});
                 order(recording, {memory, in(at[1], z.heads * z.keyDim), in(at[2], z.heads * z.updates * z.keyDim), in(at[3], z.heads * z.updates * z.valueDim), in(decay, z.heads * (1 + z.updates))},
                       {memory, in(at[5], z.heads * z.valueDim)});
                 dispatch(recording, recurStep.pipeline, m.arena, {z.heads, z.keyDim, z.valueDim, z.updates, m.wordOffset, at[0], at[1], at[2], at[3], decay, beta, at[5]}, z.heads * z.valueDim);
@@ -784,6 +797,7 @@ namespace {
             case Kind::gdpGate: {
                 const Matrix&       m     = matrices.at(step.matrix.value);
                 const std::uint32_t width = step.gdp.heads * step.gdp.valueDim;
+                apart(in(at[2], width), {in(at[0], width), in(at[1], width)});   // every value reads its whole head
                 order(recording, {in(at[0], width), in(at[1], width)}, {in(at[2], width)});
                 dispatch(recording, gateStep.pipeline, m.arena, {step.gdp.heads, step.gdp.valueDim, m.wordOffset, at[0], at[1], at[2], std::bit_cast<std::uint32_t>(step.epsilon)}, width);
                 return;
@@ -805,18 +819,19 @@ namespace {
             size = floats;
         }
 
-        void bindProgramSet(Arena& arena) {
+        /// The set of the programs for one buffer of constants: it, then the working memory twice.
+        void bindProgramSet(VkBuffer constants, VkDescriptorSet& set) {
             VkDescriptorSetAllocateInfo setInfo{};
             setInfo.sType              = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO;
             setInfo.descriptorPool     = descriptorPool;
             setInfo.descriptorSetCount = 1;
             setInfo.pSetLayouts        = &setLayout;
-            check(vkAllocateDescriptorSets(device, &setInfo, &arena.programSet), "vkAllocateDescriptorSets");
-            const VkDescriptorBufferInfo buffers[3] = {{arena.buffer.buffer, 0, VK_WHOLE_SIZE}, {work.buffer, 0, VK_WHOLE_SIZE}, {work.buffer, 0, VK_WHOLE_SIZE}};
+            check(vkAllocateDescriptorSets(device, &setInfo, &set), "vkAllocateDescriptorSets");
+            const VkDescriptorBufferInfo buffers[3] = {{constants, 0, VK_WHOLE_SIZE}, {work.buffer, 0, VK_WHOLE_SIZE}, {work.buffer, 0, VK_WHOLE_SIZE}};
             VkWriteDescriptorSet         writes[3]{};
             for (std::uint32_t i = 0; i < 3; ++i) {
                 writes[i].sType           = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
-                writes[i].dstSet          = arena.programSet;
+                writes[i].dstSet          = set;
                 writes[i].dstBinding      = i;
                 writes[i].descriptorCount = 1;
                 writes[i].descriptorType  = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
@@ -856,7 +871,7 @@ namespace {
                     writes[i].pBufferInfo     = &buffers[i];
                 }
                 vkUpdateDescriptorSets(device, 3, writes, 0, nullptr);
-                if (work.buffer != VK_NULL_HANDLE) bindProgramSet(arena);
+                if (work.buffer != VK_NULL_HANDLE) bindProgramSet(arena.buffer.buffer, arena.programSet);
                 arenas.push_back(arena);
             }
             Arena&             arena  = arenas.back();
@@ -970,6 +985,7 @@ namespace {
         Buffer                           work, hostUpload, hostDownload;
         float *                          uploadData = nullptr, *downloadData = nullptr;
         std::size_t                      workFloats = 0, uploadFloats = 0, downloadFloats = 0;
+        VkDescriptorSet                  plainSet = VK_NULL_HANDLE;
         std::vector<Store>               stores;
         StepShader                       roundStep, quantStep, convolveStep, recurStep, gateStep;
         VkDeviceSize                     maxRange = 0;
