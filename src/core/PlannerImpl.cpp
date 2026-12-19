@@ -280,13 +280,13 @@ Plan place(const model::ModelInfo& model, const Machine& machine, const Request&
     else if (!w.layerBytes.empty()) {
         std::uint64_t gpuBytes = 0, cpuBytes = 0, ssdBytes = 0;
         unsigned      gpuLayers = 0, cpuLayers = 0;
-        // Keys and values in BF16 for every head of the key side, in each layer and position.
+        // Keys and values for every head of the key side, in each layer and position: BF16, or FP32 with full precision.
         const Json&         p       = model.parameters;
         const auto          number  = [&](const char* mistral, const char* hugging, std::int64_t fallback) { return p.contains(mistral) ? p[mistral].asInt(fallback) : p[hugging].asInt(fallback); };
         const std::int64_t  heads   = number("n_heads", "num_attention_heads", 32);
         const std::int64_t  kvHeads = number("n_kv_heads", "num_key_value_heads", heads);
         const std::int64_t  headDim = number("head_dim", "head_dim", heads > 0 ? a.dim / heads : 0);
-        const std::uint64_t cache   = request.contextTokens * a.layers * static_cast<std::uint64_t>(std::max<std::int64_t>(0, kvHeads * headDim)) * 2 * 2;
+        const std::uint64_t cache   = request.contextTokens * a.layers * static_cast<std::uint64_t>(std::max<std::int64_t>(0, kvHeads * headDim)) * 2 * (request.trainedQuantization ? 2 : 4);
         const bool          gpu     = machine.hasGpu && take(vram, w.headBytes);
         if (gpu) add("Tête de sortie", Tier::vram, w.headBytes);
         else if (take(ram, w.headBytes)) add("Tête de sortie", Tier::ram, w.headBytes);
@@ -295,8 +295,10 @@ Plan place(const model::ModelInfo& model, const Machine& machine, const Request&
             plan.fits = false;
             plan.notes.push_back("Le cache d'attention de ce contexte ne tient pas en mémoire.");
         }
+        bool layersFit = machine.hasGpu;   // the layers go to the VRAM in order, with or without the head, as the engine does
         for (const auto bytes : w.layerBytes) {
-            if (gpu && take(vram, bytes)) gpuBytes += bytes, ++gpuLayers;
+            layersFit = layersFit && take(vram, bytes);
+            if (layersFit) gpuBytes += bytes, ++gpuLayers;
             else if (take(ram, bytes)) cpuBytes += bytes, ++cpuLayers;
             else ssdBytes += bytes;
         }

@@ -40,6 +40,8 @@ struct Request {
     std::uint64_t contextTokens = 32768;
     bool          drafter = true;    // use the multi-token prediction head when the checkpoint has one
     bool          vision  = false;   // keep the image tower loaded
+    /// As engine::LoadOptions::trainedQuantization: without it a dense model keeps its attention cache in FP32.
+    bool          trainedQuantization = true;
     /// Share of the expert selections the n hottest experts received, n from 1 on, as measured on this model
     /// (profile::Profile::cumulativeShare); empty, or of another size than the model: a power law stands in.
     std::vector<float> expertShare;

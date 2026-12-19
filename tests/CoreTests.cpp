@@ -98,6 +98,17 @@ const Scenario densePlacement{"A dense model puts its head and layers in VRAM an
         expect(plan.fits && onGpu > 0 && onCpu > 0, "the layers are shared between the card and the memory");
         expect(cache == 8192ULL * 40 * 8 * 160 * 2 * 2, "keys and values of every position, in BF16, in RAM");
         expect(plan.vramBytes <= plan.vramBudget, "VRAM budget respected");
+        const auto full = lm::plan::place(info, machine, {.contextTokens = 8192, .trainedQuantization = false});
+        bool       twice = false;
+        for (const auto& a : full.allocations) twice = twice || (a.what.starts_with("Cache d'attention") && a.bytes == 2 * cache);
+        expect(twice, "full precision doubles the cache");
+        // A card that holds a layer but not the output head still gets layers, as the engine gives it.
+        auto small       = info;
+        small.weights.headBytes = 30 * GiB;
+        const auto without = lm::plan::place(small, machine, {.contextTokens = 8192});
+        bool       layers  = false;
+        for (const auto& a : without.allocations) layers = layers || (a.what == "Couches sur le GPU" && a.bytes > 0);
+        expect(layers, "layers in VRAM without the head");
     });
 }};
 
