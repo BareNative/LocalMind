@@ -1555,7 +1555,7 @@ namespace {
         drafterInput(following, hidden, stream, mixerInput);
         Block& b = drafter->block;
         sparseAttention(b, mixerInput.data(), attended.data());
-        // The routed experts read the block's input, before the attention was added (docs/spec, F.5).
+        // The routed experts read the block's input, before the attention was added: measured against the other reading (docs/spec, F.5).
         kernels::rmsNorm(stream.data(), b.shortcutNorm, g.dim, g.normEpsilon, routedInput.data());
         for (std::size_t i = 0; i < g.dim; ++i) stream[i] = roundBf16(stream[i] + attended[i]);
         kernels::rmsNorm(stream.data(), b.ffnNorm, g.dim, g.normEpsilon, mixerInput.data());

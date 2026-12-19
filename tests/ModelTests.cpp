@@ -149,8 +149,14 @@ const Scenario drafterProposals{"The drafter of the real model proposes what the
             load.drafter      = true;
             const auto engine = lm::engine::load(info, load);
             expect(engine->description()["drafter"].asBool(false), "the checkpoint has a drafter and it is loaded");
-            const auto prompts = {"Explain in a short paragraph why the sky is blue.", "Write a C++ function that returns the factorial of a number, then explain it."};
+            const auto prompts = {"Explain in a short paragraph why the sky is blue.",
+                                  "Write a C++ function that returns the factorial of a number, then explain it.",
+                                  "Raconte en quelques phrases l'histoire d'une bibliothèque de village.",
+                                  "A train leaves at 9:40 and travels 210 km at 90 km/h. When does it arrive? Show your reasoning.",
+                                  "Give a JSON object describing three planets, with their name, radius in kilometres and number of moons.",
+                                  "What are the main differences between TCP and UDP? Answer with a list."};
             std::size_t positions = 0, first = 0, accepted = 0;
+            std::size_t atDepth[3] = {};   // proposals right up to and including this depth
             for (const char* question : prompts) {
                 const auto prompt = engine->tokenizer().encodeChat({{"user", question}}, "low", {});
                 engine->reset();
@@ -168,12 +174,13 @@ const Scenario drafterProposals{"The drafter of the real model proposes what the
                 for (std::size_t i = 0; i < proposed.size() && i + 3 < chosen.size(); ++i) {
                     ++positions;
                     first += proposed[i][0] == chosen[i + 1] ? 1U : 0U;
-                    for (std::size_t d = 0; d < proposed[i].size() && proposed[i][d] == chosen[i + 1 + d]; ++d) ++accepted;
+                    for (std::size_t d = 0; d < proposed[i].size() && proposed[i][d] == chosen[i + 1 + d]; ++d) ++accepted, ++atDepth[d];
                 }
             }
             const double firstRate = static_cast<double>(first) / static_cast<double>(std::max<std::size_t>(positions, 1));
             std::printf("drafter: %zu positions, first proposal right at %.1f %%, %.2f proposals in a row right on average\n", positions, 100 * firstRate,
                         static_cast<double>(accepted) / static_cast<double>(std::max<std::size_t>(positions, 1)));
+            std::printf("  right up to depth 1, 2, 3: %zu, %zu, %zu of %zu\n", atDepth[0], atDepth[1], atDepth[2], positions);
             expect(positions > 20 && firstRate > 0.3, "the first proposal is often the token the trunk chooses");
         });
     });

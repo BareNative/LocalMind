@@ -556,7 +556,7 @@ Remarques :
 * Séquence < 2048 : attention dense causale, comme B.7.
 * dtype du cache : voir G-12 (params dit `mtp.dsa.fp8_kv_cache:false`, vLLM applique le dtype global).
 
-### F.5 AMBIGUÏTÉ importante : `shortcut_in`
+### F.5 `shortcut_in` : l'entrée du bloc, avant l'attention
 
 `MTP:173` fait `residual = hidden_states` puis `MTP:178` `shortcut_in = residual` (même objet tenseur),
 puis `MTP:180` `normed_ffn, residual = post_attention_layernorm(attn_out, residual)` qui appelle
@@ -564,10 +564,27 @@ puis `MTP:180` `normed_ffn, residual = post_attention_layernorm(attn_out, residu
 (hors-place, `ir/ops/layernorm.py:43-61`) `shortcut_in` reste `x0`. Avec un noyau GPU **en place**
 (permis par `maybe_inplace`, `ir/op.py:484-542`), `residual` est modifié en place et `shortcut_in`
 (alias) vaut alors `x0 + a` au moment de `MTP:185`.
-* Lecture « intention » (et analogue au tronc, où le shortcut MoE lit le résiduel à l'ENTRÉE du bloc,
-  avant l'écriture du mixer : `MODEL:415-445, 476-477`) : `shortcut_in = x0`. **Recommandé.**
-* Lecture « comportement GPU possible » : `shortcut_in = x0 + a = r1`.
-  À départager par comparaison avec la référence (taux d'acceptation MTP) si disponible.
+Deux lectures sont possibles à la seule lecture du code :
+
+* « intention » (et analogue au tronc, où le shortcut MoE lit le résiduel à l'ENTRÉE du bloc, avant
+  l'écriture du mixer : `MODEL:415-445, 476-477`) : `shortcut_in = x0` ;
+* « comportement GPU possible » (alias en place) : `shortcut_in = x0 + a = r1`.
+
+**Tranché par la mesure : `shortcut_in = x0`.** Le vrai modèle (Mistral 5 Nano), six prompts (anglais, français, code,
+raisonnement, JSON), 200 tokens gloutons au plus par prompt, les mêmes 1 111 positions pour les deux lectures, sur le
+processeur seul (Ryzen 9 3900X), où le calcul se reproduit au bit près. Une proposition est juste quand elle est le token
+que le tronc choisit :
+
+| `shortcut_in` | 1re proposition juste | 2 premières justes | 3 justes | justes d'affilée, en moyenne |
+| --- | --- | --- | --- | --- |
+| `x0` (avant l'attention) | 779 (70,1 %) | 519 | 328 | 1,46 |
+| `x0 + a` (après) | 716 (64,4 %) | 414 | 244 | 1,24 |
+
+Avec le tronc sur le GPU, les tokens choisis varient un peu d'une course à l'autre (le cache d'experts dépend de la VRAM
+libre au chargement) et les taux avec eux, de quelques points ; l'ordre des deux lectures reste le même.
+
+Le moteur n'a que la première lecture. Le scénario « The drafter of the real model proposes what the trunk then
+chooses » (`LOCALMIND_TEST_DRAFT_TOKENS=200`, sans `LOCALMIND_TEST_GPU`) redonne les chiffres de la première ligne.
 
 ### F.6 Règle d'acceptation (résumé ; `spec_decode/rejection_sampler_utils.py:600-790`)
 
@@ -665,7 +682,7 @@ perturbés de l'ordre de 1e-2·|q||k|/16 et sorties de quelques %. Mais :
     (`MODEL:827-831`).
 14. **Récursion MTP** : l'état réinjecté est la sortie **après `mtp_norm`** (`MTP:293-297`,
     `TDAR:384-387, 664-675`) et repasse par `mtp_norm_h`.
-15. **`shortcut_in` du MTP** : alias possible avec le résiduel modifié en place (F.5, `MTP:173-185`).
+15. **`shortcut_in` du MTP** : l'entrée du bloc, malgré l'alias possible avec le résiduel modifié en place (F.5, `MTP:173-185`).
 16. **MoE du MTP** : routeur + experts routés lisent `RMSNorm_shortcut(shortcut_in)` ; experts partagés
     lisent `ffn_norm(r1)` (`MTP:188`, `moe.py:431-453`).
 17. **Présence de `qscale_weight` = critère MXFP8** ; sans lui : BF16 pur sans quantification
