@@ -57,6 +57,8 @@ Le placement part de mesures, pas de fiches techniques :
 
 - **lien PCIe** : le saut le plus étroit entre le GPU et le processeur (une carte graphique se trouve derrière le
   commutateur de sa propre carte) ; on retient la capacité du lien, car un GPU au repos redescend à 2,5 GT/s ;
+  sous Windows, le lien vient de l'arbre des périphériques, où le port racine ne déclare rien : pour NVIDIA, `nvidia-smi`
+  donne le maximum du slot ; pour les autres cartes, la capacité affichée est celle de la carte, qui peut dépasser le slot ;
 - **débit hôte → GPU** : copie de 256 Mio par Vulkan, meilleure de quatre ;
 - **mémoire** : copie sur un cœur et sur tous les cœurs ;
 - **SSD** : lecture directe (cache disque contourné) d'un fichier de poids, séquentielle puis huit lecteurs
