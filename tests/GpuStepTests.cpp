@@ -336,6 +336,105 @@ void sparseAttention(lm::compute::Device& device) {
     }
 }
 
+/// A routed sublayer as one program: the router, the chosen experts read from the cache of the device and their weighted sum,
+/// against the CPU kernels; and the flag that stops the program when a chosen expert is not in the cache.
+void routedSublayer(lm::compute::Device& device) {
+    constexpr std::uint32_t experts = 24, chosen = 5, latent = 64, hidden = 96, slots = 24;
+    constexpr float         clamp = 4.0F, scale = 1.5F;
+    std::mt19937                          random(13);
+    std::uniform_real_distribution<float> value(-1.0F, 1.0F);
+    const auto                            bytes = [&](std::size_t count, int low, int high) {
+        std::vector<std::uint8_t> out(count);
+        for (auto& b : out) b = static_cast<std::uint8_t>(low + static_cast<int>(random() % static_cast<unsigned>(high - low + 1)));
+        return out;
+    };
+    // Packed MXFP4 experts: two codes per byte, one scale exponent per 32 weights.
+    struct Weights {
+        std::vector<std::uint8_t> w1, s1, w2, s2;
+    };
+    std::vector<Weights> weights;
+    for (std::uint32_t e = 0; e < experts; ++e)
+        weights.push_back({bytes(hidden * latent / 2, 0, 255), bytes(hidden * latent / 32, 120, 124), bytes(latent * hidden / 2, 0, 255), bytes(latent * hidden / 32, 120, 124)});
+    std::vector<float> logits(experts), bias(experts), input(latent);
+    for (auto& v : logits) v = value(random) * 3;
+    for (auto& v : bias) v = value(random) * 0.1F;
+    logits[3] = logits[7] = 2.5F;   // a tie goes to the lowest index
+    bias[3] = bias[7] = 0.5F;
+    for (auto& v : input) v = lm::kernels::roundBf16(value(random) * 4);
+    lm::kernels::fakeQuantFp8(input.data(), latent, 32);
+
+    std::vector<std::uint32_t> order(chosen);
+    std::vector<float>         weight(chosen), outputs(chosen * latent), expected(latent), activation(hidden);
+    lm::kernels::routeExperts(logits.data(), bias.data(), experts, chosen, true, scale, order.data(), weight.data());
+    for (std::uint32_t k = 0; k < chosen; ++k) {
+        const Weights& e = weights[order[k]];
+        lm::kernels::matvecMxfp4(e.w1.data(), e.s1.data(), hidden, latent, input.data(), activation.data());
+        for (auto& v : activation) v = lm::kernels::roundBf16(v);
+        lm::kernels::clampedRelu2(activation.data(), hidden, clamp);
+        lm::kernels::fakeQuantFp8(activation.data(), hidden, 32);
+        lm::kernels::matvecMxfp4(e.w2.data(), e.s2.data(), latent, hidden, activation.data(), outputs.data() + k * latent);
+    }
+    lm::kernels::mixOutputs(weight.data(), outputs.data(), chosen, latent, expected.data());
+
+    const auto biases = device.addData(bias.data(), bias.size() * 4);
+    constexpr lm::compute::Address logitsAt = 1, tableAt = logitsAt + experts, chosenAt = tableAt + experts, inputAt = chosenAt + 3 * chosen, hiddenAt = inputAt + latent,
+                                   outputsAt = hiddenAt + chosen * hidden, mixedAt = outputsAt + chosen * latent, sentinelAt = mixedAt + latent;
+    device.reserveWorkingMemory(sentinelAt + 32);
+    device.configureExperts(latent, hidden, clamp, true, slots, false);
+    expect(device.expertSlots() == slots, "the cache holds the experts of the test");
+    std::vector<lm::compute::Device::ExpertUpload> uploads;
+    for (std::uint32_t e = 0; e < experts; ++e) uploads.push_back({e, weights[e].w1.data(), weights[e].s1.data(), weights[e].w2.data(), weights[e].s2.data()});
+    device.storeExperts(uploads);
+
+    std::vector<std::uint32_t> table(experts);
+    std::iota(table.begin(), table.end(), 0U);
+    std::vector<float> tableBits(experts), got(latent), gotChosen(3 * chosen), flag(1), sentinel(32, 3.0F), gotSentinel(32);
+    const float        zero = 0;
+    const auto         runWith = [&](std::uint32_t halt) {
+        std::memcpy(tableBits.data(), table.data(), experts * 4);
+        lm::compute::Program program;
+        program.upload(&zero, 0, 1);
+        program.upload(logits.data(), logitsAt, experts);
+        program.upload(tableBits.data(), tableAt, experts);
+        program.upload(input.data(), inputAt, latent);
+        program.upload(sentinel.data(), sentinelAt, 32);
+        program.stopAtFlag();
+        program.mark(0);
+        program.route(biases, logitsAt, experts, chosen, true, scale, tableAt, chosenAt, halt);
+        program.mark(1);
+        program.routedProducts(chosenAt, chosen, inputAt, hiddenAt, outputsAt);
+        program.mixExperts(chosenAt, outputsAt, chosen, latent, mixedAt);
+        program.roundBf16(sentinelAt, 32);
+        program.fakeQuantFp8(sentinelAt, sentinelAt, 32);
+        program.zero(mixedAt + latent, 0);
+        program.mark(1);
+        program.download(0, flag.data(), 1);
+        program.download(chosenAt, gotChosen.data(), 3 * chosen);
+        program.download(mixedAt, got.data(), latent);
+        program.download(sentinelAt, gotSentinel.data(), 32);
+        device.run(program);
+    };
+    runWith(9);
+    std::size_t same = 0;
+    for (std::uint32_t k = 0; k < chosen; ++k) same += std::bit_cast<std::uint32_t>(gotChosen[k]) == order[k] && std::fabs(gotChosen[2 * chosen + k] - weight[k]) < 1e-6F;
+    expect(same == chosen, "the router chooses the experts of the CPU, with their weights");
+    const double out = difference(expected.data(), got.data(), latent);
+    std::printf("routed sublayer: the mixed experts differ from the CPU's by %.2e; %.1f us in the router, %.1f us after\n", out, device.partSeconds()[0] * 1e6, device.partSeconds()[1] * 1e6);
+    expect(out < 1e-2, "the chosen experts and their mix are those of the CPU");
+    expect(std::bit_cast<std::uint32_t>(flag[0]) == 0, "every chosen expert is in the cache: the flag stays down");
+
+    // One chosen expert absent: the flag goes up and nothing after the router computes.
+    table[order[2]] = 0xFFFFFFFFU;
+    std::fill(sentinel.begin(), sentinel.end(), 0.3F);
+    std::fill(got.begin(), got.end(), -1.0F);
+    runWith(9);
+    expect(std::bit_cast<std::uint32_t>(flag[0]) == 9, "a chosen expert that is absent raises the flag with the given value");
+    expect(gotSentinel == sentinel, "and the steps after the router leave the working memory as it was");
+    table[order[2]] = order[2];
+    runWith(0);
+    expect(std::bit_cast<std::uint32_t>(flag[0]) == 0 && difference(expected.data(), got.data(), latent) < 1e-2, "a program after a stopped one runs");
+}
+
 /// Rounding needs no matrix on the device.
 void roundingAlone(lm::compute::Device& device) {
     std::vector<float> values(64), expected, got(64);
@@ -468,6 +567,12 @@ const Scenario gpuFeedForward{"A feed-forward sublayer in one GPU program comput
 const Scenario gpuSparseAttention{"A sparse attention in GPU programs computes what the CPU computes", [] {
     given("every Vulkan adapter and random keys, values and indexer keys", [] {
         then("the FP8 cache, the selection below the positions and the attention are those of the CPU kernels", [&] { onEveryAdapter(sparseAttention); });
+    });
+}};
+
+const Scenario gpuRoutedSublayer{"Routed experts in one GPU program compute what the CPU computes", [] {
+    given("every Vulkan adapter, random experts in its cache and a router", [] {
+        then("the choice, the experts and their mix are those of the CPU, and an absent expert stops the program", [&] { onEveryAdapter(routedSublayer); });
     });
 }};
 

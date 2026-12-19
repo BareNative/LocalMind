@@ -1773,16 +1773,9 @@ namespace {
         latent.resize(g.latent);
         products({{&b.gate, in, routerLogits.data()}, {&b.down, in, latent.data()}});   // router logits stay FP32
         for (auto& e : latent) e = roundBf16(e);
-        std::vector<float> sortKey(g.experts);
-        order.resize(g.experts);
-        for (std::size_t e = 0; e < g.experts; ++e) sortKey[e] = g.biasOnScores ? kernels::sigmoid(routerLogits[e]) + b.routerBias[e] : routerLogits[e] + b.routerBias[e];
-        std::iota(order.begin(), order.end(), 0U);
-        std::partial_sort(order.begin(), order.begin() + static_cast<std::ptrdiff_t>(g.expertsPerToken), order.end(),
-                          [&](std::uint32_t l, std::uint32_t r) { return sortKey[l] != sortKey[r] ? sortKey[l] > sortKey[r] : l < r; });
+        order.resize(g.expertsPerToken);
         weight.resize(g.expertsPerToken);
-        float total = 0;
-        for (std::size_t k = 0; k < g.expertsPerToken; ++k) total += weight[k] = kernels::sigmoid(routerLogits[order[k]]);
-        for (auto& w : weight) w = w / total * g.routedScale;
+        kernels::routeExperts(routerLogits.data(), b.routerBias, g.experts, g.expertsPerToken, g.biasOnScores, g.routedScale, order.data(), weight.data());
         // The experts read an FP8 activation, unless they quantise it to int8 themselves: not both roundings in a row.
         if (quantize && !integerExperts) kernels::fakeQuantFp8(latent.data(), g.latent, 32);
     }
@@ -1899,12 +1892,10 @@ namespace {
 
     /// The weighted sum of the experts' outputs, the norm and the projection back to the model width.
     void NemoChonk::mixExperts(Block& b, const std::vector<std::uint32_t>& order, const std::vector<float>& weight, const std::vector<float>& outputs, float* out) {
-        std::vector<float> mixed(g.latent, 0.0F);
-        for (std::size_t k = 0; k < g.expertsPerToken; ++k) {
-            if (!b.drafter) ++usage[static_cast<std::size_t>(b.moeIndex)][order[k]];
-            for (std::size_t i = 0; i < g.latent; ++i) mixed[i] += weight[k] * outputs[k * g.latent + i];
-        }
-        for (auto& m : mixed) m = roundBf16(m);
+        std::vector<float> mixed(g.latent);
+        if (!b.drafter)
+            for (std::size_t k = 0; k < g.expertsPerToken; ++k) ++usage[static_cast<std::size_t>(b.moeIndex)][order[k]];
+        kernels::mixOutputs(weight.data(), outputs.data(), g.expertsPerToken, g.latent, mixed.data());
         if (!b.drafter) {
             counters.expertReads += g.expertsPerToken;
             counters.expertBytes += g.expertsPerToken * (g.expertHidden * g.latent + g.expertHidden * g.latent / 16);

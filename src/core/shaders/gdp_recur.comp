@@ -11,6 +11,7 @@
 // reads it with the query. The unit keys are computed by every invocation, which costs less than sharing them.
 #version 450
 layout(local_size_x = 64) in;
+layout(constant_id = 0) const uint HALTABLE = 0u;   // of a program that stops at its flag
 layout(std430, set = 0, binding = 0) readonly buffer Constants { uint w[]; };   // aLog then dtBias, one float per head
 layout(std430, set = 0, binding = 1) buffer Work { float s[]; };
 layout(push_constant) uniform Parameters {
@@ -54,6 +55,7 @@ const uint maxKey = 256u;
 float row[maxKey];
 
 void main() {
+    if (HALTABLE != 0u && floatBitsToUint(s[0]) != 0u) return;
     const uint index = gl_GlobalInvocationID.x;
     if (index >= p.heads * p.valueDim) return;
     const uint head = index / p.valueDim, v = index % p.valueDim;
