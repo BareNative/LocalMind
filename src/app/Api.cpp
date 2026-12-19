@@ -502,6 +502,9 @@ namespace {
             }
             auto requestId = arguments["requestId"].asString();
             if (requestId.empty()) requestId = openai::newCompletionId();   // the panels and the history follow a request by its name
+            // The calls are named after their request: the same name again would put a new call in the place of one the user sees.
+            for (const auto& waiting : s.approvals.list())
+                if (waiting.requestId == requestId) throw std::runtime_error("the request id still has calls waiting for a decision");
             std::vector<ToolCall> calls;
             const auto stats     = generate(s, messages, sampling, [&](const engine::TokenEvent&, const Tokenizer&) {
                 return true;

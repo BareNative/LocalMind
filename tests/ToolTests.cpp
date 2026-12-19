@@ -245,6 +245,12 @@ const Scenario refused{"A refused call never runs", [] {
             expect(result["state"].asString() == "refused" && result["content"].asString() == "The user refused this call.", "the refusal is the result");
             expect(services.call("runTool", Json::object().set("callId", id)).contains("error") && services.last("tool_state").isNull(), "nothing ran");
         });
+        then("the id of a request whose call waits cannot be used again", [&] {
+            Services   services(tekken);
+            const Json named = Json::object().set("messages", Json::array().push(Services::user("the weather?"))).set("builtinTools", true).set("requestId", "same");
+            services.call("chat", named);
+            expect(services.call("chat", named).contains("error") && services.call("pendingTools")["calls"].items().size() == 1, "the call shown is still the one that waits");
+        });
         then("a built-in name cannot be declared by the page, and unoffered tools do not wait", [&] {
             Services   services(tekken);
             const Json own = Json::array().push(Json::object().set("type", "function").set("function", Json::object().set("name", "read_file")));
