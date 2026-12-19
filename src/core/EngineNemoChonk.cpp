@@ -319,7 +319,8 @@ namespace {
 
         // --- Mixers on the device ------------------------------------------------------------------------------------
         /// Gives the sublayers whose matrices are on the device their place in its working memory, within `budget`.
-        void        placePrograms(std::uint64_t& budget);
+        /// The attention caches take at most `capacity` positions each.
+        void        placePrograms(std::uint64_t& budget, std::size_t capacity);
         /// For `count` tokens whose residual streams are `streamsOf` (count x streams x dim): the write of the mixer's output
         /// `mixed` (count x dim), then the feed-forward sublayer, its shared expert added to the routed ones (`routed`, or
         /// null), as programs on the device. `streamsOf` receives the streams written back.
@@ -951,7 +952,7 @@ namespace {
                 Block& b = drafter->block;
                 for (Matrix* m : {&drafter->input, &b.wq, &b.wk, &b.wv, &b.wo, &b.indexQuery, &b.indexKey, &b.indexHeadWeights, &b.w1, &b.w2, &b.gate, &b.down, &b.up}) upload(*m, budget);
             }
-            if (devicePrograms) placePrograms(budget);
+            if (devicePrograms) placePrograms(budget, std::min<std::size_t>(deviceCachePositions, g.maxPositions));
             // What is left of the budget becomes the expert cache. Unless it holds every expert, it starts empty and
             // fills as the router asks: no waiting at load, and the cache holds what this conversation uses.
             const std::uint64_t expertBytes = g.expertHidden * g.latent + g.expertHidden * g.latent / 16;
@@ -1280,7 +1281,7 @@ namespace {
 
     /// Gated DeltaProduct: per head, a matrix memory S (value x key). Each token decays S once, writes three
     /// (key, value) pairs with the delta rule, then reads with its query.
-    void NemoChonk::placePrograms(std::uint64_t& budget) {
+    void NemoChonk::placePrograms(std::uint64_t& budget, std::size_t capacity) {
         std::vector<Block*> mixers, feedForwards, attentions;
         std::size_t         states = 0, piece = 0;
         std::uint64_t       constants = 0;
@@ -1290,7 +1291,6 @@ namespace {
         };
         // The FP8 rounding of the shader goes by whole blocks of 32 values.
         const auto rounds = [&](const Matrix& m) { return !(m.scaled && quantize) || m.columns % 32 == 0; };
-        const std::size_t capacity = std::min<std::size_t>(deviceCachePositions, g.maxPositions);
         // What the shaders of the sparse attention ask of its shapes; the cache is FP8, the emulation the model was trained with.
         const bool attendable = quantize && capacity > 0 && g.dim % 32 == 0 && g.queryHeads * g.headDim % 32 == 0 && g.headDim % 8 == 0 && g.indexDim % 4 == 0;
         for (auto& b : blocks) {
@@ -1320,7 +1320,11 @@ namespace {
         for (const Block* b : mixers) recurrent += stateSize(*b);
         const std::size_t   kept  = drafter ? draftDepth : 0;   // journal stores of multi-token prediction
         const std::uint64_t bytes = (states + recurrent * kept + piece) * sizeof(float) + constants;
-        if (bytes > budget) return;
+        if (bytes > budget) {
+            // The caches are what takes room: shorter ones first, then none, rather than leave the other sublayers on the host.
+            if (!attentions.empty()) placePrograms(budget, capacity > 1024 ? capacity / 2 : 0);
+            return;
+        }
         try {
             for (Block* b : mixers) {
                 std::vector<std::uint16_t> filters(channels(*b) * g.convWidth);

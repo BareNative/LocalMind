@@ -159,6 +159,15 @@ void everyReading(const lm::model::ModelInfo& info, int gpu) {
     std::printf("GPU attention after a reset and a cut: %.2e\n", cut);
     expect(cut < 1e-3, "and the device forgets the rows of the conversation before");
 
+    // A budget that holds the matrices and little more: the attention caches shrink or go, the other sublayers stay.
+    lm::engine::LoadOptions tight = small;
+    tight.deviceCachePositions    = 4096;
+    tight.vramBudgetBytes         = static_cast<std::uint64_t>(device->description()["matrixBytes"].asNumber()) + 250000;
+    const auto constrained        = lm::engine::load(info, tight);
+    expect(constrained->description()["mixersOnDevice"].asNumber() == 2 && constrained->description()["feedForwardsOnDevice"].asNumber() > 0,
+           "a tight budget keeps the mixers and the feed-forwards on the device");
+    expect(difference(reference, feed(*constrained, ids)) < 1e-3, "and reads the same");
+
     // The drafter has tokens read together and taken back at every step of a generation.
     options.devicePrograms = true;
     options.drafter        = true;
