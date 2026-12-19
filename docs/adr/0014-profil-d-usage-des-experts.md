@@ -20,6 +20,11 @@ Le planificateur prend dans ce profil la part des sélections qu'ont reçue les 
 dix sélections par expert ; sinon il garde sa loi de puissance. Les caches d'experts du moteur partent du profil, ramené au poids
 d'environ 200 tokens : une nouvelle charge de travail le dépasse vite.
 
+Au chargement, les caches sont remplis d'après le profil : la mémoire du GPU avec les experts les plus demandés, puis la mémoire
+du système (arène, ou cache de pages quand les fichiers sont projetés) avec les suivants. L'interface le fait en tâche de fond,
+par lots de 32 experts, entre lesquels toute requête passe devant : le modèle est utilisable tout de suite. `--run`, qui n'a
+qu'une requête, remplit les caches avant elle.
+
 ## Alternatives écartées
 
 - Décroissance selon la date : une machine éteinte un mois n'a pas changé d'usage.
@@ -31,3 +36,14 @@ d'environ 200 tokens : une nouvelle charge de travail le dépasse vite.
 Le plan reflète l'usage réel. Un profil bâti sur peu de texte, ou sur un seul sujet, promet plus de lectures servies qu'une autre
 charge n'en aura. Le profil dit quels experts un modèle a utilisés, ce qui dépend des textes traités : il reste sur la machine,
 comme le reste du dossier de données. Deux processus qui déchargent en même temps : le dernier l'emporte.
+
+## Mesures
+
+Ryzen 9 3900X, Radeon AI PRO R9700, Mistral 5 Nano, profil de deux sessions de 600 tokens, `--run` à température 0.
+
+| | sans profil | cache pré-rempli |
+| --- | --- | --- |
+| 64 premiers tokens générés | 8,5 tokens/s | 12,2 à 12,4 tokens/s |
+| 400 tokens générés | 9,7 à 10,2 tokens/s | 11,5 à 12,0 tokens/s |
+| Lecture du prompt | 7,4 à 7,9 tokens/s | 14,6 à 15,2 tokens/s |
+| Lectures servies par le GPU sur 64 tokens | 62 % | 95 % |
