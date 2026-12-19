@@ -113,15 +113,8 @@ export function createMachineView(root) {
         const place = (element, column, row, span = 1) => { element.style.gridColumn = String(column); element.style.gridRow = span > 1 ? `${row} / span ${span}` : String(row); grid.append(element); return element; };
 
         // Storage and its links: one row per disk. The probe measured the one that holds the models.
-        // A mount point holds the directory when it is the directory or one of its parents: /data does not hold /database.
-        const holdsModels = disk => {
-            const dir = hardware.modelsDirectory, mount = disk.mountPoint;
-            if (!dir || !mount) return false;
-            const separator = mount.includes("\\") ? "\\" : "/";
-            const prefix = mount.endsWith(separator) ? mount : mount + separator;
-            return dir === mount || dir.startsWith(prefix);
-        };
-        const modelDisk = [...inventory.disks].filter(holdsModels).sort((a, b) => b.mountPoint.length - a.mountPoint.length)[0] ?? inventory.disks[0];
+        // The inventory says which volume holds the models (right for a link, a junction or a mounted folder, where the path lies).
+        const modelDisk = inventory.disks.find(disk => disk.holdsModelCache) ?? null;
         inventory.disks.forEach((disk, index) => {
             const used = 100 * (1 - disk.freeBytes / disk.totalBytes);
             const figures = { rate: h("b", {}, "–"), canvas: h("canvas", { class: "spark", height: 30 }) };
