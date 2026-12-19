@@ -58,9 +58,20 @@ répétitions, les experts routés passent de 63 à 65 ms par token à 57 à 58 
 à 3,6 à 3,7. Sur douze fils, les experts ne sont manifestement pas limités par le seul calcul d'un cœur ; la part de la
 mémoire et de la répartition entre les fils n'a pas été mesurée.
 
-**Par version.** Même scénario. Avec un binaire sans `-march=native` (ceux de la CI et des versions publiées), les produits
-flottants sont en C++ simple (3 358 µs par expert), alors que le noyau AVX2 choisi à l'exécution garde sa vitesse (329 µs) ;
-la version entière en C++ simple (4 440 µs) est plus lente que la flottante et ne sert que de repli.
+**Par version.** Même scénario, un expert sur un fil, sur le Ryzen et sur les machines de la CI qui ont les autres
+instructions (binaires sans `-march=native`, machines virtuelles partagées : à lire ligne par ligne, pas d'une ligne à
+l'autre).
+
+| Processeur | C++ simple | AVX2 | AVX-512 VNNI | NEON dotprod |
+| --- | --- | --- | --- | --- |
+| AMD Ryzen 9 3900X (`-march=native`) | 3 629 µs | 331 µs | — | — |
+| Intel Xeon Platinum 8573C (CI Linux) | 3 542 µs | 475 µs | 456 µs | — |
+| AMD EPYC 7763 (CI Windows) | 7 476 µs | 416 µs | — | — |
+| Apple M1 virtualisé (CI macOS) | 2 215 µs | — | — | 277 µs |
+
+AVX-512 VNNI ne gagne presque rien sur AVX2 (4 % ici) : le temps passe surtout à décoder les poids et à accumuler en
+flottants, ce que les deux font de la même façon. La version en C++ simple ne sert que de repli, et peut être plus lente que
+le produit flottant. Windows sur ARM n'a été ni compilé ni essayé.
 
 **Écart des sorties.** Trois prompts (anglais, français, code), 453 positions de réponse générées par la référence puis relues
 par chaque chemin (les mêmes tokens). Mesuré avec l'arrondi `x / échelle`, qui ne donne d'autres entiers que près des égalités. La divergence est celle de Kullback-Leibler depuis la référence (flottants, activations
