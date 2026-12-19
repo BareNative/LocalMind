@@ -16,8 +16,11 @@ sorties.
 
 Un chemin entier est **proposé** (`--int8-experts`, `integerExperts`) ; le chemin flottant reste le défaut et la référence.
 
-- **Activation** : par groupe de 32, `échelle = max(amax / 127, 1e-12)`, `q = arrondi(x / échelle)` (au plus proche, pair en
-  cas d'égalité) dans [-127, 127], comme le noyau de référence.
+- **Activation** : par groupe de 32, `m = max(amax, 127e-12)`, `échelle = m / 127`, `q = arrondi(127 x / m)` (au plus proche,
+  pair en cas d'égalité) dans [-127, 127]. C'est la règle du noyau de référence, `arrondi(x / échelle)`, écrite pour que
+  toute machine donne les mêmes entiers : les activations des experts sont en BF16, donc `127 x` est exact et le quotient est
+  soit une égalité, soit loin d'une égalité, alors que `x / échelle` tombe près de `.5` pour des valeurs courantes
+  (`amax / 2`) et dépend de l'arrondi de la division.
 - **Pas de FP8 avant l'int8** : le chemin entier part de l'activation non arrondie, comme le noyau de référence, au lieu
   d'enchaîner deux arrondis.
 - **Contrat d'accumulation**, que chaque version (AVX2, scalaire, puis VNNI et NEON) reproduit au bit près : huit

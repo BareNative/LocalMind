@@ -99,8 +99,10 @@ void matmulMxfp4(const std::uint8_t* codes, const std::uint8_t* scales, std::siz
 // MXFP4 weights as int8 (twice their E2M1 value) and int8 activations, both in groups of 32. The float products above
 // stay the reference; every version of these gives the same result, bit for bit.
 
-/// The int8 form of an activation: per 32 values, scales[g] = max(amax / 127, 1e-12) and values[i] = x[i] / scales[g]
-/// rounded to nearest (ties to even), in [-127, 127]. `count` is a multiple of 32; `scales` holds count / 32 floats.
+/// The int8 form of an activation: per 32 values, with m = max(amax, 127e-12), scales[g] = m / 127 and values[i] =
+/// 127 x[i] / m rounded to nearest (ties to even), in [-127, 127]. For BF16 activations, as the experts read, 127 x is
+/// exact and a quotient is either a tie or far from one: a device whose division is not correctly rounded can give the
+/// same values. `count` is a multiple of 32; `scales` holds count / 32 floats.
 void quantizeInt8(const float* x, std::size_t count, std::int8_t* values, float* scales);
 /// y = W x for a packed MXFP4 matrix (as matvecMxfp4) and an activation in the form quantizeInt8 gives. Single-threaded.
 void matvecW4A8(const std::uint8_t* codes, const std::uint8_t* scales, std::size_t rows, std::size_t columns, const std::int8_t* x, const float* xScales, float* y);

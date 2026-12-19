@@ -26,7 +26,7 @@ namespace {
 
     /// Twice the E2M1 value of each code (sign in bit 3).
     alignas(16) constexpr std::int8_t doubled[16] = {0, 1, 2, 3, 4, 6, 8, 12, 0, -1, -2, -3, -4, -6, -8, -12};
-    constexpr float                   smallestScale = 1e-12F;
+    constexpr float                   smallestPeak = 127e-12F;   // scales stay at 1e-12 or above
 
     /// 2^(e - 127) / 2 for the E8M0 exponent e of a group of weights: the scale, and the factor two of `doubled` undone.
     inline float weightScale(std::uint8_t exponent) {
@@ -119,10 +119,11 @@ void quantizeInt8(const float* x, std::size_t count, std::int8_t* values, float*
         __m128 half = _mm_max_ps(_mm256_castps256_ps128(peak), _mm256_extractf128_ps(peak, 1));
         half        = _mm_max_ps(half, _mm_movehl_ps(half, half));
         const float amax  = _mm_cvtss_f32(_mm_max_ss(half, _mm_shuffle_ps(half, half, 1)));
-        const float scale = std::max(amax / 127.0F, smallestScale);
+        const float divisor = std::max(amax, smallestPeak), scale = divisor / 127.0F;
         __m256i     words[4];
         for (int i = 0; i < 4; ++i) {
-            const __m256 q = _mm256_max_ps(_mm256_min_ps(_mm256_div_ps(part[i], _mm256_set1_ps(scale)), _mm256_set1_ps(127.0F)), _mm256_set1_ps(-127.0F));
+            const __m256 t = _mm256_div_ps(_mm256_mul_ps(part[i], _mm256_set1_ps(127.0F)), _mm256_set1_ps(divisor));
+            const __m256 q = _mm256_max_ps(_mm256_min_ps(t, _mm256_set1_ps(127.0F)), _mm256_set1_ps(-127.0F));
             words[i]       = _mm256_cvtps_epi32(q);   // nearest, ties to even
         }
         // The packs work within each half of a register: the permutation puts the 32 bytes back in order.
@@ -131,9 +132,9 @@ void quantizeInt8(const float* x, std::size_t count, std::int8_t* values, float*
 #else
         float amax = 0;
         for (int i = 0; i < 32; ++i) amax = std::fmax(amax, std::fabs(block[i]));
-        const float scale = std::max(amax / 127.0F, smallestScale);
+        const float divisor = std::max(amax, smallestPeak), scale = divisor / 127.0F;
         for (int i = 0; i < 32; ++i)
-            values[g * 32 + i] = static_cast<std::int8_t>(std::nearbyint(std::fmax(-127.0F, std::fmin(127.0F, block[i] / scale))));
+            values[g * 32 + i] = static_cast<std::int8_t>(std::nearbyint(std::fmax(-127.0F, std::fmin(127.0F, block[i] * 127.0F / divisor))));
 #endif
         scales[g] = scale;
     }

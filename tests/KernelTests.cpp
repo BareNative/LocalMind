@@ -118,10 +118,10 @@ const Scenario integerProducts{"W4A8 integer products", [] {
             for (std::size_t g = 0; g < count * groups; ++g) {
                 float amax = 0;
                 for (std::size_t i = g * 32; i < g * 32 + 32; ++i) amax = std::max(amax, std::fabs(x[i]));
-                const float scale = std::max(amax / 127.0F, 1e-12F);
-                quantised         = quantised && xScales[g] == scale;
+                const float divisor = std::max(amax, 127e-12F);
+                quantised           = quantised && xScales[g] == divisor / 127.0F;
                 for (std::size_t i = g * 32; i < g * 32 + 32; ++i)
-                    quantised = quantised && values[i] == static_cast<int>(std::nearbyint(std::clamp(x[i] / scale, -127.0F, 127.0F)));
+                    quantised = quantised && values[i] == static_cast<int>(std::nearbyint(std::clamp(x[i] * 127.0F / divisor, -127.0F, 127.0F)));
             }
             expect(quantised, "one scale per 32 values, rounded to the nearest int8");
             expect(values[64] == 127 && values[65] == 0 && values[66] == 2 && values[67] == -2, "ties go to the even value, the largest to 127");
