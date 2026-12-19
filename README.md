@@ -23,7 +23,7 @@ C++23 (modules), [WebFront](https://github.com/ambroise-leclerc/WebFront) pour l
 | Tokenizer Tekken (v15) et format de conversation | fonctionne ; comparé jeton à jeton à `mistral-common` (tests/data, `tools/gen_tokenizer_reference.py`) |
 | Moteur Mistral 5 Nano sur CPU (référence) | fonctionne : texte, raisonnement, émulation FP8 de l'entraînement |
 | API HTTP compatible OpenAI (`/v1/models`, `/v1/chat/completions` en flux, raisonnement séparé, appel de fonctions) | fonctionne en local ; testée avec le client Python d'OpenAI |
-| Moteur GPU Vulkan : tronc et tête en VRAM, cache d'experts rempli à la demande, experts absents calculés par le CPU | fonctionne sur Radeon (RADV) ; pas encore essayé sur NVIDIA, Intel ni Apple |
+| Moteur GPU Vulkan : tronc et tête en VRAM, cache d'experts rempli à la demande, experts absents calculés par le CPU | fonctionne sur Radeon (RADV) ; sur Apple M2 (MoltenVK), essayé sur un checkpoint synthétique seulement ; pas encore sur NVIDIA ni Intel |
 | Prédiction multi-tokens (MTP) : brouillon de trois tokens jugé par le tronc | fonctionne ; accélère sur CPU, ralentit sur GPU, où elle n'est donc pas chargée ([ADR 0010](docs/adr/0010-charger-le-drafter-la-ou-il-accelere.md)) |
 | Niveau SSD explicite (lecture directe), profil d'usage persistant, image | à faire |
 | Anciens modèles Mistral (denses) | détectés et planifiés, pas encore exécutés |
@@ -66,7 +66,7 @@ n'a pas les moyens (voir ci-dessous). `build/localmind_tests --list` les liste, 
 Deux contrôles s'ajoutent quand leur variable d'environnement est donnée :
 
 - `LOCALMIND_TEST_TEKKEN=<tekken.json>` : le tokenizer est comparé jeton à jeton aux ids de `mistral-common` (la CI le fait) ;
-- `LOCALMIND_TEST_SOFTWARE_GPU=1` : les produits Vulkan sont aussi comparés à ceux du CPU sur un rastériseur logiciel (lavapipe, avec
+- `LOCALMIND_TEST_SOFTWARE_GPU=1` : les produits Vulkan, puis le moteur GPU entier sur un checkpoint synthétique, sont aussi comparés à ceux du CPU sur un rastériseur logiciel (lavapipe, avec
   `VK_DRIVER_FILES=/usr/share/vulkan/icd.d/lvp_icd.json`) ; sans GPU, c'est ce que fait la CI sous Linux ;
 - `LOCALMIND_TEST_MODEL=<owner/name>` : une course longue avec le vrai modèle (par défaut 2 600 tokens, donc au-delà de
   `dsa.topk`, où l'indexeur de l'attention sparse intervient) ; `LOCALMIND_TEST_GPU=<index Vulkan>` (sinon le CPU) et
