@@ -235,6 +235,31 @@ const Scenario integerSpeed{"Speed of the expert products", [] {
             }
             setIntegerPath(integerPaths().back());
             expect(std::isfinite(first), "the float path ran");
+
+            // Ten experts in one submission, as the engine sends those of a layer it holds.
+            if (!lm::compute::available()) return;
+            const bool softwareGpu = std::getenv("LOCALMIND_TEST_SOFTWARE_GPU") != nullptr;
+            for (const auto& gpu : lm::hw::enumerateVulkan()) {
+                if (gpu.kind == lm::hw::GpuKind::software && !softwareGpu) continue;
+                for (const bool integer : {false, true}) {
+                    const auto device = lm::compute::open(gpu.vulkanIndex);
+                    if (integer && !device->integerDotProduct()) continue;
+                    device->configureExperts(latent, hidden, 16.0F, true, 10, integer);
+                    std::vector<lm::compute::Device::ExpertUpload> uploads;
+                    std::vector<std::uint32_t>                     slots;
+                    for (std::uint32_t k = 0; k < device->expertSlots(); ++k) {
+                        uploads.push_back({k, w1.data(), s1.data(), w2.data(), s2.data()});
+                        slots.push_back(k);
+                    }
+                    device->storeExperts(uploads);
+                    std::vector<float> outputs(slots.size() * latent);
+                    const double       took = best([&] {
+                        device->submitExperts(slots, in.data());
+                        device->collectExperts(outputs.data());
+                    });
+                    std::printf("%zu experts on %s: %s %.0f us\n", slots.size(), device->name().c_str(), integer ? "W4A8" : "float", took);
+                }
+            }
         });
     });
 }};
@@ -305,6 +330,35 @@ const Scenario vulkanProducts{"Vulkan products against the CPU", [] {
                         }
                         expect(scale > 0 && worstExpert / scale < 2e-2, "GPU experts match the CPU");
                         std::printf("GPU experts: largest difference %.2e for outputs up to %.2e\n", worstExpert, scale);
+
+                        // The same experts with int8 activations, on a device of their own: the cache is configured once.
+                        if (softwareGpu) expect(device->integerDotProduct(), "the adapter has packed integer dot products");
+                        if (device->integerDotProduct()) {
+                            const auto integer = lm::compute::open(gpu.vulkanIndex);
+                            integer->configureExperts(latent, hidden, 16.0F, true, 5, true);
+                            integer->storeExperts(uploads);
+                            integer->submitExperts(slots, input.data());
+                            integer->collectExperts(fromGpu.data());
+                            std::vector<std::int8_t> values(latent), mid8(hidden);
+                            std::vector<float>       scales(latent / 32), midScales(hidden / 32);
+                            double worstInteger = 0, largest = 0;
+                            for (int k = 0; k < 2; ++k) {
+                                const int e = k == 0 ? 1 : 0;
+                                lm::kernels::quantizeInt8(input.data(), latent, values.data(), scales.data());
+                                lm::kernels::matvecW4A8(w1[e].data(), s1[e].data(), hidden, latent, values.data(), scales.data(), mid.data());
+                                for (auto& v : mid) v = lm::kernels::roundBf16(v);
+                                lm::kernels::clampedRelu2(mid.data(), hidden, 16.0F);
+                                lm::kernels::quantizeInt8(mid.data(), hidden, mid8.data(), midScales.data());
+                                lm::kernels::matvecW4A8(w2[e].data(), s2[e].data(), latent, hidden, mid8.data(), midScales.data(), expected.data());
+                                for (std::size_t i = 0; i < latent; ++i) {
+                                    worstInteger = std::max(worstInteger, static_cast<double>(std::fabs(expected[i] - fromGpu[k * latent + i])));
+                                    largest      = std::max(largest, static_cast<double>(std::fabs(expected[i])));
+                                }
+                            }
+                            // As close as the float experts: the device quantises to the very integers of the CPU.
+                            expect(largest > 0 && worstInteger / largest < 1e-4, "GPU integer experts match the CPU");
+                            std::printf("GPU integer experts: largest difference %.2e for outputs up to %.2e\n", worstInteger, largest);
+                        }
                         if (gpu.kind == lm::hw::GpuKind::software) ++softwareTested;
                     }
                     catch (const std::exception& e) {

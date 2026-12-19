@@ -43,7 +43,11 @@ public:
     /// Reserves `slots` expert slots (fewer when the memory runs out; see expertSlots()). An expert is two MXFP4
     /// matrices: hidden x latent then latent x hidden, with the clamped squared-ReLU activation in between.
     /// `quantize`: round the activation entering the second matrix to FP8, as the model was trained.
-    virtual void          configureExperts(std::size_t latent, std::size_t hidden, float clampScale, bool quantize, std::uint32_t slots) = 0;
+    /// `integer`: W4A8 products (both activations quantised to int8 on the device, `quantize` then plays no part); only
+    /// when integerDotProduct() is true.
+    virtual void          configureExperts(std::size_t latent, std::size_t hidden, float clampScale, bool quantize, std::uint32_t slots, bool integer = false) = 0;
+    /// True when the driver exposes packed integer dot products in compute shaders, accelerated or not.
+    virtual bool          integerDotProduct() const = 0;
     virtual std::uint32_t expertSlots() const = 0;
     /// Copies experts into slots, in one transfer. Each expert is given as its four tensors.
     struct ExpertUpload {

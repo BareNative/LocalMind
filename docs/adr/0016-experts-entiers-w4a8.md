@@ -2,7 +2,7 @@
 
 - **Statut** : proposée
 - **Date** : 2026-12-19
-- **Tickets et PR liés** : #6, #50, #51
+- **Tickets et PR liés** : #6, #50, #51, #52
 
 ## Contexte
 
@@ -29,8 +29,12 @@ Un chemin entier est **proposé** (`--int8-experts`, `integerExperts`) ; le chem
   accumulateurs flottants, l'accumulateur `j` recevant pour chaque groupe la somme entière des poids `4j` à `4j+3` multipliée
   (FMA) par le produit de l'échelle des poids et de celle de l'activation ; les huit s'additionnent dans l'ordre du produit
   flottant.
-- **GPU** : tant qu'il n'a pas de noyau entier, le chemin entier garde tous les experts sur le processeur, pour que ce qui est
-  calculé ne dépende pas du contenu du cache.
+- **GPU** : quand le pilote expose les produits scalaires entiers condensés (`shaderIntegerDotProduct`), les experts sont
+  calculés par un second shader, les deux activations étant quantifiées sur la carte avec les mêmes entiers que le
+  processeur. Sinon la carte garde son shader flottant, et le processeur calcule alors lui aussi en flottants : ce qui est
+  calculé ne dépend pas du contenu du cache. La division d'un pilote n'étant pas exacte, le shader reconnaît les égalités à
+  `|t| × 4e-6` près, avec `t = 127 x / amax` : pour des activations BF16, `t` est une égalité ou en est à au moins
+  `|t| / 65 000`.
 
 ## Alternatives écartées
 
@@ -85,3 +89,18 @@ FP8).
 
 Le chemin entier s'écarte de la référence à peu près autant que le mode sans émulation FP8, qui existe déjà. Ces chiffres ne
 disent rien de la qualité des réponses, qui n'a pas été évaluée.
+
+**Sur le GPU.** Dix experts en une soumission, meilleure de 40 passes (`Speed of the expert products`).
+
+| Carte | shader flottant | shader entier |
+| --- | --- | --- |
+| Radeon AI PRO R9700 (RADV) | 320 à 370 µs | 360 à 390 µs |
+| llvmpipe (lavapipe, 256 bits) | 19 à 20 ms | 7 à 8 ms |
+
+Sur la R9700, le noyau entier **n'apporte rien**. Le temps n'y est donc pas dans les multiplications ; où il est (lecture des
+poids, décodage des codes) n'a pas été mesuré. Dans le moteur (`--run`, 200 tokens, profil rempli, six paires alternées), les
+experts prennent 12 ms par token dans les deux cas et la génération passe de 13,6 à environ 14 tokens/s : le processeur, qui
+calcule les quelques experts absents du cache, y va plus vite.
+
+Par rapport au processeur, les experts entiers de la carte sont aussi proches que les flottants (quelques 1e-5 de la plus
+grande sortie) ; ils ne sont pas égaux au bit près, l'ordre des additions flottantes n'étant pas le même.

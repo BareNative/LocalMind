@@ -134,8 +134,9 @@ gelesen; `--expert-ram <GiB>` legt die Größe dieser Arena für `--run` fest (0
 eingeblendet).
 
 `--int8-experts` berechnet die gerouteten Experten mit ganzzahligen W4A8-Produkten (int8-Aktivierungen): auf dem Prozessor
-schneller, aber nicht die Arithmetik des Trainings, die Ausgaben weichen also ab. Die Gleitkommaprodukte bleiben die
-Voreinstellung und die Referenz.
+schneller, aber nicht die Arithmetik des Trainings, die Ausgaben weichen also ab. Eine Grafikkarte, deren Treiber gepackte ganzzahlige
+Skalarprodukte bietet, berechnet sie ebenso; mit jeder anderen bleiben die Experten in Gleitkomma. Die
+Gleitkommaprodukte bleiben die Voreinstellung und die Referenz.
 
 ### Werkzeuge
 

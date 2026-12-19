@@ -121,7 +121,7 @@ mémoire, le cache disque du système tenant lieu de niveau RAM. C'est la réfé
 **Experts entiers (W4A8).** Sur demande (`--int8-experts`), les experts routés sont calculés avec des produits entiers : poids
 E2M1 doublés en int8, activations quantifiées en int8 par groupes de 32, chaque groupe réduit par des produits scalaires
 entiers (ADR 0016), avec les instructions que le processeur a (AVX2, AVX-512 VNNI, NEON). Les sorties diffèrent de celles du chemin flottant, qui reste la référence et le réglage par défaut. Avec
-un GPU, les experts restent alors sur le CPU.
+un GPU dont le pilote expose ces produits, un second shader les calcule sur la carte ; sinon tout reste en flottants.
 
 **Avec un GPU**, l'orchestration reste sur le CPU et les calculs lourds passent par `lm.compute` :
 

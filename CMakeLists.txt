@@ -67,7 +67,8 @@ target_link_libraries(localmind_core PUBLIC Threads::Threads)
 if(LOCALMIND_VULKAN)
     target_link_libraries(localmind_core PRIVATE Vulkan::Vulkan)
     target_compile_definitions(localmind_core PRIVATE LOCALMIND_VULKAN=1)
-    localmind_add_shaders(localmind_core src/core/shaders/matvec_bf16.comp src/core/shaders/matvec_mxfp4.comp src/core/shaders/fake_quant_fp8.comp)
+    localmind_add_shaders(localmind_core src/core/shaders/matvec_bf16.comp src/core/shaders/matvec_mxfp4.comp src/core/shaders/fake_quant_fp8.comp
+        src/core/shaders/matvec_w4a8.comp src/core/shaders/quantize_int8.comp)
 endif()
 if(MSVC)
     # Every unit that imports the modules must be compiled with the same /utf-8 as they were, or MSVC warns (C5050).

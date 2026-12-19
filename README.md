@@ -133,7 +133,9 @@ When the routed experts do not all fit in memory, they are read with direct I/O,
 `--expert-ram <GiB>` sets the size of that arena for `--run` (0: leave the weight files memory-mapped).
 
 `--int8-experts` computes the routed experts with integer W4A8 products (int8 activations), faster on the processor but not
-the arithmetic the model was trained with: the outputs differ. The float products stay the default and the reference.
+the arithmetic the model was trained with: the outputs differ. An adapter whose driver has packed integer
+dot products computes them the same way; with any other, the experts stay in floats. The float products stay the default
+and the reference.
 
 ### Tools
 

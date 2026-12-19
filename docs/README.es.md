@@ -133,8 +133,9 @@ Cuando los expertos enrutados no caben todos en la memoria, se leen con E/S dire
 `--expert-ram <GiB>` fija el tamaño de esa arena para `--run` (0: los ficheros de pesos quedan proyectados en memoria).
 
 `--int8-experts` calcula los expertos enrutados con productos enteros W4A8 (activaciones int8): más rápidos en el
-procesador, pero no son la aritmética del entrenamiento, así que las salidas difieren. Los productos en coma flotante siguen
-siendo el ajuste por defecto y la referencia.
+procesador, pero no son la aritmética del entrenamiento, así que las salidas difieren. Una tarjeta cuyo controlador ofrece productos escalares
+enteros empaquetados los calcula del mismo modo; con cualquier otra, los expertos siguen en coma flotante. Los productos
+en coma flotante siguen siendo el ajuste por defecto y la referencia.
 
 ### Herramientas
 
