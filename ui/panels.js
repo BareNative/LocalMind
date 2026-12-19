@@ -271,6 +271,7 @@ function paintCache(request) {
 const toolStates = { requested: "demandé", waiting: "à approuver", approved: "approuvé", running: "en cours", done: "terminé", failed: "échec", refused: "refusé", streaming: "en cours d'écriture" };
 const tools = { calls: [], elements: null, builtins: null };
 const builtinsKey = "localmind.builtinTools";
+const decided = new Set();   // the calls the events of this page have seen decided, known here or not
 
 /** Whether the conversation offers the functions LocalMind runs itself: the user's choice, else yes when a folder was given. */
 export function offersBuiltins() {
@@ -283,7 +284,11 @@ export async function decide(callId, approve) {
     const call = tools.calls.find(c => c.callId === callId);
     if (call) { call.state = approve ? "approved" : call.state; call.waiting = false; paintTools(); }
     try { await service(approve ? "runTool" : "refuseTool", { callId }); }
-    catch (error) { alert(`Décision impossible : ${error.message}`); }
+    catch (error) {
+        // The call may still wait: its buttons come back unless a result says otherwise.
+        if (call && call.result == null) { Object.assign(call, { state: "waiting", waiting: true }); paintTools(); }
+        alert(`Décision impossible : ${error.message}`);
+    }
 }
 
 /** The calls that waited before this window was opened, and what LocalMind can run. */
@@ -291,6 +296,7 @@ export async function loadTools() {
     try {
         tools.builtins = await service("builtinTools");
         for (const waiting of (await service("pendingTools")).calls) {
+            if (decided.has(waiting.callId)) continue;   // another window decided it since the list was made
             let call = tools.calls.find(c => c.callId === waiting.callId);
             if (!call) tools.calls.push(call = { ...waiting, seen: performance.now(), result: null });
             Object.assign(call, { state: "waiting", waiting: true });
@@ -333,6 +339,7 @@ definePanel({
         return box;
     },
     onEvent(event) {
+        if (event.type === "tool_state" || event.type === "tool_result") decided.add(event.callId);
         if (event.type === "tool_call") {
             let call = tools.calls.find(c => c.callId === event.callId);
             if (!call) tools.calls.push(call = { callId: event.callId, requestId: event.requestId, seen: performance.now(), result: null });
