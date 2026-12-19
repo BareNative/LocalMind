@@ -115,9 +115,19 @@ public:
         origin_    = std::move(source);
         modelName  = std::move(model);
         startedAt  = std::chrono::duration<double>(std::chrono::system_clock::now().time_since_epoch()).count();
-        params     = Json::object().set("maxTokens", sampling.maxTokens).set("temperature", sampling.temperature).set("seed", sampling.seed).set("reasoningEffort", sampling.reasoningEffort);
+        params     = Json::object().set("maxTokens", sampling.maxTokens).set("temperature", sampling.temperature).set("topP", sampling.topP).set("minP", sampling.minP).set("seed", sampling.seed).set("reasoningEffort", sampling.reasoningEffort);
+        offered = sampling.tools;
         conversation = Json::array();
-        for (const auto& m : messages) conversation.push(Json::object().set("role", m.role).set("content", m.content));
+        for (const auto& m : messages) {
+            Json entry = Json::object().set("role", m.role).set("content", m.content);
+            if (!m.toolCallId.empty()) entry.set("toolCallId", m.toolCallId);
+            if (!m.toolCalls.empty()) {
+                Json calls = Json::array();
+                for (const auto& call : m.toolCalls) calls.push(Json::object().set("id", call.id).set("name", call.name).set("arguments", call.arguments));
+                entry.set("toolCalls", std::move(calls));
+            }
+            conversation.push(std::move(entry));
+        }
     }
 
     /// The record of the request, for the history: the timeline, the samples of the cache, the result. With `includeText`, the
@@ -137,7 +147,7 @@ public:
         out.set("request", params).set("prompt", std::move(prompt)).set("timeline", std::move(timelineJson)).set("samples", std::move(sampleJson));
         out.set("result", Json::object().set("generatedTokens", result.generatedTokens).set("stopReason", result.stopReason).set("expertHits", result.expertHits).set("expertMisses", result.expertMisses)
                               .set("tokensPerSecond", result.generationSeconds > 0 ? result.generatedTokens / result.generationSeconds : 0.0));
-        if (includeText) out.set("messages", conversation).set("reasoning", thoughtText).set("answer", answerText).set("toolCalls", toolText);
+        if (includeText) out.set("messages", conversation).set("tools", offered).set("reasoning", thoughtText).set("answer", answerText).set("toolCalls", toolText);
         return out;
     }
 
@@ -197,7 +207,7 @@ private:
     engine::Stats       latest;
     std::string         origin_, modelName, thoughtText, answerText, toolText;  // toolText: names and arguments of the calls, as the model wrote them
     double              startedAt = 0;
-    Json                params, conversation;
+    Json                params, conversation, offered;
 };
 
 /// The last requests, in memory only: the conversations they hold are never written to disk by LocalMind (docs/adr/0008).
