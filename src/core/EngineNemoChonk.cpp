@@ -254,6 +254,10 @@ namespace {
         }
         experts::Store::Heat heat() const;
         void                 forgetCachedExperts();
+        /// Starts the figures of a generation over, those of the store included.
+        void                 resetCounters();
+        void                 countStorageReads();
+        std::uint64_t        bytesPerExpert() const { return g.expertHidden * g.latent + g.expertHidden * g.latent / 16; }
         /// The sparse attention blocks, whose caches grow with the context: those of the trunk, then the drafter's.
         std::vector<Block*>  cachedBlocks();
 
@@ -325,6 +329,7 @@ namespace {
         std::vector<std::vector<std::uint16_t>>           owned;   // FP8-rounded matrices
         std::unique_ptr<compute::Device>                  device;
         std::unique_ptr<experts::Store>                   store;   // none: the experts are read from the mapped files
+        experts::Traffic                                  storeBefore;   // what the store had read when the figures started
         std::uint32_t                                     matricesOnDevice = 0;
         // Expert cache: which slot of the device memory holds which (layer, expert); filled on demand.
         std::vector<std::vector<std::int32_t>>            slotOf;      // [moe layer][expert], -1 when not cached
@@ -546,6 +551,19 @@ namespace {
         store = std::make_unique<experts::Store>(info.shards, std::move(extents), arenaBytes, readers, g.expertsPerToken);
     }
 
+    void NemoChonk::resetCounters() {
+        counters = Stats{};
+        if (store) storeBefore = store->traffic();
+    }
+
+    void NemoChonk::countStorageReads() {
+        if (!store) return;
+        const auto traffic      = store->traffic();
+        counters.expertBytesSsd = traffic.bytes - storeBefore.bytes;
+        counters.ssdReads       = traffic.reads - storeBefore.reads;
+        counters.ssdReadSeconds = traffic.seconds - storeBefore.seconds;
+    }
+
     void NemoChonk::forgetCachedExperts() {
         for (auto& layer : slotOf) std::fill(layer.begin(), layer.end(), -1);
         std::fill(slotOwner.begin(), slotOwner.end(), UINT32_MAX);
@@ -728,7 +746,7 @@ namespace {
         midToken            = false;
         checkpoint.position = 0;
         journal.tokens      = 0;
-        counters            = Stats{};
+        resetCounters();
         for (auto& b : blocks) {
             if (!b.linearAttention) continue;
             b.memory.assign(g.heads * g.valueDim * g.keyDim, 0.0F);
@@ -832,12 +850,12 @@ namespace {
             best->lastUse       = ++clock;
             from                = best->tokens.size();
             journal.tokens      = 0;
-            counters            = Stats{};
+            resetCounters();
             return from;
         }
         if (from == 0) clearState();
         else if (from < fed.size()) restoreCheckpoint();
-        counters = Stats{};
+        resetCounters();
         return from;
     }
 
@@ -1245,6 +1263,7 @@ namespace {
             for (std::size_t i = 0; i < cachedIndex.size(); ++i) std::copy_n(fromDevice.data() + i * g.latent, g.latent, outputs.data() + cachedIndex[i] * g.latent);
         }
         counters.expertHits += cachedSlots.size();
+        counters.expertBytesVram += cachedSlots.size() * bytesPerExpert();
         counters.expertMisses += slotOf.empty() ? 0 : missing.size();
     }
 
@@ -1362,7 +1381,9 @@ namespace {
             const auto layer = static_cast<std::size_t>(b.moeIndex);
             cachedExperts(layer, order, latent.data(), outputs, missing, true, computeMissing);
             checkRead(lost);
+            counters.expertBytesRam += missing.size() * bytesPerExpert();
             admit(b, layer, order, missing, fromStore ? &held : nullptr);
+            countStorageReads();
         }
         mixExperts(b, order, weight, outputs, out);
     }
@@ -1425,12 +1446,14 @@ namespace {
             });
             checkRead(lost);
         }
+        counters.expertBytesRam += jobs.size() * bytesPerExpert();   // each expert is read once for the tokens that chose it
         for (std::size_t t = 0; t < count; ++t) {
             replacementsLeft = allowance[t];   // the allowance of a token is for all its layers, as when it is read alone
             admit(b, layer, routes[t].order, routes[t].missing, nullptr);
             allowance[t] = replacementsLeft;
             mixExperts(b, routes[t].order, routes[t].weight, routes[t].outputs, out + t * g.dim);
         }
+        countStorageReads();
     }
 
     // --- Forward ----------------------------------------------------------------------------------------------------
@@ -1864,6 +1887,11 @@ Json toJson(const Stats& s) {
         .set("residualSeconds", s.residualSeconds)
         .set("expertReads", s.expertReads)
         .set("expertBytes", s.expertBytes)
+        .set("expertBytesVram", s.expertBytesVram)
+        .set("expertBytesRam", s.expertBytesRam)
+        .set("expertBytesSsd", s.expertBytesSsd)
+        .set("ssdReads", s.ssdReads)
+        .set("ssdReadSeconds", s.ssdReadSeconds)
         .set("distinctExperts", s.distinctExperts)
         .set("expertHits", s.expertHits)
         .set("expertMisses", s.expertMisses)
