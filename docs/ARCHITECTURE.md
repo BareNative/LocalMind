@@ -43,6 +43,10 @@ DNS rebinding) et le jeton `Bearer` (comparé en temps constant) dès que le ser
 exposée, `lm.call(id, méthode, arguments)`, dont le résultat revient comme événement ; les services ne s'exécutent
 jamais sur le fil du serveur. La télémétrie est diffusée deux fois par seconde.
 
+**Outils.** Quand l'interface propose les outils intégrés (`--tools-dir`), les appels du modèle attendent dans les services
+(`lm.tools`) : la page ne fait que désigner un appel à exécuter ou à refuser, et le résultat est diffusé à toutes les
+fenêtres. La conversation reprend d'elle-même quand chaque appel de la réponse a le sien (ADR 0012).
+
 ## Ce que la machine sait faire
 
 Le placement part de mesures, pas de fiches techniques :
