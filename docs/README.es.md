@@ -57,6 +57,7 @@ La interfaz está por ahora en francés.
 | Predicción multitoken (MTP): borrador de tres tokens juzgado por el tronco | funciona; acelera en CPU y frena en GPU, donde por tanto no se carga ([ADR 0010](adr/0010-charger-le-drafter-la-ou-il-accelere.md)) |
 | Nivel SSD: los expertos que no caben en la RAM se leen con E/S directa en una arena en RAM ([ADR 0013](adr/0013-lectures-directes-des-experts.md)) | funciona en Linux; compilado y probado en Windows y macOS en la CI |
 | Perfil de uso de los expertos, conservado de una sesión a otra usado por el planificador y para llenar las cachés de expertos al cargar ([ADR 0014](adr/0014-profil-d-usage-des-experts.md)) | funciona |
+| Expertos enrutados de un bloque lanzados antes de su mezclador, durante la generación ([ADR 0015](adr/0015-experts-lances-avant-le-melangeur.md)) | funciona; con GPU, de un 8 a un 14 % más de tokens/s, sin ella ninguna ganancia |
 | Imagen | pendiente |
 | Modelos Mistral antiguos (densos) | detectados y planificados, todavía no ejecutados |
 

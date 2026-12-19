@@ -57,6 +57,7 @@ The interface is currently in French.
 | Multi-token prediction (MTP): three drafted tokens judged by the trunk | works; faster on the CPU, slower on the GPU, where it is therefore not loaded ([ADR 0010](docs/adr/0010-charger-le-drafter-la-ou-il-accelere.md)) |
 | SSD tier: experts that do not fit in RAM read with direct I/O into a RAM arena ([ADR 0013](docs/adr/0013-lectures-directes-des-experts.md)) | works on Linux; built and tested on Windows and macOS in CI |
 | Expert usage profile kept from one session to the next used by the planner and to fill the expert caches at load ([ADR 0014](docs/adr/0014-profil-d-usage-des-experts.md)) | works |
+| Routed experts of a block started before its mixer, while generating ([ADR 0015](docs/adr/0015-experts-lances-avant-le-melangeur.md)) | works; 8 to 14 % more tokens/s with a GPU, no gain without |
 | Image input | to do |
 | Older (dense) Mistral models | detected and planned, not yet run |
 
