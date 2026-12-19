@@ -113,6 +113,9 @@ namespace {
     const std::uint32_t routeCode[] = {
 #include "route.spv.inc"
     };
+    const std::uint32_t expertArgsCode[] = {
+#include "expert_args.spv.inc"
+    };
 
     void check(VkResult result, const char* what) {
         if (result != VK_SUCCESS) throw std::runtime_error(std::string("Vulkan: ") + what + " failed (" + std::to_string(result) + ")");
@@ -286,6 +289,7 @@ namespace {
             stepPipeline(topKCode, sizeof topKCode, topStep);
             stepPipeline(sparseAttendCode, sizeof sparseAttendCode, attendStep);
             stepPipeline(routeCode, sizeof routeCode, routeStep);
+            stepPipeline(expertArgsCode, sizeof expertArgsCode, argsStep);
             stepPipeline(mixExpertsCode, sizeof mixExpertsCode, mixExpertsStep);
 
             // Expert pipelines: the arena of expert slots and a scratch buffer for the activations.
@@ -348,7 +352,7 @@ namespace {
             destroy(hostUpload);
             destroy(hostDownload);
             for (auto& store : stores) destroy(store.buffer);
-            for (const StepShader& step : {roundStep, quantStep, convolveStep, recurStep, gateStep, mixStep, writeStep, normStep, activationStep, addStep, rowsStep, layerStep, scoreStep, topStep, attendStep, blockQuantStep, routeStep, mixExpertsStep, expertStep}) {
+            for (const StepShader& step : {roundStep, quantStep, convolveStep, recurStep, gateStep, mixStep, writeStep, normStep, activationStep, addStep, rowsStep, layerStep, scoreStep, topStep, attendStep, blockQuantStep, routeStep, mixExpertsStep, expertStep, argsStep}) {
                 if (step.pipeline != VK_NULL_HANDLE) vkDestroyPipeline(device, step.pipeline, nullptr);
                 if (step.module != VK_NULL_HANDLE) vkDestroyShaderModule(device, step.module, nullptr);
             }
@@ -446,8 +450,8 @@ namespace {
             if (work.buffer != VK_NULL_HANDLE) throw std::runtime_error("the working memory is already allocated");
             const VkDeviceSize bytes = VkDeviceSize{floats} * sizeof(float);
             if (floats == 0 || bytes > maxRange) throw std::runtime_error("unsupported size of working memory");
-            work = makeBuffer(bytes, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_SRC_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT,
-                              VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT);
+            work = makeBuffer(bytes, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_SRC_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT | VK_BUFFER_USAGE_INDIRECT_BUFFER_BIT,
+                              VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT);
             workFloats = floats;
             total += bytes;
             for (auto& arena : arenas) bindProgramSet(arena.buffer.buffer, arena.programSet);
@@ -540,7 +544,7 @@ namespace {
             scratch = makeBuffer(VkDeviceSize{2 * latent + maxBatch * (2 * hidden + latent)} * sizeof(float),
                                  VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_SRC_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT,
                                  VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT);
-            while (slotCount < slots && arenas.size() + expertArenas.size() < 2 * maxArenas - 1) {
+            while (slotCount < slots && arenas.size() + expertArenas.size() < 2 * maxArenas - 1 && expertArenas.size() < Program::maxExpertArenas) {
                 const std::uint32_t wanted = std::min(slotsPerArena, slots - slotCount);
                 Arena               arena;
                 arena.size = VkDeviceSize{wanted} * slotBytes;
@@ -813,8 +817,9 @@ namespace {
             VkMemoryBarrier b{};
             b.sType         = VK_STRUCTURE_TYPE_MEMORY_BARRIER;
             b.srcAccessMask = VK_ACCESS_SHADER_WRITE_BIT | VK_ACCESS_TRANSFER_WRITE_BIT;
-            b.dstAccessMask = VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT | VK_ACCESS_TRANSFER_READ_BIT | VK_ACCESS_TRANSFER_WRITE_BIT;
-            vkCmdPipelineBarrier(command, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_TRANSFER_BIT, 0, 1, &b, 0,
+            b.dstAccessMask = VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT | VK_ACCESS_TRANSFER_READ_BIT | VK_ACCESS_TRANSFER_WRITE_BIT | VK_ACCESS_INDIRECT_COMMAND_READ_BIT;
+            vkCmdPipelineBarrier(command, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_TRANSFER_BIT,
+                                 VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_TRANSFER_BIT | VK_PIPELINE_STAGE_DRAW_INDIRECT_BIT, 0, 1, &b, 0,
                                  nullptr, 0, nullptr);
         }
 
@@ -843,7 +848,7 @@ namespace {
             recording.written.insert(recording.written.end(), writes.begin(), writes.end());
         }
 
-        void dispatch(Recording& recording, VkPipeline wanted, std::uint32_t arena, std::initializer_list<std::uint32_t> values, std::uint32_t items, std::uint32_t layers = 1) {
+        void bind(Recording& recording, VkPipeline wanted, std::uint32_t arena, std::initializer_list<std::uint32_t> values) {
             if (recording.stops)
                 for (const auto& [plain, halting] : haltingOf)
                     if (plain == wanted) {
@@ -859,11 +864,15 @@ namespace {
                 vkCmdBindDescriptorSets(command, VK_PIPELINE_BIND_POINT_COMPUTE, pipelineLayout, 0, 1, &set, 0, nullptr);
                 recording.arena = arena;
             }
-            if ((std::uint64_t{items} + 63) / 64 > maxGroups) throw std::runtime_error("a step of the program is larger than the device dispatches at once");
             StepPush push{};
             std::copy(values.begin(), values.end(), push.values);
             vkCmdPushConstants(command, pipelineLayout, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof push, &push);
-            vkCmdDispatch(command, (items + 63) / 64, layers, 1);
+        }
+
+        void dispatch(Recording& recording, VkPipeline wanted, std::uint32_t arena, std::initializer_list<std::uint32_t> values, std::uint32_t items) {
+            if ((std::uint64_t{items} + 63) / 64 > maxGroups) throw std::runtime_error("a step of the program is larger than the device dispatches at once");
+            bind(recording, wanted, arena, values);
+            vkCmdDispatch(command, (items + 63) / 64, 1, 1);
         }
 
         void record(const Program::Step& step, Recording& recording, std::size_t& sent, std::size_t& received) {
@@ -1047,7 +1056,7 @@ namespace {
             case Kind::route: {
                 const Matrix&       m      = matrices.at(step.matrix.value);
                 const std::uint32_t k      = step.gdp.heads;
-                if (k == 0 || k > n) throw std::runtime_error("a router chooses between one and all of its experts");
+                if (k == 0 || k > n || n > 1024) throw std::runtime_error("a router chooses between one and all of its experts, at most 1024");
                 const auto logits = in(at[0], n), table = in(at[1], n), chosen = in(at[2], 3 * k);
                 apart(chosen, {logits, table});
                 order(recording, {logits, table}, {chosen, in(0, 1)});
@@ -1061,21 +1070,30 @@ namespace {
             }
             case Kind::routedProducts: {
                 if (expertArenas.empty() || integerExperts) throw std::runtime_error("a program computes float experts of a configured cache");
-                const auto chosen = in(at[0], 3 * n), input = in(at[1], latent), activations = in(at[2], n * hidden), outputs = in(at[3], n * latent);
-                apart(activations, {chosen, input});
-                apart(outputs, {chosen, input, activations});
-                const auto products = [&](std::uint32_t rows, std::uint32_t columns, std::uint32_t codeBase, std::uint32_t scaleBase, Address from, std::uint32_t stride, Address to, std::uint32_t mode) {
-                    for (std::uint32_t a = 0; a < expertArenas.size(); ++a)
-                        dispatch(recording, expertStep.pipeline, expertArenaBase + a, {rows, columns / 32, a, slotsPerArena, slotWords, codeBase, scaleBase, from, stride, to, at[0] + n, mode}, rows, n);
+                const auto arenaCount = static_cast<std::uint32_t>(expertArenas.size());
+                const auto chosen = in(at[0], 3 * n), input = in(at[1], latent), activations = in(at[2], n * hidden), outputs = in(at[3], n * latent),
+                           scratch_ = in(at[4], Program::routedScratch(n));
+                for (const Range& written : {activations, outputs, scratch_}) apart(written, {chosen, input});
+                apart(outputs, {activations, scratch_});
+                apart(activations, {scratch_});
+                const std::uint32_t listAt = at[4] + 6 * Program::maxExpertArenas;
+                order(recording, {chosen}, {scratch_});
+                dispatch(recording, argsStep.pipeline, any, {at[0], n, arenaCount, slotsPerArena, (hidden + 63) / 64, (latent + 63) / 64, at[4], listAt, recording.stops ? 1U : 0U}, 1);
+                const auto products = [&](std::uint32_t matrix, std::uint32_t rows, std::uint32_t columns, std::uint32_t codeBase, std::uint32_t scaleBase, Address from, std::uint32_t stride, Address to,
+                                          std::uint32_t mode) {
+                    for (std::uint32_t a = 0; a < arenaCount; ++a) {
+                        bind(recording, expertStep.pipeline, expertArenaBase + a, {rows, columns / 32, listAt + a * n, slotsPerArena, slotWords, codeBase, scaleBase, from, stride, to, at[0] + n, mode});
+                        vkCmdDispatchIndirect(command, work.buffer, VkDeviceSize{at[4] + 6 * a + 3 * matrix} * sizeof(float));
+                    }
                 };
-                order(recording, {chosen, input}, {activations});
-                products(hidden, latent, 0, codeWords, at[1], 0, at[2], 1);
+                order(recording, {chosen, input, scratch_}, {activations});
+                products(0, hidden, latent, 0, codeWords, at[1], 0, at[2], 1);
                 if (quantize) {
                     order(recording, {activations}, {activations});
                     dispatch(recording, quantStep.pipeline, noConstants, {n * hidden / 32, at[2], at[2]}, n * hidden / 32);
                 }
-                order(recording, {chosen, activations}, {outputs});
-                products(latent, hidden, codeWords + scaleWords1, 2 * codeWords + scaleWords1, at[2], hidden, at[3], 0);
+                order(recording, {chosen, activations, scratch_}, {outputs});
+                products(1, latent, hidden, codeWords + scaleWords1, 2 * codeWords + scaleWords1, at[2], hidden, at[3], 0);
                 return;
             }
             case Kind::mixExperts: {
@@ -1314,7 +1332,7 @@ namespace {
         std::vector<std::uint32_t>         marked;   // the part of each timestamp of the program
         std::array<double, Program::parts> seconds{};
         std::vector<Store>               stores;
-        StepShader                       roundStep, quantStep, convolveStep, recurStep, gateStep, mixStep, writeStep, normStep, activationStep, addStep, rowsStep, layerStep, scoreStep, topStep, attendStep, blockQuantStep, routeStep, mixExpertsStep, expertStep;
+        StepShader                       roundStep, quantStep, convolveStep, recurStep, gateStep, mixStep, writeStep, normStep, activationStep, addStep, rowsStep, layerStep, scoreStep, topStep, attendStep, blockQuantStep, routeStep, mixExpertsStep, expertStep, argsStep;
         VkDeviceSize                     maxRange = 0;
         std::uint32_t                    maxGroups = 0;
         std::string                      deviceName;

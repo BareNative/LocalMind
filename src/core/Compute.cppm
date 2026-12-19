@@ -148,8 +148,13 @@ public:
         add({.kind = Kind::route, .matrix = bias, .at = {logits, table, chosen}, .count = experts, .gdp = {.heads = k, .keyDim = scoreSpace ? 1U : 0U, .valueDim = halt}, .epsilon = scale});
     }
     /// The k experts that route() chose, on `latent` values from `latent`, as Device::submitExperts computes them: hidden
-    /// activations in `hidden` (k x the hidden size), outputs in `outputs` (k x latent). Float experts only.
-    void routedProducts(Address chosen, std::uint32_t k, Address latent, Address hidden, Address outputs) { add({.kind = Kind::routedProducts, .at = {chosen, latent, hidden, outputs}, .count = k}); }
+    /// activations in `hidden` (k x the hidden size), outputs in `outputs` (k x latent). `scratch`: routedScratch(k) words, for the
+    /// dispatches of the arenas that hold the chosen experts. Float experts only.
+    void routedProducts(Address chosen, std::uint32_t k, Address latent, Address hidden, Address outputs, Address scratch) {
+        add({.kind = Kind::routedProducts, .at = {chosen, latent, hidden, outputs, scratch}, .count = k});
+    }
+    static constexpr std::uint32_t maxExpertArenas = 256;
+    static constexpr std::uint32_t routedScratch(std::uint32_t k) { return maxExpertArenas * (6 + k); }
     /// lm::kernels::mixOutputs of the k outputs of `count` values, with the weights of `chosen`.
     void mixExperts(Address chosen, Address outputs, std::uint32_t k, std::uint32_t count, Address out) { add({.kind = Kind::mixExperts, .at = {chosen, outputs, out, k}, .count = count}); }
     /// The time the device spends from here to the next mark is `part`'s (below parts): Device::partSeconds().

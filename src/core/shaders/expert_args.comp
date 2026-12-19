@@ -1,0 +1,38 @@
+// SPDX-License-Identifier: Apache-2.0 OR CECILL-B
+// Author: Ambroise Leclerc
+// Created: 2026-12-19
+//
+// LocalMind — shaders
+// Role: For each arena of the expert cache, the chosen experts it holds and the dispatches that compute them: none for an arena without one.
+// Thread: one GPU invocation | Alloc: none
+// LLM: Writes every arena's dispatches, even in a stopped program (all empty then): they are read indirectly, and must never be left as they were
+
+#version 450
+layout(local_size_x = 1) in;
+layout(std430, set = 0, binding = 1) buffer Work { uint s[]; };
+layout(push_constant) uniform Parameters {
+    uint chosenAt;   // k experts, then their k slots
+    uint k;
+    uint arenas;
+    uint perArena;   // slots
+    uint groups1;    // of a dispatch of the first matrix of an expert
+    uint groups2;    // of the second
+    uint argsAt;     // per arena: x, y, z for the first matrix, then for the second
+    uint listAt;     // per arena: k positions among the chosen
+    uint stops;      // 1: the program stops at its flag
+} p;
+
+void main() {
+    const bool stopped = p.stops != 0u && s[0] != 0u;
+    for (uint a = 0u; a < p.arenas; ++a) {
+        uint held = 0u;
+        for (uint j = 0u; j < p.k && !stopped; ++j)
+            if (s[p.chosenAt + p.k + j] / p.perArena == a) s[p.listAt + a * p.k + held++] = j;
+        s[p.argsAt + 6u * a]      = p.groups1;
+        s[p.argsAt + 6u * a + 1u] = held;
+        s[p.argsAt + 6u * a + 2u] = 1u;
+        s[p.argsAt + 6u * a + 3u] = p.groups2;
+        s[p.argsAt + 6u * a + 4u] = held;
+        s[p.argsAt + 6u * a + 5u] = 1u;
+    }
+}

@@ -168,6 +168,25 @@ void everyReading(const lm::model::ModelInfo& info, int gpu) {
            "a tight budget keeps the mixers and the feed-forwards on the device");
     expect(difference(reference, feed(*constrained, ids)) < 1e-3, "and reads the same");
 
+    // With every expert on the device, one program computes a whole token.
+    expect(device->description()["wholeTokenOnDevice"].asBool(false), "every block is on the device");
+    device->reset();
+    feed(*device, ids);
+    expect(device->stats().tokenPrograms == ids.size() && device->stats().expertMisses == 0, "one program per token when the device holds every expert");
+    // With a few expert slots, the program stops at the routers that ask for another, and the host takes over from there.
+    const auto         description = device->description();
+    const double       expertBytes = static_cast<double>(tiny::Shape{}.hidden * tiny::Shape{}.latent) * 17 / 16;
+    lm::engine::LoadOptions few    = options;
+    few.devicePrograms             = true;
+    few.vramBudgetBytes            = static_cast<std::uint64_t>(description["vramBytes"].asNumber() - (description["expertSlots"].asNumber() - 5) * expertBytes);
+    const auto         scarce      = lm::engine::load(info, few);
+    expect(scarce->description()["wholeTokenOnDevice"].asBool(false) && scarce->description()["expertSlots"].asNumber() < description["expertSlots"].asNumber(), "a cache of a few experts");
+    const double missed = difference(reference, feed(*scarce, ids));
+    std::printf("GPU token programs with %d expert slots: %.2e, %llu programs for %zu tokens\n", static_cast<int>(scarce->description()["expertSlots"].asNumber()), missed,
+                static_cast<unsigned long long>(scarce->stats().tokenPrograms), ids.size());
+    expect(missed < 1e-3, "reads the same");
+    expect(scarce->stats().tokenPrograms > ids.size() && scarce->stats().expertMisses > 0 && scarce->stats().expertHits > 0, "stopping where experts are missing");
+
     // The drafter has tokens read together and taken back at every step of a generation.
     options.devicePrograms = true;
     options.drafter        = true;

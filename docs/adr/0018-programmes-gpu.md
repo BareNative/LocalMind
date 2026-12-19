@@ -36,6 +36,16 @@ enregistrée dans une seule soumission.
 - L'état des couches GDP (mémoire et convolution) reste sur le périphérique tant que leurs matrices y sont. Les points de
   reprise et les préfixes gardés le copient vers l'hôte, dans la même forme que celui des couches restées sur le CPU ; le
   journal des tokens à reprendre (ADR 0009) le copie dans des réserves, sans quitter le périphérique.
+- Quand toutes les sous-couches de tous les blocs sont sur le périphérique, **un programme calcule un token entier** (#56) :
+  les flux résiduels restent dans la mémoire de travail, le routeur choisit les experts sur le périphérique et leurs produits
+  sont lancés par des dispatchs indirects dans les seules arènes qui les portent. Si un expert choisi n'est pas en VRAM, un
+  drapeau (le float 0 de la mémoire de travail) arrête le programme : les étapes suivantes ne calculent rien, l'hôte calcule
+  les experts de ce bloc comme avant, puis un nouveau programme reprend à sa sous-couche feed-forward.
+- Les petits lots dont on veut les logits (la vérification de la prédiction multi-tokens) passent eux aussi par ce
+  programme, un token après l'autre : `forward` et `forwardMany` font ainsi la même arithmétique, au bit près. Un prompt
+  reste lu couche par couche, ses experts lus une fois.
+- Le temps par partie du modèle vient des horodatages Vulkan du programme, plus de chronomètres de l'hôte autour de chaque
+  sous-couche.
 - `LoadOptions::devicePrograms = false` garde les étapes sur l'hôte, comme référence des scénarios.
 
 ## Conséquences
@@ -62,3 +72,13 @@ le programme lui rend à la fin. Les points de reprise et les préfixes gardés 
 manquantes sont renvoyées au périphérique avant le programme suivant, et une conversation plus longue que le cache continue
 sur le CPU. Sur le vrai modèle, l'attention parcimonieuse passe de 6,2 à 5,7 ms par token sous `dsa.topk`.
 
+Token entier (#56), même machine et même mesure : 444 programmes pour 154 tokens (390 experts sur 42 840 n'étaient pas en
+VRAM), 15,0 tokens/s contre 14,3 ; les mêmes douze premiers tokens. Les parties sont désormais des temps du périphérique, où
+les experts routés (19,8 ms, attente du CPU comprise) ne recouvrent plus le mélangeur comme quand ils étaient soumis à part :
+les chiffres par partie ne se comparent pas un à un à ceux des mesures précédentes. Deux points mesurés en route : un routeur
+écrit pour une seule invocation coûtait trois fois les experts eux-mêmes, d'où la sélection par tout un groupe de travail ; et
+lancer chaque produit dans les 45 arènes, pour que les autres sortent aussitôt, coûtait moins qu'on ne le craignait, les
+dispatchs indirects les évitent néanmoins.
+
+Un `vkCmdFillBuffer` au milieu d'un programme faisait perdre à MoltenVK les dispatchs qui le suivaient (sélection de
+l'indexeur fausse sur macOS, sans erreur) : les programmes s'effacent leurs compteurs par un shader.
