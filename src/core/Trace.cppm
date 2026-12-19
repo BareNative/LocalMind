@@ -98,6 +98,7 @@ public:
     std::vector<Json> finish(const engine::Stats& stats) {
         std::vector<Json> events = begin();
         const double      t      = elapsed();
+        if (stats.generatedTokens > 0 || stats.promptTokens > 0) latest = stats;   // the final figures, which may come after the last token
         close(t);
         closed = true;
         events.push_back(statsEvent(t));

@@ -179,8 +179,14 @@ definePanel({
             if (last && !live.done) last.end = event.t;
             live.prompt = { tokens: event.promptTokens, reused: event.reusedTokens };
             live.samples.push({ t: event.t, hits: event.expertHits, misses: event.expertMisses });
+            // The figures are totals per phase: the part not yet counted goes to the last stretch of that phase, so a phase that comes back is not counted twice.
             const per = { reasoning: event.reasoningTokens, answer: event.answerTokens, tools: event.toolTokens };
-            for (const segment of live.segments) if (segment.phase in per) segment.tokens = per[segment.phase];
+            live.counted ??= {};
+            for (const [phase, total] of Object.entries(per)) {
+                const segment = live.segments.findLast(s => s.phase === phase);
+                if (segment) segment.tokens += total - (live.counted[phase] ?? 0);
+                live.counted[phase] = total;
+            }
         }
         paintEngine();
         if (event.type === "phase" && event.phase === "done") refreshHistory();   // the record is kept before this event leaves
