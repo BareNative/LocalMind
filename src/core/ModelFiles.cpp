@@ -66,6 +66,20 @@ namespace {
                 a.supportNote = "les modèles denses quantifiés en FP8 ou à RoPE étendue (Ministral 3) ne sont pas encore pris en charge";
                 return;
             }
+        // The same two forms of scaling the engine refuses (EngineDense.cpp).
+        for (const char* key : {"rope_scaling", "rope_parameters"}) {
+            if (!p.contains(key) || p[key].isNull()) continue;
+            const Json&       scaling = p[key];
+            const std::string kind    = (scaling.contains("rope_type") ? scaling["rope_type"] : scaling["type"]).asString();
+            if (kind != "default" && !(kind.empty() && std::string_view(key) == "rope_parameters")) {
+                a.supportNote = "les modèles denses à RoPE étendue ne sont pas encore pris en charge";
+                return;
+            }
+        }
+        if (std::none_of(files.begin(), files.end(), [](const File& f) { return endsWith(f.name, ".safetensors"); })) {
+            a.supportNote = "le moteur dense lit des poids safetensors : placement et téléchargement disponibles";
+            return;
+        }
         const bool tekken = std::any_of(files.begin(), files.end(), [](const File& f) { return f.name == "tekken.json"; });
         if (!tekken) {
             a.supportNote = "seuls les tokenizers Tekken sont lus : placement et téléchargement disponibles";
