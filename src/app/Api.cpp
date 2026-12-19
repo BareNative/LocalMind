@@ -373,7 +373,8 @@ namespace {
                 const std::scoped_lock lock(s.mutex);
                 sink = s.generationSink;
             }
-            const auto requestId = arguments["requestId"].asString();
+            auto requestId = arguments["requestId"].asString();
+            if (requestId.empty()) requestId = openai::newCompletionId();   // the panels and the history follow a request by its name
             const auto stats     = generate(s, messages, sampling, [&](const engine::TokenEvent& event, const Tokenizer&) {
                 return true;
             }, {}, {}, requestId);
