@@ -319,10 +319,10 @@ const Scenario timePerPart{"Time per token of each part of the real model", [] {
             const auto   read = static_cast<double>(stats.promptTokens - stats.reusedTokens + stats.generatedTokens);
             const double each = 1000 / read;
             std::printf("time per token (%.0f tokens, %s): linear attention %.2f ms, sparse attention %.2f, routed experts %.2f, shared experts and FFN %.2f, residual %.2f, head %.2f; %.2f tokens/s in generation; "
-                        "%llu experts read from VRAM, %llu computed by the CPU\nids:",
+                        "%llu experts read from VRAM, %llu computed by the CPU; %llu token programs\nids:",
                         read, engine->description().dump().c_str(), stats.linearAttentionSeconds * each, stats.sparseAttentionSeconds * each, stats.routedExpertSeconds * each, stats.sharedExpertSeconds * each,
                         stats.residualSeconds * each, stats.headSeconds * each, stats.generatedTokens / stats.generationSeconds, static_cast<unsigned long long>(stats.expertHits),
-                        static_cast<unsigned long long>(stats.expertMisses));
+                        static_cast<unsigned long long>(stats.expertMisses), static_cast<unsigned long long>(stats.tokenPrograms));
             for (std::size_t i = 0; i < std::min<std::size_t>(ids.size(), 12); ++i) std::printf(" %d", ids[i]);
             std::printf("\n");
             expect(!ids.empty(), "something was generated");

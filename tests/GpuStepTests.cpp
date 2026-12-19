@@ -378,8 +378,9 @@ void routedSublayer(lm::compute::Device& device) {
 
     const auto biases = device.addData(bias.data(), bias.size() * 4);
     constexpr lm::compute::Address logitsAt = 1, tableAt = logitsAt + experts, chosenAt = tableAt + experts, inputAt = chosenAt + 3 * chosen, hiddenAt = inputAt + latent,
-                                   outputsAt = hiddenAt + chosen * hidden, mixedAt = outputsAt + chosen * latent, sentinelAt = mixedAt + latent;
-    device.reserveWorkingMemory(sentinelAt + 32);
+                                   outputsAt = hiddenAt + chosen * hidden, mixedAt = outputsAt + chosen * latent, sentinelAt = mixedAt + latent,
+                                   scratchAt = sentinelAt + 32;
+    device.reserveWorkingMemory(scratchAt + lm::compute::Program::routedScratch(chosen));
     device.configureExperts(latent, hidden, clamp, true, slots, false);
     expect(device.expertSlots() == slots, "the cache holds the experts of the test");
     std::vector<lm::compute::Device::ExpertUpload> uploads;
@@ -402,7 +403,7 @@ void routedSublayer(lm::compute::Device& device) {
         program.mark(0);
         program.route(biases, logitsAt, experts, chosen, true, scale, tableAt, chosenAt, halt);
         program.mark(1);
-        program.routedProducts(chosenAt, chosen, inputAt, hiddenAt, outputsAt);
+        program.routedProducts(chosenAt, chosen, inputAt, hiddenAt, outputsAt, scratchAt);
         program.mixExperts(chosenAt, outputsAt, chosen, latent, mixedAt);
         program.roundBf16(sentinelAt, 32);
         program.fakeQuantFp8(sentinelAt, sentinelAt, 32);
