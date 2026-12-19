@@ -57,6 +57,10 @@ void onGeneration(std::function<void(const std::string& json)> sink);
 ///   chat      {messages: [{role, content}], maxTokens, temperature, reasoningEffort, seed}
 ///                                              answers with the loaded model; the text streams through
 ///                                              onGeneration, the result holds the statistics
+///   history   {includeText}                   the last requests (timeline, prompt tokens reused, cache samples, result), oldest first;
+///                                              the conversations are left out unless includeText is true
+///   exportHistory {includeText}                the same as JSON lines: {jsonl, count}. Memory only, never written to disk by LocalMind
+///   clearHistory
 ///   stop                                       interrupts the generation in progress
 void call(const std::string& method, const std::string& arguments, std::function<void(const std::string& json)> done);
 

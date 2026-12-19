@@ -106,4 +106,52 @@ const Scenario phases{"The follow-up of a generation tells its phases and figure
     });
 }};
 
+const Scenario history{"The history keeps the last requests in memory and exports them as JSON lines", [] {
+    const char* path = std::getenv("LOCALMIND_TEST_TEKKEN");
+    if (!path) skip("LOCALMIND_TEST_TEKKEN is not set");
+    given("requests followed by the recorder", [&] {
+        const auto run = [&](const char* id, const std::string& question) {
+            const auto                  mock = lm::engine::loadMock(path);
+            double                      now  = 0;
+            lm::trace::Recorder         recorder(id, 256, [&now] { return now += 0.1; });
+            lm::engine::SamplingOptions sampling;
+            const std::vector<lm::ChatMessage> messages{{"user", question}};
+            recorder.describe("interface", "localmind/mock", messages, sampling);
+            (void)recorder.begin();
+            const auto stats = mock->generate(messages, sampling, [&](const lm::engine::TokenEvent& event) {
+                recorder.observe(mock->stats());
+                (void)recorder.feed(event, mock->tokenizer());
+                return true;
+            });
+            (void)recorder.finish(stats);
+            return std::pair{recorder.record(stats, false), recorder.record(stats, true)};
+        };
+        then("a record tells the timeline and the prompt, and holds the words of the user only when asked", [&] {
+            const auto [light, full] = run("req-a", "Secret question");
+            expect(light["requestId"].asString() == "req-a" && light["source"].asString() == "interface" && light["model"].asString() == "localmind/mock", "the request is identified");
+            expect(light["prompt"]["tokens"].asInt() > 0 && light["prompt"]["reused"].asInt() + light["prompt"]["recomputed"].asInt() == light["prompt"]["tokens"].asInt(), "the prompt tokens are split into reused and recomputed");
+            expect(light["timeline"].items().size() == 3 && light["timeline"].items()[1]["phase"].asString() == "reasoning", "the timeline has the prompt, the reasoning and the answer");
+            expect(light["result"]["stopReason"].asString() == "eos" && !light["samples"].items().empty(), "the result and the samples are there");
+            expect(light["messages"].isNull() && light["answer"].isNull() && light["reasoning"].isNull() && light.dump().find("Secret") == std::string::npos, "the words of the user and of the model are left out by default");
+            expect(full["answer"].asString() == "You said: Secret question" && full["reasoning"].asString() == "Looking at: Secret question." && full["messages"].items().size() == 1, "and kept when asked for");
+            expect(light["request"]["topP"].isNumber() && light["request"]["minP"].isNumber(), "the sampling parameters needed to replay a request are recorded");
+            expect(light["toolCalls"].isNull() && full["toolCalls"].isString(), "the text of the calls follows the same rule");
+        });
+        then("only the last requests are kept, and the export has one line per request", [&] {
+            lm::trace::History history(2);
+            for (const char* id : {"r1", "r2", "r3"}) {
+                const auto [light, full] = run(id, "Hello");
+                history.add(light, full);
+            }
+            expect(history.size() == 2 && history.list(false).items()[0]["requestId"].asString() == "r2", "the oldest request is dropped when the memory is full");
+            const auto text = history.jsonl(false);
+            int        lines = 0;
+            for (const char c : text) lines += c == '\n';
+            expect(lines == 2 && Json::parse(text.substr(0, text.find('\n')))["requestId"].asString() == "r2", "one JSON document per line, oldest first");
+            history.clear();
+            expect(history.size() == 0 && history.jsonl(true).empty(), "the history can be cleared");
+        });
+    });
+}};
+
 }   // namespace

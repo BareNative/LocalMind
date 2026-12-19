@@ -9,7 +9,7 @@
 
 
 import { $, fr, fr0, css, h } from "/dom.js";
-import { mountPanels, publish } from "/panels.js";
+import { connect, mountPanels, publish } from "/panels.js";
 
 const GiB = 2 ** 30;
 const gio = bytes => `${fr.format(bytes / GiB)} Gio`;
@@ -524,6 +524,7 @@ webFront.onConnectionChange?.(() => {
     if (webFront.connection !== "connected") { $("link").textContent = "déconnecté"; $("link").className = "pill bad"; }
 });
 addEventListener("resize", () => lastSample && renderPipeline());
+connect(call);
 mountPanels($("panel-grid"));
 
 try {

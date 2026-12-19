@@ -11,7 +11,9 @@ module;
 #include <algorithm>
 #include <chrono>
 #include <cstdint>
+#include <deque>
 #include <functional>
+#include <mutex>
 #include <string>
 #include <utility>
 #include <vector>
@@ -82,6 +84,9 @@ public:
         }
         ++segments.back().tokens;
         ++generated;
+        if (current == Phase::reasoning) thoughtText += event.text;
+        else if (current == Phase::answer) answerText += event.text;
+        else if (current == Phase::tools) toolText += event.text;
         if (current == Phase::reasoning) ++reasoningTokens;
         else if (current == Phase::tools) ++toolTokens;
         else ++answerTokens;
@@ -93,11 +98,57 @@ public:
     std::vector<Json> finish(const engine::Stats& stats) {
         std::vector<Json> events = begin();
         const double      t      = elapsed();
+        if (stats.generatedTokens > 0 || stats.promptTokens > 0) latest = stats;   // the final figures, which may come after the last token
         close(t);
         closed = true;
         events.push_back(statsEvent(t));
         events.push_back(Json::object().set("type", "phase").set("requestId", id).set("phase", "done").set("t", t).set("stopReason", stats.stopReason));
         return events;
+    }
+
+    /// What the engine reports while it works (its running statistics): the next stats events carry the prompt tokens reused and
+    /// recomputed and the expert cache hits, which is what the timeline of the interface draws over time.
+    void observe(const engine::Stats& live) { latest = live; }
+
+    /// What the request asked for, kept with its record. The conversation itself is kept only when `keepText` is set.
+    void describe(std::string source, std::string model, const std::vector<ChatMessage>& messages, const engine::SamplingOptions& sampling) {
+        origin_    = std::move(source);
+        modelName  = std::move(model);
+        startedAt  = std::chrono::duration<double>(std::chrono::system_clock::now().time_since_epoch()).count();
+        params     = Json::object().set("maxTokens", sampling.maxTokens).set("temperature", sampling.temperature).set("topP", sampling.topP).set("minP", sampling.minP).set("seed", sampling.seed).set("reasoningEffort", sampling.reasoningEffort);
+        offered = sampling.tools;
+        conversation = Json::array();
+        for (const auto& m : messages) {
+            Json entry = Json::object().set("role", m.role).set("content", m.content);
+            if (!m.toolCallId.empty()) entry.set("toolCallId", m.toolCallId);
+            if (!m.toolCalls.empty()) {
+                Json calls = Json::array();
+                for (const auto& call : m.toolCalls) calls.push(Json::object().set("id", call.id).set("name", call.name).set("arguments", call.arguments));
+                entry.set("toolCalls", std::move(calls));
+            }
+            conversation.push(std::move(entry));
+        }
+    }
+
+    /// The record of the request, for the history: the timeline, the samples of the cache, the result. With `includeText`, the
+    /// conversation and what the model said too (they hold the user's words: the history leaves them out unless asked).
+    Json record(const engine::Stats& result, bool includeText) const {
+        Json timelineJson = Json::array();
+        for (const auto& segment : segments) timelineJson.push(Json::object().set("phase", name(segment.phase)).set("start", segment.start).set("end", segment.end).set("tokens", segment.tokens));
+        Json sampleJson = Json::array();
+        for (const auto& sample : samples)
+            sampleJson.push(Json::object().set("t", sample.t).set("generatedTokens", sample.generated).set("expertHits", sample.hits).set("expertMisses", sample.misses));
+        const double total = segments.empty() ? 0 : segments.back().end;
+        Json         prompt = Json::object();
+        prompt.set("tokens", result.promptTokens).set("reused", result.reusedTokens).set("recomputed", result.promptTokens - std::min(result.promptTokens, result.reusedTokens));
+        prompt.set("seconds", segments.empty() ? 0 : segments.front().end - segments.front().start);
+        Json out = Json::object();
+        out.set("requestId", id).set("source", origin_).set("model", modelName).set("startedAt", startedAt).set("durationSeconds", total);
+        out.set("request", params).set("prompt", std::move(prompt)).set("timeline", std::move(timelineJson)).set("samples", std::move(sampleJson));
+        out.set("result", Json::object().set("generatedTokens", result.generatedTokens).set("stopReason", result.stopReason).set("expertHits", result.expertHits).set("expertMisses", result.expertMisses)
+                              .set("tokensPerSecond", result.generationSeconds > 0 ? result.generatedTokens / result.generationSeconds : 0.0));
+        if (includeText) out.set("messages", conversation).set("tools", offered).set("reasoning", thoughtText).set("answer", answerText).set("toolCalls", toolText);
+        return out;
     }
 
     const std::vector<Segment>& timeline() const { return segments; }
@@ -124,11 +175,16 @@ private:
 
     Json statsEvent(double t) {
         lastStats = t;
-        const double share = limit > 0 ? static_cast<double>(generated) / limit : 0;
+        // The engine counts the tokens it consumed that it does not hand over (the delimiters of the reasoning, the end of sequence).
+        const std::uint32_t total = std::max(generated, latest.generatedTokens);
+        const double share = limit > 0 ? static_cast<double>(total) / limit : 0;
         Json         event = Json::object();
         event.set("type", "stats").set("requestId", id).set("t", t).set("phase", name(current));
-        event.set("generatedTokens", generated).set("reasoningTokens", reasoningTokens).set("answerTokens", answerTokens).set("toolTokens", toolTokens).set("maxTokens", limit);
+        event.set("generatedTokens", total).set("reasoningTokens", reasoningTokens).set("answerTokens", answerTokens).set("toolTokens", toolTokens).set("maxTokens", limit);
         event.set("budgetShare", share).set("reasoningSeconds", reasoningSeconds());
+        event.set("promptTokens", latest.promptTokens).set("reusedTokens", latest.reusedTokens).set("expertHits", latest.expertHits).set("expertMisses", latest.expertMisses);
+        samples.push_back({t, generated, latest.expertHits, latest.expertMisses});
+        if (samples.size() > 1200) samples.erase(samples.begin());   // a long answer keeps its last five minutes at four a second
         event.set("budgetWarning", current == Phase::reasoning && share >= budgetWarningShare);
         return event;
     }
@@ -142,6 +198,60 @@ private:
     std::vector<Segment> segments;
     std::uint32_t        generated = 0, reasoningTokens = 0, answerTokens = 0, toolTokens = 0;
     std::int32_t         callsId = -2;
+    struct Sample {
+        double        t;
+        std::uint32_t generated;
+        std::uint64_t hits, misses;
+    };
+    std::vector<Sample> samples;
+    engine::Stats       latest;
+    std::string         origin_, modelName, thoughtText, answerText, toolText;  // toolText: names and arguments of the calls, as the model wrote them
+    double              startedAt = 0;
+    Json                params, conversation, offered;
+};
+
+/// The last requests, in memory only: the conversations they hold are never written to disk by LocalMind (docs/adr/0008).
+/// Each request is kept in two forms, with and without the words of the user and of the model, so that the text only leaves
+/// the memory when it is asked for.
+class History {
+public:
+    explicit History(std::size_t capacity = 50) : limit(capacity) {}
+
+    void add(Json withoutText, Json withText) {
+        const std::scoped_lock lock(mutex);
+        records.push_back({std::move(withoutText), std::move(withText)});
+        while (records.size() > limit) records.pop_front();
+    }
+    /// Oldest first.
+    Json list(bool includeText) const {
+        const std::scoped_lock lock(mutex);
+        Json                   all = Json::array();
+        for (const auto& r : records) all.push(includeText ? r.full : r.light);
+        return all;
+    }
+    /// One record per line, oldest first: the format `jq` and the data tools read.
+    std::string jsonl(bool includeText) const {
+        const std::scoped_lock lock(mutex);
+        std::string            text;
+        for (const auto& r : records) text += (includeText ? r.full : r.light).dump() + "\n";
+        return text;
+    }
+    void clear() {
+        const std::scoped_lock lock(mutex);
+        records.clear();
+    }
+    std::size_t size() const {
+        const std::scoped_lock lock(mutex);
+        return records.size();
+    }
+
+private:
+    struct Entry {
+        Json light, full;
+    };
+    mutable std::mutex mutex;
+    std::deque<Entry>  records;
+    std::size_t        limit;
 };
 
 }   // namespace lm::trace
