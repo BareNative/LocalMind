@@ -21,6 +21,7 @@
 //     cache and the indexer are rounded to it, as during training.
 module;
 #include <algorithm>
+#include <atomic>
 #include <bit>
 #include <chrono>
 #include <cmath>
@@ -48,6 +49,7 @@ module;
 #endif
 module lm.engine;
 import lm.compute;
+import lm.experts;
 import lm.json;
 import lm.kernels;
 import lm.hw;
@@ -172,7 +174,8 @@ namespace {
         const std::uint16_t *shortcutNorm = nullptr, *latentNorm = nullptr;
         Matrix               gate, down, up;
         const float*         routerBias = nullptr;
-        std::vector<Expert>  experts;
+        std::vector<Expert>          experts;
+        std::vector<experts::Extent> extents;   // where the store reads each one; empty: they cannot be read in one piece
     };
 
     struct Geometry {
@@ -224,6 +227,7 @@ namespace {
                 .set("matricesOnDevice", matricesOnDevice)
                 .set("expertSlots", static_cast<std::uint64_t>(slotOwner.size()))
                 .set("expertsTotal", static_cast<std::uint64_t>(usage.size() * g.experts))
+                .set("expertArenaSlots", store ? static_cast<std::uint64_t>(store->capacity()) : 0)
                 .set("threads", kernels::threads())
                 .set("drafter", drafter != nullptr);
         }
@@ -240,6 +244,16 @@ namespace {
         void                 loadSparseAttention(Block& b, const std::string& attention, bool fp8Cache);
         void                 loadExperts(Block& b, const std::string& ffn);
         void                 loadDrafter(const Json& parameters);
+        /// Puts the routed experts of the trunk behind an arena filled by direct reads.
+        void                 openStore(const model::ModelInfo& info, std::uint64_t arenaBytes);
+        /// The four tensors of an expert, at `base`: the start of its first one, in the mapped file or in the arena.
+        Expert               expertAt(const std::uint8_t* base) const;
+        /// Says that the storage failed the engine; called on the thread of the engine, never in a kernel worker.
+        static void          checkRead(bool lost) {
+            if (lost) throw std::runtime_error("cannot read the routed experts from the weight files");
+        }
+        experts::Store::Heat heat() const;
+        void                 forgetCachedExperts();
         /// The sparse attention blocks, whose caches grow with the context: those of the trunk, then the drafter's.
         std::vector<Block*>  cachedBlocks();
 
@@ -287,7 +301,8 @@ namespace {
         void route(Block& b, const float* in, std::vector<std::uint32_t>& order, std::vector<float>& weight, std::vector<float>& latent);
         void computeExpert(const Expert& expert, const float* latent, float* hidden, float* out);
         void cachedExperts(std::size_t layer, const std::vector<std::uint32_t>& order, const float* latent, std::vector<float>& outputs, std::vector<std::uint32_t>& missing, bool overlap, const std::function<void()>& meanwhile);
-        void admit(Block& b, std::size_t layer, const std::vector<std::uint32_t>& order, const std::vector<std::uint32_t>& missing);
+        /// With `held`: the experts of `missing`, in its order, as the store holds them; else they are asked for again.
+        void admit(Block& b, std::size_t layer, const std::vector<std::uint32_t>& order, const std::vector<std::uint32_t>& missing, const experts::Store::Batch* held);
         void mixExperts(Block& b, const std::vector<std::uint32_t>& order, const std::vector<float>& weight, const std::vector<float>& outputs, float* out);
         void routedExpertsChunk(Block& b, std::size_t count, const float* in, float* out);
         /// The hidden state the trunk's head reads, from the residual streams: what the drafter is fed.
@@ -309,6 +324,7 @@ namespace {
         std::vector<std::unique_ptr<MappedFile>>          files;
         std::vector<std::vector<std::uint16_t>>           owned;   // FP8-rounded matrices
         std::unique_ptr<compute::Device>                  device;
+        std::unique_ptr<experts::Store>                   store;   // none: the experts are read from the mapped files
         std::uint32_t                                     matricesOnDevice = 0;
         // Expert cache: which slot of the device memory holds which (layer, expert); filled on demand.
         std::vector<std::vector<std::int32_t>>            slotOf;      // [moe layer][expert], -1 when not cached
@@ -470,13 +486,19 @@ namespace {
         if (bias.dtype != model::DType::f32) throw std::runtime_error("router biases are expected in FP32");
         b.routerBias = reinterpret_cast<const float*>(files[bias.shard]->data + bias.offset);
         b.experts.resize(g.experts);
+        bool contiguous = true;
         for (std::size_t e = 0; e < g.experts; ++e) {
             const auto expert = ffn + ".experts." + std::to_string(e);
             const auto& w1    = tensor(expert + ".w1.weight");
             if (w1.dtype != model::DType::u8 || w1.shape.size() != 2 || w1.shape[0] != g.expertHidden || w1.shape[1] * 2 != g.latent)
                 throw std::runtime_error("unexpected MXFP4 expert shape in " + expert);
             b.experts[e] = {bytes(expert + ".w1.weight"), bytes(expert + ".w1.weight_scale"), bytes(expert + ".w2.weight"), bytes(expert + ".w2.weight_scale")};
+            // The store reads an expert in one piece: its four tensors must follow each other in one shard.
+            const Expert laid = expertAt(b.experts[e].w1);
+            contiguous        = contiguous && laid.s1 == b.experts[e].s1 && laid.w2 == b.experts[e].w2 && laid.s2 == b.experts[e].s2;
+            b.extents.push_back({w1.shard, w1.offset, g.expertHidden * g.latent + g.expertHidden * g.latent / 16});
         }
+        if (!contiguous) b.extents.clear();
     }
 
     void NemoChonk::loadDrafter(const Json& parameters) {
@@ -505,6 +527,33 @@ namespace {
         loadSparseAttention(b, attention, quantize && dsa["fp8_kv_cache"].asBool(true));
         loadExperts(b, layer);
         drafter = std::move(d);
+    }
+
+    Expert NemoChonk::expertAt(const std::uint8_t* base) const {
+        const std::size_t codes = g.expertHidden * g.latent / 2, hiddenScales = g.expertHidden * g.latent / 32;
+        // w1, its scales, w2, its scales: hidden x latent then latent x hidden, two weights per byte, one scale per 32.
+        return {base, base + codes, base + codes + hiddenScales, base + 2 * codes + hiddenScales};
+    }
+
+    void NemoChonk::openStore(const model::ModelInfo& info, std::uint64_t arenaBytes) {
+        std::vector<experts::Extent> extents(usage.size() * g.experts);
+        for (const Block& b : blocks) {
+            if (b.feedForward != 2) continue;
+            if (b.extents.empty()) return;   // a checkpoint that scatters the tensors of an expert stays mapped
+            std::copy(b.extents.begin(), b.extents.end(), extents.begin() + static_cast<std::ptrdiff_t>(static_cast<std::size_t>(b.moeIndex) * g.experts));
+        }
+        constexpr unsigned readers = 8;   // as many as the parallel probe of the disk (lm.hw)
+        store = std::make_unique<experts::Store>(info.shards, std::move(extents), arenaBytes, readers, g.expertsPerToken);
+    }
+
+    void NemoChonk::forgetCachedExperts() {
+        for (auto& layer : slotOf) std::fill(layer.begin(), layer.end(), -1);
+        std::fill(slotOwner.begin(), slotOwner.end(), UINT32_MAX);
+        slotsUsed = 0;
+    }
+
+    experts::Store::Heat NemoChonk::heat() const {
+        return [this](std::uint32_t key) -> std::uint64_t { return usage[key / g.experts][key % g.experts]; };
     }
 
     std::vector<Block*> NemoChonk::cachedBlocks() {
@@ -613,6 +662,7 @@ namespace {
         const auto read = floats("wide_residual_readout.read_logit");
         for (std::size_t s = 0; s < streams; ++s) readout[s] = roundBf16(kernels::sigmoid(read[s]));
         if (options.drafter && has("mtp_linear.weight")) loadDrafter(p);
+        if (options.expertArenaBytes > 0 && !usage.empty()) openStore(info, options.expertArenaBytes);
 
         if (options.gpu >= 0) {
             // The trunk and the head go to the device memory, in the order the layers run; what does not fit the
@@ -1200,10 +1250,12 @@ namespace {
 
     /// A missed expert takes a free slot, or the slot of a less used expert (the least used of a few drawn at random), within a
     /// per-token allowance so that a change of subject cannot flood the PCIe link.
-    void NemoChonk::admit(Block& b, std::size_t layer, const std::vector<std::uint32_t>& order, const std::vector<std::uint32_t>& missing) {
+    void NemoChonk::admit(Block& b, std::size_t layer, const std::vector<std::uint32_t>& order, const std::vector<std::uint32_t>& missing, const experts::Store::Batch* held) {
         if (!slotOf.empty() && !missing.empty()) {
             std::vector<compute::Device::ExpertUpload> uploads;
-            for (const auto k : missing) {
+            std::vector<std::uint32_t>                 taken, position;   // of each upload: its expert, and where `missing` lists it
+            for (std::size_t m = 0; m < missing.size(); ++m) {
+                const auto          k      = missing[m];
                 const std::uint32_t expert = order[k];
                 if (slotOf[layer][expert] >= 0) continue;   // an earlier token of the chunk has just taken it in
                 std::int32_t        slot   = -1;
@@ -1229,6 +1281,21 @@ namespace {
                 slotOf[layer][expert]                     = slot;
                 const Expert& e                           = b.experts[expert];
                 uploads.push_back({static_cast<std::uint32_t>(slot), e.w1, e.s1, e.w2, e.s2});
+                taken.push_back(static_cast<std::uint32_t>(layer * g.experts + expert));
+                position.push_back(static_cast<std::uint32_t>(m));
+            }
+            experts::Store::Batch again;
+            if (store && !uploads.empty()) {   // the mapped pointers are replaced by those of the arena
+                if (held == nullptr) again = store->request(taken, heat());
+                for (std::size_t u = 0; u < uploads.size(); ++u) {
+                    const std::uint8_t* read = held != nullptr ? held->wait(position[u]) : again.wait(u);
+                    if (read == nullptr) {   // the slots just given out hold nothing: the cache starts over
+                        forgetCachedExperts();
+                        checkRead(true);
+                    }
+                    const Expert e = expertAt(read);
+                    uploads[u]     = {uploads[u].slot, e.w1, e.s1, e.w2, e.s2};
+                }
             }
             if (!uploads.empty()) {
                 device->storeExperts(uploads);
@@ -1265,11 +1332,26 @@ namespace {
         std::vector<std::uint32_t> order, missing;
         std::vector<float>         weight, latent;
         route(b, in, order, weight, latent);
-        std::vector<float> outputs(g.expertsPerToken * g.latent);
-        const auto         computeMissing = [&] {
+        std::vector<float>    outputs(g.expertsPerToken * g.latent);
+        experts::Store::Batch held;   // of `missing`, when the experts come through the store
+        const bool            fromStore = store && !b.drafter;
+        std::atomic<bool>     lost{false};
+        const auto            computeMissing = [&] {
+            if (fromStore) {
+                std::vector<std::uint32_t> keys;
+                for (const auto k : missing) keys.push_back(static_cast<std::uint32_t>(static_cast<std::size_t>(b.moeIndex) * g.experts + order[k]));
+                held = store->request(keys, heat());
+            }
             kernels::parallelFor(missing.size(), 1, [&](std::size_t begin, std::size_t end) {
                 std::vector<float> hidden(g.expertHidden);
-                for (std::size_t m = begin; m < end; ++m) computeExpert(b.experts[order[missing[m]]], latent.data(), hidden.data(), outputs.data() + missing[m] * g.latent);
+                for (std::size_t m = begin; m < end; ++m) {
+                    const std::uint8_t* read = fromStore ? held.wait(m) : nullptr;
+                    if (fromStore && read == nullptr) {
+                        lost = true;
+                        continue;
+                    }
+                    computeExpert(fromStore ? expertAt(read) : b.experts[order[missing[m]]], latent.data(), hidden.data(), outputs.data() + missing[m] * g.latent);
+                }
             });
         };
         if (b.drafter) {
@@ -1279,7 +1361,8 @@ namespace {
         else {
             const auto layer = static_cast<std::size_t>(b.moeIndex);
             cachedExperts(layer, order, latent.data(), outputs, missing, true, computeMissing);
-            admit(b, layer, order, missing);
+            checkRead(lost);
+            admit(b, layer, order, missing, fromStore ? &held : nullptr);
         }
         mixExperts(b, order, weight, outputs, out);
     }
@@ -1305,28 +1388,46 @@ namespace {
             for (const auto k : routes[t].missing) uses[routes[t].order[k]].emplace_back(static_cast<std::uint32_t>(t), k);
         std::vector<const std::pair<const std::uint32_t, std::vector<std::pair<std::uint32_t, std::uint32_t>>>*> jobs;
         for (const auto& use : uses) jobs.push_back(&use);
-        kernels::parallelFor(jobs.size(), 1, [&](std::size_t begin, std::size_t end) {
-            for (std::size_t j = begin; j < end; ++j) {
-                const Expert& expert = b.experts[jobs[j]->first];
-                const auto&   list   = jobs[j]->second;
-                const std::size_t n  = list.size();
-                // The tokens that chose this expert go through it together: its weights are decoded once for all of them.
-                std::vector<float> latents(n * g.latent), hidden(n * g.expertHidden), results(n * g.latent);
-                for (std::size_t i = 0; i < n; ++i) std::copy_n(routes[list[i].first].latent.data(), g.latent, latents.data() + i * g.latent);
-                kernels::matmulMxfp4(expert.w1, expert.s1, g.expertHidden, g.latent, latents.data(), n, hidden.data());
-                for (std::size_t i = 0; i < n; ++i) {
-                    float* h = hidden.data() + i * g.expertHidden;
-                    for (std::size_t e = 0; e < g.expertHidden; ++e) h[e] = roundBf16(h[e]);
-                    kernels::clampedRelu2(h, g.expertHidden, g.clampScale);
-                    if (quantize) kernels::fakeQuantFp8(h, g.expertHidden, 32);
-                }
-                kernels::matmulMxfp4(expert.w2, expert.s2, g.latent, g.expertHidden, hidden.data(), n, results.data());
-                for (std::size_t i = 0; i < n; ++i) std::copy_n(results.data() + i * g.latent, g.latent, routes[list[i].first].outputs.data() + list[i].second * g.latent);
+        // Through the store, as many experts at a time as its arena holds.
+        const std::size_t together = store ? store->capacity() : std::max<std::size_t>(jobs.size(), 1);
+        for (std::size_t first = 0; first < jobs.size(); first += together) {
+            const std::size_t     some = std::min(together, jobs.size() - first);
+            experts::Store::Batch held;
+            if (store) {
+                std::vector<std::uint32_t> keys;
+                for (std::size_t j = first; j < first + some; ++j) keys.push_back(static_cast<std::uint32_t>(layer * g.experts + jobs[j]->first));
+                held = store->request(keys, heat());
             }
-        });
+            std::atomic<bool> lost{false};
+            kernels::parallelFor(some, 1, [&](std::size_t begin, std::size_t end) {
+                for (std::size_t j = first + begin; j < first + end; ++j) {
+                    const std::uint8_t* read = store ? held.wait(j - first) : nullptr;
+                    if (store && read == nullptr) {
+                        lost = true;
+                        continue;
+                    }
+                    const Expert expert = store ? expertAt(read) : b.experts[jobs[j]->first];
+                    const auto&   list   = jobs[j]->second;
+                    const std::size_t n  = list.size();
+                    // The tokens that chose this expert go through it together: its weights are decoded once for all of them.
+                    std::vector<float> latents(n * g.latent), hidden(n * g.expertHidden), results(n * g.latent);
+                    for (std::size_t i = 0; i < n; ++i) std::copy_n(routes[list[i].first].latent.data(), g.latent, latents.data() + i * g.latent);
+                    kernels::matmulMxfp4(expert.w1, expert.s1, g.expertHidden, g.latent, latents.data(), n, hidden.data());
+                    for (std::size_t i = 0; i < n; ++i) {
+                        float* h = hidden.data() + i * g.expertHidden;
+                        for (std::size_t e = 0; e < g.expertHidden; ++e) h[e] = roundBf16(h[e]);
+                        kernels::clampedRelu2(h, g.expertHidden, g.clampScale);
+                        if (quantize) kernels::fakeQuantFp8(h, g.expertHidden, 32);
+                    }
+                    kernels::matmulMxfp4(expert.w2, expert.s2, g.latent, g.expertHidden, hidden.data(), n, results.data());
+                    for (std::size_t i = 0; i < n; ++i) std::copy_n(results.data() + i * g.latent, g.latent, routes[list[i].first].outputs.data() + list[i].second * g.latent);
+                }
+            });
+            checkRead(lost);
+        }
         for (std::size_t t = 0; t < count; ++t) {
             replacementsLeft = allowance[t];   // the allowance of a token is for all its layers, as when it is read alone
-            admit(b, layer, routes[t].order, routes[t].missing);
+            admit(b, layer, routes[t].order, routes[t].missing, nullptr);
             allowance[t] = replacementsLeft;
             mixExperts(b, routes[t].order, routes[t].weight, routes[t].outputs, out + t * g.dim);
         }

@@ -115,12 +115,22 @@ namespace {
         return request;
     }
 
-    /// What the plan says about the drafter for the way the engine will compute: on the adapter `gpu`, or on the CPU alone
-    /// when negative. A caller that names `drafter` does not ask.
-    bool planDrafter(Services& s, const model::ModelInfo& info, const plan::Request& request, int gpu) {
+    /// The plan for the way the engine will compute: on the adapter `gpu`, or on the CPU alone when negative.
+    plan::Plan planFor(Services& s, const model::ModelInfo& info, const plan::Request& request, int gpu) {
         auto machine = s.machine();
         if (gpu < 0) machine.hasGpu = false, machine.unified = false;
-        return plan::place(info, machine, request).drafter;
+        return plan::place(info, machine, request);
+    }
+
+    /// The memory of the expert arena: none while every routed expert fits in memory, else what the plan leaves for them.
+    std::uint64_t arenaOf(const plan::Plan& plan, const model::ModelInfo& info) {
+        if (plan.expertsSsd == 0) return 0;
+        return std::max<std::uint64_t>(std::uint64_t{plan.expertsRam} * info.weights.bytesPerExpert, 1);
+    }
+
+    /// An arena of `gib` GiB.
+    std::uint64_t arenaOfGiB(double gib) {
+        return gib > 0 ? static_cast<std::uint64_t>(std::min(gib, 1.0e6) * static_cast<double>(std::uint64_t{1} << 30)) : 0;
     }
 
     Json describeModel(Services& s, const model::ModelInfo& info, const plan::Request& request, bool withPresets) {
@@ -398,7 +408,9 @@ namespace {
             engine::LoadOptions options;
             options.trainedQuantization = arguments["trainedQuantization"].asBool(true);
             options.gpu                 = arguments["gpu"].isNumber() ? static_cast<int>(arguments["gpu"].asInt()) : s.defaultGpu();
-            options.drafter             = arguments["drafter"].isNull() ? planDrafter(s, info, requestFrom(arguments), options.gpu) : arguments["drafter"].asBool(false);
+            const auto placement        = planFor(s, info, requestFrom(arguments), options.gpu);
+            options.drafter             = arguments["drafter"].isNull() ? placement.drafter : arguments["drafter"].asBool(false);
+            options.expertArenaBytes    = arguments["expertArenaGiB"].isNumber() ? arenaOfGiB(arguments["expertArenaGiB"].asNumber()) : arenaOf(placement, info);
             try {
                 s.engine = engine::load(info, options, [&](double fraction, const std::string& stage) {
                     const std::scoped_lock lock(s.mutex);
@@ -564,7 +576,9 @@ std::string run(const RunOptions& options, const std::function<void(const std::s
         load.trainedQuantization = options.trainedQuantization;
         load.threads             = options.threads;
         load.gpu                 = options.gpu == -2 ? services->defaultGpu() : options.gpu;
-        load.drafter             = options.drafter < 0 ? planDrafter(*services, info, plan::Request{}, load.gpu) : options.drafter > 0;
+        const auto placement     = planFor(*services, info, plan::Request{}, load.gpu);
+        load.drafter             = options.drafter < 0 ? placement.drafter : options.drafter > 0;
+        load.expertArenaBytes    = options.expertArenaGiB < 0 ? arenaOf(placement, info) : arenaOfGiB(options.expertArenaGiB);
         const auto model = engine::load(info, load, progress);
         std::vector<ChatMessage> messages;
         if (!options.system.empty()) messages.push_back({"system", options.system});

@@ -53,7 +53,8 @@ la répartition sur trois niveaux de stockage praticable.
 | API HTTP compatible OpenAI (flux, raisonnement séparé, appel de fonctions) | fonctionne en local ; testée avec le client Python d'OpenAI |
 | Moteur GPU Vulkan : tronc et tête en VRAM, cache d'experts rempli à la demande, experts absents calculés par le CPU | fonctionne sur Radeon (RADV) ; pas encore essayé sur NVIDIA, Intel ni Apple |
 | Prédiction multi-tokens (MTP) : brouillon de trois tokens jugé par le tronc | fonctionne ; accélère sur CPU, ralentit sur GPU, où elle n'est donc pas chargée ([ADR 0010](adr/0010-charger-le-drafter-la-ou-il-accelere.md)) |
-| Niveau SSD explicite (lecture directe), profil d'usage persistant, image | à faire |
+| Niveau SSD : les experts qui ne tiennent pas en RAM sont lus par E/S directes dans une arène en RAM ([ADR 0013](adr/0013-lectures-directes-des-experts.md)) | fonctionne sous Linux ; compilé et testé sous Windows et macOS par la CI |
+| Profil d'usage persistant, image | à faire |
 | Anciens modèles Mistral (denses) | détectés et planifiés, pas encore exécutés |
 
 ## Performances
@@ -123,6 +124,9 @@ un jeton, voir plus bas).
 
 Les modèles sont cherchés dans le cache Hugging Face (`~/.cache/huggingface/hub`) et dans le dossier de LocalMind
 (`--models <dossier>` ou `LOCALMIND_MODELS`). Un jeton `HF_TOKEN` est transmis pour les dépôts à accès restreint.
+
+Quand les experts routés ne tiennent pas tous en mémoire, ils sont lus par E/S directes, selon le plan de placement ;
+`--expert-ram <Gio>` fixe la taille de cette arène pour `--run` (0 : les fichiers de poids restent projetés en mémoire).
 
 ### Outils
 

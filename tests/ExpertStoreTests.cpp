@@ -1,0 +1,111 @@
+// SPDX-License-Identifier: Apache-2.0 OR CECILL-B
+// Author: Ambroise Leclerc
+// Created: 2026-12-19
+//
+// LocalMind — tests
+// Role: Scenarios of the direct reads of the routed experts: the arena gives the bytes of the file.
+// Thread: main thread | Alloc: heap
+// LLM: The offsets of the files written here are deliberately unaligned
+
+#include <algorithm>
+#include <cstddef>
+#include <cstdint>
+#include <filesystem>
+#include <fstream>
+#include <random>
+#include <stdexcept>
+#include <string>
+#include <system_error>
+#include <vector>
+
+#include <webfront/testing/bdd/Core.hpp>
+
+#include "Support.hpp"
+
+import lm.experts;
+
+using namespace webfront::bdd;
+
+namespace {
+
+/// A file of `bytes` bytes, each telling its position, removed with the object.
+struct PatternFile {
+    explicit PatternFile(std::size_t bytes) : content(bytes) {
+        std::mt19937 random(std::random_device{}());
+        path = std::filesystem::temp_directory_path() / ("localmind-experts-" + std::to_string(random()));
+        for (std::size_t i = 0; i < bytes; ++i) content[i] = static_cast<std::uint8_t>(i * 31 + i / 251);
+        std::ofstream out(path, std::ios::binary);
+        out.write(reinterpret_cast<const char*>(content.data()), static_cast<std::streamsize>(content.size()));
+        if (!out) throw std::runtime_error("cannot write " + path.string());
+    }
+    ~PatternFile() {
+        std::error_code ignored;
+        std::filesystem::remove(path, ignored);
+    }
+    std::filesystem::path     path;
+    std::vector<std::uint8_t> content;
+};
+
+const Scenario arenaReads{"The expert arena gives the bytes of the weight file", [] {
+    given("experts at unaligned offsets of a file, the last one at its end, and an arena of three", [&] {
+        then("every batch holds what the file holds, and only what is not held already is read", [&] {
+            constexpr std::size_t bytes = 6000, count = 9, head = 77;
+            const PatternFile     file(head + count * bytes);
+            std::vector<lm::experts::Extent> extents;
+            for (std::size_t e = 0; e < count; ++e) extents.push_back({0, head + e * bytes, bytes});
+            lm::experts::Store store({file.path.string()}, extents, 3 * 12288, 4, 1);
+            expect(store.capacity() == 3, "three slots of the aligned size of an expert");
+            const auto matches = [&](const std::uint8_t* given, std::uint32_t expert) {
+                return std::equal(given, given + bytes, file.content.begin() + static_cast<std::ptrdiff_t>(head + expert * bytes));
+            };
+            const auto heat = [](std::uint32_t expert) -> std::uint64_t { return expert == 0 ? 100 : 1; };
+            const auto ask  = [&](const std::vector<std::uint32_t>& experts) {
+                const auto batch = store.request(experts, heat);
+                bool       same  = true;
+                for (std::size_t i = 0; i < experts.size(); ++i) same = same && matches(batch.wait(i), experts[i]);
+                return same;
+            };
+            expect(ask({0, 1, 2}), "a first batch");
+            expect(store.traffic().reads == 3 && store.traffic().bytes >= 3 * bytes, "three reads");
+            expect(ask({2, 0, 1}), "the same experts again");
+            expect(store.traffic().reads == 3, "what is held is not read again");
+            expect(ask({3, 4}), "two others");
+            expect(ask({0}), "the most worthy expert");
+            expect(store.traffic().reads == 5, "which was kept while the others gave up their slots");
+            for (std::uint32_t e = 0; e < count; ++e) expect(ask({e}), "every expert, the last one up to the end of the file");
+
+            const auto held = store.request(std::vector<std::uint32_t>{5, 6, 7}, heat);
+            bool       refused = false;
+            try {
+                store.request(std::vector<std::uint32_t>{8}, heat);
+            }
+            catch (const std::runtime_error&) {
+                refused = true;
+            }
+            expect(refused, "an arena whose slots are all held takes no other expert");
+            expect(matches(held.wait(0), 5) && matches(held.wait(2), 7), "and those it holds stay");
+        });
+    });
+}};
+
+const Scenario arenaFailedRead{"The expert arena reports a read that fails and reads again", [] {
+    given("a weight file cut short after the store opened it", [&] {
+        then("the expert that lies beyond its end is given as missing, the others as they are, and it is read again later", [&] {
+            constexpr std::size_t bytes = 6000;
+            const PatternFile     file(2 * bytes);
+            lm::experts::Store    store({file.path.string()}, {{0, 0, bytes}, {0, bytes, bytes}}, 1 << 20, 2, 2);
+            std::filesystem::resize_file(file.path, bytes);
+            const std::vector<std::uint32_t> both{0, 1};
+            {
+                const auto batch = store.request(both, {});
+                expect(batch.wait(0) != nullptr && batch.wait(1) == nullptr, "only the expert the file still holds");
+            }
+            std::ofstream(file.path, std::ios::binary).write(reinterpret_cast<const char*>(file.content.data()), static_cast<std::streamsize>(file.content.size()));
+            const auto  again = store.request(both, {});
+            const auto* given = again.wait(1);
+            expect(given != nullptr && std::equal(given, given + bytes, file.content.begin() + static_cast<std::ptrdiff_t>(bytes)), "once the file is whole, the expert is read");
+        });
+    });
+}};
+
+}   // namespace

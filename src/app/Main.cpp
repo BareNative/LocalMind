@@ -218,6 +218,8 @@ void usage() {
               "      [--system <text>] [--effort low|high|max] [--max-tokens n] [--temperature t] [--seed n]\n"
               "      [--threads n] [--full-precision] [--cpu | --gpu <vulkan index>]\n"
               "      [--mtp auto|on|off]        multi-token prediction (default: as the placement plan says)\n"
+              "      [--expert-ram <GiB>]       read the routed experts with direct I/O into this much memory (0: map the\n"
+              "                                 files; default: as the placement plan says)\n"
               "\n"
               "  --probe                        print the hardware inventory as JSON and exit\n"
               "  --bench                        run the throughput probes (memory, PCIe, SSD), print them and exit\n"
@@ -265,6 +267,7 @@ int main(int argc, char** argv) {
         else if (a == "--full-precision") run.trainedQuantization = false;
         else if (a == "--cpu") run.gpu = -1;
         else if (a == "--gpu") run.gpu = std::stoi(next());
+        else if (a == "--expert-ram") run.expertArenaGiB = std::max(0.0, std::stod(next()));
         else if (a == "--mtp") {
             const auto value = next();
             if (value != "auto" && value != "on" && value != "off") {
