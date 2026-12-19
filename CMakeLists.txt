@@ -55,6 +55,7 @@ target_sources(localmind_core
         src/core/PlannerImpl.cpp
         src/core/EngineNemoChonk.cpp
         src/core/EngineMock.cpp
+        src/core/Sampling.cpp
         src/core/ComputeVulkan.cpp)
 target_compile_features(localmind_core PUBLIC cxx_std_23)
 target_link_libraries(localmind_core PUBLIC Threads::Threads)

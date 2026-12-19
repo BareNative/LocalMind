@@ -296,6 +296,9 @@ namespace {
         void drafterInput(std::int32_t following, const float* hidden, std::vector<float>& stream, std::vector<float>& normed);
         /// Writes the drafter's attention cache at a position, without computing what it would propose there.
         void drafterCommit(std::int32_t following, const float* hidden);
+        /// Appends to `chunk` the `count` tokens the drafter proposes after `next`, each drawn as `options` say, and to `from`
+        /// what each was drawn from. Leaves the state as it was.
+        void propose(std::int32_t next, std::size_t count, const SamplingOptions& options, std::mt19937_64& random, std::vector<std::int32_t>& chunk, std::vector<Distribution>& from);
         /// A full pass of the drafter at a position (its cache included): its hidden state there, which the trunk's head reads.
         void drafterPass(std::int32_t following, const float* hidden, float* out);
         std::size_t                draftDepth = 0;
@@ -1562,27 +1565,45 @@ namespace {
         kernels::rmsNorm(stream.data(), drafter->norm, g.dim, g.normEpsilon, out);
     }
 
-    std::vector<std::int32_t> NemoChonk::draft(std::int32_t next) {
-        if (!drafter || fed.empty()) return {};
-        if (next < 0 || static_cast<std::size_t>(next) >= g.vocabulary) throw std::runtime_error("token id out of range");
-        std::vector<std::int32_t> proposed;
-        std::vector<float>        hidden = drafter->hidden, out(g.dim);
-        Block&                    b      = drafter->block;
-        const std::size_t         rows   = b.keys.rows();
-        std::int32_t              token  = next;
+    void NemoChonk::propose(std::int32_t next, std::size_t count, const SamplingOptions& options, std::mt19937_64& random, std::vector<std::int32_t>& chunk, std::vector<Distribution>& from) {
+        std::vector<float> hidden = drafter->hidden, out(g.dim);
+        Block&             b      = drafter->block;
+        const std::size_t  rows   = b.keys.rows();
+        std::int32_t       token  = next;
         draftLogits.resize(g.vocabulary);
-        while (proposed.size() < draftDepth && fed.size() + proposed.size() < g.maxPositions) {
+        for (std::size_t i = 0; i < count; ++i) {
             drafterPass(token, hidden.data(), out.data());
             products({{&head, out.data(), draftLogits.data()}});
-            token = static_cast<std::int32_t>(std::max_element(draftLogits.begin(), draftLogits.end()) - draftLogits.begin());
-            proposed.push_back(token);
+            auto proposed = distribution(draftLogits, options);
+            token         = draw(proposed, random);
+            chunk.push_back(token);
+            from.push_back(std::move(proposed));
             hidden = out;   // the drafter feeds itself at the positions the trunk has not reached
         }
         // What it cached rests on proposals: the positions are written again once the trunk has been there.
         b.keys.truncate(rows);
         b.values.truncate(rows);
         b.indexKeys.truncate(rows);
-        return proposed;
+        if (options.reviseDraft && options.temperature <= 0) {
+            std::vector<std::int32_t> revised(chunk.end() - static_cast<std::ptrdiff_t>(count), chunk.end());
+            options.reviseDraft(revised);
+            for (std::size_t i = 0; i < count && i < revised.size(); ++i) {
+                chunk[chunk.size() - count + i]       = revised[i];
+                from[from.size() - count + i].candidates = {{1.0F, revised[i]}};
+            }
+        }
+    }
+
+    std::vector<std::int32_t> NemoChonk::draft(std::int32_t next) {
+        if (!drafter || fed.empty()) return {};
+        if (next < 0 || static_cast<std::size_t>(next) >= g.vocabulary) throw std::runtime_error("token id out of range");
+        SamplingOptions greedy;
+        greedy.temperature = 0;
+        std::mt19937_64           unused;
+        std::vector<std::int32_t> chunk;
+        std::vector<Distribution> from;
+        propose(next, std::min<std::size_t>(draftDepth, g.maxPositions - fed.size()), greedy, unused, chunk, from);
+        return chunk;
     }
 
     /// Feeds the prompt from `from`: in chunks, except the last token (alone, for its logits, after the checkpoint of the turn) and
@@ -1621,33 +1642,6 @@ namespace {
 
     // --- Generation -------------------------------------------------------------------------------------------------
 
-    std::int32_t sample(const std::vector<float>& logits, const SamplingOptions& options, std::mt19937_64& random) {
-        const auto best = static_cast<std::int32_t>(std::max_element(logits.begin(), logits.end()) - logits.begin());
-        if (options.temperature <= 0) return best;
-        const float              peak = logits[static_cast<std::size_t>(best)];
-        // Candidates within min_p of the most likely token (in probability), then nucleus, then a draw.
-        const float              floor = options.minP > 0 ? std::log(options.minP) * options.temperature : -INFINITY;
-        std::vector<std::pair<float, std::int32_t>> candidates;
-        for (std::size_t i = 0; i < logits.size(); ++i)
-            if (logits[i] - peak >= floor) candidates.emplace_back(std::exp((logits[i] - peak) / options.temperature), static_cast<std::int32_t>(i));
-        std::sort(candidates.begin(), candidates.end(), [](const auto& l, const auto& r) { return l.first > r.first; });
-        double total = 0;
-        for (const auto& c : candidates) total += c.first;
-        if (options.topP < 1.0F) {
-            double      kept = 0;
-            std::size_t keep = 0;
-            while (keep < candidates.size() && kept < options.topP * total) kept += candidates[keep++].first;
-            candidates.resize(std::max<std::size_t>(1, keep));
-            total = kept;
-        }
-        double draw = std::uniform_real_distribution<double>(0.0, total)(random);
-        for (const auto& c : candidates) {
-            draw -= c.first;
-            if (draw <= 0) return c.second;
-        }
-        return candidates.back().second;
-    }
-
     Stats NemoChonk::generate(const std::vector<ChatMessage>& messages, const SamplingOptions& options, const std::function<bool(const TokenEvent&)>& onToken) {
         const auto                prompt = tokens->encodeChat(messages, options.reasoningEffort, options.tools);
         if (prompt.size() > g.maxPositions) throw std::runtime_error("the prompt has " + std::to_string(prompt.size()) + " tokens, more than the context window of " + std::to_string(g.maxPositions));
@@ -1669,28 +1663,71 @@ namespace {
         bool               reasoning  = false;
         const double       generationStart = util::seconds();
         counters.stopReason                = "length";
-        while (counters.generatedTokens < options.maxTokens) {
-            if (options.cancelled && options.cancelled()) {
-                counters.stopReason = "cancelled";
-                break;
-            }
-            const std::int32_t id = sample(*next, options, random);
+        const auto cancelled = [&] {
+            if (!options.cancelled || !options.cancelled()) return false;
+            counters.stopReason = "cancelled";
+            return true;
+        };
+        // Hands a chosen token over; false when the generation ends with it.
+        const auto emit = [&](std::int32_t id) {
             ++counters.generatedTokens;
             counters.generationSeconds = util::seconds() - generationStart;
             if (id == tokens->eos()) {
                 counters.stopReason = "eos";
-                break;
+                return false;
             }
             if (id == thinkBegin) reasoning = true;
             else if (id == thinkEnd) reasoning = false;
             else if (onToken && !onToken({id, tokens->piece(id), reasoning})) {
                 counters.stopReason = "cancelled";
-                break;
+                return false;
             }
-            if (counters.generatedTokens >= options.maxTokens || fed.size() >= g.maxPositions) break;   // the window is full: a length stop
-            next                       = forward(id, true);
-            counters.generationSeconds = util::seconds() - generationStart;
+            return counters.generatedTokens < options.maxTokens;
+        };
+
+        std::int32_t id = 0;
+        if (options.maxTokens > 0 && !cancelled()) {
+            id = draw(distribution(*next, options), random);
+            while (emit(id) && fed.size() < g.maxPositions) {   // the window is full: a length stop
+                // The drafter proposes what follows `id`; the trunk reads `id` and the proposals in one pass, and judges them.
+                const std::size_t wanted = std::min<std::size_t>({drafter ? options.draftTokens : 0U, draftDepth, options.maxTokens - counters.generatedTokens,
+                                                                  g.maxPositions - fed.size() - 1});
+                if (wanted == 0) {
+                    next = forward(id, true);
+                    if (cancelled()) break;
+                    id = draw(distribution(*next, options), random);
+                    continue;
+                }
+                std::vector<std::int32_t> chunk{id};
+                std::vector<Distribution> drafts;
+                {
+                    const Timer timer(counters.draftSeconds);
+                    propose(id, wanted, options, random, chunk, drafts);
+                }
+                const auto   after  = forwardMany(chunk);
+                std::size_t  kept   = 1;   // `id`, then the proposals the trunk agrees with
+                bool         refused = false, stopped = cancelled();
+                std::int32_t following = 0;
+                for (std::size_t i = 0; i + 1 < chunk.size() && !stopped && !refused; ++i) {
+                    ++counters.draftedTokens;
+                    const auto verdict = speculate(chunk[i + 1], drafts[i], distribution(after[i], options), random);
+                    if (!verdict.accepted) {
+                        following = verdict.token;
+                        refused   = true;
+                    }
+                    else {
+                        ++counters.acceptedTokens;
+                        if (!emit(chunk[i + 1]) || cancelled()) stopped = true;
+                        else ++kept;
+                    }
+                }
+                if (!stopped && !refused) following = draw(distribution(after.back(), options), random);
+                rollBack(kept);
+                if (stopped) break;
+                id = following;
+            }
         }
+        counters.generationSeconds = util::seconds() - generationStart;
         std::uint64_t distinct = 0;
         for (const auto& layer : usage)
             for (const auto count : layer) distinct += count > 0 ? 1 : 0;
@@ -1732,6 +1769,9 @@ Json toJson(const Stats& s) {
         .set("attentionCacheBytes", s.attentionCacheBytes)
         .set("indexerRuns", s.indexerRuns)
         .set("selectionFaults", s.selectionFaults)
+        .set("draftedTokens", s.draftedTokens)
+        .set("acceptedTokens", s.acceptedTokens)
+        .set("draftSeconds", s.draftSeconds)
         .set("stopReason", s.stopReason);
 }
 
