@@ -1,0 +1,274 @@
+// SPDX-License-Identifier: Apache-2.0 OR CECILL-B
+// Author: Ambroise Leclerc
+// Created: 2026-12-19
+//
+// LocalMind — core
+// Role: The RAM tier of the routed experts that do not all fit in memory: an arena of expert-sized slots filled by direct reads from the weight files.
+// Thread: one owner calls request() and drops the batches; any thread may wait() on a batch; the reader threads are internal | Alloc: heap (a slot on its first use)
+// LLM: A slot is never reused while a batch holds it or a read writes it; the bytes of an expert are those of the file (docs/adr/0013)
+
+module;
+#include <algorithm>
+#include <chrono>
+#include <condition_variable>
+#include <cstddef>
+#include <cstdint>
+#include <deque>
+#include <functional>
+#include <memory>
+#include <mutex>
+#include <random>
+#include <span>
+#include <stdexcept>
+#include <string>
+#include <thread>
+#include <utility>
+#include <vector>
+export module lm.experts;
+import lm.io;
+
+export namespace lm::experts {
+
+/// Where an expert's weights are: its tensors, contiguous in one shard.
+struct Extent {
+    std::uint32_t shard  = 0;
+    std::uint64_t offset = 0;
+    std::uint64_t bytes  = 0;
+};
+
+/// What was read from the storage since the store was opened. `seconds` is the time during which at least one read was
+/// in flight: bytes / seconds is the throughput the storage gave.
+struct Traffic {
+    std::uint64_t reads = 0, bytes = 0;
+    double        seconds = 0;
+};
+
+class Store {
+public:
+    /// How much an expert is worth keeping: the arena gives up the least worthy first.
+    using Heat = std::function<std::uint64_t(std::uint32_t)>;
+
+    /// An arena of about `arenaBytes`, never fewer than `atLeast` experts, filled by `readers` threads.
+    Store(std::vector<std::string> shardPaths, std::vector<Extent> experts, std::uint64_t arenaBytes, unsigned readers, std::size_t atLeast)
+        : paths(std::move(shardPaths)), extents(std::move(experts)) {
+        for (const auto& e : extents) {
+            if (e.shard >= paths.size()) throw std::runtime_error("an expert is in no weight file");
+            slotBytes = std::max<std::size_t>(slotBytes, static_cast<std::size_t>(span(e)));
+        }
+        for (const auto& path : paths)
+            if (!io::DirectFile(path).valid()) throw std::runtime_error("cannot open " + path);
+        const auto fitting = slotBytes > 0 ? static_cast<std::size_t>(arenaBytes / slotBytes) : 0;
+        slots.resize(std::min(std::max({fitting, atLeast, std::size_t{1}}), std::max<std::size_t>(extents.size(), 1)));
+        resident.assign(extents.size(), none);
+        for (unsigned r = 0; r < std::max(1U, readers); ++r) threads.emplace_back([this] { readLoop(); });
+    }
+    ~Store() {
+        {
+            const std::scoped_lock lock(mutex);
+            stopping = true;
+        }
+        work.notify_all();
+        for (auto& t : threads) t.join();
+    }
+    Store(const Store&)            = delete;
+    Store& operator=(const Store&) = delete;
+
+    /// Experts the arena holds at most, and so the size of the largest batch.
+    std::size_t capacity() const { return slots.size(); }
+    /// False when a file system refused direct reads: the reads then go through the page cache.
+    bool direct() const {
+        const std::scoped_lock lock(mutex);
+        return !buffered;
+    }
+    Traffic traffic() const {
+        const std::scoped_lock lock(mutex);
+        Traffic                out = totals;
+        if (inFlight > 0) out.seconds += elapsed(busySince);
+        return out;
+    }
+
+    /// Experts held in memory until the batch goes; those that were not there are being read.
+    class Batch {
+    public:
+        Batch() = default;
+        Batch(Batch&& other) noexcept : store(std::exchange(other.store, nullptr)), held(std::move(other.held)) {}
+        Batch& operator=(Batch&& other) noexcept {
+            if (this != &other) {
+                release();
+                store = std::exchange(other.store, nullptr);
+                held  = std::move(other.held);
+            }
+            return *this;
+        }
+        ~Batch() { release(); }
+        /// The bytes of the i-th expert asked for, once its read is over; null when it failed. It does not throw: the
+        /// threads that wait here are those of the kernels, which an exception would end.
+        const std::uint8_t* wait(std::size_t i) const { return store->wait(held.at(i)); }
+
+    private:
+        friend class Store;
+        void release() {
+            if (store != nullptr) store->release(held);
+            store = nullptr;
+        }
+        Store*                   store = nullptr;
+        std::vector<std::size_t> held;   // slots
+    };
+
+    /// Asks for distinct experts, at most capacity() of them together with those of the batches still held.
+    Batch request(std::span<const std::uint32_t> experts, const Heat& heat) {
+        Batch batch;
+        batch.store = this;
+        std::unique_lock lock(mutex);
+        // Those already there are pinned first, so that they are not given up for the others.
+        std::vector<std::size_t> missing;
+        batch.held.assign(experts.size(), none);
+        for (std::size_t i = 0; i < experts.size(); ++i) {
+            const std::size_t slot = resident.at(experts[i]);
+            if (slot == none) missing.push_back(i);
+            else {
+                ++slots[slot].pins;
+                batch.held[i] = slot;
+            }
+        }
+        for (const auto i : missing) {
+            const std::uint32_t expert = experts[i];
+            std::size_t         chosen = resident[expert];   // the same expert asked twice
+            if (chosen == none) {
+                chosen = freeSlot(heat);
+                if (chosen == none) {
+                    lock.unlock();
+                    throw std::runtime_error("the expert arena is too small for this batch");   // the batch releases what it holds
+                }
+                Slot& slot = slots[chosen];
+                if (!slot.memory) {
+                    slot.memory = io::allocateAligned(slotBytes);
+                    if (!slot.memory) {
+                        lock.unlock();
+                        throw std::runtime_error("not enough memory for the expert arena");
+                    }
+                }
+                if (slot.expert != noExpert) resident[slot.expert] = none;
+                slot.expert      = expert;
+                slot.state       = State::reading;
+                resident[expert] = chosen;
+                queue.push_back(chosen);
+                if (inFlight++ == 0) busySince = std::chrono::steady_clock::now();
+                work.notify_one();
+            }
+            ++slots[chosen].pins;
+            batch.held[i] = chosen;
+        }
+        return batch;
+    }
+
+private:
+    enum class State { empty, reading, ready, failed };
+    struct Slot {
+        io::AlignedBuffer memory;
+        std::uint32_t     expert = UINT32_MAX;
+        State             state  = State::empty;
+        unsigned          pins   = 0;
+    };
+    static constexpr std::size_t   none     = SIZE_MAX;
+    static constexpr std::uint32_t noExpert = UINT32_MAX;
+
+    static std::uint64_t first(const Extent& e) { return e.offset / io::directAlignment * io::directAlignment; }
+    /// Bytes of the aligned range that covers an expert.
+    static std::uint64_t span(const Extent& e) { return (e.offset + e.bytes + io::directAlignment - 1) / io::directAlignment * io::directAlignment - first(e); }
+    static double elapsed(std::chrono::steady_clock::time_point since) { return std::chrono::duration<double>(std::chrono::steady_clock::now() - since).count(); }
+
+    /// A slot never used, else the least worthy of a few drawn at random among those nothing holds. `mutex` held.
+    std::size_t freeSlot(const Heat& heat) {
+        if (used < slots.size()) return used++;
+        const auto    idle   = [&](std::size_t s) { return slots[s].pins == 0 && slots[s].state != State::reading; };
+        std::size_t   victim = none;
+        std::uint64_t lowest = UINT64_MAX;
+        const auto    weigh  = [&](std::size_t s) {
+            if (!idle(s)) return;
+            const std::uint64_t value = slots[s].expert == noExpert || !heat ? 0 : heat(slots[s].expert);
+            if (victim == none || value < lowest) victim = s, lowest = value;
+        };
+        for (int draw = 0; draw < 8; ++draw) weigh(random() % slots.size());
+        for (std::size_t s = 0; victim == none && s < slots.size(); ++s) weigh(s);
+        return victim;
+    }
+
+    const std::uint8_t* wait(std::size_t index) {
+        std::unique_lock lock(mutex);
+        Slot&            slot = slots.at(index);
+        done.wait(lock, [&] { return slot.state != State::reading; });
+        if (slot.state != State::ready) return nullptr;
+        return slot.memory.get() + (extents[slot.expert].offset - first(extents[slot.expert]));
+    }
+
+    void release(const std::vector<std::size_t>& held) {
+        const std::scoped_lock lock(mutex);
+        for (const auto index : held) {
+            if (index == none) continue;
+            Slot& slot = slots[index];
+            if (--slot.pins == 0 && slot.state == State::failed) {   // the next request reads it again
+                resident[slot.expert] = none;
+                slot.expert           = noExpert;
+                slot.state            = State::empty;
+            }
+        }
+    }
+
+    /// One reader, with its own handles of the weight files.
+    void readLoop() {
+        std::vector<std::unique_ptr<io::DirectFile>> files(paths.size()), cached(paths.size());
+        while (true) {
+            std::unique_lock lock(mutex);
+            work.wait(lock, [&] { return stopping || !queue.empty(); });
+            if (stopping) return;
+            const std::size_t index = queue.front();
+            queue.pop_front();
+            const Extent  extent      = extents[slots[index].expert];
+            std::uint8_t* destination = slots[index].memory.get();
+            lock.unlock();
+
+            const auto length  = static_cast<std::size_t>(span(extent));
+            const auto needed  = static_cast<std::int64_t>(extent.offset - first(extent) + extent.bytes);
+            auto&      file    = files[extent.shard];
+            if (!file) file = std::make_unique<io::DirectFile>(paths[extent.shard]);
+            std::int64_t n         = file->valid() ? file->read(destination, length, first(extent)) : -1;
+            bool         throughCache = !file->direct;
+            if (n < needed) {   // some file systems accept the flag and refuse the read
+                auto& fallback = cached[extent.shard];
+                if (!fallback) fallback = std::make_unique<io::DirectFile>(paths[extent.shard], false);
+                n            = fallback->valid() ? fallback->read(destination, length, first(extent)) : -1;
+                throughCache = true;
+            }
+
+            lock.lock();
+            slots[index].state = n >= needed ? State::ready : State::failed;
+            buffered           = buffered || throughCache;
+            if (n > 0) {
+                ++totals.reads;
+                totals.bytes += static_cast<std::uint64_t>(n);
+            }
+            if (--inFlight == 0) totals.seconds += elapsed(busySince);
+            lock.unlock();
+            done.notify_all();
+        }
+    }
+
+    std::vector<std::string> paths;
+    std::vector<Extent>      extents;
+    std::size_t              slotBytes = 0;
+
+    mutable std::mutex                    mutex;   // guards what follows
+    std::condition_variable               work, done;
+    std::vector<Slot>                     slots;
+    std::vector<std::size_t>              resident;   // expert -> slot
+    std::deque<std::size_t>               queue;      // slots to read
+    std::size_t                           used = 0, inFlight = 0;
+    std::chrono::steady_clock::time_point busySince;
+    Traffic                               totals;
+    bool                                  buffered = false, stopping = false;
+    std::mt19937                          random{97};
+    std::vector<std::thread>              threads;
+};
+
+}   // namespace lm::experts

@@ -10,6 +10,8 @@ src/core/            le cœur, en modules C++23 (aucun en-tête propre ; les en-
     HardwareProbe.cpp                  procfs/sysfs (Linux), API système (Windows, macOS)
     HardwareBench.cpp                  débits mémoire et SSD
     Gpu.cpp                            Vulkan : adaptateurs, budget mémoire, débit hôte <-> GPU
+  DirectIo.cppm        lm.io         lectures qui contournent le cache de pages, mémoire alignée
+  ExpertStore.cppm     lm.experts    arène RAM des experts routés, remplie par des lectures directes (ADR 0013)
   Model.cppm           lm.model      dépôts : fichiers, en-têtes safetensors, architecture, classes de poids
   Hub.cppm             lm.hub        Hugging Face : recherche, inspection distante, téléchargements
   Planner.cppm         lm.plan       placement VRAM / RAM / SSD
