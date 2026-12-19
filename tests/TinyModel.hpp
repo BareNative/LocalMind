@@ -3,7 +3,7 @@
 // Created: 2026-12-19
 //
 // LocalMind — tests
-// Role: A NemoChonk checkpoint of a few hundred KiB with random weights, written to a temporary directory, so that the engine is tested without the 59 GiB model.
+// Role: A NemoChonk checkpoint (trunk and drafter) of a few hundred KiB with random weights, written to a temporary directory, so that the engine is tested without the 59 GiB model.
 // Thread: any (each instance owns its directory) | Alloc: heap
 // LLM: The shapes must keep what the engine requires: scaled matrices and experts a multiple of 32 wide, widths a multiple of 8 for the GPU
 
@@ -104,7 +104,8 @@ private:
                  ",\"moe\":{\"num_experts\":" + n(s.experts) + ",\"num_experts_per_tok\":" + n(s.expertsPerToken) + ",\"num_shared_experts\":1,\"expert_latent_dim\":" + n(s.latent) + ",\"expert_hidden_dim\":" + n(s.hidden) +
                  ",\"routed_scale\":1.5,\"router_bias_space\":\"score\"}" +
                  ",\"gdp\":{\"n_qk_heads\":" + n(s.gdpHeads) + ",\"qk_head_dim\":" + n(s.keyDim) + ",\"v_head_dim\":" + n(s.valueDim) + ",\"num_householder\":" + n(s.updates) + ",\"conv_kernel_size\":4,\"output_gate\":\"mamba2\"}" +
-                 ",\"residual\":{\"wide_residual\":{\"num_residuals\":3,\"retention\":{\"max_forget\":0.1}}},\"squared_relu_tanh_clamp_scale\":16.0,\"ffn_type\":\"squared_relu\",\"hybrid_layer_pattern\":\"" + s.pattern + "\"}");
+                 ",\"residual\":{\"wide_residual\":{\"num_residuals\":3,\"retention\":{\"max_forget\":0.1}}},\"squared_relu_tanh_clamp_scale\":16.0,\"ffn_type\":\"squared_relu\",\"hybrid_layer_pattern\":\"" + s.pattern + "\"" +
+                 ",\"mtp\":{\"n_layers\":1,\"depth\":3,\"dsa\":{\"topk\":" + n(s.topK) + ",\"n_heads\":" + n(s.indexHeads) + ",\"head_dim\":" + n(s.indexDim) + ",\"fp8_kv_cache\":false}}}");
     }
 
     // --- Tensors -----------------------------------------------------------------------------------------------------
@@ -182,6 +183,20 @@ private:
         }
     }
 
+    /// The drafter of multi-token prediction: its own norms and input projection, a sparse attention block and its experts.
+    void drafter() {
+        half("mtp_norm_e.weight", {s.dim}, 0.2F, 1.0F);
+        half("mtp_norm_h.weight", {s.dim}, 0.2F, 1.0F);
+        half("mtp_norm.weight", {s.dim}, 0.2F, 1.0F);
+        matrix("mtp_linear", s.dim, 2 * s.dim, 0.3F, true);
+        const std::string layer = "mtp_layers.0";
+        half(layer + ".attention_norm.weight", {s.dim}, 0.2F, 1.0F);
+        half(layer + ".ffn_norm.weight", {s.dim}, 0.2F, 1.0F);
+        sparseAttention(layer + ".attention");
+        half(layer + ".shortcut_moe_pre_norm.weight", {s.dim}, 0.2F, 1.0F);
+        experts(layer);
+    }
+
     void writeWeights() {
         half("tok_embeddings.weight", {s.vocabulary, s.dim}, 1.0F);
         half("norm.weight", {s.dim}, 0.2F, 1.0F);
@@ -230,6 +245,8 @@ private:
                 experts(ffn);
             }
         }
+
+        drafter();
 
         std::string json = "{" + header + "}";
         json.append((8 - json.size() % 8) % 8, ' ');

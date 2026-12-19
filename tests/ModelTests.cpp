@@ -3,7 +3,7 @@
 // Created: 2026-12-18
 //
 // LocalMind — tests
-// Role: Scenarios that need the real model: a long context beyond dsa.topk, and the prompt in chunks.
+// Role: Scenarios that need the real model: a long context beyond dsa.topk, the prompt in chunks, and what the drafter proposes.
 // Thread: main thread | Alloc: heap
 // LLM: Skipped without LOCALMIND_TEST_MODEL; the model weighs 59 GB, run it only on a machine that has it
 
@@ -125,6 +125,56 @@ const Scenario longContext{"Long context and prompt chunks with the real model",
                 expect(another.second == again.second, "starting from the kept prefix gives the generation of a full reading");
                 std::printf("kept system prompt: %u of %u tokens not read again\n", another.first.reusedTokens, another.first.promptTokens);
             }
+        });
+    });
+}};
+
+// The drafter of multi-token prediction on the real model (same variables; LOCALMIND_TEST_DRAFT_TOKENS, default 80): greedy tokens of
+// the trunk, and before each of them what the drafter proposes after it. A drafter wired wrongly proposes noise, which the trunk
+// almost never picks: the share of proposals the trunk agrees with is what shows the pass is the model's.
+const Scenario drafterProposals{"The drafter of the real model proposes what the trunk then chooses", [] {
+    const char* repository = std::getenv("LOCALMIND_TEST_MODEL");
+    if (!repository) skip("LOCALMIND_TEST_MODEL is not set");
+    given("Mistral 5 Nano on this machine with its drafter", [&] {
+        then("many of the tokens it proposes are the ones the trunk chooses", [&] {
+            const char*          gpu   = std::getenv("LOCALMIND_TEST_GPU");
+            const char*          count = std::getenv("LOCALMIND_TEST_DRAFT_TOKENS");
+            const auto           wanted = static_cast<std::size_t>(count ? std::atoi(count) : 80);
+            lm::hub::Hub         hub(lm::util::env("LOCALMIND_MODELS"));
+            lm::model::ModelInfo info;
+            expect(hub.findLocal(repository, info), "the model of the drafter run is on this machine");
+            if (!info.complete) return;
+            lm::engine::LoadOptions load;
+            load.gpu          = gpu ? std::atoi(gpu) : -1;
+            load.drafter      = true;
+            const auto engine = lm::engine::load(info, load);
+            expect(engine->description()["drafter"].asBool(false), "the checkpoint has a drafter and it is loaded");
+            const auto prompts = {"Explain in a short paragraph why the sky is blue.", "Write a C++ function that returns the factorial of a number, then explain it."};
+            std::size_t positions = 0, first = 0, accepted = 0;
+            for (const char* question : prompts) {
+                const auto prompt = engine->tokenizer().encodeChat({{"user", question}}, "low", {});
+                engine->reset();
+                const std::vector<float>* logits = nullptr;
+                for (const auto id : prompt) logits = engine->forward(id, true);
+                std::vector<std::int32_t>              chosen;
+                std::vector<std::vector<std::int32_t>> proposed;
+                while (chosen.size() < wanted) {
+                    const auto next = static_cast<std::int32_t>(std::max_element(logits->begin(), logits->end()) - logits->begin());
+                    chosen.push_back(next);
+                    if (next == engine->tokenizer().eos()) break;
+                    proposed.push_back(engine->draft(next));
+                    logits = engine->forward(next, true);
+                }
+                for (std::size_t i = 0; i < proposed.size() && i + 3 < chosen.size(); ++i) {
+                    ++positions;
+                    first += proposed[i][0] == chosen[i + 1] ? 1U : 0U;
+                    for (std::size_t d = 0; d < proposed[i].size() && proposed[i][d] == chosen[i + 1 + d]; ++d) ++accepted;
+                }
+            }
+            const double firstRate = static_cast<double>(first) / static_cast<double>(std::max<std::size_t>(positions, 1));
+            std::printf("drafter: %zu positions, first proposal right at %.1f %%, %.2f proposals in a row right on average\n", positions, 100 * firstRate,
+                        static_cast<double>(accepted) / static_cast<double>(std::max<std::size_t>(positions, 1)));
+            expect(positions > 20 && firstRate > 0.3, "the first proposal is often the token the trunk chooses");
         });
     });
 }};
