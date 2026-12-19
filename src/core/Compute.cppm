@@ -45,8 +45,8 @@ struct GdpSizes {
 };
 
 /// What the device does in one submission (Device::run): transfers, products and the steps between them, in order. A step
-/// sees what the steps before it wrote; those that share nothing may run at once. A product or a GDP step must not write
-/// over what it reads (run() refuses it). Addresses are in the working memory
+/// sees what the steps before it wrote; those that share nothing may run at once. A step must not write over what it reads,
+/// apart from the rounding steps, which may work in place (run() refuses it). Addresses are in the working memory
 /// (Device::reserveWorkingMemory). The pointers given to upload() and download() must stay valid until run() returns.
 class Program {
 public:

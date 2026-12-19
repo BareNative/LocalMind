@@ -739,6 +739,7 @@ namespace {
             }
             case Kind::copy: {
                 if (n == 0) return;
+                apart(in(at[1], n), {in(at[0], n)});   // Vulkan forbids overlapping regions of one buffer
                 order(recording, {in(at[0], n)}, {in(at[1], n)});
                 const VkBufferCopy region{VkDeviceSize{at[0]} * sizeof(float), VkDeviceSize{at[1]} * sizeof(float), VkDeviceSize{n} * sizeof(float)};
                 vkCmdCopyBuffer(command, work.buffer, work.buffer, 1, &region);
@@ -771,11 +772,14 @@ namespace {
                 return;
             case Kind::fakeQuantFp8:
                 if (n % 32 != 0) throw std::runtime_error("FP8 rounding goes by blocks of 32");
+                if (at[0] != at[1]) apart(in(at[1], n), {in(at[0], n)});   // in place, a block is read before it is written
                 order(recording, {in(at[0], n)}, {in(at[1], n)});
                 dispatch(recording, quantStep.pipeline, any, {n / 32, at[0], at[1]}, n / 32);
                 return;
             case Kind::gdpConvolve: {
                 const Matrix& m = matrices.at(step.matrix.value);
+                apart(in(at[2], n), {in(at[0], n), in(at[1], n * 3)});
+                apart(in(at[1], n * 3), {in(at[0], n)});
                 order(recording, {in(at[0], n), in(at[1], n * 3)}, {in(at[1], n * 3), in(at[2], n)});
                 dispatch(recording, convolveStep.pipeline, m.arena, {n, m.wordOffset, at[0], at[1], at[2]}, n);
                 return;

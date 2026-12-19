@@ -215,16 +215,21 @@ void chainedSteps(lm::compute::Device& device) {
     }
     expect(refused, "a step that leaves the working memory is refused");
 
-    program.clear();
-    program.matvec(matrix, 0, 32);   // 64 inputs from 0, 96 outputs from 32
-    refused = false;
-    try {
-        device.run(program);
-    }
-    catch (const std::exception&) {
-        refused = true;
-    }
-    expect(refused, "a product that writes over its input is refused");
+    const auto refuses = [&](const auto& step) {
+        program.clear();
+        step();
+        try {
+            device.run(program);
+        }
+        catch (const std::exception&) {
+            return true;
+        }
+        return false;
+    };
+    expect(refuses([&] { program.matvec(matrix, 0, 32); }), "a product that writes over its input is refused");
+    expect(refuses([&] { program.copy(0, 32, 64); }), "a copy onto a part of its source is refused");
+    expect(refuses([&] { program.fakeQuantFp8(0, 16, 64); }), "an FP8 rounding shifted over its input is refused");
+    expect(refuses([&] { program.gdpConvolve(matrix, 0, 32, 160, 64); }), "a convolution whose state covers its input is refused");
 }
 
 const Scenario gpuGdpMixer{"A GDP mixer in one GPU program computes what the CPU computes", [] {
