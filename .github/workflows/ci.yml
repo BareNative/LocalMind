@@ -125,10 +125,15 @@ jobs:
 
       # The integer kernels are chosen from the processor of the machine, whatever the build was tuned for: this says which
       # of them the runner has, checked them, and what each takes for one expert. The float product printed beside them
-      # is the portable build of this job, without the vector instructions of a native one: not a speed-up to quote.
+      # depends on what the compiler of this job targets, so the integer paths are only comparable with each other.
       - name: Integer kernels of this processor
         shell: bash
         run: |
+          case "$RUNNER_OS" in
+            Linux) lscpu | grep "Model name" ;;
+            macOS) sysctl -n machdep.cpu.brand_string ;;
+            Windows) powershell -NoProfile -Command "(Get-CimInstance Win32_Processor).Name" ;;
+          esac
           build/localmind_tests --exact "W4A8 integer products"
           LOCALMIND_TEST_TIMING=1 build/localmind_tests --exact "Speed of the expert products"
 
