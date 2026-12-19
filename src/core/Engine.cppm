@@ -51,6 +51,9 @@ struct LoadOptions {
     /// Hold the trunk matrices that carry FP8 scales on one byte per weight, on the CPU and on the device. Off: their
     /// FP8 rounding in BF16, twice the size and the same bits - the reference the packed products are compared with.
     bool packedTrunk = true;
+    /// With a device: chain the steps of a sublayer there, in one submission, the recurrent state staying in its memory
+    /// (docs/adr/0018). Off: only the products run on the device, the steps between them on the host - the reference.
+    bool devicePrograms = true;
 };
 
 struct SamplingOptions {

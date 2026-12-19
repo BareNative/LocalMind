@@ -33,8 +33,17 @@ enregistrée dans une seule soumission.
   sous-couches dans une soumission, ce que demande #56.
 - **Des barrières écrites par le moteur** : une barrière oubliée ne se voit que sur certains pilotes.
 
+- L'état des couches GDP (mémoire et convolution) reste sur le périphérique tant que leurs matrices y sont. Les points de
+  reprise et les préfixes gardés le copient vers l'hôte, dans la même forme que celui des couches restées sur le CPU ; le
+  journal des tokens à reprendre (ADR 0009) le copie dans des réserves, sans quitter le périphérique.
+- `LoadOptions::devicePrograms = false` garde les étapes sur l'hôte, comme référence des scénarios.
+
 ## Conséquences
 
 Une étape nouvelle demande un noyau CPU, un shader et les plages qu'il lit et écrit ; une plage fausse donne un résultat faux
 sans erreur sur certains pilotes, d'où la comparaison avec le CPU, aussi sur lavapipe en CI. La mémoire de travail et les
 réserves sont prises sur la VRAM, donc sur le cache d'experts.
+
+Mélangeurs GDP (#53), Mistral 5 Nano sur une Radeon AI PRO R9700 (RADV), 154 tokens, tronc en VRAM : l'attention linéaire
+passe de 30,3 à 28,4 ms par token et la génération de 13,1 à 13,6 tokens/s, avec les mêmes douze premiers tokens. Le gain reste
+petit, et le chronomètre du mélangeur compte aussi l'attente des experts soumis avant lui sur la même file (ADR 0015).

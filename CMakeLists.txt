@@ -119,6 +119,7 @@ if(LOCALMIND_BUILD_TESTS)
         tests/ToolTests.cpp
         tests/EngineTests.cpp
         tests/GpuStepTests.cpp
+        tests/GpuEngineTests.cpp
         tests/ExpertStoreTests.cpp
         tests/ProfileTests.cpp
         tests/ModelTests.cpp)
