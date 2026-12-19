@@ -189,6 +189,26 @@ inline float silu(float x) {
     return x / (1.0F + std::exp(-x));
 }
 
+// --- The Gated DeltaProduct mixer (docs/spec/gdp.md) ------------------------------------------------------------------
+// What follows the projections of one token. The GPU shaders gdp_*.comp do the same: change them together.
+
+/// Causal depthwise convolution over the last four raw projections, then SiLU, rounded to BF16. `filter`: channels x 4
+/// (the last column is for the current token); `state`: channels x 3, the three raw values before this token, oldest
+/// first, moved on by one.
+void gdpConvolve(const std::uint16_t* filter, const float* raw, float* state, float* out, std::size_t channels);
+
+/// The sizes of one head's associative memory.
+struct GdpShape {
+    std::size_t keyDim = 0, valueDim = 0, updates = 0;
+};
+/// One token of one head: `memory` (valueDim x keyDim) decays once, takes `updates` (key, value) pairs by the delta rule,
+/// then is read by the query. `keys`: updates x keyDim; `values`: updates x valueDim; `query`: keyDim; `read`: valueDim,
+/// rounded to BF16. `aLog`, `dtBias` are the decay parameters of the head, `decayLogit` and `betaLogits` what the token gives.
+void gdpRecur(const GdpShape& shape, float* memory, const float* keys, const float* values, const float* query, float aLog, float dtBias, float decayLogit, const float* betaLogits, float* read);
+
+/// The output gate of one head (SiLU of its own projection), then its RMSNorm with the BF16 gain, rounded to BF16.
+void gdpGate(const float* read, const float* gateLogits, const std::uint16_t* gain, std::size_t count, float epsilon, float* out);
+
 }   // namespace lm::kernels
 
 // --- Implementation --------------------------------------------------------------------------------------------------
@@ -602,6 +622,55 @@ namespace detail {
         return table;
     }
 }   // namespace detail
+
+void gdpConvolve(const std::uint16_t* filter, const float* raw, float* state, float* out, std::size_t channels) {
+    for (std::size_t c = 0; c < channels; ++c) {
+        float*      kept  = state + c * 3;
+        const float value = raw[c];
+        float       acc   = kept[0] * bf16ToFloat(filter[c * 4]);
+        acc += kept[1] * bf16ToFloat(filter[c * 4 + 1]);
+        acc += kept[2] * bf16ToFloat(filter[c * 4 + 2]);
+        acc += value * bf16ToFloat(filter[c * 4 + 3]);
+        out[c]  = roundBf16(silu(acc));
+        kept[0] = kept[1];
+        kept[1] = kept[2];
+        kept[2] = value;
+    }
+}
+
+void gdpRecur(const GdpShape& s, float* memory, const float* keys, const float* values, const float* query, float aLog, float dtBias, float decayLogit, const float* betaLogits, float* read) {
+    std::vector<float> unit(s.keyDim);
+    const auto         normalize = [&](const float* v) {
+        const float inverse = 1.0F / std::sqrt(dot(v, v, s.keyDim) + 1e-6F);
+        for (std::size_t i = 0; i < s.keyDim; ++i) unit[i] = v[i] * inverse;
+    };
+    const float t     = decayLogit + dtBias;
+    const float decay = std::exp(-std::exp(aLog) * (t <= 20.0F ? std::log1p(std::exp(t)) : t));
+    for (std::size_t i = 0; i < s.valueDim * s.keyDim; ++i) memory[i] *= decay;
+    for (std::size_t j = 0; j < s.updates; ++j) {
+        normalize(keys + j * s.keyDim);
+        const float* value = values + j * s.valueDim;
+        const float  beta  = sigmoid(betaLogits[j]);
+        for (std::size_t v = 0; v < s.valueDim; ++v) {
+            float*      row     = memory + v * s.keyDim;
+            const float residue = beta * (value[v] - dot(row, unit.data(), s.keyDim));
+            for (std::size_t k = 0; k < s.keyDim; ++k) row[k] += residue * unit[k];
+        }
+    }
+    normalize(query);
+    const float readScale = 1.0F / std::sqrt(static_cast<float>(s.keyDim));
+    for (std::size_t v = 0; v < s.valueDim; ++v) read[v] = roundBf16(dot(memory + v * s.keyDim, unit.data(), s.keyDim) * readScale);
+}
+
+void gdpGate(const float* read, const float* gateLogits, const std::uint16_t* gain, std::size_t count, float epsilon, float* out) {
+    double sum = 0;
+    for (std::size_t v = 0; v < count; ++v) {
+        out[v] = read[v] * silu(gateLogits[v]);
+        sum += static_cast<double>(out[v]) * out[v];
+    }
+    const float inverse = 1.0F / std::sqrt(static_cast<float>(sum / static_cast<double>(count)) + epsilon);
+    for (std::size_t v = 0; v < count; ++v) out[v] = roundBf16(out[v] * inverse * bf16ToFloat(gain[v]));
+}
 
 float decodeE4M3(std::uint8_t code) {
     return e4m3Table().value[code];

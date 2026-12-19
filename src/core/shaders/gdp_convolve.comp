@@ -1,0 +1,44 @@
+// SPDX-License-Identifier: Apache-2.0 OR CECILL-B
+// Author: Ambroise Leclerc
+// Created: 2026-12-19
+//
+// LocalMind — shaders
+// Role: The causal depthwise convolution of a GDP mixer for one token, then SiLU: one invocation per channel, which also moves its state on.
+// Thread: GPU invocations (64 per workgroup) | Alloc: none
+// LLM: The taps and their order are those of lm::kernels::gdpConvolve; the state is kept in the working memory from token to token
+
+#version 450
+layout(local_size_x = 64) in;
+layout(std430, set = 0, binding = 0) readonly buffer Constants { uint w[]; };   // filter: channels x 4, BF16, two per word
+layout(std430, set = 0, binding = 1) buffer Work { float s[]; };
+layout(push_constant) uniform Parameters {
+    uint channels;
+    uint filterOffset;   // words
+    uint rawAt;          // the projections of the token
+    uint stateAt;        // channels x 3, oldest first
+    uint outputAt;
+} p;
+
+float roundBf16(float value) {
+    uint bits = floatBitsToUint(value);
+    if ((bits & 0x7F800000u) == 0x7F800000u) return value;
+    bits += 0x7FFFu + ((bits >> 16) & 1u);
+    return uintBitsToFloat(bits & 0xFFFF0000u);
+}
+
+void main() {
+    const uint c = gl_GlobalInvocationID.x;
+    if (c >= p.channels) return;
+    const uint  kept  = p.stateAt + c * 3u;
+    const float s0 = s[kept], s1 = s[kept + 1u], s2 = s[kept + 2u];
+    const float value = s[p.rawAt + c];
+    const uint  first = w[p.filterOffset + c * 2u], second = w[p.filterOffset + c * 2u + 1u];
+    precise float acc = s0 * uintBitsToFloat(first << 16);
+    acc += s1 * uintBitsToFloat(first & 0xFFFF0000u);
+    acc += s2 * uintBitsToFloat(second << 16);
+    acc += value * uintBitsToFloat(second & 0xFFFF0000u);
+    s[p.outputAt + c] = roundBf16(acc / (1.0 + exp(-acc)));
+    s[kept]           = s1;
+    s[kept + 1u]      = s2;
+    s[kept + 2u]      = value;
+}

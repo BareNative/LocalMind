@@ -38,3 +38,4 @@ qui suit les choix existants n'en demande pas.
 | [0015](0015-experts-lances-avant-le-melangeur.md) | Lancer les experts routés d'un bloc avant son mélangeur | proposée |
 | [0016](0016-experts-entiers-w4a8.md) | Calculer au choix les experts routés en entiers (W4A8) | proposée |
 | [0017](0017-tronc-fp8-sur-un-octet.md) | Garder les matrices FP8 du tronc sur un octet par poids | proposée |
+| [0018](0018-programmes-gpu.md) | Enchaîner sur le GPU les étapes d'une sous-couche dans des programmes | proposée |

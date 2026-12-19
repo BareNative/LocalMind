@@ -1184,65 +1184,21 @@ namespace {
     /// `mixed`: q, k, v projections (BF16-rounded) of the token; `gated` receives the normalised, gated read of the memory.
     void NemoChonk::linearMix(Block& b, const float* mixed, const float* gateLogits, const float* decayLogits, const float* betaLogits, float* gated) {
         const std::size_t qDim = b.wq.rows, kDim = b.wk.rows, vDim = b.wv.rows, channels = qDim + kDim + vDim, outDim = g.heads * g.valueDim;
-        // Causal depthwise convolution over the last four raw projections (column 3 is the current token), then SiLU.
         std::vector<float> conv(channels);
-        const auto         convolve = [&](const std::uint16_t* filter, std::size_t first, std::size_t count) {
-            for (std::size_t c = 0; c < count; ++c) {
-                float*        state = b.convState.data() + (first + c) * 3;
-                const float   raw   = mixed[first + c];
-                float         acc   = state[0] * bf16ToFloat(filter[c * 4]);
-                acc += state[1] * bf16ToFloat(filter[c * 4 + 1]);
-                acc += state[2] * bf16ToFloat(filter[c * 4 + 2]);
-                acc += raw * bf16ToFloat(filter[c * 4 + 3]);
-                conv[first + c] = roundBf16(kernels::silu(acc));
-                state[0]        = state[1];
-                state[1]        = state[2];
-                state[2]        = raw;
-            }
-        };
-        convolve(b.convQ, 0, qDim);
-        convolve(b.convK, qDim, kDim);
-        convolve(b.convV, qDim + kDim, vDim);
+        kernels::gdpConvolve(b.convQ, mixed, b.convState.data(), conv.data(), qDim);
+        kernels::gdpConvolve(b.convK, mixed + qDim, b.convState.data() + qDim * 3, conv.data() + qDim, kDim);
+        kernels::gdpConvolve(b.convV, mixed + qDim + kDim, b.convState.data() + (qDim + kDim) * 3, conv.data() + qDim + kDim, vDim);
 
-        std::vector<float> read(outDim);
-        const float        readScale = 1.0F / std::sqrt(static_cast<float>(g.keyDim));
-        const auto         normalize = [&](const float* v, float* unit) {
-            const float inverse = 1.0F / std::sqrt(kernels::dot(v, v, g.keyDim) + 1e-6F);
-            for (std::size_t i = 0; i < g.keyDim; ++i) unit[i] = v[i] * inverse;
-        };
+        const kernels::GdpShape shape{g.keyDim, g.valueDim, g.updates};
+        std::vector<float>      read(outDim);
         kernels::parallelFor(g.heads, 2, [&](std::size_t begin, std::size_t end) {
-            std::vector<float> unit(g.keyDim);
-            for (std::size_t h = begin; h < end; ++h) {
-                float*      memory = b.memory.data() + h * g.valueDim * g.keyDim;
-                const float t      = decayLogits[h] + b.dtBias[h];
-                const float decay  = std::exp(-std::exp(b.aLog[h]) * (t <= 20.0F ? std::log1p(std::exp(t)) : t));
-                for (std::size_t i = 0; i < g.valueDim * g.keyDim; ++i) memory[i] *= decay;
-                for (std::size_t j = 0; j < g.updates; ++j) {
-                    normalize(conv.data() + qDim + (h * g.updates + j) * g.keyDim, unit.data());
-                    const float* value = conv.data() + qDim + kDim + (h * g.updates + j) * g.valueDim;
-                    const float  beta  = kernels::sigmoid(betaLogits[h * g.updates + j]);
-                    for (std::size_t v = 0; v < g.valueDim; ++v) {
-                        float*      row      = memory + v * g.keyDim;
-                        const float residue  = beta * (value[v] - kernels::dot(row, unit.data(), g.keyDim));
-                        for (std::size_t k = 0; k < g.keyDim; ++k) row[k] += residue * unit[k];
-                    }
-                }
-                normalize(conv.data() + h * g.keyDim, unit.data());
-                for (std::size_t v = 0; v < g.valueDim; ++v) read[h * g.valueDim + v] = roundBf16(kernels::dot(memory + v * g.keyDim, unit.data(), g.keyDim) * readScale);
-            }
+            for (std::size_t h = begin; h < end; ++h)
+                kernels::gdpRecur(shape, b.memory.data() + h * g.valueDim * g.keyDim, conv.data() + qDim + h * g.updates * g.keyDim, conv.data() + qDim + kDim + h * g.updates * g.valueDim,
+                                  conv.data() + h * g.keyDim, b.aLog[h], b.dtBias[h], decayLogits[h], betaLogits + h * g.updates, read.data() + h * g.valueDim);
         });
 
-        // Output gate (SiLU of its own projection) before a per-head RMSNorm, then the output projection.
-        for (std::size_t h = 0; h < g.heads; ++h) {
-            float* group = gated + h * g.valueDim;
-            double sum   = 0;
-            for (std::size_t v = 0; v < g.valueDim; ++v) {
-                group[v] = read[h * g.valueDim + v] * kernels::silu(gateLogits[h * g.valueDim + v]);
-                sum += static_cast<double>(group[v]) * group[v];
-            }
-            const float inverse = 1.0F / std::sqrt(static_cast<float>(sum / static_cast<double>(g.valueDim)) + g.normEpsilon);
-            for (std::size_t v = 0; v < g.valueDim; ++v) group[v] = roundBf16(group[v] * inverse * bf16ToFloat(b.outputNorm[h * g.valueDim + v]));
-        }
+        for (std::size_t h = 0; h < g.heads; ++h)
+            kernels::gdpGate(read.data() + h * g.valueDim, gateLogits + h * g.valueDim, b.outputNorm + h * g.valueDim, g.valueDim, g.normEpsilon, gated + h * g.valueDim);
     }
 
     /// Gated DeltaProduct: per head, a matrix memory S (value x key). Each token decays S once, writes three
