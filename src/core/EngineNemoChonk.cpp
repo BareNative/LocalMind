@@ -209,6 +209,8 @@ namespace {
         const std::vector<float>* forward(std::int32_t token, bool wantLogits) override;
         std::uint64_t             position() const override { return fed.size(); }
         std::vector<std::int32_t> draft(std::int32_t next) override;
+        std::vector<std::vector<float>> forwardMany(std::span<const std::int32_t> tokens) override;
+        void                            rollBack(std::size_t kept) override;
         void                      setPromptChunk(std::size_t tokens) override { promptChunk = tokens; }
         Stats                     generate(const std::vector<ChatMessage>& messages, const SamplingOptions& options, const std::function<bool(const TokenEvent&)>& onToken) override;
         const Tokenizer&          tokenizer() const override { return *tokens; }
@@ -253,7 +255,8 @@ namespace {
         void linearChunk(const Matrix& m, std::size_t count, const float* x, float* y, bool round = true);
         void feedForwardChunk(const Matrix& w1, const Matrix& w2, std::size_t count, const float* in, float* out);
         void linearMix(Block& b, const float* mixed, const float* gateLogits, const float* decayLogits, const float* betaLogits, float* gated);
-        void linearAttentionChunk(Block& b, std::size_t count, const float* x, float* out);
+        /// With `journal`: the state of the block after each token but the last is kept there, from `offset` on.
+        void linearAttentionChunk(Block& b, std::size_t count, const float* x, float* out, std::vector<std::vector<float>>* journal, std::size_t offset);
         void cacheAttention(Block& b, const float* key, const float* value, const float* indexed);
         void sparseAttend(Block& b, const float* x, const float* query, const float* key, const float* value, const float* indexed, float* attended);
         void sparseAttentionChunk(Block& b, std::size_t count, const float* x, float* out);
@@ -262,7 +265,12 @@ namespace {
         /// Brings the state to the longest usable prefix of `prompt` and returns its length.
         std::size_t resume(const std::vector<std::int32_t>& prompt);
         void        saveCheckpoint();
-        void        forwardChunk(std::span<const std::int32_t> chunk);
+        /// With `logitsOut`: the logits after each token too, and what rollBack() needs is kept.
+        void        forwardChunk(std::span<const std::int32_t> chunk, std::vector<std::vector<float>>* logitsOut = nullptr);
+        /// Copies the recurrent state (memory then convState of every GDP block, in order) to `into`.
+        void        copyRecurrent(std::vector<float>& into) const;
+        /// Puts the states of the sparse attention caches and of the drafter back to `length` tokens of `fed`.
+        void        truncateCaches(std::size_t length);
         void        feedPrompt(const std::vector<std::int32_t>& prompt, std::size_t from, const SamplingOptions& options, const std::vector<float>*& next, std::size_t& done);
         void        takeSnapshot(const std::vector<std::int32_t>& prompt, std::size_t length);
         void        restoreRecurrent(const float* from);
@@ -326,6 +334,14 @@ namespace {
             std::vector<float> hidden;         // the drafter's pending hidden state
         };
         Checkpoint                              checkpoint;
+        /// What the last forwardMany() keeps to take back its end: the recurrent state after each of its tokens but the last,
+        /// and the drafter's hidden state after each token.
+        struct Journal {
+            std::size_t                     tokens = 0;   // 0: nothing to take back
+            std::vector<std::vector<float>> recurrent;
+            std::vector<std::vector<float>> hidden;
+        };
+        Journal                                 journal;
         std::size_t                             promptChunk = 32;   // tokens of the prompt processed together; 0 or 1: one by one
         /// The state after a prefix every conversation of a client starts with (the system prompt, the tools, the settings), kept
         /// to come back to when another conversation, or this one again, starts with it.
@@ -654,6 +670,7 @@ namespace {
         fed.clear();
         midToken            = false;
         checkpoint.position = 0;
+        journal.tokens      = 0;
         counters            = Stats{};
         for (auto& b : blocks) {
             if (!b.linearAttention) continue;
@@ -668,13 +685,17 @@ namespace {
         if (drafter) drafter->hidden.assign(g.dim, 0.0F);
     }
 
-    void NemoChonk::saveCheckpoint() {
-        checkpoint.recurrent.clear();
+    void NemoChonk::copyRecurrent(std::vector<float>& into) const {
+        into.clear();
         for (const auto& b : blocks) {
             if (!b.linearAttention) continue;
-            checkpoint.recurrent.insert(checkpoint.recurrent.end(), b.memory.begin(), b.memory.end());
-            checkpoint.recurrent.insert(checkpoint.recurrent.end(), b.convState.begin(), b.convState.end());
+            into.insert(into.end(), b.memory.begin(), b.memory.end());
+            into.insert(into.end(), b.convState.begin(), b.convState.end());
         }
+    }
+
+    void NemoChonk::saveCheckpoint() {
+        copyRecurrent(checkpoint.recurrent);
         checkpoint.position = fed.size();
         if (drafter) checkpoint.hidden = drafter->hidden;
     }
@@ -689,17 +710,22 @@ namespace {
         }
     }
 
-    void NemoChonk::restoreCheckpoint() {
-        restoreRecurrent(checkpoint.recurrent.data());
+    void NemoChonk::truncateCaches(std::size_t length) {
         for (Block* b : cachedBlocks()) {
             // The drafter's row of a position needs the token that follows it: the last one is not written yet.
-            const std::size_t rows = b->drafter && checkpoint.position > 0 ? checkpoint.position - 1 : checkpoint.position;
+            const std::size_t rows = b->drafter && length > 0 ? length - 1 : length;
             b->keys.truncate(rows);
             b->values.truncate(rows);
             b->indexKeys.truncate(rows);
         }
+    }
+
+    void NemoChonk::restoreCheckpoint() {
+        restoreRecurrent(checkpoint.recurrent.data());
+        truncateCaches(checkpoint.position);
         if (drafter && checkpoint.position > 0) drafter->hidden = checkpoint.hidden;
         fed.resize(checkpoint.position);
+        journal.tokens = 0;
     }
 
     /// Keeps the state after the first `length` tokens of the prompt (the state holds exactly them), unless it is already kept.
@@ -714,12 +740,7 @@ namespace {
             snapshots.erase(std::min_element(snapshots.begin(), snapshots.end(), [](const Snapshot& l, const Snapshot& r) { return l.lastUse < r.lastUse; }));
         Snapshot snap;
         snap.tokens.assign(prompt.begin(), prompt.begin() + static_cast<std::ptrdiff_t>(length));
-        for (const auto& b : blocks) {
-            if (b.linearAttention) {
-                snap.recurrent.insert(snap.recurrent.end(), b.memory.begin(), b.memory.end());
-                snap.recurrent.insert(snap.recurrent.end(), b.convState.begin(), b.convState.end());
-            }
-        }
+        copyRecurrent(snap.recurrent);
         for (const Block* b : cachedBlocks()) {
             snap.caches.push_back(b->keys);
             snap.caches.push_back(b->values);
@@ -753,6 +774,7 @@ namespace {
             midToken            = false;
             best->lastUse       = ++clock;
             from                = best->tokens.size();
+            journal.tokens      = 0;
             counters            = Stats{};
             return from;
         }
@@ -960,7 +982,7 @@ namespace {
 
     /// The same for `count` tokens at once: the projections are products of all their inputs together (the weights are read once), the
     /// recurrence goes token after token.
-    void NemoChonk::linearAttentionChunk(Block& b, std::size_t count, const float* x, float* out) {
+    void NemoChonk::linearAttentionChunk(Block& b, std::size_t count, const float* x, float* out, std::vector<std::vector<float>>* states, std::size_t offset) {
         const std::size_t qDim = b.wq.rows, kDim = b.wk.rows, vDim = b.wv.rows, channels = qDim + kDim + vDim, outDim = g.heads * g.valueDim;
         std::vector<float> q(count * qDim), k(count * kDim), v(count * vDim), mixed(count * channels), gateLogits(count * outDim), decayLogits(count * g.heads), betaLogits(count * g.heads * g.updates);
         productsChunk(count, {{&b.wq, x, q.data()}, {&b.wk, x, k.data()}, {&b.wv, x, v.data()}, {&b.woGate, x, gateLogits.data()}, {&b.wDecay, x, decayLogits.data()}, {&b.wBeta, x, betaLogits.data()}});
@@ -972,8 +994,14 @@ namespace {
         for (auto* values : {&mixed, &gateLogits, &decayLogits, &betaLogits})
             for (auto& e : *values) e = roundBf16(e);
         std::vector<float> gated(count * outDim);
-        for (std::size_t t = 0; t < count; ++t)
+        for (std::size_t t = 0; t < count; ++t) {
             linearMix(b, mixed.data() + t * channels, gateLogits.data() + t * outDim, decayLogits.data() + t * g.heads, betaLogits.data() + t * g.heads * g.updates, gated.data() + t * outDim);
+            if (states != nullptr && t + 1 < count) {
+                float* kept = (*states)[t].data() + offset;
+                std::copy(b.memory.begin(), b.memory.end(), kept);
+                std::copy(b.convState.begin(), b.convState.end(), kept + b.memory.size());
+            }
+        }
         linearChunk(b.wo, count, gated.data(), out);
     }
 
@@ -1303,6 +1331,7 @@ namespace {
         if (token < 0 || static_cast<std::size_t>(token) >= g.vocabulary) throw std::runtime_error("token id out of range");
         if (fed.size() >= g.maxPositions) throw std::runtime_error("the context window of " + std::to_string(g.maxPositions) + " tokens is full");
         midToken                 = true;
+        journal.tokens           = 0;
         replacementsLeft         = 24;   // experts that may replace cached ones while this token is computed
         const std::uint16_t* row = embedding + static_cast<std::size_t>(token) * g.dim;
         for (std::size_t s = 0; s < streams; ++s)
@@ -1363,11 +1392,19 @@ namespace {
     /// Feeds several tokens of a prompt (no logits wanted) layer by layer: the recurrence of the linear attention and the causal
     /// sparse attention still go token by token inside a layer, so the result is the one of feeding them one at a time, but the
     /// routed experts the chunk needs are read once for all its tokens.
-    void NemoChonk::forwardChunk(std::span<const std::int32_t> chunk) {
+    void NemoChonk::forwardChunk(std::span<const std::int32_t> chunk, std::vector<std::vector<float>>* logitsOut) {
         const std::size_t count = chunk.size();
         if (fed.size() + count > g.maxPositions) throw std::runtime_error("the context window of " + std::to_string(g.maxPositions) + " tokens is full");
         for (const auto token : chunk)
             if (token < 0 || static_cast<std::size_t>(token) >= g.vocabulary) throw std::runtime_error("token id out of range");
+        journal.tokens           = 0;
+        if (logitsOut != nullptr && count > 1) {
+            std::size_t size = 0;
+            for (const auto& b : blocks)
+                if (b.linearAttention) size += b.memory.size() + b.convState.size();
+            if (journal.recurrent.size() < count - 1) journal.recurrent.resize(count - 1);
+            for (auto& state : journal.recurrent) state.resize(size);
+        }
         midToken                 = true;
         allowance.assign(count, 24);   // experts that may replace cached ones while each token is computed
         const std::size_t   width = streams * g.dim;
@@ -1381,6 +1418,7 @@ namespace {
         const auto store = [&](std::size_t t) { std::copy_n(residual.data(), width, state.data() + t * width); };
 
         std::vector<float> inputs(count * g.dim);
+        std::size_t        recurrentOffset = 0;
         for (auto& b : blocks) {
             for (std::size_t t = 0; t < count; ++t) {   // what the mixer reads
                 load(t);
@@ -1394,7 +1432,8 @@ namespace {
             }
             if (b.linearAttention) {
                 const Timer timer(counters.linearAttentionSeconds);
-                linearAttentionChunk(b, count, inputs.data(), updates.data());
+                linearAttentionChunk(b, count, inputs.data(), updates.data(), logitsOut != nullptr ? &journal.recurrent : nullptr, recurrentOffset);
+                recurrentOffset += b.memory.size() + b.convState.size();
             }
             else {
                 const Timer timer(counters.sparseAttentionSeconds);
@@ -1429,14 +1468,51 @@ namespace {
             }
         }
         if (drafter) {
+            journal.hidden.resize(count);
             for (std::size_t t = 0; t < count; ++t) {
                 if (!fed.empty() || t > 0) drafterCommit(chunk[t], drafter->hidden.data());
                 load(t);
                 readOut(drafter->hidden.data());
+                journal.hidden[t] = drafter->hidden;
             }
         }
         fed.insert(fed.end(), chunk.begin(), chunk.end());
         midToken                     = false;
+        counters.attentionCacheBytes = 0;
+        for (const Block* b : cachedBlocks()) counters.attentionCacheBytes += b->keys.bytes() + b->values.bytes() + b->indexKeys.bytes();
+        if (logitsOut == nullptr) return;
+
+        const Timer        timer(counters.headSeconds);
+        std::vector<float> read(count * g.dim), all(count * g.vocabulary);
+        for (std::size_t t = 0; t < count; ++t) {
+            load(t);
+            readOut(read.data() + t * g.dim);
+        }
+        productsChunk(count, {{&head, read.data(), all.data()}});
+        logitsOut->resize(count);
+        for (std::size_t t = 0; t < count; ++t)
+            (*logitsOut)[t].assign(all.begin() + static_cast<std::ptrdiff_t>(t * g.vocabulary), all.begin() + static_cast<std::ptrdiff_t>((t + 1) * g.vocabulary));
+        journal.tokens = count;
+    }
+
+    std::vector<std::vector<float>> NemoChonk::forwardMany(std::span<const std::int32_t> tokensIn) {
+        std::vector<std::vector<float>> after;
+        if (!tokensIn.empty()) forwardChunk(tokensIn, &after);
+        return after;
+    }
+
+    void NemoChonk::rollBack(std::size_t kept) {
+        const std::size_t read = journal.tokens;
+        if (kept == 0 || kept > read) throw std::runtime_error("only the last tokens read together can be taken back, and not all of them");
+        journal.tokens = 0;
+        if (kept == read) return;
+        // The recurrent memories cannot step back: they are put back as they were. The attention caches only grew: cutting them
+        // is enough. What the expert cache holds and how often experts were chosen are not state of the model, and stay.
+        restoreRecurrent(journal.recurrent[kept - 1].data());
+        fed.resize(fed.size() - (read - kept));
+        truncateCaches(fed.size());
+        if (drafter) drafter->hidden = journal.hidden[kept - 1];
+        if (checkpoint.position > fed.size()) checkpoint.position = 0;
         counters.attentionCacheBytes = 0;
         for (const Block* b : cachedBlocks()) counters.attentionCacheBytes += b->keys.bytes() + b->values.bytes() + b->indexKeys.bytes();
     }
