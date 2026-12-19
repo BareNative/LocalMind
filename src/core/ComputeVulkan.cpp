@@ -83,6 +83,7 @@ namespace {
             vkGetPhysicalDeviceProperties(physical, &properties);
             deviceName = properties.deviceName;
             maxRange   = properties.limits.maxStorageBufferRange;
+            maxGroups  = properties.limits.maxComputeWorkGroupCount[0];
             vkGetPhysicalDeviceMemoryProperties(physical, &memory);
 
             std::uint32_t familyCount = 0;
@@ -391,7 +392,13 @@ namespace {
             begin();
             Recording recording;
             std::size_t sent = 0, received = 0;
-            for (const auto& step : program.steps()) record(step, recording, sent, received);
+            try {
+                for (const auto& step : program.steps()) record(step, recording, sent, received);
+            }
+            catch (...) {   // a refused step: the command buffer must not stay in the recording state
+                vkResetCommandBuffer(command, 0);
+                throw;
+            }
             if (received != 0) {
                 VkMemoryBarrier b{};
                 b.sType         = VK_STRUCTURE_TYPE_MEMORY_BARRIER;
@@ -707,6 +714,7 @@ namespace {
                 vkCmdBindDescriptorSets(command, VK_PIPELINE_BIND_POINT_COMPUTE, pipelineLayout, 0, 1, &set, 0, nullptr);
                 recording.arena = arena;
             }
+            if ((std::uint64_t{items} + 63) / 64 > maxGroups) throw std::runtime_error("a step of the program is larger than the device dispatches at once");
             StepPush push{};
             std::copy(values.begin(), values.end(), push.values);
             vkCmdPushConstants(command, pipelineLayout, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof push, &push);
@@ -993,6 +1001,7 @@ namespace {
         std::vector<Store>               stores;
         StepShader                       roundStep, quantStep, convolveStep, recurStep, gateStep;
         VkDeviceSize                     maxRange = 0;
+        std::uint32_t                    maxGroups = 0;
         std::string                      deviceName;
     };
 

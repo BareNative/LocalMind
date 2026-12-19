@@ -230,6 +230,14 @@ void chainedSteps(lm::compute::Device& device) {
     expect(refuses([&] { program.copy(0, 32, 64); }), "a copy onto a part of its source is refused");
     expect(refuses([&] { program.fakeQuantFp8(0, 16, 64); }), "an FP8 rounding shifted over its input is refused");
     expect(refuses([&] { program.gdpConvolve(matrix, 0, 32, 160, 64); }), "a convolution whose state covers its input is refused");
+
+    program.clear();
+    program.upload(x.data(), xAt, columns);
+    program.matvec(matrix, xAt, yAt);
+    program.download(yAt, gotProduct.data(), rows);
+    std::fill(gotProduct.begin(), gotProduct.end(), 0.0F);
+    device.run(program);
+    expect(difference(product.data(), gotProduct.data(), rows) < 1e-6, "a refused program leaves the device able to run the next one");
 }
 
 const Scenario gpuGdpMixer{"A GDP mixer in one GPU program computes what the CPU computes", [] {
