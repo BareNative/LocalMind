@@ -3,7 +3,8 @@
 // Created: 2026-12-18
 //
 // LocalMind — tests
-// Role: Scenarios that need the real model: a long context beyond dsa.topk, the prompt in chunks, what the drafter proposes, and the packed trunk.
+// Role: Scenarios that need the real model: a long context beyond dsa.topk, the prompt in chunks, what the drafter proposes, the packed trunk, and
+// the time per token of each part.
 // Thread: main thread | Alloc: heap
 // LLM: Skipped without LOCALMIND_TEST_MODEL; the model weighs 59 GB, run it only on a machine that has it
 
@@ -279,6 +280,52 @@ const Scenario speculativeGeneration{"Greedy generation of the real model with m
                 expect(with.second == alone.second && !with.second.empty(), "the same tokens with and without multi-token prediction");
                 expect(with.first.acceptedTokens > 0, "some proposals are accepted");
             }
+        });
+    });
+}};
+
+// The time per token and per part of the model, to compare before and after a change (same variables; LOCALMIND_TEST_PROGRAMS=0 keeps
+// the steps between the products on the host, LOCALMIND_TEST_TOKENS=<n> sets how many tokens are generated).
+const Scenario timePerPart{"Time per token of each part of the real model", [] {
+    const char* repository = std::getenv("LOCALMIND_TEST_MODEL");
+    if (!repository) skip("LOCALMIND_TEST_MODEL is not set");
+    given("Mistral 5 Nano on this machine and a short question", [&] {
+        then("a greedy answer is generated twice, and the second, its experts cached, is timed", [&] {
+            const char*          gpu      = std::getenv("LOCALMIND_TEST_GPU");
+            const char*          programs = std::getenv("LOCALMIND_TEST_PROGRAMS");
+            const char*          count    = std::getenv("LOCALMIND_TEST_TOKENS");
+            lm::hub::Hub         hub(lm::util::env("LOCALMIND_MODELS"));
+            lm::model::ModelInfo info;
+            expect(hub.findLocal(repository, info), "the model of the timed run is on this machine");
+            if (!info.complete) return;
+            lm::engine::LoadOptions load;
+            load.gpu            = gpu ? std::atoi(gpu) : -1;
+            load.devicePrograms = !programs || std::atoi(programs) != 0;
+            const auto engine   = lm::engine::load(info, load);
+            lm::engine::SamplingOptions options;
+            options.temperature     = 0;
+            options.maxTokens       = static_cast<std::uint32_t>(count ? std::atoi(count) : 128);
+            options.reasoningEffort = "low";
+            std::vector<std::int32_t> ids;
+            lm::engine::Stats         stats;
+            for (int run = 0; run < 2; ++run) {
+                ids.clear();
+                engine->reset();
+                stats = engine->generate({{"user", "Explain in a short paragraph why the sky is blue."}}, options, [&](const lm::engine::TokenEvent& event) {
+                    ids.push_back(event.id);
+                    return true;
+                });
+            }
+            const auto   read = static_cast<double>(stats.promptTokens - stats.reusedTokens + stats.generatedTokens);
+            const double each = 1000 / read;
+            std::printf("time per token (%.0f tokens, %s): linear attention %.2f ms, sparse attention %.2f, routed experts %.2f, shared experts and FFN %.2f, residual %.2f, head %.2f; %.2f tokens/s in generation; "
+                        "%llu experts read from VRAM, %llu computed by the CPU\nids:",
+                        read, engine->description().dump().c_str(), stats.linearAttentionSeconds * each, stats.sparseAttentionSeconds * each, stats.routedExpertSeconds * each, stats.sharedExpertSeconds * each,
+                        stats.residualSeconds * each, stats.headSeconds * each, stats.generatedTokens / stats.generationSeconds, static_cast<unsigned long long>(stats.expertHits),
+                        static_cast<unsigned long long>(stats.expertMisses));
+            for (std::size_t i = 0; i < std::min<std::size_t>(ids.size(), 12); ++i) std::printf(" %d", ids[i]);
+            std::printf("\n");
+            expect(!ids.empty(), "something was generated");
         });
     });
 }};

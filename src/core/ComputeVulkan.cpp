@@ -753,6 +753,12 @@ namespace {
                 received += n;
                 return;
             }
+            case Kind::zero: {
+                if (n == 0) return;
+                order(recording, {}, {in(at[0], n)});
+                vkCmdFillBuffer(command, work.buffer, VkDeviceSize{at[0]} * sizeof(float), VkDeviceSize{n} * sizeof(float), 0);
+                return;
+            }
             case Kind::copy: {
                 if (n == 0) return;
                 apart(in(at[1], n), {in(at[0], n)});   // Vulkan forbids overlapping regions of one buffer

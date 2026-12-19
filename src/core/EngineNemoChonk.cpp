@@ -172,6 +172,11 @@ namespace {
         std::vector<float>   aLog, dtBias;
         std::vector<float>   memory;      // S[head][value][key], FP32
         std::vector<float>   convState;   // [channel][3]: the last three raw projections, oldest first
+        // GDP on the device (NemoChonk::placeMixers): its state is in the working memory, memory then convState from stateAt, and
+        // the two vectors above stay empty.
+        bool                 onDevice = false;
+        compute::Address     stateAt  = 0;
+        compute::MatrixId    convFilters, gains, decayParameters;
         // Sparse attention (wq, wk, wv, wo shared with the fields above)
         Matrix               indexQuery, indexKey, indexHeadWeights;
         const std::uint16_t *indexKeyNormGain = nullptr, *indexKeyNormBias = nullptr, *indexQueryNormGain = nullptr, *indexQueryNormBias = nullptr;
@@ -235,6 +240,7 @@ namespace {
                 .set("device", device ? device->name() : std::string("CPU"))
                 .set("vramBytes", device ? device->allocatedBytes() : 0)
                 .set("matricesOnDevice", matricesOnDevice)
+                .set("mixersOnDevice", static_cast<std::uint64_t>(mixersOnDevice))
                 .set("matrixBytes", matrixBytesOnDevice)
                 .set("expertSlots", static_cast<std::uint64_t>(slotOwner.size()))
                 .set("expertsTotal", static_cast<std::uint64_t>(usage.size() * g.experts))
@@ -293,12 +299,25 @@ namespace {
         void linearChunk(const Matrix& m, std::size_t count, const float* x, float* y, bool round = true);
         void feedForwardChunk(const Matrix& w1, const Matrix& w2, std::size_t count, const float* in, float* out);
         void linearMix(Block& b, const float* mixed, const float* gateLogits, const float* decayLogits, const float* betaLogits, float* gated);
-        /// With `journal`: the state of the block after each token but the last is kept there, from `offset` on.
+        /// With `journal`: the state of the block after each token but the last is kept there, from `offset` on (on the device for
+        /// the blocks that are there).
         void linearAttentionChunk(Block& b, std::size_t count, const float* x, float* out, std::vector<std::vector<float>>* journal, std::size_t offset);
         void cacheAttention(Block& b, const float* key, const float* value, const float* indexed);
         void sparseAttend(Block& b, const float* x, const float* query, const float* key, const float* value, const float* indexed, float* attended);
         void sparseAttentionChunk(Block& b, std::size_t count, const float* x, float* out);
         void upload(Matrix& m, std::uint64_t& budget);
+
+        // --- Mixers on the device ------------------------------------------------------------------------------------
+        /// Gives the GDP mixers whose matrices are on the device their place in its working memory, within `budget`.
+        void        placeMixers(std::uint64_t& budget);
+        std::size_t channels(const Block& b) const { return b.wq.rows + b.wk.rows + b.wv.rows; }
+        std::size_t memorySize() const { return g.heads * g.valueDim * g.keyDim; }
+        /// Floats of the recurrent state of a GDP block: its memory, then its convolution.
+        std::size_t stateSize(const Block& b) const { return memorySize() + channels(b) * (g.convWidth - 1); }
+        /// A mixer of `count` tokens (at most devicePiece) as one program. With `keepFrom`, the state after each token t but
+        /// the last of the whole chunk is kept in journal store keepFrom + t.
+        void linearAttentionOnDevice(Block& b, std::size_t count, const float* x, float* out, std::optional<std::size_t> keepFrom, std::size_t chunk);
+        static constexpr std::size_t devicePiece = 32;   // tokens a mixer program takes at once: what the working memory holds
 
         /// Brings the state to the longest usable prefix of `prompt` and returns its length.
         std::size_t resume(const std::vector<std::int32_t>& prompt);
@@ -312,6 +331,8 @@ namespace {
         void        feedPrompt(const std::vector<std::int32_t>& prompt, std::size_t from, const SamplingOptions& options, const std::vector<float>*& next, std::size_t& done);
         void        takeSnapshot(const std::vector<std::int32_t>& prompt, std::size_t length);
         void        restoreRecurrent(const float* from);
+        /// Puts back the state kept after token `token` of the last chunk read with its journal.
+        void        restoreJournal(std::size_t token);
         void        restoreCheckpoint();
 
         /// y = bf16(W x~): the activation is quantised first when the matrix carries scales.
@@ -426,6 +447,10 @@ namespace {
         bool                                              packedTrunk = true;
         std::uint64_t                                     matrixBytesOnDevice = 0;
         std::unique_ptr<compute::Device>                  device;
+        bool                                              devicePrograms = true;
+        std::size_t                                       mixersOnDevice = 0, deviceStateSize = 0;
+        compute::Address                                  deviceScratch = 0;   // of the working memory, after the states
+        std::vector<compute::StoreId>                     journalStores;       // reserved at load: the journal of multi-token prediction
         std::unique_ptr<experts::Store>                   store;   // none: the experts are read from the mapped files
         experts::Traffic                                  storeBefore;   // what the store had read when the figures started
         std::uint32_t                                     matricesOnDevice = 0;
@@ -460,7 +485,10 @@ namespace {
         /// and the drafter's hidden state after each token.
         struct Journal {
             std::size_t                     tokens = 0;   // 0: nothing to take back
-            std::vector<std::vector<float>> recurrent;
+            std::vector<std::vector<float>> recurrent;   // of the blocks on the host
+            /// Of the blocks on the device, when the chunk is longer than the stores reserved there (journalStores).
+            std::vector<std::vector<float>> device;
+            bool                            onHost = false;
             std::vector<std::vector<float>> hidden;
         };
         Journal                                 journal;
@@ -780,6 +808,7 @@ namespace {
         quantize       = options.trainedQuantization;
         integerExperts = options.integerExperts;
         packedTrunk    = options.packedTrunk;
+        devicePrograms = options.devicePrograms;
         if (options.threads > 0) kernels::setThreads(options.threads);
         tensors = info.tensors;
         for (const auto& t : tensors) byName.emplace(t.name, &t);
@@ -900,6 +929,7 @@ namespace {
                 Block& b = drafter->block;
                 for (Matrix* m : {&drafter->input, &b.wq, &b.wk, &b.wv, &b.wo, &b.indexQuery, &b.indexKey, &b.indexHeadWeights, &b.w1, &b.w2, &b.gate, &b.down, &b.up}) upload(*m, budget);
             }
+            if (devicePrograms) placeMixers(budget);
             // What is left of the budget becomes the expert cache. Unless it holds every expert, it starts empty and
             // fills as the router asks: no waiting at load, and the cache holds what this conversation uses.
             const std::uint64_t expertBytes = g.expertHidden * g.latent + g.expertHidden * g.latent / 16;
@@ -949,9 +979,14 @@ namespace {
         journal.tokens      = 0;
         resetCounters();
         for (auto& b : blocks) {
-            if (!b.linearAttention) continue;
-            b.memory.assign(g.heads * g.valueDim * g.keyDim, 0.0F);
-            b.convState.assign((b.wq.rows + b.wk.rows + b.wv.rows) * (g.convWidth - 1), 0.0F);
+            if (!b.linearAttention || b.onDevice) continue;
+            b.memory.assign(memorySize(), 0.0F);
+            b.convState.assign(channels(b) * (g.convWidth - 1), 0.0F);
+        }
+        if (mixersOnDevice > 0) {
+            compute::Program program;
+            program.zero(0, static_cast<std::uint32_t>(deviceStateSize));
+            device->run(program);
         }
         for (Block* b : cachedBlocks()) {
             b->keys.clear();
@@ -962,12 +997,19 @@ namespace {
     }
 
     void NemoChonk::copyRecurrent(std::vector<float>& into) const {
-        into.clear();
+        std::size_t size = 0;
+        for (const auto& b : blocks)
+            if (b.linearAttention) size += stateSize(b);
+        into.resize(size);
+        compute::Program program;
+        float*           to = into.data();
         for (const auto& b : blocks) {
             if (!b.linearAttention) continue;
-            into.insert(into.end(), b.memory.begin(), b.memory.end());
-            into.insert(into.end(), b.convState.begin(), b.convState.end());
+            if (b.onDevice) program.download(b.stateAt, to, static_cast<std::uint32_t>(stateSize(b)));
+            else std::copy(b.convState.begin(), b.convState.end(), std::copy(b.memory.begin(), b.memory.end(), to));
+            to += stateSize(b);
         }
+        if (!program.empty()) device->run(program);
     }
 
     void NemoChonk::saveCheckpoint() {
@@ -977,13 +1019,32 @@ namespace {
     }
 
     void NemoChonk::restoreRecurrent(const float* from) {
+        compute::Program program;
         for (auto& b : blocks) {
             if (!b.linearAttention) continue;
-            for (auto* state : {&b.memory, &b.convState}) {
-                std::copy_n(from, state->size(), state->data());
-                from += state->size();
+            if (b.onDevice) program.upload(from, b.stateAt, static_cast<std::uint32_t>(stateSize(b)));
+            else {
+                std::copy_n(from, b.memory.size(), b.memory.data());
+                std::copy_n(from + b.memory.size(), b.convState.size(), b.convState.data());
             }
+            from += stateSize(b);
         }
+        if (!program.empty()) device->run(program);
+    }
+
+    void NemoChonk::restoreJournal(std::size_t token) {
+        const float* from = journal.recurrent[token].data();   // of the blocks on the host only
+        for (auto& b : blocks) {
+            if (!b.linearAttention || b.onDevice) continue;
+            std::copy_n(from, b.memory.size(), b.memory.data());
+            std::copy_n(from + b.memory.size(), b.convState.size(), b.convState.data());
+            from += stateSize(b);
+        }
+        if (mixersOnDevice == 0) return;
+        compute::Program program;
+        if (journal.onHost) program.upload(journal.device[token].data(), 0, static_cast<std::uint32_t>(deviceStateSize));
+        else program.restore(journalStores[token], 0, 0, static_cast<std::uint32_t>(deviceStateSize));
+        device->run(program);
     }
 
     void NemoChonk::truncateCaches(std::size_t length) {
@@ -1203,7 +1264,107 @@ namespace {
 
     /// Gated DeltaProduct: per head, a matrix memory S (value x key). Each token decays S once, writes three
     /// (key, value) pairs with the delta rule, then reads with its query.
+    void NemoChonk::placeMixers(std::uint64_t& budget) {
+        std::vector<Block*> fit;
+        std::size_t         states = 0, piece = 0;
+        for (auto& b : blocks) {
+            if (!b.linearAttention || g.keyDim > 256) continue;
+            bool there = true;
+            for (const Matrix* m : {&b.wq, &b.wk, &b.wv, &b.woGate, &b.wDecay, &b.wBeta, &b.wo}) there = there && m->onDevice.valid();
+            if (!there) continue;
+            fit.push_back(&b);
+            states += stateSize(b);
+            const std::size_t outDim = g.heads * g.valueDim;
+            // x, the projections, the two logits and the gated reads of every token; the convolution, the read and the output.
+            piece = std::max(piece, devicePiece * (g.dim + channels(b) + outDim + g.heads * (1 + g.updates) + 2 * outDim + g.dim) + channels(b) + outDim);
+        }
+        if (fit.empty()) return;
+        const std::size_t   kept  = drafter ? draftDepth : 0;   // journal stores of multi-token prediction
+        const std::uint64_t bytes = (states * (1 + kept) + piece) * sizeof(float) + std::uint64_t{fit.size()} * (channels(*fit.front()) * 8 + g.heads * (g.valueDim * 2 + 8));
+        if (bytes > budget) return;
+        try {
+            for (Block* b : fit) {
+                std::vector<std::uint16_t> filters(channels(*b) * g.convWidth);
+                std::copy_n(b->convQ, b->wq.rows * g.convWidth, filters.data());
+                std::copy_n(b->convK, b->wk.rows * g.convWidth, filters.data() + b->wq.rows * g.convWidth);
+                std::copy_n(b->convV, b->wv.rows * g.convWidth, filters.data() + (b->wq.rows + b->wk.rows) * g.convWidth);
+                std::vector<float> parameters(b->aLog);
+                parameters.insert(parameters.end(), b->dtBias.begin(), b->dtBias.end());
+                b->convFilters     = device->addData(filters.data(), filters.size() * 2);
+                b->gains           = device->addData(b->outputNorm, g.heads * g.valueDim * 2);
+                b->decayParameters = device->addData(parameters.data(), parameters.size() * 4);
+            }
+            device->reserveWorkingMemory(states + piece);
+            for (std::size_t i = 0; i < kept; ++i) journalStores.push_back(device->addStore(states));
+        }
+        catch (const std::exception&) {
+            budget = 0;   // the device is full: the mixers stay on the host, and the experts too
+            return;
+        }
+        compute::Address at = 0;
+        for (Block* b : fit) {
+            b->onDevice = true;
+            b->stateAt  = at;
+            at += static_cast<compute::Address>(stateSize(*b));
+        }
+        mixersOnDevice  = fit.size();
+        deviceStateSize = states;
+        deviceScratch   = at;
+        budget -= bytes;
+    }
+
+    void NemoChonk::linearAttentionOnDevice(Block& b, std::size_t count, const float* x, float* out, std::optional<std::size_t> keepFrom, std::size_t chunk) {
+        const auto u      = [](std::size_t v) { return static_cast<std::uint32_t>(v); };
+        const auto qDim = u(b.wq.rows), kDim = u(b.wk.rows), all = u(channels(b));
+        const auto outDim = u(g.heads * g.valueDim), logits = u(g.heads * (1 + g.updates)), dim = u(g.dim), n = u(count);
+        const compute::GdpSizes sizes{u(g.heads), u(g.keyDim), u(g.valueDim), u(g.updates)};
+        // The working memory of the piece: one row per token, then what one token at a time needs.
+        compute::Address at = deviceScratch;
+        const auto       take = [&](std::uint32_t floats) {
+            const compute::Address here = at;
+            at += floats;
+            return here;
+        };
+        const auto xAt = take(n * dim), mixedAt = take(n * all), gateAt = take(n * outDim), logitsAt = take(n * logits), gatedAt = take(n * outDim), quantAt = take(n * outDim), outAt = take(n * dim),
+                   convAt = take(all), readAt = take(outDim);
+        const compute::Address convState = b.stateAt + u(memorySize());
+
+        compute::Program program;
+        program.upload(x, xAt, n * dim);
+        for (std::uint32_t t = 0; t < n; ++t) {
+            const compute::Address input = xAt + t * dim, mixed = mixedAt + t * all, decays = logitsAt + t * logits;
+            program.matvec(b.wq.onDevice, input, mixed);
+            program.matvec(b.wk.onDevice, input, mixed + qDim);
+            program.matvec(b.wv.onDevice, input, mixed + qDim + kDim);
+            program.matvec(b.woGate.onDevice, input, gateAt + t * outDim);
+            program.matvec(b.wDecay.onDevice, input, decays);
+            program.matvec(b.wBeta.onDevice, input, decays + u(g.heads));
+        }
+        program.roundBf16(mixedAt, n * all);
+        program.roundBf16(gateAt, n * outDim);
+        program.roundBf16(logitsAt, n * logits);
+        for (std::uint32_t t = 0; t < n; ++t) {   // the recurrence, token after token
+            program.gdpConvolve(b.convFilters, mixedAt + t * all, convState, convAt, all);
+            program.gdpRecur(b.decayParameters, sizes, b.stateAt, convAt, convAt + qDim, convAt + qDim + kDim, logitsAt + t * logits, readAt);
+            program.gdpGate(b.gains, sizes, g.normEpsilon, readAt, gateAt + t * outDim, gatedAt + t * outDim);
+            if (keepFrom && *keepFrom + t + 1 < chunk) {
+                if (journal.onHost) program.download(b.stateAt, journal.device[*keepFrom + t].data() + b.stateAt, u(stateSize(b)));
+                else program.save(b.stateAt, journalStores[*keepFrom + t], b.stateAt, u(stateSize(b)));
+            }
+        }
+        compute::Address woIn = gatedAt;
+        if (b.wo.scaled && quantize) {
+            program.fakeQuantFp8(gatedAt, quantAt, n * outDim);
+            woIn = quantAt;
+        }
+        for (std::uint32_t t = 0; t < n; ++t) program.matvec(b.wo.onDevice, woIn + t * outDim, outAt + t * dim);
+        program.roundBf16(outAt, n * dim);
+        program.download(outAt, out, n * dim);
+        device->run(program);
+    }
+
     void NemoChonk::linearAttention(Block& b, const float* x, float* out) {
+        if (b.onDevice) return linearAttentionOnDevice(b, 1, x, out, std::nullopt, 1);
         const std::size_t qDim = b.wq.rows, kDim = b.wk.rows, vDim = b.wv.rows, channels = qDim + kDim + vDim, outDim = g.heads * g.valueDim;
         std::vector<float> mixed(channels), gateLogits(outDim), decayLogits(g.heads), betaLogits(g.heads * g.updates);
         // None of these matrices carries scales: plain BF16 products of the same input, rounded to BF16.
@@ -1219,6 +1380,13 @@ namespace {
     /// The same for `count` tokens at once: the projections are products of all their inputs together (the weights are read once), the
     /// recurrence goes token after token.
     void NemoChonk::linearAttentionChunk(Block& b, std::size_t count, const float* x, float* out, std::vector<std::vector<float>>* states, std::size_t offset) {
+        if (b.onDevice) {
+            // States that go to the host leave through the transfer buffer: one token at a time keeps that one small.
+            const std::size_t piece = states != nullptr && journal.onHost ? 1 : devicePiece;
+            for (std::size_t first = 0; first < count; first += piece)
+                linearAttentionOnDevice(b, std::min(piece, count - first), x + first * g.dim, out + first * g.dim, states != nullptr ? std::optional(first) : std::nullopt, count);
+            return;
+        }
         const std::size_t qDim = b.wq.rows, kDim = b.wk.rows, vDim = b.wv.rows, channels = qDim + kDim + vDim, outDim = g.heads * g.valueDim;
         std::vector<float> q(count * qDim), k(count * kDim), v(count * vDim), mixed(count * channels), gateLogits(count * outDim), decayLogits(count * g.heads), betaLogits(count * g.heads * g.updates);
         productsChunk(count, {{&b.wq, x, q.data()}, {&b.wk, x, k.data()}, {&b.wv, x, v.data()}, {&b.woGate, x, gateLogits.data()}, {&b.wDecay, x, decayLogits.data()}, {&b.wBeta, x, betaLogits.data()}});
@@ -1754,11 +1922,17 @@ namespace {
             if (token < 0 || static_cast<std::size_t>(token) >= g.vocabulary) throw std::runtime_error("token id out of range");
         journal.tokens           = 0;
         if (logitsOut != nullptr && count > 1) {
-            std::size_t size = 0;
+            std::size_t size = 0;   // of the blocks on the host: those on the device keep theirs there
             for (const auto& b : blocks)
-                if (b.linearAttention) size += b.memory.size() + b.convState.size();
+                if (b.linearAttention && !b.onDevice) size += stateSize(b);
             if (journal.recurrent.size() < count - 1) journal.recurrent.resize(count - 1);
             for (auto& state : journal.recurrent) state.resize(size);
+            // Beyond the stores the budget reserved, the states of the device go through the host rather than take more VRAM.
+            journal.onHost = mixersOnDevice > 0 && count - 1 > journalStores.size();
+            if (journal.onHost) {
+                if (journal.device.size() < count - 1) journal.device.resize(count - 1);
+                for (auto& state : journal.device) state.resize(deviceStateSize);
+            }
         }
         midToken                 = true;
         allowance.assign(count, 24);   // experts that may replace cached ones while each token is computed
@@ -1788,7 +1962,7 @@ namespace {
             if (b.linearAttention) {
                 const Timer timer(counters.linearAttentionSeconds);
                 linearAttentionChunk(b, count, inputs.data(), updates.data(), logitsOut != nullptr ? &journal.recurrent : nullptr, recurrentOffset);
-                recurrentOffset += b.memory.size() + b.convState.size();
+                if (!b.onDevice) recurrentOffset += stateSize(b);
             }
             else {
                 const Timer timer(counters.sparseAttentionSeconds);
@@ -1863,7 +2037,7 @@ namespace {
         if (kept == read) return;
         // The recurrent memories cannot step back: they are put back as they were. The attention caches only grew: cutting them
         // is enough. What the expert cache holds and how often experts were chosen are not state of the model, and stay.
-        restoreRecurrent(journal.recurrent[kept - 1].data());
+        restoreJournal(kept - 1);
         fed.resize(fed.size() - (read - kept));
         truncateCaches(fed.size());
         if (drafter) drafter->hidden = journal.hidden[kept - 1];

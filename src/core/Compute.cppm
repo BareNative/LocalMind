@@ -50,7 +50,7 @@ struct GdpSizes {
 /// (Device::reserveWorkingMemory). The pointers given to upload() and download() must stay valid until run() returns.
 class Program {
 public:
-    enum class Kind { upload, download, copy, save, restore, matvec, roundBf16, fakeQuantFp8, gdpConvolve, gdpRecur, gdpGate };
+    enum class Kind { upload, download, zero, copy, save, restore, matvec, roundBf16, fakeQuantFp8, gdpConvolve, gdpRecur, gdpGate };
     struct Step {
         Kind          kind{};
         MatrixId      matrix{};   // of a product, or the constants of a step
@@ -66,6 +66,7 @@ public:
     /// `count` floats of the host into the working memory, and back.
     void upload(const float* from, Address to, std::uint32_t count) { add({.kind = Kind::upload, .at = {to}, .count = count, .from = from}); }
     void download(Address from, float* to, std::uint32_t count) { add({.kind = Kind::download, .at = {from}, .count = count, .to = to}); }
+    void zero(Address at, std::uint32_t count) { add({.kind = Kind::zero, .at = {at}, .count = count}); }
     void copy(Address from, Address to, std::uint32_t count) { add({.kind = Kind::copy, .at = {from, to}, .count = count}); }
     void save(Address from, StoreId store, std::uint32_t offset, std::uint32_t count) { add({.kind = Kind::save, .store = store, .at = {from, offset}, .count = count}); }
     void restore(StoreId store, std::uint32_t offset, Address to, std::uint32_t count) { add({.kind = Kind::restore, .store = store, .at = {offset, to}, .count = count}); }

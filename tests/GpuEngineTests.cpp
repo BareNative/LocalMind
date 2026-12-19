@@ -1,0 +1,151 @@
+// SPDX-License-Identifier: Apache-2.0 OR CECILL-B
+// Author: Ambroise Leclerc
+// Created: 2026-12-19
+//
+// LocalMind — tests
+// Role: Scenarios of the engine whose sublayers run as programs on a GPU, against the CPU engine, on the synthetic checkpoint of TinyModel.hpp.
+// Thread: main thread | Alloc: heap
+// LLM: LOCALMIND_TEST_SOFTWARE_GPU=1 runs them on lavapipe and fails when none is found (the CI does); name a new scenario in ci.yml
+
+// Every standard header TinyModel.hpp uses comes before the first import (GCC rejects them after it).
+#include <algorithm>
+#include <bit>
+#include <cmath>
+#include <cstddef>
+#include <cstdint>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <filesystem>
+#include <fstream>
+#include <iterator>
+#include <limits>
+#include <random>
+#include <span>
+#include <stdexcept>
+#include <system_error>
+#include <string>
+#include <vector>
+
+#include <webfront/testing/bdd/Core.hpp>
+
+#include "Support.hpp"
+#include "TinyModel.hpp"
+
+import lm.compute;
+import lm.engine;
+import lm.hw;
+import lm.tokenizer;
+
+using namespace webfront::bdd;
+
+namespace {
+
+using Logits = std::vector<std::vector<float>>;
+
+/// The largest difference between two readings, relative to the largest logit of the reference; infinite when a logit is
+/// not finite or the readings have not the same length.
+double difference(const Logits& reference, const Logits& other) {
+    if (reference.size() != other.size()) return std::numeric_limits<double>::infinity();
+    double worst = 0, scale = 0;
+    for (std::size_t t = 0; t < reference.size(); ++t)
+        for (std::size_t i = 0; i < reference[t].size(); ++i) {
+            if (!std::isfinite(reference[t][i]) || !std::isfinite(other[t][i])) return std::numeric_limits<double>::infinity();
+            worst = std::max(worst, static_cast<double>(std::fabs(reference[t][i] - other[t][i])));
+            scale = std::max(scale, static_cast<double>(std::fabs(reference[t][i])));
+        }
+    return scale > 0 ? worst / scale : 1;
+}
+
+Logits feed(lm::engine::Engine& engine, std::span<const std::int32_t> ids) {
+    Logits out;
+    for (const auto id : ids) out.push_back(*engine.forward(id, true));
+    return out;
+}
+
+std::vector<std::int32_t> generate(lm::engine::Engine& engine, const std::string& question) {
+    std::vector<std::int32_t>   ids;
+    lm::engine::SamplingOptions options;
+    options.temperature = 0;
+    options.maxTokens   = 12;
+    engine.generate({{"system", "You are the assistant of a small library. Answer briefly and plainly."}, {"user", question}}, options, [&](const lm::engine::TokenEvent& event) {
+        ids.push_back(event.id);
+        return true;
+    });
+    return ids;
+}
+
+/// Runs `check` on every Vulkan adapter (software ones only on request) with the engine of the CPU as the reference.
+void onEveryAdapter(void (*check)(const lm::model::ModelInfo&, int)) {
+    const bool softwareGpu    = std::getenv("LOCALMIND_TEST_SOFTWARE_GPU") != nullptr;
+    int        tested         = 0;
+    int        softwareTested = 0;
+    if (lm::compute::available()) {
+        const tiny::Checkpoint checkpoint;
+        const auto             info = checkpoint.info();
+        for (const auto& gpu : lm::hw::enumerateVulkan()) {
+            if (gpu.kind == lm::hw::GpuKind::software && !softwareGpu) continue;
+            std::printf("GPU programs on %s\n", gpu.name.c_str());
+            check(info, gpu.vulkanIndex);
+            ++tested;
+            if (gpu.kind == lm::hw::GpuKind::software) ++softwareTested;
+        }
+    }
+    if (softwareGpu) expect(softwareTested > 0, "a software rasteriser was tested (LOCALMIND_TEST_SOFTWARE_GPU is set)");
+    else if (tested == 0) skip("no Vulkan adapter other than a software rasteriser");
+}
+
+/// Every way the engine reads tokens, the recurrent state following on the device as it does on the host.
+void everyReading(const lm::model::ModelInfo& info, int gpu) {
+    lm::engine::LoadOptions options;
+    const auto              cpu = lm::engine::load(info, options);
+    options.gpu                 = gpu;
+    const auto device           = lm::engine::load(info, options);
+    expect(device->description()["mixersOnDevice"].asNumber() == 2, "both GDP mixers of the checkpoint run on the adapter");
+    options.devicePrograms = false;
+    expect(lm::engine::load(info, options)->description()["mixersOnDevice"].asNumber() == 0, "and on the host on request");
+
+    // Longer than the piece a program takes, so that a chunk is split.
+    const auto ids = cpu->tokenizer().encode("A library opens at nine and closes at five; a book is lent for three weeks and renewed once.");
+    expect(ids.size() > 48, "the sequence is longer than one program");
+    const Logits reference = feed(*cpu, ids);
+    const Logits one       = feed(*device, ids);
+    const double alone     = difference(reference, one);
+
+    device->reset();
+    const double together = difference(reference, device->forwardMany(ids));
+    // Taking tokens back puts the state on the device as it was after the last one kept: the next logits say so.
+    const std::size_t kept = 40;
+    device->rollBack(kept);
+    const Logits after = feed(*device, std::span(ids).subspan(kept));
+    const double back  = difference(Logits(reference.begin() + kept, reference.end()), after);
+
+    std::printf("GPU mixers: logits differ from the CPU's by %.2e (token by token), %.2e (together), %.2e (after taking back)\n", alone, together, back);
+    expect(alone < 1e-3, "token by token, the logits are those of the CPU engine");
+    expect(together < 1e-3, "read together too");
+    expect(back < 1e-3, "and after taking tokens back");
+
+    // Generations: a prompt read in chunks, a second conversation that starts from the kept prefix, the first one again.
+    cpu->reset();
+    device->reset();
+    device->setPromptChunk(7);
+    bool same = true;
+    for (const char* question : {"When is the library open?", "How long may I keep a book?", "How long may I keep a book?", "When is the library open?"})
+        same = generate(*cpu, question) == generate(*device, question) && same;
+    expect(same, "conversations that reuse the state, saved and restored, generate what the CPU generates");
+
+    // The drafter has tokens read together and taken back at every step of a generation.
+    options.devicePrograms = true;
+    options.drafter        = true;
+    const auto drafting    = lm::engine::load(info, options);
+    cpu->reset();
+    expect(generate(*drafting, "When is the library open?") == generate(*cpu, "When is the library open?"), "with multi-token prediction, the same generation");
+}
+
+const Scenario mixersOnGpu{"The mixers on the GPU read tokens as the CPU engine does", [] {
+    given("every Vulkan adapter and a NemoChonk checkpoint of random weights", [&] {
+        then("with the recurrent state on the adapter, every reading gives the logits of the CPU engine", [&] { onEveryAdapter(everyReading); });
+    });
+}};
+
+}   // namespace
