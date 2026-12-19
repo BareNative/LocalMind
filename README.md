@@ -1,1 +1,201 @@
+<div align="center">
+
 # LocalMind
+
+**Run large language models on everyday hardware.**
+
+[![CI](https://github.com/BareNative/LocalMind/actions/workflows/ci.yml/badge.svg)](https://github.com/BareNative/LocalMind/actions/workflows/ci.yml)
+[![Release](https://img.shields.io/github/v/release/BareNative/LocalMind)](https://github.com/BareNative/LocalMind/releases)
+[![Licence](https://img.shields.io/badge/licence-Apache--2.0%20OR%20CeCILL--B-blue)](LICENSE)
+
+**English** · [Français](docs/README.fr.md) · [Deutsch](docs/README.de.md) · [Español](docs/README.es.md)
+
+</div>
+
+LocalMind runs a model on a 16 to 32 GB graphics card, the machine's RAM and its SSD. It measures what the machine can
+really do (memory, PCIe and SSD throughput), spreads the model weights across VRAM, RAM and SSD from those measurements,
+and shows all of it in a live interface.
+
+The primary target is **Mistral 5 Nano** (`mistralai/NemoChonk-Nano-95B-A7B-Preview`: 95 billion parameters, of which
+6.7 billion are active for each token, 59 GiB). It is a mixture of experts in which each token reads only 280 of the
+14,336 experts, which is what makes three storage tiers practical.
+
+Written in C++23 (modules), with [WebFront](https://github.com/ambroise-leclerc/WebFront) for the interface and
+[cppmcache](https://github.com/ambroise-leclerc/cppmcache) as compiler cache.
+
+## A tour
+
+The interface is currently in French.
+
+**The machine**: components, buses and measured throughput, updated live.
+
+![Machine view: SSD, processor, memory and GPU linked by their buses, with measured throughput](docs/images/machine.png)
+
+**The placement**: what a model is made of, and where each part of it would go.
+
+![Model sheet: weight breakdown and placement across VRAM, RAM and SSD](docs/images/models.png)
+
+**The conversation**: the answer, the time spent in each part of the model and the expert cache.
+
+![Conversation with Mistral 5 Nano beside the engine figures](docs/images/chat.png)
+
+**Live tracking**: reasoning, engine timeline and tool calls, for requests from the interface or the API.
+
+![Panels following a request: reasoning, engine and tools](docs/images/live.png)
+
+## Status
+
+| Part | Status |
+| --- | --- |
+| Hardware inventory, telemetry, throughput probes (RAM, PCIe, SSD) | works on Linux; Windows and macOS build and pass the tests in CI, but have not been tried on real hardware |
+| Hugging Face: search, reading a repository without downloading it, resumable downloads | works |
+| VRAM / RAM / SSD placement planner | works; speeds are estimated from the throughput figures |
+| Tekken tokeniser (v15) and conversation format | works; compared token by token with `mistral-common` |
+| Mistral 5 Nano engine on the CPU (reference) | works: text, reasoning, FP8 emulation of the training |
+| OpenAI-compatible HTTP API (streaming, separate reasoning, function calling) | works locally; tested with OpenAI's Python client |
+| Vulkan GPU engine: trunk and head in VRAM, expert cache filled on demand, missing experts computed by the CPU | works on Radeon (RADV); not yet tried on NVIDIA, Intel or Apple |
+| Multi-token prediction (MTP): three drafted tokens judged by the trunk | works; faster on the CPU, slower on the GPU, where it is therefore not loaded ([ADR 0010](docs/adr/0010-charger-le-drafter-la-ou-il-accelere.md)) |
+| Explicit SSD tier (direct reads), persistent usage profile, image input | to do |
+| Older (dense) Mistral models | detected and planned, not yet run |
+
+## Performance
+
+Measured on the development machine (Ryzen 9 3900X, 96 GiB of DDR4, Radeon AI PRO R9700 32 GB, Linux, RADV), Mistral 5
+Nano, greedy generation of 400 tokens:
+
+| Configuration | tokens/s |
+| --- | --- |
+| CPU only (12 cores) | 3.8 |
+| Trunk and head on the GPU, routed experts on the CPU | 10.8 |
+| Trunk, head and a cache of 6,680 experts (47% of the model) on the GPU | 14.0 |
+
+With 47% of the experts cached, the GPU serves 91% of the expert reads.
+
+With multi-token prediction (same machine, greedy generation of 120 tokens, three prompts):
+
+| Compute | without MTP (tokens/s) | with MTP (tokens/s) |
+| --- | --- | --- |
+| CPU only | 3.0 to 3.2 | 3.3 to 3.8 (+5 to +26%) |
+| GPU | 9.1 to 9.8 | 5.1 to 6.4 (−35 to −43%) |
+
+`--mtp on|off` overrides the choice otherwise made by the placement plan.
+
+## Getting started
+
+### Download
+
+The [releases page](https://github.com/BareNative/LocalMind/releases) has test binaries for Linux, macOS and Windows.
+The model itself is not included: LocalMind downloads it from Hugging Face.
+
+- **Linux**: built on Ubuntu 26.04, so it needs a glibc at least as recent, the Vulkan loader (`libvulkan1`) and, for the
+  native window, WebKitGTK 6.0.
+- **macOS**: the LLVM libraries, the Vulkan loader and MoltenVK are in the archive. The binaries are not notarised; after
+  unpacking, run `xattr -dr com.apple.quarantine .` in that folder.
+- **Windows**: the Vulkan driver is the graphics card's own.
+
+### Build from source
+
+You need CMake ≥ 3.31, Ninja and a C++23 compiler with modules (GCC 16, Clang 20+, MSVC 19.40+). The Vulkan SDK is
+optional (probes and GPU engine). `curl` must be in the PATH (downloads). The native window uses WebKitGTK 6.0 on Linux,
+WebView2 on Windows and WKWebView on macOS.
+
+```sh
+cmake -S . -B build -G Ninja
+cmake --build build
+ctest --test-dir build
+```
+
+WebFront is taken from `../WebFront` if it exists, and downloaded otherwise. cppmcache is used as compiler launcher if it
+is found (`-DLOCALMIND_CPPMCACHE=<path>` to point to it, `OFF` to do without).
+
+### Run
+
+```sh
+build/localmind                      # interface in a native window
+build/localmind --headless           # server only: open http://127.0.0.1:9002/ in a browser
+build/localmind --probe              # hardware inventory as JSON
+build/localmind --bench              # throughput probes
+build/localmind --inspect mistralai/NemoChonk-Nano-95B-A7B-Preview    # content and placement of a repository
+build/localmind --run mistralai/NemoChonk-Nano-95B-A7B-Preview --prompt "Hello" --effort low
+```
+
+In headless mode the interface listens on the local machine only. For remote access, use an SSH tunnel or pass
+`--address 0.0.0.0 --allow-origin http://host:9002` (the interface has no authentication; the API does require a token,
+see below).
+
+Models are looked up in the Hugging Face cache (`~/.cache/huggingface/hub`) and in LocalMind's folder (`--models <dir>`
+or `LOCALMIND_MODELS`). An `HF_TOKEN` is passed on for gated repositories.
+
+## OpenAI-compatible API
+
+The model loaded in the interface is served on the same port, under `/v1`:
+
+```sh
+build/localmind --headless          # then load a model in the interface
+```
+```python
+from openai import OpenAI
+client = OpenAI(base_url="http://127.0.0.1:9002/v1", api_key="unused")
+for chunk in client.chat.completions.create(model="mistralai/NemoChonk-Nano-95B-A7B-Preview", stream=True,
+                                            messages=[{"role": "user", "content": "Hello"}], reasoning_effort="low"):
+    delta = chunk.choices[0].delta
+    print(getattr(delta, "reasoning_content", None) or delta.content or "", end="")
+```
+
+<details>
+<summary><b>API details</b>: endpoints, settings, function calling, security</summary>
+
+- `GET /v1/models`: the loaded model. `POST /v1/chat/completions`: whole answer or stream (`stream`, `stream_options.include_usage`).
+- The model's reasoning (`[THINK]`) is returned separately, in `reasoning_content` (message or delta), never in `content`.
+- Settings: `reasoning_effort` (`minimal` and `low` mean `low`, `medium` and `high` mean `high`, `xhigh` and `max` mean
+  `max`; absent: the model's default), `temperature`, `top_p`, `min_p` (not part of OpenAI's API:
+  `extra_body={"min_p": 0.01}` with the Python client), `seed`, `max_tokens` or `max_completion_tokens` (4,096 by default).
+- `model` is the name of the loaded model (that of `/v1/models`, or its last part); any other name gets a 404 rather than
+  an answer from the wrong model.
+- A client that leaves (or whose request times out) stops the generation, even while the prompt is being read: the server
+  sends an SSE comment (`: keep-alive`) or a space every 5 s of silence in order to notice.
+- Function calling in Mistral's format: `tools` is written into the prompt (`[AVAILABLE_TOOLS]`), the model's calls
+  (`[TOOL_CALLS]name[ARGS]{arguments}`) come back in `tool_calls` (when streaming: the name once, then the arguments in
+  pieces; `finish_reason` is `tool_calls`), and results are sent back in `tool` messages (`[TOOL_RESULTS]`). The model
+  alone decides whether to call a function: `tool_choice` is `auto` or `none` (no function offered), never a forced
+  function; `strict: true` is refused (400), as the arguments are not constrained to the schema. The prompt format is
+  compared token by token with `mistral-common`.
+- A single choice (`n = 1`), text only. One generation at a time: further requests wait their turn.
+- On the local machine (the default), the API is open to its clients but not to web pages of other sites (`Origin` header)
+  nor to names pointing here (`Host` header). With `--address 0.0.0.0` (or any address other than the local machine) an
+  access token is required: `--api-token <token>` or `LOCALMIND_API_TOKEN`, otherwise LocalMind makes one up and prints it
+  at start-up. The client gives it as the API key (`Authorization: Bearer <token>`); a missing or wrong token gets a 401.
+  `--api-token` can also protect the API on the local machine. The token protects `/v1` only: the interface stays
+  unauthenticated (see above), and the API has neither TLS nor CORS (use an SSH tunnel or a TLS proxy to leave a trusted
+  network).
+- `--mock-model <tekken.json>` serves a scripted model (the real tokeniser, canned answers) to try a client or run CI
+  without the 59 GiB: `tools/check_openai_client.py` holds conversations with it through OpenAI's Python client.
+
+</details>
+
+## Testing
+
+The tests are scenarios of WebFront's BDD framework; CTest counts one per scenario and skips those the machine cannot run.
+`build/localmind_tests --list` lists them, `--exact "<title>"` runs one. Extra checks are enabled by environment variables:
+
+- `LOCALMIND_TEST_TEKKEN=<tekken.json>`: the tokeniser is compared token by token with the ids of `mistral-common` (CI does this);
+- `LOCALMIND_TEST_SOFTWARE_GPU=1`: the Vulkan products are also compared with the CPU ones on a software rasteriser
+  (lavapipe, with `VK_DRIVER_FILES=/usr/share/vulkan/icd.d/lvp_icd.json`), which is what CI does on Linux;
+- `LOCALMIND_TEST_MODEL=<owner/name>`: a long run with the real model (2,600 tokens by default, past `dsa.topk`, where the
+  sparse attention indexer comes into play). `LOCALMIND_TEST_GPU=<Vulkan index>` (otherwise the CPU) and
+  `LOCALMIND_TEST_CONTEXT=<tokens>` tune it; it checks the indexer selection, the FP8 cache and the answer.
+
+## Documentation
+
+The documentation below is written in French.
+
+- [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md): code layout, placement, engine, roadmap.
+- [docs/adr/](docs/adr): architecture decisions and their reasons.
+- [docs/spec/](docs/spec): model specifications drawn from Mistral's reference implementation (GDP linear attention,
+  sparse attention, MXFP8, MTP).
+- [AGENTS.md](AGENTS.md): how to contribute.
+
+## Licence
+
+Apache License 2.0 or CeCILL-B, at your option (`SPDX-License-Identifier: Apache-2.0 OR CECILL-B`), like WebFront: see
+[LICENSE](LICENSE) and [ADR 0005](docs/adr/0005-licence.md). Model weights carry their authors' licence.

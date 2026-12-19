@@ -1,0 +1,118 @@
+// SPDX-License-Identifier: Apache-2.0 OR CECILL-B
+// Author: Ambroise Leclerc
+// Created: 2026-12-18
+//
+// LocalMind — core
+// Role: What a model repository contains: files, tensors, architecture, and the classes its weights split into for placement.
+// Thread: any (values and pure functions) | Alloc: heap
+// LLM: Implemented by ModelFiles.cpp
+
+module;
+#include <cstdint>
+#include <string>
+#include <vector>
+export module lm.model;
+import lm.json;
+
+export namespace lm::model {
+
+struct File {
+    std::string   name;
+    std::uint64_t size = 0;
+};
+
+enum class DType { bf16, f16, f32, f64, u8, i8, i16, i32, i64, boolean, f8e4m3, unknown };
+
+struct Tensor {
+    std::string                name;
+    DType                      dtype = DType::unknown;
+    std::vector<std::uint64_t> shape;
+    std::uint32_t              shard  = 0;   // index in ModelInfo::shards
+    std::uint64_t              offset = 0;   // absolute offset in the shard file
+    std::uint64_t              size   = 0;   // bytes
+};
+
+/// How often, and by what, a tensor is read during generation.
+enum class WeightClass {
+    trunk,       // read for every token: mixers, shared experts, routers, norms
+    head,        // output projection: read for every token
+    embedding,   // one row per token: can stay on a slow tier
+    expert,      // one routed expert: read only when the router selects it
+    vision,      // image tower: read only when the prompt carries an image
+    drafterTrunk,
+    drafterExpert,
+    layer,       // dense models: one transformer layer, the unit of placement
+};
+
+enum class Family {
+    nemochonk,      // Mistral 5 Nano / Flash: hybrid GDP + sparse attention, latent MXFP4 MoE, wide residual, MTP
+    mistralDense,   // Mistral 7B, Nemo, Small 3.x, Ministral: dense decoder, Mistral or Hugging Face layout
+    gguf,           // a GGUF file of any architecture
+    unknown,
+};
+
+struct Architecture {
+    Family        family = Family::unknown;
+    std::string   familyName;
+    std::string   description;
+    std::uint32_t dim = 0, layers = 0, vocabulary = 0;
+    std::uint64_t contextLength = 0;
+    // Mixture of experts (0 when dense)
+    std::uint32_t moeLayers = 0, expertsPerLayer = 0, expertsPerToken = 0, sharedExperts = 0;
+    bool          multimodal = false;
+    bool          drafter    = false;        // multi-token prediction head in the checkpoint
+    std::uint32_t drafterDepth = 0;
+    std::string   weightFormat;              // "MXFP4 experts + BF16 trunk", "BF16", "GGUF Q4_K_M", ...
+    bool          engineSupported = false;   // the LocalMind engine runs this family
+    std::string   supportNote;
+};
+
+struct WeightSummary {
+    std::uint64_t totalBytes = 0;
+    std::uint64_t trunkBytes = 0;          // as stored
+    std::uint64_t trunkCompactBytes = 0;   // trunk with its fake-quantised BF16 matrices packed as FP8 (1 byte / weight)
+    std::uint64_t headBytes = 0, embeddingBytes = 0, visionBytes = 0;
+    std::uint64_t drafterTrunkBytes = 0, drafterExpertBytes = 0;
+    std::uint64_t expertBytes = 0;         // all routed experts
+    std::uint64_t bytesPerExpert = 0;
+    std::uint32_t expertCount = 0;
+    std::vector<std::uint64_t> layerBytes; // dense models
+    std::uint64_t parameterCount = 0;
+};
+
+struct ModelInfo {
+    std::string              repository;    // "mistralai/NemoChonk-Nano-95B-A7B-Preview"
+    std::string              directory;     // local directory, empty when not downloaded
+    std::vector<File>        files;
+    std::vector<std::string> shards;        // weight files, in tensor shard order
+    std::vector<Tensor>      tensors;       // empty when only the file list is known
+    Json                     parameters;    // params.json or config.json
+    Architecture             architecture;
+    WeightSummary            weights;
+    std::uint64_t            downloadBytes = 0;   // files LocalMind needs
+    bool                     complete      = false;   // every needed file is present locally with its full size
+};
+
+/// Parses the header of a safetensors file (the first `8 + n` bytes are enough) and appends its tensors.
+/// Returns the number of bytes of the header (8 + n), or 0 when `data` is too short to hold it: call again with more.
+std::uint64_t parseSafetensorsHeader(const std::string& data, std::uint32_t shard, std::vector<Tensor>& tensors);
+
+/// Architecture from params.json (Mistral layout) or config.json (Hugging Face layout) and the file list.
+Architecture detectArchitecture(const Json& parameters, const std::vector<File>& files);
+
+WeightClass   classify(const Tensor& tensor, Family family);
+WeightSummary summarize(const std::vector<Tensor>& tensors, const Architecture& architecture);
+/// Summary from the configuration alone, when the tensors are not known yet (nothing downloaded, no network).
+WeightSummary estimate(const Architecture& architecture, const Json& parameters, const std::vector<File>& files);
+
+/// Files of a repository LocalMind needs to run it (weights, configuration, tokenizer), out of the file list.
+std::vector<File> neededFiles(const std::vector<File>& files);
+
+/// Reads a model directory: file list, configuration, and the tensor table of every safetensors shard.
+ModelInfo inspectDirectory(const std::string& directory, const std::string& repository = {});
+
+Json toJson(const ModelInfo& info);
+const char* dtypeName(DType dtype);
+std::uint32_t dtypeBytes(DType dtype);
+
+}   // namespace lm::model

@@ -1,0 +1,76 @@
+# AGENTS.md
+
+Ce fichier dit à un contributeur, humain ou outil d'assistance, comment travailler sur LocalMind. Le projet est présenté dans
+[README.md](README.md) ; l'organisation du code est dans [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) ; les raisons des choix
+sont dans [docs/adr](docs/adr) ; les spécifications du modèle sont dans [docs/spec](docs/spec).
+
+## Construire et tester
+
+```sh
+cmake -S . -B build -G Ninja
+cmake --build build
+ctest --test-dir build --output-on-failure
+```
+
+- Il faut CMake ≥ 3.31, Ninja et un compilateur qui analyse les modules C++23 : GCC 16, Clang 20+ (celui de Homebrew sous
+  macOS) ou MSVC 19.40+. Le SDK Vulkan est facultatif (`-DLOCALMIND_VULKAN=OFF` pour s'en passer).
+- `-DLOCALMIND_NATIVE=OFF` retire `-march=native` : c'est ce que fait la CI, pour que les binaires ne dépendent pas du processeur du poste qui les a construits.
+- WebFront est pris dans `../WebFront` s'il existe, sinon téléchargé. cppmcache sert de cache de compilation s'il est trouvé.
+- Deux contrôles s'ajoutent quand leur variable d'environnement est donnée : `LOCALMIND_TEST_TEKKEN=<tekken.json>` (le tokenizer
+  contre `mistral-common`) et `LOCALMIND_TEST_MODEL=<owner/name>` (une course longue avec le vrai modèle, qui pèse 59 Gio : à ne
+  lancer que sur une machine qui l'a). Les scénarios qui en ont besoin sont sautés sans elles.
+- Le moteur de Mistral 5 se teste sans le vrai modèle : `tests/TinyModel.hpp` écrit un checkpoint NemoChonk de quelques centaines
+  de Kio aux poids aléatoires. Ses scénarios comparent les chemins du moteur entre eux, jamais une réponse à un texte attendu.
+- Aucun test ne doit exiger un GPU : sans périphérique Vulkan, ce qui en dépend est ignoré. `LOCALMIND_TEST_SOFTWARE_GPU=1` les fait
+  tourner sur lavapipe (`VK_DRIVER_FILES=/usr/share/vulkan/icd.d/lvp_icd.json`, paquet `mesa-vulkan-drivers`) et échoue s'il n'en trouve pas ; la CI le fait sous Linux.
+
+## Organisation
+
+- `src/core/` : le cœur, en modules nommés C++23 (`lm.json`, `lm.engine`, …). Les en-têtes tiers et standard ne se trouvent que dans les fragments de module globaux.
+- `src/app/Api.hpp` et `Api.cpp` : la façade, seule unité qui importe les modules et que du code à en-têtes peut appeler. `Main.cpp` (WebFront) ne voit qu'elle ; tout y circule en JSON. Voir l'ADR 0002.
+- `ui/` : l'interface (HTML, CSS, JavaScript sans dépendance), embarquée dans l'exécutable.
+- `tests/` : les tests, des scénarios du framework BDD de WebFront (`webfront::bdd`, ADR 0006), rangés par sujet ; `tests/data/` : les données de référence (ids de `mistral-common`).
+- `tools/` : scripts de génération et de contrôle (Python).
+- `.github/workflows/` : la CI.
+
+## Écrire un test
+
+Un test est un `Scenario` de `webfront::bdd`, dans le fichier de son sujet (`tests/*Tests.cpp`, enregistré dans `CMakeLists.txt`) :
+un titre qui dit le comportement, un `given` qui pose la situation, un `then` qui dit ce qu'on en attend, et `expect(condition, "ce
+qui est vérifié")` pour chaque contrôle. Le corps du scénario est un lambda sans capture. Un scénario qui a besoin de ce que la
+machine n'a pas (un fichier, le vrai modèle, un GPU matériel) se saute avec `skip("raison")`. Un scénario se lance seul :
+`build/localmind_tests --exact "<titre>"` (`--list` les liste). La documentation du framework est `docs/BDD.md` dans WebFront.
+
+## Règles du code
+
+- Chaque fichier source s'ouvre par l'en-tête de l'ADR 0007 : licence SPDX, `Author`, `Created` (date du jour pour un nouveau fichier), zone, `Role`, `Thread | Alloc` et `LLM`. Gardez ces lignes vraies quand vous modifiez un fichier ; la ligne `LLM` dit ce qu'il ne faut pas casser.
+- Le chemin le plus simple du moteur (le processeur, un jeton à la fois) reste la **référence** : un chemin plus rapide se
+  compare à lui, bit pour bit quand l'arithmétique est la même (ADR 0004). Ne le supprimez pas.
+- Un changement qui touche l'arithmétique d'un noyau, le format du prompt ou le tokenizer se vérifie contre la référence, pas à l'œil.
+- Pas d'extensions de compilateur (`CMAKE_CXX_EXTENSIONS OFF`), pas d'en-tête propre au projet : tout est module.
+- Le code doit se compiler avec GCC, Clang et MSVC : ne présumez pas d'un système (chemins, E/S directes, endianness).
+- Les commentaires disent le pourquoi, pas le quoi. Le code et ses commentaires sont en anglais ; la documentation (`docs/`, ADR) est en français. Le `README.md` est en anglais britannique, traduit dans `docs/README.{fr,de,es}.md` : un changement de l'un se reporte dans les autres (ADR 0011).
+
+## Licence
+
+Apache 2.0 ou CeCILL-B, au choix (`LICENSE`, ADR 0005). Une contribution est reçue sous ces licences ; une dépendance doit leur être compatible.
+
+## Décisions d'architecture
+
+Une décision qui se demande « pourquoi pas autrement ? » (outil, format, découpage en modules, compromis vitesse/exactitude,
+règle de méthode) a son ADR en **français** dans `docs/adr`, sur le modèle de `0000-modele.md`. Ne réécrivez pas une ADR
+acceptée : écrivez-en une qui la remplace. Voir [docs/adr/README.md](docs/adr/README.md).
+
+## Git, pull requests, CI
+
+- On travaille sur des branches et on propose les changements en pull request vers `develop` ; `main` ne reçoit que des fusions de `develop`.
+- Un changement important se découpe en pull requests **empilées** (`gh stack`) : chacune se lit et se teste seule, et chacune est construite par la CI.
+- Les messages de commit sont en anglais, à l'impératif, une ligne courte qui dit ce que le changement fait, puis un paragraphe qui dit pourquoi. Les pull requests et les tickets sont en anglais aussi.
+- **Aucune attribution à un outil d'IA** nulle part : ni dans les commits (`Co-Authored-By`), ni dans les titres et descriptions de pull requests, ni dans les commentaires. Le contrôle « No AI Attribution » de la CI le refuse.
+- Une pull request n'est fusionnée que quand toutes les vérifications de la CI sont vertes : construction et tests sur Linux (GCC 16), Windows (MSVC) et macOS (Clang), client OpenAI contre l'API, absence d'attribution.
+- Ne poussez jamais directement sur `develop` ou `main`, et ne réécrivez pas l'historique d'une branche déjà fusionnée.
+
+## Ne pas faire
+
+- Ne pas télécharger ni supprimer de modèles sur la machine sans que la tâche le demande : ils pèsent des dizaines de gigaoctets.
+- Ne pas ajouter de dépendance sans en discuter dans un ticket : le projet n'en a presque aucune, et c'est voulu.

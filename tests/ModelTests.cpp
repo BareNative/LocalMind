@@ -1,0 +1,285 @@
+// SPDX-License-Identifier: Apache-2.0 OR CECILL-B
+// Author: Ambroise Leclerc
+// Created: 2026-12-18
+//
+// LocalMind — tests
+// Role: Scenarios that need the real model: a long context beyond dsa.topk, the prompt in chunks, and what the drafter proposes.
+// Thread: main thread | Alloc: heap
+// LLM: Skipped without LOCALMIND_TEST_MODEL; the model weighs 59 GB, run it only on a machine that has it
+
+#include <algorithm>
+#include <cmath>
+#include <cstdint>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <random>
+#include <string>
+#include <vector>
+
+#include <webfront/testing/bdd/Core.hpp>
+
+#include "Support.hpp"
+
+import lm.compute;
+import lm.engine;
+import lm.hub;
+import lm.hw;
+import lm.json;
+import lm.kernels;
+import lm.model;
+import lm.openai;
+import lm.plan;
+import lm.tokenizer;
+import lm.util;
+
+using namespace webfront::bdd;
+using lm::Json;
+
+namespace {
+// A long-context run with the real model (LOCALMIND_TEST_MODEL=<owner/name>; LOCALMIND_TEST_GPU=<Vulkan index>, default the CPU;
+// LOCALMIND_TEST_CONTEXT=<tokens>, default 2600): the indexer path of the sparse attention layers, which a context of at most
+// dsa.topk (2,048) tokens never takes. A fact is hidden near the end of a long text; the model must find it again.
+const Scenario longContext{"Long context and prompt chunks with the real model", [] {
+    const char* repository = std::getenv("LOCALMIND_TEST_MODEL");
+    if (!repository) skip("LOCALMIND_TEST_MODEL is not set");
+    given("Mistral 5 Nano on this machine and a long text with a fact hidden near its end", [&] {
+        then("the indexer ran, the fact is found again, and a prompt read in chunks gives what token by token gives", [&] {
+            const char*      gpu     = std::getenv("LOCALMIND_TEST_GPU");
+            const char*      context = std::getenv("LOCALMIND_TEST_CONTEXT");
+            const auto       target  = static_cast<std::size_t>(context ? std::atoi(context) : 2600);
+            lm::hub::Hub     hub(lm::util::env("LOCALMIND_MODELS"));
+            lm::model::ModelInfo info;
+            expect(hub.findLocal(repository, info), "the model of the long-context run is on this machine");
+            if (info.complete) {
+                lm::engine::LoadOptions load;
+                load.gpu          = gpu ? std::atoi(gpu) : -1;
+                const auto engine = lm::engine::load(info, load);
+                std::string text;
+                for (int paragraph = 1; engine->tokenizer().encode(text).size() < target; ++paragraph) {
+                    text += "Report " + std::to_string(paragraph) + ": the market of town " + std::to_string(paragraph * 7 % 101) + " opened at " + std::to_string(6 + paragraph % 4) +
+                            " o'clock and sold " + std::to_string(100 + paragraph * 13 % 89) + " baskets of apples.\n";
+                    if (engine->tokenizer().encode(text).size() + 200 >= target && text.find("vault") == std::string::npos) text += "Note: the access code of the vault is TULIP-4917.\n";
+                }
+                text += "\nWhat is the access code of the vault? Answer with the code only.";
+                lm::engine::SamplingOptions sampling;
+                sampling.temperature     = 0;
+                sampling.maxTokens       = 400;
+                sampling.reasoningEffort = "low";
+                std::string answer;
+                const auto  stats = engine->generate({{"user", text}}, sampling, [&](const lm::engine::TokenEvent& event) {
+                    if (!event.reasoning) answer += event.text;
+                    return true;
+                });
+                std::printf("long context: %u prompt tokens, %u generated, answer: %s\n  attention cache %.1f MiB (%.0f bytes per token), %llu indexer selections, %llu faults\n", stats.promptTokens,
+                            stats.generatedTokens, answer.c_str(), static_cast<double>(stats.attentionCacheBytes) / (1 << 20),
+                            static_cast<double>(stats.attentionCacheBytes) / static_cast<double>(engine->position()), static_cast<unsigned long long>(stats.indexerRuns),
+                            static_cast<unsigned long long>(stats.selectionFaults));
+                expect(stats.promptTokens > 2048, "the prompt is longer than dsa.topk");
+                expect(stats.indexerRuns > 0, "the indexer ran");
+                expect(stats.selectionFaults == 0, "every indexer selection is topK distinct cached positions");
+                // 8 sparse layers x (keys + values: 2 x 258 bytes, indexer key: 129 bytes) per token, against 20 kB as 32-bit floats.
+                expect(stats.attentionCacheBytes > 0 && stats.attentionCacheBytes < 6000 * engine->position(), "the attention cache is stored in FP8");
+                expect(answer.find("4917") != std::string::npos, "the answer found the fact again");
+                expect(stats.generatedTokens > 0 && answer.size() < 400, "the generation stayed on topic");
+
+                // Prompts in chunks, and the prefix kept between conversations (#9). The same greedy generation is made with the prompt read
+                // token by token (the reference), in chunks, and after another conversation with the same system prompt.
+                const std::string system = "You are a careful assistant for a small library. Answer briefly and plainly. The opening hours are nine to five on weekdays "
+                                           "and ten to two on Saturdays; the library is closed on Sundays and on public holidays. Borrowed books are due after three weeks.";
+                const auto        ask    = [&](std::size_t chunk, const std::string& question) {
+                    engine->setPromptChunk(chunk);
+                    lm::engine::SamplingOptions options;
+                    options.temperature     = 0;
+                    options.maxTokens       = 6;
+                    options.reasoningEffort = "low";
+                    std::vector<std::int32_t> ids;
+                    const auto                result = engine->generate({{"system", system}, {"user", question}}, options, [&](const lm::engine::TokenEvent& event) {
+                        ids.push_back(event.id);
+                        return true;
+                    });
+                    return std::make_pair(result, ids);
+                };
+                engine->reset();
+                const auto reference = ask(1, "When is the library open on Saturday?");
+                engine->reset();
+                const char* chunkEnv = std::getenv("LOCALMIND_TEST_CHUNK");   // default 32; a larger one exercises the split of device submissions
+                const std::size_t chunkSize = chunkEnv ? static_cast<std::size_t>(std::atoi(chunkEnv)) : 32;
+                const auto chunked = ask(chunkSize, "When is the library open on Saturday?");
+                expect(chunked.second == reference.second && !reference.second.empty(), "a prompt read in chunks gives the generation of the prompt read token by token");
+                expect(chunked.first.expertReads == reference.first.expertReads && chunked.first.promptTokens == reference.first.promptTokens, "the chunks read the same tokens and route the same experts");
+                std::printf("prompt of %u tokens: %.1f s token by token, %.1f s in chunks of %zu (%.2fx); %llu expert reads\n", reference.first.promptTokens, reference.first.promptSeconds,
+                            chunked.first.promptSeconds, chunkSize, reference.first.promptSeconds / std::max(chunked.first.promptSeconds, 1e-9), static_cast<unsigned long long>(chunked.first.expertReads));
+                {
+                    std::string ids;
+                    for (const auto id : reference.second) ids += std::to_string(id) + " ";
+                    std::printf("  greedy ids: %s\n", ids.c_str());
+                }
+                for (const auto* r : {&reference, &chunked})
+                    std::printf("  %s: linear attention %.1f s, sparse attention %.1f s, routed experts %.1f s, shared experts %.1f s, head %.1f s, residual %.1f s\n", r == &reference ? "one by one" : "in chunks",
+                                r->first.linearAttentionSeconds, r->first.sparseAttentionSeconds, r->first.routedExpertSeconds, r->first.sharedExpertSeconds, r->first.headSeconds, r->first.residualSeconds);
+                const auto another = ask(32, "How long can I keep a book?");   // the live state follows the other conversation: the kept prefix is used
+                expect(another.first.reusedTokens > 16, "another conversation with the same system prompt starts from the kept prefix");
+                engine->reset();
+                const auto again = ask(1, "How long can I keep a book?");
+                expect(another.second == again.second, "starting from the kept prefix gives the generation of a full reading");
+                std::printf("kept system prompt: %u of %u tokens not read again\n", another.first.reusedTokens, another.first.promptTokens);
+            }
+        });
+    });
+}};
+
+// The drafter of multi-token prediction on the real model (same variables; LOCALMIND_TEST_DRAFT_TOKENS, default 80): greedy tokens of
+// the trunk, and before each of them what the drafter proposes after it. A drafter wired wrongly proposes noise, which the trunk
+// almost never picks: the share of proposals the trunk agrees with is what shows the pass is the model's.
+const Scenario drafterProposals{"The drafter of the real model proposes what the trunk then chooses", [] {
+    const char* repository = std::getenv("LOCALMIND_TEST_MODEL");
+    if (!repository) skip("LOCALMIND_TEST_MODEL is not set");
+    given("Mistral 5 Nano on this machine with its drafter", [&] {
+        then("many of the tokens it proposes are the ones the trunk chooses", [&] {
+            const char*          gpu   = std::getenv("LOCALMIND_TEST_GPU");
+            const char*          count = std::getenv("LOCALMIND_TEST_DRAFT_TOKENS");
+            const auto           wanted = static_cast<std::size_t>(count ? std::atoi(count) : 80);
+            lm::hub::Hub         hub(lm::util::env("LOCALMIND_MODELS"));
+            lm::model::ModelInfo info;
+            expect(hub.findLocal(repository, info), "the model of the drafter run is on this machine");
+            if (!info.complete) return;
+            lm::engine::LoadOptions load;
+            load.gpu          = gpu ? std::atoi(gpu) : -1;
+            load.drafter      = true;
+            const auto engine = lm::engine::load(info, load);
+            expect(engine->description()["drafter"].asBool(false), "the checkpoint has a drafter and it is loaded");
+            const auto prompts = {"Explain in a short paragraph why the sky is blue.",
+                                  "Write a C++ function that returns the factorial of a number, then explain it.",
+                                  "Raconte en quelques phrases l'histoire d'une bibliothèque de village.",
+                                  "A train leaves at 9:40 and travels 210 km at 90 km/h. When does it arrive? Show your reasoning.",
+                                  "Give a JSON object describing three planets, with their name, radius in kilometres and number of moons.",
+                                  "What are the main differences between TCP and UDP? Answer with a list."};
+            std::size_t positions = 0, first = 0, accepted = 0;
+            std::size_t atDepth[3] = {};   // proposals right up to and including this depth
+            for (const char* question : prompts) {
+                const auto prompt = engine->tokenizer().encodeChat({{"user", question}}, "low", {});
+                engine->reset();
+                const std::vector<float>* logits = nullptr;
+                for (const auto id : prompt) logits = engine->forward(id, true);
+                std::vector<std::int32_t>              chosen;
+                std::vector<std::vector<std::int32_t>> proposed;
+                while (chosen.size() < wanted) {
+                    const auto next = static_cast<std::int32_t>(std::max_element(logits->begin(), logits->end()) - logits->begin());
+                    chosen.push_back(next);
+                    if (next == engine->tokenizer().eos()) break;
+                    proposed.push_back(engine->draft(next));
+                    logits = engine->forward(next, true);
+                }
+                for (std::size_t i = 0; i < proposed.size() && i + 3 < chosen.size(); ++i) {
+                    ++positions;
+                    first += proposed[i][0] == chosen[i + 1] ? 1U : 0U;
+                    for (std::size_t d = 0; d < proposed[i].size() && proposed[i][d] == chosen[i + 1 + d]; ++d) ++accepted, ++atDepth[d];
+                }
+            }
+            const double firstRate = static_cast<double>(first) / static_cast<double>(std::max<std::size_t>(positions, 1));
+            std::printf("drafter: %zu positions, first proposal right at %.1f %%, %.2f proposals in a row right on average\n", positions, 100 * firstRate,
+                        static_cast<double>(accepted) / static_cast<double>(std::max<std::size_t>(positions, 1)));
+            std::printf("  right up to depth 1, 2, 3: %zu, %zu, %zu of %zu\n", atDepth[0], atDepth[1], atDepth[2], positions);
+            expect(positions > 20 && firstRate > 0.3, "the first proposal is often the token the trunk chooses");
+        });
+    });
+}};
+
+// Verification of drafted tokens on the real model (same variables): several tokens in one pass, against one by one, and what
+// taking back the last ones costs next to a pass.
+const Scenario verificationPass{"Several tokens in one pass of the real model, and back", [] {
+    const char* repository = std::getenv("LOCALMIND_TEST_MODEL");
+    if (!repository) skip("LOCALMIND_TEST_MODEL is not set");
+    given("Mistral 5 Nano on this machine", [&] {
+        then("four tokens read together give the logits of one by one, and taken back they leave the state they found", [&] {
+            const char*          gpu = std::getenv("LOCALMIND_TEST_GPU");
+            lm::hub::Hub         hub(lm::util::env("LOCALMIND_MODELS"));
+            lm::model::ModelInfo info;
+            expect(hub.findLocal(repository, info), "the model of the verification run is on this machine");
+            if (!info.complete) return;
+            lm::engine::LoadOptions load;
+            load.gpu          = gpu ? std::atoi(gpu) : -1;
+            const auto engine = lm::engine::load(info, load);
+            const auto prompt = engine->tokenizer().encodeChat({{"user", "Name the planets of the solar system, from the closest to the Sun."}}, "low", {});
+            const auto tail   = engine->tokenizer().encode(" Mercury, Venus, Earth, Mars and Jupiter");
+            const std::vector<std::int32_t> together(tail.begin(), tail.begin() + 4);
+            for (const auto id : prompt) engine->forward(id, false);
+            const auto timed = [](const auto& work) {
+                const double start = lm::util::seconds();
+                work();
+                return lm::util::seconds() - start;
+            };
+            // Once before timing: the first reading of these experts fetches them from the file and fills the cache of the device.
+            engine->forwardMany(together);
+            engine->rollBack(1);
+            std::vector<std::vector<float>> logits;
+            double                          pass = 0, back = 0, single = 0;
+            std::vector<std::vector<float>> alone;
+            for (int round = 0; round < 3; ++round) {
+                engine->reset();
+                for (const auto id : prompt) engine->forward(id, false);
+                pass += timed([&] { logits = engine->forwardMany(together); });
+                back += timed([&] { engine->rollBack(1); });
+                alone = {logits.front()};   // the token kept
+                single += timed([&] {
+                    for (std::size_t t = 1; t < together.size(); ++t) alone.push_back(*engine->forward(together[t], true));
+                });
+            }
+            double worst = 0;
+            for (std::size_t t = 0; t < together.size(); ++t)
+                for (std::size_t i = 0; i < logits[t].size(); ++i) worst = std::max(worst, static_cast<double>(std::fabs(logits[t][i] - alone[t][i])));
+            std::printf("verification: 4 tokens in one pass %.0f ms, one token alone %.0f ms, taking three back %.1f ms; largest difference of logits %.3g\n", 1000 * pass / 3,
+                        1000 * single / 9, 1000 * back / 3, worst);
+            // The CPU does the same arithmetic in the same order. With a device, an expert it holds is summed in another order
+            // than on the CPU, and which experts it holds depends on what was read before.
+            expect(load.gpu < 0 ? worst == 0 : worst < 0.5, "a pass gives the logits of the token-by-token path");
+        });
+    });
+}};
+
+// Multi-token prediction on the real model (same variables): the greedy generation with and without the drafter.
+const Scenario speculativeGeneration{"Greedy generation of the real model with multi-token prediction", [] {
+    const char* repository = std::getenv("LOCALMIND_TEST_MODEL");
+    if (!repository) skip("LOCALMIND_TEST_MODEL is not set");
+    given("Mistral 5 Nano on this machine with its drafter", [&] {
+        then("the tokens are the same with and without multi-token prediction", [&] {
+            const char*          gpu    = std::getenv("LOCALMIND_TEST_GPU");
+            const char*          count  = std::getenv("LOCALMIND_TEST_DRAFT_TOKENS");
+            const auto           wanted = static_cast<std::uint32_t>(count ? std::atoi(count) : 80);
+            lm::hub::Hub         hub(lm::util::env("LOCALMIND_MODELS"));
+            lm::model::ModelInfo info;
+            expect(hub.findLocal(repository, info), "the model of the speculative run is on this machine");
+            if (!info.complete) return;
+            lm::engine::LoadOptions load;
+            load.gpu          = gpu ? std::atoi(gpu) : -1;
+            load.drafter      = true;
+            const auto engine = lm::engine::load(info, load);
+            const auto run    = [&](const std::string& question, std::uint32_t draftTokens) {
+                lm::engine::SamplingOptions options;
+                options.temperature     = 0;
+                options.maxTokens       = wanted;
+                options.reasoningEffort = "low";
+                options.draftTokens     = draftTokens;
+                std::vector<std::int32_t> ids;
+                engine->reset();
+                const auto stats = engine->generate({{"user", question}}, options, [&](const lm::engine::TokenEvent& event) {
+                    ids.push_back(event.id);
+                    return true;
+                });
+                return std::make_pair(stats, ids);
+            };
+            for (const char* question : {"Explain in a short paragraph why the sky is blue.", "Write a C++ function that returns the factorial of a number, then explain it."}) {
+                run(question, 0);   // the first reading of the experts it uses fetches them from the file
+                const auto alone = run(question, 0), with = run(question, 3);
+                std::printf("speculation: %u tokens, %.2f tokens/s alone, %.2f with the drafter (%llu of %llu proposals accepted, %.1f s of drafting)\n", with.first.generatedTokens,
+                            alone.first.generatedTokens / alone.first.generationSeconds, with.first.generatedTokens / with.first.generationSeconds,
+                            static_cast<unsigned long long>(with.first.acceptedTokens), static_cast<unsigned long long>(with.first.draftedTokens), with.first.draftSeconds);
+                expect(with.second == alone.second && !with.second.empty(), "the same tokens with and without multi-token prediction");
+                expect(with.first.acceptedTokens > 0, "some proposals are accepted");
+            }
+        });
+    });
+}};
+
+}   // namespace

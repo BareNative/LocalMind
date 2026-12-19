@@ -1,0 +1,397 @@
+// SPDX-License-Identifier: Apache-2.0 OR CECILL-B
+// Author: Ambroise Leclerc
+// Created: 2026-12-18
+//
+// LocalMind — core
+// Role: GPU adapters through Vulkan: enumeration, memory budget and host-to-device probe, on Windows, Linux and macOS (MoltenVK).
+// Thread: thread-safe (one Vulkan instance created once, mutex on the capability cache) | Alloc: heap
+// LLM: The only place that creates the Vulkan instance; on macOS the loader is pointed at the MoltenVK of the executable folder
+
+module;
+#include <algorithm>
+#include <cstdint>
+#include <cstdio>
+#include <cstring>
+#include <mutex>
+#include <string>
+#include <vector>
+#if defined(LOCALMIND_VULKAN)
+#include <vulkan/vulkan.h>
+#if defined(__APPLE__)
+#include <mach-o/dyld.h>
+#include <cstdlib>
+#include <filesystem>
+#endif
+#endif
+module lm.hw;
+import lm.util;
+
+namespace lm::hw {
+
+#if !defined(LOCALMIND_VULKAN)
+
+std::vector<Gpu> enumerateVulkan() {
+    return {};
+}
+bool vulkanMemoryBudget(int, std::uint64_t&, std::uint64_t&, std::uint64_t&) {
+    return false;
+}
+GpuBench benchGpuTransfer(int vulkanIndex, const Progress&) {
+    GpuBench bench;
+    bench.vulkanIndex = vulkanIndex;
+    bench.error       = "LocalMind was built without Vulkan";
+    return bench;
+}
+void* vulkanInstance() {
+    return nullptr;
+}
+void* vulkanPhysicalDevice(int) {
+    return nullptr;
+}
+
+#else
+
+namespace {
+
+    struct Instance {
+        VkInstance                    handle = VK_NULL_HANDLE;
+        std::vector<VkPhysicalDevice> devices;
+        std::string                   error;
+    };
+
+    /// One Vulkan instance for the process, created on first use and never destroyed (drivers dislike late teardown).
+    Instance& instance() {
+        static Instance       shared;
+        static std::once_flag once;
+        std::call_once(once, [] {
+#if defined(__APPLE__)
+            // A packaged build carries its own MoltenVK next to the executable: the loader must be told, since it looks
+            // for drivers in system folders only.
+            if (!std::getenv("VK_DRIVER_FILES") && !std::getenv("VK_ICD_FILENAMES")) {
+                char          buffer[4096];
+                std::uint32_t size = sizeof buffer;
+                if (_NSGetExecutablePath(buffer, &size) == 0) {
+                    std::error_code    error;
+                    const auto         manifest = std::filesystem::weakly_canonical(buffer, error).parent_path() / "MoltenVK_icd.json";
+                    if (!error && std::filesystem::exists(manifest, error)) ::setenv("VK_DRIVER_FILES", manifest.c_str(), 0);
+                }
+            }
+#endif
+            VkApplicationInfo app{};
+            app.sType            = VK_STRUCTURE_TYPE_APPLICATION_INFO;
+            app.pApplicationName = "LocalMind";
+            app.apiVersion       = VK_API_VERSION_1_2;
+            VkInstanceCreateInfo info{};
+            info.sType            = VK_STRUCTURE_TYPE_INSTANCE_CREATE_INFO;
+            info.pApplicationInfo = &app;
+            std::vector<const char*> extensions;
+#if defined(__APPLE__)
+            extensions.push_back("VK_KHR_portability_enumeration");
+            info.flags |= 0x00000001;   // VK_INSTANCE_CREATE_ENUMERATE_PORTABILITY_BIT_KHR
+#endif
+            info.enabledExtensionCount   = static_cast<std::uint32_t>(extensions.size());
+            info.ppEnabledExtensionNames = extensions.data();
+            if (const VkResult result = vkCreateInstance(&info, nullptr, &shared.handle); result != VK_SUCCESS) {
+                shared.error = "vkCreateInstance failed (" + std::to_string(result) + ")";
+                return;
+            }
+            std::uint32_t count = 0;
+            vkEnumeratePhysicalDevices(shared.handle, &count, nullptr);
+            shared.devices.resize(count);
+            vkEnumeratePhysicalDevices(shared.handle, &count, shared.devices.data());
+            shared.devices.resize(count);
+        });
+        return shared;
+    }
+
+    bool hasExtension(VkPhysicalDevice device, const char* name) {
+        std::uint32_t count = 0;
+        vkEnumerateDeviceExtensionProperties(device, nullptr, &count, nullptr);
+        std::vector<VkExtensionProperties> extensions(count);
+        vkEnumerateDeviceExtensionProperties(device, nullptr, &count, extensions.data());
+        return std::any_of(extensions.begin(), extensions.end(), [&](const auto& e) { return std::strcmp(e.extensionName, name) == 0; });
+    }
+
+    std::string vendorName(std::uint32_t id) {
+        switch (id) {
+        case 0x1002: return "AMD";
+        case 0x10de: return "NVIDIA";
+        case 0x8086: return "Intel";
+        case 0x106b: return "Apple";
+        case 0x10005: return "Mesa";
+        default: return "unknown";
+        }
+    }
+
+    std::uint32_t findMemoryType(const VkPhysicalDeviceMemoryProperties& memory, std::uint32_t typeBits, VkMemoryPropertyFlags wanted, VkMemoryPropertyFlags avoided = 0) {
+        for (std::uint32_t i = 0; i < memory.memoryTypeCount; ++i)
+            if ((typeBits & (1U << i)) && (memory.memoryTypes[i].propertyFlags & wanted) == wanted && (memory.memoryTypes[i].propertyFlags & avoided) == 0) return i;
+        return UINT32_MAX;
+    }
+
+}   // namespace
+
+void* vulkanInstance() {
+    return instance().handle;
+}
+void* vulkanPhysicalDevice(int vulkanIndex) {
+    auto& vk = instance();
+    return vulkanIndex >= 0 && static_cast<std::size_t>(vulkanIndex) < vk.devices.size() ? vk.devices[static_cast<std::size_t>(vulkanIndex)] : nullptr;
+}
+
+std::vector<Gpu> enumerateVulkan() {
+    std::vector<Gpu> gpus;
+    auto&            vk = instance();
+    for (std::size_t index = 0; index < vk.devices.size(); ++index) {
+        const VkPhysicalDevice device = vk.devices[index];
+
+        VkPhysicalDeviceDriverProperties driver{};
+        driver.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DRIVER_PROPERTIES;
+        VkPhysicalDeviceMaintenance3Properties maintenance3{};
+        maintenance3.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MAINTENANCE_3_PROPERTIES;
+        maintenance3.pNext = &driver;
+        VkPhysicalDevicePCIBusInfoPropertiesEXT pci{};
+        pci.sType          = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PCI_BUS_INFO_PROPERTIES_EXT;
+        const bool hasPci  = hasExtension(device, VK_EXT_PCI_BUS_INFO_EXTENSION_NAME);
+        if (hasPci) driver.pNext = &pci;
+        VkPhysicalDeviceProperties2 properties{};
+        properties.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2;
+        properties.pNext = &maintenance3;
+        vkGetPhysicalDeviceProperties2(device, &properties);
+
+        VkPhysicalDeviceShaderFloat16Int8Features float16Int8{};
+        float16Int8.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_FLOAT16_INT8_FEATURES;
+        VkPhysicalDeviceFeatures2 features{};
+        features.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2;
+        features.pNext = &float16Int8;
+        vkGetPhysicalDeviceFeatures2(device, &features);
+
+        VkPhysicalDeviceMemoryProperties memory{};
+        vkGetPhysicalDeviceMemoryProperties(device, &memory);
+
+        Gpu gpu;
+        gpu.vulkanIndex = static_cast<int>(index);
+        gpu.name        = properties.properties.deviceName;
+        gpu.vendorId    = properties.properties.vendorID;
+        gpu.deviceId    = properties.properties.deviceID;
+        gpu.vendor      = vendorName(gpu.vendorId);
+        switch (properties.properties.deviceType) {
+        case VK_PHYSICAL_DEVICE_TYPE_DISCRETE_GPU: gpu.kind = GpuKind::discrete; break;
+        case VK_PHYSICAL_DEVICE_TYPE_INTEGRATED_GPU: gpu.kind = GpuKind::integrated; break;
+        case VK_PHYSICAL_DEVICE_TYPE_CPU: gpu.kind = GpuKind::software; break;
+        default: gpu.kind = GpuKind::other;
+        }
+        gpu.driver = std::string(driver.driverName) + " " + driver.driverInfo;
+        const auto version = properties.properties.apiVersion;
+        gpu.apiVersion     = std::to_string(VK_API_VERSION_MAJOR(version)) + "." + std::to_string(VK_API_VERSION_MINOR(version)) + "." + std::to_string(VK_API_VERSION_PATCH(version));
+        for (std::uint32_t h = 0; h < memory.memoryHeapCount; ++h) {
+            if (memory.memoryHeaps[h].flags & VK_MEMORY_HEAP_DEVICE_LOCAL_BIT) gpu.vramTotalBytes += memory.memoryHeaps[h].size;
+            else gpu.sharedTotalBytes += memory.memoryHeaps[h].size;
+        }
+        if (hasPci) {
+            char address[32];
+            std::snprintf(address, sizeof address, "%04x:%02x:%02x.%x", pci.pciDomain, pci.pciBus, pci.pciDevice, pci.pciFunction);
+            gpu.pciAddress = address;
+        }
+        gpu.fp16               = float16Int8.shaderFloat16 == VK_TRUE;
+        gpu.int8               = float16Int8.shaderInt8 == VK_TRUE;
+        gpu.int16              = features.features.shaderInt16 == VK_TRUE;
+        gpu.maxAllocationBytes = maintenance3.maxMemoryAllocationSize;
+        gpus.push_back(std::move(gpu));
+    }
+    return gpus;
+}
+
+bool vulkanMemoryBudget(int vulkanIndex, std::uint64_t& deviceUsed, std::uint64_t& deviceBudget, std::uint64_t& sharedUsed) {
+    auto& vk = instance();
+    if (vulkanIndex < 0 || static_cast<std::size_t>(vulkanIndex) >= vk.devices.size()) return false;
+    const VkPhysicalDevice device = vk.devices[static_cast<std::size_t>(vulkanIndex)];
+    static std::vector<int> supported;   // -1 unknown, 0 no, 1 yes
+    static std::mutex       mutex;
+    {
+        const std::scoped_lock lock(mutex);
+        if (supported.size() < vk.devices.size()) supported.resize(vk.devices.size(), -1);
+        int& known = supported[static_cast<std::size_t>(vulkanIndex)];
+        if (known < 0) known = hasExtension(device, VK_EXT_MEMORY_BUDGET_EXTENSION_NAME) ? 1 : 0;
+        if (known == 0) return false;
+    }
+    VkPhysicalDeviceMemoryBudgetPropertiesEXT budget{};
+    budget.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MEMORY_BUDGET_PROPERTIES_EXT;
+    VkPhysicalDeviceMemoryProperties2 memory{};
+    memory.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MEMORY_PROPERTIES_2;
+    memory.pNext = &budget;
+    vkGetPhysicalDeviceMemoryProperties2(device, &memory);
+    deviceUsed = deviceBudget = sharedUsed = 0;
+    for (std::uint32_t h = 0; h < memory.memoryProperties.memoryHeapCount; ++h) {
+        if (memory.memoryProperties.memoryHeaps[h].flags & VK_MEMORY_HEAP_DEVICE_LOCAL_BIT) {
+            deviceUsed += budget.heapUsage[h];
+            deviceBudget += budget.heapBudget[h];
+        }
+        else
+            sharedUsed += budget.heapUsage[h];
+    }
+    return true;
+}
+
+GpuBench benchGpuTransfer(int vulkanIndex, const Progress& progress) {
+    GpuBench bench;
+    bench.vulkanIndex = vulkanIndex;
+    auto& vk          = instance();
+    if (!vk.error.empty()) {
+        bench.error = vk.error;
+        return bench;
+    }
+    if (vulkanIndex < 0 || static_cast<std::size_t>(vulkanIndex) >= vk.devices.size()) {
+        bench.error = "no such Vulkan adapter";
+        return bench;
+    }
+    const VkPhysicalDevice physical = vk.devices[static_cast<std::size_t>(vulkanIndex)];
+
+    std::uint32_t familyCount = 0;
+    vkGetPhysicalDeviceQueueFamilyProperties(physical, &familyCount, nullptr);
+    std::vector<VkQueueFamilyProperties> families(familyCount);
+    vkGetPhysicalDeviceQueueFamilyProperties(physical, &familyCount, families.data());
+    std::uint32_t family = UINT32_MAX;
+    for (std::uint32_t i = 0; i < familyCount; ++i)
+        if (families[i].queueFlags & VK_QUEUE_COMPUTE_BIT) {
+            family = i;
+            break;
+        }
+    if (family == UINT32_MAX) {
+        bench.error = "the adapter has no compute queue";
+        return bench;
+    }
+
+    const float             priority = 1.0F;
+    VkDeviceQueueCreateInfo queueInfo{};
+    queueInfo.sType            = VK_STRUCTURE_TYPE_DEVICE_QUEUE_CREATE_INFO;
+    queueInfo.queueFamilyIndex = family;
+    queueInfo.queueCount       = 1;
+    queueInfo.pQueuePriorities = &priority;
+    VkDeviceCreateInfo deviceInfo{};
+    deviceInfo.sType                = VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO;
+    deviceInfo.queueCreateInfoCount = 1;
+    deviceInfo.pQueueCreateInfos    = &queueInfo;
+    std::vector<const char*> extensions;
+    if (hasExtension(physical, "VK_KHR_portability_subset")) extensions.push_back("VK_KHR_portability_subset");
+    deviceInfo.enabledExtensionCount   = static_cast<std::uint32_t>(extensions.size());
+    deviceInfo.ppEnabledExtensionNames = extensions.data();
+    VkDevice device                    = VK_NULL_HANDLE;
+    if (vkCreateDevice(physical, &deviceInfo, nullptr, &device) != VK_SUCCESS) {
+        bench.error = "vkCreateDevice failed";
+        return bench;
+    }
+    VkQueue queue = VK_NULL_HANDLE;
+    vkGetDeviceQueue(device, family, 0, &queue);
+
+    VkPhysicalDeviceMemoryProperties memory{};
+    vkGetPhysicalDeviceMemoryProperties(physical, &memory);
+
+    const VkDeviceSize size = VkDeviceSize{256} << 20;
+    struct Buffer {
+        VkBuffer       buffer = VK_NULL_HANDLE;
+        VkDeviceMemory memory = VK_NULL_HANDLE;
+    };
+    const auto makeBuffer = [&](VkMemoryPropertyFlags wanted, VkMemoryPropertyFlags avoided, Buffer& out) {
+        VkBufferCreateInfo info{};
+        info.sType       = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO;
+        info.size        = size;
+        info.usage       = VK_BUFFER_USAGE_TRANSFER_SRC_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT;
+        info.sharingMode = VK_SHARING_MODE_EXCLUSIVE;
+        if (vkCreateBuffer(device, &info, nullptr, &out.buffer) != VK_SUCCESS) return false;
+        VkMemoryRequirements requirements{};
+        vkGetBufferMemoryRequirements(device, out.buffer, &requirements);
+        std::uint32_t type = findMemoryType(memory, requirements.memoryTypeBits, wanted, avoided);
+        if (type == UINT32_MAX) type = findMemoryType(memory, requirements.memoryTypeBits, wanted);
+        if (type == UINT32_MAX) return false;
+        VkMemoryAllocateInfo allocation{};
+        allocation.sType           = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO;
+        allocation.allocationSize  = requirements.size;
+        allocation.memoryTypeIndex = type;
+        if (vkAllocateMemory(device, &allocation, nullptr, &out.memory) != VK_SUCCESS) return false;
+        return vkBindBufferMemory(device, out.buffer, out.memory, 0) == VK_SUCCESS;
+    };
+
+    Buffer          host, local;
+    VkCommandPool   pool  = VK_NULL_HANDLE;
+    VkFence         fence = VK_NULL_HANDLE;
+    const auto      destroy = [&] {
+        vkDeviceWaitIdle(device);
+        if (fence != VK_NULL_HANDLE) vkDestroyFence(device, fence, nullptr);
+        if (pool != VK_NULL_HANDLE) vkDestroyCommandPool(device, pool, nullptr);
+        for (Buffer* b : {&host, &local}) {
+            if (b->buffer != VK_NULL_HANDLE) vkDestroyBuffer(device, b->buffer, nullptr);
+            if (b->memory != VK_NULL_HANDLE) vkFreeMemory(device, b->memory, nullptr);
+        }
+        vkDestroyDevice(device, nullptr);
+    };
+
+    // Host side: mapped system memory. Device side: memory the host cannot see, when the adapter has such a type.
+    if (!makeBuffer(VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT, host) ||
+        !makeBuffer(VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT, VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT, local)) {
+        bench.error = "cannot allocate the probe buffers (256 MiB on each side)";
+        destroy();
+        return bench;
+    }
+    void* mapped = nullptr;
+    if (vkMapMemory(device, host.memory, 0, size, 0, &mapped) != VK_SUCCESS) {
+        bench.error = "cannot map the host buffer";
+        destroy();
+        return bench;
+    }
+    std::memset(mapped, 0x5a, static_cast<std::size_t>(size));   // touch every page before timing
+
+    VkCommandPoolCreateInfo poolInfo{};
+    poolInfo.sType            = VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO;
+    poolInfo.queueFamilyIndex = family;
+    poolInfo.flags            = VK_COMMAND_POOL_CREATE_RESET_COMMAND_BUFFER_BIT;
+    vkCreateCommandPool(device, &poolInfo, nullptr, &pool);
+    VkCommandBufferAllocateInfo commandInfo{};
+    commandInfo.sType              = VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO;
+    commandInfo.commandPool        = pool;
+    commandInfo.level              = VK_COMMAND_BUFFER_LEVEL_PRIMARY;
+    commandInfo.commandBufferCount = 1;
+    VkCommandBuffer command        = VK_NULL_HANDLE;
+    vkAllocateCommandBuffers(device, &commandInfo, &command);
+    VkFenceCreateInfo fenceInfo{};
+    fenceInfo.sType = VK_STRUCTURE_TYPE_FENCE_CREATE_INFO;
+    vkCreateFence(device, &fenceInfo, nullptr, &fence);
+
+    const auto copy = [&](VkBuffer source, VkBuffer destination) {
+        VkCommandBufferBeginInfo begin{};
+        begin.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO;
+        begin.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
+        vkBeginCommandBuffer(command, &begin);
+        VkBufferCopy region{0, 0, size};
+        vkCmdCopyBuffer(command, source, destination, 1, &region);
+        vkEndCommandBuffer(command);
+        VkSubmitInfo submit{};
+        submit.sType              = VK_STRUCTURE_TYPE_SUBMIT_INFO;
+        submit.commandBufferCount = 1;
+        submit.pCommandBuffers    = &command;
+        vkResetFences(device, 1, &fence);
+        const double start = util::seconds();
+        if (vkQueueSubmit(queue, 1, &submit, fence) != VK_SUCCESS) return 0.0;
+        vkWaitForFences(device, 1, &fence, VK_TRUE, UINT64_MAX);
+        const double elapsed = util::seconds() - start;
+        return elapsed > 0 ? static_cast<double>(size) / elapsed / 1.0e9 : 0.0;
+    };
+
+    copy(host.buffer, local.buffer);   // first use pays for page table set-up on both sides
+    for (int round = 0; round < 4; ++round) {
+        if (progress) progress(0.1 + 0.1 * round, "pcie: host to device");
+        bench.uploadGBps = std::max(bench.uploadGBps, copy(host.buffer, local.buffer));
+    }
+    for (int round = 0; round < 4; ++round) {
+        if (progress) progress(0.5 + 0.1 * round, "pcie: device to host");
+        bench.downloadGBps = std::max(bench.downloadGBps, copy(local.buffer, host.buffer));
+    }
+    vkUnmapMemory(device, host.memory);
+    destroy();
+    if (progress) progress(1.0, "pcie: done");
+    return bench;
+}
+
+#endif   // LOCALMIND_VULKAN
+
+}   // namespace lm::hw

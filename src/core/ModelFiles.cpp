@@ -1,0 +1,388 @@
+// SPDX-License-Identifier: Apache-2.0 OR CECILL-B
+// Author: Ambroise Leclerc
+// Created: 2026-12-18
+//
+// LocalMind — core
+// Role: Model repositories: safetensors headers, architecture detection, weight classes.
+// Thread: any (pure functions) | Alloc: heap
+// LLM: A new family of models starts with detectArchitecture and classify; the planner reads only their result
+
+module;
+#include <algorithm>
+#include <charconv>
+#include <cstdint>
+#include <cstring>
+#include <filesystem>
+#include <fstream>
+#include <map>
+#include <set>
+#include <stdexcept>
+#include <string>
+#include <string_view>
+#include <vector>
+module lm.model;
+import lm.json;
+import lm.util;
+
+namespace fs = std::filesystem;
+
+namespace lm::model {
+
+namespace {
+    DType parseDType(std::string_view name) {
+        static const std::map<std::string_view, DType> names{
+            {"BF16", DType::bf16}, {"F16", DType::f16}, {"F32", DType::f32}, {"F64", DType::f64}, {"U8", DType::u8},        {"I8", DType::i8},
+            {"I16", DType::i16},   {"I32", DType::i32}, {"I64", DType::i64}, {"BOOL", DType::boolean}, {"F8_E4M3", DType::f8e4m3},
+        };
+        const auto found = names.find(name);
+        return found == names.end() ? DType::unknown : found->second;
+    }
+
+    bool startsWith(std::string_view s, std::string_view prefix) {
+        return s.substr(0, prefix.size()) == prefix;
+    }
+    bool endsWith(std::string_view s, std::string_view suffix) {
+        return s.size() >= suffix.size() && s.substr(s.size() - suffix.size()) == suffix;
+    }
+
+    std::uint64_t elements(const Tensor& tensor) {
+        std::uint64_t n = 1;
+        for (const auto d : tensor.shape) n *= d;
+        return n;
+    }
+
+    /// "layers.12.experts.3.w1.weight" with prefix "layers." -> 12; -1 when the name does not start with it.
+    int indexAfter(std::string_view name, std::string_view prefix) {
+        if (!startsWith(name, prefix)) return -1;
+        int        value  = -1;
+        const auto result = std::from_chars(name.data() + prefix.size(), name.data() + name.size(), value);
+        return result.ec == std::errc{} ? value : -1;
+    }
+}   // namespace
+
+const char* dtypeName(DType dtype) {
+    switch (dtype) {
+    case DType::bf16: return "BF16";
+    case DType::f16: return "F16";
+    case DType::f32: return "F32";
+    case DType::f64: return "F64";
+    case DType::u8: return "U8";
+    case DType::i8: return "I8";
+    case DType::i16: return "I16";
+    case DType::i32: return "I32";
+    case DType::i64: return "I64";
+    case DType::boolean: return "BOOL";
+    case DType::f8e4m3: return "F8_E4M3";
+    default: return "?";
+    }
+}
+
+std::uint32_t dtypeBytes(DType dtype) {
+    switch (dtype) {
+    case DType::bf16:
+    case DType::f16:
+    case DType::i16: return 2;
+    case DType::f32:
+    case DType::i32: return 4;
+    case DType::f64:
+    case DType::i64: return 8;
+    default: return 1;
+    }
+}
+
+std::uint64_t parseSafetensorsHeader(const std::string& data, std::uint32_t shard, std::vector<Tensor>& tensors) {
+    if (data.size() < 8) return 0;
+    std::uint64_t length = 0;
+    std::memcpy(&length, data.data(), 8);   // little endian, as every platform LocalMind targets
+    if (length > (std::uint64_t{1} << 30)) throw std::runtime_error("safetensors: implausible header size");
+    if (data.size() < 8 + length) return 0;
+    const Json          header = Json::parse(std::string_view(data).substr(8, length));
+    const std::uint64_t base   = 8 + length;
+    for (const auto& [name, description] : header.members()) {
+        if (name == "__metadata__") continue;
+        Tensor tensor;
+        tensor.name  = name;
+        tensor.dtype = parseDType(description["dtype"].asString());
+        for (const auto& d : description["shape"].items()) tensor.shape.push_back(static_cast<std::uint64_t>(d.asInt()));
+        const auto& offsets = description["data_offsets"].items();
+        if (offsets.size() != 2) throw std::runtime_error("safetensors: tensor without data_offsets: " + name);
+        tensor.shard  = shard;
+        tensor.offset = base + static_cast<std::uint64_t>(offsets[0].asInt());
+        tensor.size   = static_cast<std::uint64_t>(offsets[1].asInt() - offsets[0].asInt());
+        tensors.push_back(std::move(tensor));
+    }
+    return base;
+}
+
+Architecture detectArchitecture(const Json& p, const std::vector<File>& files) {
+    Architecture a;
+    const bool   hasGguf = std::any_of(files.begin(), files.end(), [](const File& f) { return endsWith(f.name, ".gguf"); });
+    const bool   hasSafetensors = std::any_of(files.begin(), files.end(), [](const File& f) { return endsWith(f.name, ".safetensors"); });
+
+    if (p.contains("hybrid_layer_pattern") && p.contains("gdp") && p.contains("moe")) {
+        a.family              = Family::nemochonk;
+        a.familyName          = "Mistral 5 (NemoChonk)";
+        const auto pattern    = p["hybrid_layer_pattern"].asString();
+        const auto count      = [&](char c) { return static_cast<std::uint32_t>(std::count(pattern.begin(), pattern.end(), c)); };
+        a.dim                 = static_cast<std::uint32_t>(p["dim"].asInt());
+        a.layers              = count('M') + count('*');
+        a.vocabulary          = static_cast<std::uint32_t>(p["vocab_size"].asInt());
+        a.contextLength       = static_cast<std::uint64_t>(p["max_position_embeddings"].asInt());
+        a.moeLayers           = count('E');
+        a.expertsPerLayer     = static_cast<std::uint32_t>(p["moe"]["num_experts"].asInt());
+        a.expertsPerToken     = static_cast<std::uint32_t>(p["moe"]["num_experts_per_tok"].asInt());
+        a.sharedExperts       = static_cast<std::uint32_t>(p["moe"]["num_shared_experts"].asInt());
+        a.multimodal          = p.contains("vision_encoder") && !p["vision_encoder"].isNull();
+        a.drafter             = p.contains("mtp") && !p["mtp"].isNull();
+        a.drafterDepth        = static_cast<std::uint32_t>(p["mtp"]["depth"].asInt());
+        a.weightFormat        = "experts MXFP4, tronc BF16/FP8";
+        a.description         = std::to_string(a.layers) + " blocs (" + std::to_string(count('M')) + " à attention linéaire GDP, " + std::to_string(count('*')) +
+                                " à attention sparse), " + std::to_string(a.moeLayers) + " couches MoE de " + std::to_string(a.expertsPerLayer) + " experts (" +
+                                std::to_string(a.expertsPerToken) + " routés + " + std::to_string(a.sharedExperts) + " partagé par token), résiduel large à 3 flux";
+        a.engineSupported     = true;
+        a.supportNote         = "";
+        return a;
+    }
+    if (p.contains("dim") && p.contains("n_layers")) {   // Mistral layout (params.json)
+        a.dim           = static_cast<std::uint32_t>(p["dim"].asInt());
+        a.layers        = static_cast<std::uint32_t>(p["n_layers"].asInt());
+        a.vocabulary    = static_cast<std::uint32_t>(p["vocab_size"].asInt());
+        a.contextLength = static_cast<std::uint64_t>(p["max_position_embeddings"].asInt(p["max_seq_len"].asInt(32768)));
+        a.multimodal    = p.contains("vision_encoder") && !p["vision_encoder"].isNull();
+        if (p.contains("moe") && !p["moe"].isNull()) {
+            a.family          = Family::unknown;
+            a.familyName      = "Mistral MoE (non pris en charge)";
+            a.expertsPerLayer = static_cast<std::uint32_t>(p["moe"]["num_experts"].asInt());
+            a.expertsPerToken = static_cast<std::uint32_t>(p["moe"]["num_experts_per_tok"].asInt());
+            a.supportNote     = "cette architecture à mélange d'experts n'est pas encore prise en charge";
+        }
+        else {
+            a.family      = Family::mistralDense;
+            a.familyName  = "Mistral dense";
+            a.description = std::to_string(a.layers) + " couches, largeur " + std::to_string(a.dim);
+            a.supportNote = "moteur en cours de développement pour cette architecture : placement et téléchargement disponibles";
+        }
+        a.weightFormat = hasSafetensors ? "safetensors" : hasGguf ? "GGUF" : "?";
+        return a;
+    }
+    if (p.contains("hidden_size") && p.contains("num_hidden_layers")) {   // Hugging Face layout (config.json)
+        const auto type = p["model_type"].asString();
+        a.dim           = static_cast<std::uint32_t>(p["hidden_size"].asInt());
+        a.layers        = static_cast<std::uint32_t>(p["num_hidden_layers"].asInt());
+        a.vocabulary    = static_cast<std::uint32_t>(p["vocab_size"].asInt());
+        a.contextLength = static_cast<std::uint64_t>(p["max_position_embeddings"].asInt());
+        if (type == "mistral") {
+            a.family      = Family::mistralDense;
+            a.familyName  = "Mistral dense";
+            a.supportNote = "moteur en cours de développement pour cette architecture : placement et téléchargement disponibles";
+        }
+        else {
+            a.familyName  = type.empty() ? "unknown" : type;
+            a.supportNote = "ce n'est pas une architecture Mistral";
+        }
+        a.description  = std::to_string(a.layers) + " couches, largeur " + std::to_string(a.dim);
+        a.weightFormat = hasSafetensors ? "safetensors" : hasGguf ? "GGUF" : "?";
+        return a;
+    }
+    if (hasGguf) {
+        a.family       = Family::gguf;
+        a.familyName   = "GGUF";
+        a.weightFormat = "GGUF";
+        a.supportNote  = "les fichiers GGUF sont listés mais pas encore exécutés";
+    }
+    else
+        a.supportNote = "aucun fichier de configuration reconnu";
+    return a;
+}
+
+WeightClass classify(const Tensor& tensor, Family family) {
+    const std::string_view name = tensor.name;
+    if (startsWith(name, "vision_encoder.") || startsWith(name, "patch_merger.") || startsWith(name, "pre_mm_projector_norm.") ||
+        startsWith(name, "vision_language_adapter.") || startsWith(name, "vision_tower.") || startsWith(name, "multi_modal_projector."))
+        return WeightClass::vision;
+    if (name == "tok_embeddings.weight" || name == "model.embed_tokens.weight") return WeightClass::embedding;
+    if (name == "output.weight" || name == "lm_head.weight") return WeightClass::head;
+    if (family == Family::nemochonk) {
+        if (startsWith(name, "mtp_layers.") && name.find(".experts.") != std::string_view::npos) return WeightClass::drafterExpert;
+        if (startsWith(name, "mtp_")) return WeightClass::drafterTrunk;
+        if (startsWith(name, "layers.") && name.find(".experts.") != std::string_view::npos) return WeightClass::expert;
+        return WeightClass::trunk;
+    }
+    if (indexAfter(name, "layers.") >= 0 || indexAfter(name, "model.layers.") >= 0) return WeightClass::layer;
+    return WeightClass::trunk;
+}
+
+WeightSummary summarize(const std::vector<Tensor>& tensors, const Architecture& architecture) {
+    WeightSummary s;
+    if (architecture.family != Family::nemochonk) s.layerBytes.assign(architecture.layers, 0);
+    // A matrix stored in BF16 beside a `qscale_weight` is fake-quantised: it packs losslessly to FP8 with block scales,
+    // which is how it is kept in VRAM. Matrices without scales (the linear-attention projections, the head) stay BF16.
+    std::set<std::string_view> scaled;
+    for (const auto& t : tensors)
+        if (endsWith(t.name, ".qscale_weight")) scaled.insert(std::string_view(t.name).substr(0, t.name.size() - 14));
+    for (const auto& t : tensors) {
+        s.totalBytes += t.size;
+        const std::uint64_t n = elements(t);
+        // Packed MXFP4 holds two weights per byte; scales and vectors are not parameters worth counting apart.
+        s.parameterCount += t.dtype == DType::u8 && endsWith(t.name, ".weight") ? n * 2 : (endsWith(t.name, "scale") || endsWith(t.name, "qscale_weight") ? 0 : n);
+        switch (classify(t, architecture.family)) {
+        case WeightClass::trunk: {
+            s.trunkBytes += t.size;
+            const bool packs = t.dtype == DType::bf16 && endsWith(t.name, ".weight") && scaled.contains(std::string_view(t.name).substr(0, t.name.size() - 7));
+            s.trunkCompactBytes += packs ? n + n / 32 : (endsWith(t.name, "qscale_weight") ? 0 : t.size);
+            break;
+        }
+        case WeightClass::head: s.headBytes += t.size; break;
+        case WeightClass::embedding: s.embeddingBytes += t.size; break;
+        case WeightClass::vision: s.visionBytes += t.size; break;
+        case WeightClass::drafterTrunk: s.drafterTrunkBytes += t.size; break;
+        case WeightClass::drafterExpert: s.drafterExpertBytes += t.size; break;
+        case WeightClass::expert: s.expertBytes += t.size; break;
+        case WeightClass::layer: {
+            int index = indexAfter(t.name, "layers.");
+            if (index < 0) index = indexAfter(t.name, "model.layers.");
+            if (index >= 0 && static_cast<std::size_t>(index) < s.layerBytes.size()) s.layerBytes[static_cast<std::size_t>(index)] += t.size;
+            else s.trunkBytes += t.size, s.trunkCompactBytes += t.size;
+            break;
+        }
+        }
+    }
+    s.expertCount = architecture.moeLayers * architecture.expertsPerLayer;
+    if (s.expertCount > 0) s.bytesPerExpert = s.expertBytes / s.expertCount;
+    return s;
+}
+
+WeightSummary estimate(const Architecture& a, const Json& p, const std::vector<File>& files) {
+    WeightSummary s;
+    for (const auto& f : neededFiles(files))
+        if (endsWith(f.name, ".safetensors") || endsWith(f.name, ".gguf")) s.totalBytes += f.size;
+    const std::uint64_t embedding = std::uint64_t{a.vocabulary} * a.dim * 2;
+    if (a.family == Family::nemochonk) {
+        const std::uint64_t hidden = static_cast<std::uint64_t>(p["moe"]["expert_hidden_dim"].asInt());
+        const std::uint64_t latent = static_cast<std::uint64_t>(p["moe"]["expert_latent_dim"].asInt(a.dim));
+        s.bytesPerExpert           = hidden * latent + hidden * latent / 16;   // w1 + w2: 4 bits per weight, one scale byte per 32
+        s.expertCount              = a.moeLayers * a.expertsPerLayer;
+        s.expertBytes              = s.bytesPerExpert * s.expertCount;
+        s.drafterExpertBytes       = a.drafter ? s.bytesPerExpert * a.expertsPerLayer : 0;
+        s.headBytes                = embedding;
+        s.embeddingBytes           = p["tied_embeddings"].asBool() ? 0 : embedding;
+        if (a.multimodal) {
+            const auto&         v     = p["vision_encoder"];
+            const std::uint64_t width = static_cast<std::uint64_t>(v["hidden_size"].asInt());
+            const std::uint64_t inter = static_cast<std::uint64_t>(v["intermediate_size"].asInt());
+            s.visionBytes             = static_cast<std::uint64_t>(v["num_hidden_layers"].asInt()) * (4 * width * width + 3 * width * inter) * 2;
+        }
+        const std::uint64_t known = s.expertBytes + s.drafterExpertBytes + s.headBytes + s.embeddingBytes + s.visionBytes;
+        s.trunkBytes              = s.totalBytes > known ? s.totalBytes - known : 0;
+        s.trunkCompactBytes       = s.trunkBytes * 3 / 4;   // only a part of the trunk carries FP8 scales
+    }
+    else if (a.layers > 0) {
+        s.headBytes      = embedding;
+        s.embeddingBytes = embedding;
+        const auto rest  = s.totalBytes > 2 * embedding ? s.totalBytes - 2 * embedding : s.totalBytes;
+        s.layerBytes.assign(a.layers, rest / a.layers);
+    }
+    return s;
+}
+
+std::vector<File> neededFiles(const std::vector<File>& files) {
+    static const char* const exact[] = {"params.json", "config.json", "tekken.json", "tokenizer.json", "tokenizer_config.json", "generation_config.json",
+                                        "tokenizer.model", "tokenizer.model.v3", "special_tokens_map.json", "chat_template.jinja", "preprocessor_config.json"};
+    // Mistral repositories often ship the same weights twice: their own consolidated layout and the transformers one.
+    const bool consolidated = std::any_of(files.begin(), files.end(), [](const File& f) { return startsWith(f.name, "consolidated") && endsWith(f.name, ".safetensors"); });
+    std::vector<File> needed;
+    for (const auto& f : files) {
+        if (f.name.find('/') != std::string::npos) continue;
+        const bool listed = std::any_of(std::begin(exact), std::end(exact), [&](const char* name) { return f.name == name; });
+        const bool weights = endsWith(f.name, ".safetensors") && (!consolidated || startsWith(f.name, "consolidated"));
+        const bool index   = endsWith(f.name, ".safetensors.index.json") && (!consolidated || startsWith(f.name, "consolidated"));
+        if (listed || weights || index) needed.push_back(f);
+    }
+    return needed;
+}
+
+ModelInfo inspectDirectory(const std::string& directory, const std::string& repository) {
+    ModelInfo info;
+    info.directory  = directory;
+    info.repository = repository;
+    std::error_code ec;
+    for (const auto& entry : fs::directory_iterator(directory, ec)) {
+        std::error_code sizeError;
+        const auto      size = fs::file_size(entry.path(), sizeError);   // follows the links of a hub cache snapshot
+        if (!sizeError) info.files.push_back({entry.path().filename().string(), size});
+    }
+    std::sort(info.files.begin(), info.files.end(), [](const File& a, const File& b) { return a.name < b.name; });
+    for (const char* name : {"params.json", "config.json"})
+        if (const auto text = util::readFile(fs::path(directory) / name)) {
+            try {
+                info.parameters = Json::parse(*text);
+                break;
+            }
+            catch (const std::exception&) {
+            }
+        }
+    info.architecture = detectArchitecture(info.parameters, info.files);
+    const auto needed = neededFiles(info.files);
+    bool       sound  = false;
+    unsigned   expectedShards = 0;
+    for (const auto& f : needed) {
+        info.downloadBytes += f.size;
+        if (!endsWith(f.name, ".safetensors")) continue;
+        if (const auto of = f.name.find("-of-"); of != std::string::npos) expectedShards = static_cast<unsigned>(std::atoi(f.name.c_str() + of + 4));
+        const auto    shard = static_cast<std::uint32_t>(info.shards.size());
+        const auto    path  = (fs::path(directory) / f.name).string();
+        std::ifstream in(path, std::ios::binary);
+        std::string   data(8, '\0');
+        in.read(data.data(), 8);
+        std::uint64_t length = 0;
+        std::memcpy(&length, data.data(), 8);
+        if (!in || length > (std::uint64_t{1} << 30) || 8 + length > f.size) {
+            sound = false;
+            info.shards.push_back(path);
+            continue;
+        }
+        data.resize(8 + length);
+        in.read(data.data() + 8, static_cast<std::streamsize>(length));
+        const std::size_t before = info.tensors.size();
+        parseSafetensorsHeader(data, shard, info.tensors);
+        std::uint64_t end = 8 + length;
+        for (std::size_t i = before; i < info.tensors.size(); ++i) end = std::max(end, info.tensors[i].offset + info.tensors[i].size);
+        if (shard == 0) sound = true;
+        if (end > f.size) sound = false;   // partially downloaded
+        info.shards.push_back(path);
+    }
+    if (expectedShards > 0 && info.shards.size() != expectedShards) sound = false;
+    info.complete = sound && !info.parameters.isNull();
+    if (!info.complete) info.tensors.clear();   // a partial copy tells nothing reliable about the whole
+    info.weights  = info.tensors.empty() ? estimate(info.architecture, info.parameters, info.files) : summarize(info.tensors, info.architecture);
+    return info;
+}
+
+Json toJson(const ModelInfo& info) {
+    const auto& a = info.architecture;
+    Json architecture = Json::object();
+    architecture.set("family", a.familyName).set("description", a.description).set("dim", a.dim).set("layers", a.layers).set("vocabulary", a.vocabulary);
+    architecture.set("contextLength", a.contextLength).set("moeLayers", a.moeLayers).set("expertsPerLayer", a.expertsPerLayer);
+    architecture.set("expertsPerToken", a.expertsPerToken).set("sharedExperts", a.sharedExperts).set("multimodal", a.multimodal);
+    architecture.set("drafter", a.drafter).set("drafterDepth", a.drafterDepth).set("weightFormat", a.weightFormat);
+    architecture.set("engineSupported", a.engineSupported).set("supportNote", a.supportNote);
+
+    const auto& w = info.weights;
+    Json weights = Json::object();
+    weights.set("totalBytes", w.totalBytes).set("trunkBytes", w.trunkBytes).set("trunkCompactBytes", w.trunkCompactBytes).set("headBytes", w.headBytes);
+    weights.set("embeddingBytes", w.embeddingBytes).set("visionBytes", w.visionBytes).set("drafterTrunkBytes", w.drafterTrunkBytes);
+    weights.set("drafterExpertBytes", w.drafterExpertBytes).set("expertBytes", w.expertBytes).set("bytesPerExpert", w.bytesPerExpert);
+    weights.set("expertCount", w.expertCount).set("parameterCount", w.parameterCount).set("exact", !info.tensors.empty());
+    std::uint64_t layers = 0;
+    for (const auto b : w.layerBytes) layers += b;
+    weights.set("layerBytes", layers).set("layerCount", w.layerBytes.size());
+
+    Json files = Json::array();
+    for (const auto& f : info.files) files.push(Json::object().set("name", f.name).set("size", f.size));
+    Json out = Json::object();
+    out.set("repository", info.repository).set("directory", info.directory).set("architecture", std::move(architecture)).set("weights", std::move(weights));
+    out.set("files", std::move(files)).set("tensorCount", info.tensors.size()).set("downloadBytes", info.downloadBytes).set("complete", info.complete);
+    return out;
+}
+
+}   // namespace lm::model

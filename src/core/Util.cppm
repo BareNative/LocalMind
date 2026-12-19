@@ -1,0 +1,170 @@
+// SPDX-License-Identifier: Apache-2.0 OR CECILL-B
+// Author: Ambroise Leclerc
+// Created: 2026-12-18
+//
+// LocalMind — core
+// Role: Small portable helpers: files, child processes, clocks, paths.
+// Thread: any | Alloc: heap
+// LLM: Keep it small: anything with a domain belongs in its own module
+
+module;
+#include <chrono>
+#include <cstdint>
+#include <cstdio>
+#include <cstdlib>
+#include <filesystem>
+#include <fstream>
+#include <functional>
+#include <optional>
+#include <sstream>
+#include <string>
+#include <string_view>
+#include <vector>
+#if defined(_WIN32)
+#define LM_POPEN _popen
+#define LM_POPEN_MODE "rb"
+#define LM_PCLOSE _pclose
+#else
+#define LM_POPEN popen
+#define LM_POPEN_MODE "r"
+#define LM_PCLOSE pclose
+#endif
+export module lm.util;
+
+export namespace lm::util {
+
+/// Whole content of a (small) file, or nothing when it cannot be read. Works on /proc and /sys entries.
+inline std::optional<std::string> readFile(const std::filesystem::path& path) {
+    std::ifstream in(path, std::ios::binary);
+    if (!in) return std::nullopt;
+    std::ostringstream content;
+    content << in.rdbuf();
+    return content.str();
+}
+
+inline std::string trim(std::string_view s) {
+    const auto first = s.find_first_not_of(" \t\r\n");
+    if (first == std::string_view::npos) return {};
+    const auto last = s.find_last_not_of(" \t\r\n");
+    return std::string(s.substr(first, last - first + 1));
+}
+
+/// First line of a sysfs/procfs attribute, trimmed.
+inline std::optional<std::string> readLine(const std::filesystem::path& path) {
+    auto content = readFile(path);
+    if (!content) return std::nullopt;
+    return trim(std::string_view(*content).substr(0, content->find('\n')));
+}
+
+inline std::optional<std::uint64_t> readNumber(const std::filesystem::path& path) {
+    const auto line = readLine(path);
+    if (!line || line->empty()) return std::nullopt;
+    char*      end   = nullptr;
+    const auto value = std::strtoull(line->c_str(), &end, 0);
+    if (end == line->c_str()) return std::nullopt;
+    return value;
+}
+
+inline std::vector<std::string> split(std::string_view s, char separator) {
+    std::vector<std::string> parts;
+    std::size_t              start = 0;
+    while (true) {
+        const auto end = s.find(separator, start);
+        parts.emplace_back(s.substr(start, end == std::string_view::npos ? end : end - start));
+        if (end == std::string_view::npos) return parts;
+        start = end + 1;
+    }
+}
+
+/// Quotes one argument for the command interpreter used by run().
+inline std::string shellQuote(std::string_view argument) {
+#if defined(_WIN32)
+    std::string out = "\"";
+    for (const char c : argument) {
+        if (c == '"') out += '\\';
+        out += c;
+    }
+    return out + "\"";
+#else
+    std::string out = "'";
+    for (const char c : argument) {
+        if (c == '\'') out += "'\\''";
+        else out += c;
+    }
+    return out + "'";
+#endif
+}
+
+struct ProcessResult {
+    int         exitCode = -1;
+    std::string output;
+};
+
+/// Runs a command line and captures its standard output. `onChunk`, when given, sees the output as it arrives and
+/// may return false to stop reading (the child then ends on its next write).
+inline ProcessResult run(const std::string& commandLine, const std::function<bool(std::string_view)>& onChunk = {}) {
+    ProcessResult result;
+    std::FILE*    pipe = LM_POPEN(commandLine.c_str(), LM_POPEN_MODE);
+    if (pipe == nullptr) return result;
+    char buffer[4096];
+    while (true) {
+        const std::size_t n = std::fread(buffer, 1, sizeof buffer, pipe);
+        if (n == 0) break;
+        if (onChunk) {
+            if (!onChunk(std::string_view(buffer, n))) break;
+        }
+        else
+            result.output.append(buffer, n);
+    }
+    const int status = LM_PCLOSE(pipe);
+#if defined(_WIN32)
+    result.exitCode = status;
+#else
+    result.exitCode = (status & 0x7f) == 0 ? (status >> 8) & 0xff : -1;
+#endif
+    return result;
+}
+
+inline double seconds() {
+    return std::chrono::duration<double>(std::chrono::steady_clock::now().time_since_epoch()).count();
+}
+
+inline std::string env(const char* name) {
+    const char* value = std::getenv(name);
+    return value != nullptr ? std::string(value) : std::string{};
+}
+
+inline std::filesystem::path homeDirectory() {
+#if defined(_WIN32)
+    return env("USERPROFILE");
+#else
+    return env("HOME");
+#endif
+}
+
+/// Directory of the Hugging Face hub cache, with the same rules as huggingface_hub (HF_HUB_CACHE, HF_HOME, ~/.cache).
+inline std::filesystem::path hubCacheDirectory() {
+    if (const auto direct = env("HF_HUB_CACHE"); !direct.empty()) return direct;
+    if (const auto home = env("HF_HOME"); !home.empty()) return std::filesystem::path(home) / "hub";
+    if (const auto xdg = env("XDG_CACHE_HOME"); !xdg.empty()) return std::filesystem::path(xdg) / "huggingface" / "hub";
+    return homeDirectory() / ".cache" / "huggingface" / "hub";
+}
+
+/// LocalMind's own data directory (benchmark results, expert profiles, settings).
+inline std::filesystem::path dataDirectory() {
+    std::filesystem::path base;
+    if (const auto direct = env("LOCALMIND_HOME"); !direct.empty()) base = direct;
+#if defined(_WIN32)
+    else if (const auto local = env("LOCALAPPDATA"); !local.empty()) base = std::filesystem::path(local) / "LocalMind";
+#elif defined(__APPLE__)
+    else base = homeDirectory() / "Library" / "Application Support" / "LocalMind";
+#else
+    else if (const auto xdg = env("XDG_DATA_HOME"); !xdg.empty()) base = std::filesystem::path(xdg) / "localmind";
+    else base = homeDirectory() / ".local" / "share" / "localmind";
+#endif
+    std::error_code ignored;
+    std::filesystem::create_directories(base, ignored);
+    return base;
+}
+
+}   // namespace lm::util

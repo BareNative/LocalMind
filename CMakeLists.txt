@@ -1,0 +1,119 @@
+cmake_minimum_required(VERSION 3.31)
+
+# LocalMind is built as C++23 named modules; no compiler extensions, so that a BMI is the same for every unit.
+set(CMAKE_CXX_EXTENSIONS OFF)
+set(CMAKE_CXX_STANDARD 23)
+set(CMAKE_CXX_STANDARD_REQUIRED ON)
+if(NOT CMAKE_BUILD_TYPE AND NOT CMAKE_CONFIGURATION_TYPES)
+    set(CMAKE_BUILD_TYPE Release CACHE STRING "Build type" FORCE)
+endif()
+
+project(LocalMind VERSION 0.1.0 LANGUAGES CXX)
+
+list(APPEND CMAKE_MODULE_PATH "${CMAKE_CURRENT_SOURCE_DIR}/cmake")
+include(Cppmcache)
+include(Dependencies)
+include(Shaders)
+
+option(LOCALMIND_NATIVE "Tune the CPU kernels for the build machine (-march=native)" ON)
+option(LOCALMIND_VULKAN "Build the Vulkan compute backend and the GPU probes" ON)
+option(LOCALMIND_BUILD_TESTS "Build the unit tests" ON)
+
+find_package(Threads REQUIRED)
+if(LOCALMIND_VULKAN)
+    find_package(Vulkan)
+    if(NOT Vulkan_FOUND)
+        message(STATUS "LocalMind: Vulkan SDK not found, the GPU backend is disabled")
+        set(LOCALMIND_VULKAN OFF)
+    endif()
+endif()
+
+# ---------------------------------------------------------------------------------------------------------------------
+# Core: every subsystem is a named module. Third-party and standard headers only appear in global module fragments.
+# ---------------------------------------------------------------------------------------------------------------------
+add_library(localmind_core STATIC)
+target_sources(localmind_core
+    PUBLIC FILE_SET CXX_MODULES BASE_DIRS src/core FILES
+        src/core/Json.cppm
+        src/core/Util.cppm
+        src/core/Hardware.cppm
+        src/core/Hub.cppm
+        src/core/Model.cppm
+        src/core/Planner.cppm
+        src/core/Tokenizer.cppm
+        src/core/Kernels.cppm
+        src/core/Compute.cppm
+        src/core/Engine.cppm
+        src/core/OpenAi.cppm
+        src/core/Trace.cppm
+    PRIVATE
+        src/core/HardwareProbe.cpp
+        src/core/HardwareBench.cpp
+        src/core/Gpu.cpp
+        src/core/HubClient.cpp
+        src/core/ModelFiles.cpp
+        src/core/PlannerImpl.cpp
+        src/core/EngineNemoChonk.cpp
+        src/core/EngineMock.cpp
+        src/core/Sampling.cpp
+        src/core/ComputeVulkan.cpp)
+target_compile_features(localmind_core PUBLIC cxx_std_23)
+target_link_libraries(localmind_core PUBLIC Threads::Threads)
+if(LOCALMIND_VULKAN)
+    target_link_libraries(localmind_core PRIVATE Vulkan::Vulkan)
+    target_compile_definitions(localmind_core PRIVATE LOCALMIND_VULKAN=1)
+    localmind_add_shaders(localmind_core src/core/shaders/matvec_bf16.comp src/core/shaders/matvec_mxfp4.comp src/core/shaders/fake_quant_fp8.comp)
+endif()
+if(MSVC)
+    # Every unit that imports the modules must be compiled with the same /utf-8 as they were, or MSVC warns (C5050).
+    target_compile_options(localmind_core PRIVATE /W4 PUBLIC /utf-8)
+    target_compile_definitions(localmind_core PRIVATE NOMINMAX WIN32_LEAN_AND_MEAN _CRT_SECURE_NO_WARNINGS)
+else()
+    target_compile_options(localmind_core PRIVATE -Wall -Wextra -Wpedantic)
+    if(LOCALMIND_NATIVE)
+        target_compile_options(localmind_core PRIVATE -march=native)
+    endif()
+endif()
+if(APPLE)
+    target_link_libraries(localmind_core PRIVATE "-framework IOKit" "-framework CoreFoundation")
+endif()
+localmind_enable_cache(localmind_core)
+
+# ---------------------------------------------------------------------------------------------------------------------
+# Facade: the only unit that imports the modules and is called by ordinary (header based) code.
+# ---------------------------------------------------------------------------------------------------------------------
+add_library(localmind_api STATIC src/app/Api.cpp)
+target_include_directories(localmind_api PUBLIC src/app)
+target_link_libraries(localmind_api PRIVATE localmind_core)
+localmind_enable_cache(localmind_api)
+
+# ---------------------------------------------------------------------------------------------------------------------
+# Application: WebFront interface (native window, or headless with the interface in a web browser).
+# WebFront is header-only and must not be module-scanned with GCC 16, so this target only sees Api.hpp.
+# ---------------------------------------------------------------------------------------------------------------------
+add_executable(localmind src/app/Main.cpp)
+target_link_libraries(localmind PRIVATE localmind_api WebFront::WebFront)
+target_compile_definitions(localmind PRIVATE LOCALMIND_VERSION_TEXT="${PROJECT_VERSION}")
+webfront_use_native_window(localmind)
+webfront_embed_directory(localmind ui CLASS AppUI NAMESPACE lmui EXCLUDE "(^|/)[.]")
+webfront_disable_module_scan(localmind)
+localmind_enable_cache(localmind)
+
+if(LOCALMIND_BUILD_TESTS)
+    enable_testing()
+    # The tests are scenarios of the behaviour-driven framework of WebFront (webfront::bdd): CTest gets one case per scenario.
+    add_executable(localmind_tests
+        tests/Main.cpp
+        tests/CoreTests.cpp
+        tests/TokenizerTests.cpp
+        tests/KernelTests.cpp
+        tests/OpenAiTests.cpp
+        tests/TraceTests.cpp
+        tests/EngineTests.cpp
+        tests/ModelTests.cpp)
+    target_link_libraries(localmind_tests PRIVATE localmind_core WebFront::Bdd)
+    target_compile_definitions(localmind_tests PRIVATE LOCALMIND_TEST_DATA="${CMAKE_CURRENT_SOURCE_DIR}/tests/data")
+    localmind_enable_cache(localmind_tests)
+    # The run with the real model (LOCALMIND_TEST_MODEL) reads thousands of tokens on the CPU by default: the timeout lets it finish.
+    webfront_bdd_discover_tests(localmind_tests TEST_PREFIX "LocalMind." PROPERTIES TIMEOUT 7200)
+endif()

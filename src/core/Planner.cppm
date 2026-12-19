@@ -1,0 +1,81 @@
+// SPDX-License-Identifier: Apache-2.0 OR CECILL-B
+// Author: Ambroise Leclerc
+// Created: 2026-12-18
+//
+// LocalMind — core
+// Role: Placement of the weights of a model between VRAM, RAM and SSD, from what the machine measured.
+// Thread: any (pure functions) | Alloc: heap
+// LLM: Implemented by PlannerImpl.cpp; see docs/adr/0003
+
+module;
+#include <cstdint>
+#include <string>
+#include <vector>
+export module lm.plan;
+import lm.hw;
+import lm.json;
+import lm.model;
+
+export namespace lm::plan {
+
+/// What the planner knows of a machine. Throughputs at 0 are replaced by cautious defaults derived from the links.
+struct Machine {
+    std::string   name;
+    std::string   gpuName;
+    bool          hasGpu  = false;
+    bool          unified = false;          // one memory pool for the CPU and the GPU
+    std::uint64_t vramBytes = 0;            // usable now by LocalMind (free device memory)
+    std::uint64_t ramBytes  = 0;            // usable now (available system memory)
+    std::uint64_t ssdFreeBytes = 0;
+    unsigned      cores = 0;
+    double        ramGBps  = 0;             // memory bandwidth the CPU kernels read weights at
+    double        pcieGBps = 0;             // host -> device
+    double        ssdGBps  = 0;             // parallel expert-sized direct reads
+    double        gpuGBps  = 0;             // weight bytes the GPU kernels read per second
+    bool          measured = false;         // the throughputs come from the probes of this machine
+    std::string   assumptions;              // what was assumed, for presets
+};
+
+struct Request {
+    std::uint64_t contextTokens = 32768;
+    bool          drafter = true;    // use the multi-token prediction head when the checkpoint has one
+    bool          vision  = false;   // keep the image tower loaded
+};
+
+enum class Tier { vram, ram, ssd };
+
+struct Allocation {
+    std::string   what;
+    Tier          tier = Tier::ram;
+    std::uint64_t bytes = 0;
+    std::string   note;
+};
+
+enum class Verdict { fluent, usable, slow, impractical };
+
+struct Plan {
+    std::vector<Allocation>  allocations;
+    std::uint64_t            vramBytes = 0, ramBytes = 0, ssdBytes = 0;          // what the plan uses
+    std::uint64_t            vramBudget = 0, ramBudget = 0;                        // what it may use
+    std::uint32_t            expertsVram = 0, expertsRam = 0, expertsSsd = 0;
+    double                   hitVram = 0, hitRam = 0, hitSsd = 0;                  // share of expert reads served per tier
+    double                   tokensPerSecond = 0;                                  // estimate, decode
+    double                   bytesPerTokenVram = 0, bytesPerTokenRam = 0, bytesPerTokenSsd = 0, bytesPerTokenPcie = 0;
+    bool                     drafter = false;
+    bool                     fits = true;
+    Verdict                  verdict = Verdict::impractical;
+    std::vector<std::string> notes;
+};
+
+/// The machine LocalMind runs on. Benchmarks are optional (null JSON when a probe was not run).
+Machine describe(const hw::Inventory& inventory, const hw::Sample& now, const Json& memoryBench, const Json& gpuBench, const Json& diskBench);
+
+/// Reference configurations LocalMind targets, to compare a model across machines without owning them.
+std::vector<Machine> presets();
+
+Plan place(const model::ModelInfo& model, const Machine& machine, const Request& request = {});
+
+Json toJson(const Machine& machine);
+Json toJson(const Plan& plan);
+
+}   // namespace lm::plan

@@ -1,0 +1,101 @@
+// SPDX-License-Identifier: Apache-2.0 OR CECILL-B
+// Author: Ambroise Leclerc
+// Created: 2026-12-18
+//
+// LocalMind — app
+// Role: Facade of the application services behind the interface; a plain header, everything travels as JSON text.
+// Thread: any (the calls are asynchronous; the services run on workers) | Alloc: heap
+// LLM: Header-based code (WebFront, tools) includes this and never imports lm.* modules (docs/adr/0002); a change of the JSON contract goes with Api.cpp, Main.cpp and ui/app.js
+
+#pragma once
+
+#include <functional>
+#include <memory>
+#include <string>
+
+namespace lm::api {
+
+struct Options {
+    std::string modelsDirectory;   // empty: LOCALMIND_MODELS, else <data directory>/models
+    std::string mockTokenizer;     // a tekken.json: loads a scripted model instead of reading weights (development, tests)
+    std::string apiToken;          // the bearer token the HTTP API requires; empty: none (only for a server that listens on this machine alone)
+    bool        remote = false;    // the server listens beyond this machine: the Host header is not checked, the token is required
+};
+
+/// Starts the services: hardware inventory, telemetry sampling, worker threads.
+void start(const Options& options);
+/// Stops every thread started by start(). No callback runs after it returns.
+void stop();
+
+/// Admits a request of the API: the ticket it holds keeps the services alive, stop() waits for every ticket. Null once the server
+/// is stopping. Take it where the request arrives, before it goes to a thread of its own.
+std::shared_ptr<void> admitHttp();
+
+/// First step of a shutdown: the requests of the API in flight are asked to leave, the services stop calling the application.
+void quiesce();
+
+/// Receives a telemetry document about twice per second, from a thread of the services.
+void onTelemetry(std::function<void(const std::string& json)> sink);
+
+/// Receives the events of a generation, all with the `requestId` of the request (the one the interface gave, or the id of a completion
+/// of the HTTP API): {"type":"token","text":...,"reasoning":bool} (requests of the interface), {"type":"phase","phase":"prompt|reasoning|tools|answer|done",
+/// "t":seconds}, {"type":"stats", ...figures so far, see lm.trace}, {"type":"tool_call", ...} and {"type":"tool_result", ...} (the functions the model
+/// calls, and the results a request brings back), then {"type":"done", ...} (requests of the interface).
+void onGeneration(std::function<void(const std::string& json)> sink);
+
+/// Runs `method` with its JSON `arguments` on a worker thread and hands the JSON result to `done`
+/// ({"error": "..."} on failure). Never blocks the caller: network and disk work happen on the worker.
+///
+///   hardware                                   inventory, benchmark results, planner view of the machine
+///   bench                                      runs the throughput probes (memory, PCIe, SSD) and stores them
+///   search    {query, author}                  repositories of the hub
+///   local                                      models on this machine, each with its placement plan
+///   inspect   {repository, contextTokens, drafter, vision}
+///                                              repository content and placement, here and on reference machines
+///   download  {repository}   /   cancel {repository}
+///   load      {repository, trainedQuantization, gpu, contextTokens, drafter}
+///                                              loads a local model in the engine (one at a time); the drafter of multi-token
+///                                              prediction is loaded when the plan says so; drafter true or false forces it
+///   unload
+///   chat      {messages: [{role, content, toolCallId, toolCalls: [{id, name, arguments}]}], tools, maxTokens, temperature, reasoningEffort, seed}
+///                                              answers with the loaded model; the text streams through
+///                                              onGeneration, the result holds the statistics
+///   history   {includeText}                   the last requests (timeline, prompt tokens reused, cache samples, result), oldest first;
+///                                              the conversations are left out unless includeText is true
+///   exportHistory {includeText}                the same as JSON lines: {jsonl, count}. Memory only, never written to disk by LocalMind
+///   clearHistory
+///   stop                                       interrupts the generation in progress
+void call(const std::string& method, const std::string& arguments, std::function<void(const std::string& json)> done);
+
+/// A request of the OpenAI-compatible HTTP API (/v1/...), as the server hands it over.
+struct HttpRequest {
+    std::string method, path, body;
+    std::string host, origin, authorization;   // the Host, Origin and Authorization headers, empty when absent
+    std::function<bool()> clientGone;   // true once the client has left: the generation stops
+};
+
+/// Answers a request of the HTTP API, blocking until the answer is complete. `begin(status, contentType)` is called
+/// once, before the first byte; `write(bytes)` then sends the body piece by piece (a stream of server-sent events
+/// writes as the model speaks) and returns false once the client is gone, which stops the generation.
+void handleHttp(const HttpRequest& request, const std::function<void(int status, const std::string& contentType)>& begin, const std::function<bool(const std::string& bytes)>& write);
+
+/// One-shot variants for the command line (blocking).
+std::string callNow(const std::string& method, const std::string& arguments);
+
+/// Command-line generation: loads a local model and answers one prompt, streaming the text to `out`.
+struct RunOptions {
+    std::string repository, prompt, system, reasoningEffort;
+    unsigned    maxTokens = 256, threads = 0;
+    float       temperature = 1.0F;
+    unsigned long long seed = 0;
+    bool        trainedQuantization = true;
+    int         gpu = -2;   // Vulkan index; -1: CPU only; -2: the adapter the planner chose
+    int         drafter = -1;   // multi-token prediction: 1 on, 0 off, -1 as the plan says
+};
+/// Returns the statistics of the run as JSON ({"error": ...} on failure). `out(text, reasoning)` gets each piece.
+std::string run(const RunOptions& options, const std::function<void(const std::string& text, bool reasoning)>& out,
+                const std::function<void(double fraction, const std::string& stage)>& progress = {});
+
+const char* version();
+
+}   // namespace lm::api

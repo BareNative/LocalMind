@@ -1,0 +1,189 @@
+// SPDX-License-Identifier: Apache-2.0 OR CECILL-B
+// Author: Ambroise Leclerc
+// Created: 2026-12-18
+//
+// LocalMind — core
+// Role: Hardware inventory, live telemetry and throughput probes (RAM, VRAM, PCIe, SSD).
+// Thread: any (values; sampling keeps its state in HardwareProbe.cpp) | Alloc: heap
+// LLM: The planner places weights from what this module measures, not from datasheets (docs/adr/0003)
+
+// The placement of the weights of a model between VRAM, RAM and SSD is decided from what this module measures, not
+// from what the hardware advertises: a PCIe 4.0 x16 slot wired x4, a QLC drive or single-channel memory change the
+// plan more than the name of the GPU does.
+module;
+#include <cstdint>
+#include <functional>
+#include <string>
+#include <vector>
+export module lm.hw;
+import lm.json;
+
+export namespace lm::hw {
+
+struct Cpu {
+    std::string              name;
+    std::string              vendor;
+    std::string              architecture;   // x86_64, arm64
+    unsigned                 physicalCores = 0;
+    unsigned                 logicalCores  = 0;
+    unsigned                 performanceCores = 0;   // Apple silicon / hybrid x86; 0 when unknown
+    std::uint64_t            l3CacheBytes  = 0;
+    std::vector<std::string> features;   // avx2, avx512f, avx512_vnni, fma, f16c, neon, ...
+};
+
+struct Memory {
+    std::uint64_t totalBytes     = 0;
+    std::uint64_t availableBytes = 0;
+    std::uint64_t swapTotalBytes = 0;
+    std::uint64_t swapFreeBytes  = 0;
+    bool          unified        = false;   // CPU and GPU share the same memory (Apple silicon, Strix Halo)
+    std::string   description;              // "4x 32 GiB DDR4 3200" when the platform tells
+};
+
+enum class GpuKind { discrete, integrated, software, other };
+
+struct Gpu {
+    std::string   name;
+    std::string   vendor;          // AMD, NVIDIA, Intel, Apple
+    GpuKind       kind = GpuKind::other;
+    std::string   driver;
+    std::string   apiVersion;      // Vulkan version of the driver
+    std::uint32_t vendorId = 0, deviceId = 0;
+    std::uint64_t vramTotalBytes   = 0;   // device-local memory
+    std::uint64_t vramUsedBytes    = 0;
+    std::uint64_t sharedTotalBytes = 0;   // host-visible memory the GPU may map (GTT, unified memory)
+    std::uint64_t sharedUsedBytes  = 0;
+    // PCIe link of the device as negotiated now, and the best both ends are capable of.
+    double        linkSpeedGTs = 0, linkMaxSpeedGTs = 0;
+    unsigned      linkWidth = 0, linkMaxWidth = 0;
+    double        linkTheoreticalGBps = 0;   // after 128b/130b (or 8b/10b) encoding
+    std::string   pciAddress;
+    std::string   sysfsPath;               // Linux: /sys/class/drm/cardN/device
+    int           vulkanIndex = -1;        // index among the Vulkan physical devices, -1 when Vulkan does not see it
+    bool          fp16 = false, int8 = false, int16 = false;
+    std::uint64_t maxAllocationBytes = 0;
+    std::uint64_t maxBufferBytes     = 0;
+};
+
+struct Disk {
+    std::string   mountPoint;
+    std::string   device;      // nvme2n1
+    std::string   model;
+    std::string   transport;   // nvme, sata, usb
+    std::string   fileSystem;
+    bool          rotational = false;
+    bool          holdsModelCache = false;   // the volume of the hub cache: where a download goes
+    std::uint64_t totalBytes = 0;
+    std::uint64_t freeBytes  = 0;
+    double        linkSpeedGTs = 0;   // NVMe: negotiated PCIe link
+    unsigned      linkWidth    = 0;
+};
+
+struct Inventory {
+    std::string       hostName;
+    std::string       os;
+    std::string       kernel;
+    Cpu               cpu;
+    Memory            memory;
+    std::vector<Gpu>  gpus;
+    std::vector<Disk> disks;
+};
+
+struct GpuSample {
+    double        busyPercent = -1;   // -1: not available
+    std::uint64_t vramUsedBytes = 0, vramTotalBytes = 0;
+    std::uint64_t sharedUsedBytes = 0;
+    double        temperatureC = -1;
+    double        powerWatts   = -1;
+    double        fanPercent   = -1;
+    double        clockMHz     = -1;
+};
+
+struct DiskSample {
+    std::string device;
+    double      readBytesPerSecond  = 0;
+    double      writeBytesPerSecond = 0;
+    double      busyPercent         = 0;
+};
+
+struct Sample {
+    double                  timestamp = 0;   // seconds, monotonic
+    double                  cpuPercent = 0;
+    std::vector<double>     corePercent;
+    double                  cpuTemperatureC = -1;
+    std::uint64_t           memoryUsedBytes = 0, memoryAvailableBytes = 0, memoryCachedBytes = 0;
+    std::uint64_t           swapUsedBytes = 0;
+    std::uint64_t           processResidentBytes = 0;
+    std::vector<GpuSample>  gpus;
+    std::vector<DiskSample> disks;
+};
+
+/// Static description of the machine. Cheap enough to call at start-up (tens of milliseconds).
+Inventory probe();
+
+/// Stateful sampler: rates are computed against the previous call.
+class Sampler {
+public:
+    explicit Sampler(const Inventory& inventory);
+    ~Sampler();
+    Sampler(const Sampler&)            = delete;
+    Sampler& operator=(const Sampler&) = delete;
+    Sample sample();
+
+private:
+    struct State;
+    State* state;
+};
+
+// --- Throughput probes ------------------------------------------------------------------------------------------
+
+struct MemoryBench {
+    double copyGBps1Thread = 0;     // large memcpy, one thread
+    double copyGBpsAllThreads = 0;  // sum over all physical cores: the memory bandwidth weights are read at
+    unsigned threads = 0;
+};
+
+struct DiskBench {
+    std::string path;
+    bool        direct = false;         // the page cache was bypassed
+    double      sequentialGBps = 0;     // 1 thread, large blocks
+    double      parallelGBps = 0;       // several threads, expert-sized (3 MiB) random blocks: the SSD tier workload
+    double      randomBlockLatencyMs = 0;
+    std::string error;
+};
+
+struct GpuBench {
+    int         vulkanIndex = -1;
+    double      uploadGBps = 0;     // host -> device: what a missed expert costs on the PCIe link
+    double      downloadGBps = 0;
+    std::string error;
+};
+
+using Progress = std::function<void(double fraction, const std::string& stage)>;
+
+MemoryBench benchMemory(const Inventory& inventory, const Progress& progress = {});
+/// Reads `bytes` of the file at `path` (a model shard, typically); creates a scratch file there when it is a directory.
+DiskBench   benchDisk(const std::string& path, std::uint64_t bytes = std::uint64_t{2} << 30, const Progress& progress = {});
+GpuBench    benchGpuTransfer(int vulkanIndex, const Progress& progress = {});
+
+// --- GPU enumeration (Vulkan), implemented in Gpu.cpp ---------------------------------------------------------------
+
+/// Adapters as Vulkan sees them; empty when LocalMind is built without Vulkan or no loader is installed.
+std::vector<Gpu> enumerateVulkan();
+/// Fills the memory budget (used / total) of the adapter from VK_EXT_memory_budget; false when not available.
+bool vulkanMemoryBudget(int vulkanIndex, std::uint64_t& deviceUsed, std::uint64_t& deviceBudget, std::uint64_t& sharedUsed);
+
+/// The process-wide Vulkan instance and one of its physical devices, as opaque handles (VkInstance, VkPhysicalDevice)
+/// for the compute backend; null when Vulkan is not available.
+void* vulkanInstance();
+void* vulkanPhysicalDevice(int vulkanIndex);
+
+// --- JSON for the interface ------------------------------------------------------------------------------------------
+
+Json toJson(const Inventory& inventory);
+Json toJson(const Sample& sample);
+Json toJson(const MemoryBench& bench);
+Json toJson(const DiskBench& bench);
+Json toJson(const GpuBench& bench);
+
+}   // namespace lm::hw

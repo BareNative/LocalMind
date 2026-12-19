@@ -1,0 +1,113 @@
+<!doctype html>
+<!--
+SPDX-License-Identifier: Apache-2.0 OR CECILL-B
+Author: Ambroise Leclerc
+Created: 2026-12-18
+
+LocalMind — ui
+Role: Page of the interface; the panels are filled by app.js.
+Thread: browser main thread | Alloc: heap
+LLM: Embedded in the executable with the other files of ui/
+-->
+<html lang="fr">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>LocalMind</title>
+<link rel="stylesheet" href="/style.css">
+<script src="/WebFront.js"></script>
+<script type="module" src="/app.js"></script>
+</head>
+<body>
+<header class="top">
+  <div class="brand"><span class="mark"></span><h1>LocalMind</h1><span id="version" class="dim"></span></div>
+  <div id="host" class="dim"></div>
+  <div id="link" class="pill">connexion…</div>
+</header>
+
+<main>
+  <section id="machine">
+    <div class="section-head">
+      <h2>Machine</h2>
+      <p class="dim">Le matériel sur lequel les modèles s'exécutent, avec les bus qui relient ses composants. Les poids d'un modèle circulent du SSD vers la RAM puis vers le GPU : le placement se décide à partir des débits mesurés, pas des débits annoncés.</p>
+      <button id="bench" class="primary">Mesurer les débits</button>
+    </div>
+    <div class="progress" id="bench-progress" hidden><i></i><span></span></div>
+    <div id="machine-view" class="machine-view" aria-live="off"></div>
+  </section>
+
+  <section id="models">
+    <div class="section-head">
+      <h2>Modèles</h2>
+      <p class="dim">Modèles Mistral présents sur cette machine et sur Hugging Face. La cible principale est Mistral 5 Nano.</p>
+      <form id="search">
+        <input id="query" type="search" placeholder="Rechercher sur Hugging Face (ex. NemoChonk, Ministral, Small)…" autocomplete="off">
+        <input id="author" type="text" value="mistralai" title="Organisation" aria-label="Organisation">
+        <button class="primary">Rechercher</button>
+      </form>
+    </div>
+    <div class="split">
+      <div class="lists">
+        <h4>Sur cette machine</h4>
+        <ul id="local-list" class="model-list"><li class="dim">recherche…</li></ul>
+        <h4>Hugging Face</h4>
+        <ul id="remote-list" class="model-list"><li class="dim">recherche…</li></ul>
+      </div>
+      <div class="detail card" id="detail">
+        <p class="dim">Choisissez un modèle pour voir son contenu et la façon dont LocalMind répartirait ses poids entre VRAM, RAM et SSD.</p>
+      </div>
+    </div>
+  </section>
+  <section id="chat">
+    <div class="section-head">
+      <h2>Conversation</h2>
+      <p class="dim">Chargez un modèle présent sur cette machine depuis sa fiche, puis écrivez. <span id="engine-model"></span></p>
+      <button id="unload" hidden>Décharger</button>
+    </div>
+    <div class="progress" id="load-progress" hidden><i></i><span></span></div>
+    <div class="split chat">
+      <div class="card talk">
+        <div id="messages" class="messages"></div>
+        <form id="chat-form">
+          <textarea id="prompt" rows="3" placeholder="Votre message (Entrée pour envoyer, Maj+Entrée pour une nouvelle ligne)"></textarea>
+          <div class="row">
+            <label>Raisonnement <select id="effort"><option value="low">faible</option><option value="high" selected>élevé</option><option value="max">maximal</option></select></label>
+            <label>Température <input id="temperature" type="range" min="0" max="1.5" step="0.1" value="1"> <b id="temperature-value">1</b></label>
+            <label>Tokens max. <input id="max-tokens" type="number" min="16" max="8192" step="16" value="512"></label>
+            <span style="flex:1"></span>
+            <button type="button" id="clear">Effacer</button>
+            <button type="button" id="stop" hidden>Arrêter</button>
+            <button class="primary" id="send" disabled>Envoyer</button>
+          </div>
+        </form>
+      </div>
+      <div class="card">
+        <h3>Moteur</h3>
+        <p class="name" id="engine-backend" style="margin-top:4px"></p>
+        <div class="speed" style="margin-top:8px"><span class="n" id="speed">–</span><span>tokens/s en génération</span></div>
+        <p class="dim" id="prompt-speed"></p>
+        <h4>Temps par partie du modèle</h4>
+        <div class="stack" id="time-stack"></div>
+        <div class="keys" id="time-keys"></div>
+        <p class="dim" id="expert-stats" style="margin-top:12px"></p>
+        <div id="cache-box" hidden>
+          <h4>Cache d'experts en VRAM</h4>
+          <div class="bar vram"><i class="used" id="cache-fill"></i></div>
+          <p class="dim" id="cache-text" style="margin-top:4px"></p>
+          <div class="stack" id="hit-stack" style="height:12px;margin-top:10px"></div>
+          <p class="dim" id="hit-text" style="margin-top:4px"></p>
+        </div>
+      </div>
+    </div>
+  </section>
+  <section id="panels" aria-label="Suivi d'une requête">
+    <div class="section-head">
+      <h2>Suivi en direct</h2>
+      <p class="dim">Le raisonnement, les appels d'outils et le moteur, pour la requête en cours, qu'elle vienne de la conversation ou de l'API.</p>
+    </div>
+    <div id="panel-grid" class="panel-grid"></div>
+  </section>
+</main>
+<footer class="dim">LocalMind — inférence locale sur du matériel courant. Interface servie par WebFront.</footer>
+</body>
+</html>

@@ -1,0 +1,169 @@
+// SPDX-License-Identifier: Apache-2.0 OR CECILL-B
+// Author: Ambroise Leclerc
+// Created: 2026-12-18
+//
+// LocalMind — core
+// Role: Inference engine interface: one Engine holds one loaded model and one conversation state.
+// Thread: single (one generation at a time; Api.cpp serialises) | Alloc: heap
+// LLM: Implementations: EngineNemoChonk.cpp (reference) and EngineMock.cpp (scripted); Sampling.cpp holds the choice of tokens
+
+module;
+#include <algorithm>
+#include <cstddef>
+#include <cstdint>
+#include <functional>
+#include <memory>
+#include <random>
+#include <span>
+#include <stdexcept>
+#include <string>
+#include <utility>
+#include <vector>
+export module lm.engine;
+import lm.json;
+import lm.model;
+import lm.tokenizer;
+
+export namespace lm::engine {
+
+struct LoadOptions {
+    /// Reproduce the FP8 quantisation of activations, attention cache and indexer the model was trained with.
+    /// Off: full-precision intermediates (the "A16" fallback of the reference implementation), slightly faster.
+    bool         trainedQuantization = true;
+    unsigned     threads = 0;   // 0: the physical cores
+    /// Vulkan index of the adapter that holds the trunk and computes its products; -1: CPU only.
+    int           gpu = -1;
+    /// Device memory the engine may use; 0: what the adapter reports as free, minus a margin.
+    std::uint64_t vramBudgetBytes = 0;
+    /// Load the drafter of multi-token prediction when the checkpoint has one.
+    bool          drafter = false;
+};
+
+struct SamplingOptions {
+    std::uint32_t maxTokens   = 256;
+    float         temperature = 1.0F;   // 0: greedy
+    float         topP        = 1.0F;
+    float         minP        = 0.005F;   // Mistral's recommended setting for Mistral 5
+    std::uint64_t seed        = 0;        // 0: from the clock
+    std::string   reasoningEffort;        // low, high, max; empty: the default of the model
+    /// Polled before every token, those of the prompt included: true ends the generation with the stop reason `cancelled`.
+    std::function<bool()> cancelled;
+    Json          tools;                  // the functions the model may call, in the form Tokenizer::encodeChat takes; null: none
+    /// With a drafter: how many tokens it proposes before each pass of the trunk (at most its depth; 0: none). The generation
+    /// is distributed as without it, and with temperature 0 is the same, only faster or slower.
+    std::uint32_t draftTokens = 3;
+    /// For tests, with temperature 0: may replace what the drafter proposed before the trunk judges it.
+    std::function<void(std::vector<std::int32_t>&)> reviseDraft;
+};
+
+/// Time and traffic of the last generation: what the interface shows while tokens stream.
+struct Stats {
+    std::uint32_t promptTokens = 0, generatedTokens = 0;
+    std::uint32_t reusedTokens = 0;         // tokens of the prompt the conversation state already held: not computed again
+    double        promptSeconds = 0, generationSeconds = 0;
+    // Seconds per part of the model, summed over the tokens this generation processed.
+    double        linearAttentionSeconds = 0, sparseAttentionSeconds = 0, routedExpertSeconds = 0, sharedExpertSeconds = 0, headSeconds = 0, residualSeconds = 0;
+    std::uint64_t expertReads = 0;          // routed experts evaluated
+    std::uint64_t expertBytes = 0;          // weight bytes they read
+    std::uint64_t distinctExperts = 0;      // different (layer, expert) pairs touched so far
+    // Expert cache in device memory (zero on the CPU engine)
+    std::uint64_t expertHits = 0, expertMisses = 0;   // reads served by the cache / computed by the CPU
+    std::uint64_t expertUploads = 0, expertUploadBytes = 0;   // experts copied to the device
+    std::uint32_t cacheSlots = 0, cacheUsed = 0;
+    // Sparse attention: bytes of the attention cache (FP8 keys, values and indexer keys), selections made by the indexer
+    // (only when the context is longer than dsa.topk), and those that were not topK distinct cached positions.
+    std::uint64_t attentionCacheBytes = 0, indexerRuns = 0, selectionFaults = 0;
+    // Multi-token prediction: tokens the drafter proposed to the trunk, those the trunk accepted, and the time the drafter took.
+    std::uint64_t draftedTokens = 0, acceptedTokens = 0;
+    double        draftSeconds = 0;
+    std::string   stopReason;               // eos, length, cancelled
+};
+
+struct TokenEvent {
+    std::int32_t id = 0;
+    std::string  text;        // bytes of the token (may end in the middle of a UTF-8 character)
+    bool         reasoning = false;   // inside [THINK] ... [/THINK]
+};
+
+/// What a token is drawn from: the candidates the sampling options leave, most likely first, with weights of sum `total`.
+struct Distribution {
+    std::vector<std::pair<float, std::int32_t>> candidates;
+    double                                      total  = 0;
+    bool                                        greedy = false;   // one candidate, taken without drawing
+    double                                      probability(std::int32_t token) const;
+};
+
+Distribution distribution(const std::vector<float>& logits, const SamplingOptions& options);
+std::int32_t draw(const Distribution& from, std::mt19937_64& random);
+
+/// The verdict of the trunk on one drafted token (docs/spec, F.6). Accepted: `token` is the drafted one. Refused: `token`
+/// takes its place, and what was drafted after it is dropped.
+struct Speculation {
+    bool         accepted = false;
+    std::int32_t token    = 0;
+};
+/// `drafted` was drawn from `draft`; the result is distributed as `target`, whatever `draft` is.
+Speculation speculate(std::int32_t drafted, const Distribution& draft, const Distribution& target, std::mt19937_64& random);
+
+/// Where to resume a conversation: how many tokens of `prompt` need not be fed again. The state follows `fed`, the
+/// tokens it has seen; the recurrent memories cannot step back, except to `checkpoint`, a saved position of `fed`
+/// (0: none). The last token of the prompt is always fed, for its logits. Returns fed.size() to go on from the live
+/// state, `checkpoint` to restore it, 0 to start over.
+inline std::size_t resumePoint(std::span<const std::int32_t> fed, std::size_t checkpoint, std::span<const std::int32_t> prompt) {
+    if (prompt.empty()) return 0;
+    const auto        mismatch = std::ranges::mismatch(fed, prompt).in1;
+    const std::size_t limit    = std::min(static_cast<std::size_t>(mismatch - fed.begin()), prompt.size() - 1);
+    if (fed.size() <= limit) return fed.size();
+    return checkpoint <= limit ? checkpoint : 0;
+}
+
+class Engine {
+public:
+    virtual ~Engine() = default;
+
+    /// Forgets the conversation: attention caches and recurrent states go back to empty.
+    virtual void reset() = 0;
+    /// Feeds one token and returns the logits of the next one (vocabulary-sized), or nothing when `wantLogits`
+    /// is false (the head is then skipped: prompt tokens but the last do not need it).
+    virtual const std::vector<float>* forward(std::int32_t token, bool wantLogits) = 0;
+    virtual std::uint64_t position() const = 0;   // tokens fed since reset()
+    /// Feeds several tokens in one pass and returns the logits after each of them: what forward() gives token by token. The
+    /// tokens after the first may be guesses, to be taken back with rollBack().
+    virtual std::vector<std::vector<float>> forwardMany(std::span<const std::int32_t> /*tokens*/) { throw std::runtime_error("this engine reads one token at a time"); }
+    /// Takes back the end of the last forwardMany(): the state becomes the one after its first `kept` tokens (at least one).
+    /// Allowed once, before anything else changes the state.
+    virtual void rollBack(std::size_t /*kept*/) { throw std::runtime_error("there is nothing to take back"); }
+    /// The tokens the drafter proposes after `next`, the token that follows those fed so far (and is not fed yet): the most
+    /// likely one at each of the next positions, as many as the depth of the drafter. Leaves the state as it was. Empty
+    /// without a drafter or before any token was fed.
+    virtual std::vector<std::int32_t> draft(std::int32_t /*next*/) { return {}; }
+
+    /// Runs a conversation: tokenises `messages`, feeds the prompt, samples until end of sequence or `maxTokens`.
+    /// `onToken` returns false to stop. What the prompt shares with the conversation so far is not fed again
+    /// (see resumePoint); the result is the one a full reading gives.
+    virtual Stats generate(const std::vector<ChatMessage>& messages, const SamplingOptions& options, const std::function<bool(const TokenEvent&)>& onToken) = 0;
+
+    virtual const Tokenizer& tokenizer() const = 0;
+    virtual Stats            stats() const = 0;
+    /// Where the model runs: {backend, device, vramBytes, threads}.
+    virtual Json             description() const = 0;
+    /// Tokens the context can hold (prompt and answer); 0 when the engine sets no limit.
+    virtual std::uint64_t    contextWindow() const { return 0; }
+    /// How many tokens of a prompt are processed together (0 or 1: one by one, as while generating). The result is the same.
+    virtual void             setPromptChunk(std::size_t) {}
+    /// How often each routed expert was selected since the model was loaded: [moeLayer][expert]. The profile the
+    /// expert cache is ordered by.
+    virtual const std::vector<std::vector<std::uint32_t>>& expertUsage() const = 0;
+};
+
+/// Loads a model LocalMind has an engine for; throws std::runtime_error otherwise or when a tensor is missing.
+/// `progress` receives a fraction and a stage while the files are mapped.
+std::unique_ptr<Engine> load(const model::ModelInfo& model, const LoadOptions& options = {}, const std::function<void(double, const std::string&)>& progress = {});
+
+/// A scripted engine on a real tokeniser (`tekkenPath`): it reasons briefly, then repeats the question. For the interface, the
+/// HTTP API and their tests, without a 60 GB model.
+std::unique_ptr<Engine> loadMock(const std::string& tekkenPath);
+
+Json toJson(const Stats& stats);
+
+}   // namespace lm::engine
