@@ -57,7 +57,7 @@ répétitions, les experts routés passent de 63 à 65 ms par token à 57 à 58 
 mémoire et de la répartition entre les fils n'a pas été mesurée.
 
 **Écart des sorties.** Trois prompts (anglais, français, code), 453 positions de réponse générées par la référence puis relues
-par chaque chemin (les mêmes tokens). La divergence est celle de Kullback-Leibler depuis la référence (flottants, activations
+par chaque chemin (les mêmes tokens). Mesuré avec l'arrondi `x / échelle`, qui ne donne d'autres entiers que près des égalités. La divergence est celle de Kullback-Leibler depuis la référence (flottants, activations
 FP8).
 
 | Chemin | même token le plus probable | divergence moyenne | la plus grande |
