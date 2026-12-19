@@ -149,6 +149,13 @@ void layerNorm(const float* in, const std::uint16_t* gain, const std::uint16_t* 
 /// softmax with its weights rounded to BF16, and the weighted values, rounded to BF16.
 void attendHead(const float* query, const float* keys, const float* values, std::size_t count, std::size_t width, float* out);
 
+/// The router of a mixture of experts: into `order` the k experts of highest biased score (the bias added to the sigmoid of
+/// the logit in the score space, to the logit otherwise), best first, ties to the lowest index; into `weights` the sigmoids of
+/// their logits, normalised to sum to `scale`.
+void routeExperts(const float* logits, const float* bias, std::size_t experts, std::size_t k, bool scoreSpace, float scale, std::uint32_t* order, float* weights);
+/// out = BF16(sum over k of weights[k] * outputs[k]), each output `count` values, one after the other.
+void mixOutputs(const float* weights, const float* outputs, std::size_t k, std::size_t count, float* out);
+
 /// relu(scale * tanh(x / scale))^2, rounded to BF16: the activation of every feed-forward of Mistral 5.
 void clampedRelu2(float* x, std::size_t count, float scale);
 
@@ -646,6 +653,27 @@ void attendHead(const float* query, const float* keys, const float* values, std:
     }
     const float inverse = static_cast<float>(1.0 / total);
     for (std::size_t i = 0; i < width; ++i) out[i] = roundBf16(out[i] * inverse);
+}
+
+void routeExperts(const float* logits, const float* bias, std::size_t experts, std::size_t k, bool scoreSpace, float scale, std::uint32_t* order, float* weights) {
+    std::vector<float>         key(experts);
+    std::vector<std::uint32_t> all(experts);
+    for (std::size_t e = 0; e < experts; ++e) key[e] = scoreSpace ? sigmoid(logits[e]) + bias[e] : logits[e] + bias[e];
+    std::iota(all.begin(), all.end(), 0U);
+    std::partial_sort(all.begin(), all.begin() + static_cast<std::ptrdiff_t>(k), all.end(), [&](std::uint32_t l, std::uint32_t r) { return key[l] != key[r] ? key[l] > key[r] : l < r; });
+    float total = 0;
+    for (std::size_t j = 0; j < k; ++j) {
+        order[j] = all[j];
+        total += weights[j] = sigmoid(logits[all[j]]);
+    }
+    for (std::size_t j = 0; j < k; ++j) weights[j] = weights[j] / total * scale;
+}
+
+void mixOutputs(const float* weights, const float* outputs, std::size_t k, std::size_t count, float* out) {
+    std::fill(out, out + count, 0.0F);
+    for (std::size_t j = 0; j < k; ++j)
+        for (std::size_t i = 0; i < count; ++i) out[i] += weights[j] * outputs[j * count + i];
+    for (std::size_t i = 0; i < count; ++i) out[i] = roundBf16(out[i]);
 }
 
 void clampedRelu2(float* x, std::size_t count, float scale) {

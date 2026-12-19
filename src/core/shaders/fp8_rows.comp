@@ -9,6 +9,7 @@
 
 #version 450
 layout(local_size_x = 64) in;
+layout(constant_id = 0) const uint HALTABLE = 0u;   // of a program that stops at its flag
 layout(std430, set = 0, binding = 1) buffer Work { uint s[]; };   // floats as their bits
 layout(push_constant) uniform Parameters {
     uint blocks;      // of all the rows
@@ -39,6 +40,7 @@ uint encode(float value) {
 }
 
 void main() {
+    if (HALTABLE != 0u && s[0] != 0u) return;
     const uint b = gl_GlobalInvocationID.x;
     if (b >= p.blocks) return;
     const uint source = p.inputAt + b * p.block;

@@ -11,6 +11,7 @@
 // workgroups share the rows and the columns as in matvec_bf16.comp.
 #version 450
 layout(local_size_x = 64) in;
+layout(constant_id = 0) const uint HALTABLE = 0u;   // of a program that stops at its flag
 layout(std430, set = 0, binding = 0) readonly buffer Weights { uint w[]; };
 layout(std430, set = 0, binding = 1) readonly buffer Input { float x[]; };
 layout(std430, set = 0, binding = 2) writeonly buffer Output { float y[]; };
@@ -32,6 +33,7 @@ float value(uint code) {
 }
 
 void main() {
+    if (HALTABLE != 0u && floatBitsToUint(x[0]) != 0u) return;
     const uint me       = gl_LocalInvocationID.x;
     const uint firstRow = gl_WorkGroupID.x * 64u;
     const uint rows     = min(64u, p.rows - firstRow);

@@ -9,6 +9,7 @@
 
 #version 450
 layout(local_size_x = 64) in;
+layout(constant_id = 0) const uint HALTABLE = 0u;   // of a program that stops at its flag
 layout(std430, set = 0, binding = 1) buffer Work { uint s[]; };   // floats as their bits
 layout(push_constant) uniform Parameters {
     uint pass;
@@ -47,6 +48,7 @@ float cached(uint codesAt, uint scalesAt, uint j, uint i) {
 }
 
 void main() {
+    if (HALTABLE != 0u && s[0] != 0u) return;
     const uint index  = gl_GlobalInvocationID.x;
     const uint totals = p.scratchAt + p.heads * p.count;
     if (p.pass == 0u) {

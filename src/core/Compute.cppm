@@ -9,6 +9,7 @@
 // LLM: Implemented by ComputeVulkan.cpp; every product and every step of a program must match the CPU kernels of Kernels.cppm (tests/KernelTests.cpp, tests/GpuStepTests.cpp)
 
 module;
+#include <array>
 #include <cstdint>
 #include <memory>
 #include <span>
@@ -56,7 +57,7 @@ struct GdpSizes {
 /// (Device::reserveWorkingMemory). The pointers given to upload() and download() must stay valid until run() returns.
 class Program {
 public:
-    enum class Kind { upload, download, zero, copy, save, restore, matvec, roundBf16, fakeQuantFp8, gdpConvolve, gdpRecur, gdpGate, mixStreams, writeStreams, rmsNorm, clampedRelu2, add, fp8Rows, layerNorm, indexerScores, topK, sparseAttend };
+    enum class Kind { upload, download, zero, copy, save, restore, matvec, roundBf16, fakeQuantFp8, gdpConvolve, gdpRecur, gdpGate, mixStreams, writeStreams, rmsNorm, clampedRelu2, add, fp8Rows, layerNorm, indexerScores, topK, sparseAttend, route, routedProducts, mixExperts, mark };
     struct Step {
         Kind          kind{};
         MatrixId      matrix{};   // of a product, or the constants of a step
@@ -140,13 +141,36 @@ public:
     }
     static constexpr Address everyPosition = 0xFFFFFFFF;
 
+    /// lm::kernels::routeExperts: `bias` holds one float per expert, `table` their slot in the cache of experts as 32-bit
+    /// integers (0xFFFFFFFF: absent). `chosen` receives 3 k words: the k experts, their slots, their weights. A chosen expert
+    /// that is absent writes `halt`, when not zero, in the flag of the program (stopAtFlag).
+    void route(MatrixId bias, Address logits, std::uint32_t experts, std::uint32_t k, bool scoreSpace, float scale, Address table, Address chosen, std::uint32_t halt) {
+        add({.kind = Kind::route, .matrix = bias, .at = {logits, table, chosen}, .count = experts, .gdp = {.heads = k, .keyDim = scoreSpace ? 1U : 0U, .valueDim = halt}, .epsilon = scale});
+    }
+    /// The k experts that route() chose, on `latent` values from `latent`, as Device::submitExperts computes them: hidden
+    /// activations in `hidden` (k x the hidden size), outputs in `outputs` (k x latent). Float experts only.
+    void routedProducts(Address chosen, std::uint32_t k, Address latent, Address hidden, Address outputs) { add({.kind = Kind::routedProducts, .at = {chosen, latent, hidden, outputs}, .count = k}); }
+    /// lm::kernels::mixOutputs of the k outputs of `count` values, with the weights of `chosen`.
+    void mixExperts(Address chosen, Address outputs, std::uint32_t k, std::uint32_t count, Address out) { add({.kind = Kind::mixExperts, .at = {chosen, outputs, out, k}, .count = count}); }
+    /// The time the device spends from here to the next mark is `part`'s (below parts): Device::partSeconds().
+    void mark(std::uint32_t part) { add({.kind = Kind::mark, .count = part}); }
+    static constexpr std::uint32_t parts = 8;
+    /// Float 0 of the working memory becomes a flag: once it is not zero, the steps that follow compute nothing (their
+    /// copies, saves and transfers still happen). The program must not write it otherwise, and the host clears it.
+    void stopAtFlag() { stopping = true; }
+    bool stops() const { return stopping; }
+
     const std::vector<Step>& steps() const { return list; }
     bool                     empty() const { return list.empty(); }
-    void                     clear() { list.clear(); }
+    void                     clear() {
+        list.clear();
+        stopping = false;
+    }
 
 private:
     void              add(const Step& step) { list.push_back(step); }
     std::vector<Step> list;
+    bool              stopping = false;
 };
 
 class Device {
@@ -196,6 +220,9 @@ public:
     /// Between the two, run() may be called: the experts share nothing with the products.
     virtual void submitExperts(std::span<const std::uint32_t> slots, const float* latent) = 0;
     virtual void collectExperts(float* outputs) = 0;
+
+    /// Seconds the last program spent in each part it marked, from the clock of the device (zeros without one).
+    virtual std::array<double, Program::parts> partSeconds() const = 0;
 
     virtual std::uint64_t allocatedBytes() const = 0;
     virtual std::string   name() const           = 0;

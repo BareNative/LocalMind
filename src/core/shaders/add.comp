@@ -9,6 +9,7 @@
 
 #version 450
 layout(local_size_x = 64) in;
+layout(constant_id = 0) const uint HALTABLE = 0u;   // of a program that stops at its flag
 layout(std430, set = 0, binding = 1) buffer Work { float s[]; };
 layout(push_constant) uniform Parameters {
     uint count;
@@ -17,6 +18,7 @@ layout(push_constant) uniform Parameters {
 } p;
 
 void main() {
+    if (HALTABLE != 0u && floatBitsToUint(s[0]) != 0u) return;
     const uint i = gl_GlobalInvocationID.x;
     if (i >= p.count) return;
     s[p.toAt + i] += s[p.fromAt + i];
