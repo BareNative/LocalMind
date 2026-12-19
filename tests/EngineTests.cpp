@@ -19,6 +19,7 @@
 #include <filesystem>
 #include <fstream>
 #include <iterator>
+#include <limits>
 #include <random>
 #include <stdexcept>
 #include <system_error>
@@ -148,6 +149,8 @@ double difference(const std::vector<std::vector<float>>& reference, const std::v
     double worst = 0, scale = 0;
     for (std::size_t t = 0; t < reference.size(); ++t)
         for (std::size_t i = 0; i < reference[t].size(); ++i) {
+            // std::max would skip a NaN difference and let it pass as no difference at all.
+            if (!std::isfinite(reference[t][i]) || !std::isfinite(other[t][i])) return std::numeric_limits<double>::infinity();
             worst = std::max(worst, static_cast<double>(std::fabs(reference[t][i] - other[t][i])));
             scale = std::max(scale, static_cast<double>(std::fabs(reference[t][i])));
         }
