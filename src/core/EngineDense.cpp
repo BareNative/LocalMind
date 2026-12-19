@@ -187,7 +187,13 @@ namespace {
         g.headDim      = number("head_dim", "head_dim", g.heads > 0 ? static_cast<std::int64_t>(g.dim / g.heads) : 0);
         g.maxPositions = number("max_position_embeddings", "max_seq_len", 32768);
         g.normEpsilon  = static_cast<float>((p.contains("norm_eps") ? p["norm_eps"] : p["rms_norm_eps"]).asNumber(1e-5));
-        g.ropeTheta    = p["rope_theta"].asNumber(10000);
+        // Recent transformers keep the parameters of RoPE together; a scaling changes the angles and is not applied here.
+        const Json& rope = p["rope_parameters"];
+        g.ropeTheta      = (rope.contains("rope_theta") ? rope : p)["rope_theta"].asNumber(10000);
+        for (const Json* scaling : {&p["rope_scaling"], &rope}) {
+            const std::string kind = (scaling->contains("rope_type") ? (*scaling)["rope_type"] : (*scaling)["type"]).asString();
+            if (!scaling->isNull() && kind != "default" && !(scaling == &rope && kind.empty())) throw std::runtime_error("this engine does not scale RoPE (" + (kind.empty() ? std::string("unnamed") : kind) + ")");
+        }
         if (g.dim == 0 || g.layers == 0 || g.vocabulary == 0 || g.heads == 0 || g.kvHeads == 0 || g.heads % g.kvHeads != 0 || g.headDim == 0 || g.headDim % 2 != 0 || g.hidden == 0)
             throw std::runtime_error("unsupported geometry in the configuration of the model");
 
@@ -218,7 +224,8 @@ namespace {
         embedding = halves(interleaved ? "tok_embeddings.weight" : "model.embed_tokens.weight", g.vocabulary * g.dim);
         finalNorm = halves(interleaved ? "norm.weight" : "model.norm.weight", g.dim);
         const std::string output = interleaved ? "output.weight" : "lm_head.weight";
-        head = byName.contains(output) ? matrix(output, g.vocabulary, g.dim) : DenseMatrix{embedding, g.vocabulary, g.dim};   // tied
+        const bool        tied   = p["tie_word_embeddings"].asBool(false) || p["tied_embeddings"].asBool(false);
+        head                     = tied && !byName.contains(output) ? DenseMatrix{embedding, g.vocabulary, g.dim} : matrix(output, g.vocabulary, g.dim);
         if (progress) progress(1.0, "ready");
     }
 

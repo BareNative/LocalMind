@@ -129,3 +129,31 @@ const Scenario denseConversation{"The dense engine keeps what a prompt shares wi
         expect(second.first == fresh.first, "and the answer is the same");
     });
 }};
+
+const Scenario denseRefusals{"The dense engine refuses a model it would compute wrongly", [] {
+    given("a checkpoint with a scaled RoPE, and one that misses its output weights without being tied", [] {});
+    then("neither loads", [] {
+        const auto whole = lm::model::inspectDirectory(std::string(LOCALMIND_TEST_DATA) + "/dense/window/hf");
+        const auto refused = [](const lm::model::ModelInfo& info) {
+            try {
+                lm::engine::load(info);
+            }
+            catch (const std::runtime_error&) {
+                return true;
+            }
+            return false;
+        };
+        expect(!refused(whole), "the checkpoint itself loads");
+        for (const char* scaled : {R"({"rope_scaling":{"rope_type":"yarn","factor":4}})", R"({"rope_scaling":{"type":"linear","factor":2}})", R"({"rope_parameters":{"rope_type":"yarn","rope_theta":10000}})"}) {
+            auto info = whole;
+            for (const auto& [key, value] : lm::Json::parse(scaled).members()) info.parameters.set(key, value);
+            expect(refused(info), "a scaled RoPE is refused");
+        }
+        auto plain = whole;
+        plain.parameters.set("rope_parameters", lm::Json::parse(R"({"rope_type":"default","rope_theta":10000})"));
+        expect(!refused(plain), "the unscaled parameters of recent transformers are read");
+        auto headless = whole;
+        std::erase_if(headless.tensors, [](const lm::model::Tensor& t) { return t.name == "lm_head.weight"; });
+        expect(refused(headless), "a missing head is not replaced by the embeddings");
+    });
+}};
