@@ -111,6 +111,14 @@ namespace {
         return request;
     }
 
+    /// Whether to load the drafter: what the request forces (`drafter` true or false with `force`), else what the plan says
+    /// for the way the engine will compute (on the adapter `gpu`, or on the CPU alone when negative).
+    bool planDrafter(Services& s, const model::ModelInfo& info, const plan::Request& request, int gpu) {
+        auto machine = s.machine();
+        if (gpu < 0) machine.hasGpu = false, machine.unified = false;
+        return plan::place(info, machine, request).drafter;
+    }
+
     Json describeModel(Services& s, const model::ModelInfo& info, const plan::Request& request, bool withPresets) {
         const auto machine = s.machine();
         Json       out     = Json::object();
@@ -345,6 +353,7 @@ namespace {
             engine::LoadOptions options;
             options.trainedQuantization = arguments["trainedQuantization"].asBool(true);
             options.gpu                 = arguments["gpu"].isNumber() ? static_cast<int>(arguments["gpu"].asInt()) : s.defaultGpu();
+            options.drafter             = planDrafter(s, info, requestFrom(arguments), options.gpu);
             try {
                 s.engine = engine::load(info, options, [&](double fraction, const std::string& stage) {
                     const std::scoped_lock lock(s.mutex);
@@ -479,6 +488,7 @@ std::string run(const RunOptions& options, const std::function<void(const std::s
         load.trainedQuantization = options.trainedQuantization;
         load.threads             = options.threads;
         load.gpu                 = options.gpu == -2 ? services->defaultGpu() : options.gpu;
+        load.drafter             = options.drafter < 0 ? planDrafter(*services, info, plan::Request{}, load.gpu) : options.drafter > 0;
         const auto model = engine::load(info, load, progress);
         std::vector<ChatMessage> messages;
         if (!options.system.empty()) messages.push_back({"system", options.system});

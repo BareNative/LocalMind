@@ -24,7 +24,8 @@ C++23 (modules), [WebFront](https://github.com/ambroise-leclerc/WebFront) pour l
 | Moteur Mistral 5 Nano sur CPU (référence) | fonctionne : texte, raisonnement, émulation FP8 de l'entraînement |
 | API HTTP compatible OpenAI (`/v1/models`, `/v1/chat/completions` en flux, raisonnement séparé, appel de fonctions) | fonctionne en local ; testée avec le client Python d'OpenAI |
 | Moteur GPU Vulkan : tronc et tête en VRAM, cache d'experts rempli à la demande, experts absents calculés par le CPU | fonctionne sur Radeon (RADV) ; pas encore essayé sur NVIDIA, Intel ni Apple |
-| Niveau SSD explicite (lecture directe), profil d'usage persistant, prédiction multi-tokens (MTP), image | à faire |
+| Prédiction multi-tokens (MTP) : brouillon de trois tokens jugé par le tronc | fonctionne ; accélère sur CPU, ralentit sur GPU, où elle n'est donc pas chargée ([ADR 0010](docs/adr/0010-charger-le-drafter-la-ou-il-accelere.md)) |
+| Niveau SSD explicite (lecture directe), profil d'usage persistant, image | à faire |
 | Anciens modèles Mistral (denses) | détectés et planifiés, pas encore exécutés |
 
 Mesuré sur la machine de développement (Ryzen 9 3900X, 96 Gio de DDR4, Radeon AI PRO R9700 32 Go, Linux, RADV),
@@ -37,6 +38,15 @@ Mistral 5 Nano, génération gloutonne de 400 tokens :
 | Tronc, tête et cache de 6 680 experts (47 % du modèle) sur le GPU | 14,0 |
 
 Avec 47 % des experts en cache, 91 % des lectures d'experts sont servies par le GPU.
+
+Avec la prédiction multi-tokens (même machine, génération gloutonne de 120 tokens, trois prompts) :
+
+| Calcul | sans MTP (tokens/s) | avec MTP (tokens/s) |
+| --- | --- | --- |
+| CPU seul | 3,0 à 3,2 | 3,3 à 3,8 (+5 à +26 %) |
+| GPU | 9,1 à 9,8 | 5,1 à 6,4 (−35 à −43 %) |
+
+`--mtp on|off` force le choix que fait sinon le plan de placement.
 
 ## Construire
 

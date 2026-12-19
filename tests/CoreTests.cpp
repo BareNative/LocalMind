@@ -93,6 +93,19 @@ const Scenario nanoPlacement{"Placement of Mistral 5 Nano", [] {
                 expect(machine.unified ? plan.vramBytes + plan.ramBytes <= plan.ramBudget : plan.ramBytes <= plan.ramBudget, "RAM budget respected");
                 expect(plan.tokensPerSecond > 0, "speed estimated");
             }
+            for (const auto& machine : lm::plan::presets()) expect(!lm::plan::place(info, machine).drafter, "no drafter beside a GPU: it slows the generation there");
+            {
+                constexpr std::uint64_t GiB = std::uint64_t{1} << 30;
+                lm::plan::Machine       cpu;
+                cpu.ramGBps = 30, cpu.ssdGBps = 3;
+                cpu.ramBytes = 96 * GiB;
+                const auto roomy = lm::plan::place(info, cpu);
+                expect(roomy.drafter && roomy.expertsSsd == 0, "a CPU with every expert in memory loads the drafter");
+                expect(!lm::plan::place(info, cpu, {.drafter = false}).drafter, "a request may leave it out");
+                cpu.ramBytes = 48 * GiB;
+                const auto tight = lm::plan::place(info, cpu);
+                expect(!tight.drafter && tight.expertsSsd > 0, "a machine that streams experts does not");
+            }
             const auto presets = lm::plan::presets();
             expect(lm::plan::place(info, presets[1]).tokensPerSecond > lm::plan::place(info, presets[0]).tokensPerSecond, "32 GiB card beats 16 GiB card");
             expect(lm::plan::place(info, presets[2]).expertsSsd > 0, "a 16 GiB machine streams experts from the SSD");
