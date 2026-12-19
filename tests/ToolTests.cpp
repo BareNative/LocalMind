@@ -245,21 +245,13 @@ const Scenario refused{"A refused call never runs", [] {
             expect(result["state"].asString() == "refused" && result["content"].asString() == "The user refused this call.", "the refusal is the result");
             expect(services.call("runTool", Json::object().set("callId", id)).contains("error") && services.last("tool_state").isNull(), "nothing ran");
         });
-        then("the id of a request whose call waits cannot be used again", [&] {
+        then("a request id used again names its calls anew", [&] {
             Services   services(tekken);
             const Json named = Json::object().set("messages", Json::array().push(Services::user("the weather?"))).set("builtinTools", true).set("requestId", "same");
             services.call("chat", named);
-            expect(services.call("chat", named).contains("error") && services.call("pendingTools")["calls"].items().size() == 1, "the call shown is still the one that waits");
-        });
-        then("nor can the id of a chat in progress", [&] {
-            Services   services(tekken);
-            const Json named = Json::object().set("messages", Json::array().push(Services::user("the weather?"))).set("builtinTools", true).set("requestId", "same");
-            Json       second;
-            lm::api::onGeneration([&](const std::string&) {
-                if (second.isNull()) second = Services::call("chat", named);   // sent while the first one writes
-            });
-            const Json first = services.call("chat", named);
-            expect(!first.contains("error") && second.contains("error"), "the second is refused, the first goes on");
+            services.call("chat", named);
+            const Json waiting = services.call("pendingTools")["calls"];
+            expect(waiting.items().size() == 2 && waiting.items()[0]["callId"].asString() != waiting.items()[1]["callId"].asString(), "both calls wait, each under its own id");
         });
         then("a built-in name cannot be declared by the page, and unoffered tools do not wait", [&] {
             Services   services(tekken);

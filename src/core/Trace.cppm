@@ -62,7 +62,10 @@ class Recorder {
 public:
     using Clock = std::function<double()>;   // seconds, from any origin, never going back
 
-    Recorder(std::string requestId, std::uint32_t maxTokens, Clock clock = {}) : id(std::move(requestId)), limit(maxTokens), clock(clock ? std::move(clock) : Clock(steady)), assembler(id) {
+    /// The calls are named after `callSeed`, or after the request when it is empty (the API names them as the panels do). A
+    /// request id its client may use again gives a seed of its own, so that no two calls share a name.
+    Recorder(std::string requestId, std::uint32_t maxTokens, Clock clock = {}, const std::string& callSeed = {})
+        : id(std::move(requestId)), limit(maxTokens), clock(clock ? std::move(clock) : Clock(steady)), assembler(callSeed.empty() ? id : callSeed) {
         origin = this->clock();
     }
 
