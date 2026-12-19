@@ -939,14 +939,15 @@ namespace {
                 if (n == 0 || width == 0 || width % 8 != 0) throw std::runtime_error("sparse attention needs positions, and keys of a multiple of 8 values");
                 const bool all     = at[5] == Program::everyPosition;
                 const auto queries = in(at[0], heads * width), scratch = in(at[6], heads * (n + 1)), out = in(at[7], heads * width);
-                // The cache is read where the selected positions are, which the host does not know: its extent is that of `count`
-                // rows at least, and the whole working memory once positions are chosen.
-                const auto cache = [&](Address begin, std::uint32_t perRow) { return all ? in(begin, n * perRow) : in(0, static_cast<std::uint32_t>(workFloats)); };
-                apart(scratch, {queries});
-                apart(out, {queries, scratch});
+                const std::uint32_t rows = step.gdp.updates;   // of the cache: where the selected positions lie
+                if (all ? n != rows : n > rows) throw std::runtime_error("sparse attention over more positions than the cache holds");
+                const Range keyCodes = in(at[1], rows * (width / 4)), keyScales = in(at[2], rows * 2), valueCodes = in(at[3], rows * (width / 4)), valueScales = in(at[4], rows * 2),
+                            chosen = in(all ? 0 : at[5], all ? 0 : n);
+                for (const Range& written : {scratch, out}) apart(written, {queries, keyCodes, keyScales, valueCodes, valueScales, chosen});
+                apart(out, {scratch});
                 const std::uint32_t items[3] = {heads * n, heads, heads * width};
                 for (std::uint32_t pass = 0; pass < 3; ++pass) {
-                    order(recording, {queries, scratch, cache(at[1], width / 4), cache(at[2], 2), cache(at[3], width / 4), cache(at[4], 2)}, {pass < 2 ? scratch : out});
+                    order(recording, {queries, scratch, keyCodes, keyScales, valueCodes, valueScales, chosen}, {pass < 2 ? scratch : out});
                     dispatch(recording, attendStep.pipeline, any, {pass, heads, width, n, at[0], at[1], at[2], at[3], at[4], at[5], at[6], at[7]}, items[pass]);
                 }
                 return;

@@ -16,6 +16,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <memory>
+#include <numeric>
 #include <random>
 #include <string>
 #include <vector>
@@ -281,6 +282,31 @@ void sparseAttention(lm::compute::Device& device) {
     device.run(program);
     expect(gotRounded == rounded, "FP8 rounding by blocks of any size is that of the CPU");
 
+    // The scores, and the selection of scores given by the host, each on its own: a driver that gets one wrong is named.
+    std::vector<float> reference(positions), gotScores(positions), gotPicked(many);
+    for (std::size_t j = 0; j < positions; ++j) {
+        std::vector<float> key(indexWidth);
+        indexCache.decode(j, key.data());
+        for (std::size_t h = 0; h < indexHeads; ++h) reference[j] += scaled[h] * std::max(0.0F, lm::kernels::dot(indexQueries.data() + h * indexWidth, key.data(), indexWidth));
+    }
+    std::vector<std::uint32_t> highest(positions);
+    std::iota(highest.begin(), highest.end(), 0U);
+    std::stable_sort(highest.begin(), highest.end(), [&](std::uint32_t l, std::uint32_t r) { return reference[l] > reference[r]; });
+    highest.resize(many);
+    std::sort(highest.begin(), highest.end());
+    program.clear();
+    program.upload(reference.data(), scoresAt, positions);
+    program.topK(scoresAt, positions, many, scratchAt, selectedAt);
+    program.download(selectedAt, gotPicked.data(), many);
+    program.indexerScores(indexRows, positions, indexQueriesAt, weightsAt, indexHeads, indexWidth, headScale, scoresAt);
+    program.download(scoresAt, gotScores.data(), positions);
+    device.run(program);
+    std::size_t agreeing = 0;
+    for (std::size_t i = 0; i < many; ++i) agreeing += std::bit_cast<std::uint32_t>(gotPicked[i]) == highest[i];
+    std::printf("selection of given scores: %zu of %u as expected; scores differ from the CPU's by %.2e\n", agreeing, many, difference(reference.data(), gotScores.data(), positions));
+    expect(agreeing == many, "the selection keeps the highest scores, ties to the lowest position");
+    expect(difference(reference.data(), gotScores.data(), positions) < 1e-4, "the scores of the indexer are those of the CPU");
+
     for (const std::uint32_t topK : {few, many}) {
         const auto count    = std::min(topK, positions);
         const auto selected = lm::kernels::indexerSelect(indexQueries.data(), scaled.data(), indexHeads, indexCache, topK);
@@ -296,13 +322,12 @@ void sparseAttention(lm::compute::Device& device) {
             program.topK(scoresAt, positions, count, scratchAt, selectedAt);
             program.download(selectedAt, picked.data(), count);
         }
-        program.sparseAttend(queriesAt, keyRows, valueRows, all ? lm::compute::Program::everyPosition : selectedAt, count, heads, width, attendAt, outAt);
+        program.sparseAttend(queriesAt, keyRows, valueRows, all ? lm::compute::Program::everyPosition : selectedAt, count, all ? count : positions, heads, width, attendAt, outAt);
         program.download(outAt, got.data(), heads * width);
         device.run(program);
         if (!all) {
             std::size_t same = 0;
             for (std::size_t i = 0; i < count; ++i) same += std::bit_cast<std::uint32_t>(picked[i]) == selected[i];
-            std::size_t common = 0; for (std::size_t i = 0; i < count; ++i) common += std::binary_search(selected.begin(), selected.end(), std::bit_cast<std::uint32_t>(picked[i]));
             expect(same == count, "the selection is that of the CPU, ties to the lowest position");
         }
         const double out = difference(expected.data(), got.data(), expected.size());
@@ -407,6 +432,8 @@ void chainedSteps(lm::compute::Device& device) {
     expect(refuses([&] { program.fp8Rows(0, {32, 160}, 2, 32); }), "cache rows written over their source are refused");
     expect(refuses([&] { program.topK(0, 64, 65, 96, 512); }), "a selection of more scores than there are is refused");
     expect(refuses([&] { program.layerNorm(matrix, 0, 32, 160, 64, 1e-5F); }), "a LayerNorm shifted over its input is refused");
+    expect(refuses([&] { program.sparseAttend(0, {64, 96}, {128, 160}, 224, 4, 8, 1, 8, 192, 64); }), "an attention that writes over its cached keys is refused");
+    expect(refuses([&] { program.sparseAttend(0, {64, 96}, {128, 160}, 224, 9, 8, 1, 8, 192, 232); }), "an attention over more positions than cached is refused");
 
     program.clear();
     program.upload(x.data(), xAt, columns);

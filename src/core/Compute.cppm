@@ -133,10 +133,10 @@ public:
     /// topKScratch(count) floats.
     void topK(Address scores, std::uint32_t count, std::uint32_t k, Address scratch, Address out) { add({.kind = Kind::topK, .at = {scores, scratch, out, k}, .count = count}); }
     static std::uint32_t topKScratch(std::uint32_t count) { return 259 + 2 * ((count + 63) / 64); }
-    /// lm::kernels::attendHead for every head over the cached rows listed in `selected` (all of the first `count` when
-    /// `selected` is everyPosition). `width` is a multiple of 8; `scratch` is room for heads x (count + 1) floats.
-    void sparseAttend(Address queries, const CacheAt& keys, const CacheAt& values, Address selected, std::uint32_t count, std::uint32_t heads, std::uint32_t width, Address scratch, Address out) {
-        add({.kind = Kind::sparseAttend, .at = {queries, keys.codes, keys.scales, values.codes, values.scales, selected, scratch, out}, .count = count, .gdp = {.heads = heads, .valueDim = width}});
+    /// lm::kernels::attendHead for every head over `count` of the `cached` rows: those listed in `selected`, or the first
+    /// ones when `selected` is everyPosition (then `count` is `cached`). `width` is a multiple of 8; `scratch` is room for heads x (count + 1) floats.
+    void sparseAttend(Address queries, const CacheAt& keys, const CacheAt& values, Address selected, std::uint32_t count, std::uint32_t cached, std::uint32_t heads, std::uint32_t width, Address scratch, Address out) {
+        add({.kind = Kind::sparseAttend, .at = {queries, keys.codes, keys.scales, values.codes, values.scales, selected, scratch, out}, .count = count, .gdp = {.heads = heads, .valueDim = width, .updates = cached}});
     }
     static constexpr Address everyPosition = 0xFFFFFFFF;
 
