@@ -237,11 +237,17 @@ class Approvals {
 public:
     explicit Approvals(std::size_t capacity = 64) : limit(capacity) {}
 
-    void add(const std::string& requestId, const ToolCall& call) {
+    /// Gives the calls that had to leave for this one: they will never be decided, so their conversations must be told.
+    std::vector<Pending> add(const std::string& requestId, const ToolCall& call) {
         const std::scoped_lock lock(mutex);
         std::erase_if(waiting, [&](const Pending& p) { return p.call.id == call.id; });
         waiting.push_back({requestId, call});
-        while (waiting.size() > limit) waiting.pop_front();
+        std::vector<Pending> evicted;
+        while (waiting.size() > limit) {
+            evicted.push_back(std::move(waiting.front()));
+            waiting.pop_front();
+        }
+        return evicted;
     }
 
     /// Removes the call and gives it, or nothing when it is not waiting (never made, or already decided).

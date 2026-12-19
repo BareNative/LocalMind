@@ -20,6 +20,7 @@
 #include <fstream>
 #include <memory>
 #include <mutex>
+#include <optional>
 #include <string>
 #include <string_view>
 #include <thread>
@@ -33,6 +34,7 @@ import lm.model;
 import lm.openai;
 import lm.plan;
 import lm.tokenizer;
+import lm.tools;
 import lm.trace;
 import lm.util;
 
@@ -51,6 +53,8 @@ namespace {
         double                        benchFraction = -1;   // < 0: no probe running
         std::function<void(const std::string&)> sink, generationSink;
         trace::History                history;   // the last requests, in memory only (docs/adr/0008)
+        std::optional<tools::Builtins> builtins;   // set once at start; none beyond the local machine (docs/adr/0012)
+        tools::Approvals               approvals;  // the calls of the interface that wait for the user
 
         // Engine: one model, one generation at a time.
         std::mutex                      engineMutex;        // held while loading or generating
@@ -195,7 +199,7 @@ namespace {
     /// Runs one generation on the loaded model, one at a time, and hands `sink` the events with whole characters only
     /// (a token may end in the middle of a UTF-8 character; control tokens arrive with an empty text). `sink` returns
     /// false to stop. Throws when no model is loaded.
-    engine::Stats generate(Services& s, const std::vector<ChatMessage>& messages, const engine::SamplingOptions& request, const std::function<bool(const engine::TokenEvent&, const Tokenizer&)>& sink, const std::string& expectedModel = {}, const std::function<void()>& start = {}, const std::string& traceId = {}, const std::string& source = {}) {
+    engine::Stats generate(Services& s, const std::vector<ChatMessage>& messages, const engine::SamplingOptions& request, const std::function<bool(const engine::TokenEvent&, const Tokenizer&)>& sink, const std::string& expectedModel = {}, const std::function<void()>& start = {}, const std::string& traceId = {}, const std::string& source = {}, std::vector<ToolCall>* calls = nullptr) {
         // The stop of the interface and the departure of a client of the API both interrupt a generation, even while it reads its prompt.
         engine::SamplingOptions sampling = request;
         sampling.cancelled               = [&s, outer = request.cancelled] { return s.stopGeneration.load() || s.shuttingDown.load() || (outer && outer()); };
@@ -236,7 +240,8 @@ namespace {
             const std::scoped_lock lock(s.mutex);
             events = s.generationSink;
         }
-        trace::Recorder recorder(traceId, sampling.maxTokens);
+        // The page chooses the id of its requests and may choose one again: its calls are named after a fresh one.
+        trace::Recorder recorder(traceId, sampling.maxTokens, {}, source == "interface" ? openai::newCompletionId() : std::string{});
         recorder.describe(source, repositoryName(s), messages, sampling);
         const auto      publish = [&](const std::vector<Json>& list) {
             if (events && !traceId.empty())
@@ -285,10 +290,50 @@ namespace {
         const auto closing = recorder.finish(stats);
         remember(s, recorder, stats);
         publish(closing);
+        // A generation the user stopped asks for nothing.
+        if (calls && stats.stopReason != "cancelled") *calls = recorder.readyCalls();
         const std::scoped_lock lock(s.mutex);
         s.generating = false;
         s.liveStats  = stats;
         return stats;
+    }
+
+    void notify(Services& s, const Json& event) {
+        std::function<void(const std::string&)> sink;
+        {
+            const std::scoped_lock lock(s.mutex);
+            sink = s.generationSink;
+        }
+        if (sink) sink(event.dump());
+    }
+
+    /// The end of a call, told to every window: the conversation that made the call gives `content` back to the model.
+    Json settle(Services& s, const tools::Pending& pending, const tools::Outcome& outcome, const char* state, double duration) {
+        Json event = Json::object();
+        event.set("type", "tool_result").set("requestId", pending.requestId).set("callId", pending.call.id).set("content", outcome.content);
+        event.set("state", state).set("duration", duration).set("truncated", outcome.truncated);
+        notify(s, event);
+        return event;
+    }
+
+    /// The calls of an answer of the interface that offered the built-in tools. When one of them is a built-in, every call of
+    /// the answer needs a result before the model can go on: the built-in ones wait for the user, the others fail at once.
+    /// A call that is not whole, or whose arguments are no JSON, is not among `calls`: the interface leaves it out of the
+    /// conversation it sends back, so it needs no result.
+    void awaitApproval(Services& s, const std::string& requestId, const std::vector<ToolCall>& calls) {
+        std::vector<tools::Pending> others, evicted;
+        Json                        waiting = Json::array();
+        for (const auto& call : calls)
+            if (s.builtins->has(call.name)) {
+                for (auto& old : s.approvals.add(requestId, call)) evicted.push_back(std::move(old));
+                waiting.push(Json::object().set("callId", call.id).set("name", call.name).set("arguments", call.arguments));
+            }
+            else
+                others.push_back({requestId, call});
+        if (waiting.items().empty()) return;
+        notify(s, Json::object().set("type", "tool_approval").set("requestId", requestId).set("calls", std::move(waiting)));
+        for (const auto& other : others) settle(s, other, {false, "LocalMind cannot run this function"}, "failed", 0);
+        for (const auto& old : evicted) settle(s, old, {false, "too many calls were waiting for a decision: this one was not run"}, "failed", 0);
     }
 
     Json dispatch(Services& s, const std::string& method, const Json& arguments) {
@@ -399,6 +444,26 @@ namespace {
             s.stopGeneration = true;
             return Json::object().set("stopping", true);
         }
+        if (method == "builtinTools") {
+            Json out = Json::object();
+            out.set("enabled", s.builtins.has_value()).set("directory", s.builtins ? s.builtins->folder() : std::string{});
+            out.set("definitions", s.builtins ? s.builtins->definitions() : Json::array());
+            return out;
+        }
+        if (method == "pendingTools") {
+            Json calls = Json::array();
+            for (const auto& p : s.approvals.list()) calls.push(Json::object().set("requestId", p.requestId).set("callId", p.call.id).set("name", p.call.name).set("arguments", p.call.arguments));
+            return Json::object().set("calls", std::move(calls));
+        }
+        if (method == "runTool" || method == "refuseTool") {
+            const auto pending = s.approvals.take(arguments["callId"].asString());
+            if (!pending) throw std::runtime_error("no call of this id waits for a decision");
+            if (method == "refuseTool") return settle(s, *pending, {false, "The user refused this call."}, "refused", 0);
+            notify(s, Json::object().set("type", "tool_state").set("requestId", pending->requestId).set("callId", pending->call.id).set("state", "running"));
+            const auto begun   = std::chrono::steady_clock::now();
+            const auto outcome = s.builtins->run(pending->call.name, pending->call.arguments);   // a call waits only when there are built-ins
+            return settle(s, *pending, outcome, outcome.ok ? "done" : "failed", std::chrono::duration<double>(std::chrono::steady_clock::now() - begun).count());
+        }
         if (method == "chat") {
             std::vector<ChatMessage> messages;
             for (const auto& m : arguments["messages"].items()) {
@@ -408,9 +473,18 @@ namespace {
             }
             if (messages.empty()) throw std::runtime_error("no message");
             engine::SamplingOptions sampling;
+            Json offered = Json::array();
+            for (const auto& tool : arguments["tools"].items()) offered.push(tool);
+            const bool builtins = arguments["builtinTools"].asBool(false) && s.builtins;
+            if (builtins) {
+                for (const auto& tool : offered.items())
+                    if (s.builtins->has(tool["function"]["name"].asString())) throw std::runtime_error("tools: '" + tool["function"]["name"].asString() + "' is the name of a built-in tool");
+                const Json definitions = s.builtins->definitions();
+                for (const auto& tool : definitions.items()) offered.push(tool);
+            }
             // The functions the model may call: checked and normalised by the parser of the HTTP API, so that both offer the same.
-            if (!arguments["tools"].isNull() && !arguments["tools"].items().empty()) {
-                Json probe = Json::object().set("tools", arguments["tools"]).set("messages", Json::array().push(Json::object().set("role", "user").set("content", "x")));
+            if (!offered.items().empty()) {
+                Json probe = Json::object().set("tools", offered).set("messages", Json::array().push(Json::object().set("role", "user").set("content", "x")));
                 try {
                     sampling.tools = openai::parseChatRequest(probe).sampling.tools;
                 }
@@ -429,9 +503,11 @@ namespace {
             }
             auto requestId = arguments["requestId"].asString();
             if (requestId.empty()) requestId = openai::newCompletionId();   // the panels and the history follow a request by its name
-            const auto stats     = generate(s, messages, sampling, [&](const engine::TokenEvent& event, const Tokenizer&) {
+            std::vector<ToolCall> calls;
+            const auto stats     = generate(s, messages, sampling, [&](const engine::TokenEvent&, const Tokenizer&) {
                 return true;
-            }, {}, {}, requestId, "interface");
+            }, {}, {}, requestId, "interface", &calls);
+            if (builtins) awaitApproval(s, requestId, calls);
             Json result = engine::toJson(stats);
             result.set("requestId", requestId);
             if (sink) sink(Json(result).set("type", "done").dump());
@@ -707,8 +783,11 @@ const char* version() {
 void start(const Options& options) {
     if (services) return;
     if (options.remote && options.apiToken.empty()) throw std::runtime_error("a server that listens beyond this machine needs an API token");
+    std::optional<tools::Builtins> builtins;   // made first: a folder that is not one is refused before anything starts
+    if (!options.remote) builtins.emplace(std::filesystem::path(std::u8string(options.toolsDirectory.begin(), options.toolsDirectory.end())));
     services     = std::make_unique<Services>();
     Services& s  = *services;
+    s.builtins   = std::move(builtins);
     s.inventory  = hw::probe();
     s.sampler    = std::make_unique<hw::Sampler>(s.inventory);
     s.lastSample = s.sampler->sample();

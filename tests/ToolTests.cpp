@@ -8,13 +8,16 @@
 // LLM: Each scenario makes its own temporary folder and removes it; a system without the right to make symbolic links skips that check alone
 
 #include <chrono>
+#include <cstdlib>
 #include <filesystem>
 #include <fstream>
 #include <string>
 #include <system_error>
+#include <vector>
 
 #include <webfront/testing/bdd/Core.hpp>
 
+#include "Api.hpp"
 #include "Support.hpp"
 
 import lm.json;
@@ -45,6 +48,35 @@ struct Sandbox {
 };
 
 std::string arguments(const std::string& path) { return Json::object().set("path", path).dump(); }
+
+/// The services with the scripted model, which calls the first function offered when the question is about the weather.
+struct Services {
+    Sandbox           box;
+    std::vector<Json> events;
+    explicit Services(const char* tekken, bool remote = false) {
+        lm::api::Options options;
+        options.modelsDirectory = (box.base / "models").string();
+        options.mockTokenizer   = tekken;
+        options.toolsDirectory  = box.shared.string();
+        options.remote          = remote;
+        if (remote) options.apiToken = "token";
+        lm::api::start(options);
+        lm::api::onGeneration([this](const std::string& json) { events.push_back(Json::parse(json)); });
+    }
+    ~Services() { lm::api::stop(); }
+
+    static Json call(const std::string& method, const Json& arguments = Json::object()) { return Json::parse(lm::api::callNow(method, arguments.dump())); }
+    static Json ask(Json messages) { return call("chat", Json::object().set("messages", std::move(messages)).set("builtinTools", true)); }
+    static Json user(const std::string& text) { return Json::object().set("role", "user").set("content", text); }
+
+    /// The last event of a type, or a null value.
+    Json last(const std::string& type) const {
+        Json found;
+        for (const auto& e : events)
+            if (e["type"].asString() == type) found = e;
+        return found;
+    }
+};
 
 const Scenario reading{"The file tools list and read the shared folder", [] {
     given("a shared folder with a text file and a subfolder", [] {
@@ -164,8 +196,82 @@ const Scenario approvals{"A call waits for the user and is decided once", [] {
         });
         then("the oldest leave when too many wait", [] {
             lm::tools::Approvals approvals(2);
-            for (const char* id : {"c1", "c2", "c3"}) approvals.add("r", {id, "read_file", "{}"});
+            expect(approvals.add("r", {"c1", "read_file", "{}"}).empty() && approvals.add("r", {"c2", "read_file", "{}"}).empty(), "there is room for two");
+            const auto evicted = approvals.add("r", {"c3", "read_file", "{}"});
+            expect(evicted.size() == 1 && evicted.front().call.id == "c1", "the one that leaves is given back, to be answered");
             expect(!approvals.take("c1") && approvals.take("c2") && approvals.take("c3"), "the two newest remain");
+        });
+    });
+}};
+
+const Scenario approved{"An approved call runs and its result reaches the model", [] {
+    const char* tekken = std::getenv("LOCALMIND_TEST_TEKKEN");
+    if (!tekken) skip("LOCALMIND_TEST_TEKKEN is not set");
+    given("the services with the scripted model and the built-in tools", [&] {
+        then("the call waits, runs once as the model wrote it, and the next turn reads its result", [&] {
+            Services services(tekken);
+            expect(services.call("builtinTools")["definitions"].items().size() == 3, "the three tools are offered");
+            expect(!services.ask(Json::array().push(Services::user("the weather?"))).contains("error"), "the generation succeeds");
+            const Json approval = services.last("tool_approval");
+            expect(approval["calls"].items().size() == 1 && services.last("tool_result").isNull(), "the call waits: nothing has run");
+            const Json asked = approval["calls"].items().front();
+            expect(services.call("pendingTools")["calls"].items().size() == 1, "a window opened later finds it");
+            const Json result = services.call("runTool", Json::object().set("callId", asked["callId"]));
+            expect(result["state"].asString() == "done" && !result["content"].asString().empty(), "it ran");
+            expect(services.last("tool_state")["state"].asString() == "running" && services.last("tool_result")["content"].asString() == result["content"].asString(), "the windows are told");
+            expect(services.call("runTool", Json::object().set("callId", asked["callId"])).contains("error"), "it cannot run twice");
+            Json messages = Json::array().push(Services::user("the weather?"));
+            messages.push(Json::object().set("role", "assistant").set("content", "").set("toolCalls", Json::array().push(Json::object().set("id", asked["callId"]).set("name", asked["name"]).set("arguments", asked["arguments"]))));
+            messages.push(Json::object().set("role", "tool").set("content", result["content"]).set("toolCallId", asked["callId"]));
+            services.events.clear();
+            expect(!services.ask(messages).contains("error"), "the model goes on");
+            std::string answer;
+            for (const auto& e : services.events)
+                if (e["type"].asString() == "token" && !e["reasoning"].asBool()) answer += e["text"].asString();
+            expect(answer == "The function said: " + result["content"].asString(), "the model has the result");
+        });
+    });
+}};
+
+const Scenario refused{"A refused call never runs", [] {
+    const char* tekken = std::getenv("LOCALMIND_TEST_TEKKEN");
+    if (!tekken) skip("LOCALMIND_TEST_TEKKEN is not set");
+    given("a call that waits", [&] {
+        then("refusing it tells the model so, and it cannot run afterwards", [&] {
+            Services services(tekken);
+            services.ask(Json::array().push(Services::user("the weather?")));
+            const Json id     = services.last("tool_approval")["calls"].items().front()["callId"];
+            const Json result = services.call("refuseTool", Json::object().set("callId", id));
+            expect(result["state"].asString() == "refused" && result["content"].asString() == "The user refused this call.", "the refusal is the result");
+            expect(services.call("runTool", Json::object().set("callId", id)).contains("error") && services.last("tool_state").isNull(), "nothing ran");
+        });
+        then("a request id used again names its calls anew", [&] {
+            Services   services(tekken);
+            const Json named = Json::object().set("messages", Json::array().push(Services::user("the weather?"))).set("builtinTools", true).set("requestId", "same");
+            services.call("chat", named);
+            services.call("chat", named);
+            const Json waiting = services.call("pendingTools")["calls"];
+            expect(waiting.items().size() == 2 && waiting.items()[0]["callId"].asString() != waiting.items()[1]["callId"].asString(), "both calls wait, each under its own id");
+        });
+        then("a built-in name cannot be declared by the page, and unoffered tools do not wait", [&] {
+            Services   services(tekken);
+            const Json own = Json::array().push(Json::object().set("type", "function").set("function", Json::object().set("name", "read_file")));
+            expect(services.call("chat", Json::object().set("messages", Json::array().push(Services::user("hi"))).set("tools", own).set("builtinTools", true)).contains("error"), "the name is taken");
+            services.call("chat", Json::object().set("messages", Json::array().push(Services::user("the weather?"))).set("tools", own));
+            expect(services.last("tool_approval").isNull() && services.call("pendingTools")["calls"].items().empty(), "a function of the page is only shown");
+        });
+    });
+}};
+
+const Scenario beyond{"Beyond the local machine no tool is run", [] {
+    const char* tekken = std::getenv("LOCALMIND_TEST_TEKKEN");
+    if (!tekken) skip("LOCALMIND_TEST_TEKKEN is not set");
+    given("a server that listens beyond this machine", [&] {
+        then("it offers no tool and nothing waits", [&] {
+            Services services(tekken, true);
+            expect(!services.call("builtinTools")["enabled"].asBool() && services.call("builtinTools")["definitions"].items().empty(), "none is offered");
+            services.ask(Json::array().push(Services::user("the weather?")));
+            expect(services.last("tool_approval").isNull(), "none waits");
         });
     });
 }};
