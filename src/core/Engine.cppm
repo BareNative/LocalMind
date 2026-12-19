@@ -162,6 +162,10 @@ public:
     virtual std::uint64_t    contextWindow() const { return 0; }
     /// How many tokens of a prompt are processed together (0 or 1: one by one, as while generating). The result is the same.
     virtual void             setPromptChunk(std::size_t) {}
+    /// Fills the expert caches from the profile given at load, at most `experts` of them per call: the device memory with
+    /// the most used, the system memory with those that follow. To call while nothing is generated, as long as it returns
+    /// true. What is computed does not change, only where the weights are read from.
+    virtual bool             warm(std::size_t /*experts*/) { return false; }
     /// How often each routed expert was selected since the model was loaded: [moeLayer][expert]. The profile the
     /// expert cache is ordered by.
     virtual const std::vector<std::vector<std::uint32_t>>& expertUsage() const = 0;

@@ -232,6 +232,7 @@ namespace {
                 .set("drafter", drafter != nullptr);
         }
         const std::vector<std::vector<std::uint32_t>>& expertUsage() const override { return usage; }
+        bool                                           warm(std::size_t experts) override;
 
     private:
         const model::Tensor& tensor(const std::string& name) const;
@@ -257,6 +258,8 @@ namespace {
         std::uint64_t        worth(std::size_t key) const { return (prior.empty() ? 0 : prior[key]) + std::uint64_t{usage[key / g.experts][key % g.experts]}; }
         /// The saved profile, scaled to the weight of a couple of hundred tokens, so that a new workload soon overtakes it.
         void                 seedProfile(const std::vector<float>& profile);
+        /// The experts warm() brings in, the most used of the saved profile first: as many as the caches hold.
+        void                 rankExperts(const std::vector<float>& profile);
         void                 forgetCachedExperts();
         /// Starts the figures of a generation over, those of the store included.
         void                 resetCounters();
@@ -385,6 +388,8 @@ namespace {
         Stats                                   counters;
         std::vector<std::vector<std::uint32_t>> usage;
         std::vector<std::uint32_t>              prior;   // [layer * experts + expert], from the saved profile
+        std::vector<std::uint32_t>              ranking;   // what warm() has to bring in: keys, most used first
+        std::size_t                             warmed = 0;
     };
 
     // --- Loading ----------------------------------------------------------------------------------------------------
@@ -576,7 +581,80 @@ namespace {
     }
 
     experts::Store::Heat NemoChonk::heat() const {
-        return [this](std::uint32_t key) { return worth(key); };
+        // What the device holds needs no copy in the arena: it goes first.
+        return [this](std::uint32_t key) { return !slotOf.empty() && slotOf[key / g.experts][key % g.experts] >= 0 ? 0 : worth(key) + 1; };
+    }
+
+    void NemoChonk::rankExperts(const std::vector<float>& profile) {
+        if (profile.size() != usage.size() * g.experts) return;
+        for (std::size_t key = 0; key < profile.size(); ++key)
+            if (profile[key] > 0) ranking.push_back(static_cast<std::uint32_t>(key));
+        std::stable_sort(ranking.begin(), ranking.end(), [&](std::uint32_t l, std::uint32_t r) { return profile[l] > profile[r]; });
+        // A device that holds every expert was filled at load. Mapped files have no size of their own: the page cache takes them.
+        if (!slotOwner.empty() && slotOwner.size() >= profile.size()) ranking.clear();
+        else if (store) ranking.resize(std::min(ranking.size(), slotOwner.size() + store->capacity()));
+    }
+
+    bool NemoChonk::warm(std::size_t experts) {
+        if (warmed >= ranking.size() || experts == 0) return false;
+        const std::size_t first = warmed;
+        std::size_t       count = std::min(experts, ranking.size() - first);
+        if (store) count = std::min(count, store->capacity());
+        warmed += count;
+
+        // The first of the ranking go to the free slots of the device, those after them to the system memory.
+        std::vector<std::uint32_t> keys;
+        std::vector<bool>          forDevice;
+        std::size_t                free = slotOwner.size() - slotsUsed;
+        for (std::size_t i = first; i < first + count; ++i) {
+            const std::uint32_t key = ranking[i];
+            if (!slotOf.empty() && slotOf[key / g.experts][key % g.experts] >= 0) continue;   // a generation has taken it in
+            const bool device_ = i < slotOwner.size() && free > 0;
+            if (device_) --free;
+            keys.push_back(key);
+            forDevice.push_back(device_);
+        }
+        std::vector<const Block*> mixtures(usage.size(), nullptr);
+        for (const auto& b : blocks)
+            if (b.feedForward == 2) mixtures[static_cast<std::size_t>(b.moeIndex)] = &b;
+
+        experts::Store::Batch      held;
+        std::vector<Expert>        sources(keys.size());
+        if (store) held = store->request(keys, heat());
+        std::atomic<bool> lost{false};
+        kernels::parallelFor(keys.size(), 1, [&](std::size_t begin, std::size_t end) {
+            for (std::size_t i = begin; i < end; ++i) {
+                if (store) {
+                    const std::uint8_t* read = held.wait(i);
+                    if (read == nullptr) lost = true;
+                    else sources[i] = expertAt(read);
+                    continue;
+                }
+                sources[i] = mixtures[keys[i] / g.experts]->experts[keys[i] % g.experts];
+                // Mapped: one byte of each page brings the expert into the page cache, several experts at a time. Each tensor
+                // within its own bounds: nothing says that a mapped expert is in one piece.
+                const auto touch = [](const volatile std::uint8_t* tensor, std::size_t bytes) {
+                    for (std::size_t at = 0; at < bytes; at += 4096) (void)tensor[at];
+                    (void)tensor[bytes - 1];
+                };
+                const std::size_t codes = g.expertHidden * g.latent / 2, scales = g.expertHidden * g.latent / 32;
+                touch(sources[i].w1, codes);
+                touch(sources[i].s1, scales);
+                touch(sources[i].w2, codes);
+                touch(sources[i].s2, scales);
+            }
+        });
+        checkRead(lost);
+        std::vector<compute::Device::ExpertUpload> uploads;
+        for (std::size_t i = 0; i < keys.size(); ++i) {
+            if (!forDevice[i]) continue;
+            const std::uint32_t slot                      = slotsUsed++;
+            slotOf[keys[i] / g.experts][keys[i] % g.experts] = static_cast<std::int32_t>(slot);
+            slotOwner[slot]                               = keys[i];
+            uploads.push_back({slot, sources[i].w1, sources[i].s1, sources[i].w2, sources[i].s2});
+        }
+        if (!uploads.empty()) device->storeExperts(uploads);
+        return warmed < ranking.size();
     }
 
     void NemoChonk::seedProfile(const std::vector<float>& profile) {
@@ -748,6 +826,7 @@ namespace {
             }
         }
 
+        rankExperts(options.expertProfile);
         residual.resize(streams * g.dim);
         logits.resize(g.vocabulary);
         normed.resize(g.dim);
