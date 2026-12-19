@@ -35,6 +35,7 @@ struct Shape {
     std::size_t experts = 8, expertsPerToken = 2, latent = 32, hidden = 64, denseHidden = 96;
     /// Two blocks of each mixer, with a dense feed-forward and a mixture of experts behind each kind.
     std::string pattern = "M-*EME*-";
+    bool        scattered = false;   // another tensor between the two matrices of each expert
 };
 
 class Checkpoint {
@@ -179,6 +180,10 @@ private:
         full(ffn + ".router_biases", {s.experts}, 0.05F);
         for (std::size_t e = 0; e < s.experts; ++e) {
             mxfp4(ffn + ".experts." + std::to_string(e) + ".w1", s.hidden, s.latent);
+            if (s.scattered) {   // constant, so that the weights drawn after it are those of the checkpoint in one piece
+                const std::vector<std::uint16_t> gap(8, 0);
+                add(ffn + ".experts." + std::to_string(e) + ".gap", "BF16", {8}, gap.data(), gap.size() * 2);
+            }
             mxfp4(ffn + ".experts." + std::to_string(e) + ".w2", s.latent, s.hidden);
         }
     }

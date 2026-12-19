@@ -631,10 +631,17 @@ namespace {
                     continue;
                 }
                 sources[i] = mixtures[keys[i] / g.experts]->experts[keys[i] % g.experts];
-                // Mapped: one byte of each page brings the expert into the page cache, several experts at a time.
-                const volatile std::uint8_t* weights = sources[i].w1;
-                for (std::uint64_t at = 0; at < bytesPerExpert(); at += 4096) (void)weights[at];
-                (void)weights[bytesPerExpert() - 1];
+                // Mapped: one byte of each page brings the expert into the page cache, several experts at a time. Each tensor
+                // within its own bounds: nothing says that a mapped expert is in one piece.
+                const auto touch = [](const volatile std::uint8_t* tensor, std::size_t bytes) {
+                    for (std::size_t at = 0; at < bytes; at += 4096) (void)tensor[at];
+                    (void)tensor[bytes - 1];
+                };
+                const std::size_t codes = g.expertHidden * g.latent / 2, scales = g.expertHidden * g.latent / 32;
+                touch(sources[i].w1, codes);
+                touch(sources[i].s1, scales);
+                touch(sources[i].w2, codes);
+                touch(sources[i].s2, scales);
             }
         });
         checkRead(lost);

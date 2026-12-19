@@ -129,6 +129,17 @@ const Scenario tinyWarmUp{"The expert caches are filled from the profile before 
             }
             expect(ask(*mapped, "When is the library open?").ids == reference.ids, "with mapped files, whose pages are brought in, too");
 
+            // A checkpoint whose experts are not in one piece cannot go through the arena: it stays mapped, and warms up too.
+            tiny::Shape shape;
+            shape.scattered = true;
+            const tiny::Checkpoint scattered(shape);
+            options.expertArenaBytes = 1;
+            const auto apart         = lm::engine::load(scattered.info(), options);
+            expect(apart->description()["expertArenaSlots"].asInt() == 0, "no arena for scattered experts");
+            while (apart->warm(3)) {
+            }
+            expect(ask(*apart, "When is the library open?").ids == reference.ids, "the same weights in another layout give the same generation");
+
             options.expertProfile.resize(3);
             expect(!lm::engine::load(info, options)->warm(3), "the profile of another model is ignored");
         });
