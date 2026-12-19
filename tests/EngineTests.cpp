@@ -399,6 +399,40 @@ const Scenario engineIntegerExperts{"The integer experts give the same outputs t
             integer->reset();
             const auto together = integer->forwardMany(prefix);
             expect(together == oneByOne, "tokens read together have the logits of tokens read one by one");
+
+            // On an adapter with integer dot products: every expert on the device, then only a few, the rest on the CPU.
+            if (!lm::compute::available()) return;
+            const bool softwareGpu = std::getenv("LOCALMIND_TEST_SOFTWARE_GPU") != nullptr;
+            for (const auto& gpu : lm::hw::enumerateVulkan()) {
+                if (gpu.kind == lm::hw::GpuKind::software && !softwareGpu) continue;
+                const bool              dot = lm::compute::open(gpu.vulkanIndex)->integerDotProduct();
+                lm::engine::LoadOptions onGpu;
+                onGpu.integerExperts = true;
+                onGpu.gpu            = gpu.vulkanIndex;
+                const auto   all         = lm::engine::load(info, onGpu);
+                const auto   description = all->description();
+                const double expertBytes = static_cast<double>(checkpoint.s.hidden * checkpoint.s.latent) * 17 / 16;
+                onGpu.vramBudgetBytes    = static_cast<std::uint64_t>(description["vramBytes"].asNumber() - (description["expertSlots"].asNumber() - 5) * expertBytes);
+                const auto some          = lm::engine::load(info, onGpu);
+                expect(description["integerExperts"].asBool(!dot) == dot, "the integer path stays when the adapter has integer dot products, and only then");
+                if (!dot) continue;
+                for (const auto engine : {all.get(), some.get()}) {
+                    engine->reset();
+                    double first = 0, worst = 0;
+                    for (std::size_t t = 0; t < prefix.size(); ++t) {
+                        const auto& logits = *engine->forward(prefix[t], true);
+                        for (std::size_t i = 0; i < logits.size(); ++i) worst = std::max(worst, static_cast<double>(std::fabs(logits[i] - oneByOne[t][i])));
+                        if (t == 0) first = worst;
+                    }
+                    std::printf("integer experts on %s: logits differ from the CPU by %.2e of the largest at the first token, %.2e over all\n", gpu.name.c_str(), first / largest, worst / largest);
+                    // The experts agree as closely as the float ones (scenario "Vulkan products against the CPU"). Later tokens
+                    // carry what a last bit of a trunk product changes once it is rounded to BF16, which these random weights
+                    // of a few values each amplify.
+                    expect(first / largest < 1e-4, "the adapter computes the logits of the CPU");
+                    expect(worst / largest < 0.1, "and stays with them");
+                }
+                expect(some->stats().expertBytesVram > 0 && some->stats().expertBytesRam > 0, "with a small cache, experts were computed on both sides");
+            }
         });
     });
 }};

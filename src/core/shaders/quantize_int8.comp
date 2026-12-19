@@ -1,0 +1,42 @@
+// SPDX-License-Identifier: Apache-2.0 OR CECILL-B
+// Author: Ambroise Leclerc
+// Created: 2026-12-19
+//
+// LocalMind — shaders
+// Role: The int8 form of activations in the scratch buffer: per 32 values a scale amax / 127 and the values 127 x / amax rounded, four to a word.
+// Thread: GPU invocations (64 per workgroup) | Alloc: none
+// LLM: Gives the integers of lm::kernels::quantizeInt8 for BF16 activations: the division of a driver is not exact, so ties are recognised (docs/adr/0016)
+
+#version 450
+layout(local_size_x = 64) in;
+layout(std430, set = 0, binding = 0) readonly buffer Weights { uint w[]; };
+layout(std430, set = 0, binding = 1) buffer Scratch { uint s[]; };   // floats as their bits, int8 values four to a word
+layout(push_constant) uniform Parameters {
+    uint blocks;
+    uint inputOffset;   // floats
+    uint valueOffset;   // words of int8 values
+    uint scaleOffset;   // floats, one per block
+} p;
+
+void main() {
+    const uint block = gl_GlobalInvocationID.x;
+    if (block >= p.blocks) return;
+    const uint source = p.inputOffset + block * 32u;
+    float amax = 0.0;
+    for (uint i = 0u; i < 32u; ++i) amax = max(amax, abs(uintBitsToFloat(s[source + i])));
+    const float divisor = max(amax, 127e-12);
+    for (uint word = 0u; word < 8u; ++word) {
+        uint packed = 0u;
+        for (uint j = 0u; j < 4u; ++j) {
+            const float t    = clamp(uintBitsToFloat(s[source + word * 4u + j]) * 127.0 / divisor, -127.0, 127.0);
+            const float low  = floor(t);
+            // For BF16 x and amax, 127 x / amax is a tie or at least |t| / 65000 away from one, and the division of a device
+            // is within a few units in the last place (|t| / 2^21): between the two, what is this close is a tie.
+            const bool  tie  = abs(t - low - 0.5) <= abs(t) * 4e-6;
+            const int   q    = tie ? int(low) + (int(low) & 1) : int(roundEven(t));
+            packed |= (uint(q) & 0xFFu) << (8u * j);
+        }
+        s[p.valueOffset + block * 8u + word] = packed;
+    }
+    s[p.scaleOffset + block] = floatBitsToUint(divisor / 127.0);
+}

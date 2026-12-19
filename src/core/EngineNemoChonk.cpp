@@ -887,10 +887,11 @@ namespace {
             // fills as the router asks: no waiting at load, and the cache holds what this conversation uses.
             const std::uint64_t expertBytes = g.expertHidden * g.latent + g.expertHidden * g.latent / 16;
             const auto          wanted      = static_cast<std::uint32_t>(std::min<std::uint64_t>(budget / expertBytes, usage.size() * g.experts));
-            // The device has no integer products yet: with them asked for, every expert stays on the CPU, so that what is
-            // computed does not depend on what the cache holds.
-            if (wanted > 0 && g.expertsPerToken <= 16 && !integerExperts) {
-                device->configureExperts(g.latent, g.expertHidden, g.clampScale, quantize, wanted);
+            if (wanted > 0 && g.expertsPerToken <= 16) {
+                // A device without integer dot products runs the float shader: the CPU then computes in floats too, so that
+                // what is computed does not depend on what the cache holds.
+                if (integerExperts && !device->integerDotProduct()) integerExperts = false;
+                device->configureExperts(g.latent, g.expertHidden, g.clampScale, quantize, wanted, integerExperts);
                 slotOf.assign(usage.size(), std::vector<std::int32_t>(g.experts, -1));
                 slotOwner.assign(device->expertSlots(), UINT32_MAX);
                 // When every expert fits there is nothing to choose: copy them all now, rather than have the CPU compute

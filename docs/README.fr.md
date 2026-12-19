@@ -131,8 +131,9 @@ Quand les experts routés ne tiennent pas tous en mémoire, ils sont lus par E/S
 `--expert-ram <Gio>` fixe la taille de cette arène pour `--run` (0 : les fichiers de poids restent projetés en mémoire).
 
 `--int8-experts` calcule les experts routés avec des produits entiers W4A8 (activations int8), plus rapides sur le
-processeur mais qui ne sont pas l'arithmétique de l'entraînement : les sorties diffèrent. Les produits flottants restent le
-réglage par défaut et la référence.
+processeur mais qui ne sont pas l'arithmétique de l'entraînement : les sorties diffèrent. Une carte dont le pilote a les produits
+scalaires entiers condensés les calcule de même ; avec toute autre, les experts restent en flottants. Les produits
+flottants restent le réglage par défaut et la référence.
 
 ### Outils
 

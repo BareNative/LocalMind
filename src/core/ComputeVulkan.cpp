@@ -46,6 +46,12 @@ namespace {
     const std::uint32_t fakeQuantFp8Code[] = {
 #include "fake_quant_fp8.spv.inc"
     };
+    const std::uint32_t matvecW4A8Code[] = {
+#include "matvec_w4a8.spv.inc"
+    };
+    const std::uint32_t quantizeInt8Code[] = {
+#include "quantize_int8.spv.inc"
+    };
 
     void check(VkResult result, const char* what) {
         if (result != VK_SUCCESS) throw std::runtime_error(std::string("Vulkan: ") + what + " failed (" + std::to_string(result) + ")");
@@ -85,10 +91,24 @@ namespace {
             vkEnumerateDeviceExtensionProperties(physical, nullptr, &extensionCount, nullptr);
             std::vector<VkExtensionProperties> available(extensionCount);
             vkEnumerateDeviceExtensionProperties(physical, nullptr, &extensionCount, available.data());
-            for (const auto& e : available)
+            bool hasDotExtension = false;
+            for (const auto& e : available) {
                 if (std::strcmp(e.extensionName, "VK_KHR_portability_subset") == 0) extensions.push_back("VK_KHR_portability_subset");
+                if (std::strcmp(e.extensionName, VK_KHR_SHADER_INTEGER_DOT_PRODUCT_EXTENSION_NAME) == 0) hasDotExtension = true;
+            }
+            VkPhysicalDeviceShaderIntegerDotProductFeaturesKHR dotFeatures{};
+            dotFeatures.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_INTEGER_DOT_PRODUCT_FEATURES_KHR;
+            if (hasDotExtension) {
+                VkPhysicalDeviceFeatures2 features{};
+                features.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2;
+                features.pNext = &dotFeatures;
+                vkGetPhysicalDeviceFeatures2(physical, &features);
+                hasIntegerDot = dotFeatures.shaderIntegerDotProduct == VK_TRUE;
+                if (hasIntegerDot) extensions.push_back(VK_KHR_SHADER_INTEGER_DOT_PRODUCT_EXTENSION_NAME);
+            }
             VkDeviceCreateInfo deviceInfo{};
             deviceInfo.sType                   = VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO;
+            deviceInfo.pNext                   = hasIntegerDot ? &dotFeatures : nullptr;
             deviceInfo.queueCreateInfoCount    = 1;
             deviceInfo.pQueueCreateInfos       = &queueInfo;
             deviceInfo.enabledExtensionCount   = static_cast<std::uint32_t>(extensions.size());
@@ -165,6 +185,10 @@ namespace {
             };
             expertPipeline(matvecMxfp4Code, sizeof matvecMxfp4Code, expertShader, expertMatvec);
             expertPipeline(fakeQuantFp8Code, sizeof fakeQuantFp8Code, quantShader, expertQuant);
+            if (hasIntegerDot) {
+                expertPipeline(matvecW4A8Code, sizeof matvecW4A8Code, integerShader, integerMatvec);
+                expertPipeline(quantizeInt8Code, sizeof quantizeInt8Code, integerQuantShader, integerQuant);
+            }
 
             VkDescriptorPoolSize       poolSize{VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 5 * maxArenas};
             VkDescriptorPoolCreateInfo descriptorPoolInfo{};
@@ -202,9 +226,9 @@ namespace {
             for (auto& arena : arenas) destroy(arena.buffer);
             for (auto& arena : expertArenas) destroy(arena.buffer);
             destroy(scratch);
-            for (const VkPipeline p : {expertMatvec, expertQuant})
+            for (const VkPipeline p : {expertMatvec, expertQuant, integerMatvec, integerQuant})
                 if (p != VK_NULL_HANDLE) vkDestroyPipeline(device, p, nullptr);
-            for (const VkShaderModule m : {expertShader, quantShader})
+            for (const VkShaderModule m : {expertShader, quantShader, integerShader, integerQuantShader})
                 if (m != VK_NULL_HANDLE) vkDestroyShaderModule(device, m, nullptr);
             if (expertPipelineLayout != VK_NULL_HANDLE) vkDestroyPipelineLayout(device, expertPipelineLayout, nullptr);
             if (expertSetLayout != VK_NULL_HANDLE) vkDestroyDescriptorSetLayout(device, expertSetLayout, nullptr);
@@ -314,8 +338,12 @@ namespace {
                 std::memcpy(operations[i].y, outputData + outputOffsets[i], matrices[operations[i].matrix.value].rows * sizeof(float));
         }
 
-        void configureExperts(std::size_t latentSize, std::size_t hiddenSize, float clamp, bool quantizeActivation, std::uint32_t slots) override {
+        bool integerDotProduct() const override { return hasIntegerDot; }
+
+        void configureExperts(std::size_t latentSize, std::size_t hiddenSize, float clamp, bool quantizeActivation, std::uint32_t slots, bool integer) override {
             if (!expertArenas.empty()) throw std::runtime_error("the expert cache is already configured");
+            if (integer && !hasIntegerDot) throw std::runtime_error("the adapter has no packed integer dot products");
+            integerExperts = integer;
             latent      = static_cast<std::uint32_t>(latentSize);
             hidden      = static_cast<std::uint32_t>(hiddenSize);
             clampScale  = clamp;
@@ -328,8 +356,9 @@ namespace {
             slotsPerArena                = static_cast<std::uint32_t>(std::min<VkDeviceSize>(arenaBytes, maxRange) / slotBytes);
             if (latent > expertIoFloats) throw std::runtime_error("unsupported expert geometry");
             if (slotsPerArena == 0 || latent % 32 != 0 || hidden % 32 != 0) throw std::runtime_error("unsupported expert geometry");
-            // Scratch: the latent input, then per expert its hidden activation (raw and quantised) and its output.
-            scratch = makeBuffer(VkDeviceSize{latent + maxBatch * (2 * hidden + latent)} * sizeof(float),
+            // Scratch: the latent input, then per expert its hidden activation (raw and quantised) and its output, then the
+            // int8 latent and its scales (the integer path; its hidden ones take the place of the FP8 ones).
+            scratch = makeBuffer(VkDeviceSize{2 * latent + maxBatch * (2 * hidden + latent)} * sizeof(float),
                                  VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_SRC_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT,
                                  VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT);
             while (slotCount < slots && arenas.size() + expertArenas.size() < 2 * maxArenas - 1) {
@@ -411,6 +440,23 @@ namespace {
             vkCmdCopyBuffer(expertCommand, expertInputs.buffer, scratch.buffer, 1, &in);
             barrier();
             const auto bind = [&](std::uint32_t slot) { vkCmdBindDescriptorSets(expertCommand, VK_PIPELINE_BIND_POINT_COMPUTE, expertPipelineLayout, 0, 1, &expertArenas.at(slot / slotsPerArena).set, 0, nullptr); };
+            if (integerExperts) recordIntegerExperts(slots, rawBase, quantBase, outBase, barrier, bind);
+            else recordFloatExperts(slots, rawBase, quantBase, outBase, barrier, bind);
+            barrier();
+            VkBufferCopy out{VkDeviceSize{outBase} * sizeof(float), 0, VkDeviceSize{pendingExperts} * latent * sizeof(float)};
+            vkCmdCopyBuffer(expertCommand, scratch.buffer, expertOutputs.buffer, 1, &out);
+            check(vkEndCommandBuffer(expertCommand), "vkEndCommandBuffer");
+            VkSubmitInfo submit{};
+            submit.sType              = VK_STRUCTURE_TYPE_SUBMIT_INFO;
+            submit.commandBufferCount = 1;
+            submit.pCommandBuffers    = &expertCommand;
+            check(vkResetFences(device, 1, &expertFence), "vkResetFences");
+            check(vkQueueSubmit(queue, 1, &submit, expertFence), "vkQueueSubmit");
+        }
+
+        /// W1, the activation, its FP8 rounding and W2, in floats.
+        template <class Barrier, class Bind>
+        void recordFloatExperts(std::span<const std::uint32_t> slots, std::uint32_t rawBase, std::uint32_t quantBase, std::uint32_t outBase, const Barrier& barrier, const Bind& bind) {
             vkCmdBindPipeline(expertCommand, VK_PIPELINE_BIND_POINT_COMPUTE, expertMatvec);
             for (std::uint32_t k = 0; k < pendingExperts; ++k) {   // hidden = activation(W1 latent)
                 const std::uint32_t base = (slots[k] % slotsPerArena) * slotWords;
@@ -437,16 +483,41 @@ namespace {
                 vkCmdPushConstants(expertCommand, expertPipelineLayout, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof push, &push);
                 vkCmdDispatch(expertCommand, (latent + 63) / 64, 1, 1);
             }
+        }
+
+        /// The same with int8 activations: each of the two is quantised on the device before its product.
+        template <class Barrier, class Bind>
+        void recordIntegerExperts(std::span<const std::uint32_t> slots, std::uint32_t rawBase, std::uint32_t quantBase, std::uint32_t outBase, const Barrier& barrier, const Bind& bind) {
+            const std::uint32_t latentValues = outBase + maxBatch * latent, latentScales = latentValues + latent / 4;
+            const std::uint32_t hiddenScales = quantBase + maxBatch * hidden / 4;
+            const auto quantise = [&](std::uint32_t blocks, std::uint32_t from, std::uint32_t values, std::uint32_t scales) {
+                vkCmdBindPipeline(expertCommand, VK_PIPELINE_BIND_POINT_COMPUTE, integerQuant);
+                const std::uint32_t push[4] = {blocks, from, values, scales};
+                vkCmdPushConstants(expertCommand, expertPipelineLayout, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof push, push);
+                vkCmdDispatch(expertCommand, (blocks + 63) / 64, 1, 1);
+                barrier();
+                vkCmdBindPipeline(expertCommand, VK_PIPELINE_BIND_POINT_COMPUTE, integerMatvec);
+            };
+            bind(slots[0]);
+            quantise(latent / 32, 0, latentValues, latentScales);
+            for (std::uint32_t k = 0; k < pendingExperts; ++k) {   // hidden = activation(W1 latent)
+                const std::uint32_t base = (slots[k] % slotsPerArena) * slotWords;
+                bind(slots[k]);
+                const ExpertPush push{hidden, latent / 32, base, base + codeWords, latentValues, rawBase + k * hidden, 1, clampScale, latentScales};
+                vkCmdPushConstants(expertCommand, expertPipelineLayout, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof push, &push);
+                vkCmdDispatch(expertCommand, (hidden + 63) / 64, 1, 1);
+            }
             barrier();
-            VkBufferCopy out{VkDeviceSize{outBase} * sizeof(float), 0, VkDeviceSize{pendingExperts} * latent * sizeof(float)};
-            vkCmdCopyBuffer(expertCommand, scratch.buffer, expertOutputs.buffer, 1, &out);
-            check(vkEndCommandBuffer(expertCommand), "vkEndCommandBuffer");
-            VkSubmitInfo submit{};
-            submit.sType              = VK_STRUCTURE_TYPE_SUBMIT_INFO;
-            submit.commandBufferCount = 1;
-            submit.pCommandBuffers    = &expertCommand;
-            check(vkResetFences(device, 1, &expertFence), "vkResetFences");
-            check(vkQueueSubmit(queue, 1, &submit, expertFence), "vkQueueSubmit");
+            // The hidden activations of every expert are contiguous: one dispatch quantises them all.
+            bind(slots[0]);
+            quantise(pendingExperts * hidden / 32, rawBase, quantBase, hiddenScales);
+            for (std::uint32_t k = 0; k < pendingExperts; ++k) {   // output = W2 hidden
+                const std::uint32_t base = (slots[k] % slotsPerArena) * slotWords + codeWords + scaleWords1;
+                bind(slots[k]);
+                const ExpertPush push{latent, hidden / 32, base, base + codeWords, quantBase + k * (hidden / 4), outBase + k * latent, 0, clampScale, hiddenScales + k * (hidden / 32)};
+                vkCmdPushConstants(expertCommand, expertPipelineLayout, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof push, &push);
+                vkCmdDispatch(expertCommand, (latent + 63) / 64, 1, 1);
+            }
         }
 
         void collectExperts(float* out) override {
@@ -478,6 +549,7 @@ namespace {
         struct ExpertPush {
             std::uint32_t rows, groups, codeOffset, scaleOffset, inputOffset, outputOffset, mode;
             float         clampScale;
+            std::uint32_t inputScaleOffset = 0;   // the integer path only
         };
         static constexpr std::uint32_t maxBatch = 16;   // experts evaluated per submission
         static constexpr std::size_t expertIoFloats = 4096;   // the widest latent space of an expert
@@ -561,6 +633,9 @@ namespace {
         std::vector<Arena>               expertArenas;
         std::uint32_t                    latent = 0, hidden = 0, codeWords = 0, scaleWords1 = 0, scaleWords2 = 0, slotWords = 0, slotsPerArena = 0, slotCount = 0;
         std::uint32_t                    pendingExperts = 0;
+        bool                             hasIntegerDot = false, integerExperts = false;
+        VkShaderModule                   integerShader = VK_NULL_HANDLE, integerQuantShader = VK_NULL_HANDLE;
+        VkPipeline                       integerMatvec = VK_NULL_HANDLE, integerQuant = VK_NULL_HANDLE;
         float                            clampScale = 16.0F;
         bool                             quantize   = true;
         Buffer                           inputs, outputs, staging, expertInputs, expertOutputs;
