@@ -3,11 +3,12 @@
 // Created: 2026-12-18
 //
 // LocalMind — tests
-// Role: Scenarios that need the real model: a long context beyond dsa.topk, the prompt in chunks, and what the drafter proposes.
+// Role: Scenarios that need the real model: a long context beyond dsa.topk, the prompt in chunks, what the drafter proposes, and the packed trunk.
 // Thread: main thread | Alloc: heap
 // LLM: Skipped without LOCALMIND_TEST_MODEL; the model weighs 59 GB, run it only on a machine that has it
 
 #include <algorithm>
+#include <chrono>
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
@@ -283,3 +284,39 @@ const Scenario speculativeGeneration{"Greedy generation of the real model with m
 }};
 
 }   // namespace
+
+// The trunk on one byte per weight against its FP8 rounding in BF16, on the real weights: the same logits, less memory.
+const Scenario packedTrunk{"The packed trunk of the real model gives the logits of the BF16 one", [] {
+    const char* repository = std::getenv("LOCALMIND_TEST_MODEL");
+    if (!repository) skip("LOCALMIND_TEST_MODEL is not set");
+    given("Mistral 5 Nano on this machine and a short prompt", [&] {
+        then("token by token and in one chunk, every logit is the same, and the matrices take less memory", [&] {
+            const char*          gpu = std::getenv("LOCALMIND_TEST_GPU");
+            lm::hub::Hub         hub(lm::util::env("LOCALMIND_MODELS"));
+            lm::model::ModelInfo info;
+            expect(hub.findLocal(repository, info), "the model of the packed-trunk run is on this machine");
+            if (!info.complete) return;
+
+            std::vector<std::vector<float>> single[2], chunk[2];
+            std::int64_t                    onDevice[2] = {};
+            for (const bool packed : {false, true}) {   // one engine at a time: two would not fit the device
+                lm::engine::LoadOptions load;
+                load.gpu         = gpu ? std::atoi(gpu) : -1;
+                load.packedTrunk = packed;
+                const auto engine = lm::engine::load(info, load);
+                const auto prompt = engine->tokenizer().encodeChat({{"user", "Explain in a short paragraph why the sky is blue."}}, "low", {});
+                const auto start  = std::chrono::steady_clock::now();
+                for (const auto id : prompt) single[packed].push_back(*engine->forward(id, true));
+                const auto seconds = std::chrono::duration<double>(std::chrono::steady_clock::now() - start).count();
+                engine->reset();
+                chunk[packed]    = engine->forwardMany(prompt);
+                onDevice[packed] = engine->description()["matrixBytes"].asInt();
+                std::printf("%s trunk: %zu tokens one by one in %.1f s, %.1f MiB of matrices on the device\n", packed ? "packed" : "BF16", prompt.size(), seconds,
+                            static_cast<double>(onDevice[packed]) / (1 << 20));
+            }
+            expect(single[1] == single[0], "token by token, the same logits");
+            expect(chunk[1] == chunk[0], "in one chunk, the same logits");
+            if (gpu) expect(onDevice[1] > 0 && onDevice[1] < onDevice[0], "the packed matrices take less of the device memory");
+        });
+    });
+}};

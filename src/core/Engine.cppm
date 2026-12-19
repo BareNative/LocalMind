@@ -48,6 +48,9 @@ struct LoadOptions {
     /// Compute the routed experts with integer W4A8 products: int8 activations in place of the FP8 ones of training, so
     /// the outputs differ (docs/adr/0016). Off: the float products, which are the reference.
     bool integerExperts = false;
+    /// Hold the trunk matrices that carry FP8 scales on one byte per weight, on the CPU and on the device. Off: their
+    /// FP8 rounding in BF16, twice the size and the same bits - the reference the packed products are compared with.
+    bool packedTrunk = true;
 };
 
 struct SamplingOptions {

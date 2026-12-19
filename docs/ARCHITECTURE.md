@@ -101,7 +101,8 @@ même forme (512 experts, 10 par token) ; elle sera remplacée par le profil d'u
 `EngineNemoChonk.cpp` suit l'implémentation de référence de Mistral point par point (voir `docs/spec`) : résiduel large à
 trois flux, GDP (mémoire associative par tête, trois écritures par token), attention sparse sans encodage de position
 avec indexeur, MoE latent, et l'émulation du FP8 de l'entraînement (activations par blocs de 32, cache d'attention,
-indexeur). Les matrices accompagnées d'échelles sont arrondies en FP8 au chargement. Il génère un token à la fois, ou,
+indexeur). Les matrices accompagnées d'échelles sont arrondies en FP8 au chargement et gardées sur un octet par poids et un
+octet d'échelle pour 32 (ADR 0017), sur le CPU comme sur le GPU. Il génère un token à la fois, ou,
 avec le drafter, juge en une passe jusqu'à quatre tokens : le dernier retenu et trois proposés (`Sampling.cpp` pour
 l'acceptation, ADR 0009 pour le retour en arrière).
 
@@ -169,8 +170,8 @@ partagés et FFN 15 ms, tête 8 ms, attention sparse 4 ms. Les produits du tronc
 1. **Experts** : profil d'usage persistant pour préremplir le cache, lecture directe du SSD pour les machines dont la
    RAM ne contient pas tous les experts, préchargement pendant l'attention grâce au shortcut MoE, noyaux entiers W4A8
    (codes E2M1 doublés en int8, activations int8) comme les noyaux RDNA de l'implémentation de référence.
-2. **Tronc** : matrices FP8 stockées sur un octet (moitié moins de VRAM et de lecture), fusion des étapes d'une
-   sous-couche sur le GPU pour réduire les allers-retours, noyaux mieux adaptés à chaque architecture de GPU.
+2. **Tronc** : fusion des étapes d'une sous-couche sur le GPU pour réduire les allers-retours, noyaux mieux adaptés à
+   chaque architecture de GPU.
 3. **Prédiction multi-tokens sur GPU** : grouper vraiment le travail des tokens d'une passe, pour que le brouillon y
    paie comme sur CPU.
 4. **Anciens modèles Mistral** (denses) pour les petites configurations ; image ; API compatible OpenAI.

@@ -217,7 +217,7 @@ Plan place(const model::ModelInfo& model, const Machine& machine, const Request&
         // 0010): a machine that computes on its CPU and keeps every routed expert in memory beside it. On a GPU the pass
         // that judges the proposals costs as much as reading them one by one, and streamed experts make it worse.
         const std::uint64_t per         = w.bytesPerExpert;
-        const std::uint64_t drafterCost = w.drafterTrunkBytes + w.drafterExpertBytes;
+        const std::uint64_t drafterCost = (w.drafterTrunkCompactBytes > 0 ? w.drafterTrunkCompactBytes : w.drafterTrunkBytes) + w.drafterExpertBytes;
         const std::uint64_t fastBudget  = trunkOnGpu ? vram : 0;
         if (request.drafter && a.drafter && !machine.hasGpu && plan.fits && ram >= drafterCost + std::uint64_t{w.expertCount} * per && take(ram, drafterCost)) {
             plan.drafter = true;

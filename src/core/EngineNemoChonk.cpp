@@ -129,13 +129,18 @@ namespace {
 
     constexpr std::size_t streams = 3;
 
-    /// A matrix of the trunk: BF16, row-major. `scaled`: the checkpoint carries FP8 block scales for it, so its
-    /// input activation is quantised (MXFP8); without scales the matrix is plain BF16.
+    /// A matrix of the trunk, row-major. `scaled`: the checkpoint carries FP8 block scales for it, so its input
+    /// activation is quantised (MXFP8) and its weights are held rounded to FP8: `codes` and `exponents`, one byte per
+    /// weight (kernels::packFp8), or `data` in BF16 without LoadOptions::packedTrunk. Without scales: BF16 in `data`.
     struct Matrix {
         const std::uint16_t* data = nullptr;
         std::size_t          rows = 0, columns = 0;
         bool                 scaled = false;
         compute::MatrixId    onDevice;   // valid when the device holds a copy
+        const std::uint8_t * codes = nullptr, *exponents = nullptr;
+        bool                 packed() const { return codes != nullptr; }
+        /// Bytes its weights take, in memory or on the device.
+        std::uint64_t bytes() const { return packed() ? std::uint64_t{rows} * (columns + columns / 32) : std::uint64_t{rows} * columns * 2; }
     };
 
     /// One product y = W x of a batch.
@@ -230,6 +235,7 @@ namespace {
                 .set("device", device ? device->name() : std::string("CPU"))
                 .set("vramBytes", device ? device->allocatedBytes() : 0)
                 .set("matricesOnDevice", matricesOnDevice)
+                .set("matrixBytes", matrixBytesOnDevice)
                 .set("expertSlots", static_cast<std::uint64_t>(slotOwner.size()))
                 .set("expertsTotal", static_cast<std::uint64_t>(usage.size() * g.experts))
                 .set("expertArenaSlots", store ? static_cast<std::uint64_t>(store->capacity()) : 0)
@@ -415,7 +421,10 @@ namespace {
         bool                                              quantize = true;
         bool                                              integerExperts = false;
         std::vector<std::unique_ptr<MappedFile>>          files;
-        std::vector<std::vector<std::uint16_t>>           owned;   // FP8-rounded matrices
+        std::vector<std::vector<std::uint16_t>>           owned;    // FP8-rounded matrices in BF16
+        std::vector<std::vector<std::uint8_t>>            owned8;   // ... or on one byte per weight: codes then exponents
+        bool                                              packedTrunk = true;
+        std::uint64_t                                     matrixBytesOnDevice = 0;
         std::unique_ptr<compute::Device>                  device;
         std::unique_ptr<experts::Store>                   store;   // none: the experts are read from the mapped files
         experts::Traffic                                  storeBefore;   // what the store had read when the figures started
@@ -496,15 +505,22 @@ namespace {
         if (t.dtype != model::DType::bf16 || t.shape.size() != 2) throw std::runtime_error("expected a BF16 matrix: " + prefix);
         const auto*       stored = reinterpret_cast<const std::uint16_t*>(files[t.shard]->data + t.offset);
         const std::size_t rows = t.shape[0], columns = t.shape[1];
-        if (!has(prefix + ".qscale_weight")) return {stored, rows, columns, false, {}};
+        if (!has(prefix + ".qscale_weight")) return {stored, rows, columns, false, {}, nullptr, nullptr};
 
         // The checkpoint keeps the latent weights of quantisation-aware training; the weights the model runs with
         // are their FP8 rounding under the stored block scales (one power of two per 32 inputs of each output).
-        // They are computed once here and kept as BF16, which represents every E4M3 value exactly.
+        // They are computed once here and kept on one byte each, or as BF16, which represents every E4M3 value exactly.
         const auto& scaleTensor = tensor(prefix + ".qscale_weight");
         if (scaleTensor.dtype != model::DType::f32 || scaleTensor.shape.size() != 2 || scaleTensor.shape[0] != rows || scaleTensor.shape[1] * 32 != columns)
             throw std::runtime_error("unexpected FP8 scales for " + prefix);
         const auto* scales = reinterpret_cast<const float*>(files[scaleTensor.shard]->data + scaleTensor.offset);
+        if (packedTrunk) {
+            owned8.emplace_back(rows * columns + rows * (columns / 32));
+            std::uint8_t *codes = owned8.back().data(), *exponents = codes + rows * columns;
+            // The scales of this family are E8M0 (params.json, use_ue8m0_for_qscales): powers of two, one byte each.
+            if (!kernels::packFp8(stored, scales, rows, columns, codes, exponents)) throw std::runtime_error("an FP8 scale of " + prefix + " is not a power of two");
+            return {nullptr, rows, columns, true, {}, codes, exponents};
+        }
         owned.emplace_back(rows * columns);
         std::uint16_t* effective = owned.back().data();
         kernels::parallelFor(rows, 8, [&](std::size_t begin, std::size_t end) {
@@ -517,7 +533,7 @@ namespace {
                     }
                 }
         });
-        return {effective, rows, columns, true, {}};
+        return {effective, rows, columns, true, {}, nullptr, nullptr};
     }
     std::vector<float> NemoChonk::floats(const std::string& name) const {
         const auto&        t = tensor(name);
@@ -763,6 +779,7 @@ namespace {
         if (!info.complete || info.tensors.empty()) throw std::runtime_error("the model is not completely present on this machine");
         quantize       = options.trainedQuantization;
         integerExperts = options.integerExperts;
+        packedTrunk    = options.packedTrunk;
         if (options.threads > 0) kernels::setThreads(options.threads);
         tensors = info.tensors;
         for (const auto& t : tensors) byName.emplace(t.name, &t);
@@ -1046,11 +1063,12 @@ namespace {
     // --- Building blocks --------------------------------------------------------------------------------------------
 
     void NemoChonk::upload(Matrix& m, std::uint64_t& budget) {
-        const std::uint64_t bytes = static_cast<std::uint64_t>(m.rows) * m.columns * 2;
-        if (m.data == nullptr || bytes > budget || m.columns % 8 != 0) return;
+        const std::uint64_t bytes = m.bytes();
+        if ((m.data == nullptr && !m.packed()) || bytes > budget || m.columns % 8 != 0) return;
         try {
-            m.onDevice = device->addMatrix(m.data, m.rows, m.columns);
+            m.onDevice = m.packed() ? device->addMatrixFp8(m.codes, m.exponents, m.rows, m.columns) : device->addMatrix(m.data, m.rows, m.columns);
             budget -= bytes;
+            matrixBytesOnDevice += bytes;
             ++matricesOnDevice;
         }
         catch (const std::exception&) {
@@ -1062,6 +1080,7 @@ namespace {
         std::vector<compute::Operation> onDevice;
         for (const auto& p : batch) {
             if (device && p.matrix->onDevice.valid()) onDevice.push_back({p.matrix->onDevice, p.x, p.y});
+            else if (p.matrix->packed()) kernels::matvecFp8(p.matrix->codes, p.matrix->exponents, p.matrix->rows, p.matrix->columns, p.x, p.y);
             else kernels::matvecBf16(p.matrix->data, p.matrix->rows, p.matrix->columns, p.x, p.y);
         }
         if (!onDevice.empty()) device->run(onDevice);
@@ -1108,6 +1127,8 @@ namespace {
                     onDevice.push_back({p.matrix->onDevice, x, p.y + t * p.matrix->rows});
                 }
             }
+            else if (p.matrix->packed())
+                kernels::matmulFp8(p.matrix->codes, p.matrix->exponents, p.matrix->rows, p.matrix->columns, p.x, count, p.y);
             else
                 kernels::matmulBf16(p.matrix->data, p.matrix->rows, p.matrix->columns, p.x, count, p.y);
         }
