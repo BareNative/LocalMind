@@ -128,9 +128,11 @@ inline bool save(const std::filesystem::path& path, const Profile& profile) {
             return false;
         }
     }
-    std::filesystem::rename(beside, path, error);
-    if (error) std::filesystem::remove(beside, error);
-    return !error;
+    std::filesystem::rename(beside, path, error);   // replaces the earlier profile, on Windows too
+    if (!error) return true;
+    std::error_code ignored;
+    std::filesystem::remove(beside, ignored);
+    return false;
 }
 
 /// Adds a session to the profile kept at `path`. Nothing changes when the session selected no expert.

@@ -53,6 +53,10 @@ const Scenario profileKept{"The expert profile is kept between sessions and foll
             lm::profile::record(path, {{30, 0}, {0, 10}});
             const auto first = lm::profile::load(path);
             expect(first && first->layers == 2 && first->experts == 2 && first->weight == std::vector<float>{30, 0, 0, 10}, "the first session, as counted");
+            lm::profile::record(path, {{0, 5}, {0, 0}});
+            const auto second = lm::profile::load(path);
+            expect(second && second->weight[1] == 5 && second->weight[0] > 29, "the next session replaces the file with the sum");
+            expect(!lm::profile::save(directory.path, *first), "a profile that cannot take its place is reported");
 
             lm::profile::Profile profile = *first;
             profile.merge({{0, 40}, {0, 0}}, 40);   // a half-life of the volume of the session
