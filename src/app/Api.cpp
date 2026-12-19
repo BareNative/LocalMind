@@ -85,6 +85,8 @@ namespace {
         std::uint64_t                     warmEpoch = 0;   // the engine it has to warm up, guarded by `mutex`; 0: none
         std::deque<std::function<void()>> queue;
         std::condition_variable           wake;
+        // The queue has its own: a notify_one() on `wake` could wake the telemetry or the warm-up instead of a worker.
+        std::condition_variable           queued;
         bool                              stopping = false;
         std::atomic<bool>                 shuttingDown{false};   // set by stop(): requests of the API leave
         int                               httpActive = 0;        // requests of the API in flight, guarded by `mutex`
@@ -863,6 +865,7 @@ void quiesce() {
     }
     services->stopGeneration = true;
     services->wake.notify_all();
+    services->queued.notify_all();
 }
 
 void handleHttp(const HttpRequest& request, const std::function<void(int, const std::string&)>& begin, const std::function<bool(const std::string&)>& write) {
@@ -944,7 +947,7 @@ void start(const Options& options) {
                 std::function<void()> job;
                 {
                     std::unique_lock lock(s.mutex);
-                    s.wake.wait(lock, [&] { return s.stopping || !s.queue.empty(); });
+                    s.queued.wait(lock, [&] { return s.stopping || !s.queue.empty(); });
                     if (s.stopping) return;
                     job = std::move(s.queue.front());
                     s.queue.pop_front();
@@ -977,6 +980,7 @@ void stop() {
         services->engine.reset();
     }
     services->wake.notify_all();
+    services->queued.notify_all();
     for (auto& worker : services->workers) worker.join();
     services->telemetry.join();
     services->warmer.join();
@@ -1004,7 +1008,7 @@ void call(const std::string& method, const std::string& arguments, std::function
         const std::scoped_lock lock(services->mutex);
         services->queue.emplace_back([method, arguments, done = std::move(done)] { done(execute(*services, method, arguments)); });
     }
-    services->wake.notify_one();
+    services->queued.notify_one();
 }
 
 std::string callNow(const std::string& method, const std::string& arguments) {

@@ -11,8 +11,11 @@
 #include <cstdlib>
 #include <filesystem>
 #include <fstream>
+#include <future>
+#include <memory>
 #include <string>
 #include <system_error>
+#include <thread>
 #include <vector>
 
 #include <webfront/testing/bdd/Core.hpp>
@@ -272,6 +275,32 @@ const Scenario beyond{"Beyond the local machine no tool is run", [] {
             expect(!services.call("builtinTools")["enabled"].asBool() && services.call("builtinTools")["definitions"].items().empty(), "none is offered");
             services.ask(Json::array().push(Services::user("the weather?")));
             expect(services.last("tool_approval").isNull(), "none waits");
+        });
+    });
+}};
+
+}   // namespace
+
+namespace {
+
+const Scenario idleCalls{"A call made while the services are idle is answered", [] {
+    given("services with no model, whose workers wait beside the telemetry and the warm-up", [&] {
+        then("each of many calls, made one at a time, is answered without waiting for another", [&] {
+            Sandbox          box;
+            lm::api::Options options;
+            options.modelsDirectory = (box.base / "models").string();
+            lm::api::start(options);
+            int answered = 0;
+            for (int i = 0; i < 40; ++i) {
+                const auto done   = std::make_shared<std::promise<void>>();
+                const auto result = done->get_future();
+                std::this_thread::sleep_for(std::chrono::milliseconds(5));   // every thread is back to waiting
+                lm::api::call("stop", "{}", [done](const std::string&) { done->set_value(); });
+                if (result.wait_for(std::chrono::seconds(2)) != std::future_status::ready) break;
+                ++answered;
+            }
+            lm::api::stop();
+            expect(answered == 40, "no call is left in the queue");
         });
     });
 }};
