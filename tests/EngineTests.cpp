@@ -244,6 +244,9 @@ const Scenario tinySpeculation{"Greedy generation is the same with and without m
 
             // Proposals taken from the reference: all right, then right up to a depth that changes from one pass to the next.
             const auto promptTokens = static_cast<std::size_t>(reference.stats.promptTokens);
+            // A token the trunk does not choose here: what it does choose depends on the last bits of the platform's libm.
+            std::int32_t wrong = 16;
+            while (std::find(reference.ids.begin(), reference.ids.end(), wrong) != reference.ids.end()) ++wrong;
             for (const std::size_t pattern : {3U, 0U, 1U, 2U, 7U}) {
                 lm::engine::SamplingOptions options;
                 options.temperature = 0;
@@ -253,7 +256,7 @@ const Scenario tinySpeculation{"Greedy generation is the same with and without m
                     const std::size_t next  = engine->position() - promptTokens + 2;
                     const std::size_t right = pattern == 7 ? passes++ % 4 : pattern;
                     for (std::size_t i = 0; i < proposals.size(); ++i)
-                        proposals[i] = i < right && next - 1 + i < reference.ids.size() ? reference.ids[next - 1 + i] : 0;
+                        proposals[i] = i < right && next - 1 + i < reference.ids.size() ? reference.ids[next - 1 + i] : wrong;
                 };
                 engine->reset();
                 const auto judged = ask(*engine, question, 24, options);
