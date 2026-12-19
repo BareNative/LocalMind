@@ -24,6 +24,7 @@
 #include <string>
 #include <string_view>
 #include <thread>
+#include <utility>
 #include <vector>
 
 import lm.engine;
@@ -80,6 +81,8 @@ namespace {
 
         std::vector<std::thread>          workers;
         std::thread                       telemetry;
+        std::thread                       warmer;          // fills the expert caches, off the pool the calls run on
+        std::uint64_t                     warmEpoch = 0;   // the engine it has to warm up, guarded by `mutex`; 0: none
         std::deque<std::function<void()>> queue;
         std::condition_variable           wake;
         bool                              stopping = false;
@@ -134,6 +137,19 @@ namespace {
                 }
             }
             std::this_thread::sleep_for(std::chrono::milliseconds(s.engineWanted == 0 ? 1 : 20));
+        }
+    }
+
+    void warmLoop(Services& s) {
+        while (true) {
+            std::uint64_t epoch = 0;
+            {
+                std::unique_lock lock(s.mutex);
+                s.wake.wait(lock, [&] { return s.stopping || s.warmEpoch != 0; });
+                if (s.stopping) return;
+                epoch = std::exchange(s.warmEpoch, 0);
+            }
+            warmUp(s, epoch);
         }
     }
 
@@ -494,7 +510,7 @@ namespace {
             s.promptTokenizer   = std::make_shared<const Tokenizer>(s.engine->tokenizer());
             s.promptWindow      = s.engine->contextWindow();
             // The model is usable at once; its expert caches fill behind it.
-            s.queue.push_back([&s, epoch = s.engineEpoch] { warmUp(s, epoch); });
+            s.warmEpoch = s.engineEpoch;
             s.wake.notify_all();
             return Json::object().set("loaded", repository).set("engine", s.engineDescription);
         }
@@ -918,6 +934,7 @@ void start(const Options& options) {
             }
         });
     s.telemetry = std::thread([&s] { telemetryLoop(s); });
+    s.warmer    = std::thread([&s] { warmLoop(s); });
 }
 
 void stop() {
@@ -943,6 +960,7 @@ void stop() {
     services->wake.notify_all();
     for (auto& worker : services->workers) worker.join();
     services->telemetry.join();
+    services->warmer.join();
     services.reset();
 }
 
