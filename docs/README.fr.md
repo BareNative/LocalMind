@@ -191,6 +191,12 @@ l'emporte au-delà de la dispersion des courses. Les chargements suivants appliq
 et seulement tant que la machine, les pilotes, le modèle et la version sont ceux de la mesure. Les réglages qui changent les
 réponses ne sont jamais choisis à votre place.
 
+La section Réglages de l'interface montre chaque réglage sur la partie de la machine qu'il touche (processeur, mémoire, GPU,
+stockage), avec un dessin de ce qu'il fait, s'il peut changer les réponses, la valeur en usage et ce que la dernière recherche
+en a mesuré, pertes comprises. Chacun est automatique ou choisi à la main, gardé par modèle ; revenir à l'automatique se fait en
+un clic, et un choix qui demande un rechargement le dit. `--settings <owner/name>` écrit la même liste et
+`--choose <owner/name> id=valeur` en fixe un.
+
 ### Outils
 
 L'interface peut proposer au modèle quelques fonctions intégrées, en lecture seule : la date et l'heure et, avec

@@ -193,6 +193,11 @@ más allá de la dispersión de las pasadas. Las cargas siguientes aplican esa e
 mientras la máquina, los controladores, el modelo y la versión sean los de la medición. Los ajustes que cambian las respuestas
 nunca se eligen por usted.
 
+La sección Ajustes de la interfaz muestra cada ajuste sobre la parte de la máquina en la que actúa (procesador, memoria, GPU,
+almacenamiento), con un dibujo de lo que hace, si puede cambiar las respuestas, el valor en uso y lo que la última búsqueda
+midió de él, pérdidas incluidas. Cada uno es automático o elegido a mano, guardado por modelo; volver a automático es un clic, y
+una elección que exige recargar lo dice. `--settings <owner/name>` escribe la misma lista y `--choose <owner/name> id=valor` fija uno.
+
 ### Herramientas
 
 La interfaz puede ofrecer al modelo algunas funciones integradas de solo lectura: la fecha y la hora y, con

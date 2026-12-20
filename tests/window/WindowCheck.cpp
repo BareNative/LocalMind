@@ -131,6 +131,12 @@ struct Check {
         expect(laidOut(chat), "nothing overflows the window at its first size");
         capture("conversation");
 
+        const auto panel = reports.next("settings", 30s);
+        std::printf("  settings: %s\n", panel.c_str());
+        expect(number(panel, "fieldsets") >= 14 && number(panel, "fieldsets") == number(panel, "modes") + number(panel, "off"), "every setting is in the panel, with its automatic mode or the reason it is unavailable");
+        expect(number(panel, "groups") >= 2 && laidOut(panel), "grouped by part of the machine, nothing overflowing");
+        capture("settings");
+
         if (reports.next("listening", 10s).empty()) {
             expect(false, "the page listens for resizes");
             return;

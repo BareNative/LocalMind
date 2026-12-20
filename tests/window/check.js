@@ -43,6 +43,13 @@ try {
     await until(() => /tokens\/s|Erreur/.test(messages.textContent));
     await report("chat", { updates, text: messages.textContent.slice(-600), failed: messages.textContent.includes("Erreur"), ...layout() });
 
+    // The settings panel shows every setting the services declare, each with its mode, and nothing overflows.
+    element("settings").scrollIntoView();
+    await until(() => document.querySelectorAll("#settings-panel fieldset.setting").length > 0);
+    const panel = element("settings-panel");
+    await report("settings", { fieldsets: panel.querySelectorAll("fieldset.setting").length, modes: panel.querySelectorAll("input[type=radio][value=auto]").length, off: panel.querySelectorAll("fieldset.setting.off").length,
+        groups: panel.querySelectorAll(".setting-group").length, ...layout() });
+
     let pending = 0;
     addEventListener("resize", () => {
         clearTimeout(pending);
