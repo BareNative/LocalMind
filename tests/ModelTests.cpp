@@ -323,8 +323,10 @@ const Scenario verificationPass{"Several tokens in one pass of the real model, a
             std::printf("verification: 4 tokens in one pass %.0f ms, one token alone %.0f ms, taking three back %.1f ms; largest difference of logits %.3g\n", 1000 * pass / 3,
                         1000 * single / 9, 1000 * back / 3, worst);
             // The CPU does the same arithmetic in the same order. With a device, an expert it holds is summed in another order
-            // than on the CPU, and which experts it holds depends on what was read before.
-            expect(load.gpu < 0 ? worst == 0 : worst < 0.5, "a pass gives the logits of the token-by-token path");
+            // than on the CPU, which experts it holds depends on what was read before, and no bound on the logits follows (ADR 0035):
+            // the figure above is only printed.
+            if (load.gpu < 0) expect(worst == 0, "a pass gives the logits of the token-by-token path");
+            else expect(std::isfinite(worst), "the logits of a pass and of the token-by-token path are finite");
         });
     });
 }};
