@@ -57,6 +57,9 @@ struct LoadOptions {
     /// With a device: chain the steps of a sublayer there, in one submission, the recurrent state staying in its memory
     /// (docs/adr/0018). Off: only the products run on the device, the steps between them on the host - the reference.
     bool devicePrograms = true;
+    /// Routed experts the device may cache. 0: the CPU computes them all, so what is computed no longer depends on what was read
+    /// before - for comparisons that need the same bits from two readings (docs/adr/0010).
+    std::size_t deviceExperts = static_cast<std::size_t>(-1);
     /// Positions the attention cache of a sparse layer keeps on the device with devicePrograms; a longer conversation is
     /// attended on the host.
     std::size_t deviceCachePositions = 32768;

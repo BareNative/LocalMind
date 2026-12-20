@@ -256,8 +256,11 @@ const Scenario speculativeGeneration{"Greedy generation of the real model with m
             lm::engine::LoadOptions load;
             load.gpu          = gpu ? std::atoi(gpu) : -1;
             load.drafter      = true;
-            const auto engine = lm::engine::load(info, load);
-            const auto run    = [&](const std::string& question, std::uint32_t draftTokens) {
+            // An expert computed by the device and by the CPU differ in the last bits, and drafting changes what the cache holds:
+            // the same tokens are only guaranteed without one (#118).
+            load.deviceExperts = 0;
+            const auto engine  = lm::engine::load(info, load);
+            const auto run     = [&](const std::string& question, std::uint32_t draftTokens) {
                 lm::engine::SamplingOptions options;
                 options.temperature     = 0;
                 options.maxTokens       = wanted;
@@ -350,6 +353,9 @@ const Scenario packedTrunk{"The packed trunk of the real model gives the logits 
                 lm::engine::LoadOptions load;
                 load.gpu         = gpu ? std::atoi(gpu) : -1;
                 load.packedTrunk = packed;
+                // Without cached experts: the two trunks leave caches of different sizes, and which experts the CPU computes
+                // then changes the last bits (#118).
+                load.deviceExperts = 0;
                 const auto engine = lm::engine::load(info, load);
                 const auto prompt = engine->tokenizer().encodeChat({{"user", "Explain in a short paragraph why the sky is blue."}}, "low", {});
                 const auto start  = std::chrono::steady_clock::now();
