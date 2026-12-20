@@ -8,6 +8,7 @@
 // LLM: Scenarios are capture-less lambdas; they share state through locals
 
 #include <algorithm>
+#include <chrono>
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
@@ -17,6 +18,7 @@
 #include <fstream>
 #include <random>
 #include <string>
+#include <thread>
 #include <vector>
 
 #include <webfront/testing/bdd/Core.hpp>
@@ -268,5 +270,26 @@ const Scenario utf8Names{"A file whose name has accents is opened from that name
             expect(lm::io::DirectFile(std::string(name.begin(), name.end()), false).valid(), "the file opens from its UTF-8 name");
         });
         std::filesystem::remove(path);
+    });
+}};
+
+const Scenario liveSample{"A live sample gives the load of each processor, the cached memory and the activity of the disks", [] {
+    given("a sampler of this machine, a moment after its first sample", [&] {
+        then("the loads are percentages, one per processor, and the rates of the disks are never negative", [&] {
+#if defined(__APPLE__)
+            skip("macOS gives no load per processor yet");
+#else
+            const auto      inventory = lm::hw::probe();
+            lm::hw::Sampler sampler(inventory);
+            std::this_thread::sleep_for(std::chrono::milliseconds(200));
+            const auto sample = sampler.sample();
+            expect(!sample.corePercent.empty(), "one load per processor");
+            for (const double percent : sample.corePercent) expect(percent >= 0 && percent <= 100, "a load is a percentage");
+            expect(sample.memoryCachedBytes > 0, "the memory of the file cache");
+            for (const auto& disk : sample.disks)
+                expect(disk.readBytesPerSecond >= 0 && disk.writeBytesPerSecond >= 0 && disk.busyPercent >= 0 && disk.busyPercent <= 100, "the activity of a disk");
+            std::printf("%zu processors, %zu disks sampled\n", sample.corePercent.size(), sample.disks.size());
+#endif
+        });
     });
 }};
