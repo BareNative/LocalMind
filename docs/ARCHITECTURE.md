@@ -117,7 +117,8 @@ avec indexeur, MoE latent, et l'émulation du FP8 de l'entraînement (activation
 indexeur). Les matrices accompagnées d'échelles sont arrondies en FP8 au chargement et gardées sur un octet par poids et un
 octet d'échelle pour 32 (ADR 0017), sur le CPU comme sur le GPU. Il génère un token à la fois, ou,
 avec le drafter, juge en une passe jusqu'à quatre tokens : le dernier retenu et trois proposés (`Sampling.cpp` pour
-l'acceptation, ADR 0009 pour le retour en arrière).
+l'acceptation, ADR 0009 pour le retour en arrière). À côté d'un GPU qui ne garde qu'une partie des experts, une seule
+proposition, et la passe va couche par couche (ADR 0025).
 
 Le cache des couches d'attention sparse est stocké en FP8 comme pendant l'entraînement : un octet par valeur et un octet
 d'échelle (puissance de 2) par demi-vecteur de clé ou de valeur et par clé d'indexeur, soit 645 octets par token et par
@@ -208,7 +209,7 @@ près, et les tests exigent le même texte glouton.
    (codes E2M1 doublés en int8, activations int8) comme les noyaux RDNA de l'implémentation de référence.
 2. **Tronc** : fusion des étapes d'une sous-couche sur le GPU pour réduire les allers-retours, noyaux mieux adaptés à
    chaque architecture de GPU.
-3. **Prédiction multi-tokens sur GPU** : grouper vraiment le travail des tokens d'une passe, pour que le brouillon y
-   paie comme sur CPU.
+3. **Prédiction multi-tokens sur GPU** : à remesurer sur une machine dont la carte garde tous les experts, ou quand le
+   calcul des experts absents coûtera moins qu'aujourd'hui (ADR 0025).
 4. **Anciens modèles Mistral** (denses) pour les petites configurations ; image ; API compatible OpenAI.
 5. Validation sous Windows (RTX 4060 Ti 16 Go) et macOS (M2 16 Go, MoltenVK), puis Strix Halo.
