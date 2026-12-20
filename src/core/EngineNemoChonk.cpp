@@ -55,6 +55,7 @@ module;
 module lm.engine;
 import lm.compute;
 import lm.experts;
+import lm.io;
 import lm.json;
 import lm.kernels;
 import lm.hw;
@@ -68,55 +69,7 @@ namespace {
 
     using kernels::bf16ToFloat;
     using kernels::roundBf16;
-
-    // --- Files ----------------------------------------------------------------------------------------------------
-
-    /// A weight file mapped read-only. Pages come from the page cache: the system memory is the RAM tier, the
-    /// file the SSD tier, with no copy between the two.
-    class MappedFile {
-    public:
-        explicit MappedFile(const std::string& path) {
-#if defined(_WIN32)
-            file = CreateFileA(path.c_str(), GENERIC_READ, FILE_SHARE_READ, nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
-            if (file == INVALID_HANDLE_VALUE) throw std::runtime_error("cannot open " + path);
-            LARGE_INTEGER length{};
-            GetFileSizeEx(file, &length);
-            bytes   = static_cast<std::size_t>(length.QuadPart);
-            mapping = CreateFileMappingA(file, nullptr, PAGE_READONLY, 0, 0, nullptr);
-            data    = mapping != nullptr ? static_cast<const std::uint8_t*>(MapViewOfFile(mapping, FILE_MAP_READ, 0, 0, 0)) : nullptr;
-            if (data == nullptr) throw std::runtime_error("cannot map " + path);
-#else
-            const int fd = ::open(path.c_str(), O_RDONLY);
-            if (fd < 0) throw std::runtime_error("cannot open " + path);
-            struct stat st {};
-            fstat(fd, &st);
-            bytes      = static_cast<std::size_t>(st.st_size);
-            void* base = mmap(nullptr, bytes, PROT_READ, MAP_SHARED, fd, 0);
-            ::close(fd);
-            if (base == MAP_FAILED) throw std::runtime_error("cannot map " + path);
-            data = static_cast<const std::uint8_t*>(base);
-#endif
-        }
-        ~MappedFile() {
-#if defined(_WIN32)
-            if (data != nullptr) UnmapViewOfFile(data);
-            if (mapping != nullptr) CloseHandle(mapping);
-            if (file != INVALID_HANDLE_VALUE) CloseHandle(file);
-#else
-            if (data != nullptr) munmap(const_cast<std::uint8_t*>(data), bytes);
-#endif
-        }
-        MappedFile(const MappedFile&)            = delete;
-        MappedFile& operator=(const MappedFile&) = delete;
-
-        const std::uint8_t* data  = nullptr;
-        std::size_t         bytes = 0;
-
-    private:
-#if defined(_WIN32)
-        HANDLE file = INVALID_HANDLE_VALUE, mapping = nullptr;
-#endif
-    };
+    using io::MappedFile;
 
     struct Timer {
         explicit Timer(double& total) : total(total), start(std::chrono::steady_clock::now()) {}
@@ -2637,43 +2590,19 @@ namespace {
             return counters;
         }
 
-        std::mt19937_64    random(options.seed != 0 ? options.seed : static_cast<std::uint64_t>(std::chrono::steady_clock::now().time_since_epoch().count()));
-        const std::int32_t thinkBegin = tokens->control("[THINK]"), thinkEnd = tokens->control("[/THINK]");
-        bool               reasoning  = false;
-        const double       generationStart = util::seconds();
-        counters.stopReason                = "length";
-        const auto cancelled = [&] {
-            if (!options.cancelled || !options.cancelled()) return false;
-            counters.stopReason = "cancelled";
-            return true;
-        };
-        // Hands a chosen token over; false when the generation ends with it.
-        const auto emit = [&](std::int32_t id) {
-            ++counters.generatedTokens;
-            counters.generationSeconds = util::seconds() - generationStart;
-            if (id == tokens->eos()) {
-                counters.stopReason = "eos";
-                return false;
-            }
-            if (id == thinkBegin) reasoning = true;
-            else if (id == thinkEnd) reasoning = false;
-            else if (onToken && !onToken({id, tokens->piece(id), reasoning})) {
-                counters.stopReason = "cancelled";
-                return false;
-            }
-            return counters.generatedTokens < options.maxTokens;
-        };
+        std::mt19937_64 random(seedOf(options));
+        Reply           reply(*tokens, options, counters, onToken);
 
         std::int32_t id = 0;
-        if (options.maxTokens > 0 && !cancelled()) {
+        if (options.maxTokens > 0 && !reply.cancelled()) {
             id = draw(distribution(*next, options), random);
-            while (emit(id) && fed.size() < g.maxPositions) {   // the window is full: a length stop
+            while (reply.emit(id) && fed.size() < g.maxPositions) {   // the window is full: a length stop
                 // The drafter proposes what follows `id`; the trunk reads `id` and the proposals in one pass, and judges them.
                 const std::size_t wanted = std::min<std::size_t>({drafter ? options.draftTokens : 0U, draftDepth, options.maxTokens - counters.generatedTokens,
                                                                   g.maxPositions - fed.size() - 1});
                 if (wanted == 0) {
                     next = forward(id, true);
-                    if (cancelled()) break;
+                    if (reply.cancelled()) break;
                     id = draw(distribution(*next, options), random);
                     continue;
                 }
@@ -2685,7 +2614,7 @@ namespace {
                 }
                 const auto   after  = forwardMany(chunk);
                 std::size_t  kept   = 1;   // `id`, then the proposals the trunk agrees with
-                bool         refused = false, stopped = cancelled();
+                bool         refused = false, stopped = reply.cancelled();
                 std::int32_t following = 0;
                 for (std::size_t i = 0; i + 1 < chunk.size() && !stopped && !refused; ++i) {
                     ++counters.draftedTokens;
@@ -2696,7 +2625,7 @@ namespace {
                     }
                     else {
                         ++counters.acceptedTokens;
-                        if (!emit(chunk[i + 1]) || cancelled()) stopped = true;
+                        if (!reply.emit(chunk[i + 1]) || reply.cancelled()) stopped = true;
                         else ++kept;
                     }
                 }
@@ -2706,7 +2635,7 @@ namespace {
                 id = following;
             }
         }
-        counters.generationSeconds = util::seconds() - generationStart;
+        reply.close();
         std::uint64_t distinct = 0;
         for (const auto& layer : usage)
             for (const auto count : layer) distinct += count > 0 ? 1 : 0;
@@ -2718,6 +2647,7 @@ namespace {
 
 std::unique_ptr<Engine> load(const model::ModelInfo& model, const LoadOptions& options, const std::function<void(double, const std::string&)>& progress) {
     if (model.architecture.family == model::Family::nemochonk) return std::make_unique<NemoChonk>(model, options, progress);
+    if (model.architecture.family == model::Family::mistralDense) return loadDense(model, options, progress);
     throw std::runtime_error("LocalMind has no engine for this architecture yet: " + model.architecture.familyName);
 }
 
