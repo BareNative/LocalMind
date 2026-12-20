@@ -612,9 +612,11 @@ Json toJson(const ModelInfo& info) {
     Json files = Json::array();
     for (const auto& f : info.files) files.push(Json::object().set("name", f.name).set("size", f.size));
     // The quantisations of a repository of GGUF files, for the user to choose one (the name of the repository then takes ":<quantisation>").
-    Json quantisations = Json::array();
+    // Only for a repository of GGUF alone: with safetensors beside them, the hub downloads those.
+    Json       quantisations = Json::array();
+    const bool onlyGguf      = std::none_of(info.files.begin(), info.files.end(), [](const File& f) { return endsWith(f.name, ".safetensors"); });
     for (const auto& f : info.files)
-        if (const auto name = quantisationOf(f.name); !name.empty()) quantisations.push(Json::object().set("name", name).set("bytes", f.size));
+        if (const auto name = quantisationOf(f.name); onlyGguf && !name.empty()) quantisations.push(Json::object().set("name", name).set("bytes", f.size));
     Json out = Json::object();
     out.set("quantisations", std::move(quantisations));
     out.set("repository", info.repository).set("directory", info.directory).set("architecture", std::move(architecture)).set("weights", std::move(weights));
