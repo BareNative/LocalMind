@@ -150,6 +150,11 @@ inline std::size_t resumePoint(std::span<const std::int32_t> fed, std::size_t ch
     return checkpoint <= limit ? checkpoint : 0;
 }
 
+/// Whether a message of the conversation shows a picture.
+inline bool showsImages(const std::vector<ChatMessage>& messages) {
+    return std::ranges::any_of(messages, [](const ChatMessage& message) { return std::ranges::any_of(message.parts, [](const ContentPart& part) { return part.picture != nullptr; }); });
+}
+
 class Engine {
 public:
     virtual ~Engine() = default;
@@ -177,6 +182,8 @@ public:
     virtual Stats generate(const std::vector<ChatMessage>& messages, const SamplingOptions& options, const std::function<bool(const TokenEvent&)>& onToken) = 0;
 
     virtual const Tokenizer& tokenizer() const = 0;
+    /// Whether generate() takes messages that show images; it throws for one otherwise.
+    virtual bool             acceptsImages() const { return false; }
     virtual Stats            stats() const = 0;
     /// Where the model runs: {backend, device, vramBytes, threads}.
     virtual Json             description() const = 0;

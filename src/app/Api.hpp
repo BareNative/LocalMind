@@ -12,6 +12,7 @@
 #include <functional>
 #include <memory>
 #include <string>
+#include <vector>
 
 namespace lm::api {
 
@@ -62,6 +63,8 @@ void onGeneration(std::function<void(const std::string& json)> sink);
 ///                                              prediction is loaded when the plan says so; drafter true or false forces it
 ///   unload
 ///   chat      {messages: [{role, content, toolCallId, toolCalls: [{id, name, arguments}]}], tools, builtinTools, maxTokens, temperature, reasoningEffort, seed}
+///                                              `content` is a text, or for a user message the parts of the HTTP API: {type:"text",text} and
+///                                              {type:"image_url",image_url:{url:"data:..."}} of PNG or JPEG files, when the engine says `images`
 ///                                              answers with the loaded model; the text streams through
 ///                                              onGeneration, the result holds the statistics
 ///   history   {includeText}                   the last requests (timeline, prompt tokens reused, cache samples, result), oldest first;
@@ -94,6 +97,7 @@ std::string callNow(const std::string& method, const std::string& arguments);
 /// Command-line generation: loads a local model and answers one prompt, streaming the text to `out`.
 struct RunOptions {
     std::string repository, prompt, system, reasoningEffort;
+    std::vector<std::string> images;   // PNG or JPEG files shown with the prompt
     unsigned    maxTokens = 256, threads = 0;
     float       temperature = 1.0F;
     unsigned long long seed = 0;

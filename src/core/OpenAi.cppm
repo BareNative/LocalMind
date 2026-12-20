@@ -11,14 +11,18 @@ module;
 #include <algorithm>
 #include <chrono>
 #include <cstdint>
+#include <memory>
 #include <random>
 #include <stdexcept>
 #include <string>
+#include <string_view>
 #include <vector>
 export module lm.openai;
 import lm.engine;
+import lm.image;
 import lm.json;
 import lm.tokenizer;
+import lm.util;
 
 export namespace lm::openai {
 
@@ -29,6 +33,11 @@ struct Error : std::runtime_error {
     Error(int httpStatus, std::string errorType, const std::string& message, std::string parameter = {})
         : std::runtime_error(message), status(httpStatus), type(std::move(errorType)), param(std::move(parameter)) {}
 };
+
+/// Reads a message `content` into `message`: a string, or a list of text parts and, for a user, of image_url parts holding
+/// data: URLs of PNG or JPEG files. An address to fetch is refused: the server calls nobody for its clients. `pixels` counts
+/// those of the images decoded for the request so far. Throws Error (400).
+void readContent(const Json& content, ChatMessage& message, std::uint64_t& pixels);
 
 /// {"error": {"message", "type", "param", "code"}}
 Json errorBody(const Error& error);
@@ -113,18 +122,21 @@ Json errorBody(const std::string& message, const std::string& type) {
 
 namespace {
 
-    /// A message `content`: a string, or a list of parts of which the text ones are taken.
-    std::string textOf(const Json& content, const std::string& param) {
-        if (content.isNull()) return {};
-        if (content.isString()) return content.str();
-        if (!content.isArray()) throw Error(400, "invalid_request_error", "content must be a string or a list of parts", param);
-        std::string text;
-        for (const auto& part : content.items()) {
-            const auto type = part["type"].asString("text");
-            if (type != "text") throw Error(400, "invalid_request_error", "LocalMind answers text only: a '" + type + "' part is not supported", param);
-            text += part["text"].asString();
+    /// What the images of one request may hold together, decoded: two of the largest that are read.
+    constexpr std::uint64_t maxRequestPixels = 2 * image::maxPixels;
+
+    std::shared_ptr<const image::Picture> pictureOf(const Json& part) {
+        const auto refuse = [](const std::string& why) { return Error(400, "invalid_request_error", why, "messages"); };
+        const auto url    = part["image_url"].isString() ? part["image_url"].str() : part["image_url"]["url"].asString();
+        const auto comma  = url.find(',');
+        if (!url.starts_with("data:") || comma == std::string::npos || !std::string_view(url).substr(0, comma).ends_with(";base64"))
+            throw refuse("an image is given as a data: URL in base64: LocalMind fetches no address");
+        try {
+            return std::make_shared<const image::Picture>(image::decode(util::base64Decode(std::string_view(url).substr(comma + 1))));
         }
-        return text;
+        catch (const std::runtime_error& e) {
+            throw refuse(std::string("the image cannot be read: ") + e.what());
+        }
     }
 
     std::string reasoningEffortOf(const Json& value) {
@@ -137,18 +149,47 @@ namespace {
 
 }   // namespace
 
+void readContent(const Json& content, ChatMessage& message, std::uint64_t& pixels) {
+    const auto refuse = [](const std::string& why) { return Error(400, "invalid_request_error", why, "messages"); };
+    if (content.isNull()) return;
+    if (content.isString()) {
+        message.content = content.str();
+        return;
+    }
+    if (!content.isArray()) throw refuse("content must be a string or a list of parts");
+    bool shows = false;
+    for (const auto& part : content.items()) {
+        const auto type = part["type"].asString("text");
+        if (type == "text") {
+            message.content += part["text"].asString();
+            message.parts.push_back({part["text"].asString(), {}});
+            continue;
+        }
+        if (type != "image_url") throw refuse("a '" + type + "' part is not supported");
+        if (message.role != "user") throw refuse("only a user message can show images");
+        auto picture = pictureOf(part);
+        pixels += std::uint64_t{picture->width} * picture->height;
+        if (pixels > maxRequestPixels) throw refuse("the images of the request hold too many pixels");
+        message.parts.push_back({{}, std::move(picture)});
+        shows = true;
+    }
+    if (!shows) message.parts.clear();   // texts alone are one text
+}
+
 ChatRequest parseChatRequest(const Json& body) {
     if (!body.isObject()) throw Error(400, "invalid_request_error", "the body must be a JSON object");
     ChatRequest request;
     request.model = body["model"].asString();
     if (!body["messages"].isArray() || body["messages"].items().empty()) throw Error(400, "invalid_request_error", "messages must be a non-empty list", "messages");
     std::vector<std::string> awaited;   // the calls of the last assistant message that have no result yet
+    std::uint64_t            pixels = 0;
     for (const auto& m : body["messages"].items()) {
         auto role = m["role"].asString();
         if (role == "developer") role = "system";
         if (role != "system" && role != "user" && role != "assistant" && role != "tool")
             throw Error(400, "invalid_request_error", "unsupported role '" + role + "'", "messages");
-        ChatMessage message{role, textOf(m["content"], "messages"), {}, {}};
+        ChatMessage message{role, {}, {}, {}};
+        readContent(m["content"], message, pixels);
         if (role == "assistant")
             for (const auto& call : m["tool_calls"].items()) {
                 const auto& function = call["function"];

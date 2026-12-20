@@ -222,6 +222,7 @@ void usage() {
               "\n"
               "  --run <owner/name> --prompt <text>   answer one prompt in the terminal with a local model\n"
               "      [--system <text>] [--effort low|high|max] [--max-tokens n] [--temperature t] [--seed n]\n"
+              "      [--image <file>]                  a PNG or JPEG image shown with the prompt (repeatable)\n"
               "      [--threads n] [--full-precision] [--cpu | --gpu <vulkan index>]\n"
               "      [--mtp auto|on|off]        multi-token prediction (default: as the placement plan says)\n"
               "      [--no-prefetch]            start the routed experts after the mixer of their block, not beside it\n"
@@ -277,6 +278,7 @@ int main(int argc, char** argv) {
         else if (a == "--run") run.repository = next();
         else if (a == "--prompt") run.prompt = next();
         else if (a == "--system") run.system = next();
+        else if (a == "--image") run.images.push_back(next());
         else if (a == "--effort") run.reasoningEffort = next();
         else if (a == "--max-tokens") run.maxTokens = static_cast<unsigned>(std::stoul(next()));
         else if (a == "--temperature") run.temperature = std::stof(next());

@@ -261,28 +261,6 @@ std::size_t matchAt(const std::vector<Char>& c, std::size_t at) {
     return 1;
 }
 
-std::string base64Decode(std::string_view in) {
-    std::string   out;
-    std::uint32_t buffer = 0;
-    int           bits   = 0;
-    for (const char ch : in) {
-        int v;
-        if (ch >= 'A' && ch <= 'Z') v = ch - 'A';
-        else if (ch >= 'a' && ch <= 'z') v = ch - 'a' + 26;
-        else if (ch >= '0' && ch <= '9') v = ch - '0' + 52;
-        else if (ch == '+') v = 62;
-        else if (ch == '/') v = 63;
-        else continue;
-        buffer = buffer << 6 | static_cast<std::uint32_t>(v);
-        bits += 6;
-        if (bits >= 8) {
-            bits -= 8;
-            out += static_cast<char>(buffer >> bits & 0xFF);
-        }
-    }
-    return out;
-}
-
 }   // namespace lm::tokenizerDetail
 
 namespace lm {
@@ -345,7 +323,7 @@ void Tokenizer::loadTekken(const std::string& path, const std::string& content) 
     tokens.reserve(keep);
     ranks.reserve(keep * 2);
     for (std::size_t i = 0; i < keep; ++i) {
-        tokens.push_back(base64Decode(vocabulary[i]["token_bytes"].str()));
+        tokens.push_back(util::base64Decode(vocabulary[i]["token_bytes"].str()));
         ranks.emplace(tokens.back(), static_cast<std::uint32_t>(i));
     }
     (void)path;

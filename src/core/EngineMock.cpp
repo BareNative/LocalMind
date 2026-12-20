@@ -20,6 +20,7 @@ module;
 module lm.engine;
 import lm.json;
 import lm.tokenizer;
+import lm.image;
 
 namespace lm::engine {
 
@@ -42,6 +43,7 @@ namespace {
         const Tokenizer& tokenizer() const override { return tokens; }
         Stats            stats() const override { return counters; }
         std::uint64_t    contextWindow() const override { return context; }
+        bool             acceptsImages() const override { return tokens.tiling().has_value(); }
         Json             description() const override { return Json::object().set("backend", "mock").set("device", "scripted").set("vramBytes", 0).set("threads", 1); }
         const std::vector<std::vector<std::uint32_t>>& expertUsage() const override { return usage; }
 
@@ -56,10 +58,12 @@ namespace {
                 counters.stopReason = "cancelled";
                 return counters;
             }
-            std::string question;
+            std::string question, shown;   // the pictures of the last question are named in the answer
             for (auto it = messages.rbegin(); it != messages.rend(); ++it)
                 if (it->role == "user") {
                     question = it->content;
+                    for (const auto& part : it->parts)
+                        if (part.picture) shown += " an image of " + std::to_string(part.picture->width) + "x" + std::to_string(part.picture->height) + " pixels,";
                     break;
                 }
             // The reasoning, then the answer, token by token as the real engine hands them over.
@@ -109,7 +113,7 @@ namespace {
                 emit("[TOOL_CALLS]", options.tools.items()[0]["function"]["name"].asString());
                 emit("[ARGS]", "{\"city\": \"Paris\"}");
             }
-            else say("You said: " + question, false);
+            else say(shown.empty() ? "You said: " + question : "You showed" + shown + " and said: " + question, false);
             return counters;
         }
 

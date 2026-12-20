@@ -169,6 +169,18 @@ def main():
         except openai.APIStatusError as error:
             check(error.status_code == (404 if "model" in what else 400) and error.body is not None, f"{what} is refused with {error.status_code}")
 
+    # An image goes with its question, as a data: URL; an address is not fetched.
+    pixel = "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAIAAACQd1PeAAAADElEQVR4nGP4z8AAAAMBAQDJ/pLvAAAAAElFTkSuQmCC"
+    shown = [{"role": "user", "content": [{"type": "text", "text": "What is this?"}, {"type": "image_url", "image_url": {"url": pixel}}]}]
+    answer = client.chat.completions.create(model=model, messages=shown, max_tokens=200)
+    if not args.real:
+        check(answer.choices[0].message.content == "You showed an image of 1x1 pixels, and said: What is this?", "the model is shown the image")
+    check(bool(answer.choices[0].message.content), "a question about an image is answered")
+    try:
+        client.chat.completions.create(model=model, messages=[{"role": "user", "content": [{"type": "image_url", "image_url": {"url": "https://example.org/a.png"}}]}])
+        check(False, "an image address is refused")
+    except openai.BadRequestError as error:
+        check(error.status_code == 400, "an image address is refused with 400")
     print("all checks passed" if not failures else f"{len(failures)} checks failed")
     return 1 if failures else 0
 

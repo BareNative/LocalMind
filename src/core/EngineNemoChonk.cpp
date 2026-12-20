@@ -61,6 +61,8 @@ import lm.kernels;
 import lm.hw;
 import lm.model;
 import lm.tokenizer;
+import lm.image;
+import lm.vision;
 import lm.util;
 
 namespace lm::engine {
@@ -188,6 +190,7 @@ namespace {
         void                      clearState();
         const std::vector<float>* forward(std::int32_t token, bool wantLogits) override;
         std::uint64_t             position() const override { return fed.size(); }
+        bool                      acceptsImages() const override { return seesImages; }
         std::vector<std::int32_t> draft(std::int32_t next) override;
         std::vector<std::vector<float>> forwardMany(std::span<const std::int32_t> tokens) override;
         void                            rollBack(std::size_t kept) override;
@@ -472,6 +475,13 @@ namespace {
         std::unique_ptr<Drafter>                          drafter;
         std::vector<float>                                draftLogits;
         const std::uint16_t *                             embedding = nullptr, *finalNorm = nullptr;
+        /// The embedding of a token: a row of the vocabulary, or for an id of the gallery what the vision tower made of it.
+        const std::uint16_t* embeddingOf(std::int32_t token) const;
+        /// Puts in `prompt` the ids of the images it shows, the tower loaded at the first one. False when cancelled.
+        bool                          showImages(std::vector<std::int32_t>& prompt, const std::vector<std::shared_ptr<const image::Picture>>& pictures, const std::function<bool()>& cancelled);
+        bool                          seesImages = false;
+        Json                          visionParameters;
+        std::optional<vision::Gallery> gallery;
         Matrix                                            head;
         float                                             readout[streams]{};
 
@@ -906,6 +916,9 @@ namespace {
             blocks.push_back(std::move(b));
         }
         embedding = vector16("tok_embeddings.weight", g.vocabulary * g.dim);
+        // Only noted here: a prompt without an image loads nothing of the tower.
+        seesImages = p["vision_encoder"].isObject() && has("vision_encoder.patch_conv.weight") && tokens->tiling().has_value();
+        if (seesImages) visionParameters = p;
         finalNorm = vector16("norm.weight", g.dim);
         head      = matrix("output");
         const auto read = floats("wide_residual_readout.read_logit");
@@ -2213,7 +2226,7 @@ namespace {
     // --- Forward ----------------------------------------------------------------------------------------------------
 
     const std::vector<float>* NemoChonk::forward(std::int32_t token, bool wantLogits) {
-        if (token < 0 || static_cast<std::size_t>(token) >= g.vocabulary) throw std::runtime_error("token id out of range");
+        (void)embeddingOf(token);   // refused before anything changes
         if (fed.size() >= g.maxPositions) throw std::runtime_error("the context window of " + std::to_string(g.maxPositions) + " tokens is full");
         journal.tokens = 0;
         return readToken(token, wantLogits, std::nullopt, 1);
@@ -2222,7 +2235,7 @@ namespace {
     const std::vector<float>* NemoChonk::readToken(std::int32_t token, bool wantLogits, std::optional<std::size_t> keep, std::size_t chunk) {
         midToken                 = true;
         replacementsLeft         = 24;   // experts that may replace cached ones while this token is computed
-        const std::uint16_t* row = embedding + static_cast<std::size_t>(token) * g.dim;
+        const std::uint16_t* row = embeddingOf(token);
         for (std::size_t s = 0; s < streams; ++s)
             for (std::size_t i = 0; i < g.dim; ++i) residual[s * g.dim + i] = bf16ToFloat(row[i]);
 
@@ -2306,8 +2319,7 @@ namespace {
     void NemoChonk::forwardChunk(std::span<const std::int32_t> chunk, std::vector<std::vector<float>>* logitsOut) {
         const std::size_t count = chunk.size();
         if (fed.size() + count > g.maxPositions) throw std::runtime_error("the context window of " + std::to_string(g.maxPositions) + " tokens is full");
-        for (const auto token : chunk)
-            if (token < 0 || static_cast<std::size_t>(token) >= g.vocabulary) throw std::runtime_error("token id out of range");
+        for (const auto token : chunk) (void)embeddingOf(token);
         journal.tokens           = 0;
         if (logitsOut != nullptr && count > 1) {
             std::size_t size = 0;   // of the blocks on the host: those on the device keep theirs there
@@ -2340,7 +2352,7 @@ namespace {
         const std::size_t   width = streams * g.dim;
         std::vector<float>  state(count * width), shortcuts(count * g.dim), mixes(count * g.dim), updates(count * g.dim), extras(count * g.dim);
         for (std::size_t t = 0; t < count; ++t) {
-            const std::uint16_t* row = embedding + static_cast<std::size_t>(chunk[t]) * g.dim;
+            const std::uint16_t* row = embeddingOf(chunk[t]);
             for (std::size_t s = 0; s < streams; ++s)
                 for (std::size_t i = 0; i < g.dim; ++i) state[t * width + s * g.dim + i] = bf16ToFloat(row[i]);
         }
@@ -2459,7 +2471,7 @@ namespace {
     }
 
     void NemoChonk::drafterInput(std::int32_t following, const float* hidden, std::vector<float>& stream, std::vector<float>& mixerInput) {
-        const std::uint16_t* row = embedding + static_cast<std::size_t>(following) * g.dim;
+        const std::uint16_t* row = embeddingOf(following);
         std::vector<float>   embedded(g.dim), joined(2 * g.dim);
         for (std::size_t i = 0; i < g.dim; ++i) embedded[i] = bf16ToFloat(row[i]);
         kernels::rmsNorm(embedded.data(), drafter->embeddingNorm, g.dim, g.normEpsilon, joined.data());   // [embedding | hidden state]
@@ -2572,13 +2584,42 @@ namespace {
         }
     }
 
+    // --- Images -----------------------------------------------------------------------------------------------------
+
+    const std::uint16_t* NemoChonk::embeddingOf(std::int32_t token) const {
+        if (token >= 0 && static_cast<std::size_t>(token) < g.vocabulary) return embedding + static_cast<std::size_t>(token) * g.dim;
+        if (const auto* row = gallery ? gallery->row(token) : nullptr) return row;
+        throw std::runtime_error("token id out of range");
+    }
+
+    bool NemoChonk::showImages(std::vector<std::int32_t>& prompt, const std::vector<std::shared_ptr<const image::Picture>>& pictures, const std::function<bool()>& cancelled) {
+        if (!gallery) {
+            const vision::Config config = vision::configOf(visionParameters);
+            if (config.textDim != g.dim) throw std::runtime_error("the vision encoder is not made for this trunk");
+            vision::Tower tower(config, [this](const std::string& name, const std::vector<std::uint64_t>& shape) {
+                const auto& t = tensor(name);
+                if (t.dtype != model::DType::bf16 || t.shape != shape) throw std::runtime_error("unexpected shape or type for " + name);
+                return reinterpret_cast<const std::uint16_t*>(files[t.shard]->data + t.offset);
+            });
+            gallery.emplace(std::move(tower), *tokens->tiling(), static_cast<std::int32_t>(g.vocabulary));
+        }
+        return gallery->place(prompt, tokens->control("[IMG]"), pictures, [&] { return !cancelled || !cancelled(); });
+    }
+
     // --- Generation -------------------------------------------------------------------------------------------------
 
     Stats NemoChonk::generate(const std::vector<ChatMessage>& messages, const SamplingOptions& options, const std::function<bool(const TokenEvent&)>& onToken) {
-        const auto                prompt = tokens->encodeChat(messages, options.reasoningEffort, options.tools);
+        std::vector<std::shared_ptr<const image::Picture>> pictures;
+        auto                      prompt = tokens->encodeChat(messages, options.reasoningEffort, options.tools, &pictures);
+        if (!pictures.empty() && !seesImages) throw std::runtime_error("the model does not accept images");
         if (prompt.size() > g.maxPositions) throw std::runtime_error("the prompt has " + std::to_string(prompt.size()) + " tokens, more than the context window of " + std::to_string(g.maxPositions));
-        const std::size_t         reused = resume(prompt);
         const double              start  = util::seconds();
+        if (!pictures.empty() && !showImages(prompt, pictures, options.cancelled)) {
+            resetCounters();
+            counters.stopReason = "cancelled";
+            return counters;
+        }
+        const std::size_t         reused = resume(prompt);
         const std::vector<float>* next   = nullptr;
         std::size_t               done   = reused;
         feedPrompt(prompt, reused, options, next, done);
