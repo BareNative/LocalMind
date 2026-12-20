@@ -33,6 +33,8 @@ struct DenseShape {
     bool        tied = false;   // no output matrix: the head is the embeddings
     /// "": no sliding window. Otherwise the text of the `sliding_window` member of a params.json, which the GGUF directory gets beside its file.
     std::string window;
+    /// With a window: the GGUF file gives it in its metadata and has no params.json beside it, as the files of llama.cpp do.
+    bool windowInMetadata = false;
     // What a file that the engine refuses is made of.
     std::string   architecture = "llama";
     std::string   ropeScaling;               // the metadata `llama.rope.scaling.type`, when not empty
@@ -192,7 +194,7 @@ private:
                                  ",\"rope_theta\":10000.0,\"max_position_embeddings\":4096" + (s.tied ? ",\"tied_embeddings\":true" : "") + (s.window.empty() ? "" : ",\"sliding_window\":" + s.window) + "}\n";
         save(directory / "bf16" / "params.json", parameters);
         // The configuration of the original repository gives the GGUF directory what the metadata of llama.cpp lacks.
-        if (!s.window.empty()) save(directory / "gguf" / "params.json", "{\"sliding_window\":" + s.window + "}\n");
+        if (!s.window.empty() && !s.windowInMetadata) save(directory / "gguf" / "params.json", "{\"sliding_window\":" + s.window + "}\n");
 
         // GGUF file.
         GgufWriter writer;
@@ -208,6 +210,7 @@ private:
         writer.entry("llama.attention.layer_norm_rms_epsilon", 1e-5F);
         writer.entry("llama.rope.freq_base", 10000.0F);
         writer.entry("llama.rope.dimension_count", static_cast<std::uint32_t>(s.ropeDimension != 0 ? s.ropeDimension : s.headDim));
+        if (s.windowInMetadata) writer.entry("llama.attention.sliding_window", static_cast<std::uint32_t>(std::stoul(s.window)));
         if (!s.ropeScaling.empty()) writer.entry("llama.rope.scaling.type", s.ropeScaling);
         writer.entry("llama.vocab_size", static_cast<std::uint32_t>(s.vocabulary));
         for (const auto& t : tensors) {

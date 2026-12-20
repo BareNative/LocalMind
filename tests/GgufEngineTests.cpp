@@ -93,11 +93,12 @@ const Scenario ggufEngine{"The dense engine computes with the weights of a GGUF 
     given("the same model as a GGUF file and as a BF16 checkpoint", [] {});
     then("the logits are those of the BF16 engine up to the order of the sums, and the greedy text the same", [] {
         for (const bool tied : {false, true}) {
-            for (const char* window : {"", "[null,4,4]"}) {
+            for (const char* window : {"", "[null,4,4]", "4"}) {
                 const auto context = webfront::bdd::info(std::string(tied ? "tied" : "own head").append(*window != 0 ? ", windows" : ", full").c_str());
                 tiny::DenseShape shape;
-                shape.tied   = tied;
-                shape.window = window;
+                shape.tied             = tied;
+                shape.window           = window;
+                shape.windowInMetadata = std::string(window) == "4";   // a number: from the metadata, with no params.json beside the file
                 const tiny::DenseCheckpoint checkpoint(shape);
                 const auto                  reference = lm::engine::load(checkpoint.bf16());
                 const auto                  quantised = lm::engine::load(checkpoint.gguf());

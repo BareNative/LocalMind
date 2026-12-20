@@ -259,7 +259,9 @@ GgufModel readGguf(const gguf::Header& header, const Json& original) {
     const std::string scaling = m["llama.rope.scaling.type"].asString();
     if (!scaling.empty() && scaling != "none") p.set("rope_scaling", Json::object().set("rope_type", scaling));
     else if (std::any_of(out.tensors.begin(), out.tensors.end(), [](const Tensor& t) { return t.name == "rope_freqs.weight"; })) p.set("rope_scaling", Json::object().set("rope_type", "freq_factors"));
-    // What the metadata of llama.cpp does not carry, and the configuration of the original repository does: the windows of attention.
+    // The window of attention: llama.cpp writes one for the models that have the same in every layer; the configuration of the original
+    // repository, when beside the file, gives it per layer and is the more precise.
+    if (number("attention.sliding_window") > 0) p.set("sliding_window", number("attention.sliding_window"));
     for (const char* key : {"sliding_window", "layer_types"})
         if (original.contains(key) && !original[key].isNull()) p.set(key, original[key]);
     out.parameters = std::move(p);
