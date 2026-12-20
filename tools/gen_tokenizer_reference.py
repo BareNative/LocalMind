@@ -116,6 +116,8 @@ CHATS = [
     {"messages": [("user", "One"), ("user", "Two")], "effort": None},
     {"messages": [("system", "A"), ("system", "B"), ("user", "Hi")], "effort": None},
     {"messages": [("user", "Hi"), ("assistant", "A"), ("assistant", "B"), ("user", "Go")], "effort": "low"},
+    {"messages": [("user", "Weather in Paris?"), ("assistant", "I look it up."), {"role": "assistant", "content": None, "tool_calls": [{"id": "abc123xyz", "name": "get_weather", "arguments": '{"city": "Paris"}'}]},
+                  {"role": "tool", "content": "sunny", "tool_call_id": "abc123xyz"}], "effort": None, "tools": [WEATHER]},
     {"messages": [("system", "S"), ("user", "Weather in Paris?"), {"role": "assistant", "content": None, "tool_calls": [{"id": "abc123xyz", "name": "get_weather", "arguments": '{"city": "Zürich ☃"}'}]},
                   {"role": "tool", "content": "Schnee \u2603\nline two", "tool_call_id": "abc123xyz"}, ("assistant", "Snow."), ("user", "Thanks")], "effort": "max", "tools": [WEATHER]},
 ]
