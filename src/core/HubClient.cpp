@@ -515,7 +515,17 @@ void Hub::startDownload(const std::string& repository) {
     slot                    = std::make_unique<State::Job>();
     slot->status.repository = key;
     slot->status.state      = "queued";
-    slot->status.directory  = (fs::path(state->modelsDirectory) / directoryName(key)).string();
+    // A directory of this model already on the disk, whatever the case it was made with, is the one to fill (case-sensitive file systems keep both).
+    std::string directory = directoryName(key);
+    {
+        std::error_code ec;
+        for (const auto& entry : fs::directory_iterator(state->modelsDirectory, ec))
+            if (entry.is_directory() && sameModel(entry.path().filename().string(), directory)) {
+                directory = entry.path().filename().string();
+                break;
+            }
+    }
+    slot->status.directory  = (fs::path(state->modelsDirectory) / directory).string();
     slot->status.bytesTotal = info.downloadBytes;
     State::Job* job         = slot.get();
     slot->worker            = std::thread([this, job, files = std::move(files)]() mutable { state->run(*job, std::move(files)); });
