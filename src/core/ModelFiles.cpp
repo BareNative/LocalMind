@@ -40,6 +40,10 @@ namespace {
         return found == names.end() ? DType::unknown : found->second;
     }
 
+    std::string lower(std::string text) {
+        for (auto& c : text) c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+        return text;
+    }
     bool startsWith(std::string_view s, std::string_view prefix) {
         return s.substr(0, prefix.size()) == prefix;
     }
@@ -441,6 +445,57 @@ WeightSummary estimate(const Architecture& a, const Json& p, const std::vector<F
     return s;
 }
 
+std::string applyGguf(ModelInfo& info, const gguf::Header& header, const std::string& shard, std::uint64_t size) {
+    auto          gguf = readGguf(header, info.parameters);
+    std::uint64_t end  = header.dataOffset;
+    for (const auto& t : gguf.tensors) end = std::max(end, t.offset + t.size);
+    if (gguf.refusal.empty()) info.parameters = std::move(gguf.parameters);
+    info.tensors      = std::move(gguf.tensors);
+    info.shards       = {shard};
+    info.complete     = end <= size;
+    info.architecture = detectArchitecture(info.parameters, info.files);
+    if (info.architecture.family == Family::mistralDense) info.architecture.weightFormat = gguf.weightFormat;
+    if (!gguf.refusal.empty()) {
+        info.architecture.engineSupported = false;
+        info.architecture.supportNote     = gguf.refusal;
+    }
+    return gguf.refusal;
+}
+
+RepositoryRef splitRepository(std::string_view id) {
+    const auto at = id.find(':');
+    if (at == std::string_view::npos) return {std::string(id), {}};
+    return {std::string(id.substr(0, at)), std::string(id.substr(at + 1))};
+}
+
+std::string originalRepository(std::string_view repository) {
+    const auto slash = repository.find('/');
+    if (slash == std::string_view::npos) return {};
+    std::string name(repository.substr(slash + 1));
+    if (name.size() > 5 && lower(name.substr(name.size() - 5)) == "-gguf") name.resize(name.size() - 5);
+    static const char* const families[] = {"mistral", "ministral", "magistral", "devstral", "codestral", "pixtral", "mixtral"};
+    const auto               low        = lower(name);
+    for (const char* family : families)
+        if (startsWith(low, family)) return "mistralai/" + name;
+    return {};
+}
+
+std::string quantisationOf(std::string_view fileName) {
+    if (!endsWith(fileName, ".gguf") || fileName.find("-of-") != std::string_view::npos) return {};
+    const auto stem = fileName.substr(0, fileName.size() - 5);
+    const auto at   = stem.find_last_of("-.");
+    return std::string(at == std::string_view::npos ? stem : stem.substr(at + 1));
+}
+
+std::vector<File> ggufFile(const std::vector<File>& files, std::string_view quantisation) {
+    std::vector<File> found;
+    if (quantisation.empty()) return found;
+    for (const auto& f : files)
+        if (f.name.find('/') == std::string::npos && lower(quantisationOf(f.name)) == lower(std::string(quantisation))) found.push_back(f);
+    if (found.size() != 1) found.clear();
+    return found;
+}
+
 std::vector<File> neededFiles(const std::vector<File>& files) {
     static const char* const exact[] = {"params.json", "config.json", "tekken.json", "tokenizer.json", "tokenizer_config.json", "generation_config.json",
                                         "tokenizer.model", "tokenizer.model.v3", "special_tokens_map.json", "chat_template.jinja", "preprocessor_config.json"};
@@ -485,18 +540,7 @@ ModelInfo inspectDirectory(const std::string& directory, const std::string& repo
         const auto files = std::count_if(info.files.begin(), info.files.end(), [](const File& f) { return endsWith(f.name, ".gguf"); });
         if (files > 1) ggufRefusal = "ce répertoire contient " + std::to_string(files) + " fichiers GGUF : gardez-en un seul par répertoire pour dire lequel exécuter";
         else if (weights->name.find("-of-") != std::string::npos) ggufRefusal = "ce fichier GGUF est l'une des parties d'un modèle découpé : les modèles en plusieurs fichiers ne sont pas pris en charge";
-        else if (const auto header = readGgufHeader(path, weights->size)) {
-            auto gguf = readGguf(*header, info.parameters);
-            ggufRefusal = gguf.refusal;
-            std::uint64_t end = header->dataOffset;
-            for (const auto& t : gguf.tensors) end = std::max(end, t.offset + t.size);
-            if (ggufRefusal.empty()) info.parameters = std::move(gguf.parameters);
-            info.tensors = std::move(gguf.tensors);
-            info.shards  = {path};
-            info.complete = end <= weights->size;
-            info.architecture = detectArchitecture(info.parameters, info.files);
-            if (info.architecture.family == Family::mistralDense) info.architecture.weightFormat = gguf.weightFormat;
-        }
+        else if (const auto header = readGgufHeader(path, weights->size)) ggufRefusal = applyGguf(info, *header, path, weights->size);
         else
             ggufRefusal = "l'en-tête de ce fichier GGUF est illisible ou incomplet";
         if (info.shards.empty()) info.architecture = detectArchitecture(info.parameters, info.files);
@@ -567,7 +611,12 @@ Json toJson(const ModelInfo& info) {
 
     Json files = Json::array();
     for (const auto& f : info.files) files.push(Json::object().set("name", f.name).set("size", f.size));
+    // The quantisations of a repository of GGUF files, for the user to choose one (the name of the repository then takes ":<quantisation>").
+    Json quantisations = Json::array();
+    for (const auto& f : info.files)
+        if (const auto name = quantisationOf(f.name); !name.empty()) quantisations.push(Json::object().set("name", name).set("bytes", f.size));
     Json out = Json::object();
+    out.set("quantisations", std::move(quantisations));
     out.set("repository", info.repository).set("directory", info.directory).set("architecture", std::move(architecture)).set("weights", std::move(weights));
     out.set("files", std::move(files)).set("tensorCount", info.tensors.size()).set("downloadBytes", info.downloadBytes).set("complete", info.complete);
     return out;

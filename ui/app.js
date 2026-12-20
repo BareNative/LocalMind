@@ -224,6 +224,13 @@ function downloadControls(id, result, download) {
                     h("span", {}, `${gio(download.bytesDone)} / ${gio(download.bytesTotal)} · ${rate(download.bytesPerSecond)} · ${download.currentFile}`)),
                 h("button", { onclick: () => call("cancel", { repository: id }) }, "Interrompre")];
     }
+    // A repository of GGUF files holds several quantisations of one model: the one to run is part of its name ("dépôt:Q4_K_M").
+    const quantisations = result.info.quantisations ?? [];
+    if (quantisations.length && !id.includes(":"))
+        return [h("span", { class: "dim" }, "Choisissez une quantification :"),
+                ...quantisations.map(q => h("button", { onclick: () => select(`${id}:${q.name}`) }, `${q.name} · ${gio(q.bytes)}`))];
+    if (quantisations.length && !result.info.architecture.engineSupported)
+        return [h("span", { class: "error" }, result.info.architecture.supportNote)];
     const label = result.local || download?.state === "cancelled" || download?.state === "failed" ? "Reprendre le téléchargement" : `Télécharger (${gio(result.info.downloadBytes)})`;
     return [h("button", { class: "primary", onclick: async event => {
                 event.target.disabled = true;

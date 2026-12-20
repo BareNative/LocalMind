@@ -8,6 +8,8 @@
 // LLM: tests/TinyDense.hpp writes the files; the engine that reads the BF16 checkpoint is the reference (docs/adr/0004, 0030)
 
 #include <algorithm>
+#include <chrono>
+#include <thread>
 #include <bit>
 #include <cstring>
 #include <filesystem>
@@ -33,6 +35,7 @@
 #include "TinyDense.hpp"
 
 import lm.engine;
+import lm.hub;
 import lm.hw;
 import lm.json;
 import lm.model;
@@ -221,6 +224,90 @@ const Scenario ggufOnDevice{"A GGUF model on the device computes what the CPU co
                 ++devices;
             }
             expect(devices > 0, "a device was compared");
+        }
+    });
+}};
+
+const Scenario ggufRepositories{"A repository of GGUF files is named with its quantisation and takes its tokenizer from the original model", [] {
+    given("the names of repositories and files of the hub, and a directory of the models of the machine", [] {});
+    then("the names are told apart, the original repository is found, and a downloaded file is listed", [] {
+        using namespace lm::model;
+        const auto ref = splitRepository("bartowski/Mistral-7B-Instruct-v0.3-GGUF:Q4_K_M");
+        expect(ref.repository == "bartowski/Mistral-7B-Instruct-v0.3-GGUF" && ref.quantisation == "Q4_K_M", "a quantisation follows the colon");
+        expect(splitRepository("mistralai/Mistral-7B-Instruct-v0.3").quantisation.empty(), "and is not required");
+        expect(originalRepository("bartowski/Mistral-7B-Instruct-v0.3-GGUF") == "mistralai/Mistral-7B-Instruct-v0.3", "the original of a Mistral repository");
+        expect(originalRepository("bartowski/Ministral-8B-Instruct-2410-GGUF") == "mistralai/Ministral-8B-Instruct-2410", "and of a Ministral one");
+        expect(originalRepository("someone/Other-Model-GGUF").empty(), "no guess for another family");
+        expect(quantisationOf("Mistral-7B-Instruct-v0.3-Q4_K_M.gguf") == "Q4_K_M" && quantisationOf("mistral-7b-instruct-v0.3.Q8_0.gguf") == "Q8_0", "the quantisation of a file name");
+        expect(quantisationOf("model-Q4_K_M-00001-of-00002.gguf").empty() && quantisationOf("tekken.json").empty(), "none for a part of several files, nor for another file");
+        const std::vector<File> files{{"a-Q4_K_M.gguf", 4}, {"a-Q6_K.gguf", 6}, {"a-Q6_K-00001-of-00002.gguf", 3}, {"tekken.json", 1}};
+        expect(ggufFile(files, "q6_k").size() == 1 && ggufFile(files, "q6_k").front().name == "a-Q6_K.gguf", "the file of a quantisation, whatever the case");
+        expect(ggufFile(files, "Q5_K_M").empty() && ggufFile(files, "").empty(), "none for another quantisation");
+
+        // What a download leaves: one directory per quantisation, with the configuration of the original model beside the file.
+        const tiny::DenseCheckpoint checkpoint;
+        const auto                  models = checkpoint.directory / "models";
+        const auto                  target = models / "someone--Mistral-Tiny-GGUF--Q4_K_M";
+        std::filesystem::create_directories(models);
+        std::filesystem::copy(checkpoint.directory / "gguf", target, std::filesystem::copy_options::recursive);
+        std::filesystem::copy_file(checkpoint.directory / "bf16" / "params.json", target / "params.json");
+        lm::hub::Hub hub(models.string());
+        const auto   local = hub.localModels();
+        expect(local.size() == 1 && local.front().repository == "someone/Mistral-Tiny-GGUF:Q4_K_M", "the directory is listed under the name that downloads it");
+        expect(local.front().complete && local.front().architecture.engineSupported, "complete, and the engine runs it");
+        lm::model::ModelInfo found;
+        expect(hub.findLocal("someone/Mistral-Tiny-GGUF:Q4_K_M", found) && !hub.findLocal("someone/Mistral-Tiny-GGUF:Q8_0", found), "found by that name only");
+    });
+}};
+
+const Scenario ggufRealModel{"A real GGUF model answers on the CPU and on the device", [] {
+    const auto wanted = lm::util::env("LOCALMIND_TEST_GGUF");
+    if (wanted.empty()) skip("LOCALMIND_TEST_GGUF is not set (<owner/repository:quantisation>, downloaded to LOCALMIND_MODELS when absent)");
+    given("the file " + wanted + " of the hub", [] {});
+    then("both answer a question with the same words", [] {
+        const auto   wanted = lm::util::env("LOCALMIND_TEST_GGUF");
+        lm::hub::Hub hub(lm::util::env("LOCALMIND_MODELS"));
+        lm::model::ModelInfo info;
+        // What the hub says before anything is downloaded: the table of tensors from the header of the file, the tokenizer of the original model.
+        const auto remote = hub.remoteInfo(wanted);
+        std::printf("%s: %s, %llu bytes to download, %zu tensors\n", wanted.c_str(), remote.architecture.weightFormat.c_str(), static_cast<unsigned long long>(remote.downloadBytes), remote.tensors.size());
+        expect(remote.architecture.engineSupported && remote.tensors.size() == 291, remote.architecture.supportNote.c_str());
+        if (!hub.findLocal(wanted, info) || !info.complete) {
+            hub.startDownload(wanted);
+            for (;;) {
+                const auto downloads = hub.downloads();
+                if (!downloads.empty() && downloads.front().state != "running" && downloads.front().state != "queued") {
+                    expect(downloads.front().state == "done", downloads.front().error.c_str());
+                    break;
+                }
+                std::this_thread::sleep_for(std::chrono::seconds(2));
+            }
+            expect(hub.findLocal(wanted, info) && info.complete, "the download is complete");
+        }
+        const auto cpu = lm::engine::load(info);
+        lm::engine::SamplingOptions options;
+        options.temperature = 0;
+        options.maxTokens   = 40;
+        const auto ask = [&](lm::engine::Engine& engine) {
+            engine.reset();
+            std::string text;
+            (void)engine.generate({{"user", "Name the capital of France and say one thing about it.", {}, {}}}, options, [&](const lm::engine::TokenEvent& event) {
+                text += event.text;
+                return true;
+            });
+            return text;
+        };
+        const auto onCpu = ask(*cpu);
+        std::printf("CPU: %s\n", onCpu.c_str());
+        expect(onCpu.find("Paris") != std::string::npos, "the CPU names Paris");
+        for (const auto& gpu : lm::hw::enumerateVulkan()) {
+            if (gpu.kind == lm::hw::GpuKind::software) continue;
+            lm::engine::LoadOptions onDevice;
+            onDevice.gpu       = gpu.vulkanIndex;
+            const auto device  = lm::engine::load(info, onDevice);
+            const auto onGpu   = ask(*device);
+            std::printf("%s (%lld layers on the device): %s\n", gpu.name.c_str(), static_cast<long long>(device->description()["layersOnDevice"].asInt()), onGpu.c_str());
+            expect(onGpu.find("Paris") != std::string::npos, "the device names Paris");
         }
     });
 }};

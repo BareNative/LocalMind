@@ -72,7 +72,7 @@ Die Oberfläche ist derzeit auf Französisch.
 | Nutzungsprofil der Experten, von Sitzung zu Sitzung gespeichert vom Planer und zum Füllen der Experten-Caches beim Laden verwendet ([ADR 0014](adr/0014-profil-d-usage-des-experts.md)) | funktioniert |
 | Geroutete Experten eines Blocks werden beim Generieren vor seinem Mixer gestartet ([ADR 0015](adr/0015-experts-lances-avant-le-melangeur.md)) | funktioniert; mit GPU 8 bis 14 % mehr Tokens/s, ohne kein Gewinn |
 | Bilder (PNG, JPEG) mit Mistral 5 Nano, in der Oberfläche, der API und mit `--run --image` | funktioniert; bei einem Bild von 1024×768 auf dem Entwicklungsrechner beginnt die Antwort nach etwa 75 s, davon 12 im Bildencoder auf der GPU; auf der CPU braucht allein der Encoder etwa zweieinhalb Minuten |
-| Dichte Mistral-Modelle (7B v0.3, Nemo, Small, Ministral) | laufen auf der CPU, die Schichten, die ins VRAM passen, auf der GPU; Logits mit `transformers` verglichen. Quantisierte (Ministral 3) noch nicht |
+| Dichte Mistral-Modelle (7B v0.3, Nemo, Small, Ministral) | laufen auf der CPU, die Schichten, die ins VRAM passen, auf der GPU; Logits mit `transformers` verglichen. GGUF-Dateien dieser Modelle (Q8_0, Q6_K, Q4_K, [ADR 0019](adr/0019-lire-les-gguf-des-modeles-denses.md)) laufen ebenfalls, gewählt als `Repository:Quantisierung`; Mistral 7B Instruct v0.3 in Q4_K_M liefert auf CPU und GPU dieselben Wörter. Ministral 3 und Mistral Small 4 noch nicht |
 
 ## Leistung
 

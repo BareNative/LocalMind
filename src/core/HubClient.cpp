@@ -20,11 +20,13 @@ module;
 #include <map>
 #include <memory>
 #include <mutex>
+#include <optional>
 #include <string>
 #include <string_view>
 #include <thread>
 #include <vector>
 module lm.hub;
+import lm.gguf;
 import lm.json;
 import lm.model;
 import lm.util;
@@ -42,7 +44,16 @@ namespace {
 #endif
 
     /// Repository ids are "owner/name" with a restricted alphabet; anything else never reaches a command line.
-    bool validRepository(std::string_view id) {
+    bool validRepository(std::string_view whole) {
+        // "owner/name", or "owner/name:Q4_K_M" for one file of a repository of GGUF files.
+        const auto colon = whole.find(':');
+        const auto id    = whole.substr(0, colon);
+        if (colon != std::string_view::npos) {
+            const auto quantisation = whole.substr(colon + 1);
+            if (quantisation.empty() || quantisation.size() > 40 ||
+                !std::all_of(quantisation.begin(), quantisation.end(), [](char c) { return std::isalnum(static_cast<unsigned char>(c)) || c == '_' || c == '.'; }))
+                return false;
+        }
         if (id.empty() || id.size() > 200 || std::count(id.begin(), id.end(), '/') != 1 || id.front() == '/' || id.back() == '/') return false;
         return std::all_of(id.begin(), id.end(), [](char c) { return std::isalnum(static_cast<unsigned char>(c)) || c == '-' || c == '_' || c == '.' || c == '/'; }) &&
                id.find("..") == std::string_view::npos;
@@ -85,16 +96,28 @@ namespace {
     }
 
     std::string directoryName(const std::string& repository) {
-        std::string name = repository;
+        const auto  ref  = model::splitRepository(repository);
+        std::string name = ref.repository;
         std::replace(name.begin(), name.end(), '/', '-');
-        return name.insert(name.find('-'), "-");   // owner--name, as the hub cache does
+        name.insert(name.find('-'), "-");   // owner--name, as the hub cache does
+        // A repository of quantisations holds one directory per file: the repository names of the hub never contain "--".
+        return ref.quantisation.empty() ? name : name + "--" + ref.quantisation;
     }
+
+    /// Where a file of a download comes from: the repository itself, or the original model of a GGUF one.
+    struct Source {
+        std::string repository;
+        model::File file;
+    };
+    bool isConfiguration(std::string_view name) { return name == "params.json" || name == "config.json"; }
+    bool isTokenizer(std::string_view name) { return name == "tekken.json" || name == "tokenizer.model.v3"; }
 }   // namespace
 
 struct Hub::State {
     std::string                             modelsDirectory;
     std::mutex                              mutex;
     std::map<std::string, model::ModelInfo> remote;
+    std::map<std::string, std::vector<Source>> sources;   // what a download of a repository fetches, from where
     struct Job {
         Download          status;
         std::atomic<bool> cancel{false};
@@ -102,7 +125,7 @@ struct Hub::State {
     };
     std::map<std::string, std::unique_ptr<Job>> jobs;
 
-    void run(Job& job, std::vector<model::File> files);
+    void run(Job& job, std::vector<Source> files);
 };
 
 Hub::Hub(std::string modelsDirectory) : state(std::make_unique<State>()) {
@@ -150,18 +173,113 @@ Json Hub::search(const std::string& query, const std::string& author, unsigned l
     return out;
 }
 
-model::ModelInfo Hub::remoteInfo(const std::string& repository) {
-    if (!validRepository(repository)) throw std::runtime_error("invalid repository name");
+model::ModelInfo Hub::remoteInfo(const std::string& id) {
+    if (!validRepository(id)) throw std::runtime_error("invalid repository name");
     {
         const std::scoped_lock lock(state->mutex);
-        if (const auto found = state->remote.find(repository); found != state->remote.end()) return found->second;
+        if (const auto found = state->remote.find(id); found != state->remote.end()) return found->second;
     }
+    const auto        ref        = model::splitRepository(id);
+    const std::string repository = ref.repository;
+    const auto        list       = [&](const std::string& name) {
+        const auto listing = util::run(curl(std::string(endpoint) + "/api/models/" + name + "/tree/main?recursive=false", " --max-time 30"));
+        if (listing.exitCode != 0) throw std::runtime_error("cannot list " + name + " (not found, gated, or no network)");
+        std::vector<model::File> files;
+        for (const auto& f : Json::parse(listing.output).items())
+            if (f["type"].asString() == "file") files.push_back({f["path"].asString(), static_cast<std::uint64_t>(f["size"].asInt())});
+        return files;
+    };
+    const auto fetch = [&](const std::string& name, const std::string& file, const std::string& options) {
+        return util::run(curl(std::string(endpoint) + "/" + name + "/resolve/main/" + file, options));
+    };
     model::ModelInfo info;
-    info.repository   = repository;
-    const auto listing = util::run(curl(std::string(endpoint) + "/api/models/" + repository + "/tree/main?recursive=false", " --max-time 30"));
-    if (listing.exitCode != 0) throw std::runtime_error("cannot list " + repository + " (not found, gated, or no network)");
-    for (const auto& f : Json::parse(listing.output).items())
-        if (f["type"].asString() == "file") info.files.push_back({f["path"].asString(), static_cast<std::uint64_t>(f["size"].asInt())});
+    info.repository = id;
+    info.files      = list(repository);
+    const bool whole = std::any_of(info.files.begin(), info.files.end(), [](const model::File& f) { return f.name.ends_with(".gguf"); }) &&
+                       std::none_of(info.files.begin(), info.files.end(), [](const model::File& f) { return f.name.ends_with(".safetensors"); });
+    if (whole) {
+        // A repository of quantised files (docs/adr/0031): the tokenizer and the configuration come with the original model when this
+        // repository has none, and the weights are the one file of the quantisation asked for, whose header says what it holds.
+        const auto               original = model::originalRepository(repository);
+        std::vector<model::File> originalFiles;
+        if (!original.empty() && original != repository && validRepository(original)) {
+            try {
+                originalFiles = list(original);
+            }
+            catch (const std::exception&) {
+            }
+        }
+        const auto has = [](const std::vector<model::File>& files, const std::string& name) {
+            return std::find_if(files.begin(), files.end(), [&](const model::File& f) { return f.name == name; });
+        };
+        std::vector<Source> sources;
+        const auto          weights = model::ggufFile(info.files, ref.quantisation);
+        if (!weights.empty()) sources.push_back({repository, weights.front()});
+        // The configuration of the original model is the truth about a model (windows of attention, RoPE); the tokenizer, whichever has it.
+        std::string parametersFrom;
+        for (const char* name : {"params.json", "config.json", "tekken.json", "tokenizer.model.v3"}) {
+            const bool configuration = isConfiguration(name);
+            const auto first = configuration ? &originalFiles : &info.files, second = configuration ? &info.files : &originalFiles;
+            const auto firstRepository = configuration ? original : repository, secondRepository = configuration ? repository : original;
+            if (const auto f = has(*first, name); f != first->end()) sources.push_back({firstRepository, *f});
+            else if (const auto g = has(*second, name); g != second->end()) sources.push_back({secondRepository, *g});
+        }
+        for (const auto& source : sources) {
+            if (isConfiguration(source.file.name) && info.parameters.isNull()) {
+                const auto text = fetch(source.repository, source.file.name, " --max-time 30");
+                if (text.exitCode == 0) {
+                    try {
+                        info.parameters = Json::parse(text.output);
+                        parametersFrom  = source.repository;
+                    }
+                    catch (const std::exception&) {
+                    }
+                }
+            }
+            info.downloadBytes += source.file.size;
+        }
+        // The architecture looks for the tokenizer in the list of files: it includes those that come from the original model.
+        for (const auto& source : sources)
+            if (has(info.files, source.file.name) == info.files.end()) info.files.push_back(source.file);
+        info.architecture = model::detectArchitecture(info.parameters, info.files);
+        std::string reason;
+        if (weights.empty())
+            reason = ref.quantisation.empty() ? "ce dépôt contient plusieurs quantifications : indiquez laquelle exécuter (dépôt:quantification)"
+                                              : "aucun fichier GGUF de ce dépôt n'est de la quantification " + ref.quantisation;
+        else if (info.parameters.isNull())
+            reason = "la configuration du modèle d'origine (params.json ou config.json) est introuvable : le dépôt d'origine n'a pas pu être déduit du nom de ce dépôt";
+        else if (std::none_of(sources.begin(), sources.end(), [](const Source& s) { return isTokenizer(s.file.name); }))
+            reason = "le tokenizer (tekken.json ou tokenizer.model.v3) n'est ni dans ce dépôt ni dans celui du modèle d'origine";
+        else {
+            // The header is a few hundred kilobytes for a 7B model, several megabytes for a large vocabulary: read more until it is whole.
+            std::optional<gguf::Header> header;
+            for (std::uint64_t want = std::uint64_t{1} << 20; want <= (std::uint64_t{64} << 20) && !header; want *= 4) {
+                const auto head = fetch(repository, weights.front().name, " --max-time 120 -r 0-" + std::to_string(want - 1));
+                if (head.exitCode != 0 || head.output.size() < 24) break;
+                try {
+                    header = gguf::parseHeader(head.output);
+                }
+                catch (const std::exception& error) {
+                    reason = std::string("l'en-tête du fichier GGUF est invalide : ") + error.what();
+                    break;
+                }
+                if (head.output.size() < want) break;   // the whole file was read
+            }
+            if (header) reason = model::applyGguf(info, *header, weights.front().name, weights.front().size);
+            else if (reason.empty()) reason = "l'en-tête du fichier GGUF est illisible ou trop grand";
+        }
+        if (info.architecture.family == model::Family::unknown && reason.empty()) reason = "ce modèle n'est pas un modèle Mistral dense";
+        info.complete = false;   // nothing is downloaded yet
+        if (!reason.empty()) {
+            info.architecture.engineSupported = false;
+            info.architecture.supportNote     = reason;
+        }
+        info.weights = info.tensors.empty() ? model::estimate(info.architecture, info.parameters, info.files) : model::summarize(info.tensors, info.architecture);
+        const std::scoped_lock lock(state->mutex);
+        state->sources[id] = std::move(sources);
+        state->remote[id]  = info;
+        return info;
+    }
     const auto resolve = [&](const std::string& file) { return std::string(endpoint) + "/" + repository + "/resolve/main/" + file; };
     for (const char* name : {"params.json", "config.json"}) {
         if (std::none_of(info.files.begin(), info.files.end(), [&](const model::File& f) { return f.name == name; })) continue;
@@ -206,7 +324,8 @@ model::ModelInfo Hub::remoteInfo(const std::string& repository) {
     if (!exact) info.tensors.clear();
     info.weights = info.tensors.empty() ? model::estimate(info.architecture, info.parameters, info.files) : model::summarize(info.tensors, info.architecture);
     const std::scoped_lock lock(state->mutex);
-    state->remote[repository] = info;
+    state->remote[id] = info;
+    for (const auto& f : model::neededFiles(info.files)) state->sources[id].push_back({repository, f});
     return info;
 }
 
@@ -240,7 +359,10 @@ std::vector<model::ModelInfo> Hub::localModels() {
         auto       name = entry.path().filename().string();
         const auto at   = name.find("--");
         if (at == std::string::npos) continue;
-        consider(entry.path(), name.replace(at, 2, "/"));
+        name.replace(at, 2, "/");
+        // owner--name--Q4_K_M: a file of a repository of quantisations (the names of the hub never hold "--")
+        if (const auto quantisation = name.find("--"); quantisation != std::string::npos) name.replace(quantisation, 2, ":");
+        consider(entry.path(), name);
     }
     for (const auto& entry : fs::directory_iterator(util::hubCacheDirectory(), ec)) {
         auto name = entry.path().filename().string();
@@ -264,7 +386,7 @@ bool Hub::findLocal(const std::string& repository, model::ModelInfo& info) {
     return false;
 }
 
-void Hub::State::run(Job& job, std::vector<model::File> files) {
+void Hub::State::run(Job& job, std::vector<Source> files) {
     const auto setState = [&](const char* value, const std::string& error = {}) {
         const std::scoped_lock lock(mutex);
         job.status.state = value;
@@ -276,7 +398,7 @@ void Hub::State::run(Job& job, std::vector<model::File> files) {
     fs::create_directories(directory, ec);
     std::uint64_t done = 0;
     setState("running");
-    for (const auto& file : files) {
+    for (const auto& [from, file] : files) {
         if (!validFileName(file.name)) continue;
         const fs::path target = directory / file.name;
         const fs::path part   = target.string() + ".part";
@@ -302,7 +424,7 @@ void Hub::State::run(Job& job, std::vector<model::File> files) {
             double        windowStart = util::seconds();
             std::uint64_t windowBytes = 0;
             bool          writeError  = false;
-            const auto    url         = std::string(endpoint) + "/" + job.status.repository + "/resolve/main/" + file.name;
+            const auto    url         = std::string(endpoint) + "/" + from + "/resolve/main/" + file.name;
             const auto    result      = util::run(curl(url, " --retry 5 --retry-delay 2 -C " + std::to_string(offset)), [&](std::string_view chunk) {
                 if (std::fwrite(chunk.data(), 1, chunk.size(), out) != chunk.size()) {
                     writeError = true;
@@ -344,9 +466,17 @@ void Hub::State::run(Job& job, std::vector<model::File> files) {
 
 void Hub::startDownload(const std::string& repository) {
     if (!validRepository(repository)) throw std::runtime_error("invalid repository name");
-    const auto info  = remoteInfo(repository);
-    auto       files = model::neededFiles(info.files);
+    const auto info = remoteInfo(repository);
+    std::vector<Source> files;
+    {
+        const std::scoped_lock lock(state->mutex);
+        if (const auto found = state->sources.find(repository); found != state->sources.end()) files = found->second;
+    }
     if (files.empty()) throw std::runtime_error("nothing LocalMind can use in " + repository);
+    // A repository of quantisations downloads one file of weights: without one there is nothing to run, and the reason says what to ask for.
+    const bool ggufRepository = std::any_of(info.files.begin(), info.files.end(), [](const model::File& f) { return f.name.ends_with(".gguf"); }) &&
+                                std::none_of(info.files.begin(), info.files.end(), [](const model::File& f) { return f.name.ends_with(".safetensors"); });
+    if (ggufRepository && std::none_of(files.begin(), files.end(), [](const Source& s) { return s.file.name.ends_with(".gguf"); })) throw std::runtime_error(info.architecture.supportNote);
     const std::scoped_lock lock(state->mutex);
     auto& slot = state->jobs[repository];
     if (slot) {
