@@ -1120,6 +1120,10 @@ Json toJson(const DiskBench& bench) {
         .set("error", bench.error);
 }
 
+Json toJson(const ExpertBench& bench) {
+    return Json::object().set("GBps", bench.GBps).set("threads", bench.threads);
+}
+
 Json toJson(const GpuBench& bench) {
     return Json::object().set("vulkanIndex", bench.vulkanIndex).set("uploadGBps", bench.uploadGBps).set("downloadGBps", bench.downloadGBps).set("error", bench.error);
 }

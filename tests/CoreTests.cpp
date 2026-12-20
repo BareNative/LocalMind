@@ -163,6 +163,7 @@ const Scenario nanoPlacement{"Placement of Mistral 5 Nano", [] {
                 expect(plan.vramBytes <= plan.vramBudget || machine.unified, "VRAM budget respected");
                 expect(machine.unified ? plan.vramBytes + plan.ramBytes <= plan.ramBudget : plan.ramBytes <= plan.ramBudget, "RAM budget respected");
                 expect(plan.tokensPerSecond > 0, "speed estimated");
+                expect(machine.expertGBps > 0, "the machine says how fast its processor computes experts");
             }
             for (const auto& machine : lm::plan::presets()) expect(!lm::plan::place(info, machine).drafter, "no drafter beside a GPU: it slows the generation there");
             {
@@ -184,6 +185,36 @@ const Scenario nanoPlacement{"Placement of Mistral 5 Nano", [] {
     });
 }};
 
+const Scenario expertComputeRate{"The planner counts the time the processor takes to compute experts", [] {
+    given("a 16 GiB card beside a processor that computes experts much slower than its memory delivers them", [&] {
+        then("the estimate follows the expert rate, never faster than the memory, and a probe measures it", [&] {
+            constexpr std::uint64_t GiB = std::uint64_t{1} << 30;
+            const auto              info = nano();
+            lm::plan::Machine       machine;
+            machine.hasGpu = true, machine.vramBytes = 16 * GiB, machine.ramBytes = 16 * GiB;
+            machine.ramGBps = 24, machine.gpuGBps = 65, machine.ssdGBps = 1.5;
+            const auto memoryBound = lm::plan::place(info, machine);
+            machine.expertGBps     = 2;
+            const auto computeBound = lm::plan::place(info, machine);
+            expect(computeBound.tokensPerSecond < memoryBound.tokensPerSecond, "computing experts takes time");
+            expect(computeBound.bytesPerTokenRam == memoryBound.bytesPerTokenRam, "the same bytes are read");
+            machine.expertGBps = 500;
+            expect(lm::plan::place(info, machine).tokensPerSecond == memoryBound.tokensPerSecond, "the memory bounds the rate");
+
+            lm::hw::Inventory inventory;
+            inventory.cpu.physicalCores     = 6;
+            inventory.memory.availableBytes = 12 * GiB;
+            const lm::hw::Sample now;
+            const auto cautious = lm::plan::describe(inventory, now, lm::Json(), lm::Json(), lm::Json(), lm::Json());
+            expect(cautious.expertGBps == 3.0, "half a gigabyte per second and per core until it is measured");
+            const auto measured = lm::plan::describe(inventory, now, lm::Json(), lm::Json(), lm::Json(), lm::Json::object().set("GBps", 2.5));
+            expect(measured.expertGBps == 2.5, "the probe's figure");
+            const auto probe = lm::hw::benchExperts();
+            expect(probe.GBps > 0 && probe.threads > 0, "the probe computes experts");
+        });
+    });
+}};
+
 const Scenario integratedGpuMemory{"Memory of an integrated GPU", [] {
     given("an integrated GPU, with unified memory or with a carve-out reserved by the firmware", [&] {
         then("the planner counts the carve-out as the memory of the GPU and the rest as shared", [&] {
@@ -200,16 +231,16 @@ const Scenario integratedGpuMemory{"Memory of an integrated GPU", [] {
             gpu.sharedTotalBytes = 16 * GiB;
             inventory.gpus.push_back(gpu);
             const lm::hw::Sample now;
-            const auto carveOut = lm::plan::describe(inventory, now, lm::Json(), lm::Json(), lm::Json());
+            const auto carveOut = lm::plan::describe(inventory, now, lm::Json(), lm::Json(), lm::Json(), lm::Json());
             expect(!carveOut.unified && carveOut.vramBytes == 96 * GiB, "a firmware carve-out is the GPU's own memory");
             expect(lm::plan::place(nano(), carveOut).expertsVram > 0, "experts go to a firmware carve-out");
             inventory.gpus[0].vramTotalBytes   = 512 << 20;   // Linux, small carve-out and a large GTT
             inventory.gpus[0].sharedTotalBytes = 24 * GiB;
-            const auto unified = lm::plan::describe(inventory, now, lm::Json(), lm::Json(), lm::Json());
+            const auto unified = lm::plan::describe(inventory, now, lm::Json(), lm::Json(), lm::Json(), lm::Json());
             expect(unified.unified && unified.vramBytes == 7 * GiB, "a small carve-out with a large GTT is unified memory");
             inventory.gpus[0].vramTotalBytes   = 16 * GiB;   // one device-local heap that is part of the system memory
             inventory.gpus[0].sharedTotalBytes = 0;
-            const auto single = lm::plan::describe(inventory, now, lm::Json(), lm::Json(), lm::Json());
+            const auto single = lm::plan::describe(inventory, now, lm::Json(), lm::Json(), lm::Json(), lm::Json());
             expect(single.unified && single.vramBytes == 7 * GiB, "a single device-local heap inside the system memory is unified memory");
         });
     });
@@ -255,12 +286,12 @@ const Scenario downloadSpace{"Space for a download", [] {
             other.freeBytes  = 900 * GiB;
             inventory.disks  = {other, cache};
             const lm::hw::Sample now;
-            expect(lm::plan::describe(inventory, now, lm::Json(), lm::Json(), lm::Json()).ssdFreeBytes == 100 * GiB, "free space is the one of the cache volume");
+            expect(lm::plan::describe(inventory, now, lm::Json(), lm::Json(), lm::Json(), lm::Json()).ssdFreeBytes == 100 * GiB, "free space is the one of the cache volume");
             inventory.disks[1].freeBytes = 0;
-            expect(lm::plan::describe(inventory, now, lm::Json(), lm::Json(), lm::Json()).ssdFreeBytes > 0, "a full cache volume is not an unknown one");
+            expect(lm::plan::describe(inventory, now, lm::Json(), lm::Json(), lm::Json(), lm::Json()).ssdFreeBytes > 0, "a full cache volume is not an unknown one");
             inventory.disks[1].freeBytes = 100 * GiB;
             inventory.disks[1].holdsModelCache = false;
-            expect(lm::plan::describe(inventory, now, lm::Json(), lm::Json(), lm::Json()).ssdFreeBytes == 900 * GiB, "without a cache volume, the roomiest one");
+            expect(lm::plan::describe(inventory, now, lm::Json(), lm::Json(), lm::Json(), lm::Json()).ssdFreeBytes == 900 * GiB, "without a cache volume, the roomiest one");
         });
     });
 }};

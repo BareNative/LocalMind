@@ -9,8 +9,8 @@
 
 // Mixture-of-experts models (Mistral 5): what every token reads goes to the fastest tier first (output head, trunk,
 // attention state), then the routed experts fill what is left, hottest first: VRAM, then RAM, then SSD. An expert
-// missing from the VRAM is either computed in place by the CPU or uploaded over PCIe, whichever the measured
-// throughputs make cheaper; an expert missing from the RAM is first read from the SSD with direct I/O.
+// missing from the VRAM is computed in place by the CPU, at the rate measured for its expert products; an expert missing
+// from the RAM is first read from the SSD with direct I/O.
 // Dense models (older Mistral): the unit is the layer; the head then the layers go to the VRAM in order, the rest runs on
 // the CPU, which also holds the attention cache and attends on it (EngineDense.cpp).
 //
@@ -61,7 +61,8 @@ namespace {
     }
 }   // namespace
 
-Machine describe(const hw::Inventory& inventory, const hw::Sample& now, const Json& memoryBench, const Json& gpuBench, const Json& diskBench) {
+Machine describe(const hw::Inventory& inventory, const hw::Sample& now, const Json& memoryBench, const Json& gpuBench, const Json& diskBench,
+                 const Json& expertBench) {
     Machine m;
     m.name    = inventory.hostName.empty() ? "this machine" : inventory.hostName;
     m.cores   = inventory.cpu.physicalCores;
@@ -100,6 +101,9 @@ Machine describe(const hw::Inventory& inventory, const hw::Sample& now, const Js
     m.ramGBps = memoryBench["copyGBpsAllThreads"].asNumber() * 2.0;   // a read-only stream moves twice what a copy does
     if (m.ramGBps <= 0) m.ramGBps = 30.0;
     if (m.hasGpu && (m.unified || integrated)) m.gpuGBps = m.ramGBps * 1.5;   // a carve-out sits in the same memory chips
+    // Not measured: half a gigabyte per second and per core, about what the scalar kernels reach.
+    m.expertGBps = expertBench["GBps"].asNumber();
+    if (m.expertGBps <= 0) m.expertGBps = std::min(m.ramGBps, 0.5 * std::max(1U, m.cores));
     m.ssdGBps = std::max(diskBench["parallelGBps"].asNumber(), diskBench["sequentialGBps"].asNumber());
     // A download goes to the volume of the hub cache; when the inventory does not say which it is, the roomiest volume.
     const auto cacheDisk = std::find_if(inventory.disks.begin(), inventory.disks.end(), [](const hw::Disk& d) { return d.holdsModelCache; });
@@ -110,7 +114,7 @@ Machine describe(const hw::Inventory& inventory, const hw::Sample& now, const Js
         for (const auto& d : inventory.disks)
             if (d.transport == "nvme" && d.linkSpeedGTs > 0) m.ssdGBps = std::max(m.ssdGBps, d.linkSpeedGTs * d.linkWidth / 8.0 * 0.6);
     }
-    m.measured = memoryBench.isObject() && (gpuBench.isObject() || !m.hasGpu || m.unified) && diskBench.isObject();
+    m.measured = memoryBench.isObject() && (gpuBench.isObject() || !m.hasGpu || m.unified) && diskBench.isObject() && expertBench.isObject();
     return m;
 }
 
@@ -130,6 +134,7 @@ std::vector<Machine> presets() {
         m.pcieGBps     = pcie;
         m.ssdGBps      = ssd;
         m.gpuGBps      = gpuRate;
+        m.expertGBps   = 0.5 * cores;   // as for a machine that was not measured
         m.assumptions  = assumptions;
         return m;
     };
@@ -183,8 +188,10 @@ Plan place(const model::ModelInfo& model, const Machine& machine, const Request&
         plan.notes.push_back("Espace disque insuffisant pour télécharger le modèle : " + gib(model.downloadBytes) + " nécessaires, " + gib(machine.ssdFreeBytes) + " libres.");
     }
 
-    const double gpuRate = machine.gpuGBps * 1.0e9, ramRate = machine.ramGBps * 1.0e9, pcieRate = machine.pcieGBps * 1.0e9, ssdRate = machine.ssdGBps * 1.0e9;
-    double       seconds = 0;   // per token
+    const double gpuRate = machine.gpuGBps * 1.0e9, ramRate = machine.ramGBps * 1.0e9, ssdRate = machine.ssdGBps * 1.0e9;
+    // Computing an expert is slower than reading it: the processor serves its experts at the lower of the two rates.
+    const double expertRate = machine.expertGBps > 0 ? std::min(machine.expertGBps * 1.0e9, ramRate) : ramRate;
+    double       seconds    = 0;   // per token
 
     if (a.family == model::Family::nemochonk && w.expertCount > 0 && w.bytesPerExpert > 0) {
         // Attention state: the sparse layers keep, per token, an FP8 key and value of the model's KV width and an
@@ -260,20 +267,14 @@ Plan place(const model::ModelInfo& model, const Machine& machine, const Request&
         if (trunkOnGpu) {
             plan.bytesPerTokenVram = trunkReads + expertReads * plan.hitVram;
             seconds += plan.bytesPerTokenVram / gpuRate;
-            // A miss is computed in place by the CPU or uploaded, whichever link is faster on this machine.
-            const double missBytes = expertReads * (plan.hitRam + plan.hitSsd);
-            if (machine.unified || ramRate >= pcieRate) {
-                plan.bytesPerTokenRam = missBytes;
-                seconds += missBytes / ramRate;
-            }
-            else {
-                plan.bytesPerTokenPcie = missBytes;
-                seconds += missBytes / pcieRate;
-            }
+            // The engine computes a miss in place on the CPU; what it then uploads serves later tokens.
+            plan.bytesPerTokenRam = expertReads * (plan.hitRam + plan.hitSsd);
+            seconds += plan.bytesPerTokenRam / expertRate;
         }
         else {
-            plan.bytesPerTokenRam = trunkReads + expertReads * (plan.hitVram + plan.hitRam + plan.hitSsd);
-            seconds += plan.bytesPerTokenRam / ramRate;
+            const double routed   = expertReads * (plan.hitVram + plan.hitRam + plan.hitSsd);
+            plan.bytesPerTokenRam = trunkReads + routed;
+            seconds += trunkReads / ramRate + routed / expertRate;
         }
         plan.bytesPerTokenSsd = expertReads * plan.hitSsd;
         seconds += plan.bytesPerTokenSsd / ssdRate;
@@ -352,6 +353,7 @@ Json toJson(const Machine& m) {
         .set("pcieGBps", m.pcieGBps)
         .set("ssdGBps", m.ssdGBps)
         .set("gpuGBps", m.gpuGBps)
+        .set("expertGBps", m.expertGBps)
         .set("measured", m.measured)
         .set("assumptions", m.assumptions);
 }

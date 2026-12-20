@@ -69,7 +69,10 @@ Le placement part de mesures, pas de fiches techniques :
 - **débit hôte → GPU** : copie de 256 Mio par Vulkan, meilleure de quatre ;
 - **mémoire** : copie sur un cœur et sur tous les cœurs ;
 - **SSD** : lecture directe (cache disque contourné) d'un fichier de poids, séquentielle puis huit lecteurs
-  parallèles par blocs de la taille d'un expert, la charge réelle du niveau SSD.
+  parallèles par blocs de la taille d'un expert, la charge réelle du niveau SSD ;
+- **calcul des experts** : les produits flottants du moteur sur des poids de la taille d'un expert, quatre experts à la
+  fois sur tous les threads : c'est ce que coûte un expert absent de la VRAM, bien en dessous du débit de la mémoire
+  (ADR 0024).
 
 Chaque sonde garde la meilleure passe : une perturbation ne peut que ralentir une copie.
 
@@ -99,7 +102,7 @@ Trois propriétés du modèle servent le placement :
 
 Ordre de remplissage : tête, tronc et état d'attention sur le niveau le plus rapide ; table d'embeddings en RAM ;
 puis les experts, les plus sollicités d'abord, en VRAM, en RAM, enfin sur le SSD. Un expert absent de la VRAM est
-calculé sur place par le CPU ou envoyé par le lien PCIe, selon les débits mesurés. La tête MTP n'est chargée que là où
+calculé sur place par le CPU, au débit mesuré pour ses produits. La tête MTP n'est chargée que là où
 elle accélère : calcul sur CPU et tous les experts en mémoire avec elle (ADR 0010). Sur une machine à mémoire unifiée, VRAM et RAM puisent dans le même budget.
 
 La vitesse annoncée est une estimation : octets de poids lus par token sur chaque niveau, divisés par le débit du

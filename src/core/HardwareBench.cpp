@@ -3,7 +3,7 @@
 // Created: 2026-12-18
 //
 // LocalMind — core
-// Role: Throughput probes of the memory and of the storage; each keeps the best of several runs.
+// Role: Throughput probes of the memory, of the storage and of the expert products of the processor; each keeps the best of several runs.
 // Thread: call from one thread; it starts its own probe workers | Alloc: heap (large buffers)
 // LLM: A disturbance can only slow a copy down, so keep the best pass, never the mean; the SSD probe reads with direct I/O, and on macOS drops the file from the page cache first (F_NOCACHE alone reads cached pages from memory)
 
@@ -32,6 +32,7 @@ module;
 #endif
 module lm.hw;
 import lm.io;
+import lm.kernels;
 import lm.util;
 
 namespace fs = std::filesystem;
@@ -96,6 +97,41 @@ MemoryBench benchMemory(const Inventory& inventory, const Progress& progress) {
     if (progress) progress(0.5, "memory: all cores");
     bench.copyGBpsAllThreads = copyRate(bench.threads, block / 4, 4);
     if (progress) progress(1.0, "memory: done");
+    return bench;
+}
+
+ExpertBench benchExperts(const Progress& progress) {
+    // An expert of Mistral 5 Nano: 768 -> 4096 -> 768 in MXFP4. Misses come a few per layer, so they are computed in groups
+    // of that size, which is what leaves threads waiting; and there are more experts than a cache of the processor holds.
+    constexpr std::size_t latent = 768, hidden = 4096, experts = 32, group = 4;
+    constexpr std::size_t codes = latent * hidden / 2, scales = latent * hidden / 32;   // of one of the two matrices
+    std::vector<std::uint8_t> weights(experts * 2 * (codes + scales));
+    std::mt19937              random(17);
+    for (std::size_t e = 0; e < experts; ++e) {
+        std::uint8_t* at = weights.data() + e * 2 * (codes + scales);
+        for (std::size_t i = 0; i < 2 * codes; ++i) at[i] = static_cast<std::uint8_t>(random());
+        for (std::size_t i = 0; i < 2 * scales; ++i) at[2 * codes + i] = static_cast<std::uint8_t>(120 + random() % 4);
+    }
+    std::vector<float> input(latent, 0.5F), outputs(group * latent);
+    ExpertBench        bench;
+    bench.threads = kernels::threads();
+    for (int round = 0; round < 3; ++round) {
+        if (progress) progress(round / 3.0, "processor: expert products");
+        const double start = util::seconds();
+        for (std::size_t first = 0; first < experts; first += group)
+            kernels::parallelFor(group, 1, [&](std::size_t begin, std::size_t end) {
+                std::vector<float> between(hidden);
+                for (std::size_t m = begin; m < end; ++m) {
+                    const std::uint8_t* at = weights.data() + (first + m) * 2 * (codes + scales);
+                    kernels::matvecMxfp4(at, at + 2 * codes, hidden, latent, input.data(), between.data());
+                    kernels::fakeQuantFp8(between.data(), hidden, 32);
+                    kernels::matvecMxfp4(at + codes, at + 2 * codes + scales, latent, hidden, between.data(), outputs.data() + m * latent);
+                }
+            });
+        const double elapsed = util::seconds() - start;
+        if (elapsed > 0) bench.GBps = std::max(bench.GBps, static_cast<double>(weights.size()) / elapsed / 1.0e9);
+    }
+    if (progress) progress(1.0, "processor: done");
     return bench;
 }
 
