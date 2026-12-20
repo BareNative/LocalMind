@@ -145,6 +145,7 @@ const Scenario cacheSizes{"Greedy generation at several sizes of the device expe
     given("Mistral 5 Nano on this machine, a short chat prompt read in two ways", [&] {
         then("the readings agree exactly without a cache, and with one the gap between them is measured", [&] {
             const char* gpu   = std::getenv("LOCALMIND_TEST_GPU");
+            if (!gpu) skip("LOCALMIND_TEST_GPU is not set: there is no device expert cache to compare");
             const char* sizes = std::getenv("LOCALMIND_TEST_CACHE_SIZES");
             const char* count = std::getenv("LOCALMIND_TEST_DRAFT_TOKENS");
             const auto  wanted = static_cast<std::size_t>(count ? std::atoi(count) : 8);
@@ -170,6 +171,7 @@ const Scenario cacheSizes{"Greedy generation at several sizes of the device expe
                     std::vector<float>        margin, spread;   // best minus second best logit, at each generated token
                     std::vector<std::vector<float>> logits;
                     std::uint64_t hits = 0, misses = 0;
+                    std::uint32_t slots = 0;
                 };
                 const auto read = [&](std::size_t chunk) {
                     engine->restartCaches();   // both readings start with an empty expert cache, so that only the reading differs
@@ -191,7 +193,7 @@ const Scenario cacheSizes{"Greedy generation at several sizes of the device expe
                         held = *engine->forward(next, true);
                     }
                     const auto s = engine->stats();
-                    r.hits = s.expertHits; r.misses = s.expertMisses;
+                    r.hits = s.expertHits; r.misses = s.expertMisses; r.slots = s.cacheSlots;
                     return r;
                 };
                 const auto one = read(1), many = read(32);
@@ -212,7 +214,7 @@ const Scenario cacheSizes{"Greedy generation at several sizes of the device expe
                     for (const auto& logits : r->logits) finite = finite && std::all_of(logits.begin(), logits.end(), [](float v) { return std::isfinite(v); });
                 expect(finite, "the logits of both readings are finite");
                 if (budget == 0) expect(diverged == one.ids.size() && worst == 0, "without a device expert cache both readings give the same tokens and the same logits");
-                else expect(one.hits + many.hits > 0, "the device expert cache served some reads");
+                else if (one.slots > 0) expect(one.hits + many.hits > 0, "the device expert cache served some reads");   // none when the card had no room for an expert
             }
         });
     });
