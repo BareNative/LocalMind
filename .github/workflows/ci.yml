@@ -123,6 +123,20 @@ jobs:
         shell: bash
         run: ctest --test-dir build --output-on-failure -C Release
 
+      # The integer kernels are chosen from the processor of the machine, whatever the build was tuned for: this says which
+      # of them the runner has, checked them, and what each takes for one expert. The float product printed beside them
+      # depends on what the compiler of this job targets, so the integer paths are only comparable with each other.
+      - name: Integer kernels of this processor
+        shell: bash
+        run: |
+          case "$RUNNER_OS" in
+            Linux) lscpu | grep "Model name" ;;
+            macOS) sysctl -n machdep.cpu.brand_string ;;
+            Windows) powershell -NoProfile -Command "(Get-CimInstance Win32_Processor).Name" ;;
+          esac
+          build/localmind_tests --exact "W4A8 integer products"
+          LOCALMIND_TEST_TIMING=1 build/localmind_tests --exact "Speed of the expert products"
+
       # The Vulkan products (matrices, experts) are compared with the CPU ones on lavapipe, the software rasteriser of Mesa: no GPU
       # is needed. The variable makes the test run on it (it skips software adapters otherwise) and fail when it finds no adapter.
       - name: Vulkan tests on lavapipe
@@ -133,6 +147,16 @@ jobs:
           VK_DRIVER_FILES=/usr/share/vulkan/icd.d/lvp_icd.json LOCALMIND_TEST_SOFTWARE_GPU=1 build/localmind_tests --exact "Vulkan products against the CPU" | tee lavapipe.log
           grep -q "^GPU product on llvmpipe" lavapipe.log
           grep -q "^GPU experts: " lavapipe.log
+          grep -q "^GPU integer experts: " lavapipe.log
+          VK_DRIVER_FILES=/usr/share/vulkan/icd.d/lvp_icd.json LOCALMIND_TEST_SOFTWARE_GPU=1 build/localmind_tests --exact "The integer experts give the same outputs token by token, in chunks and through the arena" | tee lavapipe-integer.log
+          grep -q "^integer experts on llvmpipe" lavapipe-integer.log
+          VK_DRIVER_FILES=/usr/share/vulkan/icd.d/lvp_icd.json LOCALMIND_TEST_SOFTWARE_GPU=1 build/localmind_tests --exact "The engine reading experts through the arena computes what the mapped one does"
+          for scenario in "Routed experts in one GPU program compute what the CPU computes" "A sparse attention in GPU programs computes what the CPU computes" "A feed-forward sublayer in one GPU program computes what the CPU computes" "A GDP mixer in one GPU program computes what the CPU computes" "The steps of a GPU program see what the steps before them wrote"; do
+            VK_DRIVER_FILES=/usr/share/vulkan/icd.d/lvp_icd.json LOCALMIND_TEST_SOFTWARE_GPU=1 build/localmind_tests --exact "$scenario" | tee lavapipe-steps.log
+            grep -q "^GPU steps on llvmpipe" lavapipe-steps.log
+          done
+          VK_DRIVER_FILES=/usr/share/vulkan/icd.d/lvp_icd.json LOCALMIND_TEST_SOFTWARE_GPU=1 build/localmind_tests --exact "The mixers on the GPU read tokens as the CPU engine does" | tee lavapipe-programs.log
+          grep -q "^GPU programs on llvmpipe" lavapipe-programs.log
 
       # The OpenAI client holds conversations with the server and a scripted model (the real tokenizer, canned answers): on the
       # local machine without a token, with a token that was given, and beyond the local machine, where the server makes one up.

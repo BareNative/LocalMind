@@ -1,0 +1,83 @@
+// SPDX-License-Identifier: Apache-2.0 OR CECILL-B
+// Author: Ambroise Leclerc
+// Created: 2026-12-19
+//
+// LocalMind — shaders
+// Role: y = W x for a packed MXFP4 matrix of an expert and an int8 activation: each group of 32 weights is reduced with packed integer dot products.
+// Thread: GPU invocations (64 per workgroup) | Alloc: none
+// LLM: The integer sums are those of lm::kernels::matvecW4A8; only the order of the float accumulation differs. mode as in matvec_mxfp4.comp
+
+#version 450
+#extension GL_EXT_integer_dot_product : require
+layout(local_size_x = 64) in;
+layout(std430, set = 0, binding = 0) readonly buffer Weights { uint w[]; };
+layout(std430, set = 0, binding = 1) buffer Scratch { uint s[]; };   // floats as their bits, int8 values four to a word
+layout(push_constant) uniform Parameters {
+    uint  rows;
+    uint  groups;             // columns / 32
+    uint  codeOffset;         // in words
+    uint  scaleOffset;        // in words
+    uint  inputOffset;        // in words: eight per group
+    uint  outputOffset;       // in floats
+    uint  mode;
+    float clampScale;
+    uint  inputScaleOffset;   // in floats: one per group
+} p;
+
+float roundBf16(float value) {
+    uint bits = floatBitsToUint(value);
+    bits += 0x7FFFu + ((bits >> 16) & 1u);
+    return uintBitsToFloat(bits & 0xFFFF0000u);
+}
+
+/// Four codes (16 bits, low nibble first) as four int8: twice their E2M1 value, 0 1 2 3 4 6 8 12 with the sign in bit 3.
+/// All four bytes at once; no byte borrows from or carries into its neighbour.
+int doubled(uint codes) {
+    uint x = (codes | (codes << 8)) & 0x00FF00FFu;
+    x      = (x | (x << 4)) & 0x0F0F0F0Fu;                                  // one code per byte
+    const uint m       = x & 0x07070707u;
+    const uint upper   = (m >> 2) & 0x01010101u;                            // 4 to 7 double their step
+    const uint seven   = m & (m >> 1) & (m >> 2) & 0x01010101u;             // and 7 takes one more
+    const uint size    = m + (m & (upper * 0xFFu)) + seven * 2u - upper * 4u;
+    const uint nonZero = ((size + 0x7F7F7F7Fu) >> 7) & 0x01010101u;         // -0 stays 0
+    const uint minus   = (x >> 3) & nonZero;
+    return int((size ^ (minus * 0xFFu)) + minus);                            // two's complement, byte by byte
+}
+
+shared float partial[64 * 64];   // [row][invocation]: 16 KiB, what every Vulkan device provides
+
+void main() {
+    const uint me       = gl_LocalInvocationID.x;
+    const uint firstRow = gl_WorkGroupID.x * 64u;
+    const uint rows     = min(64u, p.rows - firstRow);
+    const uint share    = (p.groups + 63u) / 64u;
+    const uint begin = min(p.groups, me * share), end = min(p.groups, begin + share);
+    for (uint r = 0u; r < rows; ++r) {
+        const uint codeBase  = p.codeOffset + (firstRow + r) * p.groups * 4u;
+        const uint scaleBase = (firstRow + r) * p.groups;
+        float sum = 0.0;
+        for (uint g = begin; g < end; ++g) {
+            const uint scaleIndex = scaleBase + g;
+            const uint exponent   = (w[p.scaleOffset + (scaleIndex >> 2)] >> (8u * (scaleIndex & 3u))) & 0xFFu;
+            if (exponent == 0u) continue;
+            int products = 0;
+            for (uint i = 0u; i < 4u; ++i) {   // eight codes per word
+                const uint word = w[codeBase + g * 4u + i];
+                const uint x    = p.inputOffset + g * 8u + i * 2u;
+                products += dotPacked4x8EXT(doubled(word & 0xFFFFu), int(s[x])) + dotPacked4x8EXT(doubled(word >> 16), int(s[x + 1u]));
+            }
+            // 2^(e - 127) / 2 as a float (the factor two of the doubled codes), then the scale of the activation.
+            sum += float(products) * (uintBitsToFloat((exponent - 1u) << 23) * uintBitsToFloat(s[p.inputScaleOffset + g]));
+        }
+        partial[r * 64u + me] = sum;
+    }
+    barrier();
+    if (me >= rows) return;
+    float total = 0.0;
+    for (uint i = 0u; i < 64u; ++i) total += partial[me * 64u + i];
+    if (p.mode == 1u) {
+        const float clamped = max(0.0, p.clampScale * tanh(roundBf16(total) / p.clampScale));
+        total = roundBf16(clamped * clamped);
+    }
+    s[p.outputOffset + firstRow + me] = floatBitsToUint(total);
+}

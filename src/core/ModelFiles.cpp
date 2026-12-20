@@ -225,17 +225,19 @@ WeightSummary summarize(const std::vector<Tensor>& tensors, const Architecture& 
         const std::uint64_t n = elements(t);
         // Packed MXFP4 holds two weights per byte; scales and vectors are not parameters worth counting apart.
         s.parameterCount += t.dtype == DType::u8 && endsWith(t.name, ".weight") ? n * 2 : (endsWith(t.name, "scale") || endsWith(t.name, "qscale_weight") ? 0 : n);
+        // What it takes once loaded: a scaled matrix holds one byte per weight and one per 32 inputs; its scales are in them.
+        const bool          packs   = t.dtype == DType::bf16 && endsWith(t.name, ".weight") && scaled.contains(std::string_view(t.name).substr(0, t.name.size() - 7));
+        const std::uint64_t compact = packs ? n + n / 32 : (endsWith(t.name, "qscale_weight") ? 0 : t.size);
         switch (classify(t, architecture.family)) {
         case WeightClass::trunk: {
             s.trunkBytes += t.size;
-            const bool packs = t.dtype == DType::bf16 && endsWith(t.name, ".weight") && scaled.contains(std::string_view(t.name).substr(0, t.name.size() - 7));
-            s.trunkCompactBytes += packs ? n + n / 32 : (endsWith(t.name, "qscale_weight") ? 0 : t.size);
+            s.trunkCompactBytes += compact;
             break;
         }
         case WeightClass::head: s.headBytes += t.size; break;
         case WeightClass::embedding: s.embeddingBytes += t.size; break;
         case WeightClass::vision: s.visionBytes += t.size; break;
-        case WeightClass::drafterTrunk: s.drafterTrunkBytes += t.size; break;
+        case WeightClass::drafterTrunk: s.drafterTrunkBytes += t.size, s.drafterTrunkCompactBytes += compact; break;
         case WeightClass::drafterExpert: s.drafterExpertBytes += t.size; break;
         case WeightClass::expert: s.expertBytes += t.size; break;
         case WeightClass::layer: {

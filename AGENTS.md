@@ -49,7 +49,7 @@ machine n'a pas (un fichier, le vrai modèle, un GPU matériel) se saute avec `s
 - Un changement qui touche l'arithmétique d'un noyau, le format du prompt ou le tokenizer se vérifie contre la référence, pas à l'œil.
 - Pas d'extensions de compilateur (`CMAKE_CXX_EXTENSIONS OFF`), pas d'en-tête propre au projet : tout est module.
 - Le code doit se compiler avec GCC, Clang et MSVC : ne présumez pas d'un système (chemins, E/S directes, endianness).
-- Les commentaires disent le pourquoi, pas le quoi. Le code et ses commentaires sont en anglais ; la documentation (`README.md`, `docs/`, ADR) est en français.
+- Les commentaires disent le pourquoi, pas le quoi. Le code et ses commentaires sont en anglais ; la documentation (`docs/`, ADR) est en français. Le `README.md` est en anglais britannique, traduit dans `docs/README.{fr,de,es}.md` : un changement de l'un se reporte dans les autres (ADR 0011).
 
 ## Licence
 

@@ -20,9 +20,10 @@ struct Options {
     std::string mockTokenizer;     // a tekken.json: loads a scripted model instead of reading weights (development, tests)
     std::string apiToken;          // the bearer token the HTTP API requires; empty: none (only for a server that listens on this machine alone)
     bool        remote = false;    // the server listens beyond this machine: the Host header is not checked, the token is required
+    std::string toolsDirectory;    // the folder the built-in file tools see; empty: only the date is offered (docs/adr/0012)
 };
 
-/// Starts the services: hardware inventory, telemetry sampling, worker threads.
+/// Starts the services: hardware inventory, telemetry sampling, worker threads. Throws when the options cannot be served.
 void start(const Options& options);
 /// Stops every thread started by start(). No callback runs after it returns.
 void stop();
@@ -40,7 +41,10 @@ void onTelemetry(std::function<void(const std::string& json)> sink);
 /// Receives the events of a generation, all with the `requestId` of the request (the one the interface gave, or the id of a completion
 /// of the HTTP API): {"type":"token","text":...,"reasoning":bool} (requests of the interface), {"type":"phase","phase":"prompt|reasoning|tools|answer|done",
 /// "t":seconds}, {"type":"stats", ...figures so far, see lm.trace}, {"type":"tool_call", ...} and {"type":"tool_result", ...} (the functions the model
-/// calls, and the results a request brings back), then {"type":"done", ...} (requests of the interface).
+/// calls, and the results a request brings back), then {"type":"done", ...} (requests of the interface). Built-in tools add
+/// {"type":"tool_approval","calls":[{callId, name, arguments}]} (calls that wait for runTool or refuseTool), {"type":"tool_state",
+/// "callId","state":"running"} and the {"type":"tool_result","callId","content","state":"done|failed|refused","duration",
+/// "truncated"} of a decision.
 void onGeneration(std::function<void(const std::string& json)> sink);
 
 /// Runs `method` with its JSON `arguments` on a worker thread and hands the JSON result to `done`
@@ -53,11 +57,11 @@ void onGeneration(std::function<void(const std::string& json)> sink);
 ///   inspect   {repository, contextTokens, drafter, vision}
 ///                                              repository content and placement, here and on reference machines
 ///   download  {repository}   /   cancel {repository}
-///   load      {repository, trainedQuantization, gpu, contextTokens, drafter}
+///   load      {repository, trainedQuantization, integerExperts, gpu, contextTokens, drafter}
 ///                                              loads a local model in the engine (one at a time); the drafter of multi-token
 ///                                              prediction is loaded when the plan says so; drafter true or false forces it
 ///   unload
-///   chat      {messages: [{role, content, toolCallId, toolCalls: [{id, name, arguments}]}], tools, maxTokens, temperature, reasoningEffort, seed}
+///   chat      {messages: [{role, content, toolCallId, toolCalls: [{id, name, arguments}]}], tools, builtinTools, maxTokens, temperature, reasoningEffort, seed}
 ///                                              answers with the loaded model; the text streams through
 ///                                              onGeneration, the result holds the statistics
 ///   history   {includeText}                   the last requests (timeline, prompt tokens reused, cache samples, result), oldest first;
@@ -65,6 +69,11 @@ void onGeneration(std::function<void(const std::string& json)> sink);
 ///   exportHistory {includeText}                the same as JSON lines: {jsonl, count}. Memory only, never written to disk by LocalMind
 ///   clearHistory
 ///   stop                                       interrupts the generation in progress
+///   builtinTools                               {enabled, directory, definitions}: the functions LocalMind can run; none
+///                                              beyond the local machine. chat offers them to the model with builtinTools true
+///   pendingTools                               {calls: [{requestId, callId, name, arguments}]} waiting for a decision
+///   runTool    {callId}                        runs a call that waits, once, as the model wrote it
+///   refuseTool {callId}                        never runs it; the result says the user refused
 void call(const std::string& method, const std::string& arguments, std::function<void(const std::string& json)> done);
 
 /// A request of the OpenAI-compatible HTTP API (/v1/...), as the server hands it over.
@@ -91,6 +100,9 @@ struct RunOptions {
     bool        trainedQuantization = true;
     int         gpu = -2;   // Vulkan index; -1: CPU only; -2: the adapter the planner chose
     int         drafter = -1;   // multi-token prediction: 1 on, 0 off, -1 as the plan says
+    bool        prefetch = true;       // start the routed experts of a block before its mixer
+    bool        integerExperts = false;   // W4A8 products for the routed experts instead of the float reference
+    double      expertArenaGiB = -1;   // experts read directly from the storage into an arena of this size; 0: files mapped; < 0: as the plan says
 };
 /// Returns the statistics of the run as JSON ({"error": ...} on failure). `out(text, reasoning)` gets each piece.
 std::string run(const RunOptions& options, const std::function<void(const std::string& text, bool reasoning)>& out,

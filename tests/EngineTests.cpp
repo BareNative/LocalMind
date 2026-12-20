@@ -14,6 +14,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <filesystem>
 #include <fstream>
@@ -30,7 +31,9 @@
 #include "Support.hpp"
 #include "TinyModel.hpp"
 
+import lm.compute;
 import lm.engine;
+import lm.hw;
 import lm.tokenizer;
 
 using namespace webfront::bdd;
@@ -96,6 +99,73 @@ std::pair<std::vector<std::vector<float>>, std::vector<std::vector<std::int32_t>
     }
     return {logits, drafts};
 }
+
+const Scenario tinyWarmUp{"The expert caches are filled from the profile before anything is asked", [] {
+    given("a synthetic checkpoint and the profile an earlier session left of it", [&] {
+        then("warm() brings the experts in a few at a time, what is computed stays the same, and the arena serves them without reading again", [&] {
+            const tiny::Checkpoint checkpoint;
+            const auto             info    = checkpoint.info();
+            const auto             earlier = lm::engine::load(info);
+            expect(!earlier->warm(4), "without a profile there is nothing to bring in");
+            const auto reference = ask(*earlier, "When is the library open?");
+            std::vector<float> profile;
+            for (const auto& layer : earlier->expertUsage())
+                for (const auto count : layer) profile.push_back(static_cast<float>(count));
+
+            lm::engine::LoadOptions options;
+            options.expertProfile    = profile;
+            options.expertArenaBytes = std::uint64_t{1} << 24;   // room for every expert of the tiny model
+            const auto engine        = lm::engine::load(info, options);
+            std::size_t calls = 1;
+            while (engine->warm(3)) ++calls;
+            expect(calls > 1 && !engine->warm(3), "the experts come in several calls, then there are none left");
+            const auto again = ask(*engine, "When is the library open?");
+            expect(again.ids == reference.ids, "the generation is that of a cold engine");
+            expect(again.stats.ssdReads == 0 && again.stats.expertBytesRam > 0, "every expert this session needs was already in the arena");
+
+            options.expertArenaBytes = 0;
+            const auto mapped        = lm::engine::load(info, options);
+            while (mapped->warm(3)) {
+            }
+            expect(ask(*mapped, "When is the library open?").ids == reference.ids, "with mapped files, whose pages are brought in, too");
+
+            // A checkpoint whose experts are not in one piece cannot go through the arena: it stays mapped, and warms up too.
+            tiny::Shape shape;
+            shape.scattered = true;
+            const tiny::Checkpoint scattered(shape);
+            options.expertArenaBytes = 1;
+            const auto apart         = lm::engine::load(scattered.info(), options);
+            expect(apart->description()["expertArenaSlots"].asInt() == 0, "no arena for scattered experts");
+            while (apart->warm(3)) {
+            }
+            expect(ask(*apart, "When is the library open?").ids == reference.ids, "the same weights in another layout give the same generation");
+
+            options.expertProfile.resize(3);
+            expect(!lm::engine::load(info, options)->warm(3), "the profile of another model is ignored");
+        });
+    });
+}};
+
+const Scenario tinyPrefetch{"Starting the experts before the mixer computes the same bit for bit", [] {
+    given("a synthetic checkpoint", [&] {
+        then("token by token, with mapped files and with the arena, it generates the same ids from the same experts", [&] {
+            const tiny::Checkpoint checkpoint;
+            const auto             info = checkpoint.info();
+            for (const std::uint64_t arena : {std::uint64_t{0}, std::uint64_t{1} << 16}) {
+                lm::engine::LoadOptions options;
+                options.expertArenaBytes = arena;
+                options.prefetch         = false;
+                const auto after         = lm::engine::load(info, options);
+                options.prefetch         = true;
+                const auto beside        = lm::engine::load(info, options);
+                const auto reference     = ask(*after, "When is the library open?");
+                const auto ahead         = ask(*beside, "When is the library open?");
+                expect(ahead.ids == reference.ids, "the same generation");
+                expect(ahead.stats.expertReads == reference.stats.expertReads && beside->expertUsage() == after->expertUsage(), "from the same experts");
+            }
+        });
+    });
+}};
 
 const Scenario tinyDrafter{"The drafter proposes three tokens after each position", [] {
     given("a synthetic checkpoint with a drafter, loaded on request", [&] {
@@ -280,4 +350,206 @@ const Scenario tinySpeculation{"Greedy generation is the same with and without m
     });
 }};
 
+const Scenario engineIntegerExperts{"The integer experts give the same outputs token by token, in chunks and through the arena", [] {
+    given("a synthetic checkpoint read with integer experts", [&] {
+        then("its paths agree bit for bit with each other, and not with the float reference", [&] {
+            const tiny::Checkpoint  checkpoint;
+            const auto              info = checkpoint.info();
+            lm::engine::LoadOptions options;
+            options.integerExperts = true;
+            const auto integer     = lm::engine::load(info, options);
+            options.expertArenaBytes = 1;
+            const auto streamed      = lm::engine::load(info, options);
+            const auto reference     = lm::engine::load(info);
+            expect(integer->description()["integerExperts"].asBool(false) && !reference->description()["integerExperts"].asBool(true), "the description says which path computes the experts");
+
+            const auto prefix = integer->tokenizer().encode("The library opens at nine and closes at five.");
+            std::vector<std::vector<float>> oneByOne;
+            bool                            same = true, differs = false;
+            double                          worst = 0, largest = 0;
+            for (const auto id : prefix) {
+                oneByOne.push_back(*integer->forward(id, true));
+                same                = same && *streamed->forward(id, true) == oneByOne.back();
+                const auto& inFloat = *reference->forward(id, true);
+                differs             = differs || inFloat != oneByOne.back();
+                for (std::size_t i = 0; i < inFloat.size(); ++i) {
+                    worst   = std::max(worst, static_cast<double>(std::fabs(inFloat[i] - oneByOne.back()[i])));
+                    largest = std::max(largest, static_cast<double>(std::fabs(inFloat[i])));
+                }
+            }
+            expect(same, "the arena gives the logits of the mapped file");
+            expect(differs && worst < 0.5 * largest, "the integer path is a different arithmetic, not a different model");
+
+            const auto ask = [](lm::engine::Engine& engine, std::size_t chunk) {
+                engine.reset();
+                engine.setPromptChunk(chunk);
+                lm::engine::SamplingOptions sampling;
+                sampling.temperature = 0;
+                sampling.maxTokens   = 12;
+                std::vector<std::int32_t> ids;
+                engine.generate({{"user", "How long may I keep a book?"}}, sampling, [&](const lm::engine::TokenEvent& event) {
+                    ids.push_back(event.id);
+                    return true;
+                });
+                return ids;
+            };
+            const auto expected = ask(*integer, 1);
+            expect(ask(*integer, 7) == expected && ask(*streamed, 1) == expected && ask(*streamed, 7) == expected, "in chunks and through the arena, the same tokens");
+
+            integer->reset();
+            const auto together = integer->forwardMany(prefix);
+            expect(together == oneByOne, "tokens read together have the logits of tokens read one by one");
+
+            // On an adapter with integer dot products: every expert on the device, then only a few, the rest on the CPU.
+            if (!lm::compute::available()) return;
+            const bool softwareGpu = std::getenv("LOCALMIND_TEST_SOFTWARE_GPU") != nullptr;
+            for (const auto& gpu : lm::hw::enumerateVulkan()) {
+                if (gpu.kind == lm::hw::GpuKind::software && !softwareGpu) continue;
+                const bool              dot = lm::compute::open(gpu.vulkanIndex)->integerDotProduct();
+                lm::engine::LoadOptions onGpu;
+                onGpu.integerExperts = true;
+                onGpu.gpu            = gpu.vulkanIndex;
+                const auto   all         = lm::engine::load(info, onGpu);
+                const auto   description = all->description();
+                const double expertBytes = static_cast<double>(checkpoint.s.hidden * checkpoint.s.latent) * 17 / 16;
+                onGpu.vramBudgetBytes    = static_cast<std::uint64_t>(description["vramBytes"].asNumber() - (description["expertSlots"].asNumber() - 5) * expertBytes);
+                const auto some          = lm::engine::load(info, onGpu);
+                expect(description["integerExperts"].asBool(!dot) == dot, "the integer path stays when the adapter has integer dot products, and only then");
+                if (!dot) continue;
+                for (const auto engine : {all.get(), some.get()}) {
+                    engine->reset();
+                    double first = 0, worst = 0;
+                    for (std::size_t t = 0; t < prefix.size(); ++t) {
+                        const auto& logits = *engine->forward(prefix[t], true);
+                        for (std::size_t i = 0; i < logits.size(); ++i) worst = std::max(worst, static_cast<double>(std::fabs(logits[i] - oneByOne[t][i])));
+                        if (t == 0) first = worst;
+                    }
+                    std::printf("integer experts on %s: logits differ from the CPU by %.2e of the largest at the first token, %.2e over all\n", gpu.name.c_str(), first / largest, worst / largest);
+                    // The experts agree as closely as the float ones (scenario "Vulkan products against the CPU"). Later tokens
+                    // carry what a last bit of a trunk product changes once it is rounded to BF16, which these random weights
+                    // of a few values each amplify.
+                    expect(first / largest < 1e-4, "the adapter computes the logits of the CPU");
+                    expect(worst / largest < 0.1, "and stays with them");
+                }
+                expect(some->stats().expertBytesVram > 0 && some->stats().expertBytesRam > 0, "with a small cache, experts were computed on both sides");
+            }
+        });
+    });
+}};
+
+const Scenario engineThroughTheArena{"The engine reading experts through the arena computes what the mapped one does", [] {
+    given("a synthetic checkpoint and an arena far smaller than its experts", [&] {
+        then("the generations are the same, token by token and in chunks, and the experts come from direct reads", [&] {
+            const tiny::Checkpoint checkpoint;
+            const auto             info   = checkpoint.info();
+            const auto             mapped = lm::engine::load(info);
+            lm::engine::LoadOptions options;
+            options.expertArenaBytes = 1;   // the smallest the engine takes: the experts of one token and one layer
+            const auto direct        = lm::engine::load(info, options);
+            expect(direct->description()["expertArenaSlots"].asInt() == static_cast<std::int64_t>(checkpoint.s.expertsPerToken), "an arena of the experts of one token");
+
+            const auto prefix = mapped->tokenizer().encode("The library opens at nine and closes at five.");
+            bool       same   = true;
+            for (const auto id : prefix) same = same && *mapped->forward(id, true) == *direct->forward(id, true);
+            expect(same, "the logits of every token are bit for bit those of the mapped file");
+
+            const auto ask = [](lm::engine::Engine& engine, std::size_t chunk) {
+                engine.reset();
+                engine.setPromptChunk(chunk);
+                lm::engine::SamplingOptions sampling;
+                sampling.temperature = 0;
+                sampling.maxTokens   = 12;
+                std::vector<std::int32_t> ids;
+                engine.generate({{"user", "How long may I keep a book?"}}, sampling, [&](const lm::engine::TokenEvent& event) {
+                    ids.push_back(event.id);
+                    return true;
+                });
+                return ids;
+            };
+            expect(ask(*mapped, 1) == ask(*direct, 1), "token by token");
+            expect(ask(*mapped, 7) == ask(*direct, 7), "with a prompt read in chunks, more experts per layer than the arena holds");
+            const auto fromMemory = mapped->stats(), fromStorage = direct->stats();
+            expect(fromMemory.expertBytesSsd == 0 && fromMemory.ssdReads == 0 && fromMemory.expertBytesRam > 0 && fromMemory.expertBytesVram == 0, "the mapped files count as memory");
+            expect(fromStorage.expertBytesRam == fromMemory.expertBytesRam, "the CPU computes the same experts either way");
+            expect(fromStorage.ssdReads > 0 && fromStorage.expertBytesSsd >= fromStorage.ssdReads * fromStorage.expertBytes / fromStorage.expertReads && fromStorage.ssdReadSeconds > 0,
+                   "and what the arena read from the storage is counted, with the time it took");
+
+            // On an adapter whose memory holds the trunk and only a few experts, the others are read through the arena and uploaded from it.
+            if (!lm::compute::available()) return;
+            const bool softwareGpu = std::getenv("LOCALMIND_TEST_SOFTWARE_GPU") != nullptr;
+            for (const auto& gpu : lm::hw::enumerateVulkan()) {
+                if (gpu.kind == lm::hw::GpuKind::software && !softwareGpu) continue;
+                lm::engine::LoadOptions onGpu;
+                onGpu.gpu                = gpu.vulkanIndex;
+                const auto   all         = lm::engine::load(info, onGpu);
+                const auto   description = all->description();
+                const double expertBytes = static_cast<double>(checkpoint.s.hidden * checkpoint.s.latent) * 17 / 16;
+                const double slots       = description["expertSlots"].asNumber();
+                onGpu.vramBudgetBytes    = static_cast<std::uint64_t>(description["vramBytes"].asNumber() - (slots - 5) * expertBytes);
+                const auto some          = lm::engine::load(info, onGpu);
+                onGpu.expertArenaBytes   = 1;
+                const auto streamed      = lm::engine::load(info, onGpu);
+                expect(ask(*some, 1) == ask(*streamed, 1) && ask(*some, 7) == ask(*streamed, 7), "the generations of the adapter are the same with its experts read through the arena");
+                auto inTurn     = onGpu;
+                inTurn.prefetch = false;
+                expect(ask(*lm::engine::load(info, inTurn), 1) == ask(*streamed, 1), "and those of experts started before the mixer, whose products run meanwhile");
+                const auto figures = streamed->stats();
+                expect(figures.expertUploads > 0, "experts were uploaded from the arena");
+                expect(figures.expertBytesVram > 0 && figures.expertBytesRam > 0 && figures.expertBytesSsd > 0, "each of the three tiers was read");
+
+                // The same adapter, its cache filled from the profile of the session above.
+                onGpu.expertProfile.clear();
+                for (const auto& layer : streamed->expertUsage())
+                    for (const auto count : layer) onGpu.expertProfile.push_back(static_cast<float>(count));
+                const auto warmedUp = lm::engine::load(info, onGpu);
+                while (warmedUp->warm(3)) {
+                }
+                const auto before = ask(*some, 1);
+                expect(ask(*warmedUp, 1) == before && warmedUp->stats().expertUploads <= figures.expertUploads, "a cache filled from the profile generates the same");
+            }
+        });
+    });
+}};
+
 }   // namespace
+
+const Scenario tinyPackedTrunk{"The trunk on one byte per weight computes what BF16 computes, bit for bit", [] {
+    given("a synthetic checkpoint with a scale drawn for each block of its FP8 matrices", [&] {
+        then("on the CPU and on the device, token by token, in chunks and with the drafter, every logit is the same", [&] {
+            const tiny::Checkpoint checkpoint{tiny::Shape{.variedScales = true}};
+            const auto             info = checkpoint.info();
+            std::vector<std::int32_t> ids;
+            for (std::int32_t i = 0; i < 24; ++i) ids.push_back(16 + (i * 37) % 250);
+
+            // The CPU first, then every adapter the tests use.
+            std::vector<int> devices{-1};
+            const bool       softwareGpu = std::getenv("LOCALMIND_TEST_SOFTWARE_GPU") != nullptr;
+            if (lm::compute::available())
+                for (const auto& gpu : lm::hw::enumerateVulkan())
+                    if (gpu.kind != lm::hw::GpuKind::software || softwareGpu) devices.push_back(gpu.vulkanIndex);
+
+            for (const int gpu : devices) {
+                lm::engine::LoadOptions options;
+                options.gpu         = gpu;
+                options.drafter     = true;
+                options.packedTrunk = false;
+                const auto halves   = lm::engine::load(info, options);
+                options.packedTrunk = true;
+                const auto bytes    = lm::engine::load(info, options);
+
+                const auto reference = feed(*halves, ids, true);
+                const auto packed    = feed(*bytes, ids, true);
+                expect(packed.first == reference.first && packed.second == reference.second, "token by token, the same logits and the same proposals");
+                halves->reset();
+                bytes->reset();
+                expect(bytes->forwardMany(ids) == halves->forwardMany(ids), "in one chunk, the same logits");
+
+                if (gpu >= 0) {
+                    const auto onHalves = halves->description(), onBytes = bytes->description();
+                    expect(onBytes["matricesOnDevice"].asInt() == onHalves["matricesOnDevice"].asInt() && onBytes["matricesOnDevice"].asInt() > 0, "the same matrices are on the device");
+                    expect(onBytes["matrixBytes"].asInt() < onHalves["matrixBytes"].asInt(), "and they take less of its memory");
+                }
+            }
+        });
+    });
+}};

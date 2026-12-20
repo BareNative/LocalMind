@@ -3,7 +3,7 @@
 // Created: 2026-12-19
 //
 // LocalMind — ui
-// Role: What the scripts of the interface share: element builder, number formats.
+// Role: What the scripts of the interface share: element builder, number formats, the text of a call made readable.
 // Thread: browser main thread | Alloc: heap
 // LLM: No dependency; h() never parses HTML, text is always set as text
 
@@ -25,3 +25,7 @@ export function h(tag, attributes = {}, ...children) {
     for (const child of children.flat()) if (child != null && child !== false) element.append(child.nodeType ? child : document.createTextNode(String(child)));
     return element;
 }
+
+/** The text of a call as the user must read it before approving: a character that hides or reorders the others is written out. */
+export const visible = text => String(text).replace(/[\u0000-\u0008\u000b-\u001f\u007f-\u009f\u00ad\u061c\u200b-\u200f\u2028-\u202e\u2060-\u2069\ufeff]/g,
+    c => `\\u${c.charCodeAt(0).toString(16).padStart(4, "0")}`);

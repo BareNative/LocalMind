@@ -5,7 +5,7 @@
 // LocalMind — core
 // Role: Placement of the weights of a model between VRAM, RAM and SSD, from what the machine measured.
 // Thread: any (pure functions) | Alloc: heap
-// LLM: Implemented by PlannerImpl.cpp; see docs/adr/0003
+// LLM: Implemented by PlannerImpl.cpp; see docs/adr/0003 and docs/adr/0014
 
 module;
 #include <cstdint>
@@ -40,6 +40,9 @@ struct Request {
     std::uint64_t contextTokens = 32768;
     bool          drafter = true;    // use the multi-token prediction head when the checkpoint has one
     bool          vision  = false;   // keep the image tower loaded
+    /// Share of the expert selections the n hottest experts received, n from 1 on, as measured on this model
+    /// (profile::Profile::cumulativeShare); empty, or of another size than the model: a power law stands in.
+    std::vector<float> expertShare;
 };
 
 enum class Tier { vram, ram, ssd };
@@ -59,6 +62,7 @@ struct Plan {
     std::uint64_t            vramBudget = 0, ramBudget = 0;                        // what it may use
     std::uint32_t            expertsVram = 0, expertsRam = 0, expertsSsd = 0;
     double                   hitVram = 0, hitRam = 0, hitSsd = 0;                  // share of expert reads served per tier
+    bool                     profiled = false;                                     // those shares come from the measured profile
     double                   tokensPerSecond = 0;                                  // estimate, decode
     double                   bytesPerTokenVram = 0, bytesPerTokenRam = 0, bytesPerTokenSsd = 0, bytesPerTokenPcie = 0;
     bool                     drafter = false;

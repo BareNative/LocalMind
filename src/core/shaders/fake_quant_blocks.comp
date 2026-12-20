@@ -1,0 +1,45 @@
+// SPDX-License-Identifier: Apache-2.0 OR CECILL-B
+// Author: Ambroise Leclerc
+// Created: 2026-12-19
+//
+// LocalMind — shaders
+// Role: Rounds a region of the working memory to FP8 E4M3 with one power-of-two scale per block of any size, as the indexer's query is.
+// Thread: GPU invocations (64 per workgroup) | Alloc: none
+// LLM: Must round exactly as lm::kernels::fakeQuantFp8 does; fake_quant_fp8.comp is the same for blocks of 32
+
+#version 450
+layout(local_size_x = 64) in;
+layout(constant_id = 0) const uint HALTABLE = 0u;   // of a program that stops at its flag
+layout(std430, set = 0, binding = 1) buffer Work { float s[]; };
+layout(push_constant) uniform Parameters {
+    uint blocks;
+    uint inputAt;
+    uint outputAt;
+    uint block;   // values per block
+} p;
+
+float roundE4M3(float value) {
+    const float magnitude = abs(value);
+    float rounded;
+    if (!(magnitude < 448.0)) rounded = 448.0;
+    else if (magnitude < 0.015625) rounded = roundEven(magnitude * 512.0) * (1.0 / 512.0);
+    else {
+        int exponent;
+        frexp(magnitude, exponent);
+        const float step = ldexp(1.0, exponent - 4);
+        rounded = min(448.0, roundEven(magnitude / step) * step);
+    }
+    return value < 0.0 ? -rounded : rounded;
+}
+
+void main() {
+    if (HALTABLE != 0u && floatBitsToUint(s[0]) != 0u) return;
+    const uint b = gl_GlobalInvocationID.x;
+    if (b >= p.blocks) return;
+    const uint source = p.inputAt + b * p.block, target = p.outputAt + b * p.block;
+    float amax = 0.0;
+    for (uint i = 0u; i < p.block; ++i) amax = max(amax, abs(s[source + i]));
+    const float scale   = uintBitsToFloat((floatBitsToUint(amax * (1.0 / 448.0)) + 0x007FFFFFu) & 0x7F800000u);
+    const float inverse = scale == 0.0 ? 0.0 : 1.0 / scale;
+    for (uint i = 0u; i < p.block; ++i) s[target + i] = roundE4M3(s[source + i] * inverse) * scale;
+}

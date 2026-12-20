@@ -22,13 +22,14 @@ module;
 #if defined(_WIN32)
 #include <windows.h>
 #else
-#include <fcntl.h>
 #include <unistd.h>
 #endif
 #if defined(__APPLE__)
+#include <fcntl.h>
 #include <sys/mman.h>
 #endif
 module lm.hw;
+import lm.io;
 import lm.util;
 
 namespace fs = std::filesystem;
@@ -38,25 +39,8 @@ namespace lm::hw {
 namespace {
     constexpr std::size_t alignment = 2 << 20;   // huge-page and direct I/O friendly
 
-    struct AlignedFree {
-        void operator()(void* p) const {
-#if defined(_WIN32)
-            _aligned_free(p);
-#else
-            std::free(p);
-#endif
-        }
-    };
-    using AlignedBuffer = std::unique_ptr<std::uint8_t, AlignedFree>;
-
-    AlignedBuffer allocate(std::size_t bytes) {
-        bytes = (bytes + alignment - 1) / alignment * alignment;
-#if defined(_WIN32)
-        void* p = _aligned_malloc(bytes, alignment);
-#else
-        void* p = std::aligned_alloc(alignment, bytes);
-#endif
-        return AlignedBuffer(static_cast<std::uint8_t*>(p));
+    io::AlignedBuffer allocate(std::size_t bytes) {
+        return io::allocateAligned(bytes, alignment);
     }
 
 #if defined(__APPLE__)
@@ -73,77 +57,13 @@ namespace {
         return dropped;
     }
 #endif
-
-    /// File opened for reads that bypass the page cache when the platform allows it.
-    class DirectFile {
-    public:
-        explicit DirectFile(const std::string& path) {
-#if defined(_WIN32)
-            handle = CreateFileA(path.c_str(), GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE, nullptr, OPEN_EXISTING, FILE_FLAG_NO_BUFFERING | FILE_FLAG_RANDOM_ACCESS, nullptr);
-            direct = handle != INVALID_HANDLE_VALUE;
-            if (!direct) handle = CreateFileA(path.c_str(), GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE, nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
-#elif defined(__APPLE__)
-            fd = ::open(path.c_str(), O_RDONLY);
-            if (fd >= 0) direct = fcntl(fd, F_NOCACHE, 1) == 0;
-#else
-            fd     = ::open(path.c_str(), O_RDONLY | O_DIRECT);
-            direct = fd >= 0;
-            if (fd < 0) fd = ::open(path.c_str(), O_RDONLY);
-#endif
-        }
-        ~DirectFile() {
-#if defined(_WIN32)
-            if (handle != INVALID_HANDLE_VALUE) CloseHandle(handle);
-#else
-            if (fd >= 0) ::close(fd);
-#endif
-        }
-        DirectFile(const DirectFile&)            = delete;
-        DirectFile& operator=(const DirectFile&) = delete;
-
-        bool valid() const {
-#if defined(_WIN32)
-            return handle != INVALID_HANDLE_VALUE;
-#else
-            return fd >= 0;
-#endif
-        }
-        /// Reads `size` bytes at `offset` (both multiples of 4096); the number of bytes read, or -1.
-        std::int64_t read(std::uint8_t* destination, std::size_t size, std::uint64_t offset) const {
-#if defined(_WIN32)
-            OVERLAPPED overlapped{};
-            overlapped.Offset     = static_cast<DWORD>(offset);
-            overlapped.OffsetHigh = static_cast<DWORD>(offset >> 32);
-            DWORD done            = 0;
-            if (!ReadFile(handle, destination, static_cast<DWORD>(size), &done, &overlapped)) return -1;
-            return done;
-#else
-            std::size_t total = 0;
-            while (total < size) {
-                const auto n = ::pread(fd, destination + total, size - total, static_cast<off_t>(offset + total));
-                if (n < 0) return -1;
-                if (n == 0) break;
-                total += static_cast<std::size_t>(n);
-            }
-            return static_cast<std::int64_t>(total);
-#endif
-        }
-        bool direct = false;
-
-    private:
-#if defined(_WIN32)
-        HANDLE handle = INVALID_HANDLE_VALUE;
-#else
-        int fd = -1;
-#endif
-    };
 }   // namespace
 
 MemoryBench benchMemory(const Inventory& inventory, const Progress& progress) {
     MemoryBench       bench;
     const std::size_t block = std::size_t{256} << 20;
     const auto        copyRate = [&](unsigned threads, std::size_t bytesPerThread, int rounds) {
-        std::vector<AlignedBuffer> sources, destinations;
+        std::vector<io::AlignedBuffer> sources, destinations;
         for (unsigned t = 0; t < threads; ++t) {
             sources.push_back(allocate(bytesPerThread));
             destinations.push_back(allocate(bytesPerThread));
@@ -229,7 +149,7 @@ DiskBench benchDisk(const std::string& path, std::uint64_t bytes, const Progress
     const bool dropped = dropFromCache(file, fileSize);
 #endif
     {
-        DirectFile input(file);
+        io::DirectFile input(file);
         if (!input.valid()) {
             bench.error = "cannot open " + file;
             cleanup();
@@ -265,7 +185,7 @@ DiskBench benchDisk(const std::string& path, std::uint64_t bytes, const Progress
         const double             start = util::seconds();
         for (unsigned t = 0; t < threads; ++t)
             workers.emplace_back([&, t] {
-                DirectFile input(file);
+                io::DirectFile input(file);
                 auto       buffer = allocate(blockSize);
                 if (!input.valid() || !buffer) {
                     failed = true;

@@ -10,6 +10,9 @@ src/core/            le cœur, en modules C++23 (aucun en-tête propre ; les en-
     HardwareProbe.cpp                  procfs/sysfs (Linux), API système (Windows, macOS)
     HardwareBench.cpp                  débits mémoire et SSD
     Gpu.cpp                            Vulkan : adaptateurs, budget mémoire, débit hôte <-> GPU
+  DirectIo.cppm        lm.io         lectures qui contournent le cache de pages, mémoire alignée
+  ExpertStore.cppm     lm.experts    arène RAM des experts routés, remplie par des lectures directes (ADR 0013)
+  Profile.cppm         lm.profile    profil d'usage des experts, gardé d'une session à l'autre (ADR 0014)
   Model.cppm           lm.model      dépôts : fichiers, en-têtes safetensors, architecture, classes de poids
   Hub.cppm             lm.hub        Hugging Face : recherche, inspection distante, téléchargements
   Planner.cppm         lm.plan       placement VRAM / RAM / SSD
@@ -17,11 +20,12 @@ src/core/            le cœur, en modules C++23 (aucun en-tête propre ; les en-
   Kernels.cppm         lm.kernels    formats BF16 / FP8 E4M3 / MXFP4 et produits associés (AVX2)
   OpenAi.cppm          lm.openai     protocole OpenAI : requête, réponse, flux de chunks, raisonnement séparé
   Trace.cppm           lm.trace      suivi d'une génération : phases, chiffres, appels d'outils, historique des requêtes (événements pour l'interface)
+  Tools.cppm           lm.tools      outils intégrés (date, lecture d'un dossier) et appels en attente d'approbation (ADR 0012)
   Engine.cppm          lm.engine     interface du moteur
     EngineNemoChonk.cpp                Mistral 5 : passage avant, cache d'experts
     EngineMock.cpp                     moteur scripté (vrai tokenizer, réponses fixes) pour les tests
   Compute.cppm         lm.compute    périphérique de calcul GPU
-    ComputeVulkan.cpp                  Vulkan : arènes de poids, produits, experts
+    ComputeVulkan.cpp                  Vulkan : arènes de poids, produits, programmes d'étapes enchaînées (ADR 0018), experts
     shaders/*.comp                     noyaux GLSL, compilés en SPIR-V par glslc et embarqués
 src/app/
   Api.hpp / Api.cpp    façade : la seule unité qui importe les modules et que du code à en-têtes peut appeler
@@ -41,6 +45,10 @@ elle-même ce que le serveur ne sait pas : l'en-tête `Origin` (identique à `Ho
 DNS rebinding) et le jeton `Bearer` (comparé en temps constant) dès que le serveur écoute au-delà de la machine locale. Les appels de l'interface sont asynchrones : une seule fonction
 exposée, `lm.call(id, méthode, arguments)`, dont le résultat revient comme événement ; les services ne s'exécutent
 jamais sur le fil du serveur. La télémétrie est diffusée deux fois par seconde.
+
+**Outils.** Quand l'interface propose les outils intégrés (`--tools-dir`), les appels du modèle attendent dans les services
+(`lm.tools`) : la page ne fait que désigner un appel à exécuter ou à refuser, et le résultat est diffusé à toutes les
+fenêtres. La conversation reprend d'elle-même quand chaque appel de la réponse a le sien (ADR 0012).
 
 ## Ce que la machine sait faire
 
@@ -93,7 +101,8 @@ même forme (512 experts, 10 par token) ; elle sera remplacée par le profil d'u
 `EngineNemoChonk.cpp` suit l'implémentation de référence de Mistral point par point (voir `docs/spec`) : résiduel large à
 trois flux, GDP (mémoire associative par tête, trois écritures par token), attention sparse sans encodage de position
 avec indexeur, MoE latent, et l'émulation du FP8 de l'entraînement (activations par blocs de 32, cache d'attention,
-indexeur). Les matrices accompagnées d'échelles sont arrondies en FP8 au chargement. Il génère un token à la fois, ou,
+indexeur). Les matrices accompagnées d'échelles sont arrondies en FP8 au chargement et gardées sur un octet par poids et un
+octet d'échelle pour 32 (ADR 0017), sur le CPU comme sur le GPU. Il génère un token à la fois, ou,
 avec le drafter, juge en une passe jusqu'à quatre tokens : le dernier retenu et trois proposés (`Sampling.cpp` pour
 l'acceptation, ADR 0009 pour le retour en arrière).
 
@@ -109,6 +118,11 @@ et la course longue (`LOCALMIND_TEST_MODEL`, voir plus bas) compte les sélectio
 **Sur le CPU seul**, tout se calcule avec les noyaux AVX2 de `lm.kernels` ; les fichiers de poids sont projetés en
 mémoire, le cache disque du système tenant lieu de niveau RAM. C'est la référence à laquelle le moteur GPU est comparé
 (tests unitaires des produits et des experts, sorties identiques en génération gloutonne pour le tronc).
+
+**Experts entiers (W4A8).** Sur demande (`--int8-experts`), les experts routés sont calculés avec des produits entiers : poids
+E2M1 doublés en int8, activations quantifiées en int8 par groupes de 32, chaque groupe réduit par des produits scalaires
+entiers (ADR 0016), avec les instructions que le processeur a (AVX2, AVX-512 VNNI, NEON). Les sorties diffèrent de celles du chemin flottant, qui reste la référence et le réglage par défaut. Avec
+un GPU dont le pilote expose ces produits, un second shader les calcule sur la carte ; sinon tout reste en flottants.
 
 **Avec un GPU**, l'orchestration reste sur le CPU et les calculs lourds passent par `lm.compute` :
 
@@ -156,8 +170,8 @@ partagés et FFN 15 ms, tête 8 ms, attention sparse 4 ms. Les produits du tronc
 1. **Experts** : profil d'usage persistant pour préremplir le cache, lecture directe du SSD pour les machines dont la
    RAM ne contient pas tous les experts, préchargement pendant l'attention grâce au shortcut MoE, noyaux entiers W4A8
    (codes E2M1 doublés en int8, activations int8) comme les noyaux RDNA de l'implémentation de référence.
-2. **Tronc** : matrices FP8 stockées sur un octet (moitié moins de VRAM et de lecture), fusion des étapes d'une
-   sous-couche sur le GPU pour réduire les allers-retours, noyaux mieux adaptés à chaque architecture de GPU.
+2. **Tronc** : fusion des étapes d'une sous-couche sur le GPU pour réduire les allers-retours, noyaux mieux adaptés à
+   chaque architecture de GPU.
 3. **Prédiction multi-tokens sur GPU** : grouper vraiment le travail des tokens d'une passe, pour que le brouillon y
    paie comme sur CPU.
 4. **Anciens modèles Mistral** (denses) pour les petites configurations ; image ; API compatible OpenAI.

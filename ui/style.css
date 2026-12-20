@@ -227,3 +227,8 @@ html.detached .panel .detach { display: none; }
 }
 .small-icon { width: 20px; height: 20px; }
 h4.with-icon { display: flex; align-items: center; gap: 6px; }
+.approval { display: flex; gap: 8px; }
+.approval button { font-size: 12px; padding: 4px 12px; }
+.call-ask { display: flex; flex-direction: column; gap: 6px; border: 1px solid var(--accent); border-radius: 8px; padding: 8px 10px; }
+.call-ask .args { white-space: pre-wrap; overflow-wrap: anywhere; font: 12px/1.4 ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; max-height: 8em; overflow: auto; }
+.builtins { display: flex; align-items: center; gap: 6px; }
