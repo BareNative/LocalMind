@@ -7,6 +7,7 @@
 // Thread: main thread | Alloc: heap
 // LLM: Scenarios are capture-less lambdas; they share state through locals
 
+#include <utility>
 #include <algorithm>
 #include <chrono>
 #include <cmath>
@@ -121,6 +122,28 @@ const Scenario densePlacement{"A dense model puts its head and layers in VRAM an
         expect(!nowhere.fits && listed, "a head that fits nowhere is listed, and the model does not fit");
         const auto limited = lm::plan::place(info, machine, {.contextTokens = 8192, .vramLimitBytes = 2 * GiB});
         expect(limited.vramBudget == 2 * GiB && limited.vramBytes <= 2 * GiB, "a limit on the device memory is respected");
+    });
+}};
+
+const Scenario visionPlacement{"The vision encoder stays off the graphics card, which does not compute it", [] {
+    given("Mistral 5 Nano and a machine whose card has room to spare, the encoder asked for", [] {});
+    then("it is placed in memory with its BF16 weights, and in storage when memory cannot hold it", [] {
+        constexpr std::uint64_t GiB  = std::uint64_t{1} << 30;
+        const auto              info = nano();
+        lm::plan::Machine       machine;
+        machine.hasGpu = true, machine.vramBytes = 48 * GiB, machine.ramBytes = 128 * GiB;
+        machine.ramGBps = 50, machine.gpuGBps = 500, machine.ssdGBps = 3;
+        const auto where = [&](const lm::plan::Machine& m) {
+            std::vector<std::pair<lm::plan::Tier, std::uint64_t>> found;
+            for (const auto& a : lm::plan::place(info, m, {.contextTokens = 8192, .vision = true}).allocations)
+                if (a.what == "Encodeur vision") found.emplace_back(a.tier, a.bytes);
+            return found;
+        };
+        const auto placed = where(machine);
+        expect(info.weights.visionBytes > 0 && placed.size() == 1 && placed[0].first == lm::plan::Tier::ram && placed[0].second == info.weights.visionBytes, "in memory, whole");
+        machine.hasGpu = false, machine.ramBytes = 8 * GiB;
+        const auto tight = where(machine);
+        expect(tight.size() == 1 && tight[0].first == lm::plan::Tier::ssd, "in storage on a small machine");
     });
 }};
 
