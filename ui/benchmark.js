@@ -140,10 +140,13 @@ export function createBenchmarkPanel(root, call, { models, loaded, changed }) {
         }));
     }
 
-    function mark(row) {
-        return [row.isReference ? h("span", { class: "badge" }, "référence") : null, row.isChosen ? h("span", { class: "badge ok" }, "choisi") : null,
-            row.config.error ? h("span", { class: "badge res-different" }, "échec") : null, row.config.dropped ? h("span", { class: "badge" }, "abandonné après une course") : null,
-            row.config.stable === false ? h("span", { class: "badge res-tolerance", title: "Les courses d'une même configuration n'ont pas donné les mêmes tokens." }, "instable") : null];
+    /** The marks of one measurement of a configuration; `tag` says which run when two are compared. */
+    function mark(row, tag) {
+        const named = text => tag ? `${text} (${tag})` : text;
+        return [row.isReference ? h("span", { class: "badge" }, named("référence")) : null, row.isChosen ? h("span", { class: "badge ok" }, named("choisi")) : null,
+            row.config.error ? h("span", { class: "badge res-different", title: row.config.error }, named("échec")) : null,
+            row.config.dropped ? h("span", { class: "badge" }, named("abandonné après une course")) : null,
+            row.config.stable === false ? h("span", { class: "badge res-tolerance", title: "Les courses d'une même configuration n'ont pas donné les mêmes tokens." }, named("instable")) : null];
     }
 
     /**
@@ -191,10 +194,10 @@ export function createBenchmarkPanel(root, call, { models, loaded, changed }) {
         const rowsA = rowsOf(record), rowsB = against ? rowsOf(against) : [];
         const keys = [...new Set([...rowsA.map(r => r.key), ...rowsB.map(r => r.key)])];
         const find = (rows, key) => rows.find(r => r.key === key);
-        const series = against ? [dateText(record.date), dateText(against.date)] : ["mesuré"];
+        const series = against ? [`A : ${dateText(record.date)}`, `B : ${dateText(against.date)}`] : ["mesuré"];
         const lines = keys.map(key => {
             const a = find(rowsA, key), b = find(rowsB, key), first = a ?? b;
-            return { key, label: first.label, marks: () => mark(first), style: first.isReference ? "reference" : "", runs: [a, b] };
+            return { key, label: first.label, marks: () => a && b ? [...mark(a, "A"), ...mark(b, "B")] : mark(first), style: first.isReference ? "reference" : "", runs: [a, b] };
         });
         const figure = (row, pick) => row && !row.config.error ? pick(row.config) : null;
         const speedValues = field => line => [figure(line.runs[0], c => c[field]), figure(line.runs[1], c => c[field])].slice(0, series.length)
