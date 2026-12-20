@@ -108,6 +108,12 @@ namespace {
         std::string repository;
         model::File file;
     };
+    std::string lowered(std::string text) {
+        for (auto& c : text) c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+        return text;
+    }
+    /// The names of repositories and of quantisations do not depend on the case: ":q4_k_m" and ":Q4_K_M" are one model.
+    bool sameModel(const std::string& a, const std::string& b) { return lowered(a) == lowered(b); }
     bool isConfiguration(std::string_view name) { return name == "params.json" || name == "config.json"; }
     bool isTokenizer(std::string_view name) { return name == "tekken.json" || name == "tokenizer.model.v3"; }
 }   // namespace
@@ -219,17 +225,20 @@ model::ModelInfo Hub::remoteInfo(const std::string& id) {
         if (!weights.empty()) sources.push_back({repository, weights.front()});
         // One configuration, the original model's before the quantisation repository's (windows of attention, RoPE), and one tokenizer, the
         // quantisation repository's before the original's; each by its own order of names.
-        const auto pick = [&](std::initializer_list<const char*> names, bool originalFirst) {
+        const auto pick = [&](std::initializer_list<const char*> names, bool originalFirst, bool both = true) {
             const std::pair<const std::vector<model::File>*, const std::string*> places[2] = {
                 {originalFirst ? &originalFiles : &info.files, originalFirst ? &original : &repository}, {originalFirst ? &info.files : &originalFiles, originalFirst ? &repository : &original}};
-            for (const auto& [files, from] : places)
+            for (const auto& [files, from] : places) {
+                if (!both && files != (originalFirst ? &originalFiles : &info.files)) break;
                 for (const char* name : names)
                     if (const auto f = has(*files, name); f != files->end() && validFileName(name)) {
                         sources.push_back({*from, *f});
                         return;
                     }
+            }
         };
-        pick({"params.json", "config.json"}, true);
+        // The quantisation repository's own configuration stands in only for an official one: a third party's need not carry what the original does.
+        pick({"params.json", "config.json"}, true, repository.starts_with("mistralai/"));
         pick({"tekken.json", "tokenizer.model.v3"}, false);
         for (const auto& source : sources) {
             if (isConfiguration(source.file.name) && info.parameters.isNull()) {
@@ -389,7 +398,7 @@ std::vector<model::ModelInfo> Hub::localModels() {
 
 bool Hub::findLocal(const std::string& repository, model::ModelInfo& info) {
     for (auto& candidate : localModels())
-        if (candidate.repository == repository) {
+        if (sameModel(candidate.repository, repository)) {
             info = std::move(candidate);
             return true;
         }
@@ -487,16 +496,20 @@ void Hub::startDownload(const std::string& repository) {
     const bool ggufRepository = std::any_of(info.files.begin(), info.files.end(), [](const model::File& f) { return f.name.ends_with(".gguf"); }) &&
                                 std::none_of(info.files.begin(), info.files.end(), [](const model::File& f) { return f.name.ends_with(".safetensors"); });
     if (ggufRepository && !info.architecture.engineSupported) throw std::runtime_error(info.architecture.supportNote);
+    // The spelling of the quantisation is the file's own, whatever the case the user typed: one model, one directory, one download.
+    std::string key = repository;
+    for (const auto& source : files)
+        if (source.file.name.ends_with(".gguf")) key = model::splitRepository(repository).repository + ":" + model::quantisationOf(source.file.name);
     const std::scoped_lock lock(state->mutex);
-    auto& slot = state->jobs[repository];
+    auto& slot = state->jobs[key];
     if (slot) {
         if (slot->status.state == "running" || slot->status.state == "queued") return;
         if (slot->worker.joinable()) slot->worker.join();
     }
     slot                    = std::make_unique<State::Job>();
-    slot->status.repository = repository;
+    slot->status.repository = key;
     slot->status.state      = "queued";
-    slot->status.directory  = (fs::path(state->modelsDirectory) / directoryName(repository)).string();
+    slot->status.directory  = (fs::path(state->modelsDirectory) / directoryName(key)).string();
     slot->status.bytesTotal = info.downloadBytes;
     State::Job* job         = slot.get();
     slot->worker            = std::thread([this, job, files = std::move(files)]() mutable { state->run(*job, std::move(files)); });
@@ -504,7 +517,8 @@ void Hub::startDownload(const std::string& repository) {
 
 void Hub::cancelDownload(const std::string& repository) {
     const std::scoped_lock lock(state->mutex);
-    if (const auto found = state->jobs.find(repository); found != state->jobs.end()) found->second->cancel = true;
+    for (auto& [name, job] : state->jobs)
+        if (sameModel(name, repository)) job->cancel = true;
 }
 
 std::vector<Download> Hub::downloads() {

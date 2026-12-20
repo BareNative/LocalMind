@@ -257,6 +257,7 @@ const Scenario ggufRepositories{"A repository of GGUF files is named with its qu
         expect(local.front().complete && local.front().architecture.engineSupported, "complete, and the engine runs it");
         lm::model::ModelInfo found;
         expect(hub.findLocal("some-one/Mistral-Tiny-GGUF:Q4_K_M", found) && !hub.findLocal("some-one/Mistral-Tiny-GGUF:Q8_0", found), "found by that name only");
+        expect(hub.findLocal("some-one/mistral-tiny-gguf:q4_k_m", found), "whatever the case of the name and of the quantisation");
     });
 }};
 
