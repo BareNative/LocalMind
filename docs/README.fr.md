@@ -111,7 +111,8 @@ Windows. Le modèle n'est pas inclus : LocalMind le télécharge depuis Hugging 
 
 Il vous faut CMake ≥ 3.31, Ninja et un compilateur C++23 avec modules (GCC 16, Clang 20+, MSVC 19.40+). Le SDK Vulkan est
 facultatif (sondes et moteur GPU). `curl` doit être dans le PATH (téléchargements). La fenêtre native utilise
-WebKitGTK 6.0 sous Linux, WebView2 sous Windows et WKWebView sous macOS.
+WebKitGTK 6.0 sous Linux, WebView2 sous Windows et WKWebView sous macOS. Quand la fenêtre ne peut pas s'ouvrir (pas de moteur web), LocalMind dit
+pourquoi et sert l'interface pour un navigateur web.
 
 ```sh
 cmake -S . -B build -G Ninja
