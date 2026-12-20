@@ -71,7 +71,7 @@ La interfaz está por ahora en francés.
 | Nivel SSD: los expertos que no caben en la RAM se leen con E/S directa en una arena en RAM ([ADR 0013](adr/0013-lectures-directes-des-experts.md)) | funciona en Linux; compilado y probado en Windows y macOS en la CI |
 | Perfil de uso de los expertos, conservado de una sesión a otra usado por el planificador y para llenar las cachés de expertos al cargar ([ADR 0014](adr/0014-profil-d-usage-des-experts.md)) | funciona |
 | Expertos enrutados de un bloque lanzados antes de su mezclador, durante la generación ([ADR 0015](adr/0015-experts-lances-avant-le-melangeur.md)) | funciona; con GPU, de un 8 a un 14 % más de tokens/s, sin ella ninguna ganancia |
-| Imagen | pendiente |
+| Imágenes (PNG, JPEG) con Mistral 5 Nano, en la interfaz, la API y con `--run --image` | funciona; el codificador de visión se ejecuta en la CPU: unos dos minutos para una imagen de 1024×768 en la máquina de desarrollo |
 | Modelos Mistral densos (7B v0.3, Nemo, Small, Ministral) | se ejecutan en la CPU, las capas que caben en la VRAM en la GPU; logits comparados con `transformers`. Los cuantizados (Ministral 3) todavía no |
 
 ## Rendimiento
@@ -134,6 +134,7 @@ build/localmind --probe              # inventario de hardware en JSON
 build/localmind --bench              # sondas de caudal
 build/localmind --inspect mistralai/NemoChonk-Nano-95B-A7B-Preview    # contenido y colocación de un repositorio
 build/localmind --run mistralai/NemoChonk-Nano-95B-A7B-Preview --prompt "Hola" --effort low
+build/localmind --run mistralai/NemoChonk-Nano-95B-A7B-Preview --image photo.jpg --prompt "¿Qué muestra esta imagen?"
 ```
 
 En modo headless la interfaz solo escucha en la máquina local. Para acceder a distancia, use un túnel SSH o indique
