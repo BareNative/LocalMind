@@ -221,6 +221,7 @@ void usage() {
               "      [--no-prefetch]            start the routed experts after the mixer of their block, not beside it\n"
               "      [--int8-experts]           integer W4A8 products for the routed experts (the outputs differ; default:\n"
               "                                 the float reference)\n"
+              "      [--vram <GiB>]             device memory given to the weights (default: what is free)\n"
               "      [--expert-ram <GiB>]       read the routed experts with direct I/O into this much memory (0: map the\n"
               "                                 files; default: as the placement plan says)\n"
               "\n"
@@ -272,6 +273,7 @@ int main(int argc, char** argv) {
         else if (a == "--gpu") run.gpu = std::stoi(next());
         else if (a == "--no-prefetch") run.prefetch = false;
         else if (a == "--int8-experts") run.integerExperts = true;
+        else if (a == "--vram") run.vramGiB = std::max(0.0, std::stod(next()));
         else if (a == "--expert-ram") run.expertArenaGiB = std::max(0.0, std::stod(next()));
         else if (a == "--mtp") {
             const auto value = next();

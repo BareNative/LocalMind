@@ -12,7 +12,9 @@
 #include <cstddef>
 #include <cstdint>
 #include <cstdio>
+#include <cstdlib>
 #include <memory>
+#include <span>
 #include <string>
 #include <vector>
 
@@ -21,6 +23,7 @@
 #include "Support.hpp"
 
 import lm.engine;
+import lm.hw;
 import lm.json;
 import lm.model;
 import lm.tokenizer;
@@ -127,6 +130,68 @@ const Scenario denseConversation{"The dense engine keeps what a prompt shares wi
         const auto fresh  = answer(*denseEngine("window", "mistral"), messages);
         expect(second.second.reusedTokens > 0, "the conversation is not read again");
         expect(second.first == fresh.first, "and the answer is the same");
+    });
+}};
+
+const Scenario denseOnDevice{"A dense model split between the device and the CPU computes what the CPU computes", [] {
+    const bool softwareGpu = std::getenv("LOCALMIND_TEST_SOFTWARE_GPU") != nullptr;
+    bool       any         = false;
+    for (const auto& gpu : lm::hw::enumerateVulkan()) any = any || gpu.kind != lm::hw::GpuKind::software || softwareGpu;
+    if (!any) skip("no Vulkan device (LOCALMIND_TEST_SOFTWARE_GPU=1 runs it on a software one)");
+    given("a dense checkpoint, all of its layers on the device, then all but one", [] {});
+    then("the logits are close to those of the CPU and the greedy text is the same", [] {
+        const bool softwareGpu = std::getenv("LOCALMIND_TEST_SOFTWARE_GPU") != nullptr;
+        const auto info        = lm::model::inspectDirectory(std::string(LOCALMIND_TEST_DATA) + "/dense/window/hf");
+        const auto reference   = referenceOf("window");
+        const auto greedy      = [](lm::engine::Engine& engine) {
+            engine.reset();
+            lm::engine::SamplingOptions options;
+            options.temperature = 0;
+            options.maxTokens   = 12;
+            std::string text;
+            (void)engine.generate({{"user", "Hello", {}, {}}}, options, [&](const lm::engine::TokenEvent& event) {
+                text += std::to_string(event.id) + " ";
+                return true;
+            });
+            return text;
+        };
+        const auto readAll = [&](lm::engine::Engine& engine) {
+            engine.reset();
+            std::vector<std::vector<float>> logits = engine.forwardMany(std::span(reference.tokens).first(reference.tokens.size() / 2));
+            for (std::size_t i = reference.tokens.size() / 2; i < reference.tokens.size(); ++i) logits.push_back(*engine.forward(reference.tokens[i], true));
+            return logits;
+        };
+        const auto cpu      = lm::engine::load(info);
+        const auto expected = readAll(*cpu);
+        const auto text     = greedy(*cpu);
+        std::size_t devices = 0;
+        for (const auto& gpu : lm::hw::enumerateVulkan()) {
+            if (gpu.kind == lm::hw::GpuKind::software && !softwareGpu) continue;
+            lm::engine::LoadOptions onGpu;
+            onGpu.gpu              = gpu.vulkanIndex;
+            const auto all         = lm::engine::load(info, onGpu);
+            const auto description = all->description();
+            expect(description["layersOnDevice"].asInt() == 3, "every layer is on the device");
+            onGpu.vramBudgetBytes = static_cast<std::uint64_t>(description["matrixBytes"].asNumber()) - 1;
+            const auto some       = lm::engine::load(info, onGpu);
+            expect(some->description()["layersOnDevice"].asInt() == 2, "one layer stays on the CPU when the budget lacks a byte");
+            // The device adds the terms of a product in another order than the CPU: close, not the same bits.
+            float largest = 0, worst = 0;
+            for (auto* engine : {all.get(), some.get()}) {
+                const auto logits = readAll(*engine);
+                for (std::size_t t = 0; t < expected.size(); ++t)
+                    for (std::size_t i = 0; i < expected[t].size(); ++i) {
+                        largest = std::max(largest, std::fabs(expected[t][i]));
+                        worst   = std::max(worst, std::fabs(logits[t][i] - expected[t][i]));
+                    }
+            }
+            std::printf("dense logits on the device differ from the CPU by %.2e, the largest logit being %.2e\n", worst, largest);
+            expect(largest > 0 && worst / largest < 1e-3F, "the logits are those of the CPU");
+            expect(greedy(*all) == text && greedy(*some) == text, "the same greedy text");
+            std::printf("GPU dense on %s: the greedy text of the CPU\n", gpu.name.c_str());
+            ++devices;
+        }
+        expect(devices > 0, "a device was compared");
     });
 }};
 

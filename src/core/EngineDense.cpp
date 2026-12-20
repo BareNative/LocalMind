@@ -4,8 +4,10 @@
 //
 // LocalMind — core
 // Role: Dense Mistral engine (7B, Nemo, Small, Ministral): a decoder with RoPE, grouped-query attention and SwiGLU, read from the Mistral or the Hugging Face layout.
-// Thread: single (one generation at a time); the kernels and the attention use the pool of lm.kernels | Alloc: heap (the attention cache grows with the conversation)
-// LLM: The CPU path is the reference (docs/adr/0004); it is compared with transformers on the checkpoints of tests/data/dense. Reading tokens in chunks must give the same bits as one by one
+// Thread: single (one generation at a time); the kernels and the attention use the pool of lm.kernels | Alloc: heap (the attention cache grows with the conversation),
+//         weight matrices of the layers that fit in VRAM copied there at load
+// LLM: The CPU path is the reference (docs/adr/0004); it is compared with transformers on the checkpoints of tests/data/dense. Reading tokens in chunks must give the same bits as one by
+//      one; with some layers on the device the logits are only close (another order of the sums), the greedy text the same
 
 // One layer, for the hidden state x of a token at position p:
 //   x += Wo attention(rope(Wq h), rope(Wk h), Wv h)   with h = RMSNorm(x), over the cached positions of the window
@@ -21,6 +23,7 @@ module;
 #include <cstdint>
 #include <filesystem>
 #include <functional>
+#include <initializer_list>
 #include <map>
 #include <memory>
 #include <random>
@@ -30,6 +33,8 @@ module;
 #include <string_view>
 #include <vector>
 module lm.engine;
+import lm.compute;
+import lm.hw;
 import lm.io;
 import lm.json;
 import lm.kernels;
@@ -54,6 +59,15 @@ namespace {
     struct DenseMatrix {
         const std::uint16_t* data = nullptr;
         std::size_t          rows = 0, columns = 0;
+        compute::MatrixId    onDevice{};   // valid when the device holds a copy
+        std::uint64_t        bytes() const { return std::uint64_t{rows} * columns * 2; }
+    };
+
+    /// y = W x, row by row.
+    struct DenseProduct {
+        const DenseMatrix* matrix;
+        const float*       x;
+        float*             y;
     };
 
     struct DenseLayer {
@@ -106,7 +120,15 @@ namespace {
         Stats            stats() const override { return counters; }
         std::uint64_t    contextWindow() const override { return g.maxPositions; }
         Json             description() const override {
-            return Json::object().set("backend", "cpu").set("device", "CPU").set("vramBytes", 0).set("layers", static_cast<std::uint64_t>(g.layers)).set("threads", kernels::threads()).set("drafter", false);
+            return Json::object()
+                .set("backend", device ? "vulkan" : "cpu")
+                .set("device", device ? device->name() : std::string("CPU"))
+                .set("vramBytes", device ? device->allocatedBytes() : 0)
+                .set("layers", static_cast<std::uint64_t>(g.layers))
+                .set("layersOnDevice", static_cast<std::uint64_t>(layersOnDevice))
+                .set("matrixBytes", matrixBytesOnDevice)
+                .set("threads", kernels::threads())
+                .set("drafter", false);
         }
         const std::vector<std::vector<std::uint32_t>>& expertUsage() const override { return noExperts; }
 
@@ -119,6 +141,11 @@ namespace {
         const std::uint16_t* halves(const std::string& name, std::size_t count) const;
         DenseMatrix          matrix(const std::string& name, std::size_t rows, std::size_t columns) const { return {halves(name, rows * columns), rows, columns}; }
 
+        /// Copies the head, then as many whole layers as the budget holds, into the memory of the device.
+        void placeOnDevice(const LoadOptions& options, const std::function<void(double, const std::string&)>& progress);
+        /// `count` rows of each product: on the device for the matrices it holds, in one submission as far as its buffers
+        /// allow, with the kernels of the CPU for the others.
+        void products(std::size_t count, std::initializer_list<DenseProduct> batch);
         /// Feeds the tokens through the model and keeps the logits of the last `wanted` of them.
         void run(std::span<const std::int32_t> input, std::size_t wanted);
         void attend(DenseLayer& layer, std::size_t count, std::vector<float>& x);
@@ -133,6 +160,9 @@ namespace {
         std::vector<model::Tensor>                  tensors;
         std::vector<std::unique_ptr<io::MappedFile>> files;
         std::unique_ptr<Tokenizer>                  tokens;
+        std::unique_ptr<compute::Device>            device;
+        std::size_t                                 layersOnDevice      = 0;
+        std::uint64_t                               matrixBytesOnDevice = 0;
         DenseGeometry                               g;
         bool                                        interleaved = true;   // the Mistral layout
         bool                                        fullCache   = false;
@@ -230,7 +260,73 @@ namespace {
         const std::string output = interleaved ? "output.weight" : "lm_head.weight";
         const bool        tied   = p["tie_word_embeddings"].asBool(false) || p["tied_embeddings"].asBool(false);
         head                     = tied && !byName.contains(output) ? DenseMatrix{embedding, g.vocabulary, g.dim} : matrix(output, g.vocabulary, g.dim);
+        if (options.gpu >= 0) placeOnDevice(options, progress);
         if (progress) progress(1.0, "ready");
+    }
+
+    void Dense::placeOnDevice(const LoadOptions& options, const std::function<void(double, const std::string&)>& progress) {
+        device               = compute::open(options.gpu);
+        std::uint64_t budget = options.vramBudgetBytes;
+        if (budget == 0) {
+            std::uint64_t used = 0, total = 0, shared = 0;
+            budget = hw::vulkanMemoryBudget(options.gpu, used, total, shared) && total > used ? total - used : std::uint64_t{8} << 30;
+            budget -= std::min<std::uint64_t>(budget / 2, std::uint64_t{1} << 30);
+        }
+        const auto place = [&](DenseMatrix& m) {
+            if (m.bytes() > budget || m.columns % 8 != 0) return false;
+            try {
+                m.onDevice = device->addMatrix(m.data, m.rows, m.columns);
+            }
+            catch (const std::exception&) {
+                return false;   // too large for one buffer of the device, or no memory left: it stays on the CPU, others may still fit
+            }
+            budget -= m.bytes();
+            matrixBytesOnDevice += m.bytes();
+            return true;
+        };
+        place(head);
+        for (std::size_t i = 0; i < layers.size(); ++i) {
+            if (progress) progress(static_cast<double>(i) / static_cast<double>(layers.size()), "copying the layers to the GPU");
+            DenseLayer& l     = layers[i];
+            const auto  whole = {&l.wq, &l.wk, &l.wv, &l.wo, &l.w1, &l.w2, &l.w3};
+            std::uint64_t bytes = 0;
+            for (const DenseMatrix* m : whole) bytes += m->bytes();
+            if (bytes > budget) break;   // the layers go in order, each one whole: what the plan counts
+            bool placed = true;
+            for (DenseMatrix* m : whole) placed = place(*m) && placed;
+            if (!placed) break;
+            ++layersOnDevice;
+        }
+    }
+
+    void Dense::products(std::size_t count, std::initializer_list<DenseProduct> batch) {
+        // The buffers of the device hold 2^20 floats of inputs and of outputs: a larger batch goes in several submissions.
+        constexpr std::size_t           capacity = std::size_t{1} << 20;
+        std::vector<compute::Operation> operations;
+        std::vector<const float*>       sent;   // inputs shared by operations are sent once
+        std::size_t                     inputs = 0, outputs = 0;
+        const auto                      flush = [&] {
+            if (!operations.empty()) device->run(operations);
+            operations.clear();
+            sent.clear();
+            inputs = outputs = 0;
+        };
+        for (const auto& p : batch) {
+            const DenseMatrix& m = *p.matrix;
+            if (!m.onDevice.valid()) {
+                kernels::matmulBf16(m.data, m.rows, m.columns, p.x, count, p.y);
+                continue;
+            }
+            for (std::size_t t = 0; t < count; ++t) {
+                const float* x     = p.x + t * m.columns;
+                bool         fresh = std::ranges::find(sent, x) == sent.end();
+                if (inputs + (fresh ? m.columns : 0) > capacity || outputs + m.rows > capacity) flush(), fresh = true;
+                if (fresh) sent.push_back(x), inputs += m.columns;
+                operations.push_back({m.onDevice, x, p.y + t * m.rows});
+                outputs += m.rows;
+            }
+        }
+        flush();
     }
 
     void Dense::normalize(const std::uint16_t* gain, std::size_t count, const float* in, float* out) const {
@@ -268,9 +364,7 @@ namespace {
         const std::size_t first = fed.size(), inner = g.heads * g.headDim, kv = g.kvHeads * g.headDim;
         std::vector<float> h(count * g.dim), q(count * inner), k(count * kv), v(count * kv), attended(count * inner), out(count * g.dim);
         normalize(layer.attentionNorm, count, x.data(), h.data());
-        kernels::matmulBf16(layer.wq.data, inner, g.dim, h.data(), count, q.data());
-        kernels::matmulBf16(layer.wk.data, kv, g.dim, h.data(), count, k.data());
-        kernels::matmulBf16(layer.wv.data, kv, g.dim, h.data(), count, v.data());
+        products(count, {{&layer.wq, h.data(), q.data()}, {&layer.wk, h.data(), k.data()}, {&layer.wv, h.data(), v.data()}});
         rotate(q, count, g.heads, first);
         rotate(k, count, g.kvHeads, first);
         if (fullCache) {
@@ -315,7 +409,7 @@ namespace {
                 }
             }
         });
-        kernels::matmulBf16(layer.wo.data, g.dim, inner, attended.data(), count, out.data());
+        products(count, {{&layer.wo, attended.data(), out.data()}});
         for (std::size_t i = 0; i < x.size(); ++i) x[i] += out[i];
     }
 
@@ -323,10 +417,9 @@ namespace {
         const DenseTimer   timer(counters.sharedExpertSeconds);
         std::vector<float> h(count * g.dim), gate(count * g.hidden), up(count * g.hidden), out(count * g.dim);
         normalize(layer.ffnNorm, count, x.data(), h.data());
-        kernels::matmulBf16(layer.w1.data, g.hidden, g.dim, h.data(), count, gate.data());
-        kernels::matmulBf16(layer.w3.data, g.hidden, g.dim, h.data(), count, up.data());
+        products(count, {{&layer.w1, h.data(), gate.data()}, {&layer.w3, h.data(), up.data()}});
         for (std::size_t i = 0; i < gate.size(); ++i) gate[i] = kernels::silu(gate[i]) * up[i];
-        kernels::matmulBf16(layer.w2.data, g.dim, g.hidden, gate.data(), count, out.data());
+        products(count, {{&layer.w2, gate.data(), out.data()}});
         for (std::size_t i = 0; i < x.size(); ++i) x[i] += out[i];
     }
 
@@ -356,7 +449,7 @@ namespace {
         const DenseTimer   timer(counters.headSeconds);
         std::vector<float> normed(wanted * g.dim), all(wanted * g.vocabulary);
         normalize(finalNorm, wanted, x.data() + (count - wanted) * g.dim, normed.data());
-        kernels::matmulBf16(head.data, g.vocabulary, g.dim, normed.data(), wanted, all.data());
+        products(wanted, {{&head, normed.data(), all.data()}});
         for (std::size_t t = 0; t < wanted; ++t) std::copy_n(all.data() + t * g.vocabulary, g.vocabulary, logits[t].data());
     }
 

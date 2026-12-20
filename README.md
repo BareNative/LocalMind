@@ -59,7 +59,7 @@ The interface is currently in French.
 | Expert usage profile kept from one session to the next used by the planner and to fill the expert caches at load ([ADR 0014](docs/adr/0014-profil-d-usage-des-experts.md)) | works |
 | Routed experts of a block started before its mixer, while generating ([ADR 0015](docs/adr/0015-experts-lances-avant-le-melangeur.md)) | works; 8 to 14 % more tokens/s with a GPU, no gain without |
 | Image input | to do |
-| Dense Mistral models (7B v0.3, Nemo, Small, Ministral) | run on the CPU; logits compared with `transformers`. Quantised ones (Ministral 3) not yet |
+| Dense Mistral models (7B v0.3, Nemo, Small, Ministral) | run on the CPU, the layers that fit in VRAM on the GPU; logits compared with `transformers`. Quantised ones (Ministral 3) not yet |
 
 ## Performance
 
@@ -131,6 +131,8 @@ or `LOCALMIND_MODELS`). An `HF_TOKEN` is passed on for gated repositories.
 
 When the routed experts do not all fit in memory, they are read with direct I/O, as the placement plan says;
 `--expert-ram <GiB>` sets the size of that arena for `--run` (0: leave the weight files memory-mapped).
+
+`--vram <GiB>` limits the device memory `--run` gives to the weights; what does not fit stays on the CPU.
 
 `--int8-experts` computes the routed experts with integer W4A8 products (int8 activations), faster on the processor but not
 the arithmetic the model was trained with: the outputs differ. An adapter whose driver has packed integer

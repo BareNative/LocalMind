@@ -179,6 +179,7 @@ namespace {
         if (arguments["contextTokens"].isNumber()) request.contextTokens = static_cast<std::uint64_t>(std::max<std::int64_t>(1024, arguments["contextTokens"].asInt()));
         request.drafter = arguments["drafter"].asBool(true);
         request.vision  = arguments["vision"].asBool(false);
+        request.trainedQuantization = arguments["trainedQuantization"].asBool(true);
         return request;
     }
 
@@ -672,7 +673,11 @@ std::string run(const RunOptions& options, const std::function<void(const std::s
         load.trainedQuantization = options.trainedQuantization;
         load.threads             = options.threads;
         load.gpu                 = options.gpu == -2 ? services->defaultGpu() : options.gpu;
-        const auto placement     = planFor(*services, info, plan::Request{}, load.gpu);
+        load.vramBudgetBytes     = static_cast<std::uint64_t>(options.vramGiB * static_cast<double>(1U << 30));
+        plan::Request wanted;
+        wanted.trainedQuantization = load.trainedQuantization;
+        wanted.vramLimitBytes      = load.vramBudgetBytes;
+        const auto placement       = planFor(*services, info, wanted, load.gpu);
         if (const auto saved = profile::load(profilePath(info.repository))) load.expertProfile = saved->weight;
         load.drafter             = options.drafter < 0 ? placement.drafter : options.drafter > 0;
         load.prefetch            = options.prefetch;

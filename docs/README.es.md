@@ -59,7 +59,7 @@ La interfaz está por ahora en francés.
 | Perfil de uso de los expertos, conservado de una sesión a otra usado por el planificador y para llenar las cachés de expertos al cargar ([ADR 0014](adr/0014-profil-d-usage-des-experts.md)) | funciona |
 | Expertos enrutados de un bloque lanzados antes de su mezclador, durante la generación ([ADR 0015](adr/0015-experts-lances-avant-le-melangeur.md)) | funciona; con GPU, de un 8 a un 14 % más de tokens/s, sin ella ninguna ganancia |
 | Imagen | pendiente |
-| Modelos Mistral densos (7B v0.3, Nemo, Small, Ministral) | se ejecutan en la CPU; logits comparados con `transformers`. Los cuantizados (Ministral 3) todavía no |
+| Modelos Mistral densos (7B v0.3, Nemo, Small, Ministral) | se ejecutan en la CPU, las capas que caben en la VRAM en la GPU; logits comparados con `transformers`. Los cuantizados (Ministral 3) todavía no |
 
 ## Rendimiento
 
@@ -131,6 +131,8 @@ Los modelos se buscan en la caché de Hugging Face (`~/.cache/huggingface/hub`) 
 
 Cuando los expertos enrutados no caben todos en la memoria, se leen con E/S directa, según el plan de colocación;
 `--expert-ram <GiB>` fija el tamaño de esa arena para `--run` (0: los ficheros de pesos quedan proyectados en memoria).
+
+`--vram <GiB>` limita la memoria del dispositivo que `--run` dedica a los pesos; lo que no cabe se queda en la CPU.
 
 `--int8-experts` calcula los expertos enrutados con productos enteros W4A8 (activaciones int8): más rápidos en el
 procesador, pero no son la aritmética del entrenamiento, así que las salidas difieren. Una tarjeta cuyo controlador ofrece productos escalares

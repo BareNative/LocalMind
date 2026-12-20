@@ -59,7 +59,7 @@ Die Oberfläche ist derzeit auf Französisch.
 | Nutzungsprofil der Experten, von Sitzung zu Sitzung gespeichert vom Planer und zum Füllen der Experten-Caches beim Laden verwendet ([ADR 0014](adr/0014-profil-d-usage-des-experts.md)) | funktioniert |
 | Geroutete Experten eines Blocks werden beim Generieren vor seinem Mixer gestartet ([ADR 0015](adr/0015-experts-lances-avant-le-melangeur.md)) | funktioniert; mit GPU 8 bis 14 % mehr Tokens/s, ohne kein Gewinn |
 | Bildeingabe | offen |
-| Dichte Mistral-Modelle (7B v0.3, Nemo, Small, Ministral) | laufen auf der CPU; Logits mit `transformers` verglichen. Quantisierte (Ministral 3) noch nicht |
+| Dichte Mistral-Modelle (7B v0.3, Nemo, Small, Ministral) | laufen auf der CPU, die Schichten, die ins VRAM passen, auf der GPU; Logits mit `transformers` verglichen. Quantisierte (Ministral 3) noch nicht |
 
 ## Leistung
 
@@ -132,6 +132,8 @@ oder `LOCALMIND_MODELS`). Ein `HF_TOKEN` wird für zugangsbeschränkte Repositor
 Wenn nicht alle gerouteten Experten in den Speicher passen, werden sie gemäß dem Platzierungsplan per Direktzugriff
 gelesen; `--expert-ram <GiB>` legt die Größe dieser Arena für `--run` fest (0: Gewichtsdateien bleiben in den Speicher
 eingeblendet).
+
+`--vram <GiB>` begrenzt den Gerätespeicher, den `--run` für die Gewichte nutzt; was nicht hineinpasst, bleibt auf der CPU.
 
 `--int8-experts` berechnet die gerouteten Experten mit ganzzahligen W4A8-Produkten (int8-Aktivierungen): auf dem Prozessor
 schneller, aber nicht die Arithmetik des Trainings, die Ausgaben weichen also ab. Eine Grafikkarte, deren Treiber gepackte ganzzahlige

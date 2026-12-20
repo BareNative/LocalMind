@@ -179,6 +179,11 @@ tokens. La référence est `MistralForCausalLM` (`MinistralForCausalLM` pour la 
 `tools/gen_dense_reference.py` écrit de petits checkpoints aléatoires dans les deux dispositions, avec leurs logits
 (`tests/data/dense`), que les tests comparent à ceux du moteur.
 
+Avec un GPU, la tête de sortie puis autant de couches entières que le budget de VRAM en contient y sont copiées : leurs
+produits matriciels y sont calculés, le reste (normes, RoPE, attention et son cache) reste sur le CPU. Les produits du
+périphérique n'additionnent pas dans le même ordre que les noyaux du CPU : les logits sont proches, pas identiques au bit
+près, et les tests exigent le même texte glouton.
+
 ## Feuille de route
 
 1. **Experts** : profil d'usage persistant pour préremplir le cache, lecture directe du SSD pour les machines dont la

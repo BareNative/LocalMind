@@ -11,7 +11,8 @@
 // attention state), then the routed experts fill what is left, hottest first: VRAM, then RAM, then SSD. An expert
 // missing from the VRAM is either computed in place by the CPU or uploaded over PCIe, whichever the measured
 // throughputs make cheaper; an expert missing from the RAM is first read from the SSD with direct I/O.
-// Dense models (older Mistral): the unit is the layer; layers go to the VRAM in order, the rest runs on the CPU.
+// Dense models (older Mistral): the unit is the layer; the head then the layers go to the VRAM in order, the rest runs on
+// the CPU, which also holds the attention cache and attends on it (EngineDense.cpp).
 //
 // The decode speed is an estimate from throughputs (bytes of weights read per token on each tier); it is meant to
 // rank configurations and to warn, and is replaced by measurements once a model runs.
@@ -157,18 +158,23 @@ Plan place(const model::ModelInfo& model, const Machine& machine, const Request&
     if (machine.hasGpu && !machine.unified) vram = machine.vramBytes > machine.vramBytes / 25 + 512 * MiB ? machine.vramBytes - machine.vramBytes / 25 - 512 * MiB : 0;
     // Unified memory: one pool. The GPU-visible part is taken out of the same budget as the RAM.
     if (machine.unified) vram = ram;
-    plan.vramBudget = vram;
+    std::uint64_t vramLeft = request.vramLimitBytes > 0 ? request.vramLimitBytes : UINT64_MAX;   // what the caller lets the device have
+    vram                   = std::min(vram, vramLeft);
+    plan.vramBudget        = vram;
     plan.ramBudget  = ram;
     const auto take = [&](std::uint64_t& budget, std::uint64_t bytes) {
+        const bool onDevice = &budget == &vram;
+        if (onDevice && bytes > vramLeft) return false;
         if (machine.unified) {   // both tiers draw on the pool
             if (bytes > ram) return false;
             ram -= bytes;
-            vram = ram;
-            (void)budget;
-            return true;
         }
-        if (bytes > budget) return false;
-        budget -= bytes;
+        else {
+            if (bytes > budget) return false;
+            budget -= bytes;
+        }
+        if (onDevice) vramLeft -= bytes;
+        if (machine.unified) vram = std::min(ram, vramLeft);
         return true;
     };
 
@@ -279,12 +285,32 @@ Plan place(const model::ModelInfo& model, const Machine& machine, const Request&
     else if (!w.layerBytes.empty()) {
         std::uint64_t gpuBytes = 0, cpuBytes = 0, ssdBytes = 0;
         unsigned      gpuLayers = 0, cpuLayers = 0;
-        const std::uint64_t state = request.contextTokens * a.layers * 2048 / 8 + 64 * MiB;   // rough KV share, grows with the context
-        const bool          gpu   = machine.hasGpu && take(vram, w.headBytes + state);
-        if (gpu) add("Tête de sortie + cache KV", Tier::vram, w.headBytes + state);
-        else if (take(ram, w.headBytes + state)) add("Tête de sortie + cache KV", Tier::ram, w.headBytes + state);
+        // Keys and values for every head of the key side, in each layer and position: BF16, or FP32 with full precision.
+        const Json&         p       = model.parameters;
+        const auto          number  = [&](const char* mistral, const char* hugging, std::int64_t fallback) { return p.contains(mistral) ? p[mistral].asInt(fallback) : p[hugging].asInt(fallback); };
+        const std::int64_t  heads   = number("n_heads", "num_attention_heads", 32);
+        const std::int64_t  kvHeads = number("n_kv_heads", "num_key_value_heads", heads);
+        const std::int64_t  headDim = number("head_dim", "head_dim", heads > 0 ? a.dim / heads : 0);
+        const std::uint64_t cache   = request.contextTokens * a.layers * static_cast<std::uint64_t>(std::max<std::int64_t>(0, kvHeads * headDim)) * 2 * (request.trainedQuantization ? 2 : 4);
+        const bool          gpu     = machine.hasGpu && take(vram, w.headBytes);
+        bool                headPaged = false;
+        if (gpu) add("Tête de sortie", Tier::vram, w.headBytes);
+        else if (take(ram, w.headBytes)) add("Tête de sortie", Tier::ram, w.headBytes);
+        else {
+            add("Tête de sortie", Tier::ssd, w.headBytes, "chaque token la relit");
+            headPaged = true;
+            plan.fits = false;
+            plan.notes.push_back("La tête de sortie ne tient ni en VRAM ni en RAM.");
+        }
+        if (take(ram, cache)) add("Cache d'attention (" + std::to_string(request.contextTokens) + " tokens)", Tier::ram, cache, "clés et valeurs, lues par le CPU");
+        else {
+            plan.fits = false;
+            plan.notes.push_back("Le cache d'attention de ce contexte ne tient pas en mémoire.");
+        }
+        bool layersFit = machine.hasGpu;   // the layers go to the VRAM in order, with or without the head, as the engine does
         for (const auto bytes : w.layerBytes) {
-            if (gpu && take(vram, bytes)) gpuBytes += bytes, ++gpuLayers;
+            layersFit = layersFit && take(vram, bytes);
+            if (layersFit) gpuBytes += bytes, ++gpuLayers;
             else if (take(ram, bytes)) cpuBytes += bytes, ++cpuLayers;
             else ssdBytes += bytes;
         }
@@ -293,8 +319,8 @@ Plan place(const model::ModelInfo& model, const Machine& machine, const Request&
         add("Couches paginées depuis le SSD", Tier::ssd, ssdBytes, "chaque token relit ces couches");
         if (take(ram, w.embeddingBytes)) add("Table d'embeddings", Tier::ram, w.embeddingBytes);
         plan.bytesPerTokenVram = static_cast<double>(gpuBytes + (gpu ? w.headBytes : 0));
-        plan.bytesPerTokenRam  = static_cast<double>(cpuBytes + (gpu ? 0 : w.headBytes));
-        plan.bytesPerTokenSsd  = static_cast<double>(ssdBytes);
+        plan.bytesPerTokenRam  = static_cast<double>(cpuBytes + (gpu || headPaged ? 0 : w.headBytes));
+        plan.bytesPerTokenSsd  = static_cast<double>(ssdBytes + (headPaged ? w.headBytes : 0));
         if (plan.bytesPerTokenVram > 0) seconds += plan.bytesPerTokenVram / gpuRate;
         seconds += plan.bytesPerTokenRam / ramRate + plan.bytesPerTokenSsd / ssdRate;
         if (ssdBytes > 0) plan.notes.push_back("Un modèle dense relit toutes ses couches à chaque token : celles laissées sur le SSD dominent le temps.");
