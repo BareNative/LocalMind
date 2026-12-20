@@ -189,7 +189,7 @@ namespace {
 
         std::vector<std::int32_t>       fed;
         std::size_t                     chunkStart = 0, chunkSize = 0;   // of the last forwardMany()
-        std::size_t                     promptChunk = 32;
+        std::size_t                     promptChunk = settings::defaultPromptChunk;
         std::vector<std::vector<float>> logits;
         Stats                           counters;
         std::vector<std::vector<std::uint32_t>> noExperts;
@@ -240,7 +240,8 @@ namespace {
         const Json& p = info.parameters;
         for (const char* key : {"quantization", "quantization_config", "yarn", "llama_4_scaling", "moe"})
             if (p.contains(key) && !p[key].isNull()) throw std::runtime_error(std::string("this engine does not read models with `") + key + "`");
-        if (options.threads > 0) kernels::setThreads(options.threads);
+        kernels::setThreads(options.threads);
+        promptChunk = options.promptChunk;
         fullCache = !options.trainedQuantization;
         tensors = info.tensors;
         for (const auto& t : tensors) byName.emplace(t.name, &t);

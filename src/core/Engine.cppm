@@ -22,6 +22,7 @@ module;
 export module lm.engine;
 import lm.json;
 import lm.model;
+import lm.settings;
 import lm.tokenizer;
 
 export namespace lm::engine {
@@ -63,6 +64,8 @@ struct LoadOptions {
     /// Positions the attention cache of a sparse layer keeps on the device with devicePrograms; a longer conversation is
     /// attended on the host.
     std::size_t deviceCachePositions = 32768;
+    /// Tokens of a prompt processed together (Engine::setPromptChunk).
+    std::size_t promptChunk = settings::defaultPromptChunk;
 };
 
 struct SamplingOptions {
@@ -77,10 +80,17 @@ struct SamplingOptions {
     Json          tools;                  // the functions the model may call, in the form Tokenizer::encodeChat takes; null: none
     /// With a drafter: how many tokens it proposes before each pass of the trunk (at most its depth; 0: none). The generation
     /// is distributed as without it, and with temperature 0 is the same, only faster or slower.
-    std::uint32_t draftTokens = 3;
+    std::uint32_t draftTokens = settings::defaultDraftTokens;
     /// For tests, with temperature 0: may replace what the drafter proposed before the trunk judges it.
     std::function<void(std::vector<std::int32_t>&)> reviseDraft;
 };
+
+/// Puts the chosen settings (lm.settings) into the options of a load and of a generation. What was not chosen is left as it
+/// is. The device "cpu" or an adapter replaces `gpu`, which the caller has set to the one the planner chose.
+void apply(const settings::Values& values, LoadOptions& options);
+void apply(const settings::Values& values, SamplingOptions& options);
+/// The values the engine of these options runs with, {id: value}, for those that are decided at load.
+Json inUse(const LoadOptions& options);
 
 /// Time and traffic of the last generation: what the interface shows while tokens stream.
 struct Stats {
@@ -191,6 +201,8 @@ public:
     virtual std::uint64_t    contextWindow() const { return 0; }
     /// How many tokens of a prompt are processed together (0 or 1: one by one, as while generating). The result is the same.
     virtual void             setPromptChunk(std::size_t) {}
+    /// Threads of the CPU kernels, for the whole process (0: the physical cores). What is computed does not change.
+    virtual void             setThreads(unsigned count);
     /// Fills the expert caches from the profile given at load, at most `experts` of them per call: the device memory with
     /// the most used, the system memory with those that follow. To call while nothing is generated, as long as it returns
     /// true. What is computed does not change, only where the weights are read from.

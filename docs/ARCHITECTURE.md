@@ -6,6 +6,7 @@
 src/core/            le cœur, en modules C++23 (aucun en-tête propre ; les en-têtes tiers restent dans les fragments globaux)
   Json.cppm            lm.json       valeur, analyseur et écriture JSON
   Util.cppm            lm.util       fichiers, processus, chemins
+  Settings.cppm        lm.settings   chaque réglage de vitesse et de mémoire, déclaré une fois (ADR 0028)
   Image.cppm           lm.image      images PNG et JPEG décodées comme PIL (ADR 0022)
     ImagePng.cpp, ImageJpeg.cpp        les décodeurs, sans dépendance
     ImagePrepare.cpp                   grille de tokens, redimensionnement et normalisation de mistral-common

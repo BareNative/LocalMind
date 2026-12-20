@@ -55,6 +55,17 @@ bool isLocalAddress(const std::string& address) {
     return address == "127.0.0.1" || address == "localhost" || address == "::1";
 }
 
+/// The settings of speed and memory, from the list that declares them.
+void usageOfSettings() {
+    std::puts("\nSettings of speed and memory, for --run (what is not given is left to LocalMind):");
+    for (const auto& flag : lm::api::settingFlags()) {
+        const std::string name = flag.value.empty() ? flag.name + " <value>" : flag.name;
+        std::string       help = flag.help;
+        for (std::size_t at = 0; (at = help.find('\n', at)) != std::string::npos; at += 33) help.replace(at, 1, "\n" + std::string(32, ' '));
+        std::printf("  %-29s %s\n", name.c_str(), help.c_str());
+    }
+}
+
 void usage() {
     std::puts("LocalMind " LOCALMIND_VERSION_TEXT " - local inference on everyday hardware\n"
               "\n"
@@ -74,19 +85,14 @@ void usage() {
               "  --run <owner/name> --prompt <text>   answer one prompt in the terminal with a local model\n"
               "      [--system <text>] [--effort low|high|max] [--max-tokens n] [--temperature t] [--seed n]\n"
               "      [--image <file>]                  a PNG or JPEG image shown with the prompt (repeatable)\n"
-              "      [--threads n] [--full-precision] [--cpu | --gpu <vulkan index>]\n"
-              "      [--mtp auto|on|off]        multi-token prediction (default: as the placement plan says)\n"
-              "      [--no-prefetch]            start the routed experts after the mixer of their block, not beside it\n"
-              "      [--int8-experts]           integer W4A8 products for the routed experts (the outputs differ; default:\n"
-              "                                 the float reference)\n"
-              "      [--vram <GiB>]             device memory given to the weights (default: what is free)\n"
-              "      [--expert-ram <GiB>]       read the routed experts with direct I/O into this much memory (0: map the\n"
-              "                                 files; default: as the placement plan says)\n"
+              "      [--cpu | --gpu <vulkan index>] [the settings below]\n"
               "\n"
               "  --probe                        print the hardware inventory as JSON and exit\n"
               "  --bench                        run the throughput probes (memory, PCIe, SSD), print them and exit\n"
               "  --local                        print the local models and their placement and exit\n"
-              "  --inspect <owner/name>         print the content and the placement of a hub repository and exit");
+              "  --inspect <owner/name>         print the content and the placement of a hub repository and exit\n"
+              "  --settings                     print the settings of speed and memory as JSON and exit");
+    usageOfSettings();
 }
 
 }   // namespace
@@ -105,6 +111,7 @@ int main(int argc, char** argv) {
     std::string                         port, address, origin, ui, oneShot, oneShotArguments = "{}";
     lm::api::Options                    options;
     lm::api::RunOptions                 run;
+    const auto                          flags = lm::api::settingFlags();
     for (std::size_t i = 0; i < arguments.size(); ++i) {
         const auto& a    = arguments[i];
         const auto  next = [&]() -> std::string {
@@ -134,25 +141,25 @@ int main(int argc, char** argv) {
         else if (a == "--max-tokens") run.maxTokens = static_cast<unsigned>(std::stoul(next()));
         else if (a == "--temperature") run.temperature = std::stof(next());
         else if (a == "--seed") run.seed = std::stoull(next());
-        else if (a == "--threads") run.threads = static_cast<unsigned>(std::stoul(next()));
-        else if (a == "--full-precision") run.trainedQuantization = false;
-        else if (a == "--cpu") run.gpu = -1;
-        else if (a == "--gpu") run.gpu = std::stoi(next());
-        else if (a == "--no-prefetch") run.prefetch = false;
-        else if (a == "--int8-experts") run.integerExperts = true;
-        else if (a == "--vram") run.vramGiB = std::max(0.0, std::stod(next()));
-        else if (a == "--expert-ram") run.expertArenaGiB = std::max(0.0, std::stod(next()));
-        else if (a == "--mtp") {
-            const auto value = next();
-            if (value != "auto" && value != "on" && value != "off") {
-                std::fprintf(stderr, "localmind: --mtp takes auto, on or off\n");
+        else if (a == "--settings") oneShot = "settings";
+        else if (a == "--cpu") run.settings.push_back("device=cpu");
+        else if (a == "--gpu") {
+            run.settings.push_back("device=" + next());
+            if (const auto problem = lm::api::checkSetting(run.settings.back()); !problem.empty()) {
+                std::fprintf(stderr, "localmind: --gpu: %s\n", problem.c_str());
                 return 2;
             }
-            run.drafter = value == "on" ? 1 : value == "off" ? 0 : -1;
         }
         else if (a == "--inspect") {
             oneShot          = "inspect";
             oneShotArguments = "{\"repository\":\"" + next() + "\"}";
+        }
+        else if (const auto flag = std::ranges::find(flags, a, &lm::api::SettingFlag::name); flag != flags.end()) {
+            run.settings.push_back(flag->id + "=" + (flag->value.empty() ? next() : flag->value));
+            if (const auto problem = lm::api::checkSetting(run.settings.back()); !problem.empty()) {
+                std::fprintf(stderr, "localmind: %.*s: %s\n", static_cast<int>(a.size()), a.data(), problem.c_str());
+                return 2;
+            }
         }
         else {
             usage();

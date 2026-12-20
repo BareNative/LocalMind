@@ -509,7 +509,7 @@ namespace {
             std::vector<std::vector<float>> hidden;
         };
         Journal                                 journal;
-        std::size_t                             promptChunk = 32;   // tokens of the prompt processed together; 0 or 1: one by one
+        std::size_t                             promptChunk = settings::defaultPromptChunk;   // tokens of the prompt processed together; 0 or 1: one by one
         /// The state after a prefix every conversation of a client starts with (the system prompt, the tools, the settings), kept
         /// to come back to when another conversation, or this one again, starts with it.
         struct Snapshot {
@@ -827,7 +827,8 @@ namespace {
         packedTrunk    = options.packedTrunk;
         devicePrograms = options.devicePrograms;
         deviceCachePositions = options.deviceCachePositions;
-        if (options.threads > 0) kernels::setThreads(options.threads);
+        kernels::setThreads(options.threads);
+        promptChunk = options.promptChunk;
         tensors = info.tensors;
         for (const auto& t : tensors) byName.emplace(t.name, &t);
         for (std::size_t i = 0; i < info.shards.size(); ++i) {

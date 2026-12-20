@@ -163,6 +163,10 @@ When the routed experts do not all fit in memory, they are read with direct I/O,
 
 `--vram <GiB>` limits the device memory `--run` gives to the weights; what does not fit stays on the CPU.
 
+`localmind --help` lists every setting of speed and memory `--run` accepts (threads, context, prompt chunk, draft length…), and
+`--settings` prints them as JSON: they are declared in one place ([ADR 0028](docs/adr/0028-reglages-declares-et-choix-automatique.md)).
+What is not given is left to LocalMind.
+
 `--int8-experts` computes the routed experts with integer W4A8 products (int8 activations), faster on the processor but not
 the arithmetic the model was trained with: the outputs differ. An adapter whose driver has packed integer
 dot products computes them the same way; with any other, the experts stay in floats. The float products stay the default

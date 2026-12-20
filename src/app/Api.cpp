@@ -36,6 +36,7 @@ import lm.model;
 import lm.openai;
 import lm.plan;
 import lm.profile;
+import lm.settings;
 import lm.tokenizer;
 import lm.tools;
 import lm.trace;
@@ -75,6 +76,8 @@ namespace {
         std::uint64_t                   engineEpoch = 0;   // which engine is loaded, guarded by engineMutex
         engine::Stats                   liveStats;           // guarded by `mutex`
         Json                            engineDescription;   // guarded by `mutex`
+        settings::Values                engineValues;        // the settings chosen for the loaded engine, guarded by `mutex`
+        Json                            engineSettings;      // those it runs with, guarded by `mutex`
         double                          liveTokensPerSecond = 0;
 
         std::string                       apiToken;       // set once at start
@@ -213,6 +216,35 @@ namespace {
         return gib > 0 ? static_cast<std::uint64_t>(std::min(gib, 1.0e6) * static_cast<double>(std::uint64_t{1} << 30)) : 0;
     }
 
+    /// What a model is loaded with: the choices, then what the planner says of the machine for the rest. `gpu` is the adapter
+    /// used when no setting names one.
+    engine::LoadOptions loadOptions(Services& s, const model::ModelInfo& info, const settings::Values& values, plan::Request request, int gpu) {
+        engine::LoadOptions options;
+        options.gpu = gpu;
+        engine::apply(values, options);
+        plan::apply(values, request);
+        const auto placement = planFor(s, info, request, options.gpu);
+        if (const auto v = values.get("mtp"); !v.isString() || v.str() == "auto") options.drafter = placement.drafter;
+        if (const auto saved = profile::load(profilePath(info.repository))) options.expertProfile = saved->weight;
+        if (!values.has("expertRamGiB")) options.expertArenaBytes = arenaOf(placement, info);
+        options.vramLimitBytes = deviceLimit(s, info, placement, options.gpu, options.expertArenaBytes);
+        return options;
+    }
+
+    /// The settings a `load` asks for: the arguments that predate the list, then its `settings`, which win.
+    settings::Values valuesFrom(const Json& arguments) {
+        settings::Values values;
+        if (arguments["gpu"].isNumber()) values.set("device", arguments["gpu"].asInt() < 0 ? Json("cpu") : arguments["gpu"]);
+        if (arguments["contextTokens"].isNumber()) values.set("contextTokens", std::clamp<std::int64_t>(arguments["contextTokens"].asInt(), 1024, 1048576));
+        if (arguments["drafter"].isBool()) values.set("mtp", arguments["drafter"].asBool() ? "on" : "off");
+        if (arguments["trainedQuantization"].isBool()) values.set("fp8Emulation", arguments["trainedQuantization"]);
+        if (arguments["integerExperts"].isBool()) values.set("integerExperts", arguments["integerExperts"]);
+        if (arguments["prefetch"].isBool()) values.set("prefetch", arguments["prefetch"]);
+        if (arguments["expertArenaGiB"].isNumber()) values.set("expertRamGiB", std::clamp(arguments["expertArenaGiB"].asNumber(), 0.0, 1.0e6));
+        values.merge(arguments["settings"]);
+        return values;
+    }
+
     Json describeModel(Services& s, const model::ModelInfo& info, const plan::Request& request, bool withPresets) {
         const auto machine  = s.machine();
         const auto measured = profiled(info, request);
@@ -283,6 +315,29 @@ namespace {
         return s.engineRepository;
     }
 
+    /// Every setting, with why it cannot act on this machine with this model, and what the loaded engine runs with.
+    Json settingsJson(Services& s, const Json& arguments) {
+        settings::Context context;
+        for (const auto& g : s.inventory.gpus) context.gpu = context.gpu || g.vulkanIndex >= 0;
+        std::string repository = arguments["repository"].asString();
+        if (repository.empty()) repository = repositoryName(s);
+        model::ModelInfo info;
+        if (!repository.empty() && s.hub->findLocal(repository, info)) {
+            context.experts = info.architecture.moeLayers > 0;
+            context.drafter = info.architecture.drafter;
+        }
+        Json             list = Json::array();
+        settings::Values chosen;
+        Json             inUse;
+        {
+            const std::scoped_lock lock(s.mutex);
+            chosen = s.engineValues;
+            inUse  = s.engineSettings;
+        }
+        for (const auto& setting : settings::all()) list.push(settings::toJson(setting).set("unavailable", settings::unavailable(setting, context, chosen)));
+        return Json::object().set("repository", repository).set("settings", std::move(list)).set("chosen", chosen.toJson()).set("inUse", inUse);
+    }
+
     /// Keeps the request in the history: a request that has a name (the panels follow it by that name) and has reached the model.
     void remember(Services& s, const trace::Recorder& recorder, const engine::Stats& stats) {
         if (recorder.requestId().empty() || (recorder.generatedTokens() == 0 && stats.stopReason.empty())) return;
@@ -329,6 +384,10 @@ namespace {
             s.liveTokensPerSecond = 0;
         }
         s.stopGeneration = false;
+        {
+            const std::scoped_lock lock(s.mutex);
+            engine::apply(s.engineValues, sampling);
+        }
         // The phases and figures of the request go to the panels of the interface, whoever asked (the interface or a client of the API).
         std::function<void(const std::string&)> events;
         {
@@ -455,6 +514,7 @@ namespace {
                 throw;
             }
         }
+        if (method == "settings") return settingsJson(s, arguments);
         if (method == "search") return s.hub->search(arguments["query"].asString(), arguments["author"].asString("mistralai"));
         if (method == "local") {
             Json out = Json::array();
@@ -495,20 +555,14 @@ namespace {
             {   // nothing is loaded while the next model comes, so that nothing is saved twice if it fails
                 const std::scoped_lock lock(s.mutex);
                 s.engineRepository.clear();
+                s.engineValues   = {};
+                s.engineSettings = {};
                 s.promptTokenizer.reset();
                 s.promptWindow = 0;
             }
             s.engine.reset();
-            engine::LoadOptions options;
-            options.trainedQuantization = arguments["trainedQuantization"].asBool(true);
-            options.gpu                 = arguments["gpu"].isNumber() ? static_cast<int>(arguments["gpu"].asInt()) : s.defaultGpu();
-            const auto placement        = planFor(s, info, requestFrom(arguments), options.gpu);
-            options.drafter             = arguments["drafter"].isNull() ? placement.drafter : arguments["drafter"].asBool(false);
-            if (const auto saved = profile::load(profilePath(repository))) options.expertProfile = saved->weight;
-            options.prefetch            = arguments["prefetch"].asBool(true);
-            options.integerExperts      = arguments["integerExperts"].asBool(false);
-            options.expertArenaBytes    = arguments["expertArenaGiB"].isNumber() ? arenaOfGiB(arguments["expertArenaGiB"].asNumber()) : arenaOf(placement, info);
-            options.vramLimitBytes      = deviceLimit(s, info, placement, options.gpu, options.expertArenaBytes);
+            const auto values  = valuesFrom(arguments);
+            const auto options = loadOptions(s, info, values, requestFrom(arguments), s.defaultGpu());
             try {
                 s.engine = engine::load(info, options, [&](double fraction, const std::string& stage) {
                     const std::scoped_lock lock(s.mutex);
@@ -526,6 +580,8 @@ namespace {
             s.engineFraction   = -1;
             s.engineRepository = repository;
             s.engineDescription = s.engine->description().set("images", s.engine->acceptsImages());
+            s.engineValues      = values;
+            s.engineSettings    = engine::inUse(options);
             s.promptTokenizer   = std::make_shared<const Tokenizer>(s.engine->tokenizer());
             s.promptWindow      = s.engine->contextWindow();
             // The model is usable at once; its expert caches fill behind it.
@@ -542,6 +598,8 @@ namespace {
             s.engine.reset();
             const std::scoped_lock lock(s.mutex);
             s.engineRepository.clear();
+            s.engineValues   = {};
+            s.engineSettings = {};
             s.promptTokenizer.reset();
             s.promptWindow = 0;
             return Json::object().set("unloaded", true);
@@ -683,21 +741,9 @@ std::string run(const RunOptions& options, const std::function<void(const std::s
     try {
         model::ModelInfo info;
         if (!services->hub->findLocal(options.repository, info)) throw std::runtime_error(options.repository + " is not on this machine");
-        engine::LoadOptions load;
-        load.trainedQuantization = options.trainedQuantization;
-        load.threads             = options.threads;
-        load.gpu                 = options.gpu == -2 ? services->defaultGpu() : options.gpu;
-        load.vramBudgetBytes     = static_cast<std::uint64_t>(options.vramGiB * static_cast<double>(1U << 30));
-        plan::Request wanted;
-        wanted.trainedQuantization = load.trainedQuantization;
-        wanted.vramLimitBytes      = load.vramBudgetBytes;
-        const auto placement       = planFor(*services, info, wanted, load.gpu);
-        if (const auto saved = profile::load(profilePath(info.repository))) load.expertProfile = saved->weight;
-        load.drafter             = options.drafter < 0 ? placement.drafter : options.drafter > 0;
-        load.prefetch            = options.prefetch;
-        load.integerExperts      = options.integerExperts;
-        load.expertArenaBytes    = options.expertArenaGiB < 0 ? arenaOf(placement, info) : arenaOfGiB(options.expertArenaGiB);
-        load.vramLimitBytes      = deviceLimit(*services, info, placement, load.gpu, load.expertArenaBytes);
+        settings::Values values;
+        for (const auto& assignment : options.settings) values.parse(assignment);
+        const auto load  = loadOptions(*services, info, values, {}, services->defaultGpu());
         const auto model = engine::load(info, load, progress);
         // One prompt is all this run has: the caches are filled before it rather than beside it.
         if (progress) progress(1.0, "filling the expert caches from the profile");
@@ -718,6 +764,7 @@ std::string run(const RunOptions& options, const std::function<void(const std::s
         sampling.temperature     = options.temperature;
         sampling.seed            = options.seed;
         sampling.reasoningEffort = options.reasoningEffort;
+        engine::apply(values, sampling);
         const auto stats = model->generate(messages, sampling, [&](const engine::TokenEvent& event) {
             if (out) out(event.text, event.reasoning);
             return true;
@@ -920,6 +967,24 @@ void handleHttp(const HttpRequest& request, const std::function<void(int, const 
     }
     catch (const std::exception& e) {
         sendJson(begin, write, 500, openai::errorBody(e.what(), "server_error"));
+    }
+}
+
+std::vector<SettingFlag> settingFlags() {
+    std::vector<SettingFlag> flags;
+    for (const auto& setting : settings::all())
+        flags.push_back({"--" + std::string(setting.flag), std::string(setting.id),
+                         setting.flagValue.isNull() ? std::string{} : setting.flagValue.asBool() ? "on" : "off", std::string(setting.flagHelp)});
+    return flags;
+}
+
+std::string checkSetting(const std::string& assignment) {
+    try {
+        settings::Values().parse(assignment);
+        return {};
+    }
+    catch (const std::invalid_argument& e) {
+        return e.what();
     }
 }
 

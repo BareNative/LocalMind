@@ -161,6 +161,10 @@ Quand les experts routés ne tiennent pas tous en mémoire, ils sont lus par E/S
 
 `--vram <Gio>` limite la mémoire du périphérique que `--run` donne aux poids ; ce qui n'y tient pas reste sur le CPU.
 
+`localmind --help` liste tous les réglages de vitesse et de mémoire que `--run` accepte (fils, contexte, lots du prompt, longueur
+du brouillon…), et `--settings` les écrit en JSON : ils sont déclarés à un seul endroit ([ADR 0028](adr/0028-reglages-declares-et-choix-automatique.md)).
+Ce qui n'est pas donné est laissé à LocalMind.
+
 `--int8-experts` calcule les experts routés avec des produits entiers W4A8 (activations int8), plus rapides sur le
 processeur mais qui ne sont pas l'arithmétique de l'entraînement : les sorties diffèrent. Une carte dont le pilote a les produits
 scalaires entiers condensés les calcule de même ; avec toute autre, les experts restent en flottants. Les produits
