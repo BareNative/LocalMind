@@ -38,6 +38,7 @@ target_sources(localmind_core
         src/core/Util.cppm
         src/core/DirectIo.cppm
         src/core/ExpertStore.cppm
+        src/core/Gguf.cppm
         src/core/Hardware.cppm
         src/core/Hub.cppm
         src/core/Image.cppm
@@ -155,6 +156,7 @@ if(LOCALMIND_BUILD_TESTS)
         tests/ToolTests.cpp
         tests/EngineTests.cpp
         tests/DenseTests.cpp
+        tests/GgufTests.cpp
         tests/GpuStepTests.cpp
         tests/GpuEngineTests.cpp
         tests/ExpertStoreTests.cpp
