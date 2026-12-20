@@ -144,8 +144,8 @@ std::vector<Machine> presets() {
              "mesuré sur une machine de 16 Go de RAM (12,5 Gio disponibles) ; NVMe PCIe 3.0"),
         make("Linux · Ryzen 9 3900X + Radeon AI PRO R9700 32 Go", "Radeon AI PRO R9700", false, 30.5, 80.0, 12, 32, 23, 6.6, 150, 6,
              "96 Gio de DDR4 ; débits du GPU et du SSD mesurés, ceux de la mémoire, du lien PCIe et du calcul des experts supposés"),
-        make("macOS · Apple M2, 16 Go unifiés", "Apple M2", true, 11.0, 11.0, 8, 75, 44, 3.4, 8, 3.4,
-             "environ 11 Gio utilisables sur 16 ; SSD interne ; débits du GPU et du calcul des experts tirés d'une génération mesurée"),
+        make("macOS · Apple M2, 16 Go unifiés", "Apple M2", true, 11.0, 11.0, 8, 75, 44, 3.4, 8, 5.7,
+             "environ 11 Gio utilisables sur 16 ; SSD interne ; débit du GPU tiré d'une génération mesurée"),
         make("AMD Strix Halo, 128 Go unifiés", "Radeon 8060S", true, 110.0, 110.0, 16, 110, 0, 5, 110, 8,
              "machine non mesurée : tout est supposé (LPDDR5X-8000 quatre canaux, GTT porté à environ 112 Gio)"),
     };
