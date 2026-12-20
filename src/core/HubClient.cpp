@@ -501,6 +501,12 @@ void Hub::startDownload(const std::string& repository) {
     for (const auto& source : files)
         if (source.file.name.ends_with(".gguf")) key = model::splitRepository(repository).repository + ":" + model::quantisationOf(source.file.name);
     const std::scoped_lock lock(state->mutex);
+    // A job of the same model under another spelling is the same job (and the same directory, on a file system that ignores the case).
+    for (const auto& [name, job] : state->jobs)
+        if (sameModel(name, key)) {
+            key = name;
+            break;
+        }
     auto& slot = state->jobs[key];
     if (slot) {
         if (slot->status.state == "running" || slot->status.state == "queued") return;

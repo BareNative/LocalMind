@@ -100,6 +100,8 @@ $("bench").addEventListener("click", async () => {
 
 // --- Models --------------------------------------------------------------------------------------------------------
 
+// The names of repositories and of quantisations do not depend on the case (":q4_k_m" and ":Q4_K_M" are one model).
+const sameModel = (a, b) => String(a).toLowerCase() === String(b).toLowerCase();
 const verdicts = { fluent: "fluide", usable: "utilisable", slow: "lent", impractical: "impraticable" };
 let selected = null, downloads = [], settings = { contextTokens: 32768, drafter: true, vision: false };
 
@@ -172,7 +174,7 @@ async function select(id) {
            ["Vision", w.visionBytes, classColors.vision], ["Autres", w.trunkBytes, classColors.trunk]];
     const total = parts.reduce((sum, p) => sum + p[1], 0) || 1;
     const contextSteps = [8192, 16384, 32768, 65536, 131072, 262144, 524288, 1048576].filter(n => n <= Math.max(8192, a.contextLength || 32768));
-    const download = downloads.find(d => d.repository === id);
+    const download = downloads.find(d => sameModel(d.repository, id));
 
     detail.replaceChildren(
         h("h2", {}, id),
@@ -245,7 +247,7 @@ let lastDownloadStates = "";
 function renderDownloads(list) {
     downloads = list;
     const row = $("download-row");
-    const current = list.find(d => d.repository === selected);
+    const current = list.find(d => sameModel(d.repository, selected));
     if (row && current && (current.state === "running" || current.state === "queued")) row.replaceChildren(...downloadControls(selected, { info: { downloadBytes: current.bytesTotal } }, current));
     const states = list.map(d => `${d.repository}:${d.state}`).join(",");
     if (states !== lastDownloadStates) {   // a download started, ended or failed: the lists and the detail changed
