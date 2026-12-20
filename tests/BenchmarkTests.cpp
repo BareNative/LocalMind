@@ -204,6 +204,8 @@ const Scenario keptResults{"Benchmark results are kept, and those that no longer
             std::ofstream(path, std::ios::trunc) << "not json";
             expect(lm::records::load(path).empty() && lm::records::append(path, Json::object()), "a damaged file is not read");
             expect(std::filesystem::exists(std::filesystem::path(path).concat(".unreadable")) && lm::records::load(path).size() == 1, "and is set aside, not overwritten");
+            std::ofstream(path, std::ios::trunc) << "damaged again";
+            expect(lm::records::append(path, Json::object()) && std::filesystem::exists(std::filesystem::path(path).concat(".unreadable.2")), "a second damage keeps the first copy");
             expect(lm::records::timestamp().size() == 20 && lm::records::timestamp().back() == 'Z', "a date in UTC");
             std::filesystem::remove_all(directory);
         });

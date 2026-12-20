@@ -41,16 +41,13 @@ Json context(const hw::Inventory& inventory, const model::ModelInfo& model, cons
                        .set("gpus", std::move(gpus));
     // The directory of a cache download is its revision; where it only carries the repository's name (a download of LocalMind's
     // own) weights replaced by others of the same size still change the date of their files.
-    // Only a mark that changes with the files: the origin of the file clock depends on the library, so it may be negative.
+    // Only a mark that changes with the files: the sum over every shard of the date of its last write (the origin of the file clock
+    // depends on the library, so a single value may be negative), so that replacing any one of them shows.
     std::int64_t modified = 0;
-    bool         first    = true;
     for (const auto& shard : model.shards) {
         std::error_code error;
         const auto      time = std::filesystem::last_write_time(std::filesystem::path(model.directory) / shard, error);
-        if (error) continue;
-        const auto seconds = std::chrono::duration_cast<std::chrono::seconds>(time.time_since_epoch()).count();
-        modified           = first ? seconds : std::max<std::int64_t>(modified, seconds);
-        first              = false;
+        if (!error) modified += std::chrono::duration_cast<std::chrono::seconds>(time.time_since_epoch()).count();
     }
     Json what = Json::object()
                     .set("repository", model.repository)
@@ -124,8 +121,9 @@ bool append(const std::filesystem::path& path, const Json& record, std::size_t k
     auto records = load(path);
     if (records.empty() && std::filesystem::exists(path, error)) {
         // Set aside, never overwritten: without that copy the only trace of the earlier results would go.
-        const auto aside = std::filesystem::path(path).concat(".unreadable");
-        std::filesystem::remove(aside, error);
+        auto aside = std::filesystem::path(path).concat(".unreadable");
+        for (int n = 2; std::filesystem::exists(aside, error) && n < 1000; ++n) aside = std::filesystem::path(path).concat(".unreadable." + std::to_string(n));   // an earlier one stays
+        if (std::filesystem::exists(aside, error)) return false;
         std::filesystem::rename(path, aside, error);
         if (error) return false;
     }
