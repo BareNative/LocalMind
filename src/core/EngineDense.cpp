@@ -5,7 +5,7 @@
 // LocalMind — core
 // Role: Dense Mistral engine (7B, Nemo, Small, Ministral): a decoder with RoPE, grouped-query attention and SwiGLU, read from the Mistral or the Hugging Face layout, in BF16 or from a GGUF file (Q8_0, Q6_K, Q4_K).
 // Thread: single (one generation at a time); the kernels and the attention use the pool of lm.kernels | Alloc: heap (the attention cache grows with the conversation),
-//         weight matrices of the layers that fit in VRAM copied there at load (BF16 ones: the quantised ones stay mapped)
+//         weight matrices of the layers that fit in VRAM copied there at load, as BF16 or as the blocks of the file
 // LLM: The CPU path is the reference (docs/adr/0004); it is compared with transformers on the checkpoints of tests/data/dense. Reading tokens in chunks must give the same bits as one by
 //      one; with some layers on the device the logits are only close (another order of the sums), the greedy text the same
 
@@ -320,9 +320,12 @@ namespace {
             budget -= std::min<std::uint64_t>(budget / 2, std::uint64_t{1} << 30);
         }
         const auto place = [&](DenseMatrix& m) {
-            if (m.storage != Storage::bf16 || m.bytes() > budget || m.columns % 8 != 0) return false;   // the shaders of the quantised formats come with docs/adr/0030
+            if (m.bytes() > budget || m.columns % 8 != 0) return false;
             try {
-                m.onDevice = device->addMatrix(m.halves(), m.rows, m.columns);
+                if (m.storage == Storage::bf16) m.onDevice = device->addMatrix(m.halves(), m.rows, m.columns);
+                else
+                    m.onDevice = device->addMatrixBlocks(m.storage == Storage::q8_0 ? compute::BlockFormat::q8_0 : m.storage == Storage::q6_k ? compute::BlockFormat::q6_k : compute::BlockFormat::q4_k,
+                                                         m.data, m.rows, m.columns);
             }
             catch (const std::exception&) {
                 return false;   // too large for one buffer of the device, or no memory left: it stays on the CPU, others may still fit
