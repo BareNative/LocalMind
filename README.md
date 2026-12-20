@@ -60,7 +60,7 @@ The interface is currently in French.
 
 | Part | Status |
 | --- | --- |
-| Hardware inventory, telemetry, throughput probes (RAM, PCIe, SSD) | works on Linux; Windows and macOS build and pass the tests in CI, but have not been tried on real hardware |
+| Hardware inventory, telemetry, throughput probes (RAM, PCIe, SSD) | works on Linux and Windows (on Windows, no processor temperature); macOS builds and passes the tests in CI, but has not been tried on real hardware |
 | Hugging Face: search, reading a repository without downloading it, resumable downloads | works |
 | VRAM / RAM / SSD placement planner | works; speeds are estimated from the throughput figures |
 | Tekken (v3 to v15) and SentencePiece (v3) tokenisers, with their conversation formats | works; compared token by token with `mistral-common` |

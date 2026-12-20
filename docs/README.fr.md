@@ -58,7 +58,7 @@ la répartition sur trois niveaux de stockage praticable. Il exécute aussi les 
 
 | Partie | État |
 | --- | --- |
-| Inventaire matériel, télémétrie, sondes de débit (RAM, PCIe, SSD) | fonctionne sous Linux ; Windows et macOS sont compilés et testés par la CI, mais pas essayés sur du vrai matériel |
+| Inventaire matériel, télémétrie, sondes de débit (RAM, PCIe, SSD) | fonctionne sous Linux et Windows (sans la température du processeur sous Windows) ; macOS est compilé et testé par la CI, mais pas essayé sur du vrai matériel |
 | Hugging Face : recherche, lecture d'un dépôt sans le télécharger, téléchargements reprenables | fonctionne |
 | Planificateur de placement VRAM / RAM / SSD | fonctionne ; vitesses estimées à partir des débits |
 | Tokenizers Tekken (v3 à v15) et SentencePiece (v3), avec leurs formats de conversation | fonctionne ; comparé jeton à jeton à `mistral-common` |

@@ -60,7 +60,7 @@ La interfaz está por ahora en francés.
 
 | Parte | Estado |
 | --- | --- |
-| Inventario de hardware, telemetría, sondas de caudal (RAM, PCIe, SSD) | funciona en Linux; Windows y macOS se compilan y prueban en la CI, pero no se han probado en hardware real |
+| Inventario de hardware, telemetría, sondas de caudal (RAM, PCIe, SSD) | funciona en Linux y Windows (en Windows, sin la temperatura del procesador); macOS se compila y prueba en la CI, pero no se ha probado en hardware real |
 | Hugging Face: búsqueda, lectura de un repositorio sin descargarlo, descargas reanudables | funciona |
 | Planificador de colocación VRAM / RAM / SSD | funciona; las velocidades se estiman a partir de los caudales |
 | Tokenizadores Tekken (v3 a v15) y SentencePiece (v3), con sus formatos de conversación | funciona; comparado token a token con `mistral-common` |
