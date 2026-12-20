@@ -59,6 +59,9 @@ struct Hooks {
     std::function<bool()>                                          cancelled;
 };
 
+/// The speeds of the first measured run of a configuration: true drops it without the other runs, clearly beaten as it is.
+using Hopeless = std::function<bool(double promptRate, double generationRate)>;
+
 /// The ids each prompt generated, to compare a configuration with the reference.
 using Outputs = std::vector<std::vector<std::int32_t>>;
 
@@ -98,9 +101,35 @@ bool sameLoad(const settings::Values& a, const settings::Values& b) {
     return std::ranges::all_of(settings::all(), [&](const settings::Setting& s) { return !s.reload || a.get(s.id).dump() == b.get(s.id).dump(); });
 }
 
-/// Measures one configuration after the other on engines `load` makes, reusing the engine while only live settings change.
-/// The outputs of the first configuration are the reference the others are compared with. A configuration that fails says
-/// why in its `error` and the others go on. Returns {level, promptSet, tokens, runs, cancelled, configurations: [...]}.
+/// Measures configurations one at a time on engines `load` makes, reusing the engine while only live settings change. The
+/// outputs of the first one are the reference the others are compared with.
+class Session {
+public:
+    /// `expected`: how many configurations the progress is counted against.
+    Session(Level level, Loader load, Hooks hooks = {}, std::size_t expected = 1);
+    /// The figures of one configuration; `error` says why there are none, `dropped` that it was given up after one run.
+    /// A null result: cancelled.
+    Json measure(const settings::Values& values, const Hopeless& hopeless = {});
+    bool cancelled() const { return stopped; }
+    /// {level, promptSet, prompts, tokens, runs, cancelled} and these configurations.
+    Json report(Json configurations) const;
+    const Level& measured() const { return level; }
+
+private:
+    Level             level;
+    Loader            load;
+    Hooks             hooks;
+    Loaded            current;
+    settings::Values  loadedAs;
+    double            loadSeconds = 0;
+    std::uint64_t     loadPeak    = 0;   // of the engine in memory
+    Outputs           reference;
+    bool              stopped = false, first = true;
+    std::size_t       expected, count = 0, done = 0;
+};
+
+/// Measures the configurations one after the other. A configuration that fails says why in its `error` and the others go
+/// on. Returns {level, promptSet, tokens, runs, cancelled, configurations: [...]}.
 Json measure(const std::vector<settings::Values>& configurations, const Level& level, const Loader& load, const Hooks& hooks = {});
 
 }   // namespace lm::bench
@@ -170,90 +199,94 @@ namespace {
 
 }   // namespace
 
-Json measure(const std::vector<settings::Values>& configurations, const Level& level, const Loader& load, const Hooks& hooks) {
-    Json              results = Json::array();
-    Loaded            current;
-    settings::Values  loadedAs;
-    double            loadSeconds = 0;
-    std::uint64_t     loadPeak    = 0;   // of the engine in memory
-    Outputs           reference;
-    bool              cancelled   = false;
-    const std::size_t steps       = std::max<std::size_t>(1, configurations.size() * (level.warmups + level.runs) * level.prompts.size());
-    std::size_t       done        = 0;
-    for (std::size_t c = 0; c < configurations.size() && !cancelled; ++c) {
-        const auto& values = configurations[c];
-        Json        result = Json::object();
-        result.set("settings", values.toJson());
-        const std::string name = "configuration " + std::to_string(c + 1) + "/" + std::to_string(configurations.size());
-        const auto        tell = [&](const std::string& stage) {
-            if (hooks.progress) hooks.progress(static_cast<double>(done) / static_cast<double>(steps), name + ": " + stage);
-        };
-        try {
-            if (hooks.cancelled && hooks.cancelled()) {
-                cancelled = true;
-                break;
-            }
-            const bool reused = current.engine && sameLoad(loadedAs, values);
-            if (!reused) {
-                tell("loading the model");
-                current.engine.reset();   // the memory of the last one is given back before the next is taken
-                Watch        loading;
-                const double start = util::seconds();
-                current            = load(values);
-                loadSeconds        = util::seconds() - start;
-                loadPeak           = loading.stop();
-                loadedAs           = values;
-            }
-            auto& engine = *current.engine;
-            // The settings that act without a load: threads, prompt chunk, draft length.
-            engine.setThreads(static_cast<unsigned>(values.get("threads").asInt(0)));
-            engine.setPromptChunk(static_cast<std::size_t>(values.get("promptChunk").asInt(static_cast<std::int64_t>(settings::defaultPromptChunk))));
-            engine::SamplingOptions sampling;
-            sampling.temperature = 0;   // greedy: the same ids from the same computation
-            sampling.maxTokens   = level.tokens;
-            sampling.cancelled   = hooks.cancelled;
-            engine::apply(values, sampling);
+Session::Session(Level level, Loader load, Hooks hooks, std::size_t expected)
+    : level(std::move(level)), load(std::move(load)), hooks(std::move(hooks)), expected(std::max<std::size_t>(1, expected)) {}
 
-            Watch               watch;
-            std::vector<double> promptRates, generationRates;
-            Run                 total;
-            Outputs             first;
-            bool                stable = true;
-            for (unsigned r = 0; r < level.warmups + level.runs && !cancelled; ++r) {
-                const bool warm = r < level.warmups;
-                Run        run;
-                const auto stage = warm ? "warm-up" : "run " + std::to_string(r - level.warmups + 1) + "/" + std::to_string(level.runs);
-                tell(stage);
-                if (!readPrompts(engine, level, sampling, hooks.cancelled, [&] { ++done, tell(stage); }, run)) {
-                    cancelled = true;
-                    break;
-                }
-                if (warm) continue;
-                if (run.promptSeconds > 0) promptRates.push_back(run.promptTokens / run.promptSeconds);
-                if (run.generationSeconds > 0) generationRates.push_back(run.generatedTokens / run.generationSeconds);
-                total.hits += run.hits, total.misses += run.misses, total.drafted += run.drafted, total.accepted += run.accepted;
-                if (first.empty()) first = std::move(run.outputs);
-                else stable = stable && run.outputs == first;
+Json Session::measure(const settings::Values& values, const Hopeless& hopeless) {
+    const std::size_t each  = (level.warmups + level.runs) * level.prompts.size();
+    const std::size_t index = count++;
+    expected                = std::max(expected, count);
+    done                    = index * each;
+    const std::string name  = "configuration " + std::to_string(index + 1) + "/" + std::to_string(expected);
+    const auto        tell  = [&](const std::string& stage) {
+        if (hooks.progress) hooks.progress(static_cast<double>(done) / static_cast<double>(expected * each), name + ": " + stage);
+    };
+    const bool isReference = std::exchange(first, false);
+    Json       result      = Json::object();
+    result.set("settings", values.toJson());
+    try {
+        if (stopped || (hooks.cancelled && hooks.cancelled())) {
+            stopped = true;
+            return {};
+        }
+        const bool reused = current.engine && sameLoad(loadedAs, values);
+        if (!reused) {
+            tell("loading the model");
+            current.engine.reset();   // the memory of the last one is given back before the next is taken
+            Watch        loading;
+            const double start = util::seconds();
+            current            = load(values);
+            loadSeconds        = util::seconds() - start;
+            loadPeak           = loading.stop();
+            loadedAs           = values;
+        }
+        auto& engine = *current.engine;
+        // The settings that act without a load: threads, prompt chunk, draft length.
+        engine.setThreads(static_cast<unsigned>(values.get("threads").asInt(0)));
+        engine.setPromptChunk(static_cast<std::size_t>(values.get("promptChunk").asInt(static_cast<std::int64_t>(settings::defaultPromptChunk))));
+        engine::SamplingOptions sampling;
+        sampling.temperature = 0;   // greedy: the same ids from the same computation
+        sampling.maxTokens   = level.tokens;
+        sampling.cancelled   = hooks.cancelled;
+        engine::apply(values, sampling);
+
+        Watch               watch;
+        std::vector<double> promptRates, generationRates;
+        Run                 total;
+        Outputs             outputs;
+        bool                stable = true, dropped = false;
+        for (unsigned r = 0; r < level.warmups + level.runs && !dropped; ++r) {
+            const bool warm = r < level.warmups;
+            Run        run;
+            const auto stage = warm ? "warm-up" : "run " + std::to_string(r - level.warmups + 1) + "/" + std::to_string(level.runs);
+            tell(stage);
+            if (!readPrompts(engine, level, sampling, hooks.cancelled, [&] { ++done, tell(stage); }, run)) {
+                stopped = true;
+                return {};
             }
-            if (cancelled) break;
-            const Json description = engine.description();
-            result.set("inUse", current.inUse).set("engine", description);
-            result.set("loadSeconds", reused ? Json() : Json(loadSeconds));
-            result.set("promptTokensPerSecond", spread(promptRates)).set("tokensPerSecond", spread(generationRates));
-            result.set("peakRamBytes", std::max(loadPeak, watch.stop())).set("vramBytes", description["vramBytes"]);
-            result.set("expertHitRate", total.hits + total.misses > 0 ? Json(static_cast<double>(total.hits) / static_cast<double>(total.hits + total.misses)) : Json());
-            result.set("acceptedDraftRate", total.drafted > 0 ? Json(static_cast<double>(total.accepted) / static_cast<double>(total.drafted)) : Json());
-            result.set("stable", stable);
-            if (c == 0) reference = first;
-            else if (!reference.empty()) result.set("divergences", divergences(level, reference, first));
+            if (warm) continue;
+            const double promptRate     = run.promptSeconds > 0 ? run.promptTokens / run.promptSeconds : 0;
+            const double generationRate = run.generationSeconds > 0 ? run.generatedTokens / run.generationSeconds : 0;
+            if (promptRate > 0) promptRates.push_back(promptRate);
+            if (generationRate > 0) generationRates.push_back(generationRate);
+            total.hits += run.hits, total.misses += run.misses, total.drafted += run.drafted, total.accepted += run.accepted;
+            if (outputs.empty()) {
+                outputs = std::move(run.outputs);
+                dropped = hopeless && hopeless(promptRate, generationRate);
+            }
+            else
+                stable = stable && run.outputs == outputs;
         }
-        catch (const std::exception& e) {
-            result.set("error", e.what());
-            current.engine.reset();
-            done = (c + 1) * (level.warmups + level.runs) * level.prompts.size();
-        }
-        results.push(std::move(result));
+        const Json description = engine.description();
+        result.set("inUse", current.inUse).set("engine", description);
+        result.set("loadSeconds", reused ? Json() : Json(loadSeconds));
+        result.set("promptTokensPerSecond", spread(promptRates)).set("tokensPerSecond", spread(generationRates));
+        result.set("peakRamBytes", std::max(loadPeak, watch.stop())).set("vramBytes", description["vramBytes"]);
+        result.set("expertHitRate", total.hits + total.misses > 0 ? Json(static_cast<double>(total.hits) / static_cast<double>(total.hits + total.misses)) : Json());
+        result.set("acceptedDraftRate", total.drafted > 0 ? Json(static_cast<double>(total.accepted) / static_cast<double>(total.drafted)) : Json());
+        result.set("stable", stable);
+        if (dropped) result.set("dropped", true);
+        if (isReference) reference = outputs;
+        else if (!reference.empty()) result.set("divergences", divergences(level, reference, outputs));
     }
+    catch (const std::exception& e) {
+        result.set("error", e.what());
+        current.engine.reset();
+    }
+    return result;
+}
+
+Json Session::report(Json configurations) const {
     Json names = Json::array();
     for (const auto& prompt : level.prompts) names.push(prompt.name);
     return Json::object()
@@ -262,8 +295,19 @@ Json measure(const std::vector<settings::Values>& configurations, const Level& l
         .set("prompts", std::move(names))
         .set("tokens", level.tokens)
         .set("runs", level.runs)
-        .set("cancelled", cancelled)
-        .set("configurations", std::move(results));
+        .set("cancelled", stopped)
+        .set("configurations", std::move(configurations));
+}
+
+Json measure(const std::vector<settings::Values>& configurations, const Level& level, const Loader& load, const Hooks& hooks) {
+    Session session(level, load, hooks, configurations.size());
+    Json    results = Json::array();
+    for (const auto& values : configurations) {
+        Json result = session.measure(values);
+        if (result.isNull()) break;
+        results.push(std::move(result));
+    }
+    return session.report(std::move(results));
 }
 
 Level level(const std::string& name) {

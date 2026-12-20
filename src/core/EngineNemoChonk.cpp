@@ -2647,7 +2647,10 @@ namespace {
         const std::size_t         reused = resume(prompt);
         const std::vector<float>* next   = nullptr;
         std::size_t               done   = reused;
-        feedPrompt(prompt, reused, options, next, done);
+        {
+            const PromptThreads threads(options.promptThreads);
+            feedPrompt(prompt, reused, options, next, done);
+        }
         counters.promptTokens  = static_cast<std::uint32_t>(done);
         counters.reusedTokens  = static_cast<std::uint32_t>(reused);
         counters.promptSeconds = util::seconds() - start;

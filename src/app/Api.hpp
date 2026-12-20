@@ -75,11 +75,13 @@ void onGeneration(std::function<void(const std::string& json)> sink);
 ///   history   {includeText}                   the last requests (timeline, prompt tokens reused, cache samples, result), oldest first;
 ///                                              the conversations are left out unless includeText is true
 ///   exportHistory {includeText}                the same as JSON lines: {jsonl, count}. Memory only, never written to disk by LocalMind
-///   benchmark {repository, level: "quick"|"thorough", configurations: [{id: value}], assignments: ["id=value"], reference}
+///   benchmark {repository, level: "quick"|"thorough", configurations: [{id: value}], assignments: ["id=value"], reference, optimise}
 ///                                              measures each configuration with a fixed set of prompts, after the reference one
 ///                                              (CPU, no multi-token prediction) unless reference is false; progress comes with
 ///                                              the telemetry ({benchmark: {repository, fraction, stage, expectedSeconds}}). The
-///                                              loaded model is put away meanwhile and requests are refused
+///                                              loaded model is put away meanwhile and requests are refused. With optimise, the
+///                                              fastest settings are searched and kept as `choice`, which later loads apply under
+///                                              what they ask; `settings` then says which values come from it (`measured`)
 ///   cancelBenchmark
 ///   benchmarkResults {repository}              the kept results of a model, the oldest first, each with `stale`: why it no longer
 ///                                              applies ("machine", "driver", "model", "version", "prompts"); empty: it does
@@ -137,6 +139,7 @@ struct BenchmarkOptions {
     std::string              repository, level = "quick";
     std::vector<std::string> settings;    // "id=value"; none: what LocalMind would do
     bool                     reference = true;
+    bool                     optimise  = false;   // search the fastest settings (lm.optimise); `settings` are then held fixed
 };
 /// Returns the measurements as JSON ({"error": ...} on failure); blocks until they are done or `cancelled` says so.
 std::string benchmark(const BenchmarkOptions& options, const std::function<void(double fraction, const std::string& stage)>& progress = {},

@@ -42,6 +42,10 @@ enum class Type {
 /// model computes changes. Only the first two may be chosen automatically (docs/adr/0028).
 enum class Results { identical, tolerance, different };
 
+/// What a setting speeds up: the reading of the prompt, the generation, or both. What acts on one of them only is chosen
+/// from the speed of that one.
+enum class Use { both, prompt, generation };
+
 /// The part of the machine a setting acts on, for the interface.
 enum class Part { cpu, gpu, ram, vram, ssd };
 
@@ -65,6 +69,8 @@ struct Setting {
     std::string_view flag;          // command line: `--flag <value>`, or `--flag` alone when `flagValue` is not null
     Json             flagValue;
     std::string_view flagHelp;      // in English, like the rest of the usage
+    Use              use = Use::both;
+    std::vector<Json> tries;        // what the automatic search compares with the value in use (see candidates())
 };
 
 /// The settings, in the order they build on each other: a setting comes after those it depends on.
@@ -76,7 +82,11 @@ const std::vector<Setting>& all() {
                      .flag = "device", .flagHelp = "cpu, or the Vulkan index of the adapter (default: the one the planner chose)"});
         s.push_back({.id = "threads", .label = "Fils d'exécution", .description = "Fils du processeur qui se partagent les noyaux de calcul. 0 : les cœurs physiques.",
                      .type = Type::integer, .part = Part::cpu, .fallback = 0, .minimum = 0, .maximum = 512, .reload = false,
-                     .flag = "threads", .flagHelp = "threads of the CPU kernels (0: the physical cores)"});
+                     .flag = "threads", .flagHelp = "threads of the CPU kernels (0: the physical cores)",
+                     .use = Use::generation});
+        s.push_back({.id = "promptThreads", .label = "Fils pour lire le prompt", .description = "Fils du processeur pendant la lecture du prompt. 0 : comme pour le reste.",
+                     .type = Type::integer, .part = Part::cpu, .fallback = 0, .minimum = 0, .maximum = 512, .reload = false, .dependsOff = {},
+                     .flag = "prompt-threads", .flagHelp = "threads of the CPU kernels while the prompt is read (0: as --threads)", .use = Use::prompt});
         s.push_back({.id = "vramGiB", .label = "Mémoire du GPU", .description = "Mémoire du GPU donnée aux poids ; ce qui reste du tronc devient le cache d'experts. 0 : la mémoire libre.",
                      .type = Type::number, .results = Results::tolerance, .part = Part::vram, .fallback = 0, .minimum = 0, .maximum = 1.0e6, .unit = "Gio", .needsGpu = true,
                      .flag = "vram", .flagHelp = "GiB of device memory given to the weights (0: what is free)"});
@@ -88,23 +98,29 @@ const std::vector<Setting>& all() {
                      .flag = "context", .flagHelp = "tokens of context the placement plans for"});
         s.push_back({.id = "promptChunk", .label = "Lot de lecture du prompt", .description = "Tokens du prompt traités ensemble, couche par couche. 1 : un par un.",
                      .type = Type::integer, .part = Part::cpu, .fallback = static_cast<double>(defaultPromptChunk), .minimum = 1, .maximum = 512, .unit = "tokens", .reload = false,
-                     .flag = "prompt-chunk", .flagHelp = "tokens of the prompt processed together (1: one by one)"});
+                     .flag = "prompt-chunk", .flagHelp = "tokens of the prompt processed together (1: one by one)",
+                     .use = Use::prompt, .tries = {8, 128}});
         s.push_back({.id = "mtp", .label = "Prédiction multi-tokens", .description = "Une petite tête propose les tokens suivants, que le modèle vérifie en une passe. auto : selon le placement.",
                      .type = Type::choice, .results = Results::tolerance, .part = Part::cpu, .fallback = "auto", .choices = {"auto", "on", "off"}, .needsDrafter = true,
-                     .flag = "mtp", .flagHelp = "multi-token prediction: auto, on or off (default: as the placement plan says)"});
+                     .flag = "mtp", .flagHelp = "multi-token prediction: auto, on or off (default: as the placement plan says)",
+                     .tries = {"on", "off"}});
         s.push_back({.id = "draftTokens", .label = "Longueur du brouillon", .description = "Tokens proposés avant chaque passe de vérification.",
                      .type = Type::integer, .results = Results::tolerance, .part = Part::cpu, .fallback = static_cast<double>(defaultDraftTokens), .minimum = 0, .maximum = 3, .unit = "tokens", .reload = false,
                      .needsDrafter = true, .dependsOn = "mtp", .dependsOff = "off",
-                     .flag = "draft-tokens", .flagHelp = "tokens the drafter proposes before each pass (0 to 3)"});
+                     .flag = "draft-tokens", .flagHelp = "tokens the drafter proposes before each pass (0 to 3)",
+                     .use = Use::generation, .tries = {1, 2}});
         s.push_back({.id = "prefetch", .label = "Experts lancés avant le mélangeur", .description = "Démarrer les experts routés d'un bloc pendant que son attention calcule.",
                      .type = Type::boolean, .part = Part::cpu, .fallback = true, .needsExperts = true,
-                     .flag = "no-prefetch", .flagValue = false, .flagHelp = "start the routed experts after the mixer of their block, not beside it"});
+                     .flag = "no-prefetch", .flagValue = false, .flagHelp = "start the routed experts after the mixer of their block, not beside it",
+                     .tries = {false}});
         s.push_back({.id = "packedTrunk", .label = "Tronc FP8 sur un octet", .description = "Garder les matrices FP8 du tronc sur un octet par poids, au lieu de leur arrondi en BF16, deux fois plus gros.",
                      .type = Type::boolean, .part = Part::ram, .fallback = true, .needsExperts = true,
-                     .flag = "packed-trunk", .flagHelp = "on or off: hold the FP8 matrices of the trunk on one byte per weight"});
+                     .flag = "packed-trunk", .flagHelp = "on or off: hold the FP8 matrices of the trunk on one byte per weight",
+                     .tries = {false}});
         s.push_back({.id = "devicePrograms", .label = "Programmes GPU", .description = "Enchaîner sur le GPU les étapes d'une sous-couche en une soumission, au lieu de n'y faire que les produits.",
                      .type = Type::boolean, .results = Results::tolerance, .part = Part::gpu, .fallback = true, .needsGpu = true, .needsExperts = true,
-                     .flag = "device-programs", .flagHelp = "on or off: chain the steps of a sublayer on the device"});
+                     .flag = "device-programs", .flagHelp = "on or off: chain the steps of a sublayer on the device",
+                     .tries = {false}});
         s.push_back({.id = "fp8Emulation", .label = "Émulation FP8 de l'entraînement", .description = "Reproduire la quantification FP8 des activations, du cache d'attention et de l'indexeur avec laquelle le modèle a été entraîné.",
                      .type = Type::boolean, .results = Results::different, .part = Part::cpu, .fallback = true,
                      .flag = "full-precision", .flagValue = false, .flagHelp = "full-precision intermediates instead of the FP8 of training (the outputs differ)"});
@@ -228,10 +244,30 @@ private:
 
 /// What the machine and the model at hand have, to tell which settings can act.
 struct Context {
-    bool gpu     = false;   // an adapter Vulkan can compute on
-    bool experts = true;    // the model is a mixture of experts
-    bool drafter = true;    // the model has a multi-token prediction head
+    bool     gpu      = false;   // an adapter Vulkan can compute on
+    bool     experts  = true;    // the model is a mixture of experts
+    bool     drafter  = true;    // the model has a multi-token prediction head
+    int      adapter  = -1;      // Vulkan index of the one the planner computes on
+    unsigned cores    = 0;       // physical
+    unsigned threads  = 0;       // logical
 };
+
+/// The values the automatic search compares with the one in use: those the setting declares, and for the device and the
+/// threads those of this machine. None for a setting an automatic choice may not change (docs/adr/0028).
+std::vector<Json> candidates(const Setting& setting, const Context& context) {
+    if (setting.results == Results::different) return {};
+    if (setting.type == Type::device) {
+        if (context.adapter < 0) return {};
+        return {Json("cpu"), Json(context.adapter)};
+    }
+    if (setting.id == "threads" || setting.id == "promptThreads") {
+        std::vector<Json> out;
+        for (const unsigned n : {context.cores / 2, context.cores, context.threads})
+            if (n > 0 && std::ranges::none_of(out, [&](const Json& v) { return v.asInt() == n; })) out.emplace_back(n);
+        return out;
+    }
+    return setting.tries;
+}
 
 /// Why `setting` cannot act here, in French; empty when it can.
 std::string unavailable(const Setting& setting, const Context& context, const Values& values = {}) {

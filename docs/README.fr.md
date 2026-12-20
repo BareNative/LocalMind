@@ -186,6 +186,11 @@ Les résultats sont gardés dans le dossier de données de LocalMind avec ce sur
 GPU, révision du modèle, version de LocalMind. `--benchmark-results <owner/name>` les écrit et dit de chacun pourquoi il ne
 vaut plus quand l'un d'eux a changé. Rien ne quitte la machine.
 
+`--benchmark <owner/name> --optimise` cherche les réglages les plus rapides, un à la fois, et ne garde une valeur que si elle
+l'emporte au-delà de la dispersion des courses. Les chargements suivants appliquent ce choix, sous ce que vous fixez vous-même,
+et seulement tant que la machine, les pilotes, le modèle et la version sont ceux de la mesure. Les réglages qui changent les
+réponses ne sont jamais choisis à votre place.
+
 ### Outils
 
 L'interface peut proposer au modèle quelques fonctions intégrées, en lecture seule : la date et l'heure et, avec

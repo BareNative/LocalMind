@@ -46,7 +46,7 @@ namespace {
 
 /// A value of each setting that is not the one LocalMind would use.
 const std::vector<std::pair<std::string, Json>> others = {{"device", "cpu"}, {"threads", 2}, {"vramGiB", 3}, {"expertRamGiB", 2}, {"contextTokens", 8192},
-    {"promptChunk", 5}, {"mtp", "on"}, {"draftTokens", 1}, {"prefetch", false}, {"packedTrunk", false}, {"devicePrograms", false}, {"fp8Emulation", false},
+    {"promptChunk", 5}, {"promptThreads", 3}, {"mtp", "on"}, {"draftTokens", 1}, {"prefetch", false}, {"packedTrunk", false}, {"devicePrograms", false}, {"fp8Emulation", false},
     {"integerExperts", true}};
 
 bool refused(const std::string& assignment) {
@@ -69,7 +69,7 @@ std::string asked(const settings::Values& values) {
     lm::engine::apply(values, options);
     lm::engine::apply(values, sampling);
     lm::plan::apply(values, request);
-    return lm::engine::inUse(options).dump() + " draftTokens=" + std::to_string(sampling.draftTokens) + " context=" + std::to_string(request.contextTokens) +
+    return lm::engine::inUse(options).dump() + " draftTokens=" + std::to_string(sampling.draftTokens) + " promptThreads=" + std::to_string(sampling.promptThreads) + " context=" + std::to_string(request.contextTokens) +
            " drafter=" + std::to_string(request.drafter) + " quantized=" + std::to_string(request.trainedQuantization) + " limit=" + std::to_string(request.vramLimitBytes);
 }
 
