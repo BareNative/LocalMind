@@ -13,12 +13,12 @@ module;
 #include <bit>
 #include <cstddef>
 #include <cstdint>
-#include <cstring>
 #include <optional>
 #include <set>
 #include <stdexcept>
 #include <string>
 #include <string_view>
+#include <type_traits>
 #include <vector>
 export module lm.gguf;
 import lm.json;
@@ -87,11 +87,15 @@ namespace detail {
             at += count;
             return taken;
         }
+        /// A number of the file, little-endian whatever the host is.
         template <class T>
         T number() {
-            T value;
-            std::memcpy(&value, take(sizeof value).data(), sizeof value);   // little endian, as every platform LocalMind targets
-            return value;
+            const std::string_view bytes = take(sizeof(T));
+            std::uint64_t          bits  = 0;
+            for (std::size_t i = 0; i < sizeof(T); ++i) bits |= std::uint64_t{static_cast<unsigned char>(bytes[i])} << (8 * i);
+            if constexpr (std::is_same_v<T, float>) return std::bit_cast<float>(static_cast<std::uint32_t>(bits));
+            else if constexpr (std::is_same_v<T, double>) return std::bit_cast<double>(bits);
+            else return static_cast<T>(bits);
         }
         std::string_view text() { return take(number<std::uint64_t>()); }
 
