@@ -178,7 +178,7 @@ export function createBenchmarkPanel(root, call, { models, loaded, changed }) {
         const record = records[current], against = other >= 0 ? records[other] : null;
         const label = (r, i) => `${dateText(r.date)}${r.stale.length ? " (périmée)" : ""}${r.result.choice ? " — recherche" : ""}${i === 0 ? " — la plus récente" : ""}`;
         const picks = h("div", { class: "bench-form" },
-            h("label", {}, "Mesure ", h("select", { "aria-label": "Mesure affichée", onchange: event => { current = Number(event.target.value); renderResults(); } },
+            h("label", {}, "Mesure ", h("select", { "aria-label": "Mesure affichée", onchange: event => { current = Number(event.target.value); if (other === current) other = -1; renderResults(); } },
                 ...records.map((r, i) => h("option", { value: i, selected: i === current }, label(r, i))))),
             h("label", {}, "Comparer avec ", h("select", { "aria-label": "Mesure de comparaison", onchange: event => { other = Number(event.target.value); renderResults(); } },
                 h("option", { value: -1, selected: other < 0 }, "aucune"), ...records.map((r, i) => i === current ? null : h("option", { value: i, selected: i === other }, label(r, i))))),
@@ -218,7 +218,7 @@ export function createBenchmarkPanel(root, call, { models, loaded, changed }) {
         const speedChart = (title, valuesOf, caption) => chart({
             title, caption, unit: "tokens/s", rows: lines.map(l => ({ label: l.label, marks: l.marks, style: l.style, values: valuesOf(l),
                 cells: valuesOf(l).flatMap(v => [v ? fr.format(v.value) : "–", v ? `${fr.format(v.min)} – ${fr.format(v.max)}` : "–"]) })),
-            series, format: v => `${fr.format(v)} tokens/s`, summary: `${lines.length} configurations ; le plus rapide : ${best ? best.l.label : "aucun"}.`,
+            series, format: v => `${fr.format(v)} tokens/s`, summary: `${lines.length} configurations ; le plus rapide : ${faster(valuesOf)?.l.label ?? "aucun"}.`,
             columns: ["Configuration", ...series.flatMap(s => against ? [`${s} : médiane`, `${s} : min – max`] : ["Médiane (tokens/s)", "Min – max (tokens/s)"])] });
         out.push(speedChart("Vitesse de génération", generation, "Médiane des courses ; le trait montre le plus lent et le plus rapide."));
         out.push(speedChart("Vitesse de lecture du prompt", prompt, "Médiane des courses ; le trait montre le plus lent et le plus rapide."));
