@@ -5,7 +5,7 @@
 // LocalMind — tests
 // Role: Opens the native window on the real application, holds one streamed conversation in it, resizes it, captures it and closes it.
 // Thread: main thread runs the window, one driver thread talks to it | Alloc: heap
-// LLM: Not a CTest scenario: it needs a display and a web engine. Exit codes: 0 passed, 1 a check failed, 2 bad use, 3 no window
+// LLM: Not a CTest scenario: it needs a display and a web engine. A display asleep stops the page's rendering, and with it its resize events: macOS keeps it awake for the run. Exit codes: 0 passed, 1 a check failed, 2 bad use, 3 no window
 
 #include "Bindings.hpp"
 
@@ -31,12 +31,25 @@ int main() {
 #else
 
 #include <webfront/frontend/Capture.hpp>
+#if defined(__APPLE__)
+#include <unistd.h>
+#endif
 
 namespace {
 
 namespace fs = std::filesystem;
 using namespace std::chrono_literals;
 using Frontend = lm::app::WindowFrontend;
+
+/// Keeps the display on until this process ends. An answer of a real model takes many minutes without any input, and WebKit
+/// sends no resize event to a page that is not drawn.
+void keepDisplayAwake() {
+#if defined(__APPLE__)
+    // -u turns a display already asleep back on; -w ends caffeinate with this process, however it ends.
+    const std::string command = "/usr/bin/caffeinate -d -i -u -w " + std::to_string(getpid()) + " >/dev/null 2>&1 &";
+    if (std::system(command.c_str()) != 0) std::puts("window check: the display may sleep during the run");
+#endif
+}
 
 /// What the page reported, in order.
 struct Reports {
@@ -176,6 +189,7 @@ int main(int argc, char** argv) {
     }
 
     std::setvbuf(stdout, nullptr, _IONBF, 0);   // what was done stays readable if the window brings the process down
+    keepDisplayAwake();
     Reports reports;
     Check   check{reports, out};
     bool    started = false;
