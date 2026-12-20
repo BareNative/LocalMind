@@ -67,12 +67,16 @@ public:
     const std::vector<ToolCall>& calls() const { return toolCalls; }
 
 private:
-    enum class Part { text, name, arguments };
+    // list: the JSON list of calls of the formats before v11, read whole; id: the call id of v11, between [CALL_ID] and [ARGS].
+    enum class Part { text, name, id, arguments, list };
     std::string           seed, answer, thought;
-    std::vector<ToolCall> toolCalls;   // the calls the model makes: [TOOL_CALLS]name[ARGS]{arguments}, one block per call
+    std::vector<ToolCall> toolCalls;   // the calls the model makes: one [TOOL_CALLS]name[ARGS]{arguments} block each, or one list
+    std::string           list;
     Part                  part = Part::text;
-    std::int32_t          callsId = -2, argsId = -2;   // control tokens of the tokeniser, looked up once
+    std::int32_t          callsId = -2, argsId = -2, callIdId = -2;   // control tokens of the tokeniser, looked up once
     Json                  announce(std::size_t index) const;
+    /// Reads the list of calls once it is whole; what is not one stays in the answer.
+    void                  readList(std::vector<Json>& deltas);
 };
 
 /// A chunk of a stream: {id, object: "chat.completion.chunk", created, model, choices: [{index, delta, finish_reason}]}.
@@ -243,15 +247,30 @@ std::vector<Json> Assembler::feed(const engine::TokenEvent& event, const Tokeniz
     if (callsId == -2) {
         callsId = tokenizer.control("[TOOL_CALLS]");
         argsId  = tokenizer.control("[ARGS]");
+        callIdId = tokenizer.control("[CALL_ID]");
     }
     if (callsId >= 0 && event.id == callsId) {   // a call begins; the previous one, if it had no arguments, is completed
         for (auto& delta : finish()) deltas.push_back(std::move(delta));
+        if (argsId < 0) {   // no [ARGS] token: the calls come as one list
+            part = Part::list;
+            return deltas;
+        }
         toolCalls.push_back({newCallId(seed, toolCalls.size()), {}, {}});
         part = Part::name;
         return deltas;
     }
+    if (part == Part::list) {
+        list += event.text;
+        return deltas;
+    }
     if (part != Part::text) {
-        if (part == Part::name && argsId >= 0 && event.id == argsId) {
+        if (part == Part::name && callIdId >= 0 && event.id == callIdId) {
+            part = Part::id;
+            toolCalls.back().id.clear();
+        }
+        else if (part == Part::id && event.id != argsId)
+            toolCalls.back().id += event.text;
+        else if ((part == Part::name || part == Part::id) && event.id == argsId) {
             part = Part::arguments;
             deltas.push_back(announce(toolCalls.size() - 1));
         }
@@ -277,12 +296,47 @@ std::vector<Json> Assembler::feed(const engine::TokenEvent& event, const Tokeniz
     return deltas;
 }
 
+void Assembler::readList(std::vector<Json>& deltas) {
+    std::vector<ToolCall> read;
+    try {
+        const Json calls = Json::parse(list);
+        for (const auto& call : calls.items()) {
+            const Json&       arguments = call["arguments"];
+            const std::string name      = call["name"].asString();
+            if (name.empty()) throw std::runtime_error("a call without a name");
+            read.push_back({call["id"].asString(), name, arguments.isNull() ? std::string("{}") : arguments.isString() ? arguments.asString() : arguments.dump()});
+        }
+    }
+    catch (const std::exception&) {
+        read.clear();
+    }
+    if (read.empty()) {   // cut short or not a list of calls: the text the model wrote is its answer
+        if (!list.empty()) {
+            answer += list;
+            deltas.push_back(Json::object().set("content", list));
+        }
+    }
+    for (auto& call : read) {
+        if (call.id.empty()) call.id = newCallId(seed, toolCalls.size());
+        toolCalls.push_back(call);
+        deltas.push_back(announce(toolCalls.size() - 1));
+        Json entry = Json::object();
+        entry.set("index", toolCalls.size() - 1).set("function", Json::object().set("arguments", call.arguments));
+        deltas.push_back(Json::object().set("tool_calls", Json::array().push(std::move(entry))));
+    }
+    list.clear();
+}
+
 std::vector<Json> Assembler::finish() {
     std::vector<Json> deltas;
+    if (part == Part::list) {
+        readList(deltas);
+        part = Part::text;
+    }
     // The name came and the arguments did not, or [ARGS] came and nothing after it: the arguments are an empty object, the same
     // whole or streamed.
     if (part != Part::text && !toolCalls.empty() && toolCalls.back().arguments.empty()) {
-        if (part == Part::name) deltas.push_back(announce(toolCalls.size() - 1));
+        if (part == Part::name || part == Part::id) deltas.push_back(announce(toolCalls.size() - 1));
         toolCalls.back().arguments = "{}";
         Json entry = Json::object();
         entry.set("index", toolCalls.size() - 1).set("function", Json::object().set("arguments", "{}"));

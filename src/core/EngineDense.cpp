@@ -371,8 +371,6 @@ namespace {
     }
 
     Stats Dense::generate(const std::vector<ChatMessage>& messages, const SamplingOptions& options, const std::function<bool(const TokenEvent&)>& onToken) {
-        // Tokenizer::encodeChat writes the format of v15 only: another version would be answered from a malformed prompt.
-        if (tokens->version() != "v15") throw std::runtime_error("the chat format of Tekken " + tokens->version() + " is not written yet");
         const auto prompt = tokens->encodeChat(messages, options.reasoningEffort, options.tools);
         if (prompt.size() > g.maxPositions)
             throw std::runtime_error("the prompt has " + std::to_string(prompt.size()) + " tokens, more than the context window of " + std::to_string(g.maxPositions));

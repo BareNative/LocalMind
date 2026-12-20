@@ -143,15 +143,20 @@ const Scenario denseRefusals{"The dense engine refuses a model it would compute 
             }
             return false;
         };
-        expect(!refused(whole), "the checkpoint itself loads");
+        const auto offered = [](const lm::model::ModelInfo& info) { return lm::model::detectArchitecture(info.parameters, info.files).engineSupported; };
+        expect(!refused(whole) && offered(whole), "the checkpoint itself loads, and is offered to the engine");
         for (const char* scaled : {R"({"rope_scaling":{"rope_type":"yarn","factor":4}})", R"({"rope_scaling":{"type":"linear","factor":2}})", R"({"rope_parameters":{"rope_type":"yarn","rope_theta":10000}})"}) {
             auto info = whole;
             for (const auto& [key, value] : lm::Json::parse(scaled).members()) info.parameters.set(key, value);
-            expect(refused(info), "a scaled RoPE is refused");
+            expect(refused(info) && !offered(info), "a scaled RoPE is refused, and the model not offered");
         }
         auto plain = whole;
         plain.parameters.set("rope_parameters", lm::Json::parse(R"({"rope_type":"default","rope_theta":10000})"));
-        expect(!refused(plain), "the unscaled parameters of recent transformers are read");
+        expect(!refused(plain) && offered(plain), "the unscaled parameters of recent transformers are read");
+        auto gguf = whole;
+        std::erase_if(gguf.files, [](const lm::model::File& f) { return f.name.ends_with(".safetensors"); });
+        gguf.files.push_back({"model-q4.gguf", 1});
+        expect(!offered(gguf), "a model with GGUF weights only is not offered");
         auto headless = whole;
         std::erase_if(headless.tensors, [](const lm::model::Tensor& t) { return t.name == "lm_head.weight"; });
         expect(refused(headless), "a missing head is not replaced by the embeddings");

@@ -3,9 +3,9 @@
 // Created: 2026-12-18
 //
 // LocalMind — tests
-// Role: Scenarios of the Tekken tokenizer: the pre-split, the real vocabulary and the comparison with mistral-common.
+// Role: Scenarios of the Tekken tokenizer: the pre-split, the real vocabulary, the comparison with mistral-common (v3 to v15) and the calls of the older formats.
 // Thread: main thread | Alloc: heap
-// LLM: The scenarios that need tekken.json skip without LOCALMIND_TEST_TEKKEN; the CI sets it
+// LLM: The comparisons skip without LOCALMIND_TEST_TEKKEN (v15) or LOCALMIND_TEST_TEKKEN_DIR (v3 to v13); the CI sets both
 
 #include <algorithm>
 #include <cmath>
@@ -13,6 +13,8 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <filesystem>
+#include <fstream>
 #include <random>
 #include <string>
 #include <vector>
@@ -83,21 +85,20 @@ const Scenario tekkenRoundTrips{"Tekken with the real vocabulary", [] {
     });
 }};
 
-const Scenario tekkenReference{"Tekken against mistral-common", [] {
-    const char* path = std::getenv("LOCALMIND_TEST_TEKKEN");
-    if (!path) skip("LOCALMIND_TEST_TEKKEN is not set");
-    const lm::Tokenizer tokenizer(path);
-    given("the ids that mistral-common gives for a corpus and for chat requests", [&] {
-        then("every text and every chat request tokenises to the same ids", [&] {
+/// Compares `tokenizer`, loaded from `path`, with the ids that mistral-common gave for that very file (tests/data/`referenceName`).
+/// False when the file is not the one the reference was made from.
+bool compareWithReference(const lm::Tokenizer& tokenizer, const std::string& path, const std::string& referenceName) {
+    bool compared = false;
             // Token by token against mistral-common (tools/gen_tokenizer_reference.py): the corpus of texts, then the chat requests.
-            const auto referenceText = lm::util::readFile(std::string(LOCALMIND_TEST_DATA) + "/tokenizer_reference.json");
+            const auto referenceText = lm::util::readFile(std::string(LOCALMIND_TEST_DATA) + "/" + referenceName);
             expect(referenceText.has_value(), "tokeniser reference data is readable");
             const auto tekkenText = lm::util::readFile(path);
             const auto reference  = referenceText ? Json::parse(*referenceText) : Json();
             // The ids belong to one tekken.json; another valid vocabulary would fail the comparison for reasons that are not the tokenizer's.
             const bool sameFile = referenceText && tekkenText && sha256(*tekkenText) == reference["tekken_sha256"].asString();
-            if (referenceText && !sameFile) std::printf("tokeniser reference skipped: %s is not the tekken.json it was made from (%s)\n", path, reference["tekken_sha256"].asString().c_str());
+            if (referenceText && !sameFile) std::printf("tokeniser reference skipped: %s is not the tekken.json it was made from (%s)\n", path.c_str(), reference["tekken_sha256"].asString().c_str());
             if (sameFile) {
+                compared = true;
                 const auto idsOf     = [](const Json& list) {
                     std::vector<std::int32_t> ids;
                     for (const auto& id : list.items()) ids.push_back(static_cast<std::int32_t>(id.asInt()));
@@ -145,7 +146,77 @@ const Scenario tekkenReference{"Tekken against mistral-common", [] {
                 std::printf("tokeniser reference (mistral-common %s): %zu texts, %zu mismatches; %zu chat requests, %zu mismatches\n", reference["mistral_common"].asString().c_str(), texts,
                             textMismatches, chats, chatMismatches);
             }
+    return compared;
+}
+
+const Scenario tekkenReference{"Tekken against mistral-common", [] {
+    const char* path = std::getenv("LOCALMIND_TEST_TEKKEN");
+    if (!path) skip("LOCALMIND_TEST_TEKKEN is not set");
+    const lm::Tokenizer tokenizer(path);
+    given("the ids that mistral-common gives for a corpus and for chat requests", [&] {
+        then("every text and every chat request tokenises to the same ids", [&] {
+            compareWithReference(tokenizer, path, "tokenizer_reference.json");
         });
+    });
+}};
+
+const Scenario olderTekkenReference{"Older Tekken versions against mistral-common", [] {
+    const char* directory = std::getenv("LOCALMIND_TEST_TEKKEN_DIR");
+    if (!directory) skip("LOCALMIND_TEST_TEKKEN_DIR is not set");
+    given("the ids that mistral-common gives for the tekken.json of each version, v3 to v13", [] {});
+    then("every text and every chat request tokenises to the same ids", [] {
+        const char* directory = std::getenv("LOCALMIND_TEST_TEKKEN_DIR");
+        for (const std::string version : {"v3", "v7", "v11", "v13"}) {
+            const std::string   path = std::string(directory) + "/" + version + "/tekken.json";
+            const lm::Tokenizer tokenizer(path);
+            expect(tokenizer.version() == version, "the file is of the version its folder says");
+            expect(compareWithReference(tokenizer, path, "tokenizer_reference_" + version + ".json"), "it is the file the reference was made from");
+        }
+    });
+}};
+
+/// A tekken.json of single bytes with the given control tokens, as much as the parsing of a reply needs.
+std::string writeByteTokenizer(const std::string& version, const std::vector<std::string>& specials) {
+    const auto base64 = [](unsigned char byte) {
+        static constexpr char alphabet[] = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+        return std::string{alphabet[byte >> 2], alphabet[(byte & 3) << 4], '=', '='};
+    };
+    std::string special, vocabulary;
+    for (std::size_t i = 0; i < specials.size(); ++i) special += std::string(i ? "," : "") + "{\"rank\":" + std::to_string(i) + ",\"token_str\":\"" + specials[i] + "\"}";
+    for (int byte = 0; byte < 256; ++byte) vocabulary += std::string(byte ? "," : "") + "{\"token_bytes\":\"" + base64(static_cast<unsigned char>(byte)) + "\"}";
+    const auto path = std::filesystem::temp_directory_path() / ("localmind-tekken-" + version + "-" + std::to_string(std::random_device{}()) + ".json");
+    std::ofstream(path, std::ios::binary) << "{\"config\":{\"version\":\"" + version + "\",\"default_num_special_tokens\":" + std::to_string(specials.size()) + ",\"default_vocab_size\":" +
+                                                 std::to_string(specials.size() + 256) + "},\"special_tokens\":[" + special + "],\"vocab\":[" + vocabulary + "]}";
+    return path.string();
+}
+
+const Scenario olderToolCalls{"The calls of the older formats are read back", [] {
+    given("a reply with a list of calls (v3, v7), and one with call ids (v11)", [] {});
+    then("both give the functions, their arguments and their ids", [] {
+        const auto reply = [](const lm::Tokenizer& tokenizer, const std::vector<std::string>& parts) {
+            lm::openai::Assembler assembler;
+            for (const auto& part : parts) {
+                const auto id = tokenizer.control(part);
+                (void)assembler.feed({id >= 0 ? id : 1000, id >= 0 ? std::string() : part, false}, tokenizer);
+            }
+            (void)assembler.finish();
+            return assembler;
+        };
+        const auto          older = writeByteTokenizer("v3", {"<unk>", "<s>", "</s>", "[TOOL_CALLS]"});
+        const lm::Tokenizer v3(older);
+        const auto          listed = reply(v3, {"Looking.", "[TOOL_CALLS]", "[{\"name\": \"a\", \"arguments\": {\"x\": 1}, \"id\": \"abc123xyz\"}, ", "{\"name\": \"b\", \"arguments\": {}}]"});
+        expect(listed.content() == "Looking.", "the text before the calls is the answer");
+        expect(listed.calls().size() == 2 && listed.calls()[0].name == "a" && listed.calls()[0].id == "abc123xyz" && listed.calls()[0].arguments == "{\"x\":1}", "the first call");
+        expect(listed.calls().size() == 2 && listed.calls()[1].name == "b" && !listed.calls()[1].id.empty() && listed.calls()[1].arguments == "{}", "a call without an id gets one");
+        const auto cut = reply(v3, {"[TOOL_CALLS]", "[{\"name\": \"a\", \"argu"});
+        expect(cut.calls().empty() && cut.content() == "[{\"name\": \"a\", \"argu", "a list cut short stays text");
+
+        const auto          newer = writeByteTokenizer("v11", {"<unk>", "<s>", "</s>", "[TOOL_CALLS]", "[ARGS]", "[CALL_ID]"});
+        const lm::Tokenizer v11(newer);
+        const auto          identified = reply(v11, {"[TOOL_CALLS]", "get_time", "[CALL_ID]", "abc123", "xyz", "[ARGS]", "{}"});
+        expect(identified.calls().size() == 1 && identified.calls()[0].name == "get_time" && identified.calls()[0].id == "abc123xyz" && identified.calls()[0].arguments == "{}", "name, id and arguments");
+        std::filesystem::remove(older);
+        std::filesystem::remove(newer);
     });
 }};
 

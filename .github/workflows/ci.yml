@@ -119,6 +119,30 @@ jobs:
           if [ "$actual" != "$expected" ]; then echo "tekken.json has the digest $actual, not $expected"; exit 1; fi
           echo "LOCALMIND_TEST_TEKKEN=$GITHUB_WORKSPACE/tekken-cache/tekken.json" >> "$GITHUB_ENV"
 
+      # The older Tekken versions (v3 to v13), one public file of each, for tests/data/tokenizer_reference_<version>.json.
+      - name: Cache the older tekken.json
+        uses: actions/cache@v4
+        with:
+          path: tekken-older
+          key: tekken-older-v3-v13-1
+
+      - name: Fetch the older tekken.json
+        shell: bash
+        run: |
+          fetch() {   # fetch <version> <repository> <revision> <sha256>
+            mkdir -p "tekken-older/$1"
+            if [ ! -f "tekken-older/$1/tekken.json" ]; then
+              curl -fsSL --retry 5 -o "tekken-older/$1/tekken.json" "https://huggingface.co/$2/resolve/$3/tekken.json"
+            fi
+            actual="$(cmake -E sha256sum "tekken-older/$1/tekken.json" | cut -d' ' -f1)"
+            if [ "$actual" != "$4" ]; then echo "tekken.json $1 has the digest $actual, not $4"; exit 1; fi
+          }
+          fetch v3 mistralai/Mistral-Nemo-Instruct-2407 04d8a90549d23fc6bd7f642064003592df51e9b3 eccd1665d2e477697c33cb7f0daa6f6dfefc57a0a6bceb66d4be52952f827516
+          fetch v7 mistralai/Mistral-Small-24B-Instruct-2501 8f4e4ef338fcc155464a42e15580e27a3bc91dd9 c4b90a968dbc67ef3975129d0b78a2e3cbb6bea340ab9205f22e8a0308b1ffc5
+          fetch v11 mistralai/Mistral-Small-3.2-24B-Instruct-2506 95a6d26c4bfb886c58daf9d3f7332c857cb27b43 6e2501687ccd0e1f30f36319eaf2b46958b897811e246cd8eb5d385b9e3de7d1
+          fetch v13 mistralai/Magistral-Small-2509 a31cc96ab10cf19bc42c628fedf1e359e0853c49 05e051a32ae9d6333459da0083d36507116334fc85378321cfb32dfff7187531
+          echo "LOCALMIND_TEST_TEKKEN_DIR=$GITHUB_WORKSPACE/tekken-older" >> "$GITHUB_ENV"
+
       - name: Test
         shell: bash
         run: ctest --test-dir build --output-on-failure -C Release

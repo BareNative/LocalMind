@@ -48,7 +48,7 @@ la répartition sur trois niveaux de stockage praticable.
 | Inventaire matériel, télémétrie, sondes de débit (RAM, PCIe, SSD) | fonctionne sous Linux ; Windows et macOS sont compilés et testés par la CI, mais pas essayés sur du vrai matériel |
 | Hugging Face : recherche, lecture d'un dépôt sans le télécharger, téléchargements reprenables | fonctionne |
 | Planificateur de placement VRAM / RAM / SSD | fonctionne ; vitesses estimées à partir des débits |
-| Tokenizer Tekken (v15) et format de conversation | fonctionne ; comparé jeton à jeton à `mistral-common` |
+| Tokenizer Tekken (v3 à v15) et leurs formats de conversation | fonctionne ; comparé jeton à jeton à `mistral-common` |
 | Moteur Mistral 5 Nano sur CPU (référence) | fonctionne : texte, raisonnement, émulation FP8 de l'entraînement |
 | API HTTP compatible OpenAI (flux, raisonnement séparé, appel de fonctions) | fonctionne en local ; testée avec le client Python d'OpenAI |
 | Moteur GPU Vulkan : tronc et tête en VRAM, cache d'experts rempli à la demande, experts absents calculés par le CPU | fonctionne sur Radeon (RADV) et sur un Apple M2 de 16 Go (MoltenVK), sans cache d'experts sur ce dernier ; pas encore essayé sur NVIDIA ni Intel |
@@ -57,7 +57,7 @@ la répartition sur trois niveaux de stockage praticable.
 | Profil d'usage des experts gardé d'une session à l'autre utilisé par le planificateur et pour remplir les caches d'experts au chargement ([ADR 0014](adr/0014-profil-d-usage-des-experts.md)) | fonctionne |
 | Experts routés d'un bloc lancés avant son mélangeur, pendant la génération ([ADR 0015](adr/0015-experts-lances-avant-le-melangeur.md)) | fonctionne ; 8 à 14 % de tokens/s en plus avec un GPU, aucun gain sans |
 | Image | à faire |
-| Anciens modèles Mistral (denses) | détectés et planifiés, pas encore exécutés |
+| Modèles Mistral denses (Nemo, Small, Ministral) à tokenizer Tekken | s'exécutent sur le CPU ; logits comparés à `transformers`. Pas encore les quantifiés (Ministral 3) |
 
 ## Performances
 
@@ -201,6 +201,7 @@ n'a pas les moyens. `build/localmind_tests --list` les liste, `--exact "<titre>"
 quand leur variable d'environnement est donnée :
 
 - `LOCALMIND_TEST_TEKKEN=<tekken.json>` : le tokenizer est comparé jeton à jeton aux ids de `mistral-common` (la CI le fait) ;
+- `LOCALMIND_TEST_TEKKEN_DIR=<dossier>` : de même pour les versions v3 à v13, chacune lue dans `<version>/tekken.json` ;
 - `LOCALMIND_TEST_SOFTWARE_GPU=1` : les produits Vulkan sont aussi comparés à ceux du CPU sur un rastériseur logiciel
   (lavapipe, avec `VK_DRIVER_FILES=/usr/share/vulkan/icd.d/lvp_icd.json`), ce que fait la CI sous Linux ;
 - `LOCALMIND_TEST_MODEL=<owner/name>` : une course longue avec le vrai modèle (2 600 tokens par défaut, au-delà de

@@ -58,6 +58,36 @@ namespace {
         const auto result = std::from_chars(name.data() + prefix.size(), name.data() + name.size(), value);
         return result.ec == std::errc{} ? value : -1;
     }
+    /// Whether the dense engine runs this model: its weights as they are trained (no quantisation, no scaled RoPE) and a
+    /// tokeniser it reads.
+    void supportDense(Architecture& a, const Json& p, const std::vector<File>& files) {
+        for (const char* key : {"quantization", "quantization_config", "yarn", "llama_4_scaling"})
+            if (p.contains(key) && !p[key].isNull()) {
+                a.supportNote = "les modèles denses quantifiés en FP8 ou à RoPE étendue (Ministral 3) ne sont pas encore pris en charge";
+                return;
+            }
+        // The same two forms of scaling the engine refuses (EngineDense.cpp).
+        for (const char* key : {"rope_scaling", "rope_parameters"}) {
+            if (!p.contains(key) || p[key].isNull()) continue;
+            const Json&       scaling = p[key];
+            const std::string kind    = (scaling.contains("rope_type") ? scaling["rope_type"] : scaling["type"]).asString();
+            if (kind != "default" && !(kind.empty() && std::string_view(key) == "rope_parameters")) {
+                a.supportNote = "les modèles denses à RoPE étendue ne sont pas encore pris en charge";
+                return;
+            }
+        }
+        if (std::none_of(files.begin(), files.end(), [](const File& f) { return endsWith(f.name, ".safetensors"); })) {
+            a.supportNote = "le moteur dense lit des poids safetensors : placement et téléchargement disponibles";
+            return;
+        }
+        const bool tekken = std::any_of(files.begin(), files.end(), [](const File& f) { return f.name == "tekken.json"; });
+        if (!tekken) {
+            a.supportNote = "seuls les tokenizers Tekken sont lus : placement et téléchargement disponibles";
+            return;
+        }
+        a.engineSupported = true;
+        a.supportNote.clear();
+    }
 }   // namespace
 
 const char* dtypeName(DType dtype) {
@@ -160,7 +190,7 @@ Architecture detectArchitecture(const Json& p, const std::vector<File>& files) {
             a.family      = Family::mistralDense;
             a.familyName  = "Mistral dense";
             a.description = std::to_string(a.layers) + " couches, largeur " + std::to_string(a.dim);
-            a.supportNote = "moteur en cours de développement pour cette architecture : placement et téléchargement disponibles";
+            supportDense(a, p, files);
         }
         a.weightFormat = hasSafetensors ? "safetensors" : hasGguf ? "GGUF" : "?";
         return a;
@@ -174,7 +204,7 @@ Architecture detectArchitecture(const Json& p, const std::vector<File>& files) {
         if (type == "mistral") {
             a.family      = Family::mistralDense;
             a.familyName  = "Mistral dense";
-            a.supportNote = "moteur en cours de développement pour cette architecture : placement et téléchargement disponibles";
+            supportDense(a, p, files);
         }
         else {
             a.familyName  = type.empty() ? "unknown" : type;
