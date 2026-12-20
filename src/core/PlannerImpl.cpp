@@ -211,10 +211,11 @@ Plan place(const model::ModelInfo& model, const Machine& machine, const Request&
         // One embedding row per token: never worth VRAM.
         if (take(ram, w.embeddingBytes)) add("Table d'embeddings", Tier::ram, w.embeddingBytes, "une ligne par token");
         else add("Table d'embeddings", Tier::ssd, w.embeddingBytes, "une ligne par token, lecture directe");
+        // The tower is computed by the CPU from its BF16 weights, mapped: it takes no device memory. Kept in memory, it is read
+        // once; otherwise each new image may read it again from the storage.
         if (request.vision && w.visionBytes > 0) {
-            if (trunkOnGpu && take(vram, w.visionBytes / 2)) add("Encodeur vision", Tier::vram, w.visionBytes / 2, "FP8");
-            else if (take(ram, w.visionBytes)) add("Encodeur vision", Tier::ram, w.visionBytes);
-            else add("Encodeur vision", Tier::ssd, w.visionBytes, "chargé à la demande");
+            if (take(ram, w.visionBytes)) add("Encodeur vision", Tier::ram, w.visionBytes, "BF16, calculé par le CPU ; lu à la première image");
+            else add("Encodeur vision", Tier::ssd, w.visionBytes, "lu à la demande");
         }
         else if (w.visionBytes > 0)
             add("Encodeur vision", Tier::ssd, w.visionBytes, "non chargé (pas d'image)");

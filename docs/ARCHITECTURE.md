@@ -82,7 +82,7 @@ Lu dans le checkpoint (60 861 tenseurs) :
 | Tronc : 32 mixers GDP, 8 attentions sparse, experts partagés, routeurs | 6,5 Gio | à chaque token |
 | Tête de sortie | 1,5 Gio | à chaque token |
 | Table d'embeddings | 1,5 Gio | une ligne par token |
-| Encodeur vision | 3,1 Gio | seulement avec une image |
+| Encodeur vision | 3,1 Gio | seulement avec une image, et par le CPU |
 | Tête de prédiction multi-tokens (MTP) | 1,7 Gio | facultative |
 
 Trois propriétés du modèle servent le placement :
@@ -170,7 +170,8 @@ courant suit une autre conversation. `reset()` les oublie.
 **Images.** Le tokenizer écrit une image comme sa grille de jetons `[IMG]` ; le moteur remplace chacun, dans le prompt, par un id
 au-delà du vocabulaire qui désigne une place d'une image (`vision::Gallery`, ADR 0023). La reprise de la conversation et les
 préfixes gardés comparent ces ids : deux images ne se confondent pas, et une image déjà vue n'est pas réencodée. La tour vision
-n'est lue qu'au premier prompt qui montre une image.
+n'est lue qu'au premier prompt qui montre une image. Elle est calculée par le CPU, et le planificateur la place donc en
+mémoire et jamais en VRAM. C'est lent : sur un Ryzen 9 3900X, l'ordre de deux minutes pour une image de 1024 × 768.
 
 Limites actuelles : images pour Mistral 5 seulement, encodées sur le CPU ; le niveau SSD passe par le cache disque du système et non par des lectures
 directes ; le profil d'usage des experts n'est pas conservé d'une session à l'autre ; une seule conversation est gardée
