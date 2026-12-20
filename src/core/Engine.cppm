@@ -35,6 +35,9 @@ struct LoadOptions {
     int           gpu = -1;
     /// Device memory the engine may use; 0: what the adapter reports as free, minus a margin.
     std::uint64_t vramBudgetBytes = 0;
+    /// A cap on that budget, 0: none. A unified memory needs it: the heap the adapter reports there is the memory the
+    /// system and the applications are using, and taking all of it stalls the machine.
+    std::uint64_t vramLimitBytes = 0;
     /// Load the drafter of multi-token prediction when the checkpoint has one.
     bool          drafter = false;
     /// System memory for the routed experts that do not all fit in it: they are read from the weight files with direct I/O

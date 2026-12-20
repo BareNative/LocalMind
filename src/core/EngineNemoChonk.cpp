@@ -972,6 +972,7 @@ namespace {
                 budget = hw::vulkanMemoryBudget(options.gpu, used, total, shared) && total > used ? total - used : std::uint64_t{8} << 30;
                 budget -= std::min<std::uint64_t>(budget / 2, std::uint64_t{1} << 30);
             }
+            if (options.vramLimitBytes > 0) budget = std::min(budget, options.vramLimitBytes);
             upload(head, budget);
             for (std::size_t i = 0; i < blocks.size(); ++i) {
                 if (progress) progress(static_cast<double>(i) / static_cast<double>(blocks.size()), "copying the trunk to the GPU");
