@@ -187,6 +187,33 @@ const Scenario integratedGpuMemory{"Memory of an integrated GPU", [] {
     });
 }};
 
+const Scenario pcieLinks{"The PCIe links of the discrete adapters and of the NVMe disks are read", [] {
+    given("the inventory of this machine", [&] {
+        then("each discrete adapter has a link of a PCIe speed and width, and an NVMe link is whole or absent", [&] {
+            const auto inventory = lm::hw::probe();
+            const auto isSpeed   = [](double gts) { return gts == 2.5 || gts == 5 || gts == 8 || gts == 16 || gts == 32 || gts == 64; };
+            const auto isWidth   = [](unsigned width) { return width >= 1 && width <= 32; };
+            // A virtual disk may show as NVMe and have no link to report.
+            for (const auto& disk : inventory.disks)
+                if (disk.linkWidth != 0 || disk.linkSpeedGTs != 0) expect(isSpeed(disk.linkSpeedGTs) && isWidth(disk.linkWidth), "the link of an NVMe disk");
+            int adapters = 0;
+            for (const auto& gpu : inventory.gpus) {
+#if defined(__APPLE__)
+                (void)gpu;   // macOS does not tell
+#else
+                if (gpu.kind != lm::hw::GpuKind::discrete || gpu.pciAddress.empty()) continue;
+                if (gpu.linkSpeedGTs == 0 && gpu.linkWidth == 0) continue;   // a virtual machine may not tell
+                ++adapters;
+                std::printf("%s: PCIe %g GT/s x%u (now %g GT/s x%u)\n", gpu.name.c_str(), gpu.linkMaxSpeedGTs, gpu.linkWidth, gpu.linkSpeedGTs, gpu.linkWidth);
+                expect(isSpeed(gpu.linkSpeedGTs) && isSpeed(gpu.linkMaxSpeedGTs) && isWidth(gpu.linkWidth), "the link of a discrete adapter");
+                expect(gpu.linkTheoreticalGBps > 0, "and the throughput it allows");
+#endif
+            }
+            if (adapters == 0) skip("no discrete adapter whose PCIe link the system tells");
+        });
+    });
+}};
+
 const Scenario downloadSpace{"Space for a download", [] {
     given("a hub cache on one volume and a roomier volume elsewhere", [&] {
         then("the space a download needs is looked for on the volume of the cache, not on the roomiest one", [&] {
