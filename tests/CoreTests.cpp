@@ -163,6 +163,7 @@ const Scenario nanoPlacement{"Placement of Mistral 5 Nano", [] {
                 expect(plan.vramBytes <= plan.vramBudget || machine.unified, "VRAM budget respected");
                 expect(machine.unified ? plan.vramBytes + plan.ramBytes <= plan.ramBudget : plan.ramBytes <= plan.ramBudget, "RAM budget respected");
                 expect(plan.tokensPerSecond > 0, "speed estimated");
+                expect(machine.expertGBps > 0, "the machine says how fast its processor computes experts");
             }
             for (const auto& machine : lm::plan::presets()) expect(!lm::plan::place(info, machine).drafter, "no drafter beside a GPU: it slows the generation there");
             {

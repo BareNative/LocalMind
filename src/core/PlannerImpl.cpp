@@ -134,6 +134,7 @@ std::vector<Machine> presets() {
         m.pcieGBps     = pcie;
         m.ssdGBps      = ssd;
         m.gpuGBps      = gpuRate;
+        m.expertGBps   = 0.5 * cores;   // as for a machine that was not measured
         m.assumptions  = assumptions;
         return m;
     };
