@@ -502,6 +502,11 @@ namespace {
         for (const auto& old : evicted) settle(s, old, {false, "too many calls were waiting for a decision: this one was not run"}, "failed", 0);
     }
 
+    /// A benchmark owns the engine while it runs.
+    void refuseWhileBenchmarking(const Services& s) {
+        if (s.benchmarking) throw std::runtime_error("a benchmark is running: cancel it first");
+    }
+
     /// Saves what the loaded model selected and lets it go. `engineMutex` held.
     void putAway(Services& s) {
         ++s.engineEpoch;
@@ -722,7 +727,7 @@ namespace {
             s.hub->cancelDownload(arguments["repository"].asString());
             return Json::object().set("cancelled", true);
         }
-        if ((method == "load" || method == "unload" || method == "bench") && s.benchmarking) throw std::runtime_error("a benchmark is running: cancel it first");
+        if (method == "load" || method == "unload" || method == "bench") refuseWhileBenchmarking(s);
         if (method == "load") {
             const auto       repository = arguments["repository"].asString();
             model::ModelInfo info;
@@ -731,6 +736,7 @@ namespace {
             const auto             request = requestFrom(arguments);
             const Wanted           wanted(s);
             const std::scoped_lock engineLock(s.engineMutex);
+            refuseWhileBenchmarking(s);   // one may have started while this request waited
             putAway(s);
             loadEngine(s, info, values, request);
             const std::scoped_lock lock(s.mutex);
@@ -740,6 +746,7 @@ namespace {
             s.stopGeneration = true;
             const Wanted           wanted(s);
             const std::scoped_lock engineLock(s.engineMutex);
+            refuseWhileBenchmarking(s);
             putAway(s);
             return Json::object().set("unloaded", true);
         }

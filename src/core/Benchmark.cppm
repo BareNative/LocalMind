@@ -175,6 +175,7 @@ Json measure(const std::vector<settings::Values>& configurations, const Level& l
     Loaded            current;
     settings::Values  loadedAs;
     double            loadSeconds = 0;
+    std::uint64_t     loadPeak    = 0;   // of the engine in memory
     Outputs           reference;
     bool              cancelled   = false;
     const std::size_t steps       = std::max<std::size_t>(1, configurations.size() * (level.warmups + level.runs) * level.prompts.size());
@@ -196,9 +197,11 @@ Json measure(const std::vector<settings::Values>& configurations, const Level& l
             if (!reused) {
                 tell("loading the model");
                 current.engine.reset();   // the memory of the last one is given back before the next is taken
+                Watch        loading;
                 const double start = util::seconds();
                 current            = load(values);
                 loadSeconds        = util::seconds() - start;
+                loadPeak           = loading.stop();
                 loadedAs           = values;
             }
             auto& engine = *current.engine;
@@ -237,7 +240,7 @@ Json measure(const std::vector<settings::Values>& configurations, const Level& l
             result.set("inUse", current.inUse).set("engine", description);
             result.set("loadSeconds", reused ? Json() : Json(loadSeconds));
             result.set("promptTokensPerSecond", spread(promptRates)).set("tokensPerSecond", spread(generationRates));
-            result.set("peakRamBytes", watch.stop()).set("vramBytes", description["vramBytes"]);
+            result.set("peakRamBytes", std::max(loadPeak, watch.stop())).set("vramBytes", description["vramBytes"]);
             result.set("expertHitRate", total.hits + total.misses > 0 ? Json(static_cast<double>(total.hits) / static_cast<double>(total.hits + total.misses)) : Json());
             result.set("acceptedDraftRate", total.drafted > 0 ? Json(static_cast<double>(total.accepted) / static_cast<double>(total.drafted)) : Json());
             result.set("stable", stable);
