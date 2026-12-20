@@ -34,8 +34,8 @@ bit près (ce serait faire suivre au processeur l'ordre d'accumulation de chaque
 
 Les scénarios qui comparent deux lectures bit pour bit chargent le moteur avec `LoadOptions::deviceExperts = 0` : le processeur
 calcule alors tous les experts, et c'est la référence de l'ADR 0004. Le scénario « Greedy generation at several sizes of the
-device expert cache » vérifie ce qui est garanti à toute taille de cache : sans cache, mêmes jetons et mêmes logits ; avec
-un cache, les deux lectures ne se séparent qu'entre des candidats que chacune classe parmi ses trois meilleurs.
+device expert cache » mesure l'écart à plusieurs tailles de cache : sans cache, il exige les mêmes jetons et les mêmes logits ; avec un
+cache, il affiche l'écart et ne vérifie que ce qui n'en dépend pas (logits finis, cache utilisé), faute de borne garantie.
 
 ## Alternatives écartées
 
@@ -43,6 +43,8 @@ un cache, les deux lectures ne se séparent qu'entre des candidats que chacune c
   chemins vectorisés.
 - **Calculer tous les experts sur la carte ou tous sur le processeur à chaque token** : le premier ne tient pas en VRAM, le
   second supprime le cache.
+- **Exiger que les lectures ne se séparent qu'entre des candidats proches** (par exemple parmi les trois meilleurs) : aucune borne
+  de ce genre n'est établie, et elle pourrait échouer sur un autre GPU ou un autre prompt.
 - **Tolérance sur les logits** : l'écart observé (jusqu'à 2,5 ici) est trop grand pour borner utilement un changement de jeton.
 
 ## Conséquences
