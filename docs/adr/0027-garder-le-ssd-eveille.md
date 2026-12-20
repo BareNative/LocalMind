@@ -25,7 +25,8 @@ environ 5 ms sans lecture. Découper chaque expert en 4 ou 8 lectures ne change 
 ## Décision
 
 Sous Linux, quand l'arène est ouverte en lectures directes, un fil lit un bloc de 4 Kio des experts toutes les 2 ms tant qu'un
-expert a été demandé dans les 500 dernières millisecondes. Il ne lit pas pendant la lecture d'un expert. Ces lectures ne sont pas
+expert a été demandé dans les 500 dernières millisecondes. Il n'en commence aucune pendant la lecture d'un expert ; celle qui est en cours quand une demande arrive n'est pas attendue
+(0,07 ms en médiane). Ces lectures ne sont pas
 comptées dans les figures du SSD. Un périphérique qui ne sert aucun de ses huit premiers blocs en 2 ms (disque à plateaux) est
 laissé tranquille.
 

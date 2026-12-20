@@ -259,7 +259,7 @@ private:
                 keeping.wait(lock, [&] { return stopping || asked(); });
                 continue;
             }
-            if (inFlight == 0 && !buffered) {   // never beside the read of an expert
+            if (inFlight == 0 && !buffered) {   // none is started while an expert is being read
                 const Extent extent = extents[choose() % extents.size()];
                 lock.unlock();
                 auto& file = files[extent.shard];
