@@ -6,10 +6,10 @@
 # LocalMind — tools
 # Role: Reference token ids of the Tekken tokenizer, produced by mistral-common.
 # Thread: single process | Alloc: heap
-# LLM: Writes tests/data/tokenizer_reference.json (v15), tokenizer_reference_<version>.json or tokenizer_reference_spm_v3.json; rerun it when a tokeniser file or mistral-common changes
+# LLM: Writes tests/data/tokenizer_reference.json (v15) and tokenizer_reference_images.json, tokenizer_reference_<version>.json or tokenizer_reference_spm_v3.json; rerun it when a tokeniser file or mistral-common changes
 """Reference token ids of the Tekken tokenizer, produced by mistral-common (tests/data/tokenizer_reference.json).
 
-    pip install mistral-common
+    pip install "mistral-common[image]"
     python3 tools/gen_tokenizer_reference.py path/to/tekken.json
 
 A tekken.json of version v3, v7, v11 or v13 gives tests/data/tokenizer_reference_<version>.json, with the conversations
@@ -26,10 +26,12 @@ import sys
 from pathlib import Path
 
 from mistral_common import __version__ as mistral_common_version
+from mistral_common.protocol.instruct.chunk import ImageChunk, TextChunk
 from mistral_common.protocol.instruct.messages import AssistantMessage, SystemMessage, ToolMessage, UserMessage
 from mistral_common.protocol.instruct.request import ChatCompletionRequest
 from mistral_common.protocol.instruct.tool_calls import Function, FunctionCall, Tool, ToolCall
 from mistral_common.tokens.tokenizers.mistral import MistralTokenizer
+from PIL import Image
 
 # Plain texts: each one goes through the pre-split and the byte-pair merges. Written with escapes where the source
 # would be ambiguous (invisible characters, combining marks).
@@ -111,6 +113,9 @@ CHATS = [
                   {"role": "assistant", "content": "On it.", "tool_calls": [{"id": "ccccccccc", "name": "ping", "arguments": "{}"}, {"id": "ddddddddd", "name": "get_time", "arguments": "{}"}, {"id": "eeeeeeeee", "name": "get_weather", "arguments": '{"city": "Oslo"}'}]},
                   {"role": "tool", "content": "rd", "tool_call_id": "ddddddddd"}, {"role": "tool", "content": "re", "tool_call_id": "eeeeeeeee"}, {"role": "tool", "content": "rc", "tool_call_id": "ccccccccc"},
                   ("assistant", "Done."), ("user", "Thanks")], "effort": "low", "tools": [WEATHER, CLOCK, BARE]},
+    {"messages": [("user", "One"), ("user", "Two")], "effort": None},
+    {"messages": [("system", "A"), ("system", "B"), ("user", "Hi")], "effort": None},
+    {"messages": [("user", "Hi"), ("assistant", "A"), ("assistant", "B"), ("user", "Go")], "effort": "low"},
     {"messages": [("system", "S"), ("user", "Weather in Paris?"), {"role": "assistant", "content": None, "tool_calls": [{"id": "abc123xyz", "name": "get_weather", "arguments": '{"city": "Zürich ☃"}'}]},
                   {"role": "tool", "content": "Schnee \u2603\nline two", "tool_call_id": "abc123xyz"}, ("assistant", "Snow."), ("user", "Thanks")], "effort": "max", "tools": [WEATHER]},
 ]
@@ -156,6 +161,47 @@ def build(messages, effort, tools):
             calls = [ToolCall(id=c["id"], function=FunctionCall(name=c["name"], arguments=c["arguments"])) for c in message.get("tool_calls", [])] if isinstance(message, dict) else []
             converted.append(AssistantMessage(content=content, tool_calls=calls or None))
     return ChatCompletionRequest(messages=converted, reasoning_effort=effort, tools=[Tool(function=Function(**t["function"])) for t in tools] or None)
+
+
+def picture(width, height):
+    return {"image": [width, height]}
+
+
+# Conversations that show images: parts are texts and images given by their dimensions, which alone make the tokens.
+IMAGE_CHATS = [
+    [("user", [picture(28, 28)])],
+    [("user", ["What is this?", picture(200, 120)])],
+    [("user", [picture(200, 120), "What is this?"])],
+    [("user", ["Compare", picture(57, 29), "with", picture(1, 1), "please."])],
+    [("user", ["One.", "Two.", picture(84, 84)])],
+    [("user", ["One.", "Two."])],
+    [("user", ["a", picture(1, 1), "b"]), ("user", ["c", "d"])],
+    [("user", [picture(30, 90), picture(90, 30)])],
+    [("user", ["Both?", picture(30, 90), picture(90, 30)])],
+    [("system", "Be brief."), ("user", ["Describe it.", picture(3000, 1000)])],
+    [("user", [picture(1541, 29), "A thin one"])],
+    [("user", ["Big.", picture(4000, 3000)])],
+    [("user", ["Look", picture(56, 56)]), ("assistant", "A square."), ("user", "Which colour?")],
+    [("user", "Hi"), ("assistant", "Hello."), ("user", ["", picture(100, 100), "And this?"])],
+    [("user", "First."), ("user", [picture(100, 100)])],
+    [("user", ["Before", picture(42, 42)]), ("user", "After.")],
+]
+
+
+def image_chats(tokenizer):
+    entries = []
+    for chat in IMAGE_CHATS:
+        messages, described = [], []
+        for role, content in chat:
+            if isinstance(content, str):
+                messages.append({"system": SystemMessage, "user": UserMessage, "assistant": AssistantMessage}[role](content=content))
+                described.append({"role": role, "content": content})
+                continue
+            chunks = [TextChunk(text=part) if isinstance(part, str) else ImageChunk(image=Image.new("RGB", tuple(part["image"]))) for part in content]
+            messages.append(UserMessage(content=chunks))
+            described.append({"role": role, "parts": [{"text": part} if isinstance(part, str) else part for part in content]})
+        entries.append({"messages": described, "ids": tokenizer.encode_chat_completion(ChatCompletionRequest(messages=messages)).tokens})
+    return entries
 
 
 def main():
@@ -210,6 +256,11 @@ def main():
     lines.append("}")
     out.write_text("\n".join(lines) + "\n", encoding="utf-8")
     print(f"{len(document['texts'])} texts, {len(document['chats'])} chats -> {out}")
+    if kind == "v15":
+        images = out.with_name("tokenizer_reference_images.json")
+        head = [f"{dump(key)}:{dump(document[key])}," for key in ("generator", "mistral_common", "tekken_sha256")]
+        chats = ",\n".join(dump(entry) for entry in image_chats(tokenizer))
+        images.write_text("\n".join(["{", *head, '"chats":[', chats, "]", "}"]) + "\n", encoding="utf-8")
 
 
 if __name__ == "__main__":

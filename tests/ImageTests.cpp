@@ -3,10 +3,13 @@
 // Created: 2026-12-20
 //
 // LocalMind — tests
-// Role: Scenarios of the images: the pixels of PNG and JPEG files against those of PIL, and the files that are refused.
+// Role: Scenarios of the images: the pixels of PNG and JPEG files against those of PIL, what is made of them for the encoder against
+//       mistral-common, and the files that are refused.
 // Thread: main thread | Alloc: heap
 // LLM: tests/data/image is the output of tools/gen_image_reference.py
 
+#include <cmath>
+#include <algorithm>
 #include <cstdint>
 #include <exception>
 #include <filesystem>
@@ -97,6 +100,48 @@ const Scenario imageFuzz{"A damaged file never makes the decoders read past it",
                     catch (const std::runtime_error&) {
                     }
                 }
+            }
+        });
+    });
+}};
+
+const Scenario imageGrid{"An image is cut into the tokens mistral-common cuts it into", [] {
+    given("the tiling of Mistral 5: patches of 14 pixels merged two by two, 1540 pixels at most", [&] {
+        const lm::image::Tiling tiling;
+        const auto              grid = [&](std::uint32_t w, std::uint32_t h) { return lm::image::gridOf(w, h, tiling); };
+        then("small images take a whole token, large ones are brought down with their proportions", [&] {
+            expect(grid(1, 1) == lm::image::Grid{1, 1}, "one pixel");
+            expect(grid(28, 29) == lm::image::Grid{1, 2}, "one pixel over a token");
+            expect(grid(1540, 1540) == lm::image::Grid{55, 55}, "the largest side");
+            expect(grid(4000, 3000) == lm::image::Grid{55, 42}, "a photograph");
+            expect(grid(100000, 10) == lm::image::Grid{55, 1}, "a side that would round to nothing");
+        });
+        then("a picture a pixel wide and very tall is prepared in the memory of its result", [] {
+            lm::image::Picture thin{1, 4'000'000, std::vector<std::uint8_t>(12'000'000, 128)};
+            const auto         pixels = lm::image::prepare(thin, {});
+            expect(pixels.width == 28 && pixels.height == 1540, "one column of tokens");
+            expect(std::abs(pixels.values.front() - (128.0F / 255.0F - 0.48145466F) / 0.26862954F) < 1e-4, "a flat picture stays flat");
+        });
+    });
+}};
+
+const Scenario imagePrepared{"What the encoder reads of a picture is what mistral-common gives it", [] {
+    given("samples of the resized and normalised planes of enlarged and reduced images", [&] {
+        const auto reference = Json::parse(fileOf("prepared.json"));
+        then("they agree within the rounding of the resize", [&] {
+            expect(reference.items().size() > 5, "the reference lists the files");
+            for (const auto& entry : reference.items()) {
+                const auto name    = entry["file"].asString();
+                const auto pixels  = lm::image::prepare(lm::image::decode(fileOf(name)), {});
+                const auto context = info(name);
+                expect(pixels.width == static_cast<std::uint32_t>(entry["width"].asInt()) && pixels.height == static_cast<std::uint32_t>(entry["height"].asInt()), "the dimensions");
+                const auto  stride = static_cast<std::size_t>(entry["stride"].asInt());
+                const auto& values = entry["values"].items();
+                expect((pixels.values.size() + stride - 1) / stride == values.size(), "the samples");
+                double worst = 0;
+                for (std::size_t i = 0; i < values.size() && i * stride < pixels.values.size(); ++i) worst = std::max(worst, std::abs(pixels.values[i * stride] - values[i].asNumber()));
+                // The vectorised resize of OpenCV rounds otherwise: at most a few hundredths of one level of grey.
+                expect(worst < 1e-3, "the values");
             }
         });
     });

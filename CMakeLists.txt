@@ -59,6 +59,7 @@ target_sources(localmind_core
         src/core/HubClient.cpp
         src/core/ImagePng.cpp
         src/core/ImageJpeg.cpp
+        src/core/ImagePrepare.cpp
         src/core/ModelFiles.cpp
         src/core/PlannerImpl.cpp
         src/core/EngineNemoChonk.cpp

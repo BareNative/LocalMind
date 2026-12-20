@@ -4,11 +4,12 @@
 # Created: 2026-12-20
 #
 # LocalMind — tools
-# Role: Writes small PNG and JPEG files of every kind LocalMind reads, with the digest of the RGB pixels the reference gives for each.
+# Role: Writes small PNG and JPEG files of every kind LocalMind reads, with the digest of the RGB pixels the reference gives for each, and
+#       samples of what mistral-common hands the vision encoder for some of them.
 # Thread: single | Alloc: heap
 # LLM: The files of tests/data/image are its output: change them by running it
 
-"""The reference is PIL, then the conversion to RGB of mistral-common.
+"""The reference is PIL, then the conversion to RGB of mistral-common (reference.json) and its image encoder (prepared.json).
 
     pip install "mistral-common[image]" pillow
     python3 tools/gen_image_reference.py tests/data/image
@@ -23,7 +24,8 @@ import sys
 import zlib
 from pathlib import Path
 
-from mistral_common.tokens.tokenizers.image import _convert_to_rgb
+from mistral_common.protocol.instruct.chunk import ImageChunk
+from mistral_common.tokens.tokenizers.image import ImageConfig, ImageEncoder, SpecialImageIDs, _convert_to_rgb
 from PIL import Image
 
 ADAM7 = [(0, 0, 8, 8), (4, 0, 8, 8), (0, 4, 4, 8), (2, 0, 4, 4), (0, 2, 2, 4), (1, 0, 2, 2), (0, 1, 1, 2)]
@@ -99,6 +101,15 @@ def jpeg(image, **options):
     return out.getvalue()
 
 
+def gradient():
+    """A gradient wider than the largest side of the model, which compresses to little."""
+    image = Image.new("RGB", (1700, 45))
+    image.putdata([((x // 7) % 256, (y * 5) % 256, ((x + y) // 3) % 256) for y in range(45) for x in range(1700)])
+    out = io.BytesIO()
+    image.save(out, "PNG", compress_level=9)
+    return out.getvalue()
+
+
 def cases():
     palette = [v for i in range(16) for v in (i * 16, 255 - i * 13, (i * 71) % 256)]
     for colour, depths in [(0, [1, 2, 4, 8, 16]), (2, [8, 16]), (3, [1, 2, 4, 8]), (4, [8, 16]), (6, [8, 16])]:
@@ -111,6 +122,7 @@ def cases():
     yield "stored.png", png(31, 17, 2, 8, 3, level=0)
     yield "fixed.png", png(31, 17, 2, 8, 4, strategy=zlib.Z_FIXED)
     yield "large.png", png(300, 221, 2, 8, 5, level=9)
+    yield "wide.png", gradient()
     yield "palette-alpha.png", png(19, 13, 3, 4, 6, palette=palette, transparency=bytes([0, 40, 90, 128, 200, 255, 17]))
     yield "grey-key.png", png(19, 13, 0, 8, 7, transparency=struct.pack(">H", 5))
     yield "grey-key4.png", png(19, 13, 0, 4, 8, transparency=struct.pack(">H", 5))
@@ -135,6 +147,24 @@ def cases():
     yield "kept-rgb.jpg", jpeg(picture(40, 24, "RGB", 7), quality=90, keep_rgb=True)
 
 
+# The images whose prepared pixels are compared: enlarged, reduced, and brought under the largest side of the model (1540).
+PREPARED = ["one.png", "narrow.png", "c2d8.png", "c6d8i.png", "large.png", "420.jpg", "grey.jpg", "optimised.jpg", "wide.png"]
+SAMPLES = 512
+
+
+def prepared(target):
+    encoder = ImageEncoder(ImageConfig(14, 1540, 2), SpecialImageIDs(10, 12, 13))
+    entries = []
+    for name in PREPARED:
+        encoded = encoder(ImageChunk(image=Image.open(io.BytesIO((target / name).read_bytes()))))
+        planes = encoded.image
+        values = planes.reshape(-1)
+        stride = max(1, values.size // SAMPLES) | 1   # odd, so that the samples visit every plane and column
+        entries.append({"file": name, "width": planes.shape[2], "height": planes.shape[1], "stride": stride,
+                        "values": [round(float(v), 6) for v in values[::stride]]})
+    return entries
+
+
 def main(target):
     target = Path(target)
     target.mkdir(parents=True, exist_ok=True)
@@ -144,6 +174,7 @@ def main(target):
         image = _convert_to_rgb(Image.open(io.BytesIO(data)))
         references.append({"file": name, "width": image.width, "height": image.height, "sha256": hashlib.sha256(image.tobytes()).hexdigest()})
     (target / "reference.json").write_text(json.dumps(references, separators=(",", ":")) + "\n")
+    (target / "prepared.json").write_text(json.dumps(prepared(target), separators=(",", ":")) + "\n")
 
 
 if __name__ == "__main__":

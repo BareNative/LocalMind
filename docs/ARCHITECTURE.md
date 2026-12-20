@@ -8,6 +8,7 @@ src/core/            le cœur, en modules C++23 (aucun en-tête propre ; les en-
   Util.cppm            lm.util       fichiers, processus, chemins
   Image.cppm           lm.image      images PNG et JPEG décodées comme PIL (ADR 0022)
     ImagePng.cpp, ImageJpeg.cpp        les décodeurs, sans dépendance
+    ImagePrepare.cpp                   grille de tokens, redimensionnement et normalisation de mistral-common
   Hardware.cppm        lm.hw         inventaire, télémétrie, sondes de débit
     HardwareProbe.cpp                  procfs/sysfs (Linux), API système (Windows, macOS)
     HardwareBench.cpp                  débits mémoire et SSD
