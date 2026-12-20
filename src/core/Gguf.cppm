@@ -19,6 +19,7 @@ module;
 #include <string>
 #include <string_view>
 #include <type_traits>
+#include <utility>
 #include <vector>
 export module lm.gguf;
 import lm.json;
@@ -72,6 +73,8 @@ namespace detail {
     constexpr std::uint64_t maxTensors     = std::uint64_t{1} << 20;
     constexpr std::uint64_t maxEntries     = std::uint64_t{1} << 16;
     constexpr std::uint32_t maxArrayDepth  = 4;
+    // Elements of the arrays that are kept, all together: each takes far more memory than in the file.
+    constexpr std::uint64_t maxKeptElements = std::uint64_t{1} << 20;
 
     enum ValueType : std::uint32_t { uint8, int8, uint16, int16, uint32, int32, float32, boolean, string, array, uint64, int64, float64 };
 
@@ -81,7 +84,8 @@ namespace detail {
         std::uint64_t position() const { return at; }
 
         std::string_view take(std::uint64_t count) {
-            if (count > maxHeaderBytes) throw std::runtime_error("GGUF: implausible length in the header");
+            // The limit holds for the header as a whole: many fields that are each small do not get past it.
+            if (count > maxHeaderBytes || at + count > maxHeaderBytes) throw std::runtime_error("GGUF: implausible length in the header");
             if (count > data.size() - at) throw Truncated{};
             const std::string_view taken = data.substr(at, count);
             at += count;
@@ -120,9 +124,12 @@ namespace detail {
             case array: {
                 if (depth >= maxArrayDepth) throw std::runtime_error("GGUF: arrays nested too deep");
                 const auto element = number<std::uint32_t>();
-                const auto count   = number<std::uint64_t>();
+                if (element > float64) throw std::runtime_error("GGUF: unknown metadata type " + std::to_string(element));   // even for an empty array
+                const auto count = number<std::uint64_t>();
                 if (count > maxHeaderBytes) throw std::runtime_error("GGUF: implausible array length");
                 Json out = Json::array();
+                if (keep && count > maxKeptElements - kept) throw std::runtime_error("GGUF: too many array elements in the metadata");
+                if (keep) kept += count;
                 for (std::uint64_t i = 0; i < count; ++i) {
                     Json item = this->value(element, keep, depth + 1);
                     if (keep) out.push(std::move(item));
@@ -135,7 +142,7 @@ namespace detail {
 
     private:
         std::string_view data;
-        std::uint64_t    at = 0;
+        std::uint64_t    at = 0, kept = 0;
     };
 
     inline Header read(std::string_view data) {
@@ -197,6 +204,12 @@ namespace detail {
             if (tensor.offset % alignment != 0 || tensor.offset > (std::uint64_t{1} << 50)) throw std::runtime_error("GGUF: misplaced data of " + tensor.name);
             tensor.offset += header.dataOffset;
         }
+        std::vector<std::pair<std::uint64_t, std::uint64_t>> ranges;   // offset and size of the tensors whose size is known
+        for (const auto& tensor : header.tensors)
+            if (tensor.size != 0) ranges.emplace_back(tensor.offset, tensor.size);
+        std::sort(ranges.begin(), ranges.end());
+        for (std::size_t i = 1; i < ranges.size(); ++i)
+            if (ranges[i - 1].first + ranges[i - 1].second > ranges[i].first) throw std::runtime_error("GGUF: the data of two tensors overlap");
         return header;
     }
 }   // namespace detail

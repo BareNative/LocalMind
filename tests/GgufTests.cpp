@@ -110,6 +110,18 @@ const Scenario ggufRefusals{"A GGUF header that contradicts itself is refused", 
         unknown.raw("a", 13, "");
         expect(refused(unknown.file()), "a metadata type that does not exist");
 
+        std::string emptyOfUnknown;
+        GgufWriter::number(emptyOfUnknown, std::uint32_t{99});
+        GgufWriter::number(emptyOfUnknown, std::uint64_t{0});
+        GgufWriter empty;
+        empty.raw("a", 9, emptyOfUnknown);
+        expect(refused(empty.file()), "an empty array of a type that does not exist");
+
+        GgufWriter wide;   // fields that are small, together beyond the limit of a header
+        std::string kilobyte(1 << 10, 'x');
+        for (std::uint32_t i = 0; i < (1U << 18) + 16; ++i) wide.entry("k" + std::to_string(i), kilobyte);
+        expect(refused(wide.file()), "a header past 256 MiB made of small fields");
+
         std::string deep;
         for (int i = 0; i < 8; ++i) GgufWriter::number(deep, std::uint32_t{9}), GgufWriter::number(deep, std::uint64_t{1});
         GgufWriter nested;
@@ -121,6 +133,17 @@ const Scenario ggufRefusals{"A GGUF header that contradicts itself is refused", 
         GgufWriter text;
         text.raw("a", 8, huge);
         expect(refused(text.file()), "a string longer than any header");
+
+        const auto many = [&](const char* key) {
+            std::string array;
+            GgufWriter::number(array, std::uint32_t{0});                  // of bytes
+            GgufWriter::number(array, std::uint64_t{(1U << 20) + 1});    // more of them than are kept
+            array.append((1U << 20) + 1, '\0');
+            GgufWriter writer;
+            writer.raw(key, 9, array);
+            return writer.file();
+        };
+        expect(refused(many("a")) && !refused(many("tokenizer.a")), "an array too large to keep, which the tokeniser's may be");
 
         const std::vector<char> data(1024);
         const auto tensor = [&](std::uint32_t type, const std::vector<std::uint64_t>& shape) {
@@ -138,6 +161,16 @@ const Scenario ggufRefusals{"A GGUF header that contradicts itself is refused", 
         same.tensor("t", 0, {4}, data.data(), 16);
         same.tensor("t", 0, {4}, data.data(), 16);
         expect(refused(same.file()), "a tensor given twice");
+
+        GgufWriter pair;
+        pair.tensor("a", 0, {16}, data.data(), 64);
+        pair.tensor("b", 0, {16}, data.data(), 64);
+        std::string overlapping = pair.file();
+        // The offset of "b" is the last field of the table: move it back into "a".
+        const std::size_t offsetOfB = overlapping.find(std::string("\1\0\0\0\0\0\0\0b", 9)) + 9 + 4 + 8 + 4;
+        std::uint64_t     moved     = 32;
+        std::memcpy(overlapping.data() + offsetOfB, &moved, sizeof moved);
+        expect(!refused(pair.file()) && refused(overlapping), "tensors that share bytes");
 
         const auto other = lm::gguf::parseHeader(tensor(2, {2, 128}));
         expect(other && other->tensors.front().size == 0 && lm::gguf::typeName(other->tensors.front().type) == "Q4_0", "a type that is not read is named, without a size");
