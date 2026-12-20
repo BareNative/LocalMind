@@ -32,7 +32,7 @@ function valueText(value) {
 export function createBenchmarkPanel(root, call, { models, loaded, changed }) {
     let repository = null, level = "quick", search = true, reference = true;
     let records = [], current = 0, other = -1, labels = {}, planEstimate = null;
-    let running = null, startedAt = 0, estimate = null, message = "", token = 0;
+    let running = null, startedAt = 0, estimate = null, message = "", token = 0, observed = false;
 
     const run = h("div", { class: "bench-run" });
     const results = h("div", { class: "bench-results" });
@@ -132,8 +132,9 @@ export function createBenchmarkPanel(root, call, { models, loaded, changed }) {
         const result = record.result;
         const choice = result.choice;
         const chosen = choice ? canonical({ ...(choice.under?.fixed ?? {}), ...(choice.values ?? {}) }) : null;
+        const seen = new Map();   // the same settings measured twice are two rows, matched across runs by their rank
         return result.configurations.map((config, index) => ({
-            key: canonical(config.settings), label: describe(config, index, result), config,
+            key: (() => { const settings = canonical(config.settings), rank = seen.get(settings) ?? 0; seen.set(settings, rank + 1); return `${settings}#${rank}`; })(), label: describe(config, index, result), config,
             isReference: !!result.reference && index === 0,
             isChosen: chosen != null && !(result.reference && index === 0) && canonical(config.settings) === chosen,
         }));
@@ -279,11 +280,21 @@ export function createBenchmarkPanel(root, call, { models, loaded, changed }) {
                 repository = loaded() ?? names[0] ?? null;
                 load();
                 refreshEstimate();
-            } else renderRun();
+            } else {
+                renderRun();
+                load();   // a benchmark puts the model away and loads it back: that is also when its results are new, whoever ran it
+            }
         },
         /** The benchmark part of the telemetry: null when none runs. */
         progress(state) {
-            if (!state) { if (running && running.fromTelemetry) { running = null; renderRun(); load(); } return; }
+            if (!state) {
+                const was = observed;
+                observed = false;
+                if (running && running.fromTelemetry) { running = null; renderRun(); }
+                if (was && !running) load();   // one that this page did not start ends: its results are new. A page that started it reloads itself
+                return;
+            }
+            observed = true;
             if (!running) { running = { fromTelemetry: true }; startedAt = Date.now() - 1000; }
             Object.assign(running, state);
             renderRun();
