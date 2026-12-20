@@ -204,8 +204,10 @@ public:
     virtual void run(const Program& program) = 0;
 
     // --- The vision encoder: matrices that stay in the host, many vectors at a time -----------------------------------
-    // Their buffers are allocated at the first call and hold until releaseEncoder(), whatever the sizes asked: the work is cut
-    // to fit them. Both throw std::runtime_error when the device cannot, its memory being full among other reasons.
+    // Their buffers have fixed sizes, are allocated at the first call and hold until releaseEncoder(). Vectors and queries are cut
+    // to fit them, however many; a matrix is not, nor a head: a matrix is at most 64 MiB, and the queries, keys and values of one
+    // head 32 MiB together, about twice what the tower of Mistral 5 asks at most. Both throw std::runtime_error beyond, and
+    // when the device cannot, its memory being full among other reasons.
 
     /// y[n] = W x[n] for `count` vectors, as lm::kernels::matmulBf16 up to the order of the sums. `columns` is a multiple of 4.
     virtual void matmul(const std::uint16_t* weights, std::size_t rows, std::size_t columns, const float* x, std::size_t count, float* y) = 0;

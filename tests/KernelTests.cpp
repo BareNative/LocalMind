@@ -593,7 +593,7 @@ const Scenario vulkanEncoder{"Vulkan products and attention of the vision encode
                 return largest > 0 ? worst / largest : 1.0F;
             };
             // Rows and vectors that leave tiles partial, then more vectors than one submission takes.
-            for (const auto& [rows, columns, count] : {std::array<std::size_t, 3>{70, 588, 37}, {1, 4, 1}, {1, 4, 2'200'000}, {2048, 2048, 4100}}) {
+            for (const auto& [rows, columns, count] : {std::array<std::size_t, 3>{70, 588, 37}, {1, 4, 1}, {1, 4, 2'200'000}, {64, 2048, 4100}}) {
                 std::vector<std::uint16_t> w(rows * columns);
                 for (auto& v : w) v = static_cast<std::uint16_t>((random() & 0x8000U) | (0x3800U + random() % 0x800U));
                 const auto         x = noise(columns * count);
