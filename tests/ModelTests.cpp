@@ -172,7 +172,7 @@ const Scenario cacheSizes{"Greedy generation at several sizes of the device expe
                     std::uint64_t hits = 0, misses = 0;
                 };
                 const auto read = [&](std::size_t chunk) {
-                    engine->reset();
+                    engine->restartCaches();   // both readings start with an empty expert cache, so that only the reading differs
                     Reading r;
                     const std::vector<float>* last = nullptr;
                     std::vector<float>        held;

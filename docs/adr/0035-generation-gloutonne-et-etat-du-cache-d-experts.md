@@ -12,16 +12,16 @@ même prompt ne placent pas les mêmes experts dans le cache, puisque le cache s
 lecture par morceaux demande les experts de plusieurs tokens à la fois.
 
 Mesuré le 2026-12-20 sur Mistral 5 Nano, Radeon AI PRO R9700 (RADV), un prompt de 81 tokens lu un à un puis par morceaux de 32,
-huit tokens générés en gloutonnerie :
+huit tokens générés en gloutonnerie, chaque lecture partant d'un cache d'experts vide :
 
 | Experts que le cache peut tenir | accès au cache / experts calculés par le CPU (un à un) | (par morceaux) | écart maximal entre les logits |
 | --- | --- | --- | --- |
 | 0 | 0 / 0 | 0 / 0 | 0 |
-| 2 000 | 14 331 / 10 589 | 17 978 / 6 942 | 1,86 |
-| 7 230 | 19 324 / 5 596 | 24 810 / 110 | 4,72 |
+| 2 000 | 14 331 / 10 589 | 9 353 / 15 567 | 1,47 |
+| 7 230 | 19 324 / 5 596 | 12 600 / 12 320 | 2,50 |
 
 Sans cache, les deux lectures donnent les mêmes logits au bit près. Avec un cache, elles se répartissent différemment entre
-la carte et le processeur, et les logits s'écartent de plusieurs unités : l'erreur de dernier bit d'un expert se propage
+la carte et le processeur, et les logits s'écartent de une à plusieurs unités : l'erreur de dernier bit d'un expert se propage
 de couche en couche. Sur ces huit tokens le choix glouton reste le même ; il change quand deux candidats
 sont proches (le cinquième token du ticket #118, 1413 contre 42182). La NVIDIA RTX 4060 Ti sous Windows (#151) montre la
 même chose : un seul pas BF16 sur une entrée déplace les logits jusqu'à 3,4.
@@ -43,7 +43,7 @@ un cache, les deux lectures ne se séparent qu'entre des candidats que chacune c
   chemins vectorisés.
 - **Calculer tous les experts sur la carte ou tous sur le processeur à chaque token** : le premier ne tient pas en VRAM, le
   second supprime le cache.
-- **Tolérance sur les logits** : l'écart observé (jusqu'à 4,7) est trop grand pour borner utilement un changement de jeton.
+- **Tolérance sur les logits** : l'écart observé (jusqu'à 2,5 ici) est trop grand pour borner utilement un changement de jeton.
 
 ## Conséquences
 
