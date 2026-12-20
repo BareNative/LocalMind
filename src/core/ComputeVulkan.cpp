@@ -489,7 +489,7 @@ namespace {
                 throw std::runtime_error("unsupported attention of the encoder");
             reserveEncoder();
             const float         scale   = 1.0F / std::sqrt(static_cast<float>(headDim));
-            const std::size_t   queries = std::max<std::size_t>(64, encoderWork / (count * 2 * headDim));
+            const std::size_t   queries = std::min<std::size_t>(maxGroups, std::max<std::size_t>(64, encoderWork / (count * 2 * headDim)));
             float* const        sent    = reinterpret_cast<float*>(encoderSent + encoderWeightBytes);
             const float* const  received = reinterpret_cast<const float*>(encoderReceived);
             for (std::size_t at = 0; at < width; at += headDim) {
@@ -503,7 +503,7 @@ namespace {
                     barrier();
                     dispatchEncoder(encoderAttendStep.pipeline,
                                     {static_cast<std::uint32_t>(count), static_cast<std::uint32_t>(headDim), static_cast<std::uint32_t>(first), static_cast<std::uint32_t>(part), std::bit_cast<std::uint32_t>(scale)},
-                                    static_cast<std::uint32_t>((part + 63) / 64), 1);
+                                    static_cast<std::uint32_t>(part), 1);
                     barrier();
                     if (first + part == count) copyRegion(encoder.buffer, encoderWeightBytes + encoderIoBytes, encoderDownload.buffer, 0, head);
                     submitAndWait();

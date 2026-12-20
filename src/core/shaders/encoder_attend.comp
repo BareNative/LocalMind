@@ -5,8 +5,9 @@
 // LocalMind — shaders
 // Role: One head of the full attention of the vision encoder: each query weighs the values of every position by the softmax of its
 // scaled products with their keys.
-// Thread: GPU invocations (64 per workgroup, one query each) | Alloc: none
-// LLM: `width` is a multiple of 4, at most 256. The softmax is taken in one pass: the sums are brought to each new highest score
+// Thread: GPU invocations (64 per workgroup, which shares one query) | Alloc: none
+// LLM: `width` is a multiple of 4, at most 256. The keys go by blocks of 64, one per invocation, and the softmax is taken in one
+// pass: the sums are brought to each new highest score. An invocation keeps one vec4 of the output: arrays of its own spill
 
 #version 450
 layout(local_size_x = 64) in;
@@ -20,29 +21,35 @@ layout(push_constant) uniform Parameters {
     float scale;
 } p;
 
+shared vec4 query[64];
+shared float score[64], weight[64];
+
 void main() {
-    if (gl_GlobalInvocationID.x >= p.queries) return;
-    const uint quads = p.width / 4u, me = p.first + gl_GlobalInvocationID.x;
+    const uint quads = p.width / 4u, me = p.first + gl_WorkGroupID.x, t = gl_LocalInvocationID.x;
     const uint keys = p.count * quads, values = 2u * p.count * quads;
-    vec4 query[64], sum[64];
-    for (uint i = 0u; i < quads; ++i) {
-        query[i] = x[me * quads + i];
-        sum[i] = vec4(0.0);
-    }
+    if (t < quads) query[t] = x[me * quads + t];
+    vec4 sum = vec4(0.0);   // of the t-th four values of the output, for t < quads
     float highest = -3.0e38, total = 0.0;
-    for (uint j = 0u; j < p.count; ++j) {
-        float score = 0.0;
-        for (uint i = 0u; i < quads; ++i) score += dot(query[i], x[keys + j * quads + i]);
-        score *= p.scale;
-        if (score > highest) {
-            const float shrink = exp(highest - score);
-            total *= shrink;
-            for (uint i = 0u; i < quads; ++i) sum[i] *= shrink;
-            highest = score;
+    for (uint block = 0u; block < p.count; block += 64u) {
+        const uint n = min(64u, p.count - block);
+        barrier();   // the query is written, or the weights of the last block are read
+        if (t < n) {
+            float product = 0.0;
+            for (uint i = 0u; i < quads; ++i) product += dot(query[i], x[keys + (block + t) * quads + i]);
+            score[t] = product * p.scale;
         }
-        const float weight = exp(score - highest);
-        total += weight;
-        for (uint i = 0u; i < quads; ++i) sum[i] += weight * x[values + j * quads + i];
+        barrier();
+        float top = highest;
+        for (uint a = 0u; a < n; ++a) top = max(top, score[a]);
+        const float shrink = exp(highest - top);
+        highest = top;
+        if (t < n) weight[t] = exp(score[t] - top);
+        barrier();
+        total *= shrink;
+        sum *= shrink;
+        for (uint a = 0u; a < n; ++a) total += weight[a];
+        if (t < quads)
+            for (uint a = 0u; a < n; ++a) sum += weight[a] * x[values + (block + a) * quads + t];
     }
-    for (uint i = 0u; i < quads; ++i) y[me * quads + i] = sum[i] / total;
+    if (t < quads) y[me * quads + t] = sum / total;
 }
