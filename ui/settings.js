@@ -62,11 +62,12 @@ export function createSettingsPanel(root, call, { reload, models, loaded }) {
     async function choose(arguments_) {
         if (busy) return;
         busy = true;
+        const target = repository;
         status.textContent = "Enregistrement…";
         try {
-            state = await call("setSetting", { repository, ...arguments_ });
-            status.textContent = "";
-        } catch (error) { status.textContent = `Réglage refusé : ${error.message}`; }
+            const result = await call("setSetting", { repository: target, ...arguments_ });
+            if (repository === target) { state = result; status.textContent = ""; }   // the model may have been switched meanwhile
+        } catch (error) { if (repository === target) status.textContent = `Réglage refusé : ${error.message}`; }
         busy = false;
         render();
     }
