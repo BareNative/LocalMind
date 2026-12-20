@@ -79,7 +79,8 @@ if(LOCALMIND_VULKAN)
         src/core/shaders/rms_norm.comp src/core/shaders/clamped_relu2.comp src/core/shaders/add.comp
         src/core/shaders/fp8_rows.comp src/core/shaders/layer_norm.comp src/core/shaders/indexer_scores.comp src/core/shaders/top_k.comp
         src/core/shaders/sparse_attend.comp src/core/shaders/fake_quant_blocks.comp
-        src/core/shaders/route.comp src/core/shaders/routed_expert.comp src/core/shaders/mix_experts.comp src/core/shaders/expert_args.comp)
+        src/core/shaders/route.comp src/core/shaders/routed_expert.comp src/core/shaders/mix_experts.comp src/core/shaders/expert_args.comp
+        src/core/shaders/encoder_matmul.comp src/core/shaders/encoder_attend.comp)
 endif()
 if(MSVC)
     # Every unit that imports the modules must be compiled with the same /utf-8 as they were, or MSVC warns (C5050).
