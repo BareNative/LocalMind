@@ -8,6 +8,7 @@
 // LLM: The offsets of the files written here are deliberately unaligned
 
 #include <algorithm>
+#include <chrono>
 #include <cstddef>
 #include <cstdint>
 #include <filesystem>
@@ -16,6 +17,7 @@
 #include <stdexcept>
 #include <string>
 #include <system_error>
+#include <thread>
 #include <vector>
 
 #include <webfront/testing/bdd/Core.hpp>
@@ -85,6 +87,36 @@ const Scenario arenaReads{"The expert arena gives the bytes of the weight file",
             expect(refused, "an arena whose slots are all held takes no other expert");
             expect(matches(held.wait(0), 5) && matches(held.wait(2), 7), "and those it holds stay");
         });
+    });
+}};
+
+const Scenario arenaKeepsTheDriveAwake{"The drive is kept awake while experts are asked for, and left alone after", [] {
+    given("an arena on a file system that takes direct reads", [] {});
+    then("small reads go on for a while after a request, count in no figure, then stop", [] {
+        constexpr std::size_t bytes = 6000, count = 4;
+        const PatternFile     file(count * bytes);
+        std::vector<lm::experts::Extent> extents;
+        for (std::size_t e = 0; e < count; ++e) extents.push_back({0, e * bytes, bytes});
+        lm::experts::Store store({file.path.string()}, extents, count * 12288, 2, 1);
+        std::this_thread::sleep_for(std::chrono::milliseconds(50));
+        expect(store.wakeReads() == 0, "nothing is read before an expert is asked for");
+        {
+            const std::vector<std::uint32_t> experts{0, 1};
+            const auto                       batch = store.request(experts, {});
+            expect(batch.wait(0) != nullptr && batch.wait(1) != nullptr, "the experts are read");
+        }
+        std::this_thread::sleep_for(std::chrono::milliseconds(100));
+#if !defined(__linux__)
+        expect(store.wakeReads() == 0, "only Linux keeps its drive awake");
+#else
+        if (!store.direct()) return skip("this file system refuses direct reads");
+        if (store.wakeReads() == 0) return skip("this device is too slow to be kept awake");
+        expect(store.traffic().reads == 2, "they are not counted with the experts");
+        std::this_thread::sleep_for(std::chrono::milliseconds(700));
+        const auto after = store.wakeReads();
+        std::this_thread::sleep_for(std::chrono::milliseconds(100));
+        expect(store.wakeReads() == after, "they stop when no expert is asked for any more");
+#endif
     });
 }};
 
