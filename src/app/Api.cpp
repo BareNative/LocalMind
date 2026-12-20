@@ -604,11 +604,11 @@ namespace {
         double expected = 0;
         for (const auto& values : configurations) expected += expectedSeconds(s, mock ? nullptr : &info, level, values);
 
-        {
+        {   // reserved under the lock the probes take theirs with: the two cannot both start
             const std::scoped_lock lock(s.mutex);
             if (s.benchFraction >= 0) throw std::runtime_error("the hardware probes are running: they would disturb the measurements");
+            if (s.benchmarking.exchange(true)) throw std::runtime_error("a benchmark is already running");
         }
-        if (s.benchmarking.exchange(true)) throw std::runtime_error("a benchmark is already running");
         struct Running {
             Services& s;
             ~Running() {
@@ -696,6 +696,7 @@ namespace {
             {
                 const std::scoped_lock lock(s.mutex);
                 if (s.benchFraction >= 0) throw std::runtime_error("the probes are already running");
+                refuseWhileBenchmarking(s);   // checked under the lock a benchmark reserves its slot with
                 s.benchFraction = 0;
             }
             try {
