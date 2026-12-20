@@ -54,6 +54,7 @@ target_sources(localmind_core
         src/core/OpenAi.cppm
         src/core/Trace.cppm
         src/core/Benchmark.cppm
+        src/core/BenchmarkRecords.cppm
         src/core/Tools.cppm
     PRIVATE
         src/core/HardwareProbe.cpp

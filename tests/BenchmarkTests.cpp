@@ -10,6 +10,7 @@
 // Every standard header TinyModel.hpp uses comes before the first import (GCC rejects them after it).
 #include <algorithm>
 #include <bit>
+#include <chrono>
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
@@ -34,7 +35,10 @@
 
 import lm.bench;
 import lm.engine;
+import lm.hw;
 import lm.json;
+import lm.model;
+import lm.records;
 import lm.settings;
 
 using namespace webfront::bdd;
@@ -142,6 +146,68 @@ const Scenario cancelling{"A benchmark that is cancelled stops and says so", [] 
             const auto             result = bench::measure({{}, with({"promptChunk=3"})}, tinyLevel(), load,
                                                            {[&](double, const std::string& stage) { stop = stop || stage.starts_with("configuration 2"); }, [&] { return stop; }});
             expect(result["cancelled"].asBool(false) && result["configurations"].items().size() == 1, "one result, marked cancelled");
+        });
+    });
+}};
+
+}   // namespace
+namespace {
+
+const Scenario keptResults{"Benchmark results are kept, and those that no longer apply say why", [] {
+    given("records written to a temporary directory, on a machine described by its inventory", [&] {
+        then("they are read back after a restart, only the last are kept, and a change of machine, driver, model or version makes them stale", [&] {
+            const auto directory = std::filesystem::temp_directory_path() / ("localmind-results-" + std::to_string(std::random_device{}()));
+            const auto path      = lm::records::pathOf(directory, "mistralai/Some Model");
+            expect(path.filename() == "mistralai--Some_Model.json" && lm::records::load(path).empty(), "nothing yet");
+
+            lm::hw::Inventory inventory;
+            inventory.cpu.name           = "a processor";
+            inventory.cpu.physicalCores  = 8;
+            inventory.memory.totalBytes  = (std::uint64_t{32} << 30) - 4096;
+            inventory.gpus.resize(1);
+            inventory.gpus[0].name   = "a card";
+            inventory.gpus[0].driver = "driver 1";
+            lm::model::ModelInfo model;
+            model.repository          = "mistralai/Some Model";
+            model.directory           = "/cache/snapshots/abc";
+            model.weights.totalBytes  = 1000;
+            const auto now            = lm::records::context(inventory, model, "0.2.0", 1);
+            expect(now["machine"]["memoryGiB"].asInt() == 32, "the memory is rounded");
+
+            for (int i = 0; i < 4; ++i) expect(lm::records::append(path, Json::object().set("date", std::to_string(i)).set("context", now), 3), "written");
+            const auto back = lm::records::load(path);
+            expect(back.size() == 3 && back.front()["date"].asString() == "1" && back.back()["date"].asString() == "3", "the last three, the oldest first");
+            expect(lm::records::stale(back.front()["context"], now).empty(), "they apply");
+
+            const auto why = [&](const lm::Json& later) { return lm::records::stale(now, later); };
+            auto       changed = inventory;
+            changed.gpus[0].driver = "driver 2";
+            expect(why(lm::records::context(changed, model, "0.2.0", 1)) == std::vector<std::string>{"driver"}, "a new driver");
+            changed.gpus[0].name = "another card";
+            expect(why(lm::records::context(changed, model, "0.2.0", 1)) == std::vector<std::string>{"machine"}, "another card");
+            auto other      = model;
+            other.directory = "/cache/snapshots/def";
+            auto  reloaded = model;
+            const auto weights = directory / "weights.safetensors";
+            std::filesystem::create_directories(directory);
+            std::ofstream(weights) << "abc";
+            reloaded.directory = directory.string();
+            reloaded.shards    = {"weights.safetensors"};
+            const auto before = lm::records::context(inventory, reloaded, "0.2.0", 1);
+            std::filesystem::last_write_time(weights, std::filesystem::last_write_time(weights) + std::chrono::hours(1));
+            expect(lm::records::stale(before, lm::records::context(inventory, reloaded, "0.2.0", 1)) == std::vector<std::string>{"model"}, "weights replaced by others of the same size");
+            expect(why(lm::records::context(inventory, other, "0.3.0", 2)) == std::vector<std::string>({"model", "version", "prompts"}), "another revision, version and prompts");
+
+            const auto marked = lm::records::withStaleness(back, lm::records::context(inventory, other, "0.2.0", 1));
+            expect(marked.items().size() == 3 && marked.items().front()["stale"].dump() == R"(["model"])", "each record says it");
+
+            std::ofstream(path, std::ios::trunc) << "not json";
+            expect(lm::records::load(path).empty() && lm::records::append(path, Json::object()), "a damaged file is not read");
+            expect(std::filesystem::exists(std::filesystem::path(path).concat(".unreadable")) && lm::records::load(path).size() == 1, "and is set aside, not overwritten");
+            std::ofstream(path, std::ios::trunc) << "damaged again";
+            expect(lm::records::append(path, Json::object()) && std::filesystem::exists(std::filesystem::path(path).concat(".unreadable.2")), "a second damage keeps the first copy");
+            expect(lm::records::timestamp().size() == 20 && lm::records::timestamp().back() == 'Z', "a date in UTC");
+            std::filesystem::remove_all(directory);
         });
     });
 }};

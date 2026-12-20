@@ -185,6 +185,10 @@ Prompts und beim Erzeugen (Median, kleinster und größter Lauf), Speicher, Tref
 Entwürfe und die Stelle, an der die Ausgaben von der Referenz abweichen ([ADR 0029](adr/0029-mesurer-les-configurations.md)).
 Strg+C bricht ab. Auf dem Entwicklungsrechner dauert ein kurzer Benchmark von Mistral 5 Nano etwa fünf Minuten.
 
+Die Ergebnisse bleiben im Datenverzeichnis von LocalMind, zusammen mit dem, worauf sie gemessen wurden: Rechner, GPU-Treiber,
+Modellrevision, LocalMind-Version. `--benchmark-results <owner/name>` gibt sie aus und nennt zu jedem den Grund, warum es nicht
+mehr gilt, wenn sich davon etwas geändert hat. Nichts verlässt den Rechner.
+
 ### Werkzeuge
 
 Die Oberfläche kann dem Modell einige eingebaute, nur lesende Funktionen anbieten: Datum und Uhrzeit sowie, mit

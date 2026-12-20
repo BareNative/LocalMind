@@ -184,6 +184,10 @@ prediction) with a fixed set of prompts, and prints JSON: load time, tokens per 
 of the reference ([ADR 0029](docs/adr/0029-mesurer-les-configurations.md)). Ctrl+C stops it. On the development machine a
 quick benchmark of Mistral 5 Nano takes about five minutes.
 
+The results are kept in LocalMind's data directory with what they were measured on: machine, GPU drivers, model revision,
+version of LocalMind. `--benchmark-results <owner/name>` prints them, and says of each why it no longer applies when one of
+those has changed. Nothing leaves the machine.
+
 ### Tools
 
 The interface can offer the model a few built-in, read-only functions: the date and time and, with `--tools-dir <folder>`,
