@@ -214,17 +214,23 @@ model::ModelInfo Hub::remoteInfo(const std::string& id) {
             return std::find_if(files.begin(), files.end(), [&](const model::File& f) { return f.name == name; });
         };
         std::vector<Source> sources;
-        const auto          weights = model::ggufFile(info.files, ref.quantisation);
+        auto weights = model::ggufFile(info.files, ref.quantisation);
+        if (!weights.empty() && !validFileName(weights.front().name)) weights.clear();   // a name the publisher chose is checked before it builds a request
         if (!weights.empty()) sources.push_back({repository, weights.front()});
-        // The configuration of the original model is the truth about a model (windows of attention, RoPE); the tokenizer, whichever has it.
-        std::string parametersFrom;
-        for (const char* name : {"params.json", "config.json", "tekken.json", "tokenizer.model.v3"}) {
-            const bool configuration = isConfiguration(name);
-            const auto first = configuration ? &originalFiles : &info.files, second = configuration ? &info.files : &originalFiles;
-            const auto firstRepository = configuration ? original : repository, secondRepository = configuration ? repository : original;
-            if (const auto f = has(*first, name); f != first->end()) sources.push_back({firstRepository, *f});
-            else if (const auto g = has(*second, name); g != second->end()) sources.push_back({secondRepository, *g});
-        }
+        // One configuration, the original model's before the quantisation repository's (windows of attention, RoPE), and one tokenizer, the
+        // quantisation repository's before the original's; each by its own order of names.
+        const auto pick = [&](std::initializer_list<const char*> names, bool originalFirst) {
+            const std::pair<const std::vector<model::File>*, const std::string*> places[2] = {
+                {originalFirst ? &originalFiles : &info.files, originalFirst ? &original : &repository}, {originalFirst ? &info.files : &originalFiles, originalFirst ? &repository : &original}};
+            for (const auto& [files, from] : places)
+                for (const char* name : names)
+                    if (const auto f = has(*files, name); f != files->end() && validFileName(name)) {
+                        sources.push_back({*from, *f});
+                        return;
+                    }
+        };
+        pick({"params.json", "config.json"}, true);
+        pick({"tekken.json", "tokenizer.model.v3"}, false);
         for (const auto& source : sources) {
             if (isConfiguration(source.file.name) && info.parameters.isNull()) {
                 const auto text = fetch(source.repository, source.file.name, " --max-time 30");
@@ -232,7 +238,6 @@ model::ModelInfo Hub::remoteInfo(const std::string& id) {
                 else {
                     try {
                         info.parameters = Json::parse(text.output);
-                        parametersFrom  = source.repository;
                     }
                     catch (const std::exception&) {
                     }
