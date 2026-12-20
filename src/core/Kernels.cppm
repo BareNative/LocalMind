@@ -20,7 +20,8 @@ module;
 #include <numeric>
 #include <thread>
 #include <vector>
-#if defined(__AVX2__) && defined(__FMA__)
+// MSVC never defines __FMA__: its /arch:AVX2 includes FMA.
+#if defined(__AVX2__) && (defined(__FMA__) || defined(_MSC_VER))
 #include <immintrin.h>
 #define LM_AVX2 1
 #endif
