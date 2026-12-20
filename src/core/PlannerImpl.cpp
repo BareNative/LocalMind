@@ -221,14 +221,18 @@ Plan place(const model::ModelInfo& model, const Machine& machine, const Request&
         // One embedding row per token: never worth VRAM.
         if (take(ram, w.embeddingBytes)) add("Table d'embeddings", Tier::ram, w.embeddingBytes, "une ligne par token");
         else add("Table d'embeddings", Tier::ssd, w.embeddingBytes, "une ligne par token, lecture directe");
-        // The tower is computed by the CPU from its BF16 weights, mapped: it takes no device memory. Kept in memory, it is read
-        // once; otherwise each new image may read it again from the storage.
+        // The BF16 weights of the tower are never kept in device memory: with a GPU they pass through it layer by layer (ADR 0026),
+        // and without one the CPU computes it. Kept in memory, it is read once; otherwise each new image may read it again
+        // from the storage.
         if (request.vision && w.visionBytes > 0) {
-            if (take(ram, w.visionBytes)) add("Encodeur vision", Tier::ram, w.visionBytes, "BF16, calculé par le CPU ; lu à la première image");
+            if (take(ram, w.visionBytes)) add("Encodeur vision", Tier::ram, w.visionBytes, machine.hasGpu ? "BF16, passé au GPU couche par couche ; lu à la première image" : "BF16, calculé par le CPU ; lu à la première image");
             else add("Encodeur vision", Tier::ssd, w.visionBytes, "lu à la demande");
         }
         else if (w.visionBytes > 0)
             add("Encodeur vision", Tier::ssd, w.visionBytes, "non chargé (pas d'image)");
+        // What the engine keeps free for the encoder's buffers while it reads an image.
+        if (request.vision && w.visionBytes > 0 && machine.hasGpu && take(vram, 512 * MiB))
+            add("Marge de l'encodeur vision", Tier::vram, 512 * MiB, "libre hors des images");
 
         // Experts: hottest first. The drafter of multi-token prediction is loaded only where it was measured to pay (ADR
         // 0010): a machine that computes on its CPU and keeps every routed expert in memory beside it. On a GPU the pass

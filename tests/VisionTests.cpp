@@ -4,7 +4,7 @@
 //
 // LocalMind — tests
 // Role: Scenarios of the vision tower: a tiny one with random weights against what the classes of the reference make of the same inputs,
-//       and the engine that shows images to a tiny model.
+//       the same tower with a GPU, and the engine that shows images to a tiny model.
 // Thread: single | Alloc: heap
 // LLM: tests/data/vision/tiny.safetensors comes from tools/gen_vision_reference.py, with the sizes of tinyTower()
 
@@ -14,6 +14,7 @@
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
+#include <cstdlib>
 #include <cstring>
 #include <filesystem>
 #include <fstream>
@@ -34,7 +35,9 @@
 #include "Support.hpp"
 #include "TinyModel.hpp"
 
+import lm.compute;
 import lm.engine;
+import lm.hw;
 import lm.image;
 import lm.json;
 import lm.kernels;
@@ -70,6 +73,20 @@ struct Checkpoint {
     }
 };
 
+using Held = std::map<std::string, std::vector<std::uint16_t>>;
+
+/// The weights of the tiny tower, copied into `held` where 16-bit values may be read.
+lm::vision::Weights weightsOf(const Checkpoint& file, Held& held) {
+    return [&file, &held](const std::string& name, const std::vector<std::uint64_t>& shape) {
+        const auto& t = file.tensors.at(name);
+        if (t.shape != shape || t.dtype != lm::model::DType::bf16) throw std::runtime_error("unexpected tensor " + name);
+        auto& values = held[name];
+        values.resize(t.size / 2);
+        std::memcpy(values.data(), file.data.data() + t.offset, t.size);
+        return static_cast<const std::uint16_t*>(values.data());
+    };
+}
+
 lm::vision::Config tinyTower() {
     lm::vision::Config c;
     c.dim = 64, c.hidden = 96, c.layers = 2, c.heads = 4, c.textDim = 80;
@@ -81,15 +98,8 @@ const Scenario visionReference{"The vision tower makes of an image what the clas
     then("the embeddings of the image tokens are those of the reference", [] {
         const Checkpoint file(std::string(LOCALMIND_TEST_DATA) + "/vision/tiny.safetensors");
         // The weights are copied where 16-bit values may be read.
-        std::map<std::string, std::vector<std::uint16_t>> held;
-        const lm::vision::Tower tower(tinyTower(), [&](const std::string& name, const std::vector<std::uint64_t>& shape) {
-            const auto& t = file.tensors.at(name);
-            if (t.shape != shape || t.dtype != lm::model::DType::bf16) throw std::runtime_error("unexpected tensor " + name);
-            auto& values = held[name];
-            values.resize(t.size / 2);
-            std::memcpy(values.data(), file.data.data() + t.offset, t.size);
-            return values.data();
-        });
+        Held                    held;
+        const lm::vision::Tower tower(tinyTower(), weightsOf(file, held));
         for (const auto& [number, height, width] : {std::tuple{0, 56U, 84U}, std::tuple{1, 28U, 28U}}) {
             const std::string which = std::to_string(number);
             const lm::image::Pixels pixels{width, height, file.floats("input." + which)};
@@ -110,6 +120,69 @@ const Scenario visionReference{"The vision tower makes of an image what the clas
         }
         const lm::image::Pixels pixels{28, 28, file.floats("input.1")};
         expect(tower.encode(pixels, [] { return false; }).empty(), "an abandoned encoding gives nothing");
+    });
+}};
+
+// The tolerance of ADR 0026: the device sums in another order, then both round to BF16, so a value may land one step apart.
+const Scenario visionOnDevice{"The vision tower computed with a GPU gives the embeddings of the CPU", [] {
+    given("every Vulkan adapter of the machine", [] {});
+    then("each image gives the same embeddings, within a hundredth of the largest", [] {
+        if (!lm::compute::available()) return skip("built without the GPU engine");
+        const Checkpoint        file(std::string(LOCALMIND_TEST_DATA) + "/vision/tiny.safetensors");
+        Held                    held;
+        const lm::vision::Tower tower(tinyTower(), weightsOf(file, held));
+        const bool              softwareGpu = std::getenv("LOCALMIND_TEST_SOFTWARE_GPU") != nullptr;
+        int                     tested      = 0;
+        for (const auto& gpu : lm::hw::enumerateVulkan()) {
+            if (gpu.kind == lm::hw::GpuKind::software && !softwareGpu) continue;
+            const auto device      = lm::compute::open(gpu.vulkanIndex);
+            auto       accelerator = lm::vision::acceleratorOf(*device);
+            // Counted, so that a silent return to the CPU does not pass for the device.
+            int        products = 0, attentions = 0;
+            const auto matmul = accelerator.matmul;
+            const auto attend = accelerator.attend;
+            accelerator.matmul = [&](const std::uint16_t* w, std::size_t rows, std::size_t columns, const float* x, std::size_t count, float* y) {
+                matmul(w, rows, columns, x, count, y);
+                ++products;
+            };
+            accelerator.attend = [&](const float* q, const float* k, const float* v, std::size_t count, std::size_t width, std::size_t headDim, float* out) {
+                attend(q, k, v, count, width, headDim, out);
+                ++attentions;
+            };
+            ++tested;
+            for (const auto& [number, height, width] : {std::tuple{0, 56U, 84U}, std::tuple{1, 28U, 28U}}) {
+                const lm::image::Pixels pixels{width, height, file.floats("input." + std::to_string(number))};
+                products = attentions = 0;
+                const auto onDevice = tower.encode(pixels, {}, accelerator), onCpu = tower.encode(pixels);
+                double     error = 0, largest = 0;
+                for (std::size_t i = 0; i < std::min(onDevice.size(), onCpu.size()); ++i) {
+                    error   = std::max(error, std::abs(static_cast<double>(onDevice[i]) - onCpu[i]));
+                    largest = std::max(largest, std::abs(static_cast<double>(onCpu[i])));
+                }
+                expect(onDevice.size() == onCpu.size() && error < 0.01 * largest, "the embeddings");
+                // The patch convolution, seven products and one attention in each of the two layers, then the merger and the adapter.
+                expect(products == 1 + 2 * 7 + 3 && attentions == 2, "the device computed every product and attention");
+            }
+        }
+        if (softwareGpu) expect(tested > 0, "a Vulkan adapter is found for the software job");
+        else if (tested == 0) skip("no hardware GPU");
+    });
+}};
+
+const Scenario visionFallback{"An image the GPU fails to encode is encoded by the CPU", [] {
+    given("an accelerator that runs out of memory half way", [] {});
+    then("the embeddings are those of the CPU, and the memory is given back", [] {
+        const Checkpoint        file(std::string(LOCALMIND_TEST_DATA) + "/vision/tiny.safetensors");
+        Held                    held;
+        const lm::vision::Tower tower(tinyTower(), weightsOf(file, held));
+        const lm::image::Pixels pixels{28, 28, file.floats("input.1")};
+        int                     released = 0;
+        lm::vision::Accelerator failing;
+        failing.matmul  = [](const std::uint16_t*, std::size_t rows, std::size_t, const float*, std::size_t count, float* y) { std::fill(y, y + rows * count, 0.0F); };
+        failing.attend  = [](const float*, const float*, const float*, std::size_t, std::size_t, std::size_t, float*) { throw std::runtime_error("out of device memory"); };
+        failing.release = [&] { ++released; };
+        expect(tower.encode(pixels, {}, failing) == tower.encode(pixels), "the CPU starts the image again");
+        expect(released == 1, "what the device held is given back");
     });
 }};
 

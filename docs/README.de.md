@@ -71,7 +71,7 @@ Die Oberfläche ist derzeit auf Französisch.
 | SSD-Ebene: Experten, die nicht in den RAM passen, werden per Direktzugriff in eine RAM-Arena gelesen ([ADR 0013](adr/0013-lectures-directes-des-experts.md)) | funktioniert unter Linux, Windows und macOS |
 | Nutzungsprofil der Experten, von Sitzung zu Sitzung gespeichert vom Planer und zum Füllen der Experten-Caches beim Laden verwendet ([ADR 0014](adr/0014-profil-d-usage-des-experts.md)) | funktioniert |
 | Geroutete Experten eines Blocks werden beim Generieren vor seinem Mixer gestartet ([ADR 0015](adr/0015-experts-lances-avant-le-melangeur.md)) | funktioniert; mit GPU 8 bis 14 % mehr Tokens/s, ohne kein Gewinn |
-| Bilder (PNG, JPEG) mit Mistral 5 Nano, in der Oberfläche, der API und mit `--run --image` | funktioniert; der Bildencoder läuft auf der CPU: etwa zwei Minuten für ein Bild von 1024×768 auf dem Entwicklungsrechner |
+| Bilder (PNG, JPEG) mit Mistral 5 Nano, in der Oberfläche, der API und mit `--run --image` | funktioniert; bei einem Bild von 1024×768 auf dem Entwicklungsrechner beginnt die Antwort nach etwa 75 s, davon 12 im Bildencoder auf der GPU; auf der CPU braucht allein der Encoder etwa zweieinhalb Minuten |
 | Dichte Mistral-Modelle (7B v0.3, Nemo, Small, Ministral) | laufen auf der CPU, die Schichten, die ins VRAM passen, auf der GPU; Logits mit `transformers` verglichen. Quantisierte (Ministral 3) noch nicht |
 
 ## Leistung

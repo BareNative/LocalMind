@@ -71,7 +71,7 @@ The interface is currently in French.
 | SSD tier: experts that do not fit in RAM read with direct I/O into a RAM arena ([ADR 0013](docs/adr/0013-lectures-directes-des-experts.md)) | works on Linux, Windows and macOS |
 | Expert usage profile kept from one session to the next used by the planner and to fill the expert caches at load ([ADR 0014](docs/adr/0014-profil-d-usage-des-experts.md)) | works |
 | Routed experts of a block started before its mixer, while generating ([ADR 0015](docs/adr/0015-experts-lances-avant-le-melangeur.md)) | works; 8 to 14 % more tokens/s with a GPU, no gain without |
-| Images (PNG, JPEG) with Mistral 5 Nano, in the interface, the API and `--run --image` | works; the vision encoder runs on the CPU: about two minutes for a 1024×768 image on the development machine |
+| Images (PNG, JPEG) with Mistral 5 Nano, in the interface, the API and `--run --image` | works; for a 1024×768 image on the development machine, the answer starts after about 75 s, 12 of them in the vision encoder on the GPU; on the CPU the encoder alone takes about two and a half minutes |
 | Dense Mistral models (7B v0.3, Nemo, Small, Ministral) | run on the CPU, the layers that fit in VRAM on the GPU; logits compared with `transformers`. Quantised ones (Ministral 3) not yet |
 
 ## Performance

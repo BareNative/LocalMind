@@ -9,7 +9,7 @@ src/core/            le cœur, en modules C++23 (aucun en-tête propre ; les en-
   Image.cppm           lm.image      images PNG et JPEG décodées comme PIL (ADR 0022)
     ImagePng.cpp, ImageJpeg.cpp        les décodeurs, sans dépendance
     ImagePrepare.cpp                   grille de tokens, redimensionnement et normalisation de mistral-common
-  Vision.cppm          lm.vision     tour vision de Mistral 5 : encodeur Pixtral, fusion de patchs, adaptateur (référence CPU)
+  Vision.cppm          lm.vision     tour vision de Mistral 5 : encodeur Pixtral, fusion de patchs, adaptateur (référence CPU ; produits et attention sur GPU)
   Hardware.cppm        lm.hw         inventaire, télémétrie, sondes de débit
     HardwareProbe.cpp                  procfs/sysfs (Linux), API système (Windows, macOS)
     HardwareBench.cpp                  débits mémoire et SSD
@@ -86,7 +86,7 @@ Lu dans le checkpoint (60 861 tenseurs) :
 | Tronc : 32 mixers GDP, 8 attentions sparse, experts partagés, routeurs | 6,5 Gio | à chaque token |
 | Tête de sortie | 1,5 Gio | à chaque token |
 | Table d'embeddings | 1,5 Gio | une ligne par token |
-| Encodeur vision | 3,1 Gio | seulement avec une image, et par le CPU |
+| Encodeur vision | 3,1 Gio | seulement avec une image, depuis la RAM |
 | Tête de prédiction multi-tokens (MTP) | 1,7 Gio | facultative |
 
 Trois propriétés du modèle servent le placement :
@@ -175,10 +175,11 @@ courant suit une autre conversation. `reset()` les oublie.
 **Images.** Le tokenizer écrit une image comme sa grille de jetons `[IMG]` ; le moteur remplace chacun, dans le prompt, par un id
 au-delà du vocabulaire qui désigne une place d'une image (`vision::Gallery`, ADR 0023). La reprise de la conversation et les
 préfixes gardés comparent ces ids : deux images ne se confondent pas, et une image déjà vue n'est pas réencodée. La tour vision
-n'est lue qu'au premier prompt qui montre une image. Elle est calculée par le CPU, et le planificateur la place donc en
-mémoire et jamais en VRAM. C'est lent : sur un Ryzen 9 3900X, l'ordre de deux minutes pour une image de 1024 × 768.
+n'est lue qu'au premier prompt qui montre une image. Ses poids restent en mémoire : avec un GPU, ses produits et son attention
+y sont calculés, les poids passant par un tampon fixe (ADR 0026), soit environ 12 s pour une image de 1024 × 768 sur une Radeon
+AI PRO R9700 ; sans GPU, le CPU la calcule, en deux minutes et demie environ sur un Ryzen 9 3900X.
 
-Limites actuelles : images pour Mistral 5 seulement, encodées sur le CPU ; une seule conversation est gardée « vivante »
+Limites actuelles : images pour Mistral 5 seulement ; une seule conversation est gardée « vivante »
 (les autres ne reprennent que de leur préfixe).
 
 Où part le temps avec le GPU (Radeon AI PRO R9700, par token) : experts routés 28 ms, mixers GDP 20 ms, experts
