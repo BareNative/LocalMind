@@ -200,11 +200,12 @@ namespace {
     }
 
     /// What the engine may take of a unified memory: what the plan found available, less what stays on the host (the
-    /// embedding table and the expert arena). A limit of the caller bounds the engine on its own, not this pool. 0, no cap, on the CPU alone and on an adapter with a memory of its own.
+    /// embedding table and the expert arena). The result never exceeds a limit the caller gave the plan. 0, no cap, on the CPU alone and on an adapter with a memory of its own.
     std::uint64_t deviceLimit(Services& s, const model::ModelInfo& info, const plan::Plan& placement, int gpu, std::uint64_t arenaBytes) {
         if (gpu < 0 || !s.machine().unified) return 0;
         const std::uint64_t host = info.weights.embeddingBytes + arenaBytes;
-        return placement.ramBudget > host ? placement.ramBudget - host : 1;   // 1: nothing fits, which 0 would not say
+        const std::uint64_t pool = placement.ramBudget > host ? placement.ramBudget - host : 1;   // 1: nothing fits, which 0 would not say
+        return std::min(pool, std::max<std::uint64_t>(placement.vramBudget, 1));   // vramBudget holds the caller's limit
     }
 
     /// An arena of `gib` GiB.
