@@ -119,8 +119,9 @@ Machine describe(const hw::Inventory& inventory, const hw::Sample& now, const Js
 }
 
 std::vector<Machine> presets() {
+    // Throughputs measured on the target machines (issues #65 and #66, README); `assumptions` says which figures are not.
     const auto make = [](const char* name, const char* gpu, bool unified, double vramGiB, double ramGiB, unsigned cores, double ram, double pcie, double ssd, double gpuRate,
-                         const char* assumptions) {
+                         double expertRate, const char* assumptions) {
         Machine m;
         m.name         = name;
         m.gpuName      = gpu;
@@ -134,17 +135,19 @@ std::vector<Machine> presets() {
         m.pcieGBps     = pcie;
         m.ssdGBps      = ssd;
         m.gpuGBps      = gpuRate;
-        m.expertGBps   = 0.5 * cores;   // as for a machine that was not measured
+        m.expertGBps   = expertRate;
         m.assumptions  = assumptions;
         return m;
     };
     return {
-        make("Windows · Core i7 + GeForce RTX 4060 Ti 16 Go", "GeForce RTX 4060 Ti 16 GB", false, 15.0, 26.0, 8, 50, 10, 3.5, 120,
-             "32 Gio de RAM supposés ; la 4060 Ti est câblée en PCIe 4.0 x8 (environ 10 Go/s utiles) ; NVMe PCIe 4.0"),
-        make("Linux · Ryzen 9 3900 + Radeon AI PRO R9700 32 Go", "Radeon AI PRO R9700", false, 30.5, 80.0, 12, 32, 23, 6, 150,
-             "96 Gio de DDR4, PCIe 4.0 x16, NVMe PCIe 4.0"),
-        make("macOS · Apple M2, 16 Go unifiés", "Apple M2", true, 11.0, 11.0, 4, 60, 0, 2.5, 60, "environ 11 Gio utilisables sur 16 ; SSD interne"),
-        make("AMD Strix Halo, 128 Go unifiés", "Radeon 8060S", true, 110.0, 110.0, 16, 110, 0, 5, 110, "LPDDR5X-8000 quatre canaux, GTT porté à environ 112 Gio"),
+        make("Windows · Core i7-8700 + GeForce RTX 4060 Ti 16 Go", "GeForce RTX 4060 Ti 16 GB", false, 15.6, 12.5, 6, 23, 6.5, 1.5, 65, 2.0,
+             "mesuré sur une machine de 16 Go de RAM (12,5 Gio disponibles) ; NVMe PCIe 3.0"),
+        make("Linux · Ryzen 9 3900X + Radeon AI PRO R9700 32 Go", "Radeon AI PRO R9700", false, 30.5, 80.0, 12, 32, 23, 6.6, 150, 6,
+             "96 Gio de DDR4 ; débits du GPU et du SSD mesurés, ceux de la mémoire, du lien PCIe et du calcul des experts supposés"),
+        make("macOS · Apple M2, 16 Go unifiés", "Apple M2", true, 11.0, 11.0, 8, 75, 44, 3.4, 8, 3.4,
+             "environ 11 Gio utilisables sur 16 ; SSD interne ; débits du GPU et du calcul des experts tirés d'une génération mesurée"),
+        make("AMD Strix Halo, 128 Go unifiés", "Radeon 8060S", true, 110.0, 110.0, 16, 110, 0, 5, 110, 8,
+             "machine non mesurée : tout est supposé (LPDDR5X-8000 quatre canaux, GTT porté à environ 112 Gio)"),
     };
 }
 
