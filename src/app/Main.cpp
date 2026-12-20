@@ -87,6 +87,10 @@ void usage() {
               "      [--image <file>]                  a PNG or JPEG image shown with the prompt (repeatable)\n"
               "      [--cpu | --gpu <vulkan index>] [the settings below]\n"
               "\n"
+              "  --benchmark <owner/name>       measure a local model and print the figures as JSON (Ctrl+C: stop)\n"
+              "      [--level quick|thorough] [the settings below]\n"
+              "      [--no-reference]           do not measure the CPU reference the outputs are compared with\n"
+              "\n"
               "  --probe                        print the hardware inventory as JSON and exit\n"
               "  --bench                        run the throughput probes (memory, PCIe, SSD), print them and exit\n"
               "  --local                        print the local models and their placement and exit\n"
@@ -111,6 +115,7 @@ int main(int argc, char** argv) {
     std::string                         port, address, origin, ui, oneShot, oneShotArguments = "{}";
     lm::api::Options                    options;
     lm::api::RunOptions                 run;
+    lm::api::BenchmarkOptions           measuring;
     const auto                          flags = lm::api::settingFlags();
     for (std::size_t i = 0; i < arguments.size(); ++i) {
         const auto& a    = arguments[i];
@@ -142,6 +147,9 @@ int main(int argc, char** argv) {
         else if (a == "--temperature") run.temperature = std::stof(next());
         else if (a == "--seed") run.seed = std::stoull(next());
         else if (a == "--settings") oneShot = "settings";
+        else if (a == "--benchmark") measuring.repository = next();
+        else if (a == "--level") measuring.level = next();
+        else if (a == "--no-reference") measuring.reference = false;
         else if (a == "--cpu") run.settings.push_back("device=cpu");
         else if (a == "--gpu") {
             run.settings.push_back("device=" + next());
@@ -167,7 +175,7 @@ int main(int argc, char** argv) {
         }
     }
 
-    const bool serving = run.repository.empty() && oneShot.empty();
+    const bool serving = run.repository.empty() && oneShot.empty() && measuring.repository.empty();
 #if defined(__linux__)
     // No display server (SSH session, container): the window cannot exist, the browser interface can.
     if (serving && !headless && std::getenv("DISPLAY") == nullptr && std::getenv("WAYLAND_DISPLAY") == nullptr) {
@@ -213,6 +221,18 @@ int main(int argc, char** argv) {
         std::fprintf(stderr, "\n%s\n", stats.c_str());
         lm::api::stop();
         return stats.find("\"error\"") == std::string::npos ? 0 : 1;
+    }
+    if (!measuring.repository.empty()) {
+        measuring.settings = run.settings;
+        std::signal(SIGINT, [](int) { interrupted = true; });   // the measurements done so far are printed
+        std::signal(SIGTERM, [](int) { interrupted = true; });
+        const auto result = lm::api::benchmark(
+            measuring, [](double fraction, const std::string& stage) { std::fprintf(stderr, "\r%3.0f %%  %-64s", 100 * fraction, stage.c_str()); },
+            [] { return interrupted.load(); });
+        std::fputs("\n", stderr);
+        std::puts(result.c_str());
+        lm::api::stop();
+        return result.starts_with("{\"error\"") ? 1 : 0;
     }
     if (!oneShot.empty()) {
         std::puts(lm::api::callNow(oneShot, oneShotArguments).c_str());

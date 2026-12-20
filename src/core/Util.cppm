@@ -29,6 +29,14 @@ module;
 #define LM_POPEN_MODE "r"
 #define LM_PCLOSE pclose
 #endif
+#if defined(_WIN32)
+#include <windows.h>
+#include <psapi.h>
+#elif defined(__APPLE__)
+#include <mach/mach.h>
+#else
+#include <unistd.h>
+#endif
 export module lm.util;
 
 export namespace lm::util {
@@ -148,6 +156,24 @@ inline std::filesystem::path hubCacheDirectory() {
     if (const auto home = env("HF_HOME"); !home.empty()) return std::filesystem::path(home) / "hub";
     if (const auto xdg = env("XDG_CACHE_HOME"); !xdg.empty()) return std::filesystem::path(xdg) / "huggingface" / "hub";
     return homeDirectory() / ".cache" / "huggingface" / "hub";
+}
+
+/// Memory of this process that is in physical memory now, mapped files included; 0 when the system does not say.
+inline std::uint64_t residentBytes() {
+#if defined(_WIN32)
+    PROCESS_MEMORY_COUNTERS counters{};
+    return K32GetProcessMemoryInfo(GetCurrentProcess(), &counters, sizeof counters) != 0 ? static_cast<std::uint64_t>(counters.WorkingSetSize) : 0;
+#elif defined(__APPLE__)
+    mach_task_basic_info   info{};
+    mach_msg_type_number_t count = MACH_TASK_BASIC_INFO_COUNT;
+    if (task_info(mach_task_self(), MACH_TASK_BASIC_INFO, reinterpret_cast<task_info_t>(&info), &count) != KERN_SUCCESS) return 0;
+    return static_cast<std::uint64_t>(info.resident_size);
+#else
+    std::ifstream statm("/proc/self/statm");
+    std::uint64_t total = 0, resident = 0;
+    if (!(statm >> total >> resident)) return 0;
+    return resident * static_cast<std::uint64_t>(sysconf(_SC_PAGESIZE));
+#endif
 }
 
 /// LocalMind's own data directory (benchmark results, expert profiles, settings).

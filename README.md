@@ -172,6 +172,18 @@ the arithmetic the model was trained with: the outputs differ. An adapter whose 
 dot products computes them the same way; with any other, the experts stay in floats. The float products stay the default
 and the reference.
 
+### Benchmark
+
+```sh
+build/localmind --benchmark <owner/name> [--level quick|thorough] [settings]
+```
+
+measures the settings given (without any, what LocalMind would do) after the reference (processor alone, no multi-token
+prediction) with a fixed set of prompts, and prints JSON: load time, tokens per second on the prompt and in generation
+(median, least and greatest of the runs), memory, expert cache hit rate, accepted drafts, and where the outputs leave those
+of the reference ([ADR 0029](docs/adr/0029-mesurer-les-configurations.md)). Ctrl+C stops it. On the development machine a
+quick benchmark of Mistral 5 Nano takes about five minutes.
+
 ### Tools
 
 The interface can offer the model a few built-in, read-only functions: the date and time and, with `--tools-dir <folder>`,

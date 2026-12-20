@@ -53,6 +53,7 @@ target_sources(localmind_core
         src/core/Engine.cppm
         src/core/OpenAi.cppm
         src/core/Trace.cppm
+        src/core/Benchmark.cppm
         src/core/Tools.cppm
     PRIVATE
         src/core/HardwareProbe.cpp
@@ -150,6 +151,7 @@ if(LOCALMIND_BUILD_TESTS)
         tests/Main.cpp
         tests/CoreTests.cpp
         tests/SettingsTests.cpp
+        tests/BenchmarkTests.cpp
         tests/TokenizerTests.cpp
         tests/ImageTests.cpp
         tests/VisionTests.cpp

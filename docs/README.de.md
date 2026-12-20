@@ -173,6 +173,18 @@ schneller, aber nicht die Arithmetik des Trainings, die Ausgaben weichen also ab
 Skalarprodukte bietet, berechnet sie ebenso; mit jeder anderen bleiben die Experten in Gleitkomma. Die
 Gleitkommaprodukte bleiben die Voreinstellung und die Referenz.
 
+### Benchmark
+
+```sh
+build/localmind --benchmark <owner/name> [--level quick|thorough] [Einstellungen]
+```
+
+misst die angegebenen Einstellungen (ohne Angabe: was LocalMind tun würde) nach der Referenz (nur Prozessor, ohne
+Multi-Token-Vorhersage) mit einem festen Satz von Prompts und gibt JSON aus: Ladezeit, Tokens pro Sekunde beim Lesen des
+Prompts und beim Erzeugen (Median, kleinster und größter Lauf), Speicher, Trefferquote des Experten-Caches, angenommene
+Entwürfe und die Stelle, an der die Ausgaben von der Referenz abweichen ([ADR 0029](adr/0029-mesurer-les-configurations.md)).
+Strg+C bricht ab. Auf dem Entwicklungsrechner dauert ein kurzer Benchmark von Mistral 5 Nano etwa fünf Minuten.
+
 ### Werkzeuge
 
 Die Oberfläche kann dem Modell einige eingebaute, nur lesende Funktionen anbieten: Datum und Uhrzeit sowie, mit

@@ -190,6 +190,7 @@ namespace {
         void                      clearState();
         const std::vector<float>* forward(std::int32_t token, bool wantLogits) override;
         std::uint64_t             position() const override { return fed.size(); }
+        void                      restartCaches() override;
         bool                      acceptsImages() const override { return seesImages; }
         std::vector<std::int32_t> draft(std::int32_t next) override;
         std::vector<std::vector<float>> forwardMany(std::span<const std::int32_t> tokens) override;
@@ -526,6 +527,7 @@ namespace {
         std::vector<std::uint32_t>              prior;   // [layer * experts + expert], from the saved profile
         std::vector<std::uint32_t>              ranking;   // what warm() has to bring in: keys, most used first
         std::size_t                             warmed = 0;
+        std::vector<float>                      loadedProfile;   // what rankExperts() was given, for restartCaches()
         std::optional<Helper>                   helper;   // last: it stops before what its jobs use goes
     };
 
@@ -722,6 +724,21 @@ namespace {
         for (auto& layer : slotOf) std::fill(layer.begin(), layer.end(), -1);
         std::fill(slotOwner.begin(), slotOwner.end(), UINT32_MAX);
         slotsUsed = 0;
+    }
+
+    void NemoChonk::restartCaches() {
+        reset();
+        // A device that holds every expert was filled at load and keeps them: there is nothing it could hold differently.
+        if (!slotOwner.empty() && slotOwner.size() < usage.size() * g.experts) forgetCachedExperts();
+        if (store) store->clear();
+        for (auto& layer : usage) std::fill(layer.begin(), layer.end(), 0);
+        cacheRandom.seed(12345);
+        ranking.clear();
+        warmed = 0;
+        seedProfile(loadedProfile);
+        rankExperts(loadedProfile);
+        while (warm(256)) {
+        }
     }
 
     experts::Store::Heat NemoChonk::heat() const {
@@ -986,6 +1003,7 @@ namespace {
             }
         }
 
+        loadedProfile = options.expertProfile;
         rankExperts(options.expertProfile);
         residual.resize(streams * g.dim);
         logits.resize(g.vocabulary);
