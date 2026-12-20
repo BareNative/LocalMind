@@ -221,6 +221,39 @@ const Scenario expertComputeRate{"The planner counts the time the processor take
     });
 }};
 
+const Scenario unifiedPartialTrunk{"On a unified memory a trunk too large for it still goes to the device as far as it fits", [] {
+    given("an Apple-like machine whose available memory is smaller than the trunk and head of Mistral 5 Nano", [&] {
+        then("the device takes what fits beside a small expert arena, within the budget the engine is given", [&] {
+            constexpr std::uint64_t GiB = std::uint64_t{1} << 30;
+            const auto              info = nano();
+            lm::plan::Machine       machine;
+            machine.hasGpu = true, machine.unified = true, machine.vramBytes = 8 * GiB, machine.ramBytes = 8 * GiB;
+            machine.ramGBps = 75, machine.gpuGBps = 110, machine.ssdGBps = 3, machine.expertGBps = 5;
+            const auto plan  = lm::plan::place(info, machine);
+            const auto arena = std::uint64_t{plan.expertsRam} * info.weights.bytesPerExpert;
+            std::uint64_t device = 0;
+            for (const auto& a : plan.allocations)
+                if (a.tier == lm::plan::Tier::vram) device += a.bytes;
+            expect(!plan.fits, "the trunk as a whole does not fit");
+            expect(device > 2 * GiB, "most of what is left goes to the device");
+            expect(arena <= GiB && plan.expertsRam > 0, "the arena is kept small");
+            // What the application gives the engine is the budget less the host's share (deviceLimit in Api.cpp).
+            expect(device + info.weights.embeddingBytes + arena <= plan.vramBudget, "the engine's cap holds the planned part");
+            expect(plan.bytesPerTokenVram > 0, "and it is read from the device");
+
+            // With room for the whole trunk, the arena still comes before the device's cache of experts.
+            machine.vramBytes = machine.ramBytes = 16 * GiB;
+            const auto roomy = lm::plan::place(info, machine);
+            expect(roomy.expertsSsd > 0 && roomy.expertsVram > 0, "experts on the device and on the SSD");
+            expect((std::uint64_t{roomy.expertsRam} + 1) * info.weights.bytesPerExpert > GiB, "beside an arena of 1 GiB");
+
+            machine.vramBytes = machine.ramBytes = 8 * GiB;
+            const auto limited = lm::plan::place(info, machine, {.vramLimitBytes = GiB});
+            expect(limited.vramBytes <= GiB, "a limit of the caller is kept");
+        });
+    });
+}};
+
 const Scenario integratedGpuMemory{"Memory of an integrated GPU", [] {
     given("an integrated GPU, with unified memory or with a carve-out reserved by the firmware", [&] {
         then("the planner counts the carve-out as the memory of the GPU and the rest as shared", [&] {

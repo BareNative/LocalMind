@@ -47,3 +47,4 @@ qui suit les choix existants n'en demande pas.
 | [0024](0024-mesurer-le-calcul-des-experts.md) | Mesurer le débit auquel le processeur calcule les experts | proposée |
 | [0025](0025-mtp-quand-la-carte-ne-garde-qu-une-partie-des-experts.md) | MTP quand la carte ne garde qu'une partie des experts : une proposition, couche par couche | proposée |
 | [0026](0026-encodeur-vision-sur-le-gpu.md) | Calculer l'encodeur vision sur le GPU sans y garder ses poids | proposée |
+| [0027](0027-arene-des-experts-en-memoire-unifiee.md) | En mémoire unifiée, garder une arène aux experts, puis donner au GPU ce qui tient | proposée |
