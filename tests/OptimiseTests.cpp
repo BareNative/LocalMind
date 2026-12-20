@@ -96,7 +96,17 @@ const Scenario searching{"The automatic choice keeps the values that are clearly
             context.threads = 8;
             bench::Session session({"tiny", {{"one", "?"}}, 8, 0, 2}, load);
             Json           measured = Json::array();
-            const Json     choice   = optimise::search(session, context, measured);
+            const Json     choice   = optimise::search(session, context, {}, measured);
+            const auto     firstLoads = loads;
+
+            settings::Values held;
+            held.parse("promptChunk=8");
+            bench::Session again({"tiny", {{"one", "?"}}, 8, 0, 2}, load);
+            Json           others = Json::array();
+            const Json     kept   = optimise::search(again, context, held, others);
+            bool           always = true;
+            for (const auto& c : others.items()) always = always && c["settings"]["promptChunk"].asInt() == 8;
+            expect(always && !kept["values"].contains("promptChunk") && kept["values"]["mtp"].asString() == "on", "a setting given to the search is held");
 
             expect(!choice.isNull(), "something was chosen");
             expect(choice["values"]["mtp"].asString() == "on" && choice["values"]["promptChunk"].asInt() == 128, "what is clearly faster");
@@ -111,7 +121,7 @@ const Scenario searching{"The automatic choice keeps the values that are clearly
             }
             expect(neverDifferent, "what changes the results is not tried");
             expect(dropped, "a chunk clearly slower is given up after one run");
-            expect(loads < measured.items().size(), "live settings reuse the loaded engine");
+            expect(firstLoads < measured.items().size(), "live settings reuse the loaded engine");
         });
     });
 }};
@@ -130,6 +140,11 @@ const Scenario applying{"A measured choice applies to a load unless what was ask
             asked.parse("device=cpu");
             out = optimise::applied(measured, asked, &used);
             expect(!out.has("mtp") && out.get("promptChunk").asInt() == 8 && !used, "another device: nothing measured holds");
+            const Json held = Json::parse(R"({"values":{"mtp":"on"},"under":{"device":"cpu","fixed":{"device":"cpu"}}})");
+            expect(!optimise::applied(held, settings::Values{}, &used).has("mtp") && !used, "measured on a device that was given: a load that does not ask for it");
+            settings::Values cpu;
+            cpu.parse("device=cpu");
+            expect(optimise::applied(held, cpu, &used).has("mtp") && used, "the same one asked");
             expect(optimise::applied({}, asked, &used).get("promptChunk").asInt() == 8 && !used, "no measurement");
         });
     });

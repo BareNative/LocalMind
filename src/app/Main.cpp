@@ -90,7 +90,7 @@ void usage() {
               "  --benchmark <owner/name>       measure a local model and print the figures as JSON (Ctrl+C: stop)\n"
               "      [--level quick|thorough] [the settings below]\n"
               "      [--no-reference]           do not measure the CPU reference the outputs are compared with\n"
-              "      [--optimise]               search the fastest settings; later loads apply them\n"
+              "      [--optimise]               search the fastest settings, keeping those given; later loads apply them\n"
               "  --benchmark-results <owner/name>   print the results kept for a model, and why any is out of date\n"
               "\n"
               "  --probe                        print the hardware inventory as JSON and exit\n"

@@ -725,7 +725,7 @@ namespace {
                 if (one.isNull()) break;
                 measured.push(std::move(one));
             }
-            Json choice = session.cancelled() ? Json() : optimise::search(session, context, measured);
+            Json choice = session.cancelled() ? Json() : optimise::search(session, context, asked.empty() ? settings::Values{} : asked.front(), measured);
             result      = session.report(std::move(measured));
             if (!choice.isNull()) result.set("choice", std::move(choice));
         }

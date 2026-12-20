@@ -139,7 +139,7 @@ struct BenchmarkOptions {
     std::string              repository, level = "quick";
     std::vector<std::string> settings;    // "id=value"; none: what LocalMind would do
     bool                     reference = true;
-    bool                     optimise  = false;   // search the fastest settings (lm.optimise); `settings` is then not used
+    bool                     optimise  = false;   // search the fastest settings (lm.optimise); `settings` are then held fixed
 };
 /// Returns the measurements as JSON ({"error": ...} on failure); blocks until they are done or `cancelled` says so.
 std::string benchmark(const BenchmarkOptions& options, const std::function<void(double fraction, const std::string& stage)>& progress = {},

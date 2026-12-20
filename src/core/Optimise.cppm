@@ -63,6 +63,12 @@ settings::Values applied(const Json& measured, const settings::Values& asked, bo
         const Json value = asked.get(id);
         if (!value.isNull() && value.dump() != measured["under"][id].dump()) return asked;
     }
+    // What the search itself was given to measure under has to be asked of the load too.
+    for (const char* id : conditions)
+        if (const Json& fixed = measured["under"]["fixed"][id]; !fixed.isNull()) {
+            const Json value = asked.get(id);
+            if ((value.isNull() ? settings::find(id)->fallback : value).dump() != fixed.dump()) return asked;
+        }
     settings::Values out;
     for (const auto& [id, value] : measured["values"].members()) {
         try {
@@ -76,12 +82,13 @@ settings::Values applied(const Json& measured, const settings::Values& asked, bo
     return out;
 }
 
-/// Measures what LocalMind does without the list, then the other values of each setting in the order of the list, keeping
-/// each one that is clearly faster than what was kept so far. `configurations` receives every result. Returns the choice:
-/// {values: {id: value}, why: {id: {value, over, use, gain, reason}}, under: {id: value}}, or null when nothing could be
+/// Measures what LocalMind does with the `fixed` settings, then the other values of each setting in the order of the list, keeping
+/// each one that is clearly faster than what was kept so far; a fixed setting is not tried. `configurations` receives every
+/// result. Returns the choice:
+/// {values: {id: value}, why: {id: {value, over, use, gain, reason}}, under: {id: value, fixed: {id: value}}}, or null when nothing could be
 /// measured or the search was cancelled.
-Json search(bench::Session& session, const settings::Context& context, Json& configurations) {
-    settings::Values chosen;
+Json search(bench::Session& session, const settings::Context& context, const settings::Values& fixed, Json& configurations) {
+    settings::Values chosen = fixed, found;
     Json             why = Json::object();
     Json             best = session.measure(chosen);
     if (best.isNull()) return {};
@@ -89,6 +96,7 @@ Json search(bench::Session& session, const settings::Context& context, Json& con
     if (best.contains("error")) return {};
     for (const auto& setting : settings::all()) {
         const std::string id(setting.id);
+        if (fixed.has(id)) continue;
         for (const auto& candidate : settings::candidates(setting, context)) {
             // What the engine runs with now, or what the list says when the load does not tell.
             const Json current = chosen.has(id) ? chosen.get(id) : best["inUse"].contains(id) ? best["inUse"][id] : setting.fallback;
@@ -125,14 +133,15 @@ Json search(bench::Session& session, const settings::Context& context, Json& con
                             .set("gain", gain)
                             .set("reason", std::string(text)));
             chosen = std::move(trial);
+            found.set(id, candidate);
             best   = std::move(result);
         }
     }
     Json under = Json::object();
     for (const char* id : conditions) under.set(id, chosen.has(id) ? chosen.get(id) : best["inUse"].contains(id) ? best["inUse"][id] : settings::find(id)->fallback);
     // The planner decides the device memory and the arena: a load that names one is another condition.
-    under.set("vramGiB", chosen.has("vramGiB") ? chosen.get("vramGiB") : Json(0)).set("expertRamGiB", Json());
-    return Json::object().set("values", chosen.toJson()).set("why", std::move(why)).set("under", std::move(under));
+    under.set("vramGiB", chosen.has("vramGiB") ? chosen.get("vramGiB") : Json(0)).set("expertRamGiB", chosen.get("expertRamGiB")).set("fixed", fixed.toJson());
+    return Json::object().set("values", found.toJson()).set("why", std::move(why)).set("under", std::move(under));
 }
 
 }   // namespace lm::optimise
