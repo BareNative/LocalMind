@@ -141,9 +141,9 @@ const Scenario visionPlacement{"The vision encoder stays off the graphics card, 
         };
         const auto placed = where(machine);
         expect(info.weights.visionBytes > 0 && placed.size() == 1 && placed[0].first == lm::plan::Tier::ram && placed[0].second == info.weights.visionBytes, "in memory, whole");
-        machine.hasGpu = false, machine.ramBytes = 8 * GiB;
+        machine.hasGpu = false, machine.ramBytes = 4 * GiB;   // 2 GiB once the system has its share
         const auto tight = where(machine);
-        expect(tight.size() == 1 && tight[0].first == lm::plan::Tier::ssd, "in storage on a small machine");
+        expect(tight.size() == 1 && tight[0].first == lm::plan::Tier::ssd, "in storage on a machine whose memory cannot hold it");
     });
 }};
 
