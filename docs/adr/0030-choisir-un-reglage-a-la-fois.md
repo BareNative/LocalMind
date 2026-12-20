@@ -21,6 +21,7 @@ combinaisons : une dizaine de réglages à deux ou trois valeurs en feraient des
 - Une configuration dont la première course est plus de 25 % sous la plus lente gardée est abandonnée.
 - Le choix est rangé avec le résultat du benchmark, avec pour chaque valeur ce qu'elle remplace, le gain mesuré et la raison.
   Un chargement l'applique **sous** ce qui est demandé : ce que l'utilisateur fixe l'emporte.
+- Les réglages donnés à la recherche restent fixes, et son choix ne vaut que pour un chargement qui les demande aussi.
 - Il n'est appliqué que sous les conditions où il a été mesuré (périphérique, contexte, mémoire accordée, arithmétique) et tant
   qu'il n'est pas périmé (machine, pilote, modèle, version). Sinon l'estimation du plan de placement reste seule.
 

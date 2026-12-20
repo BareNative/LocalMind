@@ -145,6 +145,8 @@ const Scenario applying{"A measured choice applies to a load unless what was ask
             settings::Values cpu;
             cpu.parse("device=cpu");
             expect(optimise::applied(held, cpu, &used).has("mtp") && used, "the same one asked");
+            const Json threads = Json::parse(R"({"values":{"mtp":"on"},"under":{"fixed":{"threads":6}}})");
+            expect(!optimise::applied(threads, settings::Values{}, &used).has("mtp"), "any setting that was held, not only a condition");
             expect(optimise::applied({}, asked, &used).get("promptChunk").asInt() == 8 && !used, "no measurement");
         });
     });

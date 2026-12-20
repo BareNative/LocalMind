@@ -64,11 +64,12 @@ settings::Values applied(const Json& measured, const settings::Values& asked, bo
         if (!value.isNull() && value.dump() != measured["under"][id].dump()) return asked;
     }
     // What the search itself was given to measure under has to be asked of the load too.
-    for (const char* id : conditions)
-        if (const Json& fixed = measured["under"]["fixed"][id]; !fixed.isNull()) {
-            const Json value = asked.get(id);
-            if ((value.isNull() ? settings::find(id)->fallback : value).dump() != fixed.dump()) return asked;
-        }
+    for (const auto& [id, fixed] : measured["under"]["fixed"].members()) {
+        const auto* setting = settings::find(id);
+        if (!setting) return asked;
+        const Json value = asked.get(id);
+        if ((value.isNull() ? setting->fallback : value).dump() != fixed.dump()) return asked;
+    }
     settings::Values out;
     for (const auto& [id, value] : measured["values"].members()) {
         try {
