@@ -232,7 +232,7 @@ int main(int argc, char** argv) {
         std::fputs("\n", stderr);
         std::puts(result.c_str());
         lm::api::stop();
-        return result.starts_with("{\"error\"") ? 1 : 0;
+        return result.find("\"error\":") == std::string::npos ? 0 : 1;   // a configuration that failed counts too
     }
     if (!oneShot.empty()) {
         std::puts(lm::api::callNow(oneShot, oneShotArguments).c_str());

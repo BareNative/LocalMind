@@ -633,6 +633,32 @@ namespace {
         }
         putAway(s);
 
+        // The model that was there is loaded again however the measurements end, an exception included.
+        std::string restoreError;
+        struct Restore {
+            std::function<void()> run;
+            bool                  done = false;
+            void now() {
+                if (!std::exchange(done, true)) run();
+            }
+            ~Restore() { now(); }
+        } restore{[&] {
+            if (previous.empty() || s.shuttingDown) return;
+            try {
+                tell(1, "loading the model again");
+                if (previous == mockRepository) install(s, engine::loadMock(s.mockTokenizer), previous, {}, {}, {});
+                else {
+                    model::ModelInfo before;
+                    if (!s.hub->findLocal(previous, before)) throw std::runtime_error(previous + " is not on this machine any more");
+                    loadEngine(s, before, previousValues, previousRequest);
+                }
+            }
+            catch (const std::exception& e) {
+                restoreError = e.what();
+                std::fprintf(stderr, "LocalMind: %s could not be loaded again after the benchmark: %s\n", previous.c_str(), e.what());
+            }
+        }};
+
         const bench::Loader load = [&](const settings::Values& values) {
             if (mock) return bench::Loaded{engine::loadMock(s.mockTokenizer), Json::object()};
             const auto options = loadOptions(s, info, values, {}, s.defaultGpu());
@@ -642,20 +668,8 @@ namespace {
         Json       result = bench::measure(configurations, level, load, {tell, stop});
         result.set("repository", repository).set("expectedSeconds", expected).set("reference", reference);
 
-        if (!previous.empty() && !s.shuttingDown) {
-            tell(1, "loading the model again");
-            try {
-                if (previous == mockRepository) install(s, engine::loadMock(s.mockTokenizer), previous, {}, {}, {});
-                else {
-                    model::ModelInfo before;
-                    if (!s.hub->findLocal(previous, before)) throw std::runtime_error(previous + " is not on this machine any more");
-                    loadEngine(s, before, previousValues, previousRequest);
-                }
-            }
-            catch (const std::exception& e) {
-                result.set("restoreError", e.what());
-            }
-        }
+        restore.now();
+        if (!restoreError.empty()) result.set("restoreError", restoreError);
         return result;
     }
 
