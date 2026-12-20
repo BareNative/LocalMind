@@ -1,0 +1,48 @@
+// SPDX-License-Identifier: Apache-2.0 OR CECILL-B
+// Author: Ambroise Leclerc
+// Created: 2026-12-20
+//
+// LocalMind — shaders
+// Role: One head of the full attention of the vision encoder: each query weighs the values of every position by the softmax of its
+// scaled products with their keys.
+// Thread: GPU invocations (64 per workgroup, one query each) | Alloc: none
+// LLM: `width` is a multiple of 4, at most 256. The softmax is taken in one pass: the sums are brought to each new highest score
+
+#version 450
+layout(local_size_x = 64) in;
+layout(std430, set = 0, binding = 1) readonly buffer Input { vec4 x[]; };   // queries, keys then values, `count` rows of each
+layout(std430, set = 0, binding = 2) writeonly buffer Output { vec4 y[]; };
+layout(push_constant) uniform Parameters {
+    uint count;
+    uint width;
+    uint first;   // the queries of this dispatch
+    uint queries;
+    float scale;
+} p;
+
+void main() {
+    if (gl_GlobalInvocationID.x >= p.queries) return;
+    const uint quads = p.width / 4u, me = p.first + gl_GlobalInvocationID.x;
+    const uint keys = p.count * quads, values = 2u * p.count * quads;
+    vec4 query[64], sum[64];
+    for (uint i = 0u; i < quads; ++i) {
+        query[i] = x[me * quads + i];
+        sum[i] = vec4(0.0);
+    }
+    float highest = -3.0e38, total = 0.0;
+    for (uint j = 0u; j < p.count; ++j) {
+        float score = 0.0;
+        for (uint i = 0u; i < quads; ++i) score += dot(query[i], x[keys + j * quads + i]);
+        score *= p.scale;
+        if (score > highest) {
+            const float shrink = exp(highest - score);
+            total *= shrink;
+            for (uint i = 0u; i < quads; ++i) sum[i] *= shrink;
+            highest = score;
+        }
+        const float weight = exp(score - highest);
+        total += weight;
+        for (uint i = 0u; i < quads; ++i) sum[i] += weight * x[values + j * quads + i];
+    }
+    for (uint i = 0u; i < quads; ++i) y[me * quads + i] = sum[i] / total;
+}

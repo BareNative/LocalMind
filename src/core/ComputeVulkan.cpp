@@ -11,6 +11,7 @@ module;
 #include <algorithm>
 #include <array>
 #include <bit>
+#include <cmath>
 #include <cstdint>
 #include <cstring>
 #include <initializer_list>
@@ -116,6 +117,12 @@ namespace {
     };
     const std::uint32_t expertArgsCode[] = {
 #include "expert_args.spv.inc"
+    };
+    const std::uint32_t encoderMatmulCode[] = {
+#include "encoder_matmul.spv.inc"
+    };
+    const std::uint32_t encoderAttendCode[] = {
+#include "encoder_attend.spv.inc"
     };
 
     void check(VkResult result, const char* what) {
@@ -293,6 +300,8 @@ namespace {
             stepPipeline(routeCode, sizeof routeCode, routeStep);
             stepPipeline(expertArgsCode, sizeof expertArgsCode, argsStep);
             stepPipeline(mixExpertsCode, sizeof mixExpertsCode, mixExpertsStep);
+            stepPipeline(encoderMatmulCode, sizeof encoderMatmulCode, matmulStep);
+            stepPipeline(encoderAttendCode, sizeof encoderAttendCode, encoderAttendStep);
 
             // Expert pipelines: the arena of expert slots, a scratch buffer for the activations and the table of the activation.
             const VkDescriptorSetLayoutBinding expertBindings[3] = {bindings[0], bindings[1], bindings[3]};
@@ -318,10 +327,10 @@ namespace {
                 expertPipeline(quantizeInt8Code, sizeof quantizeInt8Code, integerQuantShader, integerQuant);
             }
 
-            VkDescriptorPoolSize       poolSize{VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 16 * maxArenas + 4};
+            VkDescriptorPoolSize       poolSize{VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 16 * maxArenas + 8};
             VkDescriptorPoolCreateInfo descriptorPoolInfo{};
             descriptorPoolInfo.sType         = VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO;
-            descriptorPoolInfo.maxSets       = 5 * maxArenas + 1;
+            descriptorPoolInfo.maxSets       = 5 * maxArenas + 2;
             descriptorPoolInfo.poolSizeCount = 1;
             descriptorPoolInfo.pPoolSizes    = &poolSize;
             check(vkCreateDescriptorPool(device, &descriptorPoolInfo, nullptr, &descriptorPool), "vkCreateDescriptorPool");
@@ -354,11 +363,12 @@ namespace {
             if (device == VK_NULL_HANDLE) return;
             vkDeviceWaitIdle(device);
             for (auto& arena : arenas) destroy(arena.buffer);
+            releaseEncoder();
             destroy(work);
             destroy(hostUpload);
             destroy(hostDownload);
             for (auto& store : stores) destroy(store.buffer);
-            for (const StepShader& step : {roundStep, quantStep, convolveStep, recurStep, gateStep, mixStep, writeStep, normStep, activationStep, addStep, rowsStep, layerStep, scoreStep, topStep, attendStep, blockQuantStep, routeStep, mixExpertsStep, expertStep, argsStep}) {
+            for (const StepShader& step : {roundStep, quantStep, convolveStep, recurStep, gateStep, mixStep, writeStep, normStep, activationStep, addStep, rowsStep, layerStep, scoreStep, topStep, attendStep, blockQuantStep, routeStep, mixExpertsStep, expertStep, argsStep, matmulStep, encoderAttendStep}) {
                 if (step.pipeline != VK_NULL_HANDLE) vkDestroyPipeline(device, step.pipeline, nullptr);
                 if (step.module != VK_NULL_HANDLE) vkDestroyShaderModule(device, step.module, nullptr);
             }
@@ -447,6 +457,67 @@ namespace {
             submitAndWait();
             for (std::size_t i = 0; i < operations.size(); ++i)
                 std::memcpy(operations[i].y, outputData + outputOffsets[i], matrices[operations[i].matrix.value].rows * sizeof(float));
+        }
+
+        void matmul(const std::uint16_t* weights, std::size_t rows, std::size_t columns, const float* x, std::size_t count, float* y) override {
+            const std::size_t weightBytes = rows * columns * 2;
+            if (rows == 0 || columns == 0 || columns % 4 != 0 || weightBytes > encoderWeightBytes || rows * sizeof(float) > encoderIoBytes || columns * sizeof(float) > encoderIoBytes)
+                throw std::runtime_error("unsupported matrix of the encoder");
+            reserveEncoder();
+            // A submission takes what fits the two regions, and no more work than a slow adapter does well within a second.
+            const std::size_t fit   = std::min(encoderIoBytes / (std::max(rows, columns) * sizeof(float)), std::max<std::size_t>(32, encoderWork / (rows * columns)));
+            for (std::size_t at = 0; at < count; at += fit) {
+                const std::size_t part = std::min(fit, count - at);
+                std::memcpy(encoderSent + encoderWeightBytes, x + at * columns, part * columns * sizeof(float));
+                if (at == 0) std::memcpy(encoderSent, weights, weightBytes);
+                begin();
+                if (at == 0) copyRegion(encoderUpload.buffer, 0, encoder.buffer, 0, weightBytes);
+                copyRegion(encoderUpload.buffer, encoderWeightBytes, encoder.buffer, encoderWeightBytes, part * columns * sizeof(float));
+                barrier();
+                dispatchEncoder(matmulStep.pipeline, {static_cast<std::uint32_t>(rows), static_cast<std::uint32_t>(columns), static_cast<std::uint32_t>(part)},
+                                static_cast<std::uint32_t>((rows + 31) / 32), static_cast<std::uint32_t>((part + 31) / 32));
+                barrier();
+                copyRegion(encoder.buffer, encoderWeightBytes + encoderIoBytes, encoderDownload.buffer, 0, part * rows * sizeof(float));
+                submitAndWait();
+                std::memcpy(y + at * rows, encoderReceived, part * rows * sizeof(float));
+            }
+        }
+
+        void attend(const float* q, const float* k, const float* v, std::size_t count, std::size_t width, std::size_t headDim, float* out) override {
+            const std::size_t head = count * headDim * sizeof(float);
+            if (count == 0 || headDim == 0 || headDim % 4 != 0 || headDim > 256 || width % headDim != 0 || 3 * head > encoderIoBytes)
+                throw std::runtime_error("unsupported attention of the encoder");
+            reserveEncoder();
+            const float         scale   = 1.0F / std::sqrt(static_cast<float>(headDim));
+            const std::size_t   queries = std::max<std::size_t>(64, encoderWork / (count * 2 * headDim));
+            float* const        sent    = reinterpret_cast<float*>(encoderSent + encoderWeightBytes);
+            const float* const  received = reinterpret_cast<const float*>(encoderReceived);
+            for (std::size_t at = 0; at < width; at += headDim) {
+                const float* const from[3] = {q, k, v};
+                for (std::size_t m = 0; m < 3; ++m)
+                    for (std::size_t n = 0; n < count; ++n) std::memcpy(sent + (m * count + n) * headDim, from[m] + n * width + at, headDim * sizeof(float));
+                for (std::size_t first = 0; first < count; first += queries) {
+                    const std::size_t part = std::min(queries, count - first);
+                    begin();
+                    if (first == 0) copyRegion(encoderUpload.buffer, encoderWeightBytes, encoder.buffer, encoderWeightBytes, 3 * head);
+                    barrier();
+                    dispatchEncoder(encoderAttendStep.pipeline,
+                                    {static_cast<std::uint32_t>(count), static_cast<std::uint32_t>(headDim), static_cast<std::uint32_t>(first), static_cast<std::uint32_t>(part), std::bit_cast<std::uint32_t>(scale)},
+                                    static_cast<std::uint32_t>((part + 63) / 64), 1);
+                    barrier();
+                    if (first + part == count) copyRegion(encoder.buffer, encoderWeightBytes + encoderIoBytes, encoderDownload.buffer, 0, head);
+                    submitAndWait();
+                }
+                for (std::size_t n = 0; n < count; ++n) std::memcpy(out + n * width + at, received + n * headDim, headDim * sizeof(float));
+            }
+        }
+
+        void releaseEncoder() override {
+            destroy(encoder);
+            destroy(encoderUpload);
+            destroy(encoderDownload);
+            encoderSent     = nullptr;
+            encoderReceived = nullptr;
         }
 
         MatrixId addData(const void* data, std::size_t bytes) override {
@@ -813,6 +884,62 @@ namespace {
         static constexpr VkDeviceSize  arenaBytes   = VkDeviceSize{1} << 30;
         static constexpr VkDeviceSize  stagingBytes = VkDeviceSize{64} << 20;
         static constexpr std::uint32_t ioFloats     = 1U << 20;
+
+        // The buffer of the encoder: its weights, its inputs then its outputs.
+        static constexpr std::size_t encoderWeightBytes = std::size_t{64} << 20;
+        static constexpr std::size_t encoderIoBytes     = std::size_t{32} << 20;
+        static constexpr std::size_t encoderWork        = std::size_t{4} << 30;   // products of one submission
+
+        void reserveEncoder() {
+            if (encoderReceived != nullptr) return;
+            releaseEncoder();   // what an earlier failure left
+            constexpr std::size_t       sent    = encoderWeightBytes + encoderIoBytes;
+            const VkMemoryPropertyFlags visible = VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT;
+            if (maxRange < encoderWeightBytes) throw std::runtime_error("the adapter binds buffers too small for the encoder");
+            encoder         = makeBuffer(sent + encoderIoBytes, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_SRC_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT,
+                                         VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT);
+            encoderUpload   = makeBuffer(sent, VK_BUFFER_USAGE_TRANSFER_SRC_BIT, visible, visible);
+            encoderDownload = makeBuffer(encoderIoBytes, VK_BUFFER_USAGE_TRANSFER_DST_BIT, visible | VK_MEMORY_PROPERTY_HOST_CACHED_BIT, visible);
+            void* mapped    = nullptr;
+            check(vkMapMemory(device, encoderUpload.memory, 0, VK_WHOLE_SIZE, 0, &mapped), "vkMapMemory");
+            encoderSent = static_cast<std::uint8_t*>(mapped);
+            check(vkMapMemory(device, encoderDownload.memory, 0, VK_WHOLE_SIZE, 0, &mapped), "vkMapMemory");
+            if (encoderSet == VK_NULL_HANDLE) {
+                VkDescriptorSetAllocateInfo setInfo{};
+                setInfo.sType              = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO;
+                setInfo.descriptorPool     = descriptorPool;
+                setInfo.descriptorSetCount = 1;
+                setInfo.pSetLayouts        = &setLayout;
+                check(vkAllocateDescriptorSets(device, &setInfo, &encoderSet), "vkAllocateDescriptorSets");
+            }
+            const VkDescriptorBufferInfo buffers[4] = {{encoder.buffer, 0, encoderWeightBytes}, {encoder.buffer, encoderWeightBytes, encoderIoBytes},
+                                                       {encoder.buffer, sent, encoderIoBytes}, {activations.buffer, 0, VK_WHOLE_SIZE}};
+            VkWriteDescriptorSet         writes[4]{};
+            for (std::uint32_t i = 0; i < 4; ++i) {
+                writes[i].sType           = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
+                writes[i].dstSet          = encoderSet;
+                writes[i].dstBinding      = i;
+                writes[i].descriptorCount = 1;
+                writes[i].descriptorType  = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
+                writes[i].pBufferInfo     = &buffers[i];
+            }
+            vkUpdateDescriptorSets(device, 4, writes, 0, nullptr);
+            encoderReceived = static_cast<std::uint8_t*>(mapped);   // last: the buffers are whole
+        }
+
+        void copyRegion(VkBuffer from, VkDeviceSize at, VkBuffer to, VkDeviceSize into, VkDeviceSize bytes) {
+            const VkBufferCopy region{at, into, bytes};
+            vkCmdCopyBuffer(command, from, to, 1, &region);
+        }
+
+        void dispatchEncoder(VkPipeline wanted, std::initializer_list<std::uint32_t> values, std::uint32_t across, std::uint32_t down) {
+            vkCmdBindPipeline(command, VK_PIPELINE_BIND_POINT_COMPUTE, wanted);
+            vkCmdBindDescriptorSets(command, VK_PIPELINE_BIND_POINT_COMPUTE, pipelineLayout, 0, 1, &encoderSet, 0, nullptr);
+            StepPush push{};
+            std::copy(values.begin(), values.end(), push.values);
+            vkCmdPushConstants(command, pipelineLayout, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof push, &push);
+            vkCmdDispatch(command, across, down, 1);
+        }
 
         static bool overlap(const std::vector<Range>& ranges, const Range& wanted) {
             return std::any_of(ranges.begin(), ranges.end(), [&](const Range& r) { return r.space == wanted.space && r.begin < wanted.end && wanted.begin < r.end; });
@@ -1365,7 +1492,10 @@ namespace {
         std::vector<std::uint32_t>         marked;   // the part of each timestamp of the program
         std::array<double, Program::parts> seconds{};
         std::vector<Store>               stores;
-        StepShader                       roundStep, quantStep, convolveStep, recurStep, gateStep, mixStep, writeStep, normStep, activationStep, addStep, rowsStep, layerStep, scoreStep, topStep, attendStep, blockQuantStep, routeStep, mixExpertsStep, expertStep, argsStep;
+        StepShader                       roundStep, quantStep, convolveStep, recurStep, gateStep, mixStep, writeStep, normStep, activationStep, addStep, rowsStep, layerStep, scoreStep, topStep, attendStep, blockQuantStep, routeStep, mixExpertsStep, expertStep, argsStep, matmulStep, encoderAttendStep;
+        Buffer                           encoder, encoderUpload, encoderDownload;
+        std::uint8_t *                   encoderSent = nullptr, *encoderReceived = nullptr;
+        VkDescriptorSet                  encoderSet = VK_NULL_HANDLE;
         VkDeviceSize                     maxRange = 0;
         std::uint32_t                    maxGroups = 0;
         std::string                      deviceName;

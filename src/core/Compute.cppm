@@ -3,7 +3,7 @@
 // Created: 2026-12-18
 //
 // LocalMind — core
-// Role: GPU compute device: weight matrices kept in VRAM, the products the engine runs on them and the programs that chain those products with
+// Role: GPU compute device: weight matrices kept in VRAM, the products the engine runs on them, the two operations of the vision encoder, and the programs that chain those products with
 // the steps between them without coming back to the host, Vulkan for every vendor.
 // Thread: single (the engine serialises its calls) | Alloc: heap-init (arenas at load)
 // LLM: Implemented by ComputeVulkan.cpp; every product and every step of a program must match the CPU kernels of Kernels.cppm (tests/KernelTests.cpp, tests/GpuStepTests.cpp)
@@ -202,6 +202,18 @@ public:
     virtual StoreId addStore(std::size_t floats) = 0;
     /// Runs the steps in one submission and waits; the downloads are then in the host.
     virtual void run(const Program& program) = 0;
+
+    // --- The vision encoder: matrices that stay in the host, many vectors at a time -----------------------------------
+    // Their buffers are allocated at the first call and hold until releaseEncoder(), whatever the sizes asked: the work is cut
+    // to fit them. Both throw std::runtime_error when the device cannot, its memory being full among other reasons.
+
+    /// y[n] = W x[n] for `count` vectors, as lm::kernels::matmulBf16 up to the order of the sums. `columns` is a multiple of 4.
+    virtual void matmul(const std::uint16_t* weights, std::size_t rows, std::size_t columns, const float* x, std::size_t count, float* y) = 0;
+    /// Full attention over `count` positions, head by head: q, k, v and out hold count x width floats, a head `headDim` of the
+    /// width (a multiple of 4, at most 256). out[i] = sum over j of softmax_j(q_i . k_j / sqrt(headDim)) v_j.
+    virtual void attend(const float* q, const float* k, const float* v, std::size_t count, std::size_t width, std::size_t headDim, float* out) = 0;
+    /// Gives the buffers of the encoder back to the device.
+    virtual void releaseEncoder() = 0;
 
     // --- Routed experts: a cache of MXFP4 experts in device memory --------------------------------------------------
 
