@@ -41,3 +41,4 @@ qui suit les choix existants n'en demande pas.
 | [0018](0018-programmes-gpu.md) | Enchaîner sur le GPU les étapes d'une sous-couche dans des programmes | proposée |
 | [0019](0019-lire-les-gguf-des-modeles-denses.md) | Lire les fichiers GGUF des modèles denses, pour trois formats | acceptée |
 | [0020](0020-activation-gpu-par-table.md) | Lire sur le GPU l'activation dans une table calculée par le CPU | proposée |
+| [0021](0021-utf8-sous-windows.md) | UTF-8 sous Windows par le manifeste de l'application | proposée |
