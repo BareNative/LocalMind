@@ -247,16 +247,16 @@ const Scenario ggufRepositories{"A repository of GGUF files is named with its qu
         // What a download leaves: one directory per quantisation, with the configuration of the original model beside the file.
         const tiny::DenseCheckpoint checkpoint;
         const auto                  models = checkpoint.directory / "models";
-        const auto                  target = models / "someone--Mistral-Tiny-GGUF--Q4_K_M";
+        const auto                  target = models / "some-one--Mistral-Tiny-GGUF--Q4_K_M";
         std::filesystem::create_directories(models);
         std::filesystem::copy(checkpoint.directory / "gguf", target, std::filesystem::copy_options::recursive);
         std::filesystem::copy_file(checkpoint.directory / "bf16" / "params.json", target / "params.json");
         lm::hub::Hub hub(models.string());
         const auto   local = hub.localModels();
-        expect(local.size() == 1 && local.front().repository == "someone/Mistral-Tiny-GGUF:Q4_K_M", "the directory is listed under the name that downloads it");
+        expect(local.size() == 1 && local.front().repository == "some-one/Mistral-Tiny-GGUF:Q4_K_M", "the directory is listed under the name that downloads it");
         expect(local.front().complete && local.front().architecture.engineSupported, "complete, and the engine runs it");
         lm::model::ModelInfo found;
-        expect(hub.findLocal("someone/Mistral-Tiny-GGUF:Q4_K_M", found) && !hub.findLocal("someone/Mistral-Tiny-GGUF:Q8_0", found), "found by that name only");
+        expect(hub.findLocal("some-one/Mistral-Tiny-GGUF:Q4_K_M", found) && !hub.findLocal("some-one/Mistral-Tiny-GGUF:Q8_0", found), "found by that name only");
     });
 }};
 

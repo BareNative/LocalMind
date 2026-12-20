@@ -97,9 +97,8 @@ namespace {
 
     std::string directoryName(const std::string& repository) {
         const auto  ref  = model::splitRepository(repository);
-        std::string name = ref.repository;
-        std::replace(name.begin(), name.end(), '/', '-');
-        name.insert(name.find('-'), "-");   // owner--name, as the hub cache does
+        const auto  slash = ref.repository.find('/');
+        std::string name = ref.repository.substr(0, slash) + "--" + ref.repository.substr(slash + 1);   // owner--name, as the hub cache does
         // A repository of quantisations holds one directory per file: the repository names of the hub never contain "--".
         return ref.quantisation.empty() ? name : name + "--" + ref.quantisation;
     }
@@ -202,11 +201,13 @@ model::ModelInfo Hub::remoteInfo(const std::string& id) {
         // repository has none, and the weights are the one file of the quantisation asked for, whose header says what it holds.
         const auto               original = model::originalRepository(repository);
         std::vector<model::File> originalFiles;
+        bool                     transient = false;   // the network or the access failed: the answer must not be kept
         if (!original.empty() && original != repository && validRepository(original)) {
             try {
                 originalFiles = list(original);
             }
             catch (const std::exception&) {
+                transient = true;
             }
         }
         const auto has = [](const std::vector<model::File>& files, const std::string& name) {
@@ -227,7 +228,8 @@ model::ModelInfo Hub::remoteInfo(const std::string& id) {
         for (const auto& source : sources) {
             if (isConfiguration(source.file.name) && info.parameters.isNull()) {
                 const auto text = fetch(source.repository, source.file.name, " --max-time 30");
-                if (text.exitCode == 0) {
+                if (text.exitCode != 0) transient = true;
+                else {
                     try {
                         info.parameters = Json::parse(text.output);
                         parametersFrom  = source.repository;
@@ -255,7 +257,10 @@ model::ModelInfo Hub::remoteInfo(const std::string& id) {
             std::optional<gguf::Header> header;
             for (std::uint64_t want = std::uint64_t{1} << 20; want <= (std::uint64_t{64} << 20) && !header; want *= 4) {
                 const auto head = fetch(repository, weights.front().name, " --max-time 120 -r 0-" + std::to_string(want - 1));
-                if (head.exitCode != 0 || head.output.size() < 24) break;
+                if (head.exitCode != 0 || head.output.size() < 24) {
+                    transient = true;
+                    break;
+                }
                 try {
                     header = gguf::parseHeader(head.output);
                 }
@@ -277,7 +282,7 @@ model::ModelInfo Hub::remoteInfo(const std::string& id) {
         info.weights = info.tensors.empty() ? model::estimate(info.architecture, info.parameters, info.files) : model::summarize(info.tensors, info.architecture);
         const std::scoped_lock lock(state->mutex);
         state->sources[id] = std::move(sources);
-        state->remote[id]  = info;
+        if (!transient) state->remote[id] = info;
         return info;
     }
     const auto resolve = [&](const std::string& file) { return std::string(endpoint) + "/" + repository + "/resolve/main/" + file; };
@@ -473,10 +478,10 @@ void Hub::startDownload(const std::string& repository) {
         if (const auto found = state->sources.find(repository); found != state->sources.end()) files = found->second;
     }
     if (files.empty()) throw std::runtime_error("nothing LocalMind can use in " + repository);
-    // A repository of quantisations downloads one file of weights: without one there is nothing to run, and the reason says what to ask for.
+    // A repository of quantisations downloads one file of weights, and only a model that can run: otherwise the reason says what to ask for or what is missing.
     const bool ggufRepository = std::any_of(info.files.begin(), info.files.end(), [](const model::File& f) { return f.name.ends_with(".gguf"); }) &&
                                 std::none_of(info.files.begin(), info.files.end(), [](const model::File& f) { return f.name.ends_with(".safetensors"); });
-    if (ggufRepository && std::none_of(files.begin(), files.end(), [](const Source& s) { return s.file.name.ends_with(".gguf"); })) throw std::runtime_error(info.architecture.supportNote);
+    if (ggufRepository && !info.architecture.engineSupported) throw std::runtime_error(info.architecture.supportNote);
     const std::scoped_lock lock(state->mutex);
     auto& slot = state->jobs[repository];
     if (slot) {
