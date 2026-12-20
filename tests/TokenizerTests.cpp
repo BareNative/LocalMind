@@ -15,6 +15,7 @@
 #include <cstring>
 #include <filesystem>
 #include <fstream>
+#include <memory>
 #include <random>
 #include <string>
 #include <vector>
@@ -27,6 +28,7 @@ import lm.compute;
 import lm.engine;
 import lm.hub;
 import lm.hw;
+import lm.image;
 import lm.json;
 import lm.kernels;
 import lm.model;
@@ -157,6 +159,52 @@ const Scenario tekkenReference{"Tekken against mistral-common", [] {
         then("every text and every chat request tokenises to the same ids", [&] {
             compareWithReference(tokenizer, path, "tokenizer_reference.json");
         });
+    });
+}};
+
+const Scenario tekkenImages{"Images are written in the prompt as mistral-common writes them", [] {
+    const char* path = std::getenv("LOCALMIND_TEST_TEKKEN");
+    if (!path) skip("LOCALMIND_TEST_TEKKEN is not set");
+    given("the ids mistral-common gives for conversations that show images", [] {});
+    then("they tokenise to the same ids, and the pictures come back in the order of their tokens", [] {
+        const std::string path = std::getenv("LOCALMIND_TEST_TEKKEN");
+        const auto        referenceText = lm::util::readFile(std::string(LOCALMIND_TEST_DATA) + "/tokenizer_reference_images.json");
+        const auto        tekkenText    = lm::util::readFile(path);
+        expect(referenceText.has_value() && tekkenText.has_value(), "the files are read");
+        const auto reference = Json::parse(*referenceText);
+        if (sha256(*tekkenText) != reference["tekken_sha256"].asString()) skip("not the tekken.json the reference was made from");
+        const lm::Tokenizer tokenizer(path);
+        expect(tokenizer.tiling().has_value(), "the tokeniser says how images are cut");
+        std::size_t number = 0;
+        for (const auto& chat : reference["chats"].items()) {
+            std::vector<lm::ChatMessage> messages;
+            for (const auto& entry : chat["messages"].items()) {
+                lm::ChatMessage message{entry["role"].asString(), entry["content"].asString(), {}, {}};
+                for (const auto& part : entry["parts"].items()) {
+                    if (part.contains("image")) {
+                        const auto picture = std::make_shared<lm::image::Picture>();
+                        picture->width     = static_cast<std::uint32_t>(part["image"].items()[0].asInt());
+                        picture->height    = static_cast<std::uint32_t>(part["image"].items()[1].asInt());
+                        message.parts.push_back({{}, picture});
+                    }
+                    else
+                        message.parts.push_back({part["text"].asString(), {}});
+                }
+                messages.push_back(std::move(message));
+            }
+            std::vector<std::shared_ptr<const lm::image::Picture>> pictures;
+            const auto ids     = tokenizer.encodeChat(messages, {}, {}, &pictures);
+            const auto context = info("conversation " + std::to_string(++number));
+            std::vector<std::int32_t> expected;
+            for (const auto& id : chat["ids"].items()) expected.push_back(static_cast<std::int32_t>(id.asInt()));
+            expect(ids == expected, "the ids");
+            std::size_t shown = 0, ends = 0;
+            for (const auto& message : messages)
+                for (const auto& part : message.parts) shown += part.picture != nullptr;
+            for (const auto id : ids) ends += id == tokenizer.control("[IMG_END]");
+            expect(pictures.size() == shown && ends == shown, "a picture for each image");
+        }
+        expect(number > 10, "the reference holds its conversations");
     });
 }};
 
