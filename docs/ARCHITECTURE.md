@@ -177,9 +177,8 @@ préfixes gardés comparent ces ids : deux images ne se confondent pas, et une i
 n'est lue qu'au premier prompt qui montre une image. Elle est calculée par le CPU, et le planificateur la place donc en
 mémoire et jamais en VRAM. C'est lent : sur un Ryzen 9 3900X, l'ordre de deux minutes pour une image de 1024 × 768.
 
-Limites actuelles : images pour Mistral 5 seulement, encodées sur le CPU ; le niveau SSD passe par le cache disque du système et non par des lectures
-directes ; le profil d'usage des experts n'est pas conservé d'une session à l'autre ; une seule conversation est gardée
-« vivante » (les autres ne reprennent que de leur préfixe).
+Limites actuelles : images pour Mistral 5 seulement, encodées sur le CPU ; une seule conversation est gardée « vivante »
+(les autres ne reprennent que de leur préfixe).
 
 Où part le temps avec le GPU (Radeon AI PRO R9700, par token) : experts routés 28 ms, mixers GDP 20 ms, experts
 partagés et FFN 15 ms, tête 8 ms, attention sparse 4 ms. Les produits du tronc lisent environ 160 Go/s de poids.
