@@ -294,7 +294,8 @@ const Scenario verificationPass{"Several tokens in one pass of the real model, a
             const auto engine = lm::engine::load(info, load);
             const auto prompt = engine->tokenizer().encodeChat({{"user", "Name the planets of the solar system, from the closest to the Sun."}}, "low", {});
             const auto tail   = engine->tokenizer().encode(" Mercury, Venus, Earth, Mars and Jupiter");
-            const std::vector<std::int32_t> together(tail.begin(), tail.begin() + 4);
+            const char*                     width = std::getenv("LOCALMIND_TEST_PASS");   // tokens of the pass, default 4
+            const std::vector<std::int32_t> together(tail.begin(), tail.begin() + std::clamp<std::size_t>(width ? static_cast<std::size_t>(std::max(std::atoi(width), 0)) : 4, 2, tail.size()));   // at least two: one token to keep, one to time alone
             for (const auto id : prompt) engine->forward(id, false);
             const auto timed = [](const auto& work) {
                 const double start = lm::util::seconds();
@@ -306,22 +307,47 @@ const Scenario verificationPass{"Several tokens in one pass of the real model, a
             engine->rollBack(1);
             std::vector<std::vector<float>> logits;
             double                          pass = 0, back = 0, single = 0;
+            struct Parts { double linear = 0, sparse = 0, routed = 0, shared = 0, head = 0, residual = 0; } passParts, singleParts;
             std::vector<std::vector<float>> alone;
             for (int round = 0; round < 3; ++round) {
                 engine->reset();
                 for (const auto id : prompt) engine->forward(id, false);
+                const auto before = engine->stats();
                 pass += timed([&] { logits = engine->forwardMany(together); });
+                const auto middle = engine->stats();
                 back += timed([&] { engine->rollBack(1); });
                 alone = {logits.front()};   // the token kept
                 single += timed([&] {
                     for (std::size_t t = 1; t < together.size(); ++t) alone.push_back(*engine->forward(together[t], true));
                 });
+                const auto after = engine->stats();
+                const auto add   = [](Parts& to, const lm::engine::Stats& from, const lm::engine::Stats& since) {
+                    to.linear += from.linearAttentionSeconds - since.linearAttentionSeconds;
+                    to.sparse += from.sparseAttentionSeconds - since.sparseAttentionSeconds;
+                    to.routed += from.routedExpertSeconds - since.routedExpertSeconds;
+                    to.shared += from.sharedExpertSeconds - since.sharedExpertSeconds;
+                    to.head += from.headSeconds - since.headSeconds;
+                    to.residual += from.residualSeconds - since.residualSeconds;
+                };
+                add(passParts, middle, before);
+                add(singleParts, after, middle);
+                if (round == 2)
+                    std::printf("  last round: pass %llu hits, %llu misses, %llu uploads, %llu reads; alone %llu hits, %llu misses, %llu uploads, %llu token programs\n", (unsigned long long)(middle.expertHits - before.expertHits),
+                                (unsigned long long)(middle.expertMisses - before.expertMisses), (unsigned long long)(middle.expertUploads - before.expertUploads), (unsigned long long)(middle.expertReads - before.expertReads),
+                                (unsigned long long)(after.expertHits - middle.expertHits), (unsigned long long)(after.expertMisses - middle.expertMisses), (unsigned long long)(after.expertUploads - middle.expertUploads),
+                                (unsigned long long)(after.tokenPrograms - middle.tokenPrograms));
             }
+            const auto show = [](const char* name, const Parts& p, double each) {
+                std::printf("  %s (ms): linear attention %.0f, sparse attention %.0f, routed experts %.0f, shared experts %.0f, head %.0f, residual %.0f\n", name, 1000 * p.linear / each, 1000 * p.sparse / each,
+                            1000 * p.routed / each, 1000 * p.shared / each, 1000 * p.head / each, 1000 * p.residual / each);
+            };
+            show("pass", passParts, 3);
+            show("tokens after the first, alone", singleParts, 3);
             double worst = 0;
             for (std::size_t t = 0; t < together.size(); ++t)
                 for (std::size_t i = 0; i < logits[t].size(); ++i) worst = std::max(worst, static_cast<double>(std::fabs(logits[t][i] - alone[t][i])));
-            std::printf("verification: 4 tokens in one pass %.0f ms, one token alone %.0f ms, taking three back %.1f ms; largest difference of logits %.3g\n", 1000 * pass / 3,
-                        1000 * single / 9, 1000 * back / 3, worst);
+            std::printf("verification: %zu tokens in one pass %.0f ms, one token alone %.0f ms, taking the %zu tokens after the first back %.1f ms; largest difference of logits %.3g\n", together.size(), 1000 * pass / 3,
+                        1000 * single / (3.0 * static_cast<double>(together.size() - 1)), together.size() - 1, 1000 * back / 3, worst);
             // The CPU does the same arithmetic in the same order. With a device, an expert it holds is summed in another order
             // than on the CPU, which experts it holds depends on what was read before, and no bound on the logits follows (ADR 0035):
             // the figure above is only printed.
@@ -395,6 +421,7 @@ const Scenario timePerPart{"Time per token of each part of the real model", [] {
             lm::engine::LoadOptions load;
             load.gpu            = gpu ? std::atoi(gpu) : -1;
             load.devicePrograms = !programs || std::atoi(programs) != 0;
+            if (const char* cache = std::getenv("LOCALMIND_TEST_DEVICE_EXPERTS")) load.deviceExperts = static_cast<std::size_t>(std::atoll(cache));   // a fixed cache: timings that can be compared
             const auto engine   = lm::engine::load(info, load);
             lm::engine::SamplingOptions options;
             options.temperature     = 0;
