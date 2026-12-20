@@ -30,6 +30,15 @@ void Engine::setThreads(unsigned count) {
     kernels::setThreads(count);
 }
 
+PromptThreads::PromptThreads(unsigned count) {
+    if (count == 0) return;
+    before = kernels::threads();
+    kernels::setThreads(count);
+}
+PromptThreads::~PromptThreads() {
+    if (before != 0) kernels::setThreads(before);
+}
+
 void apply(const settings::Values& values, LoadOptions& options) {
     const auto boolean = [&](const char* id, bool& out) { out = values.get(id).asBool(out); };
     const auto gib     = [&](const char* id, std::uint64_t& out) {
@@ -50,7 +59,8 @@ void apply(const settings::Values& values, LoadOptions& options) {
 }
 
 void apply(const settings::Values& values, SamplingOptions& options) {
-    options.draftTokens = static_cast<std::uint32_t>(values.get("draftTokens").asInt(options.draftTokens));
+    options.draftTokens   = static_cast<std::uint32_t>(values.get("draftTokens").asInt(options.draftTokens));
+    options.promptThreads = static_cast<unsigned>(values.get("promptThreads").asInt(options.promptThreads));
 }
 
 Json inUse(const LoadOptions& options) {

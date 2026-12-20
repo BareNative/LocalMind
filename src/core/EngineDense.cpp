@@ -15,6 +15,7 @@
 // The two layouts hold the same model. They differ by the names of the tensors and by the order of the rows of Wq and
 // Wk: the Mistral layout rotates the pairs (2i, 2i+1) of a head, Hugging Face the pairs (i, i + headDim/2).
 module;
+#include <optional>
 #include <algorithm>
 #include <bit>
 #include <chrono>
@@ -532,11 +533,13 @@ namespace {
         chunkSize = 0;
         const double start = util::seconds();
         std::size_t  done  = shared;
+        std::optional<PromptThreads> threads(std::in_place, options.promptThreads);
         while (done < prompt.size() && !(options.cancelled && options.cancelled())) {
             const std::size_t take = std::min<std::size_t>(std::max<std::size_t>(1, promptChunk), prompt.size() - done);
             run({prompt.data() + done, take}, done + take == prompt.size() ? 1 : 0);
             done += take;
         }
+        threads.reset();
         counters.promptTokens  = static_cast<std::uint32_t>(done);
         counters.reusedTokens  = static_cast<std::uint32_t>(shared);
         counters.promptSeconds = util::seconds() - start;

@@ -189,6 +189,11 @@ Die Ergebnisse bleiben im Datenverzeichnis von LocalMind, zusammen mit dem, wora
 Modellrevision, LocalMind-Version. `--benchmark-results <owner/name>` gibt sie aus und nennt zu jedem den Grund, warum es nicht
 mehr gilt, wenn sich davon etwas geändert hat. Nichts verlässt den Rechner.
 
+`--benchmark <owner/name> --optimise` sucht die schnellsten Einstellungen, eine nach der anderen, und behält einen Wert nur,
+wenn er über die Streuung der Läufe hinaus schneller ist. Spätere Ladevorgänge wenden diese Wahl an, unter dem, was Sie selbst
+festlegen, und nur solange Rechner, Treiber, Modell und Version die der Messung sind. Einstellungen, die die Antworten
+verändern, werden nie für Sie gewählt.
+
 ### Werkzeuge
 
 Die Oberfläche kann dem Modell einige eingebaute, nur lesende Funktionen anbieten: Datum und Uhrzeit sowie, mit

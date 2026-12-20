@@ -81,6 +81,8 @@ struct SamplingOptions {
     /// With a drafter: how many tokens it proposes before each pass of the trunk (at most its depth; 0: none). The generation
     /// is distributed as without it, and with temperature 0 is the same, only faster or slower.
     std::uint32_t draftTokens = settings::defaultDraftTokens;
+    /// Threads of the CPU kernels while the prompt is read; 0: those of the rest. What is computed does not change.
+    unsigned      promptThreads = 0;
     /// For tests, with temperature 0: may replace what the drafter proposed before the trunk judges it.
     std::function<void(std::vector<std::int32_t>&)> reviseDraft;
 };
@@ -254,6 +256,18 @@ private:
     bool                                          reasoning = false;
     bool                                          wrote     = false;   // some text has been handed over
     double                                        start;
+};
+
+/// The threads of SamplingOptions::promptThreads, for as long as it lives.
+class PromptThreads {
+public:
+    explicit PromptThreads(unsigned count);
+    ~PromptThreads();
+    PromptThreads(const PromptThreads&)            = delete;
+    PromptThreads& operator=(const PromptThreads&) = delete;
+
+private:
+    unsigned before = 0;   // 0: nothing was changed
 };
 
 /// The engine of the dense Mistral models (EngineDense.cpp).

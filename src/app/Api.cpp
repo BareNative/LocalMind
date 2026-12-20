@@ -35,6 +35,7 @@ import lm.image;
 import lm.json;
 import lm.model;
 import lm.openai;
+import lm.optimise;
 import lm.plan;
 import lm.profile;
 import lm.records;
@@ -83,8 +84,10 @@ namespace {
         std::uint64_t                   engineEpoch = 0;   // which engine is loaded, guarded by engineMutex
         engine::Stats                   liveStats;           // guarded by `mutex`
         Json                            engineDescription;   // guarded by `mutex`
+        settings::Values                engineAsked;         // the settings the load asked for, guarded by `mutex`
         settings::Values                engineValues;        // the settings chosen for the loaded engine, guarded by `mutex`
         Json                            engineSettings;      // those it runs with, guarded by `mutex`
+        Json                            engineMeasured;      // the measured choice it was loaded with, null without one, guarded by `mutex`
         plan::Request                   engineRequest;       // what its placement was asked, guarded by `mutex`
         double                          liveTokensPerSecond = 0;
 
@@ -239,6 +242,24 @@ namespace {
         return options;
     }
 
+    /// The choice of the last search on this model that still applies to this machine, with its date; null when there is none.
+    Json measuredChoice(Services& s, const model::ModelInfo& info) {
+        const auto kept = records::load(records::pathOf(util::dataDirectory(), info.repository));
+        const auto now  = records::context(s.inventory, info, version(), bench::promptSet);
+        for (auto record = kept.rbegin(); record != kept.rend(); ++record)
+            if (const auto& choice = (*record)["result"]["choice"]; !choice.isNull() && records::stale((*record)["context"], now).empty())
+                return Json(choice).set("date", (*record)["date"]);
+        return {};
+    }
+
+    /// What a load uses of the measured choice, what was asked winning over it, and which measurement it came from.
+    std::pair<settings::Values, Json> withMeasured(Services& s, const model::ModelInfo& info, const settings::Values& asked) {
+        const Json measured = measuredChoice(s, info);
+        bool       used     = false;
+        auto       values   = optimise::applied(measured, asked, &used);
+        return {std::move(values), used ? measured : Json()};
+    }
+
     /// The settings a `load` asks for: the arguments that predate the list, then its `settings`, which win.
     settings::Values valuesFrom(const Json& arguments) {
         settings::Values values;
@@ -336,14 +357,15 @@ namespace {
         }
         Json             list = Json::array();
         settings::Values chosen;
-        Json             inUse;
+        Json             inUse, measured;
         {
             const std::scoped_lock lock(s.mutex);
-            chosen = s.engineValues;
-            inUse  = s.engineSettings;
+            chosen   = s.engineValues;
+            inUse    = s.engineSettings;
+            measured = s.engineMeasured;
         }
         for (const auto& setting : settings::all()) list.push(settings::toJson(setting).set("unavailable", settings::unavailable(setting, context, chosen)));
-        return Json::object().set("repository", repository).set("settings", std::move(list)).set("chosen", chosen.toJson()).set("inUse", inUse);
+        return Json::object().set("repository", repository).set("settings", std::move(list)).set("chosen", chosen.toJson()).set("inUse", inUse).set("measured", measured);
     }
 
     /// Keeps the request in the history: a request that has a name (the panels follow it by that name) and has reached the model.
@@ -516,8 +538,10 @@ namespace {
             const std::scoped_lock lock(s.mutex);
             s.engineRepository.clear();
             s.engineValues   = {};
+            s.engineAsked    = {};
             s.engineSettings = {};
             s.engineRequest  = {};
+            s.engineMeasured = {};
             s.promptTokenizer.reset();
             s.promptWindow = 0;
         }
@@ -542,7 +566,8 @@ namespace {
     }
 
     /// Loads a model with these choices, telling how far it is. `engineMutex` held.
-    void loadEngine(Services& s, const model::ModelInfo& info, const settings::Values& values, const plan::Request& request) {
+    void loadEngine(Services& s, const model::ModelInfo& info, const settings::Values& asked, const plan::Request& request) {
+        const auto [values, measured] = withMeasured(s, info, asked);
         {
             const std::scoped_lock lock(s.mutex);
             s.engineFraction = 0;
@@ -556,6 +581,9 @@ namespace {
                 s.engineStage    = stage;
             });
             install(s, std::move(engine), info.repository, values, request, engine::inUse(options));
+            const std::scoped_lock lock(s.mutex);
+            s.engineAsked    = asked;
+            s.engineMeasured = measured;
         }
         catch (...) {
             const std::scoped_lock lock(s.mutex);
@@ -589,7 +617,7 @@ namespace {
 
     /// Measures configurations of a local model (lm.bench). The model in memory is put away meanwhile and loaded again
     /// afterwards. `told` and `cancelled` are for a caller of its own, besides the telemetry and cancelBenchmark.
-    Json runBenchmark(Services& s, const std::string& repository, const std::string& levelName, const std::vector<settings::Values>& asked, bool reference,
+    Json runBenchmark(Services& s, const std::string& repository, const std::string& levelName, const std::vector<settings::Values>& asked, bool reference, bool optimising,
                       const std::function<void(double, const std::string&)>& told, const std::function<bool()>& cancelled) {
         const bool       mock = repository == mockRepository && !s.mockTokenizer.empty();
         model::ModelInfo info;
@@ -597,13 +625,26 @@ namespace {
         const auto level = bench::level(levelName);
         std::vector<settings::Values> configurations;
         if (reference) configurations.push_back(referenceConfiguration());
-        const std::vector<settings::Values> what = asked.empty() ? std::vector<settings::Values>(1) : asked;   // nothing asked: what LocalMind would do
+        // Nothing asked: what LocalMind would do, the measured choice included.
+        const std::vector<settings::Values> what = asked.empty() ? std::vector<settings::Values>{withMeasured(s, info, {}).first} : asked;
         for (const auto& values : what)
-            if (configurations.empty() || configurations.front().toJson().dump() != values.toJson().dump()) configurations.push_back(values);
+            if (!optimising && (configurations.empty() || configurations.front().toJson().dump() != values.toJson().dump())) configurations.push_back(values);
+        settings::Context context;
+        for (const auto& g : s.inventory.gpus) context.gpu = context.gpu || g.vulkanIndex >= 0;
+        context.adapter = s.defaultGpu();
+        context.cores   = s.inventory.cpu.physicalCores;
+        context.threads = s.inventory.cpu.logicalCores;
+        context.experts = mock || info.architecture.moeLayers > 0;
+        context.drafter = mock || info.architecture.drafter;
+        // A search tries about one configuration for each value it may compare: what the progress is counted against.
+        std::size_t searched = 1;
+        for (const auto& setting : settings::all())
+            if (settings::unavailable(setting, context).empty()) searched += settings::candidates(setting, context).size();
 
         // Announced before anything is loaded, from what the placement plan expects of each: an estimate, and said to be one.
         double expected = 0;
         for (const auto& values : configurations) expected += expectedSeconds(s, mock ? nullptr : &info, level, values);
+        if (optimising) expected += static_cast<double>(searched) * expectedSeconds(s, mock ? nullptr : &info, level, {});
 
         {   // reserved under the lock the probes take theirs with: the two cannot both start
             const std::scoped_lock lock(s.mutex);
@@ -638,7 +679,7 @@ namespace {
         {
             const std::scoped_lock lock(s.mutex);
             previous        = s.engineRepository;
-            previousValues  = s.engineValues;
+            previousValues  = s.engineAsked;
             previousRequest = s.engineRequest;
         }
         putAway(s);
@@ -675,7 +716,21 @@ namespace {
             return bench::Loaded{engine::load(info, options), engine::inUse(options)};
         };
         const auto stop   = [&] { return s.stopBenchmark.load() || s.shuttingDown.load() || (cancelled && cancelled()); };
-        Json       result = bench::measure(configurations, level, load, {tell, stop});
+        Json       result;
+        if (optimising) {
+            bench::Session session(level, load, {tell, stop}, configurations.size() + searched);
+            Json           measured = Json::array();
+            for (const auto& values : configurations) {   // the reference first, for the divergences
+                Json one = session.measure(values);
+                if (one.isNull()) break;
+                measured.push(std::move(one));
+            }
+            Json choice = session.cancelled() ? Json() : optimise::search(session, context, measured);
+            result      = session.report(std::move(measured));
+            if (!choice.isNull()) result.set("choice", std::move(choice));
+        }
+        else
+            result = bench::measure(configurations, level, load, {tell, stop});
         result.set("repository", repository).set("expectedSeconds", expected).set("reference", reference);
         // Kept when something was measured; the scripted model is not this machine's business.
         const auto& measured = result["configurations"].items();
@@ -773,7 +828,8 @@ namespace {
                 auto& values = configurations.emplace_back();
                 for (const auto& assignment : assignments) values.parse(assignment);
             }
-            return runBenchmark(s, arguments["repository"].asString(), arguments["level"].asString("quick"), configurations, arguments["reference"].asBool(true), {}, {});
+            return runBenchmark(s, arguments["repository"].asString(), arguments["level"].asString("quick"), configurations, arguments["reference"].asBool(true),
+                                arguments["optimise"].asBool(false), {}, {});
         }
         if (method == "benchmarkResults") {
             const auto       repository = arguments["repository"].asString();
@@ -927,7 +983,8 @@ std::string run(const RunOptions& options, const std::function<void(const std::s
         if (!services->hub->findLocal(options.repository, info)) throw std::runtime_error(options.repository + " is not on this machine");
         settings::Values values;
         for (const auto& assignment : options.settings) values.parse(assignment);
-        const auto load  = loadOptions(*services, info, values, {}, services->defaultGpu());
+        const auto effective = withMeasured(*services, info, values).first;
+        const auto load      = loadOptions(*services, info, effective, {}, services->defaultGpu());
         const auto model = engine::load(info, load, progress);
         // One prompt is all this run has: the caches are filled before it rather than beside it.
         if (progress) progress(1.0, "filling the expert caches from the profile");
@@ -948,7 +1005,7 @@ std::string run(const RunOptions& options, const std::function<void(const std::s
         sampling.temperature     = options.temperature;
         sampling.seed            = options.seed;
         sampling.reasoningEffort = options.reasoningEffort;
-        engine::apply(values, sampling);
+        engine::apply(effective, sampling);
         const auto stats = model->generate(messages, sampling, [&](const engine::TokenEvent& event) {
             if (out) out(event.text, event.reasoning);
             return true;
@@ -1162,7 +1219,7 @@ std::string benchmark(const BenchmarkOptions& options, const std::function<void(
             auto& values = configurations.emplace_back();
             for (const auto& assignment : options.settings) values.parse(assignment);
         }
-        return runBenchmark(*services, options.repository, options.level, configurations, options.reference, progress, cancelled).dump();
+        return runBenchmark(*services, options.repository, options.level, configurations, options.reference, options.optimise, progress, cancelled).dump();
     }
     catch (const std::exception& e) {
         return Json::object().set("error", e.what()).dump();

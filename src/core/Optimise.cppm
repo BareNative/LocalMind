@@ -1,0 +1,138 @@
+// SPDX-License-Identifier: Apache-2.0 OR CECILL-B
+// Author: Ambroise Leclerc
+// Created: 2026-12-20
+//
+// LocalMind — core
+// Role: Search of the fastest settings on this machine with this model, one setting at a time, and when a measured choice applies to a load.
+// Thread: the caller's, as lm.bench | Alloc: heap
+// LLM: Only values candidates() gives are tried (never a setting that changes the results, docs/adr/0028); a difference within the spread of the runs is no difference
+
+module;
+#include <algorithm>
+#include <cmath>
+#include <cstdint>
+#include <cstdio>
+#include <stdexcept>
+#include <string>
+#include <utility>
+#include <vector>
+export module lm.optimise;
+import lm.bench;
+import lm.json;
+import lm.settings;
+
+export namespace lm::optimise {
+
+/// The use a setting that acts on both speeds is judged on: tokens of prompt read for tokens generated.
+inline constexpr double typicalPrompt = 1000, typicalAnswer = 500;
+/// A gain below this is not kept, however narrow the spread of a few runs came out.
+inline constexpr double leastGain = 0.02;
+
+/// Seconds one unit of the use takes at these speeds: a token for one use, a typical exchange for both. 0 when unknown.
+double seconds(settings::Use use, double promptRate, double generationRate) {
+    if (use == settings::Use::prompt) return promptRate > 0 ? 1 / promptRate : 0;
+    if (use == settings::Use::generation) return generationRate > 0 ? 1 / generationRate : 0;
+    return promptRate > 0 && generationRate > 0 ? typicalPrompt / promptRate + typicalAnswer / generationRate : 0;
+}
+
+/// The time at the greatest, median and least speeds of a result of lm.bench.
+struct Time {
+    double best = 0, median = 0, worst = 0;
+    bool   known() const { return best > 0; }
+};
+Time timeOf(const Json& result, settings::Use use) {
+    const auto at = [&](const char* which) { return seconds(use, result["promptTokensPerSecond"][which].asNumber(), result["tokensPerSecond"][which].asNumber()); };
+    return {at("max"), at("median"), at("min")};
+}
+
+/// Whether `candidate` is faster than `current` beyond the spread of both: even its slowest run beats the fastest one.
+bool clearlyFaster(const Json& candidate, const Json& current, settings::Use use) {
+    const Time a = timeOf(candidate, use), b = timeOf(current, use);
+    return a.known() && b.known() && a.worst < b.best && a.median < b.median * (1 - leastGain);
+}
+
+/// The settings a measured choice holds for: a load that asks for another of one of them is not what was measured.
+inline constexpr const char* conditions[] = {"device", "contextTokens", "vramGiB", "expertRamGiB", "fp8Emulation", "integerExperts"};
+
+/// What a load uses: `measured` (the `choice` of a search, or null), over which what was asked wins. The measured values are
+/// left out altogether when what was asked changes a condition they were measured under. `used` says whether they were.
+settings::Values applied(const Json& measured, const settings::Values& asked, bool* used = nullptr) {
+    if (used) *used = false;
+    if (measured.isNull()) return asked;
+    for (const char* id : conditions) {
+        const Json value = asked.get(id);
+        if (!value.isNull() && value.dump() != measured["under"][id].dump()) return asked;
+    }
+    settings::Values out;
+    for (const auto& [id, value] : measured["values"].members()) {
+        try {
+            out.set(id, value);
+        }
+        catch (const std::invalid_argument&) {   // a setting of another version of LocalMind
+        }
+    }
+    if (used) *used = !out.empty();
+    out.merge(asked);
+    return out;
+}
+
+/// Measures what LocalMind does without the list, then the other values of each setting in the order of the list, keeping
+/// each one that is clearly faster than what was kept so far. `configurations` receives every result. Returns the choice:
+/// {values: {id: value}, why: {id: {value, over, use, gain, reason}}, under: {id: value}}, or null when nothing could be
+/// measured or the search was cancelled.
+Json search(bench::Session& session, const settings::Context& context, Json& configurations) {
+    settings::Values chosen;
+    Json             why = Json::object();
+    Json             best = session.measure(chosen);
+    if (best.isNull()) return {};
+    configurations.push(best);
+    if (best.contains("error")) return {};
+    for (const auto& setting : settings::all()) {
+        const std::string id(setting.id);
+        for (const auto& candidate : settings::candidates(setting, context)) {
+            // What the engine runs with now, or what the list says when the load does not tell.
+            const Json current = chosen.has(id) ? chosen.get(id) : best["inUse"].contains(id) ? best["inUse"][id] : setting.fallback;
+            if (current.dump() == candidate.dump()) continue;
+            if (!settings::unavailable(setting, context, chosen).empty()) break;
+            const bool onCpu = best["inUse"]["device"].asString() == "cpu";
+            if (setting.needsGpu && setting.type != settings::Type::device && onCpu) break;
+            if (setting.id == "draftTokens" && best["inUse"]["mtp"].asString() == "off") break;   // no drafter is loaded
+            // A thread count of 0 already is the physical cores; the prompt reads with those of the rest.
+            if (id == "threads" && current.asInt() == 0 && candidate.asInt() == static_cast<std::int64_t>(context.cores)) continue;
+            if (id == "promptThreads") {
+                const std::int64_t rest = chosen.get("threads").asInt(context.cores);
+                if (candidate.asInt() == (current.asInt() == 0 ? rest : current.asInt())) continue;
+            }
+            settings::Values trial = chosen;
+            trial.set(id, candidate);
+            const Time before = timeOf(best, setting.use);
+            Json       result = session.measure(trial, [&](double promptRate, double generationRate) {
+                const double now = seconds(setting.use, promptRate, generationRate);
+                return before.known() && now > before.worst * 1.25;
+            });
+            if (result.isNull()) return {};
+            configurations.push(result);
+            if (result.contains("error") || result["dropped"].asBool(false) || !clearlyFaster(result, best, setting.use)) continue;
+            const Time   after = timeOf(result, setting.use);
+            const double gain  = before.median / after.median - 1;
+            char         text[160];
+            const char*  what = setting.use == settings::Use::prompt ? "Lecture du prompt" : setting.use == settings::Use::generation ? "Génération" : "Échange type";
+            std::snprintf(text, sizeof text, "%s %.0f %% plus rapide qu'avec %s.", what, 100 * gain, current.dump().c_str());
+            why.set(id, Json::object()
+                            .set("value", candidate)
+                            .set("over", current)
+                            .set("use", setting.use == settings::Use::prompt ? "prompt" : setting.use == settings::Use::generation ? "generation" : "both")
+                            .set("gain", gain)
+                            .set("reason", std::string(text)));
+            chosen = std::move(trial);
+            best   = std::move(result);
+        }
+    }
+    Json under = Json::object();
+    for (const char* id : conditions) under.set(id, chosen.has(id) ? chosen.get(id) : best["inUse"].contains(id) ? best["inUse"][id] : settings::find(id)->fallback);
+    // The planner decides the device memory and the arena: a load that names one is another condition.
+    under.set("vramGiB", chosen.has("vramGiB") ? chosen.get("vramGiB") : Json(0)).set("expertRamGiB", Json());
+    return Json::object().set("values", chosen.toJson()).set("why", std::move(why)).set("under", std::move(under));
+}
+
+}   // namespace lm::optimise
