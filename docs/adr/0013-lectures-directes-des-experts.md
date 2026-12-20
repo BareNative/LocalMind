@@ -52,3 +52,21 @@ Ryzen 9 3900X, Radeon AI PRO R9700, modèle sur un NVMe PCIe 4.0 ; Mistral 5 Nan
 Une couche n'a que deux ou trois experts absents en moyenne, et le mixer sépare ces rafales : le disque n'est pas occupé en
 continu et repart d'un état de repos. Le débit de la sonde n'est donc pas atteint. L'arène est préparée à l'ouverture pour que
 les défauts de page ne s'y ajoutent pas.
+
+## Mesures sous Windows
+
+i7-8700, 16 Go de RAM, RTX 4060 Ti 16 Go, NVMe PCIe 3.0 (Crucial P1), MSVC ; Mistral 5 Nano (44,6 Gio d'experts), 80 tokens
+générés à température 0, sonde du même jour : 1,75 Go/s en séquentiel, 1,41 à 1,57 Go/s avec huit lectures en parallèle.
+
+| Experts routés | Arène (experts) | tokens/s | Lus sur le SSD | Débit SSD pendant la génération |
+| --- | --- | --- | --- | --- |
+| Fichiers projetés (`--expert-ram 0`), deux courses | — | 1,22 et 1,24 | non compté | non compté |
+| Arène de 8 Gio | 2 566 | 2,58 | 9,2 Go | 1,26 Go/s |
+| Arène de 4 Gio | 1 283 | 2,45 | 13,9 Go | 1,34 Go/s |
+
+Ici l'arène double la vitesse, à l'inverse de la machine Linux ci-dessus, dont les 96 Gio de RAM laissent le cache de pages
+tenir tout le modèle. Le débit pendant la génération atteint 80 à 95 % de celui de la sonde en parallèle.
+
+**Découper la lecture d'un expert** en 4 ou 8 morceaux lus par autant de threads, pour occuper davantage la file du disque
+quand une couche n'a que deux ou trois experts absents, a été essayé et écarté : le débit tombe de 1,26-1,28 à 0,80-0,84 Go/s
+(4 morceaux) et 0,72 Go/s (8). Un disque plus rapide n'a pas été essayé.
