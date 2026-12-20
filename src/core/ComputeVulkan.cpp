@@ -139,6 +139,7 @@ namespace {
             deviceName = properties.deviceName;
             maxRange   = properties.limits.maxStorageBufferRange;
             maxGroups  = properties.limits.maxComputeWorkGroupCount[0];
+            maxGroupsDown = properties.limits.maxComputeWorkGroupCount[1];
             vkGetPhysicalDeviceMemoryProperties(physical, &memory);
 
             std::uint32_t familyCount = 0;
@@ -461,11 +462,13 @@ namespace {
 
         void matmul(const std::uint16_t* weights, std::size_t rows, std::size_t columns, const float* x, std::size_t count, float* y) override {
             const std::size_t weightBytes = rows * columns * 2;
-            if (rows == 0 || columns == 0 || columns % 4 != 0 || weightBytes > encoderWeightBytes || rows * sizeof(float) > encoderIoBytes || columns * sizeof(float) > encoderIoBytes)
+            if (rows == 0 || columns == 0 || columns % 4 != 0 || weightBytes > encoderWeightBytes || rows * sizeof(float) > encoderIoBytes || columns * sizeof(float) > encoderIoBytes || (rows + 31) / 32 > maxGroups)
                 throw std::runtime_error("unsupported matrix of the encoder");
             reserveEncoder();
-            // A submission takes what fits the two regions, and no more work than a slow adapter does well within a second.
-            const std::size_t fit   = std::min(encoderIoBytes / (std::max(rows, columns) * sizeof(float)), std::max<std::size_t>(32, encoderWork / (rows * columns)));
+            // A submission takes what fits the two regions, what one dispatch counts in workgroups of 32 vectors, and no more work
+            // than a slow adapter does well within a second.
+            const std::size_t fit = std::min({encoderIoBytes / (std::max(rows, columns) * sizeof(float)), std::size_t{maxGroupsDown} * 32,
+                                              std::max<std::size_t>(32, encoderWork / (rows * columns))});
             for (std::size_t at = 0; at < count; at += fit) {
                 const std::size_t part = std::min(fit, count - at);
                 std::memcpy(encoderSent + encoderWeightBytes, x + at * columns, part * columns * sizeof(float));
@@ -1497,7 +1500,7 @@ namespace {
         std::uint8_t *                   encoderSent = nullptr, *encoderReceived = nullptr;
         VkDescriptorSet                  encoderSet = VK_NULL_HANDLE;
         VkDeviceSize                     maxRange = 0;
-        std::uint32_t                    maxGroups = 0;
+        std::uint32_t                    maxGroups = 0, maxGroupsDown = 0;
         std::string                      deviceName;
     };
 
