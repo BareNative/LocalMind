@@ -195,6 +195,14 @@ namespace {
         return std::max<std::uint64_t>(std::uint64_t{plan.expertsRam} * info.weights.bytesPerExpert, 1);
     }
 
+    /// What the engine may take of a unified memory: what the plan found available, less what stays on the host (the
+    /// embedding table and the expert arena). 0, no cap, on the CPU alone and on an adapter with a memory of its own.
+    std::uint64_t deviceLimit(Services& s, const model::ModelInfo& info, const plan::Plan& placement, int gpu, std::uint64_t arenaBytes) {
+        if (gpu < 0 || !s.machine().unified) return 0;
+        const std::uint64_t host = info.weights.embeddingBytes + arenaBytes;
+        return placement.vramBudget > host ? placement.vramBudget - host : 1;   // 1: nothing fits, which 0 would not say
+    }
+
     /// An arena of `gib` GiB.
     std::uint64_t arenaOfGiB(double gib) {
         return gib > 0 ? static_cast<std::uint64_t>(std::min(gib, 1.0e6) * static_cast<double>(std::uint64_t{1} << 30)) : 0;
@@ -492,6 +500,7 @@ namespace {
             options.prefetch            = arguments["prefetch"].asBool(true);
             options.integerExperts      = arguments["integerExperts"].asBool(false);
             options.expertArenaBytes    = arguments["expertArenaGiB"].isNumber() ? arenaOfGiB(arguments["expertArenaGiB"].asNumber()) : arenaOf(placement, info);
+            options.vramLimitBytes      = deviceLimit(s, info, placement, options.gpu, options.expertArenaBytes);
             try {
                 s.engine = engine::load(info, options, [&](double fraction, const std::string& stage) {
                     const std::scoped_lock lock(s.mutex);
@@ -669,6 +678,7 @@ std::string run(const RunOptions& options, const std::function<void(const std::s
         load.prefetch            = options.prefetch;
         load.integerExperts      = options.integerExperts;
         load.expertArenaBytes    = options.expertArenaGiB < 0 ? arenaOf(placement, info) : arenaOfGiB(options.expertArenaGiB);
+        load.vramLimitBytes      = deviceLimit(*services, info, placement, load.gpu, load.expertArenaBytes);
         const auto model = engine::load(info, load, progress);
         // One prompt is all this run has: the caches are filled before it rather than beside it.
         if (progress) progress(1.0, "filling the expert caches from the profile");

@@ -253,6 +253,13 @@ const Scenario tinyOnGpu{"The GPU engine against the CPU on a synthetic checkpoi
                     const auto cached        = some->description()["expertSlots"].asNumber();
                     expect(cached > 0 && cached < slots, "only some experts have a place on the adapter");
 
+                    lm::engine::LoadOptions capped;
+                    capped.gpu               = gpu.vulkanIndex;
+                    capped.vramLimitBytes    = 1;
+                    const auto none          = lm::engine::load(info, capped);
+                    expect(none->description()["matricesOnDevice"].asNumber() == 0 && none->description()["expertSlots"].asNumber() == 0, "a cap under the size of anything leaves the model on the host");
+                    expect(difference(reference, feed(*none, ids, false).first) < 1e-3, "and it computes what the CPU engine does");
+
                     const double differenceAll  = difference(reference, feed(*all, ids, false).first);
                     const double differenceSome = difference(reference, feed(*some, ids, false).first);
                     std::printf("GPU engine on %s: logits differ from the CPU's by %.2e (every expert cached), %.2e (%.0f of %.0f)\n", gpu.name.c_str(), differenceAll, differenceSome, cached, slots);
