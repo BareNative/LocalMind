@@ -56,3 +56,19 @@ le code final donnent 2,05 et 2,00 tokens/s sans MTP contre 2,10 et 1,86 avec, s
 - Non mesurés : une carte qui garde tous les experts (Nano en demande 44,6 Gio), ou la plupart d'entre eux ; la R9700 de
   l'ADR 0010, où le seuil « tous les experts » pourrait être trop prudent ; la génération échantillonnée.
 - Un calcul des experts plus rapide sur CPU, ou un drafter moins cher, appelle une nouvelle mesure.
+
+## Remesure avec les noyaux AVX2
+
+Les mesures ci-dessus datent d'avant la compilation des noyaux AVX2 avec MSVC. Avec des experts environ sept fois plus
+rapides sur le processeur, mêmes textes (tokens/s) :
+
+| Passe de vérification | Propositions | Code | Texte |
+| --- | --- | --- | --- |
+| Sans MTP, deux courses | — | 3,52 et 3,46 | 3,79 et 3,85 |
+| Couche par couche (retenu), deux courses | 1 | 3,45 et 3,73 | 3,74 et 3,58 |
+| Un programme GPU par token | 1 | 2,66 | 2,80 |
+| Couche par couche | 3 | 2,80 | 2,32 |
+| Un programme GPU par token | 3 | 1,55 | 1,65 |
+
+Sans aucun expert sur la carte, avec le vrai modèle : 1,02 et 1,14 token/s avec le drafter contre 1,14 et 1,17 sans, et les
+mêmes tokens. La décision ne change pas.

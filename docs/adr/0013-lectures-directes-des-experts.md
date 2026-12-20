@@ -70,3 +70,7 @@ tenir tout le modèle. Le débit pendant la génération atteint 80 à 95 % de c
 **Découper la lecture d'un expert** en 4 ou 8 morceaux lus par autant de threads, pour occuper davantage la file du disque
 quand une couche n'a que deux ou trois experts absents, a été essayé et écarté : le débit tombe de 1,26-1,28 à 0,80-0,84 Go/s
 (4 morceaux) et 0,72 Go/s (8). Un disque plus rapide n'a pas été essayé.
+
+Ces mesures datent d'avant la compilation des noyaux AVX2 avec MSVC (le processeur calculait alors les experts en
+scalaire). Refaites avec : 3,46 tokens/s avec une arène de 8 Gio, 2,94 avec 4 Gio, 1,42 avec les fichiers projetés ; débit
+SSD pendant la génération de 1,25 à 1,29 Go/s, pour 1,59 Go/s à la sonde en parallèle. La conclusion ne change pas.

@@ -140,7 +140,7 @@ std::vector<Machine> presets() {
         return m;
     };
     return {
-        make("Windows · Core i7-8700 + GeForce RTX 4060 Ti 16 Go", "GeForce RTX 4060 Ti 16 GB", false, 15.6, 12.5, 6, 23, 6.5, 1.5, 65, 2.0,
+        make("Windows · Core i7-8700 + GeForce RTX 4060 Ti 16 Go", "GeForce RTX 4060 Ti 16 GB", false, 15.6, 12.5, 6, 23, 6.5, 1.5, 65, 12.8,
              "mesuré sur une machine de 16 Go de RAM (12,5 Gio disponibles) ; NVMe PCIe 3.0"),
         make("Linux · Ryzen 9 3900X + Radeon AI PRO R9700 32 Go", "Radeon AI PRO R9700", false, 30.5, 80.0, 12, 32, 23, 6.6, 150, 6,
              "96 Gio de DDR4 ; débits du GPU et du SSD mesurés, ceux de la mémoire, du lien PCIe et du calcul des experts supposés"),

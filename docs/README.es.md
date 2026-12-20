@@ -95,7 +95,7 @@ Con predicción multitoken (misma máquina, generación voraz de 120 tokens, tre
 | GPU | 9,1 a 9,8 | 5,1 a 6,4 (−35 a −43 %) |
 
 En una GeForce RTX 4060 Ti de 16 GB, cuya memoria contiene la sexta parte de los expertos, una pasada va capa por capa con
-una sola propuesta: la predicción multitoken iguala allí a la lectura token a token (de 2,0 a 2,3 tokens/s en ambos casos),
+una sola propuesta: la predicción multitoken iguala allí a la lectura token a token (de 3,5 a 3,9 tokens/s en ambos casos),
 cuando antes reducía la velocidad a la mitad ([ADR 0025](adr/0025-mtp-quand-la-carte-ne-garde-qu-une-partie-des-experts.md)).
 
 `--mtp on|off` fuerza la decisión que en otro caso toma el plan de colocación.
@@ -107,7 +107,7 @@ Mistral 5 Nano, generación voraz. Las ejecuciones difieren en longitud y en pro
 | Máquina | tokens/s | Qué se ejecutó |
 | --- | --- | --- |
 | Ryzen 9 3900X, 96 GiB, Radeon AI PRO R9700 de 32 GB (Linux) | 14,0 | 400 tokens, 6.680 expertos en la caché de la GPU |
-| Core i7-8700, 16 GB, GeForce RTX 4060 Ti de 16 GB (Windows) | 2,1 | 200 tokens, 2.326 expertos en la caché de la GPU, el resto desde la RAM y el SSD |
+| Core i7-8700, 16 GB, GeForce RTX 4060 Ti de 16 GB (Windows) | 3,6 | 100 tokens, unos 2300 expertos en la caché de la GPU, el resto desde la RAM y el SSD |
 | MacBook Air M2, 16 GB (macOS, MoltenVK) | 0,89 | 18 tokens, sin caché de expertos en la GPU |
 
 ## Primeros pasos

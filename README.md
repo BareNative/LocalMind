@@ -95,7 +95,7 @@ With multi-token prediction (same machine, greedy generation of 120 tokens, thre
 | GPU | 9.1 to 9.8 | 5.1 to 6.4 (−35 to −43%) |
 
 On a GeForce RTX 4060 Ti 16 GB, whose memory holds a sixth of the experts, a pass goes layer by layer with a single
-proposal: multi-token prediction there is level with reading one token at a time (2.0 to 2.3 tokens/s either way), where it
+proposal: multi-token prediction there is level with reading one token at a time (3.5 to 3.9 tokens/s either way), where it
 used to halve the speed ([ADR 0025](docs/adr/0025-mtp-quand-la-carte-ne-garde-qu-une-partie-des-experts.md)).
 
 `--mtp on|off` overrides the choice otherwise made by the placement plan.
@@ -107,7 +107,7 @@ Mistral 5 Nano, greedy generation. The runs differ in length and prompt: read th
 | Machine | tokens/s | What was run |
 | --- | --- | --- |
 | Ryzen 9 3900X, 96 GiB, Radeon AI PRO R9700 32 GB (Linux) | 14.0 | 400 tokens, 6,680 experts cached on the GPU |
-| Core i7-8700, 16 GB, GeForce RTX 4060 Ti 16 GB (Windows) | 2.1 | 200 tokens, 2,326 experts cached on the GPU, the rest from RAM and SSD |
+| Core i7-8700, 16 GB, GeForce RTX 4060 Ti 16 GB (Windows) | 3.6 | 100 tokens, about 2,300 experts cached on the GPU, the rest from RAM and SSD |
 | MacBook Air M2, 16 GB (macOS, MoltenVK) | 0.89 | 18 tokens, no expert cache on the GPU |
 
 ## Getting started

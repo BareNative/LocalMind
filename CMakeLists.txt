@@ -15,7 +15,7 @@ include(Cppmcache)
 include(Dependencies)
 include(Shaders)
 
-option(LOCALMIND_NATIVE "Tune the CPU kernels for the build machine (-march=native)" ON)
+option(LOCALMIND_NATIVE "Tune the CPU kernels for the build machine (-march=native, /arch:AVX2 with MSVC)" ON)
 option(LOCALMIND_VULKAN "Build the Vulkan compute backend and the GPU probes" ON)
 option(LOCALMIND_BUILD_TESTS "Build the unit tests" ON)
 
@@ -85,6 +85,23 @@ if(MSVC)
     # Every unit that imports the modules must be compiled with the same /utf-8 as they were, or MSVC warns (C5050).
     target_compile_options(localmind_core PRIVATE /W4 PUBLIC /utf-8)
     target_compile_definitions(localmind_core PRIVATE NOMINMAX WIN32_LEAN_AND_MEAN _CRT_SECURE_NO_WARNINGS)
+    # MSVC has no -march=native: ask the build machine whether it has AVX2 and FMA, which every unit importing the modules
+    # must then be compiled for too.
+    if(LOCALMIND_NATIVE AND NOT CMAKE_CROSSCOMPILING AND CMAKE_CXX_COMPILER_ARCHITECTURE_ID STREQUAL "x64")
+        include(CheckCXXSourceRuns)
+        check_cxx_source_runs("
+            #include <intrin.h>
+            int main() {
+                int r[4];
+                __cpuid(r, 1);
+                const bool fma = (r[2] & (1 << 12)) != 0, saved = (r[2] & (1 << 27)) != 0;
+                __cpuidex(r, 7, 0);
+                return fma && saved && (r[1] & (1 << 5)) != 0 && (_xgetbv(0) & 6) == 6 ? 0 : 1;
+            }" LOCALMIND_HOST_AVX2)
+        if(LOCALMIND_HOST_AVX2)
+            target_compile_options(localmind_core PUBLIC /arch:AVX2)
+        endif()
+    endif()
 else()
     target_compile_options(localmind_core PRIVATE -Wall -Wextra -Wpedantic)
     if(LOCALMIND_NATIVE)
