@@ -172,6 +172,18 @@ procesador, pero no son la aritmética del entrenamiento, así que las salidas d
 enteros empaquetados los calcula del mismo modo; con cualquier otra, los expertos siguen en coma flotante. Los productos
 en coma flotante siguen siendo el ajuste por defecto y la referencia.
 
+### Benchmark
+
+```sh
+build/localmind --benchmark <owner/name> [--level quick|thorough] [ajustes]
+```
+
+mide los ajustes indicados (sin ninguno, lo que haría LocalMind) después de la referencia (solo procesador, sin predicción de
+varios tokens) con un conjunto fijo de prompts, y escribe JSON: tiempo de carga, tokens por segundo al leer el prompt y al
+generar (mediana, mínima y máxima de las pasadas), memoria, tasa de aciertos de la caché de expertos, borradores aceptados y
+dónde las salidas se apartan de las de la referencia ([ADR 0029](adr/0029-mesurer-les-configurations.md)). Ctrl+C lo detiene.
+En la máquina de desarrollo, un benchmark rápido de Mistral 5 Nano tarda unos cinco minutos.
+
 ### Herramientas
 
 La interfaz puede ofrecer al modelo algunas funciones integradas de solo lectura: la fecha y la hora y, con

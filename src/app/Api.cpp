@@ -27,6 +27,7 @@
 #include <utility>
 #include <vector>
 
+import lm.bench;
 import lm.engine;
 import lm.hub;
 import lm.hw;
@@ -72,12 +73,18 @@ namespace {
         double                          engineFraction = -1;
         bool                            generating     = false;
         std::atomic<bool>               stopGeneration{false};
+        // A benchmark owns the engine slot while it runs: the model in memory is put away, and requests are refused.
+        std::atomic<bool>               benchmarking{false};
+        std::atomic<bool>               stopBenchmark{false};
+        Json                            benchmarkState;      // {repository, fraction, stage, expectedSeconds} while one runs, guarded by `mutex`
+        std::string                     mockTokenizer;       // set once at start
         std::atomic<int>                engineWanted{0};   // requests waiting for engineMutex: the warm-up gives way to them
         std::uint64_t                   engineEpoch = 0;   // which engine is loaded, guarded by engineMutex
         engine::Stats                   liveStats;           // guarded by `mutex`
         Json                            engineDescription;   // guarded by `mutex`
         settings::Values                engineValues;        // the settings chosen for the loaded engine, guarded by `mutex`
         Json                            engineSettings;      // those it runs with, guarded by `mutex`
+        plan::Request                   engineRequest;       // what its placement was asked, guarded by `mutex`
         double                          liveTokensPerSecond = 0;
 
         std::string                       apiToken;       // set once at start
@@ -351,6 +358,10 @@ namespace {
         // The stop of the interface and the departure of a client of the API both interrupt a generation, even while it reads its prompt.
         engine::SamplingOptions sampling = request;
         sampling.cancelled               = [&s, outer = request.cancelled] { return s.stopGeneration.load() || s.shuttingDown.load() || (outer && outer()); };
+        const auto busy = [&] {
+            if (s.benchmarking) throw openai::Error(503, "server_error", "a benchmark is running: the model is back when it ends");
+        };
+        busy();
         // A request queued behind another leaves the queue when its client goes.
         const Wanted     wanted(s);
         std::unique_lock engineLock(s.engineMutex, std::defer_lock);
@@ -363,6 +374,7 @@ namespace {
             }
             std::this_thread::sleep_for(std::chrono::milliseconds(50));
         }
+        busy();
         if (!s.engine) throw openai::Error(503, "server_error", "no model is loaded: load one in the LocalMind interface");
         // A request that waited for its turn may find another model loaded: it is not answered by it.
         if (!expectedModel.empty()) {
@@ -490,7 +502,188 @@ namespace {
         for (const auto& old : evicted) settle(s, old, {false, "too many calls were waiting for a decision: this one was not run"}, "failed", 0);
     }
 
+    /// A benchmark owns the engine while it runs.
+    void refuseWhileBenchmarking(const Services& s) {
+        if (s.benchmarking) throw std::runtime_error("a benchmark is running: cancel it first");
+    }
+
+    /// Saves what the loaded model selected and lets it go. `engineMutex` held.
+    void putAway(Services& s) {
+        ++s.engineEpoch;
+        saveProfile(s);
+        {   // nothing is loaded from here on, so that nothing is saved twice if what follows fails
+            const std::scoped_lock lock(s.mutex);
+            s.engineRepository.clear();
+            s.engineValues   = {};
+            s.engineSettings = {};
+            s.engineRequest  = {};
+            s.promptTokenizer.reset();
+            s.promptWindow = 0;
+        }
+        s.engine.reset();
+    }
+
+    /// Makes `engine` the model the requests are answered with. `engineMutex` held.
+    void install(Services& s, std::unique_ptr<engine::Engine> engine, const std::string& repository, const settings::Values& values, const plan::Request& request, Json inUse) {
+        s.engine = std::move(engine);
+        const std::scoped_lock lock(s.mutex);
+        s.engineFraction    = -1;
+        s.engineRepository  = repository;
+        s.engineDescription = s.engine->description().set("images", s.engine->acceptsImages());
+        s.engineValues      = values;
+        s.engineSettings    = std::move(inUse);
+        s.engineRequest     = request;
+        s.promptTokenizer   = std::make_shared<const Tokenizer>(s.engine->tokenizer());
+        s.promptWindow      = s.engine->contextWindow();
+        // The model is usable at once; its expert caches fill behind it.
+        s.warmEpoch = s.engineEpoch;
+        s.wake.notify_all();
+    }
+
+    /// Loads a model with these choices, telling how far it is. `engineMutex` held.
+    void loadEngine(Services& s, const model::ModelInfo& info, const settings::Values& values, const plan::Request& request) {
+        {
+            const std::scoped_lock lock(s.mutex);
+            s.engineFraction = 0;
+            s.engineStage    = "starting";
+        }
+        try {
+            const auto options = loadOptions(s, info, values, request, s.defaultGpu());
+            auto       engine  = engine::load(info, options, [&](double fraction, const std::string& stage) {
+                const std::scoped_lock lock(s.mutex);
+                s.engineFraction = fraction;
+                s.engineStage    = stage;
+            });
+            install(s, std::move(engine), info.repository, values, request, engine::inUse(options));
+        }
+        catch (...) {
+            const std::scoped_lock lock(s.mutex);
+            s.engineFraction = -1;
+            throw;
+        }
+    }
+
+    constexpr const char* mockRepository = "localmind/mock";
+
+    /// What the benchmark measures a configuration against: the processor alone, without multi-token prediction, the float
+    /// products and the arithmetic of training (the defaults).
+    settings::Values referenceConfiguration() {
+        settings::Values reference;
+        reference.set("device", "cpu");
+        reference.set("mtp", "off");
+        return reference;
+    }
+
+    /// What measuring one configuration should take: the load from the storage, then the runs at the speed of its plan.
+    double expectedSeconds(Services& s, const model::ModelInfo* info, const bench::Level& level, const settings::Values& values) {
+        if (info == nullptr) return bench::expectedSeconds(level, 1, 100, 1);
+        plan::Request request;
+        plan::apply(values, request);
+        const auto device    = values.get("device");
+        const auto machine   = s.machine();
+        const auto placement = planFor(s, *info, request, device.isString() ? -1 : device.isNumber() ? static_cast<int>(device.asInt()) : s.defaultGpu());
+        const auto bytes     = static_cast<double>(placement.vramBytes + placement.ramBytes);
+        return bench::expectedSeconds(level, 1, placement.tokensPerSecond, bytes / (std::max(machine.ssdGBps, 0.5) * 1.0e9));
+    }
+
+    /// Measures configurations of a local model (lm.bench). The model in memory is put away meanwhile and loaded again
+    /// afterwards. `told` and `cancelled` are for a caller of its own, besides the telemetry and cancelBenchmark.
+    Json runBenchmark(Services& s, const std::string& repository, const std::string& levelName, const std::vector<settings::Values>& asked, bool reference,
+                      const std::function<void(double, const std::string&)>& told, const std::function<bool()>& cancelled) {
+        const bool       mock = repository == mockRepository && !s.mockTokenizer.empty();
+        model::ModelInfo info;
+        if (!mock && !s.hub->findLocal(repository, info)) throw std::runtime_error(repository + " is not on this machine");
+        const auto level = bench::level(levelName);
+        std::vector<settings::Values> configurations;
+        if (reference) configurations.push_back(referenceConfiguration());
+        const std::vector<settings::Values> what = asked.empty() ? std::vector<settings::Values>(1) : asked;   // nothing asked: what LocalMind would do
+        for (const auto& values : what)
+            if (configurations.empty() || configurations.front().toJson().dump() != values.toJson().dump()) configurations.push_back(values);
+
+        // Announced before anything is loaded, from what the placement plan expects of each: an estimate, and said to be one.
+        double expected = 0;
+        for (const auto& values : configurations) expected += expectedSeconds(s, mock ? nullptr : &info, level, values);
+
+        {   // reserved under the lock the probes take theirs with: the two cannot both start
+            const std::scoped_lock lock(s.mutex);
+            if (s.benchFraction >= 0) throw std::runtime_error("the hardware probes are running: they would disturb the measurements");
+            if (s.benchmarking.exchange(true)) throw std::runtime_error("a benchmark is already running");
+        }
+        struct Running {
+            Services& s;
+            ~Running() {
+                {
+                    const std::scoped_lock lock(s.mutex);
+                    s.benchmarkState = {};
+                }
+                s.benchmarking = false;
+            }
+        } running{s};
+        s.stopBenchmark  = false;
+        s.stopGeneration = true;
+        const auto tell  = [&](double fraction, const std::string& stage) {
+            {
+                const std::scoped_lock lock(s.mutex);
+                s.benchmarkState = Json::object().set("repository", repository).set("fraction", fraction).set("stage", stage).set("expectedSeconds", expected);
+            }
+            if (told) told(fraction, stage);
+        };
+        tell(0, "waiting for the model to be free");
+        const Wanted           wanted(s);
+        const std::scoped_lock engineLock(s.engineMutex);
+        std::string      previous;
+        settings::Values previousValues;
+        plan::Request    previousRequest;
+        {
+            const std::scoped_lock lock(s.mutex);
+            previous        = s.engineRepository;
+            previousValues  = s.engineValues;
+            previousRequest = s.engineRequest;
+        }
+        putAway(s);
+
+        // The model that was there is loaded again however the measurements end, an exception included.
+        std::string restoreError;
+        struct Restore {
+            std::function<void()> run;
+            bool                  done = false;
+            void now() {
+                if (!std::exchange(done, true)) run();
+            }
+            ~Restore() { now(); }
+        } restore{[&] {
+            if (previous.empty() || s.shuttingDown) return;
+            try {
+                tell(1, "loading the model again");
+                if (previous == mockRepository) install(s, engine::loadMock(s.mockTokenizer), previous, {}, {}, {});
+                else {
+                    model::ModelInfo before;
+                    if (!s.hub->findLocal(previous, before)) throw std::runtime_error(previous + " is not on this machine any more");
+                    loadEngine(s, before, previousValues, previousRequest);
+                }
+            }
+            catch (const std::exception& e) {
+                restoreError = e.what();
+                std::fprintf(stderr, "LocalMind: %s could not be loaded again after the benchmark: %s\n", previous.c_str(), e.what());
+            }
+        }};
+
+        const bench::Loader load = [&](const settings::Values& values) {
+            if (mock) return bench::Loaded{engine::loadMock(s.mockTokenizer), Json::object()};
+            const auto options = loadOptions(s, info, values, {}, s.defaultGpu());
+            return bench::Loaded{engine::load(info, options), engine::inUse(options)};
+        };
+        const auto stop   = [&] { return s.stopBenchmark.load() || s.shuttingDown.load() || (cancelled && cancelled()); };
+        Json       result = bench::measure(configurations, level, load, {tell, stop});
+        result.set("repository", repository).set("expectedSeconds", expected).set("reference", reference);
+
+        restore.now();
+        if (!restoreError.empty()) result.set("restoreError", restoreError);
+        return result;
+    }
+
     Json dispatch(Services& s, const std::string& method, const Json& arguments) {
+        if (method == "load" || method == "unload" || method == "bench") refuseWhileBenchmarking(s);
         if (method == "hardware") {
             return Json::object()
                 .set("version", version())
@@ -503,6 +696,7 @@ namespace {
             {
                 const std::scoped_lock lock(s.mutex);
                 if (s.benchFraction >= 0) throw std::runtime_error("the probes are already running");
+                refuseWhileBenchmarking(s);   // checked under the lock a benchmark reserves its slot with
                 s.benchFraction = 0;
             }
             try {
@@ -543,66 +737,38 @@ namespace {
             const auto       repository = arguments["repository"].asString();
             model::ModelInfo info;
             if (!s.hub->findLocal(repository, info)) throw std::runtime_error(repository + " is not on this machine");
+            const auto             values  = valuesFrom(arguments);
+            const auto             request = requestFrom(arguments);
             const Wanted           wanted(s);
             const std::scoped_lock engineLock(s.engineMutex);
-            ++s.engineEpoch;
-            {
-                const std::scoped_lock lock(s.mutex);
-                s.engineFraction = 0;
-                s.engineStage    = "starting";
-            }
-            saveProfile(s);
-            {   // nothing is loaded while the next model comes, so that nothing is saved twice if it fails
-                const std::scoped_lock lock(s.mutex);
-                s.engineRepository.clear();
-                s.engineValues   = {};
-                s.engineSettings = {};
-                s.promptTokenizer.reset();
-                s.promptWindow = 0;
-            }
-            s.engine.reset();
-            const auto values  = valuesFrom(arguments);
-            const auto options = loadOptions(s, info, values, requestFrom(arguments), s.defaultGpu());
-            try {
-                s.engine = engine::load(info, options, [&](double fraction, const std::string& stage) {
-                    const std::scoped_lock lock(s.mutex);
-                    s.engineFraction = fraction;
-                    s.engineStage    = stage;
-                });
-            }
-            catch (...) {
-                const std::scoped_lock lock(s.mutex);
-                s.engineFraction = -1;
-                s.engineRepository.clear();
-                throw;
-            }
+            refuseWhileBenchmarking(s);   // one may have started while this request waited
+            putAway(s);
+            loadEngine(s, info, values, request);
             const std::scoped_lock lock(s.mutex);
-            s.engineFraction   = -1;
-            s.engineRepository = repository;
-            s.engineDescription = s.engine->description().set("images", s.engine->acceptsImages());
-            s.engineValues      = values;
-            s.engineSettings    = engine::inUse(options);
-            s.promptTokenizer   = std::make_shared<const Tokenizer>(s.engine->tokenizer());
-            s.promptWindow      = s.engine->contextWindow();
-            // The model is usable at once; its expert caches fill behind it.
-            s.warmEpoch = s.engineEpoch;
-            s.wake.notify_all();
             return Json::object().set("loaded", repository).set("engine", s.engineDescription);
         }
         if (method == "unload") {
             s.stopGeneration = true;
             const Wanted           wanted(s);
             const std::scoped_lock engineLock(s.engineMutex);
-            ++s.engineEpoch;
-            saveProfile(s);
-            s.engine.reset();
-            const std::scoped_lock lock(s.mutex);
-            s.engineRepository.clear();
-            s.engineValues   = {};
-            s.engineSettings = {};
-            s.promptTokenizer.reset();
-            s.promptWindow = 0;
+            refuseWhileBenchmarking(s);
+            putAway(s);
             return Json::object().set("unloaded", true);
+        }
+        if (method == "benchmark") {
+            std::vector<std::string> assignments;
+            for (const auto& a : arguments["assignments"].items()) assignments.push_back(a.asString());
+            std::vector<settings::Values> configurations;
+            for (const auto& object : arguments["configurations"].items()) configurations.emplace_back().merge(object);
+            if (!assignments.empty()) {
+                auto& values = configurations.emplace_back();
+                for (const auto& assignment : assignments) values.parse(assignment);
+            }
+            return runBenchmark(s, arguments["repository"].asString(), arguments["level"].asString("quick"), configurations, arguments["reference"].asBool(true), {}, {});
+        }
+        if (method == "cancelBenchmark") {
+            s.stopBenchmark = true;
+            return Json::object().set("cancelling", s.benchmarking.load());
         }
         if (method == "history") {   // {includeText}: the last requests, oldest first
             return Json::object().set("records", s.history.list(arguments["includeText"].asBool(false)));
@@ -722,6 +888,7 @@ namespace {
             {
                 const std::scoped_lock lock(s.mutex);
                 s.lastSample = sample;
+                if (!s.benchmarkState.isNull()) document.set("benchmark", s.benchmarkState);
                 if (s.benchFraction >= 0) document.set("bench", Json::object().set("fraction", s.benchFraction).set("stage", s.benchStage));
                 Json engineState = Json::object();
                 engineState.set("repository", s.engineRepository).set("generating", s.generating);
@@ -970,6 +1137,21 @@ void handleHttp(const HttpRequest& request, const std::function<void(int, const 
     }
 }
 
+std::string benchmark(const BenchmarkOptions& options, const std::function<void(double, const std::string&)>& progress, const std::function<bool()>& cancelled) {
+    if (!services) return R"({"error":"services not started"})";
+    try {
+        std::vector<settings::Values> configurations;
+        if (!options.settings.empty()) {
+            auto& values = configurations.emplace_back();
+            for (const auto& assignment : options.settings) values.parse(assignment);
+        }
+        return runBenchmark(*services, options.repository, options.level, configurations, options.reference, progress, cancelled).dump();
+    }
+    catch (const std::exception& e) {
+        return Json::object().set("error", e.what()).dump();
+    }
+}
+
 std::vector<SettingFlag> settingFlags() {
     std::vector<SettingFlag> flags;
     for (const auto& setting : settings::all())
@@ -1010,8 +1192,9 @@ void start(const Options& options) {
     s.remote   = options.remote;
     s.hub = std::make_unique<hub::Hub>(models);
     if (!options.mockTokenizer.empty()) {   // a scripted model, loaded from the start
+        s.mockTokenizer     = options.mockTokenizer;
         s.engine            = engine::loadMock(options.mockTokenizer);
-        s.engineRepository  = "localmind/mock";
+        s.engineRepository  = mockRepository;
         s.engineDescription = s.engine->description().set("images", s.engine->acceptsImages());
         s.promptTokenizer   = std::make_shared<const Tokenizer>(s.engine->tokenizer());
         s.promptWindow      = s.engine->contextWindow();

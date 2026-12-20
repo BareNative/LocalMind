@@ -75,6 +75,12 @@ void onGeneration(std::function<void(const std::string& json)> sink);
 ///   history   {includeText}                   the last requests (timeline, prompt tokens reused, cache samples, result), oldest first;
 ///                                              the conversations are left out unless includeText is true
 ///   exportHistory {includeText}                the same as JSON lines: {jsonl, count}. Memory only, never written to disk by LocalMind
+///   benchmark {repository, level: "quick"|"thorough", configurations: [{id: value}], assignments: ["id=value"], reference}
+///                                              measures each configuration with a fixed set of prompts, after the reference one
+///                                              (CPU, no multi-token prediction) unless reference is false; progress comes with
+///                                              the telemetry ({benchmark: {repository, fraction, stage, expectedSeconds}}). The
+///                                              loaded model is put away meanwhile and requests are refused
+///   cancelBenchmark
 ///   clearHistory
 ///   stop                                       interrupts the generation in progress
 ///   builtinTools                               {enabled, directory, definitions}: the functions LocalMind can run; none
@@ -123,6 +129,16 @@ struct RunOptions {
 /// Returns the statistics of the run as JSON ({"error": ...} on failure). `out(text, reasoning)` gets each piece.
 std::string run(const RunOptions& options, const std::function<void(const std::string& text, bool reasoning)>& out,
                 const std::function<void(double fraction, const std::string& stage)>& progress = {});
+
+/// Command-line benchmark: measures the chosen settings of a local model, after the reference configuration.
+struct BenchmarkOptions {
+    std::string              repository, level = "quick";
+    std::vector<std::string> settings;    // "id=value"; none: what LocalMind would do
+    bool                     reference = true;
+};
+/// Returns the measurements as JSON ({"error": ...} on failure); blocks until they are done or `cancelled` says so.
+std::string benchmark(const BenchmarkOptions& options, const std::function<void(double fraction, const std::string& stage)>& progress = {},
+                      const std::function<bool()>& cancelled = {});
 
 const char* version();
 

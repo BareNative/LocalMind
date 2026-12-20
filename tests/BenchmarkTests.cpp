@@ -1,0 +1,149 @@
+// SPDX-License-Identifier: Apache-2.0 OR CECILL-B
+// Author: Ambroise Leclerc
+// Created: 2026-12-20
+//
+// LocalMind — tests
+// Role: Scenarios of the benchmark: the figures it gives of configurations of a synthetic checkpoint, from the same state each run.
+// Thread: main thread | Alloc: heap
+// LLM: The speeds of a tiny model mean nothing: a scenario checks what is measured, reused and compared, never a figure
+
+// Every standard header TinyModel.hpp uses comes before the first import (GCC rejects them after it).
+#include <algorithm>
+#include <bit>
+#include <cmath>
+#include <cstddef>
+#include <cstdint>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <filesystem>
+#include <fstream>
+#include <iterator>
+#include <limits>
+#include <random>
+#include <stdexcept>
+#include <string>
+#include <system_error>
+#include <utility>
+#include <vector>
+
+#include <webfront/testing/bdd/Core.hpp>
+
+#include "Support.hpp"
+#include "TinyModel.hpp"
+
+import lm.bench;
+import lm.engine;
+import lm.json;
+import lm.settings;
+
+using namespace webfront::bdd;
+using lm::Json;
+namespace bench    = lm::bench;
+namespace settings = lm::settings;
+
+namespace {
+
+settings::Values with(std::initializer_list<const char*> assignments) {
+    settings::Values values;
+    for (const auto* a : assignments) values.parse(a);
+    return values;
+}
+
+/// A level small enough for the synthetic checkpoint, whose context is short.
+bench::Level tinyLevel() { return {"tiny", {{"opening", "When is the library open?"}, {"loan", "How long may I keep a book?"}}, 8, 1, 2}; }
+
+const Scenario levels{"A benchmark has a quick and a thorough level with a fixed set of prompts", [] {
+    given("the two levels", [&] {
+        then("the thorough one reads and generates more, another name is refused and the expected time grows with the work", [&] {
+            const auto quick = bench::level("quick"), thorough = bench::level("thorough");
+            expect(quick.prompts.size() < thorough.prompts.size() && quick.tokens < thorough.tokens && quick.runs < thorough.runs, "thorough is more");
+            expect(quick.prompts.front().text == bench::level("quick").prompts.front().text, "the same prompts each time");
+            bool threw = false;
+            try {
+                bench::level("endless");
+            }
+            catch (const std::invalid_argument&) {
+                threw = true;
+            }
+            expect(threw, "an unknown level");
+            expect(bench::expectedSeconds(thorough, 1, 10, 30) > bench::expectedSeconds(quick, 1, 10, 30), "more work, more time");
+            expect(bench::expectedSeconds(quick, 2, 10, 30) > bench::expectedSeconds(quick, 1, 10, 30), "more configurations, more time");
+        });
+    });
+}};
+
+const Scenario figures{"Figures of several runs are given as their median, least and greatest", [] {
+    given("values and two sets of token ids", [&] {
+        then("the spread is theirs and the first difference of each prompt is told", [&] {
+            expect(bench::spread({3, 1, 2}).dump() == R"({"median":2,"min":1,"max":3})", "an odd count");
+            expect(bench::spread({4, 1, 2, 3})["median"].asNumber() == 2.5 && bench::spread({}).isNull(), "an even count, and none");
+            const auto level = tinyLevel();
+            const auto found = bench::divergences(level, {{1, 2, 3}, {4, 5}}, {{1, 2, 3}, {4, 6}});
+            expect(found.dump() == R"([{"prompt":"loan","token":1}])", "where the second prompt leaves the reference");
+            expect(bench::divergences(level, {{1, 2}}, {{1}}).items().size() == 1, "a shorter answer is a divergence");
+        });
+    });
+}};
+
+const Scenario measuring{"A benchmark measures configurations one after the other", [] {
+    given("a synthetic checkpoint, its experts read through an arena smaller than all of them", [&] {
+        then("each configuration has its figures, live settings reuse the engine, a failing one says why and runs are repeatable", [&] {
+            const tiny::Checkpoint checkpoint;
+            const auto             info  = checkpoint.info();
+            int                    loads = 0;
+            const bench::Loader    load  = [&](const settings::Values& values) {
+                if (values.get("fp8Emulation").isBool()) throw std::runtime_error("this one does not load");
+                lm::engine::LoadOptions options;
+                options.expertArenaBytes = 1;
+                lm::engine::apply(values, options);
+                ++loads;
+                return bench::Loaded{lm::engine::load(info, options), lm::engine::inUse(options)};
+            };
+            std::vector<double> fractions;
+            const auto          result = bench::measure({{}, with({"promptChunk=3"}), with({"fp8Emulation=off"}), with({"prefetch=off"})}, tinyLevel(), load,
+                                                        {[&](double fraction, const std::string&) { fractions.push_back(fraction); }, {}});
+            const auto& all = result["configurations"].items();
+            expect(all.size() == 4 && !result["cancelled"].asBool(true), "every configuration has a result");
+            expect(loads == 2, "a prompt chunk is applied to the loaded engine, a load setting takes a new one");
+            expect(all[0]["tokensPerSecond"]["median"].asNumber() > 0 && all[0]["promptTokensPerSecond"]["min"].asNumber() > 0 && all[0]["peakRamBytes"].asNumber() > 0, "speeds and memory");
+            expect(all[0]["stable"].asBool(false) && all[0]["loadSeconds"].isNumber() && all[1]["loadSeconds"].isNull(), "the same ids each run; only a load is timed");
+            expect(all[1]["divergences"].items().empty() && all[3]["divergences"].items().empty(), "settings declared identical do not diverge");
+            expect(!all[2]["error"].asString().empty(), "the configuration that does not load says why");
+            expect(std::is_sorted(fractions.begin(), fractions.end()) && !fractions.empty() && fractions.back() <= 1, "the progress only grows");
+        });
+    });
+}};
+
+const Scenario sameState{"Each run of a benchmark starts from the same state of the expert caches", [] {
+    given("an engine whose experts are read through an arena", [&] {
+        then("after restartCaches the same generation reads the storage as much again", [&] {
+            const tiny::Checkpoint  checkpoint;
+            lm::engine::LoadOptions options;
+            options.expertArenaBytes = 1;
+            const auto engine        = lm::engine::load(checkpoint.info(), options);
+            const auto reads         = [&] {
+                engine->restartCaches();
+                return engine->generate({{"user", "When is the library open?"}}, {.maxTokens = 4, .temperature = 0}, [](const lm::engine::TokenEvent&) { return true; });
+            };
+            const auto first = reads(), second = reads();
+            expect(first.ssdReads > 0 && first.ssdReads == second.ssdReads && first.generatedTokens == second.generatedTokens, "the arena starts empty both times");
+        });
+    });
+}};
+
+const Scenario cancelling{"A benchmark that is cancelled stops and says so", [] {
+    given("a cancellation that comes after the first configuration", [&] {
+        then("the results so far are kept and marked cancelled", [&] {
+            const tiny::Checkpoint checkpoint;
+            const auto             info = checkpoint.info();
+            const bench::Loader    load = [&](const settings::Values&) { return bench::Loaded{lm::engine::load(info), Json::object()}; };
+            bool                   stop = false;
+            const auto             result = bench::measure({{}, with({"promptChunk=3"})}, tinyLevel(), load,
+                                                           {[&](double, const std::string& stage) { stop = stop || stage.starts_with("configuration 2"); }, [&] { return stop; }});
+            expect(result["cancelled"].asBool(false) && result["configurations"].items().size() == 1, "one result, marked cancelled");
+        });
+    });
+}};
+
+}   // namespace

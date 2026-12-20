@@ -129,6 +129,19 @@ public:
         std::vector<std::size_t> held;   // slots
     };
 
+    /// Gives up every expert held, so that the next requests read them again. Only while no batch is held.
+    void clear() {
+        const std::scoped_lock lock(mutex);
+        for (auto& slot : slots) {
+            if (slot.pins != 0 || slot.state == State::reading) continue;
+            if (slot.expert != noExpert) resident[slot.expert] = none;
+            slot.expert = noExpert;
+            slot.state  = State::empty;
+        }
+        used = 0;
+        random.seed(97);
+    }
+
     /// Asks for distinct experts, at most capacity() of them together with those of the batches still held.
     Batch request(std::span<const std::uint32_t> experts, const Heat& heat) {
         Batch batch;
