@@ -118,12 +118,21 @@ footer { text-align: center; padding: 22px; font-size: 12px; }
 .message .who { font-size: 11px; text-transform: uppercase; letter-spacing: .08em; color: var(--dim); margin-bottom: 4px; }
 .message .text { white-space: pre-wrap; overflow-wrap: anywhere; }
 .message .note { font-size: 12px; margin-top: 6px; }
+.message .shown { display: flex; flex-wrap: wrap; gap: 8px; margin-bottom: 6px; }
+.message .shown img { max-width: 220px; max-height: 160px; border-radius: 6px; border: 1px solid var(--line); }
+.attachments { display: flex; flex-wrap: wrap; gap: 8px; }
+.attachments figure { position: relative; margin: 0; }
+.attachments img { height: 72px; max-width: 160px; object-fit: cover; border-radius: 6px; border: 1px solid var(--line); display: block; }
+.attachments button { position: absolute; top: 2px; right: 2px; width: 22px; height: 22px; padding: 0; line-height: 1; border-radius: 50%; }
+.attachments[hidden] { display: none; }
+.talk.dropping { outline: 2px dashed var(--accent); outline-offset: -4px; }
 .reasoning { margin-bottom: 8px; font-size: 13px; color: var(--dim); }
 .reasoning summary { cursor: pointer; }
 .reasoning div { white-space: pre-wrap; overflow-wrap: anywhere; margin-top: 4px; padding-left: 10px; border-left: 2px solid var(--line); }
 #chat-form { margin-top: 12px; display: grid; gap: 8px; }
 #chat-form textarea { width: 100%; resize: vertical; background: var(--bg); color: inherit; border: 1px solid var(--line); border-radius: 8px; padding: 9px 11px; font: inherit; }
 #chat-form .row { display: flex; flex-wrap: wrap; gap: 8px 16px; align-items: center; }
+#chat-form .actions { display: flex; flex-wrap: wrap; gap: 8px; margin-left: auto; }
 #chat-form label { font-size: 13px; display: flex; align-items: center; gap: 6px; color: var(--dim); }
 #chat-form select, #chat-form input[type=number] { background: var(--panel2); color: var(--text); border: 1px solid var(--line); border-radius: 6px; padding: 4px 6px; font: inherit; }
 #chat-form input[type=number] { width: 84px; }

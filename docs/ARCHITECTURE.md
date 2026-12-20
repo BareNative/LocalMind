@@ -38,6 +38,7 @@ src/app/
 ui/                  interface (HTML, CSS, JavaScript sans dépendance), embarquée dans l'exécutable
   machine.js, icons.svg  vue illustrée de la machine : composants, bus, chiffres en direct (les illustrations servent aussi aux panneaux)
   panels.js              panneaux de suivi d'une requête (raisonnement, moteur, outils), détachables dans leur fenêtre
+  attachments.js         images jointes au message : sélecteur, glisser-déposer, collage, vignettes
 tests/               tests unitaires
 tools/gen_unicode.py génère la table des catégories Unicode du tokenizer
 tools/gen_image_reference.py les images de référence de tests/data/image et les empreintes de leurs pixels

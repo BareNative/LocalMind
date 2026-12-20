@@ -71,7 +71,7 @@ Die Oberfläche ist derzeit auf Französisch.
 | SSD-Ebene: Experten, die nicht in den RAM passen, werden per Direktzugriff in eine RAM-Arena gelesen ([ADR 0013](adr/0013-lectures-directes-des-experts.md)) | funktioniert unter Linux; unter Windows und macOS in der CI gebaut und getestet |
 | Nutzungsprofil der Experten, von Sitzung zu Sitzung gespeichert vom Planer und zum Füllen der Experten-Caches beim Laden verwendet ([ADR 0014](adr/0014-profil-d-usage-des-experts.md)) | funktioniert |
 | Geroutete Experten eines Blocks werden beim Generieren vor seinem Mixer gestartet ([ADR 0015](adr/0015-experts-lances-avant-le-melangeur.md)) | funktioniert; mit GPU 8 bis 14 % mehr Tokens/s, ohne kein Gewinn |
-| Bildeingabe | offen |
+| Bilder (PNG, JPEG) mit Mistral 5 Nano, in der Oberfläche, der API und mit `--run --image` | funktioniert; der Bildencoder läuft auf der CPU: etwa zwei Minuten für ein Bild von 1024×768 auf dem Entwicklungsrechner |
 | Dichte Mistral-Modelle (7B v0.3, Nemo, Small, Ministral) | laufen auf der CPU, die Schichten, die ins VRAM passen, auf der GPU; Logits mit `transformers` verglichen. Quantisierte (Ministral 3) noch nicht |
 
 ## Leistung
@@ -134,6 +134,7 @@ build/localmind --probe              # Hardware-Inventar als JSON
 build/localmind --bench              # Durchsatzmessungen
 build/localmind --inspect mistralai/NemoChonk-Nano-95B-A7B-Preview    # Inhalt und Platzierung eines Repositorys
 build/localmind --run mistralai/NemoChonk-Nano-95B-A7B-Preview --prompt "Hallo" --effort low
+build/localmind --run mistralai/NemoChonk-Nano-95B-A7B-Preview --image photo.jpg --prompt "Was zeigt dieses Bild?"
 ```
 
 Im Headless-Modus lauscht die Oberfläche nur auf dem lokalen Rechner. Für den Fernzugriff nutzen Sie einen SSH-Tunnel oder

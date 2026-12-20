@@ -10,6 +10,7 @@
 
 import { $, fr, fr0, css, h, visible } from "/dom.js";
 import { approval, connect, decide, loadTools, mountPanels, offeredTools, offersBuiltins, publish } from "/panels.js";
+import { attachedImages, clearImages, mountAttachments, offerImages, preparingImages } from "/attachments.js";
 import { createMachineView, loadIcons } from "/machine.js";
 
 const GiB = 2 ** 30;
@@ -261,7 +262,8 @@ function renderEngine(state) {
     }
     $("engine-model").textContent = state.repository ? state.repository : "aucun modèle chargé";
     $("unload").hidden = !state.repository;
-    $("send").disabled = !state.repository || state.generating || awaiting();
+    offerImages(!!state.description?.images && !!state.repository);
+    $("send").disabled = !state.repository || state.generating || awaiting() || preparingImages();
     $("stop").hidden = !state.generating;
     const stats = state.stats;
     if (!stats) return;
@@ -324,11 +326,16 @@ function renderConversation() {
     box.replaceChildren(...conversation.map(m => h("div", { class: `message ${m.role}` },
         h("div", { class: "who" }, m.role === "user" ? "Vous" : "Modèle"),
         m.reasoning ? h("details", { class: "reasoning", open: m.streaming && !m.content }, h("summary", {}, "Raisonnement"), h("div", {}, m.reasoning)) : null,
+        m.shown ?? null,   // built once, so that the images are not decoded again at every token
         h("div", { class: "text" }, m.content || (m.streaming && !m.reasoning ? "…" : "")),
         ...(m.toolCalls ?? []).map(callView),
         m.note ? h("div", { class: "dim note" }, m.note) : null)));
     box.scrollTop = box.scrollHeight;
-    $("send").disabled = !engineState.repository || engineState.generating || !!currentAnswer || awaiting();
+    updateSend();
+}
+
+function updateSend() {
+    $("send").disabled = !engineState.repository || engineState.generating || !!currentAnswer || awaiting() || preparingImages();
 }
 
 /** The calls the approval events name are the ones the user decides on; a result may come from any window. */
@@ -361,6 +368,7 @@ function resume() {
 function forget() {
     const waiting = conversation.flatMap(m => m.toolCalls ?? []).filter(c => c.waiting && c.result == null);
     conversation = [];
+    clearImages();
     for (const call of waiting) decide(call.id, false);
     renderConversation();
 }
@@ -384,16 +392,24 @@ function onGeneration(event) {
 function chatMessages(history) {
     return history.flatMap(m => {
         const answered = (m.toolCalls ?? []).filter(c => c.result != null);
-        const message = { role: m.role, content: m.content, toolCalls: answered.length ? answered.map(({ id, name, arguments: args }) => ({ id, name, arguments: args })) : undefined };
+        // A message that shows images is the parts of the HTTP API: the images, then the question.
+        const content = m.images ? [...m.images.map(url => ({ type: "image_url", image_url: { url } })), ...(m.content ? [{ type: "text", text: m.content }] : [])] : m.content;
+        const message = { role: m.role, content, toolCalls: answered.length ? answered.map(({ id, name, arguments: args }) => ({ id, name, arguments: args })) : undefined };
         return [message, ...answered.map(c => ({ role: "tool", content: c.result, toolCallId: c.id }))];
-    }).filter(m => m.content || m.toolCalls);
+    }).filter(m => m.content?.length || m.toolCalls);
 }
 
 function send() {
-    const text = $("prompt").value.trim();
-    if (!text || !engineState.repository || currentAnswer || awaiting()) return;
+    const text = $("prompt").value.trim(), images = attachedImages();
+    if ((!text && !images.length) || !engineState.repository || currentAnswer || awaiting() || preparingImages()) return;
     $("prompt").value = "";
-    conversation.push({ role: "user", content: text });
+    clearImages();
+    const message = { role: "user", content: text };
+    if (images.length) {
+        message.images = images;
+        message.shown = h("div", { class: "shown" }, images.map((url, i) => h("img", { src: url, alt: `Image jointe ${i + 1}` })));
+    }
+    conversation.push(message);
     generate();
 }
 
@@ -404,9 +420,12 @@ async function generate() {
     renderConversation();
     currentRequest = `${pageKey}-chat-${++sequence}`;
     try {
+        const messages = chatMessages(history);
+        // The bridge drops the connection beyond 64 MiB: say why instead.
+        if (JSON.stringify(messages).length > 60 * 1024 * 1024) throw new Error("trop d'images dans la conversation, effacez-la pour continuer");
         const stats = await call("chat", {
             requestId: currentRequest,
-            messages: chatMessages(history),
+            messages,
             tools: offeredTools(),
             builtinTools: offersBuiltins(),
             maxTokens: Number($("max-tokens").value) || 512, temperature: Number($("temperature").value), reasoningEffort: $("effort").value,
@@ -441,6 +460,7 @@ webFront.onConnectionChange?.(() => {
     if (webFront.connection !== "connected") { $("link").textContent = "déconnecté"; $("link").className = "pill bad"; }
 });
 connect(call);
+mountAttachments(document.querySelector("#chat .talk"), updateSend);
 mountPanels($("panel-grid"));
 loadTools();
 
