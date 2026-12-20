@@ -482,7 +482,9 @@ ModelInfo inspectDirectory(const std::string& directory, const std::string& repo
     if (const auto weights = std::find_if(info.files.begin(), info.files.end(), [](const File& f) { return endsWith(f.name, ".gguf"); });
         weights != info.files.end() && std::none_of(info.files.begin(), info.files.end(), [](const File& f) { return endsWith(f.name, ".safetensors"); })) {
         const auto path = (fs::path(directory) / weights->name).string();
-        if (weights->name.find("-of-") != std::string::npos) ggufRefusal = "ce fichier GGUF est l'une des parties d'un modèle découpé : les modèles en plusieurs fichiers ne sont pas pris en charge";
+        const auto files = std::count_if(info.files.begin(), info.files.end(), [](const File& f) { return endsWith(f.name, ".gguf"); });
+        if (files > 1) ggufRefusal = "ce répertoire contient " + std::to_string(files) + " fichiers GGUF : gardez-en un seul par répertoire pour dire lequel exécuter";
+        else if (weights->name.find("-of-") != std::string::npos) ggufRefusal = "ce fichier GGUF est l'une des parties d'un modèle découpé : les modèles en plusieurs fichiers ne sont pas pris en charge";
         else if (const auto header = readGgufHeader(path, weights->size)) {
             auto gguf = readGguf(*header, info.parameters);
             ggufRefusal = gguf.refusal;

@@ -156,6 +156,12 @@ const Scenario ggufRefusals{"A GGUF file the engine would compute wrongly is not
         check("a scaled RoPE", [](tiny::DenseShape& s) { s.ropeScaling = "yarn"; }, "RoPE");
         check("a RoPE that turns a part of the heads", [](tiny::DenseShape& s) { s.ropeDimension = 32; }, "RoPE");
         check("a file in several parts", [](tiny::DenseShape& s) { s.fileName = "tiny-Q4_K_M-00001-of-00002.gguf"; }, "plusieurs");
+        {
+            const tiny::DenseCheckpoint two;
+            std::filesystem::copy_file(two.ggufFile(), two.directory / "gguf" / "tiny-Q6_K.gguf");
+            const auto info = two.gguf();
+            expect(!info.architecture.engineSupported && refused(info) && info.architecture.supportNote.find("2 fichiers GGUF") != std::string::npos, "two quantisations in a directory: none is chosen for the user");
+        }
         // A file cut short is a download in progress: no tensor table is trusted, and nothing loads.
         tiny::DenseShape shape;
         shape.cut = 100;
