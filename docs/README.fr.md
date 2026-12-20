@@ -58,15 +58,15 @@ la répartition sur trois niveaux de stockage praticable. Il exécute aussi les 
 
 | Partie | État |
 | --- | --- |
-| Inventaire matériel, télémétrie, sondes de débit (RAM, PCIe, SSD) | fonctionne sous Linux et Windows (sans la température du processeur sous Windows) ; macOS est compilé et testé par la CI, mais pas essayé sur du vrai matériel |
+| Inventaire matériel, télémétrie, sondes de débit (RAM, PCIe, SSD) | fonctionne sous Linux et Windows (sans la température du processeur sous Windows) ; sous macOS, les sondes ont été exécutées sur un Apple M2 |
 | Hugging Face : recherche, lecture d'un dépôt sans le télécharger, téléchargements reprenables | fonctionne |
 | Planificateur de placement VRAM / RAM / SSD | fonctionne ; vitesses estimées à partir des débits |
 | Tokenizers Tekken (v3 à v15) et SentencePiece (v3), avec leurs formats de conversation | fonctionne ; comparé jeton à jeton à `mistral-common` |
 | Moteur Mistral 5 Nano sur CPU (référence) | fonctionne : texte, raisonnement, émulation FP8 de l'entraînement |
 | API HTTP compatible OpenAI (flux, raisonnement séparé, appel de fonctions) | fonctionne en local ; testée avec le client Python d'OpenAI |
-| Moteur GPU Vulkan : tronc et tête en VRAM, cache d'experts rempli à la demande, experts absents calculés par le CPU | fonctionne sur Radeon (RADV) et sur un Apple M2 de 16 Go (MoltenVK), sans cache d'experts sur ce dernier ; pas encore essayé sur NVIDIA ni Intel |
+| Moteur GPU Vulkan : tronc et tête en VRAM, cache d'experts rempli à la demande, experts absents calculés par le CPU | fonctionne sur Radeon (RADV), sur une GeForce RTX 4060 Ti (Windows) et sur un Apple M2 de 16 Go (MoltenVK), sans cache d'experts sur ce dernier ; pas encore essayé sur Intel |
 | Prédiction multi-tokens (MTP) : brouillon de trois tokens jugé par le tronc | fonctionne ; accélère sur CPU, ralentit sur GPU, où elle n'est donc pas chargée ([ADR 0010](adr/0010-charger-le-drafter-la-ou-il-accelere.md)) |
-| Niveau SSD : les experts qui ne tiennent pas en RAM sont lus par E/S directes dans une arène en RAM ([ADR 0013](adr/0013-lectures-directes-des-experts.md)) | fonctionne sous Linux ; compilé et testé sous Windows et macOS par la CI |
+| Niveau SSD : les experts qui ne tiennent pas en RAM sont lus par E/S directes dans une arène en RAM ([ADR 0013](adr/0013-lectures-directes-des-experts.md)) | fonctionne sous Linux, Windows et macOS |
 | Profil d'usage des experts gardé d'une session à l'autre utilisé par le planificateur et pour remplir les caches d'experts au chargement ([ADR 0014](adr/0014-profil-d-usage-des-experts.md)) | fonctionne |
 | Experts routés d'un bloc lancés avant son mélangeur, pendant la génération ([ADR 0015](adr/0015-experts-lances-avant-le-melangeur.md)) | fonctionne ; 8 à 14 % de tokens/s en plus avec un GPU, aucun gain sans |
 | Images (PNG, JPEG) avec Mistral 5 Nano, dans l'interface, l'API et `--run --image` | fonctionne ; l'encodeur vision tourne sur le CPU : environ deux minutes pour une image de 1024×768 sur la machine de développement |
@@ -93,6 +93,16 @@ Avec la prédiction multi-tokens (même machine, génération gloutonne de 120 t
 | GPU | 9,1 à 9,8 | 5,1 à 6,4 (−35 à −43 %) |
 
 `--mtp on|off` force le choix que fait sinon le plan de placement.
+
+### Sur les machines visées
+
+Mistral 5 Nano, génération gloutonne. Les courses diffèrent par leur longueur et leur prompt : ce sont des ordres de grandeur, pas un banc d'essai des machines.
+
+| Machine | tokens/s | Ce qui a été exécuté |
+| --- | --- | --- |
+| Ryzen 9 3900X, 96 Gio, Radeon AI PRO R9700 32 Go (Linux) | 14,0 | 400 tokens, 6 680 experts en cache sur le GPU |
+| Core i7-8700, 16 Go, GeForce RTX 4060 Ti 16 Go (Windows) | 2,1 | 200 tokens, 2 326 experts en cache sur le GPU, le reste depuis la RAM et le SSD |
+| MacBook Air M2, 16 Go (macOS, MoltenVK) | 0,89 | 18 tokens, sans cache d'experts sur le GPU |
 
 ## Pour commencer
 

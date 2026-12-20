@@ -60,15 +60,15 @@ The interface is currently in French.
 
 | Part | Status |
 | --- | --- |
-| Hardware inventory, telemetry, throughput probes (RAM, PCIe, SSD) | works on Linux and Windows (on Windows, no processor temperature); macOS builds and passes the tests in CI, but has not been tried on real hardware |
+| Hardware inventory, telemetry, throughput probes (RAM, PCIe, SSD) | works on Linux and Windows (on Windows, no processor temperature); on macOS, the probes were run on an Apple M2 |
 | Hugging Face: search, reading a repository without downloading it, resumable downloads | works |
 | VRAM / RAM / SSD placement planner | works; speeds are estimated from the throughput figures |
 | Tekken (v3 to v15) and SentencePiece (v3) tokenisers, with their conversation formats | works; compared token by token with `mistral-common` |
 | Mistral 5 Nano engine on the CPU (reference) | works: text, reasoning, FP8 emulation of the training |
 | OpenAI-compatible HTTP API (streaming, separate reasoning, function calling) | works locally; tested with OpenAI's Python client |
-| Vulkan GPU engine: trunk and head in VRAM, expert cache filled on demand, missing experts computed by the CPU | works on Radeon (RADV) and on an Apple M2 with 16 GB (MoltenVK), without expert cache there; not yet tried on NVIDIA or Intel |
+| Vulkan GPU engine: trunk and head in VRAM, expert cache filled on demand, missing experts computed by the CPU | works on Radeon (RADV), on a GeForce RTX 4060 Ti (Windows) and on an Apple M2 with 16 GB (MoltenVK), without expert cache on the last; not yet tried on Intel |
 | Multi-token prediction (MTP): three drafted tokens judged by the trunk | works; faster on the CPU, slower on the GPU, where it is therefore not loaded ([ADR 0010](docs/adr/0010-charger-le-drafter-la-ou-il-accelere.md)) |
-| SSD tier: experts that do not fit in RAM read with direct I/O into a RAM arena ([ADR 0013](docs/adr/0013-lectures-directes-des-experts.md)) | works on Linux; built and tested on Windows and macOS in CI |
+| SSD tier: experts that do not fit in RAM read with direct I/O into a RAM arena ([ADR 0013](docs/adr/0013-lectures-directes-des-experts.md)) | works on Linux, Windows and macOS |
 | Expert usage profile kept from one session to the next used by the planner and to fill the expert caches at load ([ADR 0014](docs/adr/0014-profil-d-usage-des-experts.md)) | works |
 | Routed experts of a block started before its mixer, while generating ([ADR 0015](docs/adr/0015-experts-lances-avant-le-melangeur.md)) | works; 8 to 14 % more tokens/s with a GPU, no gain without |
 | Images (PNG, JPEG) with Mistral 5 Nano, in the interface, the API and `--run --image` | works; the vision encoder runs on the CPU: about two minutes for a 1024×768 image on the development machine |
@@ -95,6 +95,16 @@ With multi-token prediction (same machine, greedy generation of 120 tokens, thre
 | GPU | 9.1 to 9.8 | 5.1 to 6.4 (−35 to −43%) |
 
 `--mtp on|off` overrides the choice otherwise made by the placement plan.
+
+### On the target machines
+
+Mistral 5 Nano, greedy generation. The runs differ in length and prompt: read them as orders of magnitude, not as a benchmark of the machines.
+
+| Machine | tokens/s | What was run |
+| --- | --- | --- |
+| Ryzen 9 3900X, 96 GiB, Radeon AI PRO R9700 32 GB (Linux) | 14.0 | 400 tokens, 6,680 experts cached on the GPU |
+| Core i7-8700, 16 GB, GeForce RTX 4060 Ti 16 GB (Windows) | 2.1 | 200 tokens, 2,326 experts cached on the GPU, the rest from RAM and SSD |
+| MacBook Air M2, 16 GB (macOS, MoltenVK) | 0.89 | 18 tokens, no expert cache on the GPU |
 
 ## Getting started
 

@@ -60,15 +60,15 @@ Die Oberfläche ist derzeit auf Französisch.
 
 | Teil | Stand |
 | --- | --- |
-| Hardware-Inventar, Telemetrie, Durchsatzmessungen (RAM, PCIe, SSD) | funktioniert unter Linux und Windows (unter Windows ohne Prozessortemperatur); macOS wird in der CI gebaut und getestet, aber noch nicht auf echter Hardware erprobt |
+| Hardware-Inventar, Telemetrie, Durchsatzmessungen (RAM, PCIe, SSD) | funktioniert unter Linux und Windows (unter Windows ohne Prozessortemperatur); unter macOS wurden die Messungen auf einem Apple M2 ausgeführt |
 | Hugging Face: Suche, Lesen eines Repositorys ohne Download, fortsetzbare Downloads | funktioniert |
 | Platzierungsplaner für VRAM / RAM / SSD | funktioniert; Geschwindigkeiten werden aus dem Durchsatz geschätzt |
 | Tekken-Tokenizer (v3 bis v15) und SentencePiece (v3) mit ihren Gesprächsformaten | funktioniert; Token für Token mit `mistral-common` verglichen |
 | Mistral-5-Nano-Engine auf der CPU (Referenz) | funktioniert: Text, Gedankengang, FP8-Emulation des Trainings |
 | OpenAI-kompatible HTTP-API (Streaming, getrennter Gedankengang, Funktionsaufrufe) | funktioniert lokal; mit dem Python-Client von OpenAI getestet |
-| Vulkan-GPU-Engine: Rumpf und Kopf im VRAM, Experten-Cache bei Bedarf gefüllt, fehlende Experten rechnet die CPU | funktioniert auf Radeon (RADV) und auf einem Apple M2 mit 16 GB (MoltenVK), dort ohne Experten-Cache; noch nicht auf NVIDIA oder Intel erprobt |
+| Vulkan-GPU-Engine: Rumpf und Kopf im VRAM, Experten-Cache bei Bedarf gefüllt, fehlende Experten rechnet die CPU | funktioniert auf Radeon (RADV), auf einer GeForce RTX 4060 Ti (Windows) und auf einem Apple M2 mit 16 GB (MoltenVK), dort ohne Experten-Cache; noch nicht auf Intel erprobt |
 | Multi-Token-Vorhersage (MTP): drei Entwurfstoken, die der Rumpf prüft | funktioniert; schneller auf der CPU, langsamer auf der GPU, wo sie deshalb nicht geladen wird ([ADR 0010](adr/0010-charger-le-drafter-la-ou-il-accelere.md)) |
-| SSD-Ebene: Experten, die nicht in den RAM passen, werden per Direktzugriff in eine RAM-Arena gelesen ([ADR 0013](adr/0013-lectures-directes-des-experts.md)) | funktioniert unter Linux; unter Windows und macOS in der CI gebaut und getestet |
+| SSD-Ebene: Experten, die nicht in den RAM passen, werden per Direktzugriff in eine RAM-Arena gelesen ([ADR 0013](adr/0013-lectures-directes-des-experts.md)) | funktioniert unter Linux, Windows und macOS |
 | Nutzungsprofil der Experten, von Sitzung zu Sitzung gespeichert vom Planer und zum Füllen der Experten-Caches beim Laden verwendet ([ADR 0014](adr/0014-profil-d-usage-des-experts.md)) | funktioniert |
 | Geroutete Experten eines Blocks werden beim Generieren vor seinem Mixer gestartet ([ADR 0015](adr/0015-experts-lances-avant-le-melangeur.md)) | funktioniert; mit GPU 8 bis 14 % mehr Tokens/s, ohne kein Gewinn |
 | Bilder (PNG, JPEG) mit Mistral 5 Nano, in der Oberfläche, der API und mit `--run --image` | funktioniert; der Bildencoder läuft auf der CPU: etwa zwei Minuten für ein Bild von 1024×768 auf dem Entwicklungsrechner |
@@ -95,6 +95,16 @@ Mit Multi-Token-Vorhersage (gleiche Maschine, Greedy-Erzeugung von 120 Token, dr
 | GPU | 9,1 bis 9,8 | 5,1 bis 6,4 (−35 bis −43 %) |
 
 `--mtp on|off` überstimmt die Wahl, die sonst der Platzierungsplan trifft.
+
+### Auf den Zielrechnern
+
+Mistral 5 Nano, Greedy-Erzeugung. Die Läufe unterscheiden sich in Länge und Prompt: Größenordnungen, kein Benchmark der Rechner.
+
+| Rechner | Token/s | Was ausgeführt wurde |
+| --- | --- | --- |
+| Ryzen 9 3900X, 96 GiB, Radeon AI PRO R9700 32 GB (Linux) | 14,0 | 400 Token, 6.680 Experten im Cache der GPU |
+| Core i7-8700, 16 GB, GeForce RTX 4060 Ti 16 GB (Windows) | 2,1 | 200 Token, 2.326 Experten im Cache der GPU, der Rest aus RAM und SSD |
+| MacBook Air M2, 16 GB (macOS, MoltenVK) | 0,89 | 18 Token, ohne Experten-Cache auf der GPU |
 
 ## Erste Schritte
 
