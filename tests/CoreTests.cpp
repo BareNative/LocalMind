@@ -238,7 +238,7 @@ const Scenario unifiedPartialTrunk{"On a unified memory a trunk too large for it
             expect(device > 2 * GiB, "most of what is left goes to the device");
             expect(arena <= GiB && plan.expertsRam > 0, "the arena is kept small");
             // What the application gives the engine is the budget less the host's share (deviceLimit in Api.cpp).
-            expect(device + info.weights.embeddingBytes + arena <= plan.vramBudget, "the engine's cap holds the planned part");
+            expect(device + info.weights.embeddingBytes + arena <= plan.ramBudget, "the engine's cap holds the planned part");
             expect(plan.bytesPerTokenVram > 0, "and it is read from the device");
 
             // With room for the whole trunk, the arena still comes before the device's cache of experts.
@@ -246,6 +246,8 @@ const Scenario unifiedPartialTrunk{"On a unified memory a trunk too large for it
             const auto roomy = lm::plan::place(info, machine);
             expect(roomy.expertsSsd > 0 && roomy.expertsVram > 0, "experts on the device and on the SSD");
             expect((std::uint64_t{roomy.expertsRam} + 1) * info.weights.bytesPerExpert > GiB, "beside an arena of 1 GiB");
+            const auto capped = lm::plan::place(info, machine, {.vramLimitBytes = roomy.vramBytes});
+            expect(capped.expertsVram == roomy.expertsVram, "a device limit that the pool exceeds does not pay for the arena");
 
             machine.vramBytes = machine.ramBytes = 8 * GiB;
             const auto limited = lm::plan::place(info, machine, {.vramLimitBytes = GiB});

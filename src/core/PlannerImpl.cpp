@@ -266,9 +266,9 @@ Plan place(const model::ModelInfo& model, const Machine& machine, const Request&
                 machine.hasGpu ? "non chargée : sur GPU, elle ralentit la génération" : "non chargée : elle n'est utile que si tous les experts restent en mémoire avec elle");
 
         // On one pool, what the device's expert cache takes is taken from the arena the experts on the SSD are read into:
-        // the arena comes first (ADR 0027).
-        const bool          someOnSsd   = machine.unified && fastBudget / per < w.expertCount;
-        const std::uint64_t cacheBudget = fastBudget - (someOnSsd ? std::min(fastBudget, unifiedArena) : 0);
+        // the arena comes first (ADR 0027). It is reserved in the pool, not in what a caller lets the device have.
+        const bool          someOnSsd   = machine.unified && ram / per < w.expertCount;
+        const std::uint64_t cacheBudget = someOnSsd ? std::min(fastBudget, ram - std::min(ram, unifiedArena)) : fastBudget;
         plan.expertsVram = static_cast<std::uint32_t>(std::min<std::uint64_t>(w.expertCount, cacheBudget / per));
         take(vram, std::uint64_t{plan.expertsVram} * per);
         plan.expertsRam = static_cast<std::uint32_t>(std::min<std::uint64_t>(w.expertCount - plan.expertsVram, ram / per));
