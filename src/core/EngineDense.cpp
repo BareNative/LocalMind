@@ -3,9 +3,9 @@
 // Created: 2026-12-19
 //
 // LocalMind — core
-// Role: Dense Mistral engine (7B, Nemo, Small, Ministral): a decoder with RoPE, grouped-query attention and SwiGLU, read from the Mistral or the Hugging Face layout.
+// Role: Dense Mistral engine (7B, Nemo, Small, Ministral): a decoder with RoPE, grouped-query attention and SwiGLU, read from the Mistral or the Hugging Face layout, in BF16 or from a GGUF file (Q8_0, Q6_K, Q4_K).
 // Thread: single (one generation at a time); the kernels and the attention use the pool of lm.kernels | Alloc: heap (the attention cache grows with the conversation),
-//         weight matrices of the layers that fit in VRAM copied there at load
+//         weight matrices of the layers that fit in VRAM copied there at load (BF16 ones: the quantised ones stay mapped)
 // LLM: The CPU path is the reference (docs/adr/0004); it is compared with transformers on the checkpoints of tests/data/dense. Reading tokens in chunks must give the same bits as one by
 //      one; with some layers on the device the logits are only close (another order of the sums), the greedy text the same
 
@@ -21,6 +21,7 @@ module;
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
+#include <cstring>
 #include <filesystem>
 #include <functional>
 #include <initializer_list>
@@ -55,12 +56,26 @@ namespace {
         double  start;
     };
 
-    /// A BF16 matrix in a mapped weight file, row-major.
+    /// How the weights of a matrix are stored: BF16 in safetensors files, blocks of a GGUF format (docs/adr/0019).
+    enum class Storage { bf16, q8_0, q6_k, q4_k };
+
+    kernels::QuantFormat quantFormat(Storage storage) {
+        return storage == Storage::q8_0 ? kernels::QuantFormat::q8_0 : storage == Storage::q6_k ? kernels::QuantFormat::q6_k : kernels::QuantFormat::q4_k;
+    }
+
+    /// A matrix in a mapped weight file, row-major.
     struct DenseMatrix {
-        const std::uint16_t* data = nullptr;
+        const std::uint8_t*  data    = nullptr;
+        Storage              storage = Storage::bf16;
         std::size_t          rows = 0, columns = 0;
         compute::MatrixId    onDevice{};   // valid when the device holds a copy
-        std::uint64_t        bytes() const { return std::uint64_t{rows} * columns * 2; }
+        std::uint64_t        rowBytes() const {
+            if (storage == Storage::bf16) return std::uint64_t{columns} * 2;
+            const auto format = quantFormat(storage);
+            return std::uint64_t{columns} / kernels::quantBlockWeights(format) * kernels::quantBlockBytes(format);
+        }
+        std::uint64_t        bytes() const { return std::uint64_t{rows} * rowBytes(); }
+        const std::uint16_t* halves() const { return reinterpret_cast<const std::uint16_t*>(data); }   // of a BF16 matrix
     };
 
     /// y = W x, row by row.
@@ -72,7 +87,7 @@ namespace {
 
     struct DenseLayer {
         DenseMatrix          wq, wk, wv, wo, w1, w2, w3;   // w1: the gate, w2: back to the model width, w3: up
-        const std::uint16_t *attentionNorm = nullptr, *ffnNorm = nullptr;
+        std::vector<float>   attentionNorm, ffnNorm;       // the gains, as floats: BF16 in safetensors files, FP32 in GGUF ones
         std::size_t          window = 0;   // positions a token attends to, itself included; 0: all of them
         // The cache keeps the positions that left the window too: a conversation is taken up again by cutting it anywhere.
         // One row per position, the heads of the key/value side one after the other: in BF16, as the model is served, or in
@@ -138,8 +153,10 @@ namespace {
             if (found == byName.end()) throw std::runtime_error("missing tensor: " + name);
             return *found->second;
         }
-        const std::uint16_t* halves(const std::string& name, std::size_t count) const;
-        DenseMatrix          matrix(const std::string& name, std::size_t rows, std::size_t columns) const { return {halves(name, rows * columns), rows, columns}; }
+        /// The weights of a tensor of `count` values that is not a product (a gain): as floats.
+        std::vector<float> gains(const std::string& name, std::size_t count) const;
+        const std::uint8_t* bytesOf(const model::Tensor& t) const;
+        DenseMatrix        matrix(const std::string& name, std::size_t rows, std::size_t columns) const;
 
         /// Copies the head, then as many whole layers as the budget holds, into the memory of the device.
         void placeOnDevice(const LoadOptions& options, const std::function<void(double, const std::string&)>& progress);
@@ -151,7 +168,7 @@ namespace {
         void attend(DenseLayer& layer, std::size_t count, std::vector<float>& x);
         void feedForward(const DenseLayer& layer, std::size_t count, std::vector<float>& x);
         /// RMSNorm of `count` rows of the model width.
-        void normalize(const std::uint16_t* gain, std::size_t count, const float* in, float* out) const;
+        void normalize(const std::vector<float>& gain, std::size_t count, const float* in, float* out) const;
         /// Turns the pairs of every head of `count` rows of `heads` heads by the angles of their positions, from `first` on.
         void rotate(std::vector<float>& rows, std::size_t count, std::size_t heads, std::size_t first) const;
         void truncate(std::size_t length);
@@ -167,8 +184,8 @@ namespace {
         bool                                        interleaved = true;   // the Mistral layout
         bool                                        fullCache   = false;
         std::vector<DenseLayer>                     layers;
-        const std::uint16_t *                       embedding = nullptr, *finalNorm = nullptr;
-        DenseMatrix                                 head;
+        DenseMatrix                                 embedding, head;   // the rows of the table are what the tokens are; the head is a product
+        std::vector<float>                          finalNorm;
 
         std::vector<std::int32_t>       fed;
         std::size_t                     chunkStart = 0, chunkSize = 0;   // of the last forwardMany()
@@ -178,15 +195,44 @@ namespace {
         std::vector<std::vector<std::uint32_t>> noExperts;
     };
 
-    const std::uint16_t* Dense::halves(const std::string& name, std::size_t count) const {
+    const std::uint8_t* Dense::bytesOf(const model::Tensor& t) const {
+        const auto& file = *files.at(t.shard);
+        if (t.offset + t.size > file.bytes) throw std::runtime_error("truncated weight file: " + t.name);
+        return file.data + t.offset;
+    }
+
+    std::vector<float> Dense::gains(const std::string& name, std::size_t count) const {
         const auto&   t = tensor(name);
         std::uint64_t n = 1;
         for (const auto d : t.shape) n *= d;
-        if (t.dtype != model::DType::bf16) throw std::runtime_error("this engine reads BF16 weights: " + name);
-        if (n != count || t.size != count * 2) throw std::runtime_error("unexpected shape of " + name);
-        const auto& file = *files.at(t.shard);
-        if (t.offset + t.size > file.bytes) throw std::runtime_error("truncated weight file: " + name);
-        return reinterpret_cast<const std::uint16_t*>(file.data + t.offset);
+        if ((t.dtype != model::DType::bf16 && t.dtype != model::DType::f32) || n != count || t.size != count * model::dtypeBytes(t.dtype)) throw std::runtime_error("unexpected format or shape of " + name);
+        const std::uint8_t* bytes = bytesOf(t);
+        std::vector<float>  values(count);
+        for (std::size_t i = 0; i < count; ++i) {
+            if (t.dtype == model::DType::f32) std::memcpy(&values[i], bytes + 4 * i, 4);
+            else values[i] = bf16ToFloat(static_cast<std::uint16_t>(bytes[2 * i] | (bytes[2 * i + 1] << 8)));
+        }
+        return values;
+    }
+
+    DenseMatrix Dense::matrix(const std::string& name, std::size_t rows, std::size_t columns) const {
+        const auto& t = tensor(name);
+        DenseMatrix m;
+        m.rows    = rows;
+        m.columns = columns;
+        switch (t.dtype) {
+        case model::DType::bf16: m.storage = Storage::bf16; break;
+        case model::DType::q8_0: m.storage = Storage::q8_0; break;
+        case model::DType::q6_k: m.storage = Storage::q6_k; break;
+        case model::DType::q4_k: m.storage = Storage::q4_k; break;
+        default: throw std::runtime_error(std::string("this engine reads BF16, Q8_0, Q6_K and Q4_K weights: ") + name + " is " + model::dtypeName(t.dtype));
+        }
+        std::uint64_t n = 1;
+        for (const auto d : t.shape) n *= d;
+        if (n != std::uint64_t{rows} * columns || t.size != m.bytes() || (m.storage != Storage::bf16 && columns % kernels::quantBlockWeights(quantFormat(m.storage)) != 0))
+            throw std::runtime_error("unexpected shape of " + name);
+        m.data = bytesOf(t);
+        return m;
     }
 
     Dense::Dense(const model::ModelInfo& info, const LoadOptions& options, const std::function<void(double, const std::string&)>& progress) {
@@ -228,6 +274,7 @@ namespace {
             const std::string kind = (scaling->contains("rope_type") ? (*scaling)["rope_type"] : (*scaling)["type"]).asString();
             if (!scaling->isNull() && kind != "default" && !(scaling == &rope && kind.empty())) throw std::runtime_error("this engine does not scale RoPE (" + (kind.empty() ? std::string("unnamed") : kind) + ")");
         }
+        if (p.contains("rope_dimension_count") && static_cast<std::size_t>(p["rope_dimension_count"].asInt()) != g.headDim) throw std::runtime_error("this engine turns every component of the heads: RoPE on a part of them is not read");
         if (g.dim == 0 || g.layers == 0 || g.vocabulary == 0 || g.heads == 0 || g.kvHeads == 0 || g.heads % g.kvHeads != 0 || g.headDim == 0 || g.headDim % 2 != 0 || g.hidden == 0)
             throw std::runtime_error("unsupported geometry in the configuration of the model");
 
@@ -247,19 +294,19 @@ namespace {
             layer.w1            = matrix(name("feed_forward.w1", "mlp.gate_proj"), g.hidden, g.dim);
             layer.w2            = matrix(name("feed_forward.w2", "mlp.down_proj"), g.dim, g.hidden);
             layer.w3            = matrix(name("feed_forward.w3", "mlp.up_proj"), g.hidden, g.dim);
-            layer.attentionNorm = halves(name("attention_norm", "input_layernorm"), g.dim);
-            layer.ffnNorm       = halves(name("ffn_norm", "post_attention_layernorm"), g.dim);
+            layer.attentionNorm = gains(name("attention_norm", "input_layernorm"), g.dim);
+            layer.ffnNorm       = gains(name("ffn_norm", "post_attention_layernorm"), g.dim);
             // A list in params.json repeats over the layers, null standing for full attention; transformers names the
             // kind of each layer and gives one length; a single number applies to every layer.
             if (!window.items().empty()) layer.window = static_cast<std::size_t>(window.items()[i % window.items().size()].asInt(0));
             else if (window.isNumber() && (!p.contains("layer_types") || p["layer_types"].items().at(i).asString() == "sliding_attention"))
                 layer.window = static_cast<std::size_t>(window.asInt());
         }
-        embedding = halves(interleaved ? "tok_embeddings.weight" : "model.embed_tokens.weight", g.vocabulary * g.dim);
-        finalNorm = halves(interleaved ? "norm.weight" : "model.norm.weight", g.dim);
+        embedding = matrix(interleaved ? "tok_embeddings.weight" : "model.embed_tokens.weight", g.vocabulary, g.dim);
+        finalNorm = gains(interleaved ? "norm.weight" : "model.norm.weight", g.dim);
         const std::string output = interleaved ? "output.weight" : "lm_head.weight";
         const bool        tied   = p["tie_word_embeddings"].asBool(false) || p["tied_embeddings"].asBool(false);
-        head                     = tied && !byName.contains(output) ? DenseMatrix{embedding, g.vocabulary, g.dim} : matrix(output, g.vocabulary, g.dim);
+        head                     = tied && !byName.contains(output) ? embedding : matrix(output, g.vocabulary, g.dim);
         if (options.gpu >= 0) placeOnDevice(options, progress);
         if (progress) progress(1.0, "ready");
     }
@@ -273,9 +320,9 @@ namespace {
             budget -= std::min<std::uint64_t>(budget / 2, std::uint64_t{1} << 30);
         }
         const auto place = [&](DenseMatrix& m) {
-            if (m.bytes() > budget || m.columns % 8 != 0) return false;
+            if (m.storage != Storage::bf16 || m.bytes() > budget || m.columns % 8 != 0) return false;   // the shaders of the quantised formats come with docs/adr/0030
             try {
-                m.onDevice = device->addMatrix(m.data, m.rows, m.columns);
+                m.onDevice = device->addMatrix(m.halves(), m.rows, m.columns);
             }
             catch (const std::exception&) {
                 return false;   // too large for one buffer of the device, or no memory left: it stays on the CPU, others may still fit
@@ -314,7 +361,8 @@ namespace {
         for (const auto& p : batch) {
             const DenseMatrix& m = *p.matrix;
             if (!m.onDevice.valid()) {
-                kernels::matmulBf16(m.data, m.rows, m.columns, p.x, count, p.y);
+                if (m.storage == Storage::bf16) kernels::matmulBf16(m.halves(), m.rows, m.columns, p.x, count, p.y);
+                else kernels::matmulQuant(quantFormat(m.storage), m.data, m.rows, m.columns, p.x, count, p.y);
                 continue;
             }
             for (std::size_t t = 0; t < count; ++t) {
@@ -329,12 +377,12 @@ namespace {
         flush();
     }
 
-    void Dense::normalize(const std::uint16_t* gain, std::size_t count, const float* in, float* out) const {
+    void Dense::normalize(const std::vector<float>& gain, std::size_t count, const float* in, float* out) const {
         for (std::size_t t = 0; t < count; ++t, in += g.dim, out += g.dim) {
             double sum = 0;
             for (std::size_t i = 0; i < g.dim; ++i) sum += static_cast<double>(in[i]) * in[i];
             const float inverse = 1.0F / std::sqrt(static_cast<float>(sum / static_cast<double>(g.dim)) + g.normEpsilon);
-            for (std::size_t i = 0; i < g.dim; ++i) out[i] = in[i] * inverse * bf16ToFloat(gain[i]);
+            for (std::size_t i = 0; i < g.dim; ++i) out[i] = in[i] * inverse * gain[i];
         }
     }
 
@@ -430,8 +478,11 @@ namespace {
         std::vector<float> x(count * g.dim);
         for (std::size_t t = 0; t < count; ++t) {
             if (input[t] < 0 || static_cast<std::size_t>(input[t]) >= g.vocabulary) throw std::runtime_error("token outside the vocabulary");
-            const std::uint16_t* row = embedding + static_cast<std::size_t>(input[t]) * g.dim;
-            for (std::size_t i = 0; i < g.dim; ++i) x[t * g.dim + i] = bf16ToFloat(row[i]);
+            const std::uint8_t* row = embedding.data + static_cast<std::size_t>(input[t]) * embedding.rowBytes();
+            if (embedding.storage == Storage::bf16)
+                for (std::size_t i = 0; i < g.dim; ++i) x[t * g.dim + i] = bf16ToFloat(static_cast<std::uint16_t>(row[2 * i] | (row[2 * i + 1] << 8)));
+            else
+                kernels::dequantizeRow(quantFormat(embedding.storage), row, g.dim, x.data() + t * g.dim);
         }
         try {
             for (auto& layer : layers) {

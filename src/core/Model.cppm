@@ -12,6 +12,7 @@ module;
 #include <string>
 #include <vector>
 export module lm.model;
+import lm.gguf;
 import lm.json;
 
 export namespace lm::model {
@@ -21,7 +22,8 @@ struct File {
     std::uint64_t size = 0;
 };
 
-enum class DType { bf16, f16, f32, f64, u8, i8, i16, i32, i64, boolean, f8e4m3, unknown };
+/// q8_0, q6_k and q4_k are the block formats of GGUF files (docs/adr/0019): a tensor holds blocks, not values.
+enum class DType { bf16, f16, f32, f64, u8, i8, i16, i32, i64, boolean, f8e4m3, q8_0, q6_k, q4_k, unknown };
 
 struct Tensor {
     std::string                name;
@@ -62,7 +64,7 @@ struct Architecture {
     bool          multimodal = false;
     bool          drafter    = false;        // multi-token prediction head in the checkpoint
     std::uint32_t drafterDepth = 0;
-    std::string   weightFormat;              // "MXFP4 experts + BF16 trunk", "BF16", "GGUF Q4_K_M", ...
+    std::string   weightFormat;              // "MXFP4 experts + BF16 trunk", "safetensors", "GGUF Q4_K_M", ...
     bool          engineSupported = false;   // the LocalMind engine runs this family
     std::string   supportNote;
 };
@@ -106,10 +108,22 @@ WeightSummary summarize(const std::vector<Tensor>& tensors, const Architecture& 
 /// Summary from the configuration alone, when the tensors are not known yet (nothing downloaded, no network).
 WeightSummary estimate(const Architecture& architecture, const Json& parameters, const std::vector<File>& files);
 
+/// The tensors, parameters and weight format a GGUF file gives, `header` being parsed from the start of that file. `parameters` is what a
+/// params.json or config.json beside it holds, if any. Fails with the reason when the file is not one of a dense Mistral model.
+struct GgufModel {
+    std::vector<Tensor> tensors;
+    Json                parameters;
+    std::string         weightFormat;   // "GGUF Q4_K_M"
+    std::string         refusal;        // why the engine does not run it, empty when it does
+};
+GgufModel readGguf(const gguf::Header& header, const Json& parameters);
+
 /// Files of a repository LocalMind needs to run it (weights, configuration, tokenizer), out of the file list.
 std::vector<File> neededFiles(const std::vector<File>& files);
 
-/// Reads a model directory: file list, configuration, and the tensor table of every safetensors shard.
+/// Reads a model directory: file list, configuration, and the tensor table of every safetensors shard, or of the GGUF file of a dense
+/// model (its tensors then carry the names of the Mistral layout, and its parameters come from the metadata of the file; a
+/// params.json or config.json beside it adds what the metadata lacks).
 ModelInfo inspectDirectory(const std::string& directory, const std::string& repository = {});
 
 Json toJson(const ModelInfo& info);

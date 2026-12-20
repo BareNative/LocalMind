@@ -196,12 +196,24 @@ partagés et FFN 15 ms, tête 8 ms, attention sparse 4 ms. Les produits du tronc
 `consolidated.safetensors`) et celle de Hugging Face (`config.json`, `model.layers.*`). Elles diffèrent par les noms des
 tenseurs et par l'ordre des lignes de `wq` et `wk`, donc par la paire de composantes que la RoPE fait tourner. Une couche
 est une attention causale à requêtes groupées (avec la fenêtre glissante des modèles qui en ont une) puis une SwiGLU,
-chacune précédée d'une RMSNorm. Les poids sont lus en BF16 dans les fichiers projetés en mémoire, les calculs sont en
+chacune précédée d'une RMSNorm. Les poids sont lus en BF16 (ou en blocs GGUF, voir plus bas) dans les fichiers projetés en mémoire, les calculs sont en
 FP32, et le cache d'attention est en BF16 (FP32 avec `trainedQuantization` désactivé). Il garde toutes les positions,
 y compris celles qu'une fenêtre glissante ne lit plus : la reprise d'une conversation le coupe à n'importe laquelle. Un prompt se lit par blocs de 32
 tokens. La référence est `MistralForCausalLM` (`MinistralForCausalLM` pour la fenêtre glissante) de `transformers` :
 `tools/gen_dense_reference.py` écrit de petits checkpoints aléatoires dans les deux dispositions, avec leurs logits
 (`tests/data/dense`), que les tests comparent à ceux du moteur.
+
+**Fichiers GGUF.** Un répertoire qui ne contient qu'un fichier GGUF d'architecture `llama` (celle des Mistral denses dans
+llama.cpp) se lit comme les deux autres dispositions : `inspectDirectory` lit l'en-tête du fichier (`lm.gguf`), donne aux
+tenseurs les noms de la disposition Mistral (`blk.3.attn_q.weight` devient `layers.3.attention.wq.weight`, et les lignes de
+`wq` et `wk` y sont déjà dans l'ordre entrelacé de la RoPE) et tire les paramètres des métadonnées (`llama.block_count`,
+`llama.attention.head_count`, …) ; un `params.json` ou `config.json` à côté, celui du dépôt d'origine, ajoute les fenêtres
+d'attention (`sliding_window`), que llama.cpp n'écrit pas. Les matrices sont en Q8_0, Q6_K ou Q4_K, les gains en FP32 ; tout
+autre format, une RoPE étendue ou qui ne tourne qu'une partie des têtes, une autre architecture, un fichier découpé en
+plusieurs parties : le modèle est listé avec la raison (`supportNote`) et ne se charge pas. Le tokenizer reste lu dans le
+`tekken.json` ou le `tokenizer.model.v3` du répertoire (ADR 0019). Les produits sont ceux de `matmulQuant` (ADR 0030) : le
+moteur donne, sur les poids déquantifiés, les logits du moteur BF16 à l'ordre des sommes près
+(`tests/GgufEngineTests.cpp`, avec `tests/TinyDense.hpp` qui écrit le même petit modèle dans les deux formes).
 
 Avec un GPU, la tête de sortie puis autant de couches entières que le budget de VRAM en contient y sont copiées : leurs
 produits matriciels y sont calculés, le reste (normes, RoPE, attention et son cache) reste sur le CPU. Les produits du

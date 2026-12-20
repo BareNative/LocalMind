@@ -158,6 +158,7 @@ if(LOCALMIND_BUILD_TESTS)
         tests/EngineTests.cpp
         tests/DenseTests.cpp
         tests/GgufTests.cpp
+        tests/GgufEngineTests.cpp
         tests/GpuStepTests.cpp
         tests/GpuEngineTests.cpp
         tests/ExpertStoreTests.cpp
