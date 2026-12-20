@@ -194,6 +194,12 @@ wenn er über die Streuung der Läufe hinaus schneller ist. Spätere Ladevorgän
 festlegen, und nur solange Rechner, Treiber, Modell und Version die der Messung sind. Einstellungen, die die Antworten
 verändern, werden nie für Sie gewählt.
 
+Der Abschnitt Einstellungen der Oberfläche zeigt jede Einstellung an dem Teil des Rechners, auf den sie wirkt (Prozessor,
+Speicher, GPU, Massenspeicher), mit einer Zeichnung dessen, was sie tut, ob sie die Antworten verändern kann, dem verwendeten
+Wert und dem, was die letzte Suche davon gemessen hat, Verluste eingeschlossen. Jede ist automatisch oder von Hand gewählt, pro
+Modell gespeichert; zurück zu automatisch ist ein Klick, und eine Wahl, die ein Neuladen braucht, sagt das. `--settings <owner/name>`
+gibt dieselbe Liste aus und `--choose <owner/name> id=Wert` setzt eine.
+
 ### Werkzeuge
 
 Die Oberfläche kann dem Modell einige eingebaute, nur lesende Funktionen anbieten: Datum und Uhrzeit sowie, mit

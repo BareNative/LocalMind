@@ -241,3 +241,36 @@ h4.with-icon { display: flex; align-items: center; gap: 6px; }
 .call-ask { display: flex; flex-direction: column; gap: 6px; border: 1px solid var(--accent); border-radius: 8px; padding: 8px 10px; }
 .call-ask .args { white-space: pre-wrap; overflow-wrap: anywhere; font: 12px/1.4 ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; max-height: 8em; overflow: auto; }
 .builtins { display: flex; align-items: center; gap: 6px; }
+
+/* --- Settings panel: one group per part of the machine, one fieldset per setting ------------------------------------- */
+.settings-panel { --icon-line: var(--dim); --icon-fill: var(--panel2); --icon-accent: var(--ram); }
+.settings-bar { display: flex; flex-wrap: wrap; align-items: center; gap: 8px 16px; margin-bottom: 12px; }
+.settings-bar select, .setting select, .setting input[type=number] { background: var(--panel2); color: var(--text); border: 1px solid var(--line); border-radius: 6px; padding: 4px 6px; font: inherit; }
+.setting input[type=number] { width: 110px; }
+.setting-groups { display: grid; grid-template-columns: repeat(auto-fit, minmax(380px, 1fr)); gap: 14px; align-items: start; }
+.setting-group { background: var(--panel); border: 1px solid var(--line); border-radius: var(--radius); padding: 12px 14px; display: flex; flex-direction: column; gap: 12px; margin-top: 0; }
+.setting-group > header { display: flex; gap: 10px; align-items: center; }
+.setting-group.part-ssd { --icon-accent: var(--ssd); } .setting-group.part-gpu, .setting-group.part-vram { --icon-accent: var(--vram); }
+.setting { border: 1px solid var(--line); border-radius: 10px; padding: 8px 12px 12px; margin: 0; min-width: 0; }
+.setting legend { padding: 0 6px; font-weight: 600; }
+.setting.off { opacity: .65; }
+.setting-body { display: grid; grid-template-columns: 96px 1fr; gap: 12px; align-items: start; }
+@media (max-width: 520px) { .setting-body { grid-template-columns: 1fr; } }
+.setting-icon { width: 96px; height: 56px; color: var(--dim); }
+.setting-text { display: flex; flex-direction: column; gap: 6px; min-width: 0; }
+.badges { display: flex; flex-wrap: wrap; gap: 4px 6px; }
+.badge.ok { color: var(--ok); border-color: var(--ok); }
+.badge.res-tolerance { color: var(--warn); border-color: var(--warn); } .badge.res-different { color: var(--bad); border-color: var(--bad); }
+.badge.src-manual { color: var(--accent); border-color: var(--accent); } .badge.src-measured { color: var(--ram); border-color: var(--ram); }
+.mode { display: flex; flex-wrap: wrap; align-items: center; gap: 6px 14px; }
+.radios { display: flex; gap: 12px; }
+label.inline { display: inline-flex; align-items: center; gap: 6px; }
+.why-off, .pending { font-size: 12.5px; }
+.why-off { color: var(--dim); } .pending { color: var(--warn); }
+.warnings { margin: 0 0 12px; padding: 8px 12px 8px 28px; border: 1px solid var(--bad); border-radius: 8px; color: var(--bad); font-size: 13px; }
+.measure summary { cursor: pointer; font-size: 12.5px; color: var(--dim); }
+.effects { margin-top: 6px; font-size: 12.5px; overflow-x: auto; }
+.effects .gain { color: var(--ok); }
+.effects table { font-size: 12px; } .effects caption { text-align: left; padding-bottom: 4px; }
+.effects tr.loss td { color: var(--bad); }
+.setting :focus-visible, .settings-bar :focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }

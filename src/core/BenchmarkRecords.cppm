@@ -3,7 +3,7 @@
 // Created: 2026-12-20
 //
 // LocalMind — core
-// Role: Benchmark results kept in the data directory with what they were measured on, and what of them still applies.
+// Role: What the data directory keeps about a model: benchmark results with what they were measured on, and the settings chosen by hand.
 // Thread: any (the caller serialises the writes of one process) | Alloc: heap
 // LLM: A record is only used when stale() is empty; nothing here ever leaves the machine
 
@@ -16,6 +16,7 @@ module;
 #include <filesystem>
 #include <fstream>
 #include <random>
+#include <stdexcept>
 #include <string>
 #include <string_view>
 #include <system_error>
@@ -25,6 +26,7 @@ export module lm.records;
 import lm.hw;
 import lm.json;
 import lm.model;
+import lm.settings;
 import lm.util;
 
 export namespace lm::records {
@@ -113,6 +115,28 @@ std::vector<Json> load(const std::filesystem::path& path) {
     }
 }
 
+/// Writes a document beside its place and renames it there. False when nothing could be written.
+bool write(const std::filesystem::path& path, const Json& document) {
+    std::error_code error;
+    std::filesystem::create_directories(path.parent_path(), error);
+    std::random_device random;
+    const auto         beside = std::filesystem::path(path).concat("." + std::to_string(random()) + ".tmp");
+    {
+        std::ofstream out(beside, std::ios::binary | std::ios::trunc);
+        out << document.dump();
+        out.flush();
+        if (!out) {
+            std::filesystem::remove(beside, error);
+            return false;
+        }
+    }
+    std::filesystem::rename(beside, path, error);
+    if (!error) return true;
+    std::error_code ignored;
+    std::filesystem::remove(beside, ignored);
+    return false;
+}
+
 /// Adds a record, keeping the last `keep`. The file is written beside its place and renamed there; a file that cannot be
 /// read is set aside rather than overwritten. False when nothing could be written.
 bool append(const std::filesystem::path& path, const Json& record, std::size_t keep = 100) {
@@ -131,23 +155,35 @@ bool append(const std::filesystem::path& path, const Json& record, std::size_t k
     if (records.size() > keep) records.erase(records.begin(), records.end() - static_cast<std::ptrdiff_t>(keep));
     Json list = Json::array();
     for (auto& r : records) list.push(std::move(r));
-    std::random_device random;
-    const auto         beside = std::filesystem::path(path).concat("." + std::to_string(random()) + ".tmp");
-    {
-        std::ofstream out(beside, std::ios::binary | std::ios::trunc);
-        out << Json::object().set("version", 1).set("records", std::move(list)).dump();
-        out.flush();
-        if (!out) {
-            std::filesystem::remove(beside, error);
-            return false;
+    return write(path, Json::object().set("version", 1).set("records", std::move(list)));
+}
+
+/// Where the settings chosen by hand for a repository are kept.
+std::filesystem::path manualPathOf(const std::filesystem::path& directory, std::string_view repository) {
+    return directory / "settings" / pathOf(directory, repository).filename();
+}
+
+/// The settings chosen by hand; what another version of LocalMind wrote and this one does not know is left out.
+settings::Values loadManual(const std::filesystem::path& path) {
+    settings::Values values;
+    const auto       text = util::readFile(path);
+    if (!text) return values;
+    try {
+        const Json document = Json::parse(*text);
+        for (const auto& [id, value] : document.members()) {
+            try {
+                values.set(id, value);
+            }
+            catch (const std::invalid_argument&) {
+            }
         }
     }
-    std::filesystem::rename(beside, path, error);
-    if (!error) return true;
-    std::error_code ignored;
-    std::filesystem::remove(beside, ignored);
-    return false;
+    catch (const std::exception&) {
+    }
+    return values;
 }
+
+bool saveManual(const std::filesystem::path& path, const settings::Values& values) { return write(path, values.toJson()); }
 
 /// The records, each with `stale`: the reasons why it no longer applies to `now`.
 Json withStaleness(const std::vector<Json>& records, const Json& now) {

@@ -192,6 +192,11 @@ those has changed. Nothing leaves the machine.
 beyond the spread of the runs. Later loads apply that choice, under whatever you set yourself, and only while the machine, the
 drivers, the model and the version are those it was measured with. Settings that change the answers are never chosen for you.
 
+The Settings section of the interface shows every setting on the part of the machine it acts on (processor, memory, GPU,
+storage), with a drawing of what it does, whether it can change the answers, the value in use, and what the last search
+measured of it, losses included. Each is automatic or chosen by hand, kept per model; going back to automatic is one click, and
+a choice that needs a reload says so. `--settings <owner/name>` prints the same list and `--choose <owner/name> id=value` sets one.
+
 ### Tools
 
 The interface can offer the model a few built-in, read-only functions: the date and time and, with `--tools-dir <folder>`,

@@ -97,7 +97,8 @@ void usage() {
               "  --bench                        run the throughput probes (memory, PCIe, SSD), print them and exit\n"
               "  --local                        print the local models and their placement and exit\n"
               "  --inspect <owner/name>         print the content and the placement of a hub repository and exit\n"
-              "  --settings                     print the settings of speed and memory as JSON and exit");
+              "  --settings [owner/name]        print the settings of speed and memory as JSON and exit; with a model, what each is for it\n"
+              "  --choose <owner/name> <id>=<value>   keep a setting chosen by hand for a model (<id>=auto: back to automatic; reset: all of them)");
     usageOfSettings();
 }
 
@@ -148,7 +149,16 @@ int main(int argc, char** argv) {
         else if (a == "--max-tokens") run.maxTokens = static_cast<unsigned>(std::stoul(next()));
         else if (a == "--temperature") run.temperature = std::stof(next());
         else if (a == "--seed") run.seed = std::stoull(next());
-        else if (a == "--settings") oneShot = "settings";
+        else if (a == "--settings") {
+            oneShot = "settings";
+            if (i + 1 < arguments.size() && !arguments[i + 1].starts_with("--")) oneShotArguments = "{\"repository\":\"" + std::string(arguments[++i]) + "\"}";
+        }
+        else if (a == "--choose") {   // --choose <owner/name> <id>=<value>|<id>=auto|reset
+            const auto repository = next();
+            const auto assignment = next();
+            oneShot               = "setSetting";
+            oneShotArguments      = "{\"repository\":\"" + repository + "\"," + (assignment == "reset" ? "\"reset\":true" : "\"assignment\":\"" + assignment + "\"") + "}";
+        }
         else if (a == "--benchmark") measuring.repository = next();
         else if (a == "--level") measuring.level = next();
         else if (a == "--benchmark-results") {

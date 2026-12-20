@@ -207,6 +207,16 @@ const Scenario keptResults{"Benchmark results are kept, and those that no longer
             std::ofstream(path, std::ios::trunc) << "damaged again";
             expect(lm::records::append(path, Json::object()) && std::filesystem::exists(std::filesystem::path(path).concat(".unreadable.2")), "a second damage keeps the first copy");
             expect(lm::records::timestamp().size() == 20 && lm::records::timestamp().back() == 'Z', "a date in UTC");
+            const auto chosen = lm::records::manualPathOf(directory, "mistralai/Some Model");
+            expect(chosen.parent_path().filename() == "settings" && lm::records::loadManual(chosen).empty(), "no setting chosen by hand yet");
+            settings::Values hand;
+            hand.parse("threads=6");
+            hand.parse("mtp=off");
+            expect(lm::records::saveManual(chosen, hand), "saved");
+            const auto read = lm::records::loadManual(chosen);
+            expect(read.get("threads").asInt() == 6 && read.get("mtp").asString() == "off", "read back");
+            std::ofstream(chosen, std::ios::trunc) << R"({"threads":4,"fromTheFuture":1})";
+            expect(lm::records::loadManual(chosen).get("threads").asInt() == 4, "a setting this version does not know is left out, not fatal");
             std::filesystem::remove_all(directory);
         });
     });

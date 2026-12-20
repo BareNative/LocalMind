@@ -12,6 +12,7 @@ import { $, fr, fr0, css, h, visible } from "/dom.js";
 import { approval, connect, decide, loadTools, mountPanels, offeredTools, offersBuiltins, publish } from "/panels.js";
 import { attachedImages, clearImages, mountAttachments, offerImages, preparingImages } from "/attachments.js";
 import { createMachineView, loadIcons } from "/machine.js";
+import { createSettingsPanel } from "/settings.js";
 
 const GiB = 2 ** 30;
 const gio = bytes => `${fr.format(bytes / GiB)} Gio`;
@@ -98,12 +99,18 @@ $("bench").addEventListener("click", async () => {
     $("bench").disabled = false;
 });
 
+const settingsPanel = createSettingsPanel($("settings-panel"), call, {
+    models: () => localNames,
+    loaded: () => loadedName,
+    reload: async name => { try { await call("load", { repository: name }); forget(); } catch (error) { alert(`Chargement impossible : ${error.message}`); } },
+});
+
 // --- Models --------------------------------------------------------------------------------------------------------
 
 // The names of repositories and of quantisations do not depend on the case (":q4_k_m" and ":Q4_K_M" are one model).
 const sameModel = (a, b) => String(a).toLowerCase() === String(b).toLowerCase();
 const verdicts = { fluent: "fluide", usable: "utilisable", slow: "lent", impractical: "impraticable" };
-let selected = null, downloads = [], settings = { contextTokens: 32768, drafter: true, vision: false };
+let selected = null, downloads = [], localNames = [], settings = { contextTokens: 32768, contextTouched: false, drafter: true, vision: false };
 
 function modelItem(id, meta, verdict) {
     return h("li", { class: `item${id === selected ? " selected" : ""}`, onclick: () => select(id), "data-id": id },
@@ -113,6 +120,8 @@ function modelItem(id, meta, verdict) {
 async function refreshLocal() {
     try {
         const models = await call("local", settings);
+        localNames = models.filter(m => m.info.complete && m.info.architecture.engineSupported).map(m => m.info.repository);
+        settingsPanel.update();
         $("local-list").replaceChildren(...(models.length ? models.map(m => modelItem(m.info.repository,
             [h("span", {}, m.info.architecture.family), h("span", {}, m.info.complete ? gio(m.info.weights.totalBytes) : "copie incomplète"),
              m.info.complete ? h("span", {}, `≈ ${fr.format(m.plan.tokensPerSecond)} tokens/s`) : null], m.info.complete ? m.plan.verdict : null)) : [h("li", { class: "dim" }, "Aucun modèle Mistral sur cette machine.")]));
@@ -197,7 +206,7 @@ async function select(id) {
         h("div", { class: "controls" },
             h("label", {}, "Contexte",
                 h("input", { type: "range", min: 0, max: contextSteps.length - 1, value: Math.max(0, contextSteps.indexOf(settings.contextTokens)),
-                             onchange: event => { settings.contextTokens = contextSteps[event.target.value]; select(id); refreshLocal(); } }),
+                             onchange: event => { settings.contextTokens = contextSteps[event.target.value]; settings.contextTouched = true; select(id); refreshLocal(); } }),
                 h("b", {}, `${fr0.format(settings.contextTokens)} tokens`)),
             a.drafter ? h("label", {}, h("input", { type: "checkbox", checked: settings.drafter, onchange: event => { settings.drafter = event.target.checked; select(id); } }), "Prédiction multi-tokens (MTP)") : null,
             a.multimodal ? h("label", {}, h("input", { type: "checkbox", checked: settings.vision, onchange: event => { settings.vision = event.target.checked; select(id); } }), "Encodeur vision chargé") : null),
@@ -259,7 +268,7 @@ function renderDownloads(list) {
 
 // --- Conversation --------------------------------------------------------------------------------------------------
 
-let engineState = {}, conversation = [], currentAnswer = null, currentRequest = null;
+let engineState = {}, conversation = [], currentAnswer = null, currentRequest = null, loadedName = null;
 
 function renderEngine(state) {
     engineState = state;
@@ -270,6 +279,7 @@ function renderEngine(state) {
         $("load-progress").children[1].textContent = "Chargement du modèle…";
     }
     $("engine-model").textContent = state.repository ? state.repository : "aucun modèle chargé";
+    if ((state.repository ?? null) !== loadedName) { loadedName = state.repository ?? null; settingsPanel.update(); }
     $("unload").hidden = !state.repository;
     offerImages(!!state.description?.images && !!state.repository);
     $("send").disabled = !state.repository || state.generating || awaiting() || preparingImages();
@@ -457,7 +467,8 @@ $("temperature").addEventListener("input", event => { $("temperature-value").tex
 async function loadModel(id) {
     try {
         document.getElementById("chat").scrollIntoView();
-        await call("load", { repository: id, contextTokens: settings.contextTokens, drafter: settings.drafter ? undefined : false });   // unchecked forbids the drafter, checked leaves it to the plan
+        // The context is sent only once chosen above: otherwise the settings panel and what was measured decide.
+        await call("load", { repository: id, contextTokens: settings.contextTouched ? settings.contextTokens : undefined, drafter: settings.drafter ? undefined : false });   // unchecked forbids the drafter, checked leaves it to the plan
         forget();
     } catch (error) { alert(`Chargement impossible : ${error.message}`); }
 }

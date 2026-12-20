@@ -84,7 +84,8 @@ namespace {
         std::uint64_t                   engineEpoch = 0;   // which engine is loaded, guarded by engineMutex
         engine::Stats                   liveStats;           // guarded by `mutex`
         Json                            engineDescription;   // guarded by `mutex`
-        settings::Values                engineAsked;         // the settings the load asked for, guarded by `mutex`
+        settings::Values                engineAsked;         // the settings the load request named, guarded by `mutex`
+        settings::Values                engineLoaded;        // what it was loaded with, to tell what waits for a reload, guarded by `mutex`
         settings::Values                engineValues;        // the settings chosen for the loaded engine, guarded by `mutex`
         Json                            engineSettings;      // those it runs with, guarded by `mutex`
         Json                            engineMeasured;      // the measured choice it was loaded with, null without one, guarded by `mutex`
@@ -260,6 +261,20 @@ namespace {
         return {std::move(values), used ? measured : Json()};
     }
 
+    /// A benchmark owns the engine while it runs.
+    void refuseWhileBenchmarking(const Services& s) {
+        if (s.benchmarking) throw std::runtime_error("a benchmark is running: cancel it first");
+    }
+
+    std::filesystem::path manualPath(const std::string& repository) { return records::manualPathOf(util::dataDirectory(), repository); }
+
+    /// What a load is asked: the settings chosen by hand for the model, under those of this request.
+    settings::Values askedOf(const std::string& repository, const settings::Values& explicitly) {
+        auto asked = records::loadManual(manualPath(repository));
+        asked.merge(explicitly);
+        return asked;
+    }
+
     /// The settings a `load` asks for: the arguments that predate the list, then its `settings`, which win.
     settings::Values valuesFrom(const Json& arguments) {
         settings::Values values;
@@ -345,27 +360,143 @@ namespace {
     }
 
     /// Every setting, with why it cannot act on this machine with this model, and what the loaded engine runs with.
-    Json settingsJson(Services& s, const Json& arguments) {
+    /// What the machine and a model can do, for the list of settings.
+    settings::Context contextOf(Services& s, const model::ModelInfo* info) {
         settings::Context context;
         for (const auto& g : s.inventory.gpus) context.gpu = context.gpu || g.vulkanIndex >= 0;
+        context.adapter = s.defaultGpu();
+        context.cores   = s.inventory.cpu.physicalCores;
+        context.threads = s.inventory.cpu.logicalCores;
+        if (info) {
+            context.experts = info->architecture.moeLayers > 0;
+            context.drafter = info->architecture.drafter;
+        }
+        return context;
+    }
+
+    /// The list of settings of a model: for each what it is, whether it was chosen by hand, the value in use (of the loaded
+    /// engine, else what a load would take), what the last search measured of it, and whether it waits for a reload.
+    Json settingsJson(Services& s, const Json& arguments) {
         std::string repository = arguments["repository"].asString();
         if (repository.empty()) repository = repositoryName(s);
         model::ModelInfo info;
-        if (!repository.empty() && s.hub->findLocal(repository, info)) {
-            context.experts = info.architecture.moeLayers > 0;
-            context.drafter = info.architecture.drafter;
-        }
-        Json             list = Json::array();
-        settings::Values chosen;
-        Json             inUse, measured;
+        const bool       local   = !repository.empty() && s.hub->findLocal(repository, info);
+        const auto       context = contextOf(s, local ? &info : nullptr);
+
+        settings::Values chosen, loadedWith, named;
+        Json             inUse, measuredInUse;
+        bool             loaded = false;
         {
             const std::scoped_lock lock(s.mutex);
-            chosen   = s.engineValues;
-            inUse    = s.engineSettings;
-            measured = s.engineMeasured;
+            loaded = s.engine && s.engineRepository == repository;
+            if (loaded) {
+                chosen        = s.engineValues;
+                loadedWith    = s.engineLoaded;
+                named         = s.engineAsked;
+                inUse         = s.engineSettings;
+                measuredInUse = s.engineMeasured;
+            }
         }
-        for (const auto& setting : settings::all()) list.push(settings::toJson(setting).set("unavailable", settings::unavailable(setting, context, chosen)));
-        return Json::object().set("repository", repository).set("settings", std::move(list)).set("chosen", chosen.toJson()).set("inUse", inUse).set("measured", measured);
+        const auto manual             = repository.empty() ? settings::Values{} : records::loadManual(manualPath(repository));
+        const auto asked              = repository.empty() ? settings::Values{} : askedOf(repository, named);
+        auto [next, measured]         = local ? withMeasured(s, info, asked) : std::pair<settings::Values, Json>(asked, Json());
+        const Json search             = local ? measuredChoice(s, info) : Json();
+        Json       memory             = Json::object();
+        Json       warnings           = Json::array();
+        if (local) {
+            plan::Request request;
+            const auto    options = loadOptions(s, info, next, request, s.defaultGpu());
+            if (!loaded) inUse = engine::inUse(options), chosen = next, measuredInUse = measured;
+            plan::apply(next, request);
+            const auto placement = planFor(s, info, request, options.gpu);
+            memory.set("fits", placement.fits).set("vramBytes", placement.vramBytes).set("ramBytes", placement.ramBytes).set("tokensPerSecond", placement.tokensPerSecond);
+            if (!placement.fits)
+                for (const auto& note : placement.notes) warnings.push(note);
+            const double gib = static_cast<double>(std::uint64_t{1} << 30);
+            for (const auto& g : s.inventory.gpus)
+                if (g.vulkanIndex == options.gpu && g.vramTotalBytes > 0 && next.get("vramGiB").asNumber(0) * gib > static_cast<double>(g.vramTotalBytes))
+                    warnings.push("La mémoire de GPU demandée dépasse celle de " + g.name + ".");
+            if (next.get("expertRamGiB").asNumber(0) * gib > static_cast<double>(s.inventory.memory.totalBytes))
+                warnings.push("La mémoire demandée pour les experts dépasse celle de la machine.");
+        }
+
+        Json list = Json::array();
+        for (const auto& setting : settings::all()) {
+            const std::string id(setting.id);
+            const Json        value = chosen.has(id) ? chosen.get(id) : inUse.contains(id) ? inUse[id] : setting.fallback;
+            const bool        waits = loaded && setting.reload && next.get(id).dump() != loadedWith.get(id).dump();
+            list.push(settings::toJson(setting)
+                          .set("unavailable", settings::unavailable(setting, context, next))
+                          .set("manual", manual.get(id))
+                          .set("value", value)
+                          .set("source", named.has(id) ? "request" : manual.has(id) ? "manual" : measuredInUse["values"].contains(id) ? "measured" : "automatic")
+                          .set("why", search["why"][id])
+                          .set("effects", search["effects"][id])
+                          .set("pendingReload", waits));
+        }
+        Json devices = Json::array();
+        for (const auto& g : s.inventory.gpus)
+            if (g.vulkanIndex >= 0) devices.push(Json::object().set("index", g.vulkanIndex).set("name", g.name));
+        return Json::object()
+            .set("repository", repository)
+            .set("loaded", loaded)
+            .set("settings", std::move(list))
+            .set("chosen", chosen.toJson())
+            .set("inUse", inUse)
+            .set("measured", measuredInUse)
+            .set("measuredOn", search["date"])
+            .set("devices", std::move(devices))
+            .set("memory", std::move(memory))
+            .set("warnings", std::move(warnings));
+    }
+
+    /// Keeps a setting chosen by hand for a model ({id, value}; "auto" or null goes back to automatic, {reset: true} for all
+    /// of them). Those that act without a load are applied to the loaded engine at once.
+    Json chooseSetting(Services& s, const Json& arguments) {
+        const auto       repository = arguments["repository"].asString();
+        model::ModelInfo info;
+        if (!s.hub->findLocal(repository, info)) throw std::runtime_error(repository + " is not on this machine");
+        const std::scoped_lock engineLock(s.engineMutex);
+        refuseWhileBenchmarking(s);
+        auto manual = records::loadManual(manualPath(repository));
+        if (arguments["reset"].asBool(false)) manual = {};
+        else {
+            std::string id = arguments["id"].asString();
+            if (const auto assignment = arguments["assignment"].asString(); !assignment.empty()) {
+                settings::Values one;
+                one.parse(assignment);
+                id = assignment.substr(0, assignment.find('='));
+                manual.set(id, one.get(id));
+            }
+            else {
+                if (!settings::find(id)) throw std::invalid_argument("unknown setting " + id);
+                manual.set(id, arguments["value"]);
+            }
+            if (manual.has(id))
+                if (const auto why = settings::unavailable(*settings::find(id), contextOf(s, &info), manual); !why.empty()) throw std::runtime_error(why);
+        }
+        if (!records::saveManual(manualPath(repository), manual)) throw std::runtime_error("the setting could not be saved");
+
+        std::unique_lock lock(s.mutex);
+        if (s.engine && s.engineRepository == repository) {
+            auto asked = manual;
+            asked.merge(s.engineAsked);
+            lock.unlock();
+            const auto now = withMeasured(s, info, asked);
+            lock.lock();
+            auto values = s.engineValues;
+            for (const auto& setting : settings::all())
+                if (!setting.reload) values.set(std::string(setting.id), now.first.get(std::string(setting.id)));
+            const auto threads = values.get("threads").asInt(0);
+            const auto chunk   = values.get("promptChunk").asInt(static_cast<std::int64_t>(settings::defaultPromptChunk));
+            s.engine->setThreads(static_cast<unsigned>(threads));
+            s.engine->setPromptChunk(static_cast<std::size_t>(chunk));
+            s.engineSettings.set("threads", threads).set("promptChunk", chunk);
+            s.engineValues   = std::move(values);
+            s.engineMeasured = now.second;
+        }
+        lock.unlock();
+        return settingsJson(s, arguments);
     }
 
     /// Keeps the request in the history: a request that has a name (the panels follow it by that name) and has reached the model.
@@ -525,10 +656,6 @@ namespace {
         for (const auto& old : evicted) settle(s, old, {false, "too many calls were waiting for a decision: this one was not run"}, "failed", 0);
     }
 
-    /// A benchmark owns the engine while it runs.
-    void refuseWhileBenchmarking(const Services& s) {
-        if (s.benchmarking) throw std::runtime_error("a benchmark is running: cancel it first");
-    }
 
     /// Saves what the loaded model selected and lets it go. `engineMutex` held.
     void putAway(Services& s) {
@@ -539,6 +666,7 @@ namespace {
             s.engineRepository.clear();
             s.engineValues   = {};
             s.engineAsked    = {};
+            s.engineLoaded   = {};
             s.engineSettings = {};
             s.engineRequest  = {};
             s.engineMeasured = {};
@@ -566,7 +694,8 @@ namespace {
     }
 
     /// Loads a model with these choices, telling how far it is. `engineMutex` held.
-    void loadEngine(Services& s, const model::ModelInfo& info, const settings::Values& asked, const plan::Request& request) {
+    void loadEngine(Services& s, const model::ModelInfo& info, const settings::Values& explicitly, const plan::Request& request) {
+        const auto asked              = askedOf(info.repository, explicitly);
         const auto [values, measured] = withMeasured(s, info, asked);
         {
             const std::scoped_lock lock(s.mutex);
@@ -582,7 +711,8 @@ namespace {
             });
             install(s, std::move(engine), info.repository, values, request, engine::inUse(options));
             const std::scoped_lock lock(s.mutex);
-            s.engineAsked    = asked;
+            s.engineAsked    = explicitly;
+            s.engineLoaded   = values;
             s.engineMeasured = measured;
         }
         catch (...) {
@@ -626,7 +756,7 @@ namespace {
         std::vector<settings::Values> configurations;
         if (reference) configurations.push_back(referenceConfiguration());
         // Nothing asked: what LocalMind would do, the measured choice included.
-        const std::vector<settings::Values> what = asked.empty() ? std::vector<settings::Values>{withMeasured(s, info, {}).first} : asked;
+        const std::vector<settings::Values> what = asked.empty() ? std::vector<settings::Values>{withMeasured(s, info, askedOf(repository, {})).first} : asked;
         for (const auto& values : what)
             if (!optimising && (configurations.empty() || configurations.front().toJson().dump() != values.toJson().dump())) configurations.push_back(values);
         settings::Context context;
@@ -747,7 +877,7 @@ namespace {
     }
 
     Json dispatch(Services& s, const std::string& method, const Json& arguments) {
-        if (method == "load" || method == "unload" || method == "bench") refuseWhileBenchmarking(s);
+        if (method == "load" || method == "unload" || method == "bench" || method == "setSetting") refuseWhileBenchmarking(s);
         if (method == "hardware") {
             return Json::object()
                 .set("version", version())
@@ -773,6 +903,7 @@ namespace {
             }
         }
         if (method == "settings") return settingsJson(s, arguments);
+        if (method == "setSetting") return chooseSetting(s, arguments);
         if (method == "search") return s.hub->search(arguments["query"].asString(), arguments["author"].asString("mistralai"));
         if (method == "local") {
             Json out = Json::array();
@@ -983,7 +1114,7 @@ std::string run(const RunOptions& options, const std::function<void(const std::s
         if (!services->hub->findLocal(options.repository, info)) throw std::runtime_error(options.repository + " is not on this machine");
         settings::Values values;
         for (const auto& assignment : options.settings) values.parse(assignment);
-        const auto effective = withMeasured(*services, info, values).first;
+        const auto effective = withMeasured(*services, info, askedOf(info.repository, values)).first;
         const auto load      = loadOptions(*services, info, effective, {}, services->defaultGpu());
         const auto model = engine::load(info, load, progress);
         // One prompt is all this run has: the caches are filled before it rather than beside it.

@@ -86,11 +86,12 @@ settings::Values applied(const Json& measured, const settings::Values& asked, bo
 /// Measures what LocalMind does with the `fixed` settings, then the other values of each setting in the order of the list, keeping
 /// each one that is clearly faster than what was kept so far; a fixed setting is not tried. `configurations` receives every
 /// result. Returns the choice:
-/// {values: {id: value}, why: {id: {value, over, use, gain, reason}}, under: {id: value, fixed: {id: value}}}, or null when nothing could be
+/// {values: {id: value}, why: {id: {value, over, use, gain, reason}}, effects: {id: [{value, over, prompt, generation
+/// (speed ratios), ramBytes, vramBytes (differences), diverged}]}, under: {id: value, fixed: {id: value}}}, or null when nothing could be
 /// measured or the search was cancelled.
 Json search(bench::Session& session, const settings::Context& context, const settings::Values& fixed, Json& configurations) {
     settings::Values chosen = fixed, found;
-    Json             why = Json::object();
+    Json             why = Json::object(), effects = Json::object();
     Json             best = session.measure(chosen);
     if (best.isNull()) return {};
     configurations.push(best);
@@ -121,6 +122,23 @@ Json search(bench::Session& session, const settings::Context& context, const set
             });
             if (result.isNull()) return {};
             configurations.push(result);
+            // What this value alone changed, gains and losses both, against what was kept when it was tried.
+            if (!result.contains("error")) {
+                const auto ratio = [&](const char* figure) {
+                    const double now = result[figure]["median"].asNumber(), then = best[figure]["median"].asNumber();
+                    return now > 0 && then > 0 ? Json(now / then) : Json();
+                };
+                Json list = effects.contains(id) ? effects[id] : Json::array();
+                list.push(Json::object()
+                              .set("value", candidate)
+                              .set("over", current)
+                              .set("prompt", ratio("promptTokensPerSecond"))
+                              .set("generation", ratio("tokensPerSecond"))
+                              .set("ramBytes", result["peakRamBytes"].asNumber() - best["peakRamBytes"].asNumber())
+                              .set("vramBytes", result["vramBytes"].asNumber() - best["vramBytes"].asNumber())
+                              .set("diverged", result["divergences"].isArray() && !result["divergences"].items().empty()));
+                effects.set(id, std::move(list));
+            }
             if (result.contains("error") || result["dropped"].asBool(false) || !clearlyFaster(result, best, setting.use)) continue;
             const Time   after = timeOf(result, setting.use);
             const double gain  = before.median / after.median - 1;
@@ -142,7 +160,7 @@ Json search(bench::Session& session, const settings::Context& context, const set
     for (const char* id : conditions) under.set(id, chosen.has(id) ? chosen.get(id) : best["inUse"].contains(id) ? best["inUse"][id] : settings::find(id)->fallback);
     // The planner decides the device memory and the arena: a load that names one is another condition.
     under.set("vramGiB", chosen.has("vramGiB") ? chosen.get("vramGiB") : Json(0)).set("expertRamGiB", chosen.get("expertRamGiB")).set("fixed", fixed.toJson());
-    return Json::object().set("values", found.toJson()).set("why", std::move(why)).set("under", std::move(under));
+    return Json::object().set("values", found.toJson()).set("why", std::move(why)).set("effects", std::move(effects)).set("under", std::move(under));
 }
 
 }   // namespace lm::optimise
