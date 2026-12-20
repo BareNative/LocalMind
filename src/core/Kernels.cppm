@@ -3,7 +3,7 @@
 // Created: 2026-12-18
 //
 // LocalMind — core
-// Role: CPU kernels: the number formats of the Mistral 5 checkpoints (BF16, FP8 E4M3 and its one-byte matrices, MXFP4) and the products built on them; the reference the GPU is checked against.
+// Role: CPU kernels: the number formats of the Mistral 5 checkpoints (BF16, FP8 E4M3 and its one-byte matrices, MXFP4), those of GGUF files (Q8_0, Q6_K, Q4_K) and the products built on them; the reference the GPU is checked against.
 // Thread: worker-safe (a shared pool of worker threads) | Alloc: heap-init (the pool, at first use)
 // LLM: Portable C++ with AVX2/FMA paths; the order of the arithmetic is part of the contract (docs/adr/0004)
 
@@ -137,6 +137,33 @@ void matvecW4A8(const std::uint8_t* codes, const std::uint8_t* scales, std::size
 /// The same product for `count` activations (x: count x columns, xScales: count x columns/32, y: count x rows, all
 /// contiguous): every weight is decoded once for all of them. Each gets exactly what matvecW4A8 gives it.
 void matmulW4A8(const std::uint8_t* codes, const std::uint8_t* scales, std::size_t rows, std::size_t columns, const std::int8_t* x, const float* xScales, std::size_t count, float* y);
+
+// --- Quantised weights of GGUF files (docs/adr/0019) ---------------------------------------------------------------------
+// A row of a matrix is a whole number of blocks. A weight is the float its format defines (the same as the reference of llama.cpp),
+// and a product is the float product of those weights with the activation: sixteen fused accumulators per row, one fixed tree to
+// sum them. Every path gives the same bits; the activation stays in floats.
+
+enum class QuantFormat { q8_0, q6_k, q4_k };
+/// Weights in a block of the format (32, 256, 256) and the bytes the block takes (34, 210, 144).
+constexpr std::size_t quantBlockWeights(QuantFormat format) { return format == QuantFormat::q8_0 ? 32 : 256; }
+constexpr std::size_t quantBlockBytes(QuantFormat format) { return format == QuantFormat::q8_0 ? 34 : format == QuantFormat::q6_k ? 210 : 144; }
+
+/// The instructions the products can use. The best one the processor has is chosen at run time, whatever the build was tuned for.
+enum class QuantPath { scalar, avx2, avx512, neon };
+/// Those this build and this processor can run, the fastest last.
+std::vector<QuantPath> quantPaths();
+QuantPath              quantPath();
+/// For tests and measurements; throws std::invalid_argument for a path that quantPaths() does not list.
+void        setQuantPath(QuantPath path);
+const char* quantPathName(QuantPath path);
+
+/// One row of `columns` weights (a multiple of the block) as floats.
+void dequantizeRow(QuantFormat format, const std::uint8_t* row, std::size_t columns, float* out);
+/// y = W x for a row-major matrix of rows x columns weights; multi-threaded.
+void matvecQuant(QuantFormat format, const std::uint8_t* weights, std::size_t rows, std::size_t columns, const float* x, float* y);
+/// The same product for `count` vectors (x: count x columns, y: count x rows, contiguous): the weights are decoded once for all of
+/// them. Each vector gets exactly what matvecQuant gives it.
+void matmulQuant(QuantFormat format, const std::uint8_t* weights, std::size_t rows, std::size_t columns, const float* x, std::size_t count, float* y);
 
 /// out = rmsNorm(in) * gain, FP32 with a BF16 gain; the result is rounded to BF16 as the reference stores it.
 void rmsNorm(const float* in, const std::uint16_t* gain, std::size_t count, float epsilon, float* out);
