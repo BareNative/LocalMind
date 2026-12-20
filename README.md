@@ -108,7 +108,7 @@ Mistral 5 Nano, greedy generation. The runs differ in length and prompt: read th
 | --- | --- | --- |
 | Ryzen 9 3900X, 96 GiB, Radeon AI PRO R9700 32 GB (Linux) | 14.0 | 400 tokens, 6,680 experts cached on the GPU |
 | Core i7-8700, 16 GB, GeForce RTX 4060 Ti 16 GB (Windows) | 3.6 | 100 tokens, about 2,300 experts cached on the GPU, the rest from RAM and SSD |
-| MacBook Air M2, 16 GB (macOS, MoltenVK) | 0.89 | 18 tokens, no expert cache on the GPU |
+| MacBook Air M2, 16 GB (macOS, MoltenVK) | 0.91 | 200 tokens, 4.4 GB of the trunk and head on the GPU, no expert cache; `--expert-ram 1` |
 
 ## Getting started
 
