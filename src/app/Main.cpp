@@ -5,12 +5,9 @@
 // LocalMind — app
 // Role: Entry point: a native window (WebKitGTK, WebView2, WKWebView through WebFront) or --headless, the HTTP server alone, which a window that cannot open falls back to; routes /v1 to the API.
 // Thread: main thread, plus one worker per API exchange | Alloc: heap
-// LLM: Sees only Api.hpp: WebFront is header-only and must not be scanned as a module with GCC 16 (webfront_disable_module_scan)
+// LLM: Sees only Api.hpp and Bindings.hpp: WebFront is header-only and must not be scanned as a module with GCC 16 (webfront_disable_module_scan)
 
-#include "Api.hpp"
-
-#include <AppUI.hpp>
-#include <webfront/WebFront.hpp>
+#include "Bindings.hpp"
 
 #include <atomic>
 #include <algorithm>
@@ -46,157 +43,11 @@ struct HeadlessFrontend {
     static void                                 launch(std::string_view, std::string_view, std::string_view) {}
 };
 
-#if defined(WEBFRONT_NATIVE_WINDOW)
-using WindowFrontend = webfront::frontend::NativeWebViewFrontend;
-#else
-using WindowFrontend = webfront::frontend::DefaultBrowserFrontend;
-#endif
-
-template <typename Frontend>
-using App = webfront::BasicWF<webfront::NetProvider, webfront::fs::DocumentRootFirstFSWith<lmui::AppUI>, webfront::http::DefaultBuffersPolicy, Frontend>;
-
-/// Joins the page to the services: one generic asynchronous call, and the telemetry stream.
-template <typename A>
-void bind(A& app) {
-    // The result of a call comes back as an event carrying the id the page chose: the services never run on the
-    // server thread, which stays free for every connected browser.
-    auto onResult = std::make_shared<decltype(app.broadcast("lmui.onResult"))>(app.broadcast("lmui.onResult"));
-    app.cppFunction("lm.call", [onResult](const std::string& id, const std::string& method, const std::string& arguments) {
-        lm::api::call(method, arguments, [onResult, id](const std::string& json) { (*onResult)(id, json); });
-        return true;
-    });
-    auto onTelemetry = std::make_shared<decltype(app.broadcast("lmui.onTelemetry"))>(app.broadcast("lmui.onTelemetry", {.maxPendingWrites = 2}));
-    lm::api::onTelemetry([onTelemetry](const std::string& json) { (*onTelemetry)(json); });
-    auto onGeneration = std::make_shared<decltype(app.broadcast("lmui.onGeneration"))>(app.broadcast("lmui.onGeneration"));
-    lm::api::onGeneration([onGeneration](const std::string& json) { (*onGeneration)(json); });
-}
-
-/// A request of the OpenAI-compatible API in flight: the services answer on a thread of their own and the server pulls the
-/// pieces from the queue, one chunk of the body at a time, so that a stream leaves as the model speaks. Destroying it (the
-/// answer is complete, or the client left) cancels the generation and waits for it.
-/// Set when the server is going down: a generation blocked on a client that does not read leaves.
-inline std::atomic<bool> exchangesClosing{false};
-
-struct ApiExchange {
-    std::mutex              mutex;
-    std::condition_variable wake;
-    std::deque<std::string> chunks;
-    std::string             current, contentType;
-    int                     status    = 200;
-    bool                    began     = false;
-    bool                    finished  = false;
-    std::atomic<bool>       cancelled{false};
-    std::thread             worker;
-
-    ~ApiExchange() {
-        {
-            const std::scoped_lock lock(mutex);
-            cancelled = true;
-        }
-        wake.notify_all();
-        if (worker.joinable()) worker.join();
-    }
-};
-
-/// The routes of the API: /v1/models and /v1/chat/completions.
-template <typename A>
-auto bindApi(A& app) {
-    constexpr std::size_t maxBody = std::size_t{64} << 20;   // a long prompt is a long body
-    return app.addRoute(
-        "/v1/",
-        [](const webfront::http::RouteRequest& route) {
-            lm::api::HttpRequest request;
-            request.method = std::string(route.request.getMethodName());
-            request.path   = std::string(route.path);
-            request.body   = std::string(route.body);
-            request.host   = route.request.getHeaderValue("Host").value_or("");
-            request.origin = route.request.getHeaderValue("Origin").value_or("");
-            request.authorization = route.request.getHeaderValue("Authorization").value_or("");
-            std::transform(request.method.begin(), request.method.end(), request.method.begin(), [](unsigned char c) { return static_cast<char>(std::toupper(c)); });
-
-            auto exchange        = std::make_shared<ApiExchange>();
-            request.clientGone   = [x = exchange.get()] { return x->cancelled.load(); };
-            // The ticket is taken here, on the thread of the server: shutdown waits for the server's threads, then for the tickets.
-            exchange->worker = std::thread([x = exchange.get(), request = std::move(request), ticket = lm::api::admitHttp()] {
-                if (!ticket) {
-                    {
-                        const std::scoped_lock lock(x->mutex);
-                        x->status      = 503;
-                        x->contentType = "application/json";
-                        x->chunks.push_back(R"({"error":{"message":"the server is stopping","type":"server_error","param":null,"code":null}})");
-                        x->began       = true;
-                        x->finished    = true;
-                    }
-                    x->wake.notify_all();
-                    return;
-                }
-                lm::api::handleHttp(
-                    request,
-                    [x](int status, const std::string& contentType) {
-                        {
-                            const std::scoped_lock lock(x->mutex);
-                            x->status      = status;
-                            x->contentType = contentType;
-                            x->began       = true;
-                        }
-                        x->wake.notify_all();
-                    },
-                    [x](const std::string& bytes) {
-                        std::unique_lock lock(x->mutex);
-                        while (!x->wake.wait_for(lock, std::chrono::milliseconds(100), [&] { return x->cancelled || x->chunks.size() < 64; }))   // the client reads slower than the model speaks
-                            if (exchangesClosing) return false;
-                        if (x->cancelled || exchangesClosing) return false;
-                        x->chunks.push_back(bytes);
-                        lock.unlock();
-                        x->wake.notify_all();
-                        return true;
-                    });
-                {
-                    const std::scoped_lock lock(x->mutex);
-                    x->began    = true;
-                    x->finished = true;
-                }
-                x->wake.notify_all();
-            });
-
-            std::unique_lock lock(exchange->mutex);
-            exchange->wake.wait(lock, [&] { return exchange->began; });
-            const bool streaming = exchange->contentType == "text/event-stream";
-            // A short answer (the list of models, an error) goes out with its length. A generation does not wait for its end:
-            // its answer starts now, and while the model works the server sends what keeps the connection warm and shows
-            // that the client is still there (an SSE comment, or the blanks a JSON document may start with), so that a client
-            // that goes, or times out, stops the generation.
-            if (!streaming) exchange->wake.wait_for(lock, std::chrono::milliseconds(20), [&] { return exchange->finished; });
-            const bool complete = !streaming && exchange->finished;
-            webfront::http::RouteReply reply;
-            reply.status = static_cast<webfront::http::Response::StatusCode>(exchange->status);
-            reply.headers.emplace_back("Content-Type", exchange->contentType.empty() ? "application/json" : exchange->contentType);
-            reply.headers.emplace_back("Cache-Control", "no-cache");
-            if (streaming) reply.headers.emplace_back("X-Accel-Buffering", "no");
-            if (complete) {
-                std::uint64_t length = 0;
-                for (const auto& chunk : exchange->chunks) length += chunk.size();
-                reply.contentLength = length;
-            }
-            lock.unlock();
-            reply.body = [exchange, streaming](std::span<char> out) -> std::size_t {
-                std::unique_lock guard(exchange->mutex);
-                const bool       ready = exchange->wake.wait_for(guard, std::chrono::seconds(5), [&] { return !exchange->current.empty() || !exchange->chunks.empty() || exchange->finished; });
-                if (!ready) exchange->current = streaming ? ": keep-alive\n\n" : " ";
-                if (exchange->current.empty() && !exchange->chunks.empty()) {
-                    exchange->current = std::move(exchange->chunks.front());
-                    exchange->chunks.pop_front();
-                    exchange->wake.notify_all();
-                }
-                const auto count = std::min(out.size(), exchange->current.size());
-                std::copy_n(exchange->current.data(), count, out.data());
-                exchange->current.erase(0, count);
-                return count;
-            };
-            return reply;
-        },
-        webfront::http::RouteOptions{.postBodyLimit = maxBody});
-}
+using lm::app::App;
+using lm::app::bind;
+using lm::app::bindApi;
+using lm::app::exchangesClosing;
+using lm::app::WindowFrontend;
 
 std::atomic<bool> interrupted{false};
 
