@@ -42,3 +42,4 @@ qui suit les choix existants n'en demande pas.
 | [0019](0019-lire-les-gguf-des-modeles-denses.md) | Lire les fichiers GGUF des modèles denses, pour trois formats | acceptée |
 | [0020](0020-activation-gpu-par-table.md) | Lire sur le GPU l'activation dans une table calculée par le CPU | proposée |
 | [0021](0021-utf8-sous-windows.md) | UTF-8 sous Windows par le manifeste de l'application | proposée |
+| [0022](0022-decoder-les-images-sans-dependance.md) | Décoder les images par du code du projet, au pixel près de PIL | proposée |
