@@ -937,7 +937,9 @@ namespace {
             if (budget == 0) {
                 std::uint64_t used = 0, total = 0, shared = 0;
                 budget = hw::vulkanMemoryBudget(options.gpu, used, total, shared) && total > used ? total - used : std::uint64_t{8} << 30;
-                budget -= std::min<std::uint64_t>(budget / 2, std::uint64_t{1} << 30);
+                // A model that sees keeps half a GiB more free: with the memory full, the driver puts the buffers of the vision
+                // encoder where the device reads them slowly, and an image took three times as long (ADR 0026).
+                budget -= std::min<std::uint64_t>(budget / 2, (std::uint64_t{1} << 30) + (seesImages ? std::uint64_t{512} << 20 : 0));
             }
             if (options.vramLimitBytes > 0) budget = std::min(budget, options.vramLimitBytes);
             upload(head, budget);
@@ -2605,7 +2607,7 @@ namespace {
                 if (t.dtype != model::DType::bf16 || t.shape != shape) throw std::runtime_error("unexpected shape or type for " + name);
                 return reinterpret_cast<const std::uint16_t*>(files[t.shard]->data + t.offset);
             });
-            gallery.emplace(std::move(tower), *tokens->tiling(), static_cast<std::int32_t>(g.vocabulary));
+            gallery.emplace(std::move(tower), *tokens->tiling(), static_cast<std::int32_t>(g.vocabulary), device ? vision::acceleratorOf(*device) : vision::Accelerator{});
         }
         return gallery->place(prompt, tokens->control("[IMG]"), pictures, [&] { return !cancelled || !cancelled(); });
     }

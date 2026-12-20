@@ -69,7 +69,7 @@ la répartition sur trois niveaux de stockage praticable. Il exécute aussi les 
 | Niveau SSD : les experts qui ne tiennent pas en RAM sont lus par E/S directes dans une arène en RAM ([ADR 0013](adr/0013-lectures-directes-des-experts.md)) | fonctionne sous Linux, Windows et macOS |
 | Profil d'usage des experts gardé d'une session à l'autre utilisé par le planificateur et pour remplir les caches d'experts au chargement ([ADR 0014](adr/0014-profil-d-usage-des-experts.md)) | fonctionne |
 | Experts routés d'un bloc lancés avant son mélangeur, pendant la génération ([ADR 0015](adr/0015-experts-lances-avant-le-melangeur.md)) | fonctionne ; 8 à 14 % de tokens/s en plus avec un GPU, aucun gain sans |
-| Images (PNG, JPEG) avec Mistral 5 Nano, dans l'interface, l'API et `--run --image` | fonctionne ; l'encodeur vision tourne sur le CPU : environ deux minutes pour une image de 1024×768 sur la machine de développement |
+| Images (PNG, JPEG) avec Mistral 5 Nano, dans l'interface, l'API et `--run --image` | fonctionne ; pour une image de 1024×768 sur la machine de développement, la réponse commence après environ 75 s, dont 12 dans l'encodeur vision sur le GPU ; sur le CPU, l'encodeur seul prend environ deux minutes et demie |
 | Modèles Mistral denses (7B v0.3, Nemo, Small, Ministral) | s'exécutent sur le CPU, les couches qui tiennent en VRAM sur le GPU ; logits comparés à `transformers`. Pas encore les quantifiés (Ministral 3) |
 
 ## Performances

@@ -125,7 +125,7 @@ const Scenario densePlacement{"A dense model puts its head and layers in VRAM an
     });
 }};
 
-const Scenario visionPlacement{"The vision encoder stays off the graphics card, which does not compute it", [] {
+const Scenario visionPlacement{"The weights of the vision encoder stay off the graphics card, which only gets room to work", [] {
     given("Mistral 5 Nano and a machine whose card has room to spare, the encoder asked for", [] {});
     then("it is placed in memory with its BF16 weights, and in storage when memory cannot hold it", [] {
         constexpr std::uint64_t GiB  = std::uint64_t{1} << 30;
@@ -141,6 +141,12 @@ const Scenario visionPlacement{"The vision encoder stays off the graphics card, 
         };
         const auto placed = where(machine);
         expect(info.weights.visionBytes > 0 && placed.size() == 1 && placed[0].first == lm::plan::Tier::ram && placed[0].second == info.weights.visionBytes, "in memory, whole");
+        const auto room = [&](const lm::plan::Machine& m, bool vision) {
+            for (const auto& a : lm::plan::place(info, m, {.contextTokens = 8192, .vision = vision}).allocations)
+                if (a.what == "Marge de l'encodeur vision") return a.tier == lm::plan::Tier::vram ? a.bytes : 0;
+            return std::uint64_t{0};
+        };
+        expect(room(machine, true) == GiB / 2 && room(machine, false) == 0, "room is left on the card when images are asked for");
         machine.hasGpu = false, machine.ramBytes = 4 * GiB;   // 2 GiB once the system has its share
         const auto tight = where(machine);
         expect(tight.size() == 1 && tight[0].first == lm::plan::Tier::ssd, "in storage on a machine whose memory cannot hold it");
