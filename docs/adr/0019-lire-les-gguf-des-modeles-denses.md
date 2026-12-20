@@ -1,6 +1,6 @@
 # 0019. Lire les fichiers GGUF des modèles denses, pour trois formats
 
-- **Statut** : proposée
+- **Statut** : acceptée
 - **Date** : 2026-12-19
 - **Tickets et PR liés** : #10, #61
 
