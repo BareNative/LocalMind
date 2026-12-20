@@ -51,7 +51,7 @@ namespace {
         std::unique_ptr<hub::Hub>     hub;
         std::mutex                    mutex;   // guards everything below
         hw::Sample                    lastSample;
-        Json                          memoryBench, gpuBench, diskBench;
+        Json                          memoryBench, gpuBench, diskBench, expertBench;
         std::string                   benchStage;
         double                        benchFraction = -1;   // < 0: no probe running
         std::function<void(const std::string&)> sink, generationSink;
@@ -105,7 +105,7 @@ namespace {
 
         plan::Machine machine() {
             const std::scoped_lock lock(mutex);
-            return plan::describe(inventory, lastSample, memoryBench, gpuBench, diskBench);
+            return plan::describe(inventory, lastSample, memoryBench, gpuBench, diskBench, expertBench);
         }
     };
 
@@ -174,7 +174,7 @@ namespace {
 
     Json benchmarksJson(Services& s) {
         const std::scoped_lock lock(s.mutex);
-        return Json::object().set("memory", s.memoryBench).set("gpu", s.gpuBench).set("disk", s.diskBench);
+        return Json::object().set("memory", s.memoryBench).set("gpu", s.gpuBench).set("disk", s.diskBench).set("experts", s.expertBench);
     }
 
     plan::Request requestFrom(const Json& arguments) {
@@ -261,12 +261,14 @@ namespace {
                     break;
                 }
             }
-        const auto disk = hw::toJson(hw::benchDisk(target, std::uint64_t{4} << 30, progress(0.5, 0.5)));
+        const auto disk    = hw::toJson(hw::benchDisk(target, std::uint64_t{4} << 30, progress(0.5, 0.4)));
+        const auto experts = hw::toJson(hw::benchExperts(progress(0.9, 0.1)));
         {
             const std::scoped_lock lock(s.mutex);
             s.memoryBench   = memory;
             s.gpuBench      = gpu;
             s.diskBench     = disk;
+            s.expertBench   = experts;
             s.benchFraction = -1;
             s.benchStage.clear();
         }
@@ -954,6 +956,7 @@ void start(const Options& options) {
             s.memoryBench  = all["memory"];
             s.gpuBench     = all["gpu"];
             s.diskBench    = all["disk"];
+            s.expertBench  = all["experts"];
         }
         catch (const std::exception&) {
         }

@@ -32,6 +32,7 @@ struct Machine {
     double        pcieGBps = 0;             // host -> device
     double        ssdGBps  = 0;             // parallel expert-sized direct reads
     double        gpuGBps  = 0;             // weight bytes the GPU kernels read per second
+    double        expertGBps = 0;           // weight bytes of routed experts the CPU computes per second; 0: as fast as the memory
     bool          measured = false;         // the throughputs come from the probes of this machine
     std::string   assumptions;              // what was assumed, for presets
 };
@@ -76,7 +77,8 @@ struct Plan {
 };
 
 /// The machine LocalMind runs on. Benchmarks are optional (null JSON when a probe was not run).
-Machine describe(const hw::Inventory& inventory, const hw::Sample& now, const Json& memoryBench, const Json& gpuBench, const Json& diskBench);
+Machine describe(const hw::Inventory& inventory, const hw::Sample& now, const Json& memoryBench, const Json& gpuBench, const Json& diskBench,
+                 const Json& expertBench);
 
 /// Reference configurations LocalMind targets, to compare a model across machines without owning them.
 std::vector<Machine> presets();

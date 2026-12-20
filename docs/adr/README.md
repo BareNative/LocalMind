@@ -44,3 +44,4 @@ qui suit les choix existants n'en demande pas.
 | [0021](0021-utf8-sous-windows.md) | UTF-8 sous Windows par le manifeste de l'application | proposée |
 | [0022](0022-decoder-les-images-sans-dependance.md) | Décoder les images par du code du projet, au pixel près de PIL | proposée |
 | [0023](0023-images-dans-letat-du-moteur.md) | Nommer chaque place d'une image par un id au-delà du vocabulaire | proposée |
+| [0024](0024-mesurer-le-calcul-des-experts.md) | Mesurer le débit auquel le processeur calcule les experts | proposée |
