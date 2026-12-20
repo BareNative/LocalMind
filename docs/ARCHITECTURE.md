@@ -167,7 +167,12 @@ qui précède le premier `[INST]`) est conservé à part, avec les mémoires GDP
 préfixes au plus (le moins récemment utilisé part). Un prompt qui commence par l'un d'eux repart de là, même si l'état
 courant suit une autre conversation. `reset()` les oublie.
 
-Limites actuelles : pas d'image ; le niveau SSD passe par le cache disque du système et non par des lectures
+**Images.** Le tokenizer écrit une image comme sa grille de jetons `[IMG]` ; le moteur remplace chacun, dans le prompt, par un id
+au-delà du vocabulaire qui désigne une place d'une image (`vision::Gallery`, ADR 0023). La reprise de la conversation et les
+préfixes gardés comparent ces ids : deux images ne se confondent pas, et une image déjà vue n'est pas réencodée. La tour vision
+n'est lue qu'au premier prompt qui montre une image.
+
+Limites actuelles : images pour Mistral 5 seulement, encodées sur le CPU ; le niveau SSD passe par le cache disque du système et non par des lectures
 directes ; le profil d'usage des experts n'est pas conservé d'une session à l'autre ; une seule conversation est gardée
 « vivante » (les autres ne reprennent que de leur préfixe).
 

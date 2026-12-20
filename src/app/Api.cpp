@@ -30,6 +30,7 @@
 import lm.engine;
 import lm.hub;
 import lm.hw;
+import lm.image;
 import lm.json;
 import lm.model;
 import lm.openai;
@@ -311,6 +312,7 @@ namespace {
             if (s.engineRepository != expectedModel) throw openai::Error(409, "invalid_request_error", "the model '" + expectedModel + "' was unloaded while the request waited", "model");
         }
         // The request is whole: what can be known before the model starts is checked while the status is still free to say it.
+        if (engine::showsImages(messages) && !s.engine->acceptsImages()) throw openai::Error(400, "invalid_request_error", "the loaded model does not accept images", "messages");
         if (const auto window = s.engine->contextWindow(); window > 0) {
             const auto prompt = s.engine->tokenizer().encodeChat(messages, sampling.reasoningEffort, sampling.tools);
             if (prompt.size() > window)
@@ -520,7 +522,7 @@ namespace {
             const std::scoped_lock lock(s.mutex);
             s.engineFraction   = -1;
             s.engineRepository = repository;
-            s.engineDescription = s.engine->description();
+            s.engineDescription = s.engine->description().set("images", s.engine->acceptsImages());
             s.promptTokenizer   = std::make_shared<const Tokenizer>(s.engine->tokenizer());
             s.promptWindow      = s.engine->contextWindow();
             // The model is usable at once; its expert caches fill behind it.
@@ -577,8 +579,15 @@ namespace {
         }
         if (method == "chat") {
             std::vector<ChatMessage> messages;
+            std::uint64_t            pixels = 0;
             for (const auto& m : arguments["messages"].items()) {
-                ChatMessage message{m["role"].asString(), m["content"].asString(), {}, m["toolCallId"].asString()};
+                ChatMessage message{m["role"].asString(), {}, {}, m["toolCallId"].asString()};
+                try {
+                    openai::readContent(m["content"], message, pixels);
+                }
+                catch (const openai::Error& e) {
+                    throw std::runtime_error(e.what());
+                }
                 for (const auto& call : m["toolCalls"].items()) message.toolCalls.push_back({call["id"].asString(), call["name"].asString(), call["arguments"].asString()});
                 messages.push_back(std::move(message));
             }
@@ -694,6 +703,13 @@ std::string run(const RunOptions& options, const std::function<void(const std::s
         std::vector<ChatMessage> messages;
         if (!options.system.empty()) messages.push_back({"system", options.system});
         messages.push_back({"user", options.prompt});
+        for (const auto& path : options.images) {
+            const auto file = util::readFile(path);
+            if (!file) throw std::runtime_error("cannot read " + path);
+            auto& user = messages.back();
+            if (user.parts.empty()) user.parts.push_back({user.content, {}});
+            user.parts.push_back({{}, std::make_shared<const image::Picture>(image::decode(*file))});
+        }
         engine::SamplingOptions sampling;
         sampling.maxTokens       = options.maxTokens;
         sampling.temperature     = options.temperature;
@@ -783,7 +799,8 @@ namespace {
                 tokenizer = s.promptTokenizer;
                 window    = s.promptWindow;
             }
-            if (tokenizer && window > 0) {
+            // Without a vision encoder the images are refused once the engine is at hand, not by the tokeniser here.
+            if (tokenizer && window > 0 && (!engine::showsImages(chat.messages) || tokenizer->tiling())) {
                 const auto prompt = tokenizer->encodeChat(chat.messages, chat.sampling.reasoningEffort, chat.sampling.tools);
                 if (prompt.size() > window)
                     throw openai::Error(400, "invalid_request_error", "the prompt has " + std::to_string(prompt.size()) + " tokens, more than the context window of " + std::to_string(window), "messages");
@@ -927,7 +944,7 @@ void start(const Options& options) {
     if (!options.mockTokenizer.empty()) {   // a scripted model, loaded from the start
         s.engine            = engine::loadMock(options.mockTokenizer);
         s.engineRepository  = "localmind/mock";
-        s.engineDescription = s.engine->description();
+        s.engineDescription = s.engine->description().set("images", s.engine->acceptsImages());
         s.promptTokenizer   = std::make_shared<const Tokenizer>(s.engine->tokenizer());
         s.promptWindow      = s.engine->contextWindow();
     }

@@ -465,6 +465,7 @@ namespace {
     }
 
     Stats Dense::generate(const std::vector<ChatMessage>& messages, const SamplingOptions& options, const std::function<bool(const TokenEvent&)>& onToken) {
+        if (showsImages(messages)) throw std::runtime_error("the model does not accept images");
         const auto prompt = tokens->encodeChat(messages, options.reasoningEffort, options.tools);
         if (prompt.size() > g.maxPositions)
             throw std::runtime_error("the prompt has " + std::to_string(prompt.size()) + " tokens, more than the context window of " + std::to_string(g.maxPositions));

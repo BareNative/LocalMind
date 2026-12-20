@@ -3,28 +3,43 @@
 // Created: 2026-12-20
 //
 // LocalMind — tests
-// Role: Scenarios of the vision tower: a tiny one with random weights against what the classes of the reference make of the same inputs.
+// Role: Scenarios of the vision tower: a tiny one with random weights against what the classes of the reference make of the same inputs,
+//       and the engine that shows images to a tiny model.
 // Thread: single | Alloc: heap
 // LLM: tests/data/vision/tiny.safetensors comes from tools/gen_vision_reference.py, with the sizes of tinyTower()
 
+// Every standard header TinyModel.hpp uses comes before the first import (GCC rejects them after it).
 #include <algorithm>
+#include <bit>
 #include <cmath>
+#include <cstddef>
 #include <cstdint>
 #include <cstring>
+#include <filesystem>
+#include <fstream>
+#include <iterator>
+#include <limits>
 #include <map>
+#include <memory>
+#include <random>
 #include <stdexcept>
 #include <string>
+#include <system_error>
 #include <tuple>
+#include <utility>
 #include <vector>
 
 #include <webfront/testing/bdd/Core.hpp>
 
 #include "Support.hpp"
+#include "TinyModel.hpp"
 
+import lm.engine;
 import lm.image;
 import lm.json;
 import lm.kernels;
 import lm.model;
+import lm.tokenizer;
 import lm.util;
 import lm.vision;
 
@@ -117,6 +132,101 @@ const Scenario visionConfiguration{"Only a vision encoder built as that of Mistr
         };
         expect(refused(parameters("false")), "another activation");
         expect(refused(Json::parse(R"({"dim":3072})")), "no vision encoder");
+    });
+}};
+
+/// A picture of noise: 12 x 8 pixels are 3 x 2 tokens of the tiny model.
+std::shared_ptr<const lm::image::Picture> noise(std::uint32_t seed) {
+    auto picture = std::make_shared<lm::image::Picture>(lm::image::Picture{12, 8, std::vector<std::uint8_t>(12 * 8 * 3)});
+    std::mt19937 random(seed);
+    for (auto& value : picture->rgb) value = static_cast<std::uint8_t>(random());
+    return picture;
+}
+
+std::vector<lm::ChatMessage> showing(const std::shared_ptr<const lm::image::Picture>& picture) {
+    return {{"system", "You are the assistant of a small library. Answer briefly."}, {"user", "What is this?", {}, {}, {{"What is this?", {}}, {{}, picture}}}};
+}
+
+struct Reading {
+    lm::engine::Stats         stats;
+    std::vector<std::int32_t> ids;
+};
+
+Reading look(lm::engine::Engine& engine, const std::vector<lm::ChatMessage>& messages, lm::engine::SamplingOptions options = {.temperature = 0}) {
+    Reading r;
+    options.maxTokens = 12;
+    r.stats           = engine.generate(messages, options, [&](const lm::engine::TokenEvent& event) {
+        r.ids.push_back(event.id);
+        return true;
+    });
+    return r;
+}
+
+tiny::Shape seeing() {
+    tiny::Shape shape;
+    shape.vision     = true;
+    shape.vocabulary = tiny::visionVocabulary;
+    return shape;
+}
+
+const Scenario visionEngine{"An image changes what the engine answers, and is not taken for another", [] {
+    given("a tiny model with a vision tower, and two pictures of the same size", [] {});
+    then("each is answered for itself, whatever was read before, one token at a time or in chunks", [] {
+        const tiny::Checkpoint checkpoint(seeing(), 2);   // a seed under which the random model writes
+        const auto             engine = lm::engine::load(checkpoint.info());
+        expect(engine->acceptsImages(), "the engine says it sees");
+        const auto first = noise(1), second = noise(2);
+
+        engine->setPromptChunk(1);
+        const auto one = look(*engine, showing(first));
+        engine->reset();
+        const auto two = look(*engine, showing(second));
+        expect(one.ids.size() >= 8 && one.ids != two.ids, "the pictures are answered differently");
+
+        engine->reset();
+        engine->setPromptChunk(7);
+        const auto chunked = look(*engine, showing(first));
+        expect(chunked.ids == one.ids, "a prompt with an image read in chunks gives the generation of the prompt read token by token");
+
+        const auto after = look(*engine, showing(second));   // the state holds the conversation about the first picture
+        expect(after.ids == two.ids, "the other picture is not taken for the first one");
+        const auto again = look(*engine, showing(second));
+        expect(again.ids == two.ids && again.stats.reusedTokens > after.stats.reusedTokens, "the same picture shown again is not read again");
+
+        lm::engine::LoadOptions drafting;
+        drafting.drafter    = true;
+        const auto withMtp  = lm::engine::load(checkpoint.info(), drafting);
+        const auto proposed = look(*withMtp, showing(first));
+        expect(proposed.ids == one.ids, "the drafter reads the image tokens as the trunk does");
+
+        for (std::uint32_t seed = 10; seed < 20; ++seed) (void)look(*engine, showing(noise(seed)));
+        expect(look(*engine, showing(first)).ids == one.ids, "a picture that left the gallery is encoded again");
+    });
+}};
+
+const Scenario visionRefusals{"Images are refused or abandoned without harm", [] {
+    given("a tiny model that sees and one that does not", [] {});
+    then("a cancelled reading of an image stops, and a blind model says so", [] {
+        const tiny::Checkpoint checkpoint(seeing(), 2);   // a seed under which the random model writes
+        const auto             engine = lm::engine::load(checkpoint.info());
+        const auto             whole  = look(*engine, showing(noise(1)));
+        engine->reset();
+        lm::engine::SamplingOptions cancelled{.temperature = 0};
+        cancelled.cancelled  = [] { return true; };
+        const auto abandoned = look(*engine, showing(noise(1)), cancelled);
+        expect(abandoned.stats.stopReason == "cancelled" && abandoned.ids.empty(), "it stops while the image is encoded");
+        expect(look(*engine, showing(noise(1))).ids == whole.ids, "and the next request is answered as usual");
+
+        const tiny::Checkpoint blind;
+        const auto             without = lm::engine::load(blind.info());
+        bool                   refused = false;
+        try {
+            (void)look(*without, showing(noise(1)));
+        }
+        catch (const std::runtime_error&) {
+            refused = true;
+        }
+        expect(!without->acceptsImages() && refused, "a model without a vision tower refuses the image");
     });
 }};
 

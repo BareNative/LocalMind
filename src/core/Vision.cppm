@@ -4,17 +4,20 @@
 //
 // LocalMind — core
 // Role: The vision tower of Mistral 5: the Pixtral encoder, the patch merger and the language adapter, on the CPU. From the pixels
-//       of an image to one vector of the trunk's width for each of its [IMG] tokens.
+//       of an image to one vector of the trunk's width for each of its [IMG] tokens; and the gallery of the images an engine was shown.
 // Thread: one encode at a time, parallel inside | Alloc: heap (the activations of one image); the weights stay where they are mapped
 // LLM: This is the reference path (FP32 arithmetic, BF16 weights); it follows vLLM's pixtral.py and is compared with it
 //      (tests/data/vision, tools/gen_vision_reference.py). A rotation pairs adjacent values, as the Mistral weights expect
 
 module;
 #include <algorithm>
+#include <bit>
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
 #include <functional>
+#include <limits>
+#include <memory>
 #include <numbers>
 #include <stdexcept>
 #include <string>
@@ -62,9 +65,84 @@ private:
     std::vector<Layer>   layers;
 };
 
+/// The images an engine was shown, and the ids that stand for their [IMG] tokens in its state. An id names one place of one image:
+/// what a conversation shares with another is compared token by token, so two images never pass for one another, and an image
+/// shown again is recognised and not encoded again. Ids are never used twice.
+class Gallery {
+public:
+    /// `firstId`: beyond the vocabulary of the model.
+    Gallery(Tower tower, image::Tiling tiling, std::int32_t firstId) : tower(std::move(tower)), tiling(tiling), next(firstId) {}
+
+    /// Writes in the place of each `imageToken` of `prompt` the id of what it shows, `pictures` in order; encodes those not seen.
+    /// False when `keepGoing` said no: the prompt is then not to be read.
+    bool place(std::vector<std::int32_t>& prompt, std::int32_t imageToken, const std::vector<std::shared_ptr<const image::Picture>>& pictures,
+               const std::function<bool()>& keepGoing = {});
+    /// The embedding of an id of the last prompt placed, textDim BF16 values; null for an id it does not hold.
+    const std::uint16_t* row(std::int32_t id) const;
+
+private:
+    /// How many images stay encoded beyond those of the prompt at hand: a few turns of a few conversations.
+    static constexpr std::size_t kept = 8;
+    struct Entry {
+        std::vector<float>         pixels;   // what the tower read: two pictures that give it the same are one
+        std::uint32_t              width = 0;
+        std::vector<std::uint16_t> embeddings;
+        std::int32_t               first = 0, count = 0;
+        std::uint64_t              lastUse = 0;
+    };
+    Tower              tower;
+    image::Tiling      tiling;
+    std::int32_t       next;
+    std::uint64_t      clock = 0;
+    std::vector<Entry> entries;
+};
+
 }   // namespace lm::vision
 
 namespace lm::vision {
+
+bool Gallery::place(std::vector<std::int32_t>& prompt, std::int32_t imageToken, const std::vector<std::shared_ptr<const image::Picture>>& pictures,
+                    const std::function<bool()>& keepGoing) {
+    const std::uint64_t now   = ++clock;
+    std::size_t         token = 0;
+    for (const auto& picture : pictures) {
+        image::Pixels pixels = image::prepare(*picture, tiling);
+        Entry*        found  = nullptr;
+        for (auto& entry : entries)
+            if (entry.width == pixels.width && entry.pixels == pixels.values) found = &entry;
+        if (found == nullptr) {
+            const auto embeddings = tower.encode(pixels, keepGoing);
+            if (embeddings.empty()) return false;
+            const auto count = embeddings.size() / tower.config().textDim;
+            if (count > static_cast<std::size_t>(std::numeric_limits<std::int32_t>::max() - next)) throw std::runtime_error("too many images since the model was loaded: load it again");
+            Entry entry{std::move(pixels.values), pixels.width, {}, next, static_cast<std::int32_t>(count), now};
+            entry.embeddings.reserve(embeddings.size());
+            for (const float value : embeddings) entry.embeddings.push_back(static_cast<std::uint16_t>(std::bit_cast<std::uint32_t>(value) >> 16));   // already BF16
+            next += entry.count;
+            entries.push_back(std::move(entry));
+            found = &entries.back();
+        }
+        found->lastUse = now;
+        for (std::int32_t i = 0; i < found->count; ++i) {
+            while (token < prompt.size() && prompt[token] != imageToken) ++token;
+            if (token == prompt.size()) throw std::runtime_error("fewer image tokens in the prompt than its images have");
+            prompt[token++] = found->first + i;
+        }
+    }
+    // The least recently shown leave; never one of this prompt.
+    while (entries.size() > kept) {
+        const auto oldest = std::min_element(entries.begin(), entries.end(), [](const Entry& a, const Entry& b) { return a.lastUse < b.lastUse; });
+        if (oldest->lastUse == now) break;
+        entries.erase(oldest);
+    }
+    return true;
+}
+
+const std::uint16_t* Gallery::row(std::int32_t id) const {
+    for (const auto& entry : entries)
+        if (id >= entry.first && id - entry.first < entry.count) return entry.embeddings.data() + std::size_t(id - entry.first) * tower.config().textDim;
+    return nullptr;
+}
 
 Config configOf(const Json& parameters) {
     const Json& v = parameters["vision_encoder"];
