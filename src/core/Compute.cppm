@@ -6,7 +6,7 @@
 // Role: GPU compute device: weight matrices kept in VRAM, the products the engine runs on them, the two operations of the vision encoder, and the programs that chain those products with
 // the steps between them without coming back to the host, Vulkan for every vendor.
 // Thread: single (the engine serialises its calls) | Alloc: heap-init (arenas at load)
-// LLM: Implemented by ComputeVulkan.cpp; every product and every step of a program must match the CPU kernels of Kernels.cppm (tests/KernelTests.cpp, tests/GpuStepTests.cpp)
+// LLM: Implemented by ComputeVulkan.cpp; every product and every step of a program must match the CPU kernels of Kernels.cppm (the products of GGUF blocks: up to the order of the sums) (tests/KernelTests.cpp, tests/GpuStepTests.cpp)
 
 module;
 #include <array>
@@ -178,6 +178,9 @@ private:
     bool              stopping = false;
 };
 
+/// The block formats of a GGUF file that the device multiplies by (lm::kernels::QuantFormat, which this module does not import).
+enum class BlockFormat { q8_0, q6_k, q4_k };
+
 class Device {
 public:
     virtual ~Device() = default;
@@ -188,6 +191,9 @@ public:
     /// The same for a matrix held as FP8 (lm::kernels::packFp8): rows x columns codes and rows x columns / 32 scale
     /// exponents. `columns` must be a multiple of 32. Its products give the bits of those of the same weights in BF16.
     virtual MatrixId addMatrixFp8(const std::uint8_t* codes, const std::uint8_t* exponents, std::size_t rows, std::size_t columns) = 0;
+    /// The same for a matrix of GGUF blocks, as the file holds them (rows one after the other, `columns` a whole number of blocks). Its
+    /// products are those of lm::kernels::matvecQuant up to the order of the sums.
+    virtual MatrixId addMatrixBlocks(BlockFormat format, const std::uint8_t* blocks, std::size_t rows, std::size_t columns) = 0;
     /// Runs the products in one submission and waits for their results.
     virtual void run(std::span<const Operation> operations) = 0;
 

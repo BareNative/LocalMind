@@ -215,6 +215,12 @@ plusieurs parties : le modèle est listé avec la raison (`supportNote`) et ne s
 moteur donne, sur les poids déquantifiés, les logits du moteur BF16 à l'ordre des sommes près
 (`tests/GgufEngineTests.cpp`, avec `tests/TinyDense.hpp` qui écrit le même petit modèle dans les deux formes).
 
+Avec un GPU, les matrices restent en blocs dans la mémoire de la carte (`Device::addMatrixBlocks`, un shader par format :
+`matvec_q8_0.comp`, `matvec_q6_k.comp`, `matvec_q4_k.comp`) : un fichier Q4_K_M y tient en un peu plus du quart de ce que
+prendraient les mêmes poids en BF16. Chaque invocation calcule une rangée et lit les octets de ses blocs par leur mot (un bloc
+Q8_0 fait 34 octets : il ne commence pas toujours sur un mot) ; les sommes sont dans un autre ordre que ceux du processeur,
+donc les produits sont proches, non identiques (`tests/GgufEngineTests.cpp`, le même texte glouton).
+
 Avec un GPU, la tête de sortie puis autant de couches entières que le budget de VRAM en contient y sont copiées : leurs
 produits matriciels y sont calculés, le reste (normes, RoPE, attention et son cache) reste sur le CPU. Les produits du
 périphérique n'additionnent pas dans le même ordre que les noyaux du CPU : les logits sont proches, pas identiques au bit

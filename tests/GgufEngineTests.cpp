@@ -33,6 +33,7 @@
 #include "TinyDense.hpp"
 
 import lm.engine;
+import lm.hw;
 import lm.json;
 import lm.model;
 import lm.util;
@@ -173,5 +174,53 @@ const Scenario ggufRefusals{"A GGUF file the engine would compute wrongly is not
         shape.cut = 100;
         const tiny::DenseCheckpoint cut(shape);
         expect(!cut.gguf().complete && cut.gguf().tensors.empty() && refused(cut.gguf()), "a file that stops early is not complete");
+    });
+}};
+
+const Scenario ggufOnDevice{"A GGUF model on the device computes what the CPU computes with the same blocks", [] {
+    const bool softwareGpu = std::getenv("LOCALMIND_TEST_SOFTWARE_GPU") != nullptr;
+    bool       any         = false;
+    for (const auto& gpu : lm::hw::enumerateVulkan()) any = any || gpu.kind != lm::hw::GpuKind::software || softwareGpu;
+    if (!any) skip("no Vulkan device (LOCALMIND_TEST_SOFTWARE_GPU=1 runs it on a software one)");
+    given("a GGUF file of Q4_K, Q6_K and Q8_0 matrices, all of its layers on the device, then all but one", [] {});
+    then("the logits are close to those of the CPU and the greedy text is the same", [] {
+        const bool softwareGpu = std::getenv("LOCALMIND_TEST_SOFTWARE_GPU") != nullptr;
+        for (const bool tied : {false, true}) {
+            tiny::DenseShape shape;
+            shape.tied = tied;
+            const tiny::DenseCheckpoint checkpoint(shape);
+            const auto                  info     = checkpoint.gguf();
+            const auto                  cpu      = lm::engine::load(info);
+            const auto                  expected = logitsOf(*cpu);
+            const auto                  text     = greedy(*cpu);
+            std::size_t                 devices  = 0;
+            for (const auto& gpu : lm::hw::enumerateVulkan()) {
+                if (gpu.kind == lm::hw::GpuKind::software && !softwareGpu) continue;
+                lm::engine::LoadOptions onGpu;
+                onGpu.gpu              = gpu.vulkanIndex;
+                const auto all         = lm::engine::load(info, onGpu);
+                const auto description = all->description();
+                expect(description["layersOnDevice"].asInt() == 3, "every layer is on the device");
+                // The device holds the blocks as they are in the file: far fewer bytes than the same weights in BF16.
+                expect(description["matrixBytes"].asNumber() < 0.75 * static_cast<double>(lm::engine::load(checkpoint.bf16(), onGpu)->description()["matrixBytes"].asNumber()), "the device holds the blocks");
+                onGpu.vramBudgetBytes = static_cast<std::uint64_t>(description["matrixBytes"].asNumber()) - 1;
+                const auto some       = lm::engine::load(info, onGpu);
+                expect(some->description()["layersOnDevice"].asInt() == 2, "one layer stays on the CPU when the budget lacks a byte");
+                float largest = 0, worst = 0;
+                for (auto* engine : {all.get(), some.get()}) {
+                    const auto logits = logitsOf(*engine);
+                    for (std::size_t t = 0; t < expected.size(); ++t)
+                        for (std::size_t i = 0; i < expected[t].size(); ++i) {
+                            largest = std::max(largest, std::fabs(expected[t][i]));
+                            worst   = std::max(worst, std::fabs(logits[t][i] - expected[t][i]));
+                        }
+                }
+                std::printf("GGUF logits on %s differ from the CPU by %.2e, the largest logit being %.2e\n", gpu.name.c_str(), worst, largest);
+                expect(largest > 0.1F && worst / largest < 1e-3F, "the logits are those of the CPU");
+                expect(greedy(*all) == text && greedy(*some) == text, "the same greedy text");
+                ++devices;
+            }
+            expect(devices > 0, "a device was compared");
+        }
     });
 }};

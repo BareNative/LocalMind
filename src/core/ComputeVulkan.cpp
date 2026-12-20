@@ -49,6 +49,15 @@ namespace {
     const std::uint32_t matvecFp8Code[] = {
 #include "matvec_fp8.spv.inc"
     };
+    const std::uint32_t matvecQ8Code[] = {
+#include "matvec_q8_0.spv.inc"
+    };
+    const std::uint32_t matvecQ6Code[] = {
+#include "matvec_q6_k.spv.inc"
+    };
+    const std::uint32_t matvecQ4Code[] = {
+#include "matvec_q4_k.spv.inc"
+    };
     const std::uint32_t matvecMxfp4Code[] = {
 #include "matvec_mxfp4.spv.inc"
     };
@@ -272,6 +281,17 @@ namespace {
             };
             variant(shader, pipeline);
             variant(fp8Shader, fp8Pipeline);
+            // The products with the blocks of a GGUF file: one pipeline per format, in the order of BlockFormat.
+            const std::uint32_t* const blockCode[3]  = {matvecQ8Code, matvecQ6Code, matvecQ4Code};
+            const std::size_t          blockBytes[3] = {sizeof matvecQ8Code, sizeof matvecQ6Code, sizeof matvecQ4Code};
+            for (std::size_t f = 0; f < 3; ++f) {
+                moduleInfo.codeSize = blockBytes[f];
+                moduleInfo.pCode    = blockCode[f];
+                check(vkCreateShaderModule(device, &moduleInfo, nullptr, &blockShader[f]), "vkCreateShaderModule");
+                pipelineInfo.stage.module = blockShader[f];
+                check(vkCreateComputePipelines(device, VK_NULL_HANDLE, 1, &pipelineInfo, nullptr, &blockPipeline[f]), "vkCreateComputePipelines");
+                variant(blockShader[f], blockPipeline[f]);
+            }
 
             // The steps of a program share the layout of the products: constants, then the working memory twice.
             const auto stepPipeline = [&](const std::uint32_t* code, std::size_t bytes, StepShader& out) {
@@ -395,6 +415,10 @@ namespace {
             if (shader != VK_NULL_HANDLE) vkDestroyShaderModule(device, shader, nullptr);
             if (fp8Pipeline != VK_NULL_HANDLE) vkDestroyPipeline(device, fp8Pipeline, nullptr);
             if (fp8Shader != VK_NULL_HANDLE) vkDestroyShaderModule(device, fp8Shader, nullptr);
+            for (std::size_t f = 0; f < 3; ++f) {
+                if (blockPipeline[f] != VK_NULL_HANDLE) vkDestroyPipeline(device, blockPipeline[f], nullptr);
+                if (blockShader[f] != VK_NULL_HANDLE) vkDestroyShaderModule(device, blockShader[f], nullptr);
+            }
             if (pipelineLayout != VK_NULL_HANDLE) vkDestroyPipelineLayout(device, pipelineLayout, nullptr);
             if (setLayout != VK_NULL_HANDLE) vkDestroyDescriptorSetLayout(device, setLayout, nullptr);
             if (fence != VK_NULL_HANDLE) vkDestroyFence(device, fence, nullptr);
@@ -405,12 +429,18 @@ namespace {
         MatrixId addMatrix(const std::uint16_t* weights, std::size_t rows, std::size_t columns) override {
             if (columns % 8 != 0) throw std::runtime_error("matrix width must be a multiple of 8");
             const std::size_t bytes = rows * columns * 2;
-            return place({{reinterpret_cast<const std::uint8_t*>(weights), bytes}}, rows, columns, false);
+            return place({{reinterpret_cast<const std::uint8_t*>(weights), bytes}}, rows, columns, std::uint8_t{0});
         }
 
         MatrixId addMatrixFp8(const std::uint8_t* codes, const std::uint8_t* exponents, std::size_t rows, std::size_t columns) override {
             if (columns % 32 != 0) throw std::runtime_error("the width of an FP8 matrix must be a multiple of 32");
-            return place({{codes, rows * columns}, {exponents, rows * (columns / 32)}}, rows, columns, true);
+            return place({{codes, rows * columns}, {exponents, rows * (columns / 32)}}, rows, columns, std::uint8_t{1});
+        }
+
+        MatrixId addMatrixBlocks(BlockFormat format, const std::uint8_t* blocks, std::size_t rows, std::size_t columns) override {
+            const std::size_t weights = format == BlockFormat::q8_0 ? 32 : 256, bytes = format == BlockFormat::q8_0 ? 34 : format == BlockFormat::q6_k ? 210 : 144;
+            if (rows == 0 || columns == 0 || columns % weights != 0) throw std::runtime_error("the width of a matrix of blocks must be a whole number of blocks");
+            return place({{blocks, rows * (columns / weights) * bytes}}, rows, columns, static_cast<std::uint8_t>(2 + static_cast<int>(format)));
         }
 
         void run(std::span<const Operation> operations) override {
@@ -442,7 +472,7 @@ namespace {
             VkPipeline    running = VK_NULL_HANDLE;
             for (std::size_t i = 0; i < operations.size(); ++i) {
                 const Matrix&    m      = matrices[operations[i].matrix.value];
-                const VkPipeline wanted = m.fp8 ? fp8Pipeline : pipeline;
+                const VkPipeline wanted = pipelineOf(m);
                 if (wanted != running) {
                     vkCmdBindPipeline(command, VK_PIPELINE_BIND_POINT_COMPUTE, wanted);
                     running = wanted;
@@ -524,7 +554,7 @@ namespace {
         }
 
         MatrixId addData(const void* data, std::size_t bytes) override {
-            return place({{static_cast<const std::uint8_t*>(data), bytes}}, 1, bytes, false);
+            return place({{static_cast<const std::uint8_t*>(data), bytes}}, 1, bytes, std::uint8_t{0});
         }
 
         void reserveWorkingMemory(std::size_t floats) override {
@@ -838,8 +868,9 @@ namespace {
         };
         struct Matrix {
             std::uint32_t arena, wordOffset, rows, columns;
-            bool          fp8;
+            std::uint8_t  kind;   // 0: BF16, 1: FP8, 2 + BlockFormat: blocks of a GGUF file
         };
+        VkPipeline pipelineOf(const Matrix& m) const { return m.kind == 0 ? pipeline : m.kind == 1 ? fp8Pipeline : blockPipeline[m.kind - 2]; }
         struct StepShader {
             VkShaderModule module   = VK_NULL_HANDLE;
             VkPipeline     pipeline = VK_NULL_HANDLE;
@@ -1074,7 +1105,7 @@ namespace {
                 const Matrix& m = matrices.at(step.matrix.value);
                 apart(in(at[1], m.rows), {in(at[0], m.columns)});
                 order(recording, {in(at[0], m.columns)}, {in(at[1], m.rows)});
-                dispatch(recording, m.fp8 ? fp8Pipeline : pipeline, m.arena, {m.rows, m.columns, m.wordOffset, at[0], at[1]}, m.rows);
+                dispatch(recording, pipelineOf(m), m.arena, {m.rows, m.columns, m.wordOffset, at[0], at[1]}, m.rows);
                 return;
             }
             case Kind::roundBf16:
@@ -1340,7 +1371,7 @@ namespace {
         }
 
         /// Copies the parts of a matrix, one after the other, to the end of the last arena.
-        MatrixId place(std::initializer_list<Part> parts, std::size_t rows, std::size_t columns, bool fp8) {
+        MatrixId place(std::initializer_list<Part> parts, std::size_t rows, std::size_t columns, std::uint8_t kind) {
             VkDeviceSize bytes = 0;
             for (const auto& part : parts) bytes += part.bytes;
             // The shaders read 32-bit words: a matrix that fills its own arena must not end in the middle of one.
@@ -1389,7 +1420,7 @@ namespace {
                 }
             arena.used += (bytes + 15) / 16 * 16;
             total += bytes;
-            matrices.push_back({static_cast<std::uint32_t>(arenas.size() - 1), static_cast<std::uint32_t>(offset / 4), static_cast<std::uint32_t>(rows), static_cast<std::uint32_t>(columns), fp8});
+            matrices.push_back({static_cast<std::uint32_t>(arenas.size() - 1), static_cast<std::uint32_t>(offset / 4), static_cast<std::uint32_t>(rows), static_cast<std::uint32_t>(columns), kind});
             return {static_cast<std::uint32_t>(matrices.size() - 1)};
         }
 
@@ -1458,6 +1489,8 @@ namespace {
         VkPipeline                       pipeline       = VK_NULL_HANDLE;
         VkShaderModule                   fp8Shader      = VK_NULL_HANDLE;
         VkPipeline                       fp8Pipeline    = VK_NULL_HANDLE;
+        VkShaderModule                   blockShader[3]   = {VK_NULL_HANDLE, VK_NULL_HANDLE, VK_NULL_HANDLE};
+        VkPipeline                       blockPipeline[3] = {VK_NULL_HANDLE, VK_NULL_HANDLE, VK_NULL_HANDLE};
         VkDescriptorPool                 descriptorPool = VK_NULL_HANDLE;
         VkCommandBuffer                  expertCommand = VK_NULL_HANDLE;
         VkFence                          expertFence   = VK_NULL_HANDLE;
