@@ -6,6 +6,8 @@
 src/core/            le cœur, en modules C++23 (aucun en-tête propre ; les en-têtes tiers restent dans les fragments globaux)
   Json.cppm            lm.json       valeur, analyseur et écriture JSON
   Util.cppm            lm.util       fichiers, processus, chemins
+  Image.cppm           lm.image      images PNG et JPEG décodées comme PIL (ADR 0022)
+    ImagePng.cpp, ImageJpeg.cpp        les décodeurs, sans dépendance
   Hardware.cppm        lm.hw         inventaire, télémétrie, sondes de débit
     HardwareProbe.cpp                  procfs/sysfs (Linux), API système (Windows, macOS)
     HardwareBench.cpp                  débits mémoire et SSD
@@ -36,6 +38,7 @@ ui/                  interface (HTML, CSS, JavaScript sans dépendance), embarqu
   panels.js              panneaux de suivi d'une requête (raisonnement, moteur, outils), détachables dans leur fenêtre
 tests/               tests unitaires
 tools/gen_unicode.py génère la table des catégories Unicode du tokenizer
+tools/gen_image_reference.py les images de référence de tests/data/image et les empreintes de leurs pixels
 ```
 
 WebFront est une bibliothèque d'en-têtes qui ne doit pas être analysée comme module par GCC 16 : `Main.cpp` ne voit que

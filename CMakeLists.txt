@@ -40,6 +40,7 @@ target_sources(localmind_core
         src/core/ExpertStore.cppm
         src/core/Hardware.cppm
         src/core/Hub.cppm
+        src/core/Image.cppm
         src/core/Model.cppm
         src/core/Profile.cppm
         src/core/Planner.cppm
@@ -56,6 +57,8 @@ target_sources(localmind_core
         src/core/HardwareBench.cpp
         src/core/Gpu.cpp
         src/core/HubClient.cpp
+        src/core/ImagePng.cpp
+        src/core/ImageJpeg.cpp
         src/core/ModelFiles.cpp
         src/core/PlannerImpl.cpp
         src/core/EngineNemoChonk.cpp
@@ -124,6 +127,7 @@ if(LOCALMIND_BUILD_TESTS)
         tests/Main.cpp
         tests/CoreTests.cpp
         tests/TokenizerTests.cpp
+        tests/ImageTests.cpp
         tests/KernelTests.cpp
         tests/OpenAiTests.cpp
         tests/TraceTests.cpp
