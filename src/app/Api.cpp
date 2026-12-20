@@ -37,6 +37,7 @@ import lm.model;
 import lm.openai;
 import lm.plan;
 import lm.profile;
+import lm.records;
 import lm.settings;
 import lm.tokenizer;
 import lm.tools;
@@ -676,6 +677,14 @@ namespace {
         const auto stop   = [&] { return s.stopBenchmark.load() || s.shuttingDown.load() || (cancelled && cancelled()); };
         Json       result = bench::measure(configurations, level, load, {tell, stop});
         result.set("repository", repository).set("expectedSeconds", expected).set("reference", reference);
+        // Kept when something was measured; the scripted model is not this machine's business.
+        const auto& measured = result["configurations"].items();
+        if (!mock && std::ranges::any_of(measured, [](const Json& c) { return !c.contains("error"); })) {
+            const auto date = records::timestamp();
+            const auto kept = records::append(records::pathOf(util::dataDirectory(), repository),
+                                              Json::object().set("date", date).set("context", records::context(s.inventory, info, version(), bench::promptSet)).set("result", result));
+            result.set("date", date).set("saved", kept);
+        }
 
         restore.now();
         if (!restoreError.empty()) result.set("restoreError", restoreError);
@@ -765,6 +774,14 @@ namespace {
                 for (const auto& assignment : assignments) values.parse(assignment);
             }
             return runBenchmark(s, arguments["repository"].asString(), arguments["level"].asString("quick"), configurations, arguments["reference"].asBool(true), {}, {});
+        }
+        if (method == "benchmarkResults") {
+            const auto       repository = arguments["repository"].asString();
+            model::ModelInfo info;
+            // A model that is gone keeps its results, all of them out of date.
+            if (!s.hub->findLocal(repository, info)) info.repository = repository;
+            const auto now = records::context(s.inventory, info, version(), bench::promptSet);
+            return Json::object().set("repository", repository).set("records", records::withStaleness(records::load(records::pathOf(util::dataDirectory(), repository)), now));
         }
         if (method == "cancelBenchmark") {
             s.stopBenchmark = true;

@@ -90,6 +90,7 @@ void usage() {
               "  --benchmark <owner/name>       measure a local model and print the figures as JSON (Ctrl+C: stop)\n"
               "      [--level quick|thorough] [the settings below]\n"
               "      [--no-reference]           do not measure the CPU reference the outputs are compared with\n"
+              "  --benchmark-results <owner/name>   print the results kept for a model, and why any is out of date\n"
               "\n"
               "  --probe                        print the hardware inventory as JSON and exit\n"
               "  --bench                        run the throughput probes (memory, PCIe, SSD), print them and exit\n"
@@ -149,6 +150,10 @@ int main(int argc, char** argv) {
         else if (a == "--settings") oneShot = "settings";
         else if (a == "--benchmark") measuring.repository = next();
         else if (a == "--level") measuring.level = next();
+        else if (a == "--benchmark-results") {
+            oneShot          = "benchmarkResults";
+            oneShotArguments = "{\"repository\":\"" + next() + "\"}";
+        }
         else if (a == "--no-reference") measuring.reference = false;
         else if (a == "--cpu") run.settings.push_back("device=cpu");
         else if (a == "--gpu") {

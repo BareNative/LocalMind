@@ -182,6 +182,10 @@ génération (médiane, plus petite et plus grande des courses), mémoire, taux 
 et l'endroit où les sorties s'écartent de celles de la référence ([ADR 0029](adr/0029-mesurer-les-configurations.md)).
 Ctrl+C l'arrête. Sur la machine de développement, un benchmark rapide de Mistral 5 Nano prend environ cinq minutes.
 
+Les résultats sont gardés dans le dossier de données de LocalMind avec ce sur quoi ils ont été mesurés : machine, pilotes des
+GPU, révision du modèle, version de LocalMind. `--benchmark-results <owner/name>` les écrit et dit de chacun pourquoi il ne
+vaut plus quand l'un d'eux a changé. Rien ne quitte la machine.
+
 ### Outils
 
 L'interface peut proposer au modèle quelques fonctions intégrées, en lecture seule : la date et l'heure et, avec

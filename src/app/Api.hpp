@@ -81,6 +81,8 @@ void onGeneration(std::function<void(const std::string& json)> sink);
 ///                                              the telemetry ({benchmark: {repository, fraction, stage, expectedSeconds}}). The
 ///                                              loaded model is put away meanwhile and requests are refused
 ///   cancelBenchmark
+///   benchmarkResults {repository}              the kept results of a model, the oldest first, each with `stale`: why it no longer
+///                                              applies ("machine", "driver", "model", "version", "prompts"); empty: it does
 ///   clearHistory
 ///   stop                                       interrupts the generation in progress
 ///   builtinTools                               {enabled, directory, definitions}: the functions LocalMind can run; none
