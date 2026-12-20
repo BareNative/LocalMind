@@ -1,4 +1,4 @@
-# 0031. Garder par modèle les réglages choisis à la main, et les appliquer à chaud quand c'est possible
+# 0033. Garder par modèle les réglages choisis à la main, et les appliquer à chaud quand c'est possible
 
 - **Statut** : proposée
 - **Date** : 2026-12-20
@@ -6,7 +6,7 @@
 
 ## Contexte
 
-Les réglages sont déclarés (ADR 0028), mesurés (ADR 0029) et choisis automatiquement (ADR 0030). L'utilisateur doit pouvoir
+Les réglages sont déclarés (ADR 0028), mesurés (ADR 0029) et choisis automatiquement (ADR 0032). L'utilisateur doit pouvoir
 les lire, en fixer un, et revenir à l'automatique en un geste. Ce qui convient à un modèle ne convient pas à un autre : la mémoire
 accordée au GPU d'un modèle de 7 Md de paramètres ne dit rien de celle d'un modèle de 95 Md.
 

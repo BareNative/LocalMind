@@ -54,4 +54,4 @@ qui suit les choix existants n'en demande pas.
 | [0029](0029-mesurer-les-configurations.md) | Mesurer les configurations en génération gloutonne, depuis le même état des caches | proposée |
 | [0032](0032-choisir-un-reglage-a-la-fois.md) | Choisir les réglages un à la fois, et seulement quand l'écart dépasse la dispersion | proposée |
 | [0030](0030-choisir-un-reglage-a-la-fois.md) | Choisir les réglages un à la fois, et seulement quand l'écart dépasse la dispersion | proposée |
-| [0031](0031-reglages-choisis-a-la-main.md) | Garder par modèle les réglages choisis à la main, et les appliquer à chaud quand c'est possible | proposée |
+| [0033](0033-reglages-choisis-a-la-main.md) | Garder par modèle les réglages choisis à la main, et les appliquer à chaud quand c'est possible | proposée |
