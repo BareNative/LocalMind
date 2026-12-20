@@ -1,0 +1,73 @@
+// SPDX-License-Identifier: Apache-2.0 OR CECILL-B
+// Author: Ambroise Leclerc
+// Created: 2026-12-19
+//
+// LocalMind — shaders
+// Role: The router of a mixture of experts: the k experts of highest biased score, best first, their slots in the device cache and their weights. A missing one raises the flag that stops the program.
+// Thread: GPU invocations (one workgroup of 64) | Alloc: none
+// LLM: The selection and weights of lm::kernels::routeExperts; scores in shared memory and each pick reduced by the whole workgroup (one
+// invocation reading the working memory in turn cost more than the experts themselves); at most 1024 experts
+
+#version 450
+layout(local_size_x = 64) in;
+layout(constant_id = 0) const uint HALTABLE = 0u;   // of a program that stops at its flag
+layout(std430, set = 0, binding = 0) readonly buffer Constants { uint w[]; };   // the router's biases, one float per expert
+layout(std430, set = 0, binding = 1) buffer Work { uint s[]; };                 // floats as their bits
+layout(push_constant) uniform Parameters {
+    uint experts;
+    uint k;
+    uint biasOffset;   // words
+    uint logitsAt;
+    uint tableAt;      // one slot per expert; 0xFFFFFFFF: not in the cache
+    uint chosenAt;     // k experts, then their k slots, then their k weights
+    uint scoreSpace;   // 1: the biases are added to the sigmoid of the logits
+    float scale;       // of the weights
+    uint halt;         // what a missing expert writes in the flag (s[0]); 0: nothing
+} p;
+
+float sigmoid(float x) { return 1.0 / (1.0 + exp(-x)); }
+
+shared float logits[1024];
+shared float scores[1024];
+shared uint candidates[64];   // the best of each invocation's share for one pick
+
+// `e` comes before `of` in the order of decreasing scores, then increasing indices.
+bool before(uint e, uint of) { return scores[e] > scores[of] || (scores[e] == scores[of] && e < of); }
+
+void main() {
+    if (HALTABLE != 0u && s[0] != 0u) return;
+    const uint me = gl_LocalInvocationID.x;
+    for (uint e = me; e < p.experts; e += 64u) {
+        const float logit = uintBitsToFloat(s[p.logitsAt + e]);
+        logits[e] = logit;
+        scores[e] = (p.scoreSpace != 0u ? sigmoid(logit) : logit) + uintBitsToFloat(w[p.biasOffset + e]);
+    }
+    barrier();
+    const uint none    = 0xFFFFFFFFu;
+    uint       lastAt  = none;
+    float      total   = 0.0;
+    bool       missing = false;
+    for (uint pick = 0u; pick < p.k; ++pick) {
+        uint best = none;
+        for (uint e = me; e < p.experts; e += 64u)
+            if ((lastAt == none || before(lastAt, e)) && (best == none || before(e, best))) best = e;
+        candidates[me] = best;
+        barrier();
+        uint bestAt = none;
+        for (uint i = 0u; i < 64u; ++i)
+            if (candidates[i] != none && (bestAt == none || before(candidates[i], bestAt))) bestAt = candidates[i];
+        barrier();   // the candidates are read before the next pick writes them
+        lastAt = bestAt;
+        if (me != 0u) continue;
+        const float weight = sigmoid(logits[bestAt]);
+        total += weight;
+        s[p.chosenAt + pick]            = bestAt;
+        s[p.chosenAt + p.k + pick]      = s[p.tableAt + bestAt];
+        s[p.chosenAt + 2u * p.k + pick] = floatBitsToUint(weight);
+        missing = missing || s[p.tableAt + bestAt] == none;
+    }
+    if (me != 0u) return;
+    for (uint pick = 0u; pick < p.k; ++pick)
+        s[p.chosenAt + 2u * p.k + pick] = floatBitsToUint(uintBitsToFloat(s[p.chosenAt + 2u * p.k + pick]) / total * p.scale);
+    if (missing && p.halt != 0u) s[0] = p.halt;
+}

@@ -1,0 +1,88 @@
+// SPDX-License-Identifier: Apache-2.0 OR CECILL-B
+// Author: Ambroise Leclerc
+// Created: 2026-12-19
+//
+// LocalMind — shaders
+// Role: The recurrence of a GDP mixer for one token: decay, delta-rule updates and read of the associative memory, one invocation per row of a head.
+// Thread: GPU invocations (64 per workgroup) | Alloc: none
+// LLM: The arithmetic of lm::kernels::gdpRecur. A value row only depends on itself, so no invocation waits for another
+
+// Each invocation owns one row (keyDim floats) of one head's memory: it decays it, applies the updates in order and
+// reads it with the query. The unit keys are computed by every invocation, which costs less than sharing them.
+#version 450
+layout(local_size_x = 64) in;
+layout(constant_id = 0) const uint HALTABLE = 0u;   // of a program that stops at its flag
+layout(std430, set = 0, binding = 0) readonly buffer Constants { uint w[]; };   // aLog then dtBias, one float per head
+layout(std430, set = 0, binding = 1) buffer Work { float s[]; };
+layout(push_constant) uniform Parameters {
+    uint heads;
+    uint keyDim;
+    uint valueDim;
+    uint updates;
+    uint parameterOffset;   // words
+    uint memoryAt;          // heads x valueDim x keyDim
+    uint queryAt;           // heads x keyDim
+    uint keyAt;             // heads x updates x keyDim
+    uint valueAt;           // heads x updates x valueDim
+    uint decayAt;           // heads
+    uint betaAt;            // heads x updates
+    uint readAt;            // heads x valueDim
+} p;
+
+float roundBf16(float value) {
+    uint bits = floatBitsToUint(value);
+    if ((bits & 0x7F800000u) == 0x7F800000u) return value;
+    bits += 0x7FFFu + ((bits >> 16) & 1u);
+    return uintBitsToFloat(bits & 0xFFFF0000u);
+}
+
+// log(1 + x) without losing a small x in the addition.
+float logOnePlus(float x) {
+    precise const float u = 1.0 + x;
+    precise const float d = u - 1.0;
+    if (d == 0.0) return x;
+    return log(u) * (x / d);
+}
+
+float inverseNorm(uint at) {
+    float sum = 0.0;
+    for (uint i = 0u; i < p.keyDim; ++i) sum += s[at + i] * s[at + i];
+    return inversesqrt(sum + 1e-6);
+}
+
+// The widest key a row can have: the row lives in private memory while it is updated.
+const uint maxKey = 256u;
+float row[maxKey];
+
+void main() {
+    if (HALTABLE != 0u && floatBitsToUint(s[0]) != 0u) return;
+    const uint index = gl_GlobalInvocationID.x;
+    if (index >= p.heads * p.valueDim) return;
+    const uint head = index / p.valueDim, v = index % p.valueDim;
+    const uint rowAt = p.memoryAt + index * p.keyDim;
+
+    const float t     = s[p.decayAt + head] + uintBitsToFloat(w[p.parameterOffset + p.heads + head]);
+    const float plus  = t <= 20.0 ? logOnePlus(exp(t)) : t;
+    const float decay = exp(-exp(uintBitsToFloat(w[p.parameterOffset + head])) * plus);
+    for (uint k = 0u; k < p.keyDim; ++k) row[k] = s[rowAt + k] * decay;
+
+    for (uint j = 0u; j < p.updates; ++j) {
+        const uint  keyAt = p.keyAt + (head * p.updates + j) * p.keyDim;
+        const float inverse = inverseNorm(keyAt);
+        const float value = s[p.valueAt + (head * p.updates + j) * p.valueDim + v];
+        const float beta  = 1.0 / (1.0 + exp(-s[p.betaAt + head * p.updates + j]));
+        float read = 0.0;
+        for (uint k = 0u; k < p.keyDim; ++k) read += row[k] * (s[keyAt + k] * inverse);
+        const float residue = beta * (value - read);
+        for (uint k = 0u; k < p.keyDim; ++k) row[k] += residue * (s[keyAt + k] * inverse);
+    }
+
+    const uint  queryAt = p.queryAt + head * p.keyDim;
+    const float inverse = inverseNorm(queryAt);
+    float read = 0.0;
+    for (uint k = 0u; k < p.keyDim; ++k) {
+        s[rowAt + k] = row[k];
+        read += row[k] * (s[queryAt + k] * inverse);
+    }
+    s[p.readAt + index] = roundBf16(read * inversesqrt(float(p.keyDim)));
+}

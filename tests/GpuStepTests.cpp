@@ -1,0 +1,580 @@
+// SPDX-License-Identifier: Apache-2.0 OR CECILL-B
+// Author: Ambroise Leclerc
+// Created: 2026-12-19
+//
+// LocalMind — tests
+// Role: Scenarios of the programs of the GPU device: each step, and their chaining in one submission, against the CPU kernels.
+// Thread: main thread | Alloc: heap
+// LLM: LOCALMIND_TEST_SOFTWARE_GPU=1 runs them on lavapipe and fails when none is found (the CI does); name a new scenario in ci.yml
+
+#include <algorithm>
+#include <bit>
+#include <cmath>
+#include <cstddef>
+#include <cstdint>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <memory>
+#include <numeric>
+#include <random>
+#include <string>
+#include <vector>
+
+#include <webfront/testing/bdd/Core.hpp>
+
+#include "Support.hpp"
+
+import lm.compute;
+import lm.hw;
+import lm.kernels;
+
+using namespace webfront::bdd;
+
+namespace {
+
+/// Runs `check` on every Vulkan adapter, software ones only on request, and says how it went: the scenario is skipped
+/// without an adapter, and fails on request without a software one.
+void onEveryAdapter(void (*check)(lm::compute::Device&)) {
+    const bool softwareGpu    = std::getenv("LOCALMIND_TEST_SOFTWARE_GPU") != nullptr;
+    int        tested         = 0;
+    int        softwareTested = 0;
+    if (lm::compute::available())
+        for (const auto& gpu : lm::hw::enumerateVulkan()) {
+            if (gpu.kind == lm::hw::GpuKind::software && !softwareGpu) continue;
+            const auto device = lm::compute::open(gpu.vulkanIndex);
+            std::printf("GPU steps on %s\n", gpu.name.c_str());
+            check(*device);
+            ++tested;
+            if (gpu.kind == lm::hw::GpuKind::software) ++softwareTested;
+        }
+    if (softwareGpu) expect(softwareTested > 0, "a software rasteriser was tested (LOCALMIND_TEST_SOFTWARE_GPU is set)");
+    else if (tested == 0) skip("no Vulkan adapter other than a software rasteriser");
+}
+
+/// The largest difference, relative to the largest value of the reference; infinite when a value is not finite.
+double difference(const float* reference, const float* other, std::size_t count) {
+    double worst = 0, scale = 0;
+    for (std::size_t i = 0; i < count; ++i) {
+        if (!std::isfinite(reference[i]) || !std::isfinite(other[i])) return INFINITY;
+        worst = std::max(worst, static_cast<double>(std::fabs(reference[i] - other[i])));
+        scale = std::max(scale, static_cast<double>(std::fabs(reference[i])));
+    }
+    return scale > 0 ? worst / scale : worst;
+}
+
+std::vector<float> drawn(std::mt19937& random, std::size_t count, float spread) {
+    std::uniform_real_distribution<float> value(-spread, spread);
+    std::vector<float>                    out(count);
+    for (auto& v : out) v = lm::kernels::roundBf16(value(random));
+    return out;
+}
+std::vector<std::uint16_t> halves(std::mt19937& random, std::size_t count, float spread, float centre = 0) {
+    std::uniform_real_distribution<float> value(centre - spread, centre + spread);
+    std::vector<std::uint16_t>            out(count);
+    for (auto& v : out) v = static_cast<std::uint16_t>(std::bit_cast<std::uint32_t>(value(random)) >> 16);
+    return out;
+}
+
+/// Three tokens of a GDP mixer between its projections and its output projection, in one program, then on the CPU.
+void gdpMixer(lm::compute::Device& device) {
+    using namespace lm::kernels;
+    constexpr std::uint32_t heads = 5, keyDim = 24, valueDim = 40, updates = 3, tokens = 3;
+    constexpr std::uint32_t q = heads * keyDim, k = q * updates, v = heads * valueDim * updates, channels = q + k + v;
+    constexpr std::uint32_t out = heads * valueDim, decays = heads * (1 + updates);
+    std::mt19937 random(31);
+
+    const auto filter = halves(random, std::size_t{channels} * 4, 0.5F);
+    const auto gain   = halves(random, out, 0.2F, 1.0F);
+    std::vector<float> parameters(2 * heads);   // aLog, then dtBias
+    for (std::uint32_t h = 0; h < heads; ++h) {
+        parameters[h]         = -1.5F + 0.2F * static_cast<float>(h);
+        parameters[heads + h] = h % 2 == 0 ? 0.3F : -9.0F;   // one softplus far down, where 1 + exp(x) loses x
+    }
+    // Raw projections, gate and decay logits of each token; one decay logit beyond the linear threshold of softplus.
+    std::vector<float> raw = drawn(random, std::size_t{tokens} * channels, 2.0F), gate = drawn(random, std::size_t{tokens} * out, 3.0F), logits = drawn(random, std::size_t{tokens} * decays, 3.0F);
+    logits[1] = 40.0F;
+
+    // The CPU.
+    std::vector<float> state(std::size_t{channels} * 3, 0.0F), memory(std::size_t{heads} * valueDim * keyDim, 0.0F), conv(channels), read(out), expected(std::size_t{tokens} * out);
+    const GdpShape     shape{keyDim, valueDim, updates};
+    for (std::uint32_t t = 0; t < tokens; ++t) {
+        gdpConvolve(filter.data(), raw.data() + std::size_t{t} * channels, state.data(), conv.data(), channels);
+        const float* tokenLogits = logits.data() + std::size_t{t} * decays;
+        for (std::uint32_t h = 0; h < heads; ++h) {
+            gdpRecur(shape, memory.data() + std::size_t{h} * valueDim * keyDim, conv.data() + q + std::size_t{h} * updates * keyDim, conv.data() + q + k + std::size_t{h} * updates * valueDim,
+                     conv.data() + std::size_t{h} * keyDim, parameters[h], parameters[heads + h], tokenLogits[h], tokenLogits + heads + std::size_t{h} * updates, read.data() + std::size_t{h} * valueDim);
+            gdpGate(read.data() + std::size_t{h} * valueDim, gate.data() + std::size_t{t} * out + std::size_t{h} * valueDim, gain.data() + std::size_t{h} * valueDim, valueDim, 1e-5F,
+                    expected.data() + std::size_t{t} * out + std::size_t{h} * valueDim);
+        }
+    }
+
+    // The device: state and memory stay in its working memory from token to token.
+    const auto filterId = device.addData(filter.data(), filter.size() * 2);
+    const auto gainId   = device.addData(gain.data(), gain.size() * 2);
+    const auto paramId  = device.addData(parameters.data(), parameters.size() * 4);
+    constexpr std::uint32_t stateAt = 0, memoryAt = stateAt + channels * 3, rawAt = memoryAt + heads * valueDim * keyDim, convAt = rawAt + channels, logitAt = convAt + channels,
+                            gateAt = logitAt + decays, readAt = gateAt + out, outAt = readAt + out, end = outAt + out;
+    device.reserveWorkingMemory(end);
+    lm::compute::Program program;
+    const std::vector<float> zeros(std::size_t{rawAt}, 0.0F);
+    program.upload(zeros.data(), stateAt, rawAt);
+    const lm::compute::GdpSizes sizes{heads, keyDim, valueDim, updates};
+    std::vector<float>          got(std::size_t{tokens} * out), finalState(std::size_t{channels} * 3), finalMemory(memory.size());
+    for (std::uint32_t t = 0; t < tokens; ++t) {
+        program.upload(raw.data() + std::size_t{t} * channels, rawAt, channels);
+        program.upload(logits.data() + std::size_t{t} * decays, logitAt, decays);
+        program.upload(gate.data() + std::size_t{t} * out, gateAt, out);
+        program.gdpConvolve(filterId, rawAt, stateAt, convAt, channels);
+        program.gdpRecur(paramId, sizes, memoryAt, convAt, convAt + q, convAt + q + k, logitAt, readAt);
+        program.gdpGate(gainId, sizes, 1e-5F, readAt, gateAt, outAt);
+        program.download(outAt, got.data() + std::size_t{t} * out, out);
+    }
+    program.download(stateAt, finalState.data(), channels * 3);
+    program.download(memoryAt, finalMemory.data(), static_cast<std::uint32_t>(memory.size()));
+    device.run(program);
+
+    const double output = difference(expected.data(), got.data(), expected.size()), kept = difference(memory.data(), finalMemory.data(), memory.size());
+    std::printf("GPU GDP mixer: outputs differ from the CPU's by %.2e, the memory by %.2e\n", output, kept);
+    expect(finalState == state, "the convolution keeps the raw values of the last three tokens");
+    expect(kept < 1e-5, "the recurrent memory is that of the CPU");
+    // A BF16 step is 2^-8 of a value: two roundings that fall on either side of a midpoint differ by that.
+    expect(output < 1e-2, "the outputs of the mixer are those of the CPU");
+}
+
+/// Products, rounding, FP8 quantisation and copies chained in a program, then in a second one that finds what the first left.
+/// A feed-forward sublayer as one program, from the read of the residual streams to their write, against the CPU kernels.
+void feedForwardSublayer(lm::compute::Device& device) {
+    constexpr std::uint32_t dim = 192, hidden = 320;
+    std::mt19937                          random(7);
+    std::uniform_real_distribution<float> value(-1.0F, 1.0F);
+    const auto                            values = [&](std::size_t count, float scale) {
+        std::vector<float> out(count);
+        for (auto& v : out) v = lm::kernels::roundBf16(value(random) * scale);
+        return out;
+    };
+    const auto halves = [&](std::size_t count, float scale) {
+        std::vector<std::uint16_t> out(count);
+        for (auto& h : out) h = static_cast<std::uint16_t>(std::bit_cast<std::uint32_t>(lm::kernels::roundBf16(value(random) * scale)) >> 16);
+        return out;
+    };
+    const auto        w1 = halves(hidden * dim, 0.2F), w2 = halves(dim * hidden, 0.2F), gain = halves(dim, 2.0F);
+    const float       read[3] = {0.7F, 0.2F, 0.4F}, write[3] = {0.3F, 0.9F, 0.5F}, retention[3] = {0.8F, 0.6F, 1.0F}, scale = 4.0F, epsilon = 1e-5F;
+    auto              streams = values(3 * dim, 2.0F);
+    const auto        extra   = values(dim, 0.5F);
+
+    // The CPU engine's way: read, two products with the activation between them, the experts' output added, write.
+    std::vector<float> mixed(dim), normed(dim), inner(hidden), update(dim), expected = streams;
+    lm::kernels::mixStreams(read, expected.data(), dim, mixed.data());
+    lm::kernels::rmsNorm(mixed.data(), gain.data(), dim, epsilon, normed.data());
+    lm::kernels::matvecBf16(w1.data(), hidden, dim, normed.data(), inner.data());
+    for (auto& v : inner) v = lm::kernels::roundBf16(v);
+    lm::kernels::clampedRelu2(inner.data(), inner.size(), scale);
+    lm::kernels::matvecBf16(w2.data(), dim, hidden, inner.data(), update.data());
+    for (std::size_t i = 0; i < dim; ++i) update[i] = lm::kernels::roundBf16(update[i]) + extra[i];
+    lm::kernels::writeStreams(update.data(), write, retention, dim, expected.data());
+
+    const auto first  = device.addMatrix(w1.data(), hidden, dim);
+    const auto second = device.addMatrix(w2.data(), dim, hidden);
+    const auto gains  = device.addData(gain.data(), gain.size() * 2);
+    constexpr lm::compute::Address streamsAt = 0, mixedAt = 3 * dim, normedAt = 4 * dim, partialsAt = 5 * dim, innerAt = 6 * dim, updateAt = innerAt + hidden, extraAt = updateAt + dim;
+    device.reserveWorkingMemory(extraAt + dim);
+    std::vector<float>   got(streams.size()), gotNormed(dim);
+    lm::compute::Program program;
+    program.upload(streams.data(), streamsAt, 3 * dim);
+    program.upload(extra.data(), extraAt, dim);
+    program.mixStreams(streamsAt, read, mixedAt, dim);
+    program.rmsNorm(gains, mixedAt, normedAt, partialsAt, dim, epsilon);
+    program.matvec(first, normedAt, innerAt);
+    program.roundBf16(innerAt, hidden);
+    program.clampedRelu2(innerAt, hidden, scale);
+    program.matvec(second, innerAt, updateAt);
+    program.roundBf16(updateAt, dim);
+    program.add(extraAt, updateAt, dim);
+    program.writeStreams(updateAt, write, retention, streamsAt, dim);
+    program.download(streamsAt, got.data(), 3 * dim);
+    program.download(normedAt, gotNormed.data(), dim);
+    device.run(program);
+    const double norm = difference(normed.data(), gotNormed.data(), dim);
+    const double out  = difference(expected.data(), got.data(), expected.size());
+    std::printf("feed-forward sublayer: the normalised read differs from the CPU's by %.2e, the streams by %.2e\n", norm, out);
+    expect(norm < 1e-2, "the read and its RMSNorm are those of the CPU, to the last bits of BF16");
+    expect(out < 1e-2, "the streams written back are those of the CPU");
+}
+
+/// The sparse attention of one token as one program: the cache rows written in FP8, the indexer's LayerNorm, scores and
+/// selection, then the attention, against the CPU kernels. `topK` below the positions runs the selection.
+void sparseAttention(lm::compute::Device& device) {
+    constexpr std::uint32_t positions = 700, width = 64, indexWidth = 32, heads = 3, indexHeads = 2, few = 1000, many = 96;
+    constexpr float         headScale = 0.125F, epsilon = 1e-6F;
+    std::mt19937                          random(11);
+    std::uniform_real_distribution<float> value(-1.0F, 1.0F);
+    const auto                            values = [&](std::size_t count, float scale) {
+        std::vector<float> out(count);
+        for (auto& v : out) v = lm::kernels::roundBf16(value(random) * scale);
+        return out;
+    };
+    const auto halves = [&](std::size_t count, float scale) {
+        std::vector<std::uint16_t> out(count);
+        for (auto& h : out) h = static_cast<std::uint16_t>(std::bit_cast<std::uint32_t>(lm::kernels::roundBf16(value(random) * scale)) >> 16);
+        return out;
+    };
+    auto       keys = values(positions * width, 3.0F), rowValues = values(positions * width, 600.0F);
+    auto       raw     = values(positions * indexWidth, 2.0F);
+    const auto queries = values(heads * width, 1.0F), indexQueries = values(indexHeads * indexWidth, 1.0F);
+    const std::vector<float> weights = {0.7F, 0.4F};
+    std::fill_n(keys.begin(), width / 2, 0.0F);   // a block of zeros has no scale
+    for (std::size_t j = 5; j < positions; j += 5) std::copy_n(raw.begin(), indexWidth, raw.begin() + static_cast<std::ptrdiff_t>(j * indexWidth));   // ties
+    const auto gain = halves(indexWidth, 1.0F), bias = halves(indexWidth, 0.2F);
+    std::vector<std::uint16_t> constants(gain);
+    constants.insert(constants.end(), bias.begin(), bias.end());
+
+    lm::kernels::QuantizedRows keyCache(width, width / 2, true), valueCache(width, width / 2, true), indexCache(indexWidth, indexWidth, true);
+    std::vector<float>         normed(positions * indexWidth);
+    for (std::size_t j = 0; j < positions; ++j) {
+        keyCache.push(keys.data() + j * width);
+        valueCache.push(rowValues.data() + j * width);
+        lm::kernels::layerNorm(raw.data() + j * indexWidth, gain.data(), bias.data(), indexWidth, epsilon, normed.data() + j * indexWidth);
+    }
+    std::vector<float> scaled(weights);
+    for (auto& w : scaled) w *= headScale;
+
+    const auto matrix = device.addData(constants.data(), constants.size() * 2);
+    lm::compute::Address at = 0;
+    const auto           take = [&](std::uint32_t floats) {
+        const auto here = at;
+        at += floats;
+        return here;
+    };
+    const auto keysAt = take(positions * width), valuesAt = take(positions * width), rawAt = take(positions * indexWidth), normedAt = take(positions * indexWidth), partialsAt = take(2),
+               queriesAt = take(heads * width), indexQueriesAt = take(indexHeads * indexWidth), weightsAt = take(indexHeads);
+    const lm::compute::CacheAt keyRows{take(positions * width / 4), take(positions * 2)}, valueRows{take(positions * width / 4), take(positions * 2)},
+        indexRows{take(positions * indexWidth / 4), take(positions)};
+    const auto scoresAt = take(positions), scratchAt = take(lm::compute::Program::topKScratch(positions)), selectedAt = take(positions), attendAt = take(heads * (positions + 1)),
+               outAt = take(heads * width);
+    device.reserveWorkingMemory(at);
+
+    lm::compute::Program program;
+    program.upload(keys.data(), keysAt, positions * width);
+    program.upload(rowValues.data(), valuesAt, positions * width);
+    program.upload(raw.data(), rawAt, positions * indexWidth);
+    program.upload(queries.data(), queriesAt, heads * width);
+    program.upload(indexQueries.data(), indexQueriesAt, indexHeads * indexWidth);
+    program.upload(weights.data(), weightsAt, indexHeads);
+    program.fp8Rows(keysAt, keyRows, positions * 2, width / 2);
+    program.fp8Rows(valuesAt, valueRows, positions * 2, width / 2);
+    for (std::uint32_t j = 0; j < positions; ++j) program.layerNorm(matrix, rawAt + j * indexWidth, normedAt + j * indexWidth, partialsAt, indexWidth, epsilon);
+    program.fp8Rows(normedAt, indexRows, positions, indexWidth);
+    std::vector<float> gotNormed(positions * indexWidth);
+    program.download(normedAt, gotNormed.data(), positions * indexWidth);
+    device.run(program);
+    expect(difference(normed.data(), gotNormed.data(), normed.size()) < 1e-2, "the LayerNorm of the indexer keys is that of the CPU");
+    // The sums in floats leave a value in ten thousand one BF16 step away, which may fall on the other side of an FP8 tie: the
+    // selection is compared on the same cached keys.
+    for (std::size_t j = 0; j < positions; ++j) indexCache.push(gotNormed.data() + j * indexWidth);
+
+    // The indexer's query is rounded by blocks of its own size, not of 32.
+    std::vector<float> rounded(indexQueries), gotRounded(indexQueries.size());
+    lm::kernels::fakeQuantFp8(rounded.data(), rounded.size(), indexWidth / 2);
+    program.clear();
+    program.fakeQuantFp8(indexQueriesAt, normedAt, indexHeads * indexWidth, indexWidth / 2);
+    program.download(normedAt, gotRounded.data(), indexHeads * indexWidth);
+    device.run(program);
+    expect(gotRounded == rounded, "FP8 rounding by blocks of any size is that of the CPU");
+
+    // The scores, and the selection of scores given by the host, each on its own: a driver that gets one wrong is named.
+    std::vector<float> reference(positions), gotScores(positions), gotPicked(many);
+    for (std::size_t j = 0; j < positions; ++j) {
+        std::vector<float> key(indexWidth);
+        indexCache.decode(j, key.data());
+        for (std::size_t h = 0; h < indexHeads; ++h) reference[j] += scaled[h] * std::max(0.0F, lm::kernels::dot(indexQueries.data() + h * indexWidth, key.data(), indexWidth));
+    }
+    std::vector<std::uint32_t> highest(positions);
+    std::iota(highest.begin(), highest.end(), 0U);
+    std::stable_sort(highest.begin(), highest.end(), [&](std::uint32_t l, std::uint32_t r) { return reference[l] > reference[r]; });
+    highest.resize(many);
+    std::sort(highest.begin(), highest.end());
+    program.clear();
+    program.upload(reference.data(), scoresAt, positions);
+    program.topK(scoresAt, positions, many, scratchAt, selectedAt);
+    program.download(selectedAt, gotPicked.data(), many);
+    program.indexerScores(indexRows, positions, indexQueriesAt, weightsAt, indexHeads, indexWidth, headScale, scoresAt);
+    program.download(scoresAt, gotScores.data(), positions);
+    device.run(program);
+    std::size_t agreeing = 0;
+    for (std::size_t i = 0; i < many; ++i) agreeing += std::bit_cast<std::uint32_t>(gotPicked[i]) == highest[i];
+    std::printf("selection of given scores: %zu of %u as expected; scores differ from the CPU's by %.2e\n", agreeing, many, difference(reference.data(), gotScores.data(), positions));
+    expect(agreeing == many, "the selection keeps the highest scores, ties to the lowest position");
+    expect(difference(reference.data(), gotScores.data(), positions) < 1e-4, "the scores of the indexer are those of the CPU");
+
+    for (const std::uint32_t topK : {few, many}) {
+        const auto count    = std::min(topK, positions);
+        const auto selected = lm::kernels::indexerSelect(indexQueries.data(), scaled.data(), indexHeads, indexCache, topK);
+        std::vector<float> keyFloats(count * width), valueFloats(count * width), expected(heads * width), got(heads * width), picked(count);
+        keyCache.gather(selected.data(), selected.size(), keyFloats.data());
+        valueCache.gather(selected.data(), selected.size(), valueFloats.data());
+        for (std::size_t h = 0; h < heads; ++h) lm::kernels::attendHead(queries.data() + h * width, keyFloats.data(), valueFloats.data(), count, width, expected.data() + h * width);
+
+        program.clear();
+        const bool all = topK >= positions;
+        if (!all) {
+            program.indexerScores(indexRows, positions, indexQueriesAt, weightsAt, indexHeads, indexWidth, headScale, scoresAt);
+            program.topK(scoresAt, positions, count, scratchAt, selectedAt);
+            program.download(selectedAt, picked.data(), count);
+        }
+        program.sparseAttend(queriesAt, keyRows, valueRows, all ? lm::compute::Program::everyPosition : selectedAt, count, all ? count : positions, heads, width, attendAt, outAt);
+        program.download(outAt, got.data(), heads * width);
+        device.run(program);
+        if (!all) {
+            std::size_t same = 0;
+            for (std::size_t i = 0; i < count; ++i) same += std::bit_cast<std::uint32_t>(picked[i]) == selected[i];
+            expect(same == count, "the selection is that of the CPU, ties to the lowest position");
+        }
+        const double out = difference(expected.data(), got.data(), expected.size());
+        std::printf("sparse attention over %u of %u positions: differs from the CPU's by %.2e\n", count, positions, out);
+        expect(out < 1e-2, "the attention over the cached rows is that of the CPU");
+    }
+}
+
+/// A routed sublayer as one program: the router, the chosen experts read from the cache of the device and their weighted sum,
+/// against the CPU kernels; and the flag that stops the program when a chosen expert is not in the cache.
+void routedSublayer(lm::compute::Device& device) {
+    constexpr std::uint32_t experts = 24, chosen = 5, latent = 64, hidden = 96, slots = 24;
+    constexpr float         clamp = 4.0F, scale = 1.5F;
+    std::mt19937                          random(13);
+    std::uniform_real_distribution<float> value(-1.0F, 1.0F);
+    const auto                            bytes = [&](std::size_t count, int low, int high) {
+        std::vector<std::uint8_t> out(count);
+        for (auto& b : out) b = static_cast<std::uint8_t>(low + static_cast<int>(random() % static_cast<unsigned>(high - low + 1)));
+        return out;
+    };
+    // Packed MXFP4 experts: two codes per byte, one scale exponent per 32 weights.
+    struct Weights {
+        std::vector<std::uint8_t> w1, s1, w2, s2;
+    };
+    std::vector<Weights> weights;
+    for (std::uint32_t e = 0; e < experts; ++e)
+        weights.push_back({bytes(hidden * latent / 2, 0, 255), bytes(hidden * latent / 32, 120, 124), bytes(latent * hidden / 2, 0, 255), bytes(latent * hidden / 32, 120, 124)});
+    std::vector<float> logits(experts), bias(experts), input(latent);
+    for (auto& v : logits) v = value(random) * 3;
+    for (auto& v : bias) v = value(random) * 0.1F;
+    logits[3] = logits[7] = 2.5F;   // a tie goes to the lowest index
+    bias[3] = bias[7] = 0.5F;
+    for (auto& v : input) v = lm::kernels::roundBf16(value(random) * 4);
+    lm::kernels::fakeQuantFp8(input.data(), latent, 32);
+
+    std::vector<std::uint32_t> order(chosen);
+    std::vector<float>         weight(chosen), outputs(chosen * latent), expected(latent), activation(hidden);
+    lm::kernels::routeExperts(logits.data(), bias.data(), experts, chosen, true, scale, order.data(), weight.data());
+    for (std::uint32_t k = 0; k < chosen; ++k) {
+        const Weights& e = weights[order[k]];
+        lm::kernels::matvecMxfp4(e.w1.data(), e.s1.data(), hidden, latent, input.data(), activation.data());
+        for (auto& v : activation) v = lm::kernels::roundBf16(v);
+        lm::kernels::clampedRelu2(activation.data(), hidden, clamp);
+        lm::kernels::fakeQuantFp8(activation.data(), hidden, 32);
+        lm::kernels::matvecMxfp4(e.w2.data(), e.s2.data(), latent, hidden, activation.data(), outputs.data() + k * latent);
+    }
+    lm::kernels::mixOutputs(weight.data(), outputs.data(), chosen, latent, expected.data());
+
+    const auto biases = device.addData(bias.data(), bias.size() * 4);
+    constexpr lm::compute::Address logitsAt = 1, tableAt = logitsAt + experts, chosenAt = tableAt + experts, inputAt = chosenAt + 3 * chosen, hiddenAt = inputAt + latent,
+                                   outputsAt = hiddenAt + chosen * hidden, mixedAt = outputsAt + chosen * latent, sentinelAt = mixedAt + latent,
+                                   scratchAt = sentinelAt + 32;
+    device.reserveWorkingMemory(scratchAt + lm::compute::Program::routedScratch(chosen));
+    device.configureExperts(latent, hidden, clamp, true, slots, false);
+    expect(device.expertSlots() == slots, "the cache holds the experts of the test");
+    std::vector<lm::compute::Device::ExpertUpload> uploads;
+    for (std::uint32_t e = 0; e < experts; ++e) uploads.push_back({e, weights[e].w1.data(), weights[e].s1.data(), weights[e].w2.data(), weights[e].s2.data()});
+    device.storeExperts(uploads);
+
+    std::vector<std::uint32_t> table(experts);
+    std::iota(table.begin(), table.end(), 0U);
+    std::vector<float> tableBits(experts), got(latent), gotChosen(3 * chosen), flag(1), sentinel(32, 3.0F), gotSentinel(32);
+    const float        zero = 0;
+    const auto         runWith = [&](std::uint32_t halt) {
+        std::memcpy(tableBits.data(), table.data(), experts * 4);
+        lm::compute::Program program;
+        program.upload(&zero, 0, 1);
+        program.upload(logits.data(), logitsAt, experts);
+        program.upload(tableBits.data(), tableAt, experts);
+        program.upload(input.data(), inputAt, latent);
+        program.upload(sentinel.data(), sentinelAt, 32);
+        program.stopAtFlag();
+        program.mark(0);
+        program.route(biases, logitsAt, experts, chosen, true, scale, tableAt, chosenAt, halt);
+        program.mark(1);
+        program.routedProducts(chosenAt, chosen, inputAt, hiddenAt, outputsAt, scratchAt);
+        program.mixExperts(chosenAt, outputsAt, chosen, latent, mixedAt);
+        program.roundBf16(sentinelAt, 32);
+        program.fakeQuantFp8(sentinelAt, sentinelAt, 32);
+        program.zero(mixedAt + latent, 0);
+        program.mark(1);
+        program.download(0, flag.data(), 1);
+        program.download(chosenAt, gotChosen.data(), 3 * chosen);
+        program.download(mixedAt, got.data(), latent);
+        program.download(sentinelAt, gotSentinel.data(), 32);
+        device.run(program);
+    };
+    runWith(9);
+    std::size_t same = 0;
+    for (std::uint32_t k = 0; k < chosen; ++k) same += std::bit_cast<std::uint32_t>(gotChosen[k]) == order[k] && std::fabs(gotChosen[2 * chosen + k] - weight[k]) < 1e-6F;
+    expect(same == chosen, "the router chooses the experts of the CPU, with their weights");
+    const double out = difference(expected.data(), got.data(), latent);
+    std::printf("routed sublayer: the mixed experts differ from the CPU's by %.2e; %.1f us in the router, %.1f us after\n", out, device.partSeconds()[0] * 1e6, device.partSeconds()[1] * 1e6);
+    expect(out < 1e-2, "the chosen experts and their mix are those of the CPU");
+    expect(std::bit_cast<std::uint32_t>(flag[0]) == 0, "every chosen expert is in the cache: the flag stays down");
+
+    // One chosen expert absent: the flag goes up and nothing after the router computes.
+    table[order[2]] = 0xFFFFFFFFU;
+    std::fill(sentinel.begin(), sentinel.end(), 0.3F);
+    std::fill(got.begin(), got.end(), -1.0F);
+    runWith(9);
+    expect(std::bit_cast<std::uint32_t>(flag[0]) == 9, "a chosen expert that is absent raises the flag with the given value");
+    expect(gotSentinel == sentinel, "and the steps after the router leave the working memory as it was");
+    table[order[2]] = order[2];
+    runWith(0);
+    expect(std::bit_cast<std::uint32_t>(flag[0]) == 0 && difference(expected.data(), got.data(), latent) < 1e-2, "a program after a stopped one runs");
+}
+
+/// Rounding needs no matrix on the device.
+void roundingAlone(lm::compute::Device& device) {
+    std::vector<float> values(64), expected, got(64);
+    for (std::size_t i = 0; i < values.size(); ++i) values[i] = 0.1F * static_cast<float>(i + 1);
+    expected = values;
+    for (auto& v : expected) v = lm::kernels::roundBf16(v);
+    device.reserveWorkingMemory(values.size());
+    lm::compute::Program program;
+    program.upload(values.data(), 0, 64);
+    program.roundBf16(0, 64);
+    program.download(0, got.data(), 64);
+    device.run(program);
+    expect(got == expected, "a program runs on a device that holds no matrix");
+}
+
+void chainedSteps(lm::compute::Device& device) {
+    using namespace lm::kernels;
+    constexpr std::uint32_t rows = 96, columns = 64;
+    std::mt19937 random(5);
+    const auto   weights = halves(random, std::size_t{rows} * columns, 1.0F);
+    auto         x       = drawn(random, columns, 4.0F);
+    x[3]                 = 0.0F;
+
+    std::vector<float> product(rows), rounded(rows);
+    matvecBf16(weights.data(), rows, columns, x.data(), product.data());
+    const auto matrix = device.addMatrix(weights.data(), rows, columns);
+    constexpr std::uint32_t xAt = 0, yAt = 64, quantAt = 160, copyAt = 256, end = 352;
+    device.reserveWorkingMemory(end);
+    const auto store = device.addStore(rows);
+
+    // Values around the ties of BF16 and of E4M3.
+    std::vector<float> ties(rows);
+    for (std::uint32_t i = 0; i < rows; ++i) ties[i] = std::bit_cast<float>(0x3F800000U + i * 0x4000U) * (i % 2 == 0 ? 1.0F : -3.0F);
+    std::vector<float> tiesRounded = ties, tiesQuantised = ties;
+    for (auto& v : tiesRounded) v = roundBf16(v);
+    fakeQuantFp8(tiesQuantised.data(), rows, 32);
+
+    std::vector<float> gotProduct(rows), gotRounded(rows), gotQuantised(rows), restored(rows);
+    lm::compute::Program program;
+    program.upload(x.data(), xAt, columns);
+    program.matvec(matrix, xAt, yAt);
+    program.download(yAt, gotProduct.data(), rows);
+    program.upload(ties.data(), yAt, rows);
+    program.fakeQuantFp8(yAt, quantAt, rows);
+    program.roundBf16(yAt, rows);
+    program.download(yAt, gotRounded.data(), rows);
+    program.download(quantAt, gotQuantised.data(), rows);
+    program.copy(yAt, copyAt, rows);
+    program.save(copyAt, store, 0, rows);
+    device.run(program);
+    expect(difference(product.data(), gotProduct.data(), rows) < 1e-6, "a product in a program is the product of the CPU");
+    expect(gotRounded == tiesRounded, "roundBf16 gives the bits of the CPU, ties included");
+    expect(gotQuantised == tiesQuantised, "fakeQuantFp8 gives the values of the CPU");
+
+    program.clear();
+    const std::vector<float> zeros(rows, 0.0F);
+    program.upload(zeros.data(), copyAt, rows);
+    program.restore(store, 0, copyAt, rows);
+    program.download(copyAt, restored.data(), rows);
+    device.run(program);
+    expect(restored == tiesRounded, "a store keeps a part of the working memory from one program to the next");
+
+    program.clear();
+    program.download(end, restored.data(), 1);
+    bool refused = false;
+    try {
+        device.run(program);
+    }
+    catch (const std::exception&) {
+        refused = true;
+    }
+    expect(refused, "a step that leaves the working memory is refused");
+
+    const auto refuses = [&](const auto& step) {
+        program.clear();
+        step();
+        try {
+            device.run(program);
+        }
+        catch (const std::exception&) {
+            return true;
+        }
+        return false;
+    };
+    expect(refuses([&] { program.matvec(matrix, 0, 32); }), "a product that writes over its input is refused");
+    expect(refuses([&] { program.copy(0, 32, 64); }), "a copy onto a part of its source is refused");
+    expect(refuses([&] { program.fakeQuantFp8(0, 16, 64); }), "an FP8 rounding shifted over its input is refused");
+    expect(refuses([&] { program.gdpConvolve(matrix, 0, 32, 160, 64); }), "a convolution whose state covers its input is refused");
+    const float factors[3] = {1.0F, 1.0F, 1.0F};
+    expect(refuses([&] { program.mixStreams(0, factors, 64, 32); }), "a mix that writes into its streams is refused");
+    expect(refuses([&] { program.writeStreams(32, factors, factors, 0, 64); }), "a write whose update lies in the streams is refused");
+    expect(refuses([&] { program.rmsNorm(matrix, 0, 32, 160, 64, 1e-5F); }), "an RMSNorm shifted over its input is refused");
+    expect(refuses([&] { program.add(0, 16, 64); }), "a sum shifted over what it adds is refused");
+    expect(refuses([&] { program.fp8Rows(0, {32, 160}, 2, 32); }), "cache rows written over their source are refused");
+    expect(refuses([&] { program.topK(0, 64, 65, 96, 512); }), "a selection of more scores than there are is refused");
+    expect(refuses([&] { program.layerNorm(matrix, 0, 32, 160, 64, 1e-5F); }), "a LayerNorm shifted over its input is refused");
+    expect(refuses([&] { program.sparseAttend(0, {64, 96}, {128, 160}, 224, 4, 8, 1, 8, 192, 64); }), "an attention that writes over its cached keys is refused");
+    expect(refuses([&] { program.sparseAttend(0, {64, 96}, {128, 160}, 224, 9, 8, 1, 8, 192, 232); }), "an attention over more positions than cached is refused");
+
+    program.clear();
+    program.upload(x.data(), xAt, columns);
+    program.matvec(matrix, xAt, yAt);
+    program.download(yAt, gotProduct.data(), rows);
+    std::fill(gotProduct.begin(), gotProduct.end(), 0.0F);
+    device.run(program);
+    expect(difference(product.data(), gotProduct.data(), rows) < 1e-6, "a refused program leaves the device able to run the next one");
+}
+
+const Scenario gpuGdpMixer{"A GDP mixer in one GPU program computes what the CPU computes", [] {
+    given("every Vulkan adapter and three tokens of random projections", [&] {
+        then("the convolution, the recurrence and the gate give the values of the CPU kernels, the state staying on the adapter", [&] { onEveryAdapter(gdpMixer); });
+    });
+}};
+
+const Scenario gpuChainedSteps{"The steps of a GPU program see what the steps before them wrote", [] {
+    given("every Vulkan adapter", [&] {
+        then("products, BF16 and FP8 rounding, copies and stores give the bits of the CPU", [&] {
+            onEveryAdapter(roundingAlone);
+            onEveryAdapter(chainedSteps);
+        });
+    });
+}};
+
+const Scenario gpuFeedForward{"A feed-forward sublayer in one GPU program computes what the CPU computes", [] {
+    given("every Vulkan adapter, random residual streams and weights", [] {
+        then("read, RMSNorm, products, activation and write give the streams of the CPU kernels", [&] { onEveryAdapter(feedForwardSublayer); });
+    });
+}};
+
+const Scenario gpuSparseAttention{"A sparse attention in GPU programs computes what the CPU computes", [] {
+    given("every Vulkan adapter and random keys, values and indexer keys", [] {
+        then("the FP8 cache, the selection below the positions and the attention are those of the CPU kernels", [&] { onEveryAdapter(sparseAttention); });
+    });
+}};
+
+const Scenario gpuRoutedSublayer{"Routed experts in one GPU program compute what the CPU computes", [] {
+    given("every Vulkan adapter, random experts in its cache and a router", [] {
+        then("the choice, the experts and their mix are those of the CPU, and an absent expert stops the program", [&] { onEveryAdapter(routedSublayer); });
+    });
+}};
+
+}   // namespace

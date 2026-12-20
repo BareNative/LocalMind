@@ -36,9 +36,12 @@ target_sources(localmind_core
     PUBLIC FILE_SET CXX_MODULES BASE_DIRS src/core FILES
         src/core/Json.cppm
         src/core/Util.cppm
+        src/core/DirectIo.cppm
+        src/core/ExpertStore.cppm
         src/core/Hardware.cppm
         src/core/Hub.cppm
         src/core/Model.cppm
+        src/core/Profile.cppm
         src/core/Planner.cppm
         src/core/Tokenizer.cppm
         src/core/Kernels.cppm
@@ -46,8 +49,10 @@ target_sources(localmind_core
         src/core/Engine.cppm
         src/core/OpenAi.cppm
         src/core/Trace.cppm
+        src/core/Tools.cppm
     PRIVATE
         src/core/HardwareProbe.cpp
+        src/core/KernelsW4A8.cpp
         src/core/HardwareBench.cpp
         src/core/Gpu.cpp
         src/core/HubClient.cpp
@@ -62,7 +67,13 @@ target_link_libraries(localmind_core PUBLIC Threads::Threads)
 if(LOCALMIND_VULKAN)
     target_link_libraries(localmind_core PRIVATE Vulkan::Vulkan)
     target_compile_definitions(localmind_core PRIVATE LOCALMIND_VULKAN=1)
-    localmind_add_shaders(localmind_core src/core/shaders/matvec_bf16.comp src/core/shaders/matvec_mxfp4.comp src/core/shaders/fake_quant_fp8.comp)
+    localmind_add_shaders(localmind_core src/core/shaders/matvec_bf16.comp src/core/shaders/matvec_fp8.comp src/core/shaders/matvec_mxfp4.comp src/core/shaders/fake_quant_fp8.comp
+        src/core/shaders/matvec_w4a8.comp src/core/shaders/quantize_int8.comp src/core/shaders/round_bf16.comp src/core/shaders/gdp_convolve.comp src/core/shaders/gdp_recur.comp
+        src/core/shaders/gdp_gate.comp src/core/shaders/mix_streams.comp src/core/shaders/write_streams.comp
+        src/core/shaders/rms_norm.comp src/core/shaders/clamped_relu2.comp src/core/shaders/add.comp
+        src/core/shaders/fp8_rows.comp src/core/shaders/layer_norm.comp src/core/shaders/indexer_scores.comp src/core/shaders/top_k.comp
+        src/core/shaders/sparse_attend.comp src/core/shaders/fake_quant_blocks.comp
+        src/core/shaders/route.comp src/core/shaders/routed_expert.comp src/core/shaders/mix_experts.comp src/core/shaders/expert_args.comp)
 endif()
 if(MSVC)
     # Every unit that imports the modules must be compiled with the same /utf-8 as they were, or MSVC warns (C5050).
@@ -109,9 +120,14 @@ if(LOCALMIND_BUILD_TESTS)
         tests/KernelTests.cpp
         tests/OpenAiTests.cpp
         tests/TraceTests.cpp
+        tests/ToolTests.cpp
         tests/EngineTests.cpp
+        tests/GpuStepTests.cpp
+        tests/GpuEngineTests.cpp
+        tests/ExpertStoreTests.cpp
+        tests/ProfileTests.cpp
         tests/ModelTests.cpp)
-    target_link_libraries(localmind_tests PRIVATE localmind_core WebFront::Bdd)
+    target_link_libraries(localmind_tests PRIVATE localmind_api localmind_core WebFront::Bdd)
     target_compile_definitions(localmind_tests PRIVATE LOCALMIND_TEST_DATA="${CMAKE_CURRENT_SOURCE_DIR}/tests/data")
     localmind_enable_cache(localmind_tests)
     # The run with the real model (LOCALMIND_TEST_MODEL) reads thousands of tokens on the CPU by default: the timeout lets it finish.

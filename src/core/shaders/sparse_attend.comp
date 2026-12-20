@@ -1,0 +1,84 @@
+// SPDX-License-Identifier: Apache-2.0 OR CECILL-B
+// Author: Ambroise Leclerc
+// Created: 2026-12-19
+//
+// LocalMind — shaders
+// Role: Sparse attention over FP8 cached keys and values, for the selected positions: the logits of every head, their softmax with BF16 weights, then the weighted values, in three passes.
+// Thread: GPU invocations (64 per workgroup) | Alloc: none
+// LLM: The arithmetic of lm::kernels::attendHead; the order of its sums differs, so may the last bit
+
+#version 450
+layout(local_size_x = 64) in;
+layout(constant_id = 0) const uint HALTABLE = 0u;   // of a program that stops at its flag
+layout(std430, set = 0, binding = 1) buffer Work { uint s[]; };   // floats as their bits
+layout(push_constant) uniform Parameters {
+    uint pass;
+    uint heads;
+    uint width;        // of a key and of a value, a multiple of 8: one scale per half
+    uint count;        // of attended positions
+    uint queryAt;      // heads x width
+    uint keyCodesAt;   // width / 4 words per position
+    uint keyScalesAt;
+    uint valueCodesAt;
+    uint valueScalesAt;
+    uint selectedAt;   // count indices; 0xFFFFFFFF: positions 0 to count - 1
+    uint scratchAt;    // heads x (count + 1)
+    uint outputAt;     // heads x width
+} p;
+float load(uint at) { return uintBitsToFloat(s[at]); }
+void store(uint at, float value) { s[at] = floatBitsToUint(value); }
+// The value of an E4M3 code: below 8 a subnormal, a multiple of 2^-9; above, only the bias moves.
+float e4m3(uint code) {
+    const uint magnitude = code & 0x7Fu;
+    const uint bits = magnitude < 8u ? floatBitsToUint(float(magnitude) * 0.001953125) : (magnitude << 20u) + (120u << 23u);
+    return uintBitsToFloat(bits | ((code & 0x80u) << 24u));
+}
+float roundBf16(float value) {
+    uint bits = floatBitsToUint(value);
+    if ((bits & 0x7F800000u) == 0x7F800000u) return value;
+    bits += 0x7FFFu + ((bits >> 16) & 1u);
+    return uintBitsToFloat(bits & 0xFFFF0000u);
+}
+
+uint position(uint n) { return p.selectedAt == 0xFFFFFFFFu ? n : s[p.selectedAt + n]; }
+
+float cached(uint codesAt, uint scalesAt, uint j, uint i) {
+    const uint code = s[codesAt + j * (p.width / 4u) + i / 4u] >> (8u * (i % 4u));
+    return e4m3(code & 0xFFu) * load(scalesAt + 2u * j + uint(i >= p.width / 2u));
+}
+
+void main() {
+    if (HALTABLE != 0u && s[0] != 0u) return;
+    const uint index  = gl_GlobalInvocationID.x;
+    const uint totals = p.scratchAt + p.heads * p.count;
+    if (p.pass == 0u) {
+        if (index >= p.heads * p.count) return;
+        const uint h = index / p.count, j = position(index % p.count);
+        float dot = 0.0;
+        for (uint i = 0u; i < p.width; ++i) dot += load(p.queryAt + h * p.width + i) * cached(p.keyCodesAt, p.keyScalesAt, j, i);
+        store(p.scratchAt + index, dot * (1.0 / sqrt(float(p.width))));
+        return;
+    }
+    if (p.pass == 1u) {
+        if (index >= p.heads) return;
+        const uint row = p.scratchAt + index * p.count;
+        float maximum = load(row);
+        for (uint n = 1u; n < p.count; ++n) maximum = max(maximum, load(row + n));
+        float total = 0.0;
+        for (uint n = 0u; n < p.count; ++n) {
+            const float w = exp(load(row + n) - maximum);
+            total += w;
+            store(row + n, roundBf16(w));
+        }
+        store(totals + index, total);
+        return;
+    }
+    if (index >= p.heads * p.width) return;
+    const uint h = index / p.width, i = index % p.width;
+    float sum = 0.0;
+    for (uint n = 0u; n < p.count; ++n) {
+        const float weight = load(p.scratchAt + h * p.count + n);
+        if (weight != 0.0) sum += weight * cached(p.valueCodesAt, p.valueScalesAt, position(n), i);
+    }
+    store(p.outputAt + index, roundBf16(sum * (1.0 / load(totals + h))));
+}

@@ -37,6 +37,26 @@ struct LoadOptions {
     std::uint64_t vramBudgetBytes = 0;
     /// Load the drafter of multi-token prediction when the checkpoint has one.
     bool          drafter = false;
+    /// System memory for the routed experts that do not all fit in it: they are read from the weight files with direct I/O
+    /// into an arena of this size (docs/adr/0013). 0: the weight files stay mapped, and the page cache is the RAM tier.
+    std::uint64_t expertArenaBytes = 0;
+    /// The usage profile saved by earlier sessions, [moeLayer * experts + expert] (profile::Profile::weight): what it
+    /// ranks high is kept in the expert caches in preference. Empty, or of another size: every expert starts equal.
+    std::vector<float> expertProfile;
+    /// Route and start the experts of a block before its mixer, so that both run at once. What is computed does not change.
+    bool prefetch = true;
+    /// Compute the routed experts with integer W4A8 products: int8 activations in place of the FP8 ones of training, so
+    /// the outputs differ (docs/adr/0016). Off: the float products, which are the reference.
+    bool integerExperts = false;
+    /// Hold the trunk matrices that carry FP8 scales on one byte per weight, on the CPU and on the device. Off: their
+    /// FP8 rounding in BF16, twice the size and the same bits - the reference the packed products are compared with.
+    bool packedTrunk = true;
+    /// With a device: chain the steps of a sublayer there, in one submission, the recurrent state staying in its memory
+    /// (docs/adr/0018). Off: only the products run on the device, the steps between them on the host - the reference.
+    bool devicePrograms = true;
+    /// Positions the attention cache of a sparse layer keeps on the device with devicePrograms; a longer conversation is
+    /// attended on the host.
+    std::size_t deviceCachePositions = 32768;
 };
 
 struct SamplingOptions {
@@ -66,10 +86,17 @@ struct Stats {
     std::uint64_t expertReads = 0;          // routed experts evaluated
     std::uint64_t expertBytes = 0;          // weight bytes they read
     std::uint64_t distinctExperts = 0;      // different (layer, expert) pairs touched so far
+    // Weight bytes of routed experts read from each tier: evaluated on the device from its memory, evaluated by the CPU from
+    // the system memory (mapped files or arena: a page the system reads from storage behind the mapping counts here), and
+    // read from the storage into the arena, with the time during which such reads were in flight.
+    std::uint64_t expertBytesVram = 0, expertBytesRam = 0, expertBytesSsd = 0, ssdReads = 0;
+    double        ssdReadSeconds = 0;
     // Expert cache in device memory (zero on the CPU engine)
     std::uint64_t expertHits = 0, expertMisses = 0;   // reads served by the cache / computed by the CPU
     std::uint64_t expertUploads = 0, expertUploadBytes = 0;   // experts copied to the device
     std::uint32_t cacheSlots = 0, cacheUsed = 0;
+    // Programs that computed whole tokens on the device: one per token when the router never asked for an expert it lacked.
+    std::uint64_t tokenPrograms = 0;
     // Sparse attention: bytes of the attention cache (FP8 keys, values and indexer keys), selections made by the indexer
     // (only when the context is longer than dsa.topk), and those that were not topK distinct cached positions.
     std::uint64_t attentionCacheBytes = 0, indexerRuns = 0, selectionFaults = 0;
@@ -151,6 +178,10 @@ public:
     virtual std::uint64_t    contextWindow() const { return 0; }
     /// How many tokens of a prompt are processed together (0 or 1: one by one, as while generating). The result is the same.
     virtual void             setPromptChunk(std::size_t) {}
+    /// Fills the expert caches from the profile given at load, at most `experts` of them per call: the device memory with
+    /// the most used, the system memory with those that follow. To call while nothing is generated, as long as it returns
+    /// true. What is computed does not change, only where the weights are read from.
+    virtual bool             warm(std::size_t /*experts*/) { return false; }
     /// How often each routed expert was selected since the model was loaded: [moeLayer][expert]. The profile the
     /// expert cache is ordered by.
     virtual const std::vector<std::vector<std::uint32_t>>& expertUsage() const = 0;

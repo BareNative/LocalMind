@@ -1,0 +1,67 @@
+// SPDX-License-Identifier: Apache-2.0 OR CECILL-B
+// Author: Ambroise Leclerc
+// Created: 2026-12-19
+//
+// LocalMind — shaders
+// Role: A LayerNorm with BF16 gain and bias, rounded to BF16, in three passes: sums of blocks of 64 values, sums of their squared distances to the mean, then the values.
+// Thread: GPU invocations (64 per workgroup) | Alloc: none
+// LLM: The arithmetic of lm::kernels::layerNorm, its mean and variance in floats
+
+#version 450
+layout(local_size_x = 64) in;
+layout(constant_id = 0) const uint HALTABLE = 0u;   // of a program that stops at its flag
+layout(std430, set = 0, binding = 0) readonly buffer Constants { uint w[]; };   // gains then biases: BF16, two per word
+layout(std430, set = 0, binding = 1) buffer Work { uint s[]; };   // floats as their bits
+layout(push_constant) uniform Parameters {
+    uint pass;
+    uint count;
+    uint gainOffset;   // words
+    uint biasFirst;    // of the biases among the BF16 values of the constants: count
+    uint inputAt;
+    uint outputAt;
+    uint partialsAt;   // two floats per block of 64 values
+    float epsilon;
+} p;
+float load(uint at) { return uintBitsToFloat(s[at]); }
+void store(uint at, float value) { s[at] = floatBitsToUint(value); }
+float roundBf16(float value) {
+    uint bits = floatBitsToUint(value);
+    if ((bits & 0x7F800000u) == 0x7F800000u) return value;
+    bits += 0x7FFFu + ((bits >> 16) & 1u);
+    return uintBitsToFloat(bits & 0xFFFF0000u);
+}
+
+float constant(uint i) {
+    const uint pair = w[p.gainOffset + i / 2u];
+    return uintBitsToFloat((i & 1u) == 0u ? pair << 16 : pair & 0xFFFF0000u);
+}
+
+void main() {
+    if (HALTABLE != 0u && s[0] != 0u) return;
+    const uint i = gl_GlobalInvocationID.x;
+    const uint blocks = (p.count + 63u) / 64u;
+    if (p.pass < 2u) {
+        if (i >= blocks) return;
+        float mean = 0.0;
+        if (p.pass == 1u) {
+            for (uint b = 0u; b < blocks; ++b) mean += load(p.partialsAt + b);
+            mean /= float(p.count);
+        }
+        float sum = 0.0;
+        for (uint v = i * 64u; v < min(p.count, i * 64u + 64u); ++v) {
+            const float x = load(p.inputAt + v) - mean;
+            sum += p.pass == 0u ? x : x * x;
+        }
+        store(p.partialsAt + p.pass * blocks + i, sum);
+        return;
+    }
+    if (i >= p.count) return;
+    float mean = 0.0, variance = 0.0;
+    for (uint b = 0u; b < blocks; ++b) {
+        mean += load(p.partialsAt + b);
+        variance += load(p.partialsAt + blocks + b);
+    }
+    mean /= float(p.count);
+    const float inverse = inversesqrt(variance / float(p.count) + p.epsilon);
+    store(p.outputAt + i, roundBf16((load(p.inputAt + i) - mean) * inverse * constant(i) + constant(p.biasFirst + i)));
+}
