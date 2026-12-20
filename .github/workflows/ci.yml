@@ -41,11 +41,14 @@ jobs:
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends -o Acquire::Retries=3 \
             gcc-16 g++-16 cmake ninja-build pkg-config curl \
-            libwebkitgtk-6.0-dev libvulkan-dev glslc mesa-vulkan-drivers vulkan-tools
+            libwebkitgtk-6.0-dev libvulkan-dev glslc mesa-vulkan-drivers vulkan-tools \
+            xvfb xauth bubblewrap xdg-dbus-proxy
           echo "CC=gcc-16" >> "$GITHUB_ENV"
           echo "CXX=g++-16" >> "$GITHUB_ENV"
-          # The C++ runtime of GCC 16 is not on most machines: the artifact carries it. Vulkan and WebKitGTK stay system libraries.
-          echo "LDFLAGS=-static-libstdc++ -static-libgcc" >> "$GITHUB_ENV"
+          # The C++ runtime of GCC 16 is not on most machines: the artifact carries it. Vulkan and WebKitGTK stay system libraries,
+          # and so does libgcc_s: with a second, static unwinder, an exception that crosses a frame of a system library (a window
+          # that cannot open, thrown through pthread_once) aborts the process.
+          echo "LDFLAGS=-static-libstdc++" >> "$GITHUB_ENV"
           cmake --version
 
       # The headers, the loader and glslc come from the SDK of LunarG, installed without a window.
@@ -233,6 +236,57 @@ jobs:
           kill $(jobs -p) || true
           tail -n +1 server-*.log
           exit "$status"
+
+      # The native window on the real application, with a scripted model: it opens, a message sent from the page is answered
+      # piece by piece, the page follows two resizes, and it closes. The captures are kept to be looked at.
+      - name: Native window
+        shell: bash
+        timeout-minutes: 10
+        env:
+          LOCALMIND_MOCK_DELAY_MS: '30'
+        run: |
+          if [ "$RUNNER_OS" = Linux ]; then
+            # WebKitGTK's sandbox needs user namespaces, which the AppArmor policy of the runner restricts.
+            sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
+            xvfb-run -a -s "-screen 0 1920x1080x24" build/localmind_window_check --mock-model "$LOCALMIND_TEST_TEKKEN" --out window-check
+          else
+            build/localmind_window_check --mock-model "$LOCALMIND_TEST_TEKKEN" --out window-check
+          fi
+
+      - name: Upload the captures of the window
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: window-${{ matrix.name }}
+          path: window-check/*.png
+          if-no-files-found: ignore
+          retention-days: 14
+
+      # Without a web engine the interface is served to a browser instead, and LocalMind says why. A display that cannot be
+      # reached stands for it on Linux, an empty runtime folder on Windows; WKWebView is part of macOS and cannot be missing.
+      - name: Native window without a web engine
+        if: runner.os != 'macOS'
+        shell: bash
+        timeout-minutes: 5
+        run: |
+          if [ "$RUNNER_OS" = Linux ]; then
+            export DISPLAY=:77
+          else
+            mkdir -p "$RUNNER_TEMP/no-webview2"
+            export WEBVIEW2_BROWSER_EXECUTABLE_FOLDER="$(cygpath -w "$RUNNER_TEMP/no-webview2")"
+          fi
+          build/localmind --port 9120 --mock-model "$LOCALMIND_TEST_TEKKEN" > no-window.log 2>&1 &
+          server=$!
+          answered=1
+          for _ in $(seq 1 30); do
+            curl -sf -o /dev/null http://127.0.0.1:9120/ && { answered=0; break; }
+            kill -0 "$server" 2>/dev/null || break
+            sleep 1
+          done
+          kill "$server" 2>/dev/null || true
+          cat no-window.log
+          grep -q "the window cannot open" no-window.log
+          exit "$answered"
 
       # On macOS the executable is linked against libraries of Homebrew (the libc++ of LLVM, the Vulkan loader), by absolute
       # path. Copy those libraries, and theirs, next to it and point every reference at its own folder, so that the

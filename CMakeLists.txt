@@ -150,4 +150,19 @@ if(LOCALMIND_BUILD_TESTS)
     endif()
     # The run with the real model (LOCALMIND_TEST_MODEL) reads thousands of tokens on the CPU by default: the timeout lets it finish.
     webfront_bdd_discover_tests(localmind_tests TEST_PREFIX "LocalMind." PROPERTIES TIMEOUT 7200)
+
+    # The native window on the real application (tests/window/WindowCheck.cpp). It needs a display and a web engine, so it is
+    # no CTest scenario: run it by hand, as the CI does.
+    add_executable(localmind_window_check tests/window/WindowCheck.cpp)
+    target_include_directories(localmind_window_check PRIVATE src/app)
+    target_link_libraries(localmind_window_check PRIVATE localmind_api WebFront::WebFront)
+    target_compile_definitions(localmind_window_check PRIVATE LOCALMIND_UI_DIR="${CMAKE_CURRENT_SOURCE_DIR}/ui"
+        LOCALMIND_WINDOW_CHECK_SCRIPT="${CMAKE_CURRENT_SOURCE_DIR}/tests/window/check.js")
+    webfront_use_native_window(localmind_window_check)
+    webfront_embed_directory(localmind_window_check ui CLASS AppUI NAMESPACE lmui EXCLUDE "(^|/)[.]")
+    webfront_disable_module_scan(localmind_window_check)
+    localmind_enable_cache(localmind_window_check)
+    if(WIN32)
+        target_sources(localmind_window_check PRIVATE src/app/utf8.manifest)
+    endif()
 endif()
