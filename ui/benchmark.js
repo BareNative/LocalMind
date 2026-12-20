@@ -103,7 +103,7 @@ export function createBenchmarkPanel(root, call, { models, loaded, changed }) {
             children.push(h("p", { class: "dim small" }, `Durée attendue : environ ${duration(estimate.expectedSeconds)} pour ${estimate.configurations} configuration${estimate.configurations > 1 ? "s" : ""}. C'est une estimation faite à partir du plan de placement ; la mesure peut durer plus longtemps. Le modèle chargé est déchargé pendant la mesure, puis rechargé.`));
         if (estimate?.error && !running) children.push(h("p", { class: "error", role: "alert" }, estimate.error));
         const actions = h("div", { class: "bench-actions" },
-            h("button", { class: "primary", disabled: !!running || !repository || !!estimate?.error, onclick: start }, "Lancer la mesure"),
+            h("button", { class: "primary", disabled: !!running || !repository || !estimate || !!estimate.error, onclick: start }, estimate || running ? "Lancer la mesure" : "Estimation de la durée…"),
             running ? h("button", { onclick: () => call("cancelBenchmark").catch(() => {}) }, "Annuler") : null);
         children.push(actions);
         if (running) {
