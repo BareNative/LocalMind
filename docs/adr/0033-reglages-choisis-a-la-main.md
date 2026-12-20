@@ -15,7 +15,7 @@ accordée au GPU d'un modèle de 7 Md de paramètres ne dit rien de celle d'un m
 - Un choix à la main est gardé **par modèle** dans `<dossier de données>/settings/<modèle>.json` : l'objet `{id: valeur}`, écrit
   à côté puis renommé. Une entrée qu'une autre version ne connaît pas est ignorée.
 - L'ordre de priorité d'un chargement : ce que la requête nomme, puis ce que l'utilisateur a choisi à la main, puis le choix
-  mesuré (ADR 0030, sous ses conditions), puis le plan. « Automatique » retire l'entrée : c'est un seul geste, par réglage ou
+  mesuré (ADR 0032, sous ses conditions), puis le plan. « Automatique » retire l'entrée : c'est un seul geste, par réglage ou
   pour tous.
 - Les réglages qui n'ont pas besoin d'un chargement (fils, taille des paquets du prompt, longueur du brouillon) s'appliquent au
   moteur chargé aussitôt. Les autres sont gardés et signalés « en attente d'un rechargement », avec un bouton qui recharge.
