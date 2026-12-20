@@ -32,7 +32,7 @@ function valueText(value) {
 export function createBenchmarkPanel(root, call, { models, loaded, changed }) {
     let repository = null, level = "quick", search = true, reference = true;
     let records = [], current = 0, other = -1, labels = {}, planEstimate = null;
-    let running = null, startedAt = 0, estimate = null, message = "", token = 0, observed = false;
+    let running = null, startedAt = 0, estimate = null, message = "", token = 0, observed = false, failure = "";
 
     const run = h("div", { class: "bench-run" });
     const results = h("div", { class: "bench-results" });
@@ -45,12 +45,13 @@ export function createBenchmarkPanel(root, call, { models, loaded, changed }) {
         try {
             const [kept, state] = await Promise.all([call("benchmarkResults", { repository: wanted }), call("settings", { repository: wanted })]);
             if (mine !== token) return;
+            failure = "";
             records = kept.records.slice().reverse();   // the newest first
             labels = Object.fromEntries(state.settings.map(s => [s.id, s.label]));
             planEstimate = state.memory?.tokensPerSecond ?? null;
             current = Math.min(current, Math.max(0, records.length - 1));
             if (other >= records.length) other = -1;
-        } catch (error) { if (mine === token) { records = []; message = error.message; } }
+        } catch (error) { if (mine === token) { records = []; failure = `Les mesures gardées n'ont pas pu être lues : ${error.message}`; } }
         if (mine === token) renderResults();
     }
 
@@ -175,6 +176,10 @@ export function createBenchmarkPanel(root, call, { models, loaded, changed }) {
     }
 
     function renderResults() {
+        if (failure) {
+            results.replaceChildren(h("p", { class: "error", role: "alert" }, failure));
+            return;
+        }
         if (!records.length) {
             results.replaceChildren(h("p", { class: "dim" }, repository ? "Aucune mesure gardée pour ce modèle sur cette machine. Lancez-en une ci-dessus." : "Aucun modèle sur cette machine."));
             return;
