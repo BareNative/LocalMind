@@ -2,9 +2,9 @@
 
 # LocalMind
 
-**Ejecute en local grandes modelos de lenguaje, en cualquier equipo.**
+**Ejecute en local Mistral 5 y otros grandes modelos de lenguaje, en cualquier equipo.**
 
-Motor de inferencia local de LLM en C++23 · GPU con Vulkan · API compatible con OpenAI · sin Python ni CUDA
+Motor de inferencia local de Mistral 5 en C++23 · GPU con Vulkan · API compatible con OpenAI · sin Python
 
 [![CI](https://github.com/BareNative/LocalMind/actions/workflows/ci.yml/badge.svg)](https://github.com/BareNative/LocalMind/actions/workflows/ci.yml)
 [![Release](https://img.shields.io/github/v/release/BareNative/LocalMind)](https://github.com/BareNative/LocalMind/releases)
@@ -29,7 +29,8 @@ Escrito en C++23 (módulos), con [WebFront](https://github.com/ambroise-leclerc/
 
 - **Modelos más grandes que su VRAM**: tres niveles de almacenamiento, con los expertos más usados cerca del cálculo.
 - **Colocación medida**: el plan parte de los caudales de su máquina, no de su ficha técnica.
-- **Vulkan, no CUDA**: el motor GPU usa el controlador gráfico; sin GPU, trabaja el motor CPU.
+- **Mistral 5 ante todo**: Mistral 5 Nano, una mezcla de expertos de 95.000 millones de parámetros, es el objetivo principal.
+- **Hoy Vulkan, después más motores**: ROCm, CUDA y otros son el siguiente paso; sin GPU, trabaja el motor CPU.
 - **API lista para conectar**: compatible con OpenAI, con flujo, razonamiento aparte y llamada a funciones.
 - **Sus datos se quedan en casa**: la inferencia se ejecuta en su equipo; el modelo se descarga una vez de Hugging Face.
 - **Usted ve lo que ocurre**: hardware, colocación, motor y peticiones en vivo.
