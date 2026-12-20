@@ -604,6 +604,10 @@ namespace {
         double expected = 0;
         for (const auto& values : configurations) expected += expectedSeconds(s, mock ? nullptr : &info, level, values);
 
+        {
+            const std::scoped_lock lock(s.mutex);
+            if (s.benchFraction >= 0) throw std::runtime_error("the hardware probes are running: they would disturb the measurements");
+        }
         if (s.benchmarking.exchange(true)) throw std::runtime_error("a benchmark is already running");
         struct Running {
             Services& s;
@@ -679,6 +683,7 @@ namespace {
     }
 
     Json dispatch(Services& s, const std::string& method, const Json& arguments) {
+        if (method == "load" || method == "unload" || method == "bench") refuseWhileBenchmarking(s);
         if (method == "hardware") {
             return Json::object()
                 .set("version", version())
@@ -727,7 +732,6 @@ namespace {
             s.hub->cancelDownload(arguments["repository"].asString());
             return Json::object().set("cancelled", true);
         }
-        if (method == "load" || method == "unload" || method == "bench") refuseWhileBenchmarking(s);
         if (method == "load") {
             const auto       repository = arguments["repository"].asString();
             model::ModelInfo info;
