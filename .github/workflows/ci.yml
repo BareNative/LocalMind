@@ -119,12 +119,70 @@ jobs:
           if [ "$actual" != "$expected" ]; then echo "tekken.json has the digest $actual, not $expected"; exit 1; fi
           echo "LOCALMIND_TEST_TEKKEN=$GITHUB_WORKSPACE/tekken-cache/tekken.json" >> "$GITHUB_ENV"
 
+      # The older Tekken versions (v3 to v13), one public file of each, for tests/data/tokenizer_reference_<version>.json.
+      - name: Cache the older tekken.json
+        uses: actions/cache@v4
+        with:
+          path: tekken-older
+          key: tekken-older-v3-v13-1
+
+      - name: Fetch the older tekken.json
+        shell: bash
+        run: |
+          fetch() {   # fetch <version> <repository> <revision> <sha256>
+            mkdir -p "tekken-older/$1"
+            if [ ! -f "tekken-older/$1/tekken.json" ]; then
+              curl -fsSL --retry 5 -o "tekken-older/$1/tekken.json" "https://huggingface.co/$2/resolve/$3/tekken.json"
+            fi
+            actual="$(cmake -E sha256sum "tekken-older/$1/tekken.json" | cut -d' ' -f1)"
+            if [ "$actual" != "$4" ]; then echo "tekken.json $1 has the digest $actual, not $4"; exit 1; fi
+          }
+          fetch v3 mistralai/Mistral-Nemo-Instruct-2407 04d8a90549d23fc6bd7f642064003592df51e9b3 eccd1665d2e477697c33cb7f0daa6f6dfefc57a0a6bceb66d4be52952f827516
+          fetch v7 mistralai/Mistral-Small-24B-Instruct-2501 8f4e4ef338fcc155464a42e15580e27a3bc91dd9 c4b90a968dbc67ef3975129d0b78a2e3cbb6bea340ab9205f22e8a0308b1ffc5
+          fetch v11 mistralai/Mistral-Small-3.2-24B-Instruct-2506 95a6d26c4bfb886c58daf9d3f7332c857cb27b43 6e2501687ccd0e1f30f36319eaf2b46958b897811e246cd8eb5d385b9e3de7d1
+          fetch v13 mistralai/Magistral-Small-2509 a31cc96ab10cf19bc42c628fedf1e359e0853c49 05e051a32ae9d6333459da0083d36507116334fc85378321cfb32dfff7187531
+          echo "LOCALMIND_TEST_TEKKEN_DIR=$GITHUB_WORKSPACE/tekken-older" >> "$GITHUB_ENV"
+
+      # The SentencePiece tokeniser of Mistral 7B Instruct v0.3, for tests/data/tokenizer_reference_spm_v3.json.
+      - name: Cache tokenizer.model.v3
+        uses: actions/cache@v4
+        with:
+          path: spm-cache
+          key: spm-v3-37f00374dea48658
+
+      - name: Fetch tokenizer.model.v3
+        shell: bash
+        run: |
+          mkdir -p spm-cache
+          if [ ! -f spm-cache/tokenizer.model.v3 ]; then
+            curl -fsSL --retry 5 -o spm-cache/tokenizer.model.v3 "https://huggingface.co/mistralai/Mistral-7B-Instruct-v0.3/resolve/c170c708c41dac9275d15a8fff4eca08d52bab71/tokenizer.model.v3"
+          fi
+          actual="$(cmake -E sha256sum spm-cache/tokenizer.model.v3 | cut -d' ' -f1)"
+          expected=37f00374dea48658ee8f5d0f21895b9bc55cb0103939607c8185bfd1c6ca1f89
+          if [ "$actual" != "$expected" ]; then echo "tokenizer.model.v3 has the digest $actual, not $expected"; exit 1; fi
+          echo "LOCALMIND_TEST_SPM=$GITHUB_WORKSPACE/spm-cache/tokenizer.model.v3" >> "$GITHUB_ENV"
+
       - name: Test
         shell: bash
         run: ctest --test-dir build --output-on-failure -C Release
 
-      # The Vulkan products (matrices, experts) are compared with the CPU ones on lavapipe, the software rasteriser of Mesa: no GPU
-      # is needed. The variable makes the test run on it (it skips software adapters otherwise) and fail when it finds no adapter.
+      # The integer kernels are chosen from the processor of the machine, whatever the build was tuned for: this says which
+      # of them the runner has, checked them, and what each takes for one expert. The float product printed beside them
+      # depends on what the compiler of this job targets, so the integer paths are only comparable with each other.
+      - name: Integer kernels of this processor
+        shell: bash
+        run: |
+          case "$RUNNER_OS" in
+            Linux) lscpu | grep "Model name" ;;
+            macOS) sysctl -n machdep.cpu.brand_string ;;
+            Windows) powershell -NoProfile -Command "(Get-CimInstance Win32_Processor).Name" ;;
+          esac
+          build/localmind_tests --exact "W4A8 integer products"
+          LOCALMIND_TEST_TIMING=1 build/localmind_tests --exact "Speed of the expert products"
+
+      # The Vulkan products (matrices, experts) and the GPU engine on synthetic checkpoints are compared with the CPU ones on
+      # lavapipe, the software rasteriser of Mesa: no GPU is needed. The variable makes the tests run on it (they skip software
+      # adapters otherwise) and fail when they find no adapter.
       - name: Vulkan tests on lavapipe
         if: runner.os == 'Linux'
         shell: bash
@@ -133,6 +191,20 @@ jobs:
           VK_DRIVER_FILES=/usr/share/vulkan/icd.d/lvp_icd.json LOCALMIND_TEST_SOFTWARE_GPU=1 build/localmind_tests --exact "Vulkan products against the CPU" | tee lavapipe.log
           grep -q "^GPU product on llvmpipe" lavapipe.log
           grep -q "^GPU experts: " lavapipe.log
+          grep -q "^GPU integer experts: " lavapipe.log
+          VK_DRIVER_FILES=/usr/share/vulkan/icd.d/lvp_icd.json LOCALMIND_TEST_SOFTWARE_GPU=1 build/localmind_tests --exact "The integer experts give the same outputs token by token, in chunks and through the arena" | tee lavapipe-integer.log
+          grep -q "^integer experts on llvmpipe" lavapipe-integer.log
+          VK_DRIVER_FILES=/usr/share/vulkan/icd.d/lvp_icd.json LOCALMIND_TEST_SOFTWARE_GPU=1 build/localmind_tests --exact "A dense model split between the device and the CPU computes what the CPU computes" | tee lavapipe-dense.log
+          grep -q "^GPU dense on llvmpipe" lavapipe-dense.log
+          VK_DRIVER_FILES=/usr/share/vulkan/icd.d/lvp_icd.json LOCALMIND_TEST_SOFTWARE_GPU=1 build/localmind_tests --exact "The engine reading experts through the arena computes what the mapped one does"
+          for scenario in "Routed experts in one GPU program compute what the CPU computes" "A sparse attention in GPU programs computes what the CPU computes" "A feed-forward sublayer in one GPU program computes what the CPU computes" "A GDP mixer in one GPU program computes what the CPU computes" "The steps of a GPU program see what the steps before them wrote"; do
+            VK_DRIVER_FILES=/usr/share/vulkan/icd.d/lvp_icd.json LOCALMIND_TEST_SOFTWARE_GPU=1 build/localmind_tests --exact "$scenario" | tee lavapipe-steps.log
+            grep -q "^GPU steps on llvmpipe" lavapipe-steps.log
+          done
+          VK_DRIVER_FILES=/usr/share/vulkan/icd.d/lvp_icd.json LOCALMIND_TEST_SOFTWARE_GPU=1 build/localmind_tests --exact "The mixers on the GPU read tokens as the CPU engine does" | tee lavapipe-programs.log
+          grep -q "^GPU programs on llvmpipe" lavapipe-programs.log
+          VK_DRIVER_FILES=/usr/share/vulkan/icd.d/lvp_icd.json LOCALMIND_TEST_SOFTWARE_GPU=1 build/localmind_tests --exact "The GPU engine against the CPU on a synthetic checkpoint" | tee lavapipe-engine.log
+          grep -q "^GPU engine on llvmpipe" lavapipe-engine.log
 
       # The OpenAI client holds conversations with the server and a scripted model (the real tokenizer, canned answers): on the
       # local machine without a token, with a token that was given, and beyond the local machine, where the server makes one up.

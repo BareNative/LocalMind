@@ -62,7 +62,10 @@ class Recorder {
 public:
     using Clock = std::function<double()>;   // seconds, from any origin, never going back
 
-    Recorder(std::string requestId, std::uint32_t maxTokens, Clock clock = {}) : id(std::move(requestId)), limit(maxTokens), clock(clock ? std::move(clock) : Clock(steady)), assembler(id) {
+    /// The calls are named after `callSeed`, or after the request when it is empty (the API names them as the panels do). A
+    /// request id its client may use again gives a seed of its own, so that no two calls share a name.
+    Recorder(std::string requestId, std::uint32_t maxTokens, Clock clock = {}, const std::string& callSeed = {})
+        : id(std::move(requestId)), limit(maxTokens), clock(clock ? std::move(clock) : Clock(steady)), assembler(callSeed.empty() ? id : callSeed) {
         origin = this->clock();
     }
 
@@ -116,6 +119,7 @@ public:
         if (stats.generatedTokens > 0 || stats.promptTokens > 0) latest = stats;   // the final figures, which may come after the last token
         (void)assembler.finish();   // a call whose arguments never came is completed with {}
         const bool cut = stats.stopReason == "length" || stats.stopReason == "cancelled" || stats.stopReason == "error";
+        cutShort = cut && completed < assembler.calls().size();
         for (std::size_t i = completed; i < assembler.calls().size(); ++i) events.push_back(callEvent(i, true, cut && i + 1 == assembler.calls().size(), t));
         completed = assembler.calls().size();
         close(t);
@@ -140,6 +144,23 @@ public:
                                  .set("truncated", cut < content.size()));
         }
         return events;
+    }
+
+    /// The calls that are whole and can be answered, once finish() has run: not those with arguments that are no JSON, nor the
+    /// one the generation was cut in.
+    std::vector<ToolCall> readyCalls() const {
+        std::vector<ToolCall> ready;
+        const auto&           calls = assembler.calls();
+        for (std::size_t i = 0; i < calls.size(); ++i) {
+            if (cutShort && i + 1 == calls.size()) break;
+            try {
+                (void)Json::parse(calls[i].arguments.empty() ? "{}" : calls[i].arguments);
+                ready.push_back(calls[i]);
+            }
+            catch (const std::exception&) {
+            }
+        }
+        return ready;
     }
 
     /// What the engine reports while it works (its running statistics): the next stats events carry the prompt tokens reused and
@@ -182,6 +203,7 @@ public:
         out.set("requestId", id).set("source", origin_).set("model", modelName).set("startedAt", startedAt).set("durationSeconds", total);
         out.set("request", params).set("prompt", std::move(prompt)).set("timeline", std::move(timelineJson)).set("samples", std::move(sampleJson));
         out.set("result", Json::object().set("generatedTokens", result.generatedTokens).set("stopReason", result.stopReason).set("expertHits", result.expertHits).set("expertMisses", result.expertMisses)
+                              .set("expertBytesVram", result.expertBytesVram).set("expertBytesRam", result.expertBytesRam).set("expertBytesSsd", result.expertBytesSsd).set("ssdReadSeconds", result.ssdReadSeconds)
                               .set("tokensPerSecond", result.generationSeconds > 0 ? result.generatedTokens / result.generationSeconds : 0.0));
         if (includeText) out.set("messages", conversation).set("tools", offered).set("reasoning", thoughtText).set("answer", answerText).set("toolCalls", toolText);
         return out;
@@ -240,6 +262,7 @@ private:
         event.set("generatedTokens", total).set("reasoningTokens", reasoningTokens).set("answerTokens", answerTokens).set("toolTokens", toolTokens).set("maxTokens", limit);
         event.set("budgetShare", share).set("reasoningSeconds", reasoningSeconds());
         event.set("promptTokens", latest.promptTokens).set("reusedTokens", latest.reusedTokens).set("expertHits", latest.expertHits).set("expertMisses", latest.expertMisses);
+        event.set("expertBytesVram", latest.expertBytesVram).set("expertBytesRam", latest.expertBytesRam).set("expertBytesSsd", latest.expertBytesSsd).set("ssdReadSeconds", latest.ssdReadSeconds);
         samples.push_back({t, generated, latest.expertHits, latest.expertMisses});
         if (samples.size() > 1200) samples.erase(samples.begin());   // a long answer keeps its last five minutes at four a second
         event.set("budgetWarning", current == Phase::reasoning && share >= budgetWarningShare);
@@ -250,7 +273,7 @@ private:
     std::uint32_t        limit;
     Clock                clock;
     double               origin = 0, lastStats = 0, reasoned = 0;   // reasoned: seconds of the reasoning stretches already closed
-    bool                 began = false, closed = false;
+    bool                 began = false, closed = false, cutShort = false;
     Phase                current = Phase::prompt;
     std::vector<Segment> segments;
     std::uint32_t        generated = 0, reasoningTokens = 0, answerTokens = 0, toolTokens = 0;

@@ -3,11 +3,13 @@
 // Created: 2026-12-18
 //
 // LocalMind — tests
-// Role: Scenarios that need the real model: a long context beyond dsa.topk, the prompt in chunks, and what the drafter proposes.
+// Role: Scenarios that need the real model: a long context beyond dsa.topk, the prompt in chunks, what the drafter proposes, the packed trunk, and
+// the time per token of each part.
 // Thread: main thread | Alloc: heap
 // LLM: Skipped without LOCALMIND_TEST_MODEL; the model weighs 59 GB, run it only on a machine that has it
 
 #include <algorithm>
+#include <chrono>
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
@@ -282,4 +284,86 @@ const Scenario speculativeGeneration{"Greedy generation of the real model with m
     });
 }};
 
+// The time per token and per part of the model, to compare before and after a change (same variables; LOCALMIND_TEST_PROGRAMS=0 keeps
+// the steps between the products on the host, LOCALMIND_TEST_TOKENS=<n> sets how many tokens are generated).
+const Scenario timePerPart{"Time per token of each part of the real model", [] {
+    const char* repository = std::getenv("LOCALMIND_TEST_MODEL");
+    if (!repository) skip("LOCALMIND_TEST_MODEL is not set");
+    given("Mistral 5 Nano on this machine and a short question", [&] {
+        then("a greedy answer is generated twice, and the second, its experts cached, is timed", [&] {
+            const char*          gpu      = std::getenv("LOCALMIND_TEST_GPU");
+            const char*          programs = std::getenv("LOCALMIND_TEST_PROGRAMS");
+            const char*          count    = std::getenv("LOCALMIND_TEST_TOKENS");
+            lm::hub::Hub         hub(lm::util::env("LOCALMIND_MODELS"));
+            lm::model::ModelInfo info;
+            expect(hub.findLocal(repository, info), "the model of the timed run is on this machine");
+            if (!info.complete) return;
+            lm::engine::LoadOptions load;
+            load.gpu            = gpu ? std::atoi(gpu) : -1;
+            load.devicePrograms = !programs || std::atoi(programs) != 0;
+            const auto engine   = lm::engine::load(info, load);
+            lm::engine::SamplingOptions options;
+            options.temperature     = 0;
+            options.maxTokens       = static_cast<std::uint32_t>(count ? std::atoi(count) : 128);
+            options.reasoningEffort = "low";
+            std::vector<std::int32_t> ids;
+            lm::engine::Stats         stats;
+            for (int run = 0; run < 2; ++run) {
+                ids.clear();
+                engine->reset();
+                stats = engine->generate({{"user", "Explain in a short paragraph why the sky is blue."}}, options, [&](const lm::engine::TokenEvent& event) {
+                    ids.push_back(event.id);
+                    return true;
+                });
+            }
+            const auto   read = static_cast<double>(stats.promptTokens - stats.reusedTokens + stats.generatedTokens);
+            const double each = 1000 / read;
+            std::printf("time per token (%.0f tokens, %s): linear attention %.2f ms, sparse attention %.2f, routed experts %.2f, shared experts and FFN %.2f, residual %.2f, head %.2f; %.2f tokens/s in generation; "
+                        "%llu experts read from VRAM, %llu computed by the CPU; %llu token programs\nids:",
+                        read, engine->description().dump().c_str(), stats.linearAttentionSeconds * each, stats.sparseAttentionSeconds * each, stats.routedExpertSeconds * each, stats.sharedExpertSeconds * each,
+                        stats.residualSeconds * each, stats.headSeconds * each, stats.generatedTokens / stats.generationSeconds, static_cast<unsigned long long>(stats.expertHits),
+                        static_cast<unsigned long long>(stats.expertMisses), static_cast<unsigned long long>(stats.tokenPrograms));
+            for (std::size_t i = 0; i < std::min<std::size_t>(ids.size(), 12); ++i) std::printf(" %d", ids[i]);
+            std::printf("\n");
+            expect(!ids.empty(), "something was generated");
+        });
+    });
+}};
+
 }   // namespace
+
+// The trunk on one byte per weight against its FP8 rounding in BF16, on the real weights: the same logits, less memory.
+const Scenario packedTrunk{"The packed trunk of the real model gives the logits of the BF16 one", [] {
+    const char* repository = std::getenv("LOCALMIND_TEST_MODEL");
+    if (!repository) skip("LOCALMIND_TEST_MODEL is not set");
+    given("Mistral 5 Nano on this machine and a short prompt", [&] {
+        then("token by token and in one chunk, every logit is the same, and the matrices take less memory", [&] {
+            const char*          gpu = std::getenv("LOCALMIND_TEST_GPU");
+            lm::hub::Hub         hub(lm::util::env("LOCALMIND_MODELS"));
+            lm::model::ModelInfo info;
+            expect(hub.findLocal(repository, info), "the model of the packed-trunk run is on this machine");
+            if (!info.complete) return;
+
+            std::vector<std::vector<float>> single[2], chunk[2];
+            std::int64_t                    onDevice[2] = {};
+            for (const bool packed : {false, true}) {   // one engine at a time: two would not fit the device
+                lm::engine::LoadOptions load;
+                load.gpu         = gpu ? std::atoi(gpu) : -1;
+                load.packedTrunk = packed;
+                const auto engine = lm::engine::load(info, load);
+                const auto prompt = engine->tokenizer().encodeChat({{"user", "Explain in a short paragraph why the sky is blue."}}, "low", {});
+                const auto start  = std::chrono::steady_clock::now();
+                for (const auto id : prompt) single[packed].push_back(*engine->forward(id, true));
+                const auto seconds = std::chrono::duration<double>(std::chrono::steady_clock::now() - start).count();
+                engine->reset();
+                chunk[packed]    = engine->forwardMany(prompt);
+                onDevice[packed] = engine->description()["matrixBytes"].asInt();
+                std::printf("%s trunk: %zu tokens one by one in %.1f s, %.1f MiB of matrices on the device\n", packed ? "packed" : "BF16", prompt.size(), seconds,
+                            static_cast<double>(onDevice[packed]) / (1 << 20));
+            }
+            expect(single[1] == single[0], "token by token, the same logits");
+            expect(chunk[1] == chunk[0], "in one chunk, the same logits");
+            if (gpu) expect(onDevice[1] > 0 && onDevice[1] < onDevice[0], "the packed matrices take less of the device memory");
+        });
+    });
+}};

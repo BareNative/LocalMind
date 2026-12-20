@@ -3,15 +3,18 @@
 // Created: 2026-12-18
 //
 // LocalMind — core
-// Role: GPU compute device: weight matrices kept in VRAM and the products the engine runs on them, Vulkan for every vendor.
+// Role: GPU compute device: weight matrices kept in VRAM, the products the engine runs on them and the programs that chain those products with
+// the steps between them without coming back to the host, Vulkan for every vendor.
 // Thread: single (the engine serialises its calls) | Alloc: heap-init (arenas at load)
-// LLM: Implemented by ComputeVulkan.cpp; every product must match the CPU kernels of Kernels.cppm (scenario "Vulkan products against the CPU")
+// LLM: Implemented by ComputeVulkan.cpp; every product and every step of a program must match the CPU kernels of Kernels.cppm (tests/KernelTests.cpp, tests/GpuStepTests.cpp)
 
 module;
+#include <array>
 #include <cstdint>
 #include <memory>
 #include <span>
 #include <string>
+#include <vector>
 export module lm.compute;
 
 export namespace lm::compute {
@@ -28,6 +31,153 @@ struct Operation {
     float*       y = nullptr;
 };
 
+/// An offset, in floats, in the working memory of the device.
+using Address = std::uint32_t;
+
+/// A buffer of the device that keeps a copy of a part of the working memory (Program::save and restore).
+struct StoreId {
+    std::uint32_t value = UINT32_MAX;
+    bool          valid() const { return value != UINT32_MAX; }
+};
+
+/// The sizes of a GDP mixer: `heads` memories of valueDim x keyDim, `updates` writes per token.
+/// Where an FP8 cache keeps a column of rows in the working memory: the codes, a quarter of a word per value, and the scales,
+/// one float per block.
+struct CacheAt {
+    Address codes = 0, scales = 0;
+};
+
+struct GdpSizes {
+    std::uint32_t heads = 0, keyDim = 0, valueDim = 0, updates = 0;
+};
+
+/// What the device does in one submission (Device::run): transfers, products and the steps between them, in order. A step
+/// sees what the steps before it wrote; those that share nothing may run at once. A step must not write over what it reads,
+/// apart from the rounding steps, which may work in place (run() refuses it). Addresses are in the working memory
+/// (Device::reserveWorkingMemory). The pointers given to upload() and download() must stay valid until run() returns.
+class Program {
+public:
+    enum class Kind { upload, download, zero, copy, save, restore, matvec, roundBf16, fakeQuantFp8, gdpConvolve, gdpRecur, gdpGate, mixStreams, writeStreams, rmsNorm, clampedRelu2, add, fp8Rows, layerNorm, indexerScores, topK, sparseAttend, route, routedProducts, mixExperts, mark };
+    struct Step {
+        Kind          kind{};
+        MatrixId      matrix{};   // of a product, or the constants of a step
+        StoreId       store{};
+        Address       at[8]{};
+        std::uint32_t count = 0;
+        GdpSizes      gdp{};
+        float         epsilon = 0;    // or the scale of an activation
+        float         factors[6]{};   // of the residual streams
+        const float*  from    = nullptr;
+        float*        to      = nullptr;
+    };
+
+    /// `count` floats of the host into the working memory, and back.
+    void upload(const float* from, Address to, std::uint32_t count) { add({.kind = Kind::upload, .at = {to}, .count = count, .from = from}); }
+    void download(Address from, float* to, std::uint32_t count) { add({.kind = Kind::download, .at = {from}, .count = count, .to = to}); }
+    void zero(Address at, std::uint32_t count) { add({.kind = Kind::zero, .at = {at}, .count = count}); }
+    void copy(Address from, Address to, std::uint32_t count) { add({.kind = Kind::copy, .at = {from, to}, .count = count}); }
+    void save(Address from, StoreId store, std::uint32_t offset, std::uint32_t count) { add({.kind = Kind::save, .store = store, .at = {from, offset}, .count = count}); }
+    void restore(StoreId store, std::uint32_t offset, Address to, std::uint32_t count) { add({.kind = Kind::restore, .store = store, .at = {offset, to}, .count = count}); }
+    /// y = W x, both in the working memory.
+    void matvec(MatrixId matrix, Address x, Address y) { add({.kind = Kind::matvec, .matrix = matrix, .at = {x, y}}); }
+    /// lm::kernels::roundBf16 on each value, in place.
+    void roundBf16(Address at, std::uint32_t count) { add({.kind = Kind::roundBf16, .at = {at}, .count = count}); }
+    /// lm::kernels::fakeQuantFp8 by blocks of `block` values: `count` is a multiple of it.
+    void fakeQuantFp8(Address from, Address to, std::uint32_t count, std::uint32_t block = 32) { add({.kind = Kind::fakeQuantFp8, .at = {from, to, block}, .count = count}); }
+    /// lm::kernels::gdpConvolve: `filter` holds channels x 4 BF16 values (Device::addData).
+    void gdpConvolve(MatrixId filter, Address raw, Address state, Address out, std::uint32_t channels) {
+        add({.kind = Kind::gdpConvolve, .matrix = filter, .at = {raw, state, out}, .count = channels});
+    }
+    /// lm::kernels::gdpRecur on every head: `parameters` holds aLog then dtBias, one float per head; `memory` is
+    /// heads x valueDim x keyDim; keys, values, decay and beta logits and the read are laid out head after head.
+    void gdpRecur(MatrixId parameters, const GdpSizes& sizes, Address memory, Address query, Address keys, Address values, Address decayAndBeta, Address read) {
+        add({.kind = Kind::gdpRecur, .matrix = parameters, .at = {memory, query, keys, values, decayAndBeta, read}, .gdp = sizes});
+    }
+    /// lm::kernels::gdpGate on every head: `gain` holds heads x valueDim BF16 values.
+    void gdpGate(MatrixId gain, const GdpSizes& sizes, float epsilon, Address read, Address gate, Address out) {
+        add({.kind = Kind::gdpGate, .matrix = gain, .at = {read, gate, out}, .gdp = sizes, .epsilon = epsilon});
+    }
+
+    /// lm::kernels::mixStreams: three streams of `dim` floats from `streams` on.
+    void mixStreams(Address streams, const float* factors, Address out, std::uint32_t dim) {
+        add({.kind = Kind::mixStreams, .at = {streams, out}, .count = dim, .factors = {factors[0], factors[1], factors[2]}});
+    }
+    /// lm::kernels::writeStreams.
+    void writeStreams(Address update, const float* write, const float* retention, Address streams, std::uint32_t dim) {
+        add({.kind = Kind::writeStreams, .at = {update, streams}, .count = dim, .factors = {write[0], write[1], write[2], retention[0], retention[1], retention[2]}});
+    }
+    /// lm::kernels::rmsNorm, its sum of squares in floats: `gain` holds `count` BF16 values, `partials` is room for one float
+    /// per 64 values. `out` may be `in`.
+    void rmsNorm(MatrixId gain, Address in, Address out, Address partials, std::uint32_t count, float epsilon) {
+        add({.kind = Kind::rmsNorm, .matrix = gain, .at = {in, out, partials}, .count = count, .epsilon = epsilon});
+    }
+    /// lm::kernels::clampedRelu2, in place.
+    void clampedRelu2(Address at, std::uint32_t count, float scale) { add({.kind = Kind::clampedRelu2, .at = {at}, .count = count, .epsilon = scale}); }
+    /// to[i] += from[i].
+    void add(Address from, Address to, std::uint32_t count) { add({.kind = Kind::add, .at = {from, to}, .count = count}); }
+
+    /// lm::kernels::QuantizedRows::push of `blocks` blocks of `block` values (a multiple of 4).
+    void fp8Rows(Address from, const CacheAt& to, std::uint32_t blocks, std::uint32_t block) {
+        add({.kind = Kind::fp8Rows, .at = {from, to.codes, to.scales, block}, .count = blocks});
+    }
+    /// lm::kernels::layerNorm, its sums in floats: `constants` holds `count` BF16 gains then `count` BF16 biases, `partials`
+    /// is room for two floats per 64 values.
+    void layerNorm(MatrixId constants, Address in, Address out, Address partials, std::uint32_t count, float epsilon) {
+        add({.kind = Kind::layerNorm, .matrix = constants, .at = {in, out, partials}, .count = count, .epsilon = epsilon});
+    }
+    /// The scores lm::kernels::indexerSelect gives `positions` cached keys of `width` values, its head weights multiplied by
+    /// `headScale`.
+    void indexerScores(const CacheAt& keys, std::uint32_t positions, Address queries, Address weights, std::uint32_t heads, std::uint32_t width, float headScale, Address out) {
+        add({.kind = Kind::indexerScores, .at = {keys.codes, keys.scales, queries, weights, out, heads, width}, .count = positions, .epsilon = headScale});
+    }
+    /// The indices lm::kernels::indexerSelect keeps of `count` scores, k <= count, in increasing order. `scratch` is room for
+    /// topKScratch(count) floats.
+    void topK(Address scores, std::uint32_t count, std::uint32_t k, Address scratch, Address out) { add({.kind = Kind::topK, .at = {scores, scratch, out, k}, .count = count}); }
+    static std::uint32_t topKScratch(std::uint32_t count) { return 259 + 2 * ((count + 63) / 64); }
+    /// lm::kernels::attendHead for every head over `count` of the `cached` rows: those listed in `selected`, or the first
+    /// ones when `selected` is everyPosition (then `count` is `cached`). `width` is a multiple of 8; `scratch` is room for heads x (count + 1) floats.
+    void sparseAttend(Address queries, const CacheAt& keys, const CacheAt& values, Address selected, std::uint32_t count, std::uint32_t cached, std::uint32_t heads, std::uint32_t width, Address scratch, Address out) {
+        add({.kind = Kind::sparseAttend, .at = {queries, keys.codes, keys.scales, values.codes, values.scales, selected, scratch, out}, .count = count, .gdp = {.heads = heads, .valueDim = width, .updates = cached}});
+    }
+    static constexpr Address everyPosition = 0xFFFFFFFF;
+
+    /// lm::kernels::routeExperts: `bias` holds one float per expert, `table` their slot in the cache of experts as 32-bit
+    /// integers (0xFFFFFFFF: absent). `chosen` receives 3 k words: the k experts, their slots, their weights. A chosen expert
+    /// that is absent writes `halt`, when not zero, in the flag of the program (stopAtFlag).
+    void route(MatrixId bias, Address logits, std::uint32_t experts, std::uint32_t k, bool scoreSpace, float scale, Address table, Address chosen, std::uint32_t halt) {
+        add({.kind = Kind::route, .matrix = bias, .at = {logits, table, chosen}, .count = experts, .gdp = {.heads = k, .keyDim = scoreSpace ? 1U : 0U, .valueDim = halt}, .epsilon = scale});
+    }
+    /// The k experts that route() chose, on `latent` values from `latent`, as Device::submitExperts computes them: hidden
+    /// activations in `hidden` (k x the hidden size), outputs in `outputs` (k x latent). `scratch`: routedScratch(k) words, for the
+    /// dispatches of the arenas that hold the chosen experts. Float experts only.
+    void routedProducts(Address chosen, std::uint32_t k, Address latent, Address hidden, Address outputs, Address scratch) {
+        add({.kind = Kind::routedProducts, .at = {chosen, latent, hidden, outputs, scratch}, .count = k});
+    }
+    static constexpr std::uint32_t maxExpertArenas = 256;
+    static constexpr std::uint32_t routedScratch(std::uint32_t k) { return maxExpertArenas * (6 + k); }
+    /// lm::kernels::mixOutputs of the k outputs of `count` values, with the weights of `chosen`.
+    void mixExperts(Address chosen, Address outputs, std::uint32_t k, std::uint32_t count, Address out) { add({.kind = Kind::mixExperts, .at = {chosen, outputs, out, k}, .count = count}); }
+    /// The time the device spends from here to the next mark is `part`'s (below parts): Device::partSeconds().
+    void mark(std::uint32_t part) { add({.kind = Kind::mark, .count = part}); }
+    static constexpr std::uint32_t parts = 8;
+    /// Float 0 of the working memory becomes a flag: once it is not zero, the steps that follow compute nothing (their
+    /// copies, saves and transfers still happen). The program must not write it otherwise, and the host clears it.
+    void stopAtFlag() { stopping = true; }
+    bool stops() const { return stopping; }
+
+    const std::vector<Step>& steps() const { return list; }
+    bool                     empty() const { return list.empty(); }
+    void                     clear() {
+        list.clear();
+        stopping = false;
+    }
+
+private:
+    void              add(const Step& step) { list.push_back(step); }
+    std::vector<Step> list;
+    bool              stopping = false;
+};
+
 class Device {
 public:
     virtual ~Device() = default;
@@ -35,15 +185,34 @@ public:
     /// Copies a row-major BF16 matrix to the device memory. `columns` must be a multiple of 8.
     /// Throws std::runtime_error when the device memory is exhausted.
     virtual MatrixId addMatrix(const std::uint16_t* weights, std::size_t rows, std::size_t columns) = 0;
+    /// The same for a matrix held as FP8 (lm::kernels::packFp8): rows x columns codes and rows x columns / 32 scale
+    /// exponents. `columns` must be a multiple of 32. Its products give the bits of those of the same weights in BF16.
+    virtual MatrixId addMatrixFp8(const std::uint8_t* codes, const std::uint8_t* exponents, std::size_t rows, std::size_t columns) = 0;
     /// Runs the products in one submission and waits for their results.
     virtual void run(std::span<const Operation> operations) = 0;
+
+    // --- Programs: steps chained in device memory -------------------------------------------------------------------
+
+    /// Copies constants of the steps of a program (filters, gains, parameters) into the device memory, among the matrices.
+    virtual MatrixId addData(const void* data, std::size_t bytes) = 0;
+    /// Allocates the working memory of the programs, `floats` floats; once, before the first run(Program). Its content is
+    /// whatever the programs write, and stays from one to the next.
+    virtual void reserveWorkingMemory(std::size_t floats) = 0;
+    /// Allocates a buffer of `floats` floats that save() and restore() use.
+    virtual StoreId addStore(std::size_t floats) = 0;
+    /// Runs the steps in one submission and waits; the downloads are then in the host.
+    virtual void run(const Program& program) = 0;
 
     // --- Routed experts: a cache of MXFP4 experts in device memory --------------------------------------------------
 
     /// Reserves `slots` expert slots (fewer when the memory runs out; see expertSlots()). An expert is two MXFP4
     /// matrices: hidden x latent then latent x hidden, with the clamped squared-ReLU activation in between.
     /// `quantize`: round the activation entering the second matrix to FP8, as the model was trained.
-    virtual void          configureExperts(std::size_t latent, std::size_t hidden, float clampScale, bool quantize, std::uint32_t slots) = 0;
+    /// `integer`: W4A8 products (both activations quantised to int8 on the device, `quantize` then plays no part); only
+    /// when integerDotProduct() is true.
+    virtual void          configureExperts(std::size_t latent, std::size_t hidden, float clampScale, bool quantize, std::uint32_t slots, bool integer = false) = 0;
+    /// True when the driver exposes packed integer dot products in compute shaders, accelerated or not.
+    virtual bool          integerDotProduct() const = 0;
     virtual std::uint32_t expertSlots() const = 0;
     /// Copies experts into slots, in one transfer. Each expert is given as its four tensors.
     struct ExpertUpload {
@@ -53,8 +222,12 @@ public:
     virtual void storeExperts(std::span<const ExpertUpload> uploads) = 0;
     /// Starts the evaluation of the experts in `slots` on `latent` (already quantised when the model asks for it)
     /// and returns at once; collectExperts() waits and gives one output of `latent` floats per slot, in order.
+    /// Between the two, run() may be called: the experts share nothing with the products.
     virtual void submitExperts(std::span<const std::uint32_t> slots, const float* latent) = 0;
     virtual void collectExperts(float* outputs) = 0;
+
+    /// Seconds the last program spent in each part it marked, from the clock of the device (zeros without one).
+    virtual std::array<double, Program::parts> partSeconds() const = 0;
 
     virtual std::uint64_t allocatedBytes() const = 0;
     virtual std::string   name() const           = 0;

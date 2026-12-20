@@ -1,0 +1,58 @@
+// SPDX-License-Identifier: Apache-2.0 OR CECILL-B
+// Author: Ambroise Leclerc
+// Created: 2026-12-19
+//
+// LocalMind — shaders
+// Role: Appends rows to an FP8 cache: per block of values one power-of-two scale, kept as a float, and one E4M3 code per value, four per word.
+// Thread: GPU invocations (64 per workgroup) | Alloc: none
+// LLM: The codes and scales of lm::kernels::QuantizedRows::push; a block is a multiple of 4 values
+
+#version 450
+layout(local_size_x = 64) in;
+layout(constant_id = 0) const uint HALTABLE = 0u;   // of a program that stops at its flag
+layout(std430, set = 0, binding = 1) buffer Work { uint s[]; };   // floats as their bits
+layout(push_constant) uniform Parameters {
+    uint blocks;      // of all the rows
+    uint block;       // values per block
+    uint inputAt;
+    uint codesAt;     // block / 4 words per block
+    uint scalesAt;    // one float per block
+} p;
+float load(uint at) { return uintBitsToFloat(s[at]); }
+void store(uint at, float value) { s[at] = floatBitsToUint(value); }
+
+uint encode(float value) {
+    const float magnitude = abs(value);
+    float rounded;
+    if (!(magnitude < 448.0)) rounded = 448.0;
+    else if (magnitude < 0.015625) rounded = roundEven(magnitude * 512.0) * (1.0 / 512.0);
+    else {
+        int exponent;
+        frexp(magnitude, exponent);
+        const float step = ldexp(1.0, exponent - 4);
+        rounded = min(448.0, roundEven(magnitude / step) * step);
+    }
+    const uint sign = floatBitsToUint(value) >> 31u << 7u;
+    if (rounded == 0.0) return sign;
+    if (rounded < 0.015625) return sign | uint(roundEven(rounded * 512.0));
+    const uint bits = floatBitsToUint(rounded);
+    return sign | (((bits >> 23u) - 120u) << 3u) | ((bits >> 20u) & 7u);
+}
+
+void main() {
+    if (HALTABLE != 0u && s[0] != 0u) return;
+    const uint b = gl_GlobalInvocationID.x;
+    if (b >= p.blocks) return;
+    const uint source = p.inputAt + b * p.block;
+    float amax = 0.0;
+    for (uint i = 0u; i < p.block; ++i) amax = max(amax, abs(load(source + i)));
+    const float scale   = uintBitsToFloat((floatBitsToUint(amax * (1.0 / 448.0)) + 0x007FFFFFu) & 0x7F800000u);
+    const float inverse = scale == 0.0 ? 0.0 : 1.0 / scale;
+    store(p.scalesAt + b, scale);
+    for (uint w = 0u; w < p.block / 4u; ++w) {
+        uint word = 0u;
+        for (uint i = 0u; i < 4u; ++i)
+            if (scale != 0.0) word |= encode(load(source + w * 4u + i) * inverse) << (8u * i);
+        s[p.codesAt + b * (p.block / 4u) + w] = word;
+    }
+}

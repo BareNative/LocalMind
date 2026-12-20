@@ -9,6 +9,7 @@
 
 #version 450
 layout(local_size_x = 64) in;
+layout(constant_id = 0) const uint HALTABLE = 0u;   // of a program that stops at its flag
 layout(std430, set = 0, binding = 0) readonly buffer Weights { uint w[]; };
 layout(std430, set = 0, binding = 1) buffer Scratch { float s[]; };
 layout(push_constant) uniform Parameters {
@@ -32,6 +33,7 @@ float roundE4M3(float value) {
 }
 
 void main() {
+    if (HALTABLE != 0u && floatBitsToUint(s[0]) != 0u) return;
     const uint block = gl_GlobalInvocationID.x;
     if (block >= p.blocks) return;
     const uint source = p.inputOffset + block * 32u, target = p.outputOffset + block * 32u;

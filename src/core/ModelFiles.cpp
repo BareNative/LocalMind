@@ -58,6 +58,36 @@ namespace {
         const auto result = std::from_chars(name.data() + prefix.size(), name.data() + name.size(), value);
         return result.ec == std::errc{} ? value : -1;
     }
+    /// Whether the dense engine runs this model: its weights as they are trained (no quantisation, no scaled RoPE) and a
+    /// tokeniser it reads.
+    void supportDense(Architecture& a, const Json& p, const std::vector<File>& files) {
+        for (const char* key : {"quantization", "quantization_config", "yarn", "llama_4_scaling"})
+            if (p.contains(key) && !p[key].isNull()) {
+                a.supportNote = "les modèles denses quantifiés en FP8 ou à RoPE étendue (Ministral 3) ne sont pas encore pris en charge";
+                return;
+            }
+        // The same two forms of scaling the engine refuses (EngineDense.cpp).
+        for (const char* key : {"rope_scaling", "rope_parameters"}) {
+            if (!p.contains(key) || p[key].isNull()) continue;
+            const Json&       scaling = p[key];
+            const std::string kind    = (scaling.contains("rope_type") ? scaling["rope_type"] : scaling["type"]).asString();
+            if (kind != "default" && !(kind.empty() && std::string_view(key) == "rope_parameters")) {
+                a.supportNote = "les modèles denses à RoPE étendue ne sont pas encore pris en charge";
+                return;
+            }
+        }
+        if (std::none_of(files.begin(), files.end(), [](const File& f) { return endsWith(f.name, ".safetensors"); })) {
+            a.supportNote = "le moteur dense lit des poids safetensors : placement et téléchargement disponibles";
+            return;
+        }
+        const bool tokenizer = std::any_of(files.begin(), files.end(), [](const File& f) { return f.name == "tekken.json" || f.name == "tokenizer.model.v3"; });
+        if (!tokenizer) {
+            a.supportNote = "aucun tokenizer lu (tekken.json ou tokenizer.model.v3) : placement et téléchargement disponibles";
+            return;
+        }
+        a.engineSupported = true;
+        a.supportNote.clear();
+    }
 }   // namespace
 
 const char* dtypeName(DType dtype) {
@@ -160,7 +190,7 @@ Architecture detectArchitecture(const Json& p, const std::vector<File>& files) {
             a.family      = Family::mistralDense;
             a.familyName  = "Mistral dense";
             a.description = std::to_string(a.layers) + " couches, largeur " + std::to_string(a.dim);
-            a.supportNote = "moteur en cours de développement pour cette architecture : placement et téléchargement disponibles";
+            supportDense(a, p, files);
         }
         a.weightFormat = hasSafetensors ? "safetensors" : hasGguf ? "GGUF" : "?";
         return a;
@@ -174,7 +204,7 @@ Architecture detectArchitecture(const Json& p, const std::vector<File>& files) {
         if (type == "mistral") {
             a.family      = Family::mistralDense;
             a.familyName  = "Mistral dense";
-            a.supportNote = "moteur en cours de développement pour cette architecture : placement et téléchargement disponibles";
+            supportDense(a, p, files);
         }
         else {
             a.familyName  = type.empty() ? "unknown" : type;
@@ -225,17 +255,19 @@ WeightSummary summarize(const std::vector<Tensor>& tensors, const Architecture& 
         const std::uint64_t n = elements(t);
         // Packed MXFP4 holds two weights per byte; scales and vectors are not parameters worth counting apart.
         s.parameterCount += t.dtype == DType::u8 && endsWith(t.name, ".weight") ? n * 2 : (endsWith(t.name, "scale") || endsWith(t.name, "qscale_weight") ? 0 : n);
+        // What it takes once loaded: a scaled matrix holds one byte per weight and one per 32 inputs; its scales are in them.
+        const bool          packs   = t.dtype == DType::bf16 && endsWith(t.name, ".weight") && scaled.contains(std::string_view(t.name).substr(0, t.name.size() - 7));
+        const std::uint64_t compact = packs ? n + n / 32 : (endsWith(t.name, "qscale_weight") ? 0 : t.size);
         switch (classify(t, architecture.family)) {
         case WeightClass::trunk: {
             s.trunkBytes += t.size;
-            const bool packs = t.dtype == DType::bf16 && endsWith(t.name, ".weight") && scaled.contains(std::string_view(t.name).substr(0, t.name.size() - 7));
-            s.trunkCompactBytes += packs ? n + n / 32 : (endsWith(t.name, "qscale_weight") ? 0 : t.size);
+            s.trunkCompactBytes += compact;
             break;
         }
         case WeightClass::head: s.headBytes += t.size; break;
         case WeightClass::embedding: s.embeddingBytes += t.size; break;
         case WeightClass::vision: s.visionBytes += t.size; break;
-        case WeightClass::drafterTrunk: s.drafterTrunkBytes += t.size; break;
+        case WeightClass::drafterTrunk: s.drafterTrunkBytes += t.size, s.drafterTrunkCompactBytes += compact; break;
         case WeightClass::drafterExpert: s.drafterExpertBytes += t.size; break;
         case WeightClass::expert: s.expertBytes += t.size; break;
         case WeightClass::layer: {

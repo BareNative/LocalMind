@@ -1,0 +1,63 @@
+// SPDX-License-Identifier: Apache-2.0 OR CECILL-B
+// Author: Ambroise Leclerc
+// Created: 2026-12-19
+//
+// LocalMind — shaders
+// Role: y = W x for a matrix held as FP8: one E4M3 code per weight and one power-of-two scale per 32 weights of a row.
+// Thread: GPU invocations (64 per workgroup) | Alloc: none
+// LLM: Same pairs, same order and same expression as matvec_bf16.comp: on the same weights the two must give the same bits (matvecFp8)
+
+// The codes of the rows, then their scales, one byte each (the exponent field of the float; 0: the block is zero). The
+// workgroups share the rows and the columns as in matvec_bf16.comp.
+#version 450
+layout(local_size_x = 64) in;
+layout(constant_id = 0) const uint HALTABLE = 0u;   // of a program that stops at its flag
+layout(std430, set = 0, binding = 0) readonly buffer Weights { uint w[]; };
+layout(std430, set = 0, binding = 1) readonly buffer Input { float x[]; };
+layout(std430, set = 0, binding = 2) writeonly buffer Output { float y[]; };
+layout(push_constant) uniform Parameters {
+    uint rows;
+    uint columns;
+    uint weightOffset;   // in words, of the first row
+    uint inputOffset;    // in floats
+    uint outputOffset;   // in floats
+} p;
+
+shared float partial[64 * 64];   // [row][invocation]: 16 KiB, what every Vulkan device provides
+
+// The value of an E4M3 code in the low byte: below 8 a subnormal, a multiple of 2^-9; above, only the bias moves.
+float value(uint code) {
+    const uint magnitude = code & 0x7Fu;
+    const uint bits = magnitude < 8u ? floatBitsToUint(float(magnitude) * 0.001953125) : (magnitude << 20u) + (120u << 23u);
+    return uintBitsToFloat(bits | ((code & 0x80u) << 24u));
+}
+
+void main() {
+    if (HALTABLE != 0u && floatBitsToUint(x[0]) != 0u) return;
+    const uint me       = gl_LocalInvocationID.x;
+    const uint firstRow = gl_WorkGroupID.x * 64u;
+    const uint rows     = min(64u, p.rows - firstRow);
+    const uint pairs    = p.columns / 2u;
+    const uint share    = (pairs + 63u) / 64u;
+    const uint begin = min(pairs, me * share), end = min(pairs, begin + share);
+    const uint blocks    = p.columns / 32u;
+    const uint scaleBase = p.weightOffset + p.rows * (p.columns / 4u);
+    for (uint r = 0u; r < rows; ++r) {
+        const uint base  = p.weightOffset + (firstRow + r) * (p.columns / 4u);
+        const uint first = (firstRow + r) * blocks;   // the scale byte of the row's first block
+        precise float sum = 0.0;
+        for (uint i = begin; i < end; ++i) {
+            const uint  codes = w[base + i / 2u] >> ((i & 1u) * 16u);
+            const uint  block = first + i / 16u;
+            const float scale = uintBitsToFloat(((w[scaleBase + block / 4u] >> ((block % 4u) * 8u)) & 0xFFu) << 23u);
+            const uint  xi    = p.inputOffset + 2u * i;
+            sum += (value(codes & 0xFFu) * scale) * x[xi] + (value((codes >> 8u) & 0xFFu) * scale) * x[xi + 1u];
+        }
+        partial[r * 64u + me] = sum;
+    }
+    barrier();
+    if (me >= rows) return;
+    precise float total = 0.0;
+    for (uint i = 0u; i < 64u; ++i) total += partial[me * 64u + i];
+    y[p.outputOffset + firstRow + me] = total;
+}

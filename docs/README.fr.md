@@ -2,7 +2,9 @@
 
 # LocalMind
 
-**Faites tourner de grands modèles de langage sur du matériel courant.**
+**Exécutez en local de grands modèles de langage, sur tout matériel.**
+
+Moteur d'inférence LLM local en C++23 · GPU par Vulkan · API compatible OpenAI · ni Python ni CUDA
 
 [![CI](https://github.com/BareNative/LocalMind/actions/workflows/ci.yml/badge.svg)](https://github.com/BareNative/LocalMind/actions/workflows/ci.yml)
 [![Release](https://img.shields.io/github/v/release/BareNative/LocalMind)](https://github.com/BareNative/LocalMind/releases)
@@ -12,16 +14,26 @@
 
 </div>
 
-LocalMind exécute un modèle avec une carte graphique de 16 à 32 Go, la mémoire vive de la machine et son SSD. Il mesure ce
-que la machine sait réellement faire (débits mémoire, PCIe, SSD), répartit les poids du modèle entre VRAM, RAM et SSD
-d'après ces mesures, et montre tout dans une interface en direct.
+LocalMind est un moteur et une interface open source pour l'**inférence locale de LLM** dont le but est de **tourner sur tout matériel** :
+avec une grosse carte graphique, une petite ou aucune. Un modèle n'a pas à tenir dans la carte graphique : LocalMind mesure ce que la machine sait réellement
+faire (débits mémoire, PCIe, SSD), répartit les poids entre VRAM, RAM et SSD d'après ces mesures, et montre tout en direct.
 
 La cible principale est **Mistral 5 Nano** (`mistralai/NemoChonk-Nano-95B-A7B-Preview` : 95 milliards de paramètres dont
 6,7 actifs par token, 59 Gio). C'est un mélange d'experts dont chaque token ne lit que 280 des 14 336 experts, ce qui rend
-la répartition sur trois niveaux de stockage praticable.
+la répartition sur trois niveaux de stockage praticable. Il exécute aussi les modèles Mistral denses (7B v0.3, Nemo, Small, Ministral).
 
 Écrit en C++23 (modules), avec [WebFront](https://github.com/ambroise-leclerc/WebFront) pour l'interface et
 [cppmcache](https://github.com/ambroise-leclerc/cppmcache) comme cache de compilation.
+
+## Pourquoi LocalMind
+
+- **Des modèles plus grands que votre VRAM** : trois niveaux de stockage, les experts les plus sollicités au plus près du calcul.
+- **Un placement mesuré** : le plan part des débits de votre machine, pas de sa fiche technique.
+- **Vulkan, pas CUDA** : le moteur GPU s'appuie sur le pilote graphique ; sans GPU, le moteur CPU fait le travail.
+- **Une API prête à brancher** : compatible OpenAI, avec flux, raisonnement séparé et appel de fonctions.
+- **Vos données restent chez vous** : l'inférence tourne sur votre machine ; le modèle est téléchargé une fois depuis Hugging Face.
+- **Vous voyez ce qui se passe** : matériel, placement, moteur et requêtes en direct.
+- **Vérifié contre des références** : tokenizers contre `mistral-common`, modèles denses contre `transformers`.
 
 ## Visite
 
@@ -48,13 +60,16 @@ la répartition sur trois niveaux de stockage praticable.
 | Inventaire matériel, télémétrie, sondes de débit (RAM, PCIe, SSD) | fonctionne sous Linux ; Windows et macOS sont compilés et testés par la CI, mais pas essayés sur du vrai matériel |
 | Hugging Face : recherche, lecture d'un dépôt sans le télécharger, téléchargements reprenables | fonctionne |
 | Planificateur de placement VRAM / RAM / SSD | fonctionne ; vitesses estimées à partir des débits |
-| Tokenizer Tekken (v15) et format de conversation | fonctionne ; comparé jeton à jeton à `mistral-common` |
+| Tokenizers Tekken (v3 à v15) et SentencePiece (v3), avec leurs formats de conversation | fonctionne ; comparé jeton à jeton à `mistral-common` |
 | Moteur Mistral 5 Nano sur CPU (référence) | fonctionne : texte, raisonnement, émulation FP8 de l'entraînement |
 | API HTTP compatible OpenAI (flux, raisonnement séparé, appel de fonctions) | fonctionne en local ; testée avec le client Python d'OpenAI |
-| Moteur GPU Vulkan : tronc et tête en VRAM, cache d'experts rempli à la demande, experts absents calculés par le CPU | fonctionne sur Radeon (RADV) ; pas encore essayé sur NVIDIA, Intel ni Apple |
+| Moteur GPU Vulkan : tronc et tête en VRAM, cache d'experts rempli à la demande, experts absents calculés par le CPU | fonctionne sur Radeon (RADV) et sur un Apple M2 de 16 Go (MoltenVK), sans cache d'experts sur ce dernier ; pas encore essayé sur NVIDIA ni Intel |
 | Prédiction multi-tokens (MTP) : brouillon de trois tokens jugé par le tronc | fonctionne ; accélère sur CPU, ralentit sur GPU, où elle n'est donc pas chargée ([ADR 0010](adr/0010-charger-le-drafter-la-ou-il-accelere.md)) |
-| Niveau SSD explicite (lecture directe), profil d'usage persistant, image | à faire |
-| Anciens modèles Mistral (denses) | détectés et planifiés, pas encore exécutés |
+| Niveau SSD : les experts qui ne tiennent pas en RAM sont lus par E/S directes dans une arène en RAM ([ADR 0013](adr/0013-lectures-directes-des-experts.md)) | fonctionne sous Linux ; compilé et testé sous Windows et macOS par la CI |
+| Profil d'usage des experts gardé d'une session à l'autre utilisé par le planificateur et pour remplir les caches d'experts au chargement ([ADR 0014](adr/0014-profil-d-usage-des-experts.md)) | fonctionne |
+| Experts routés d'un bloc lancés avant son mélangeur, pendant la génération ([ADR 0015](adr/0015-experts-lances-avant-le-melangeur.md)) | fonctionne ; 8 à 14 % de tokens/s en plus avec un GPU, aucun gain sans |
+| Image | à faire |
+| Modèles Mistral denses (7B v0.3, Nemo, Small, Ministral) | s'exécutent sur le CPU, les couches qui tiennent en VRAM sur le GPU ; logits comparés à `transformers`. Pas encore les quantifiés (Ministral 3) |
 
 ## Performances
 
@@ -124,6 +139,28 @@ un jeton, voir plus bas).
 Les modèles sont cherchés dans le cache Hugging Face (`~/.cache/huggingface/hub`) et dans le dossier de LocalMind
 (`--models <dossier>` ou `LOCALMIND_MODELS`). Un jeton `HF_TOKEN` est transmis pour les dépôts à accès restreint.
 
+Quand les experts routés ne tiennent pas tous en mémoire, ils sont lus par E/S directes, selon le plan de placement ;
+`--expert-ram <Gio>` fixe la taille de cette arène pour `--run` (0 : les fichiers de poids restent projetés en mémoire).
+
+`--vram <Gio>` limite la mémoire du périphérique que `--run` donne aux poids ; ce qui n'y tient pas reste sur le CPU.
+
+`--int8-experts` calcule les experts routés avec des produits entiers W4A8 (activations int8), plus rapides sur le
+processeur mais qui ne sont pas l'arithmétique de l'entraînement : les sorties diffèrent. Une carte dont le pilote a les produits
+scalaires entiers condensés les calcule de même ; avec toute autre, les experts restent en flottants. Les produits
+flottants restent le réglage par défaut et la référence.
+
+### Outils
+
+L'interface peut proposer au modèle quelques fonctions intégrées, en lecture seule : la date et l'heure et, avec
+`--tools-dir <dossier>`, la liste et la lecture de ce dossier (les liens ne sont pas suivis). Chaque appel attend que vous
+l'approuviez ou le refusiez ; un appel refusé ne s'exécute jamais. Elles sont désactivées quand le serveur écoute au-delà de
+la machine locale. Vos propres fonctions, écrites dans le panneau des outils, sont seulement affichées : un client de l'API
+exécute les siennes.
+
+```sh
+build/localmind --tools-dir ~/notes
+```
+
 ## API compatible OpenAI
 
 Le modèle chargé dans l'interface est servi sur le même port, sous `/v1` :
@@ -178,6 +215,8 @@ n'a pas les moyens. `build/localmind_tests --list` les liste, `--exact "<titre>"
 quand leur variable d'environnement est donnée :
 
 - `LOCALMIND_TEST_TEKKEN=<tekken.json>` : le tokenizer est comparé jeton à jeton aux ids de `mistral-common` (la CI le fait) ;
+- `LOCALMIND_TEST_TEKKEN_DIR=<dossier>` : de même pour les versions v3 à v13, chacune lue dans `<version>/tekken.json` ;
+- `LOCALMIND_TEST_SPM=<tokenizer.model.v3>` : de même pour le tokenizer SentencePiece de Mistral 7B Instruct v0.3 ;
 - `LOCALMIND_TEST_SOFTWARE_GPU=1` : les produits Vulkan sont aussi comparés à ceux du CPU sur un rastériseur logiciel
   (lavapipe, avec `VK_DRIVER_FILES=/usr/share/vulkan/icd.d/lvp_icd.json`), ce que fait la CI sous Linux ;
 - `LOCALMIND_TEST_MODEL=<owner/name>` : une course longue avec le vrai modèle (2 600 tokens par défaut, au-delà de

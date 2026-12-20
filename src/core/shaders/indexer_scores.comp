@@ -1,0 +1,49 @@
+// SPDX-License-Identifier: Apache-2.0 OR CECILL-B
+// Author: Ambroise Leclerc
+// Created: 2026-12-19
+//
+// LocalMind — shaders
+// Role: The indexer's score of every cached position: the weighted sum over its heads of the positive parts of their dot products with the position's key.
+// Thread: GPU invocations (64 per workgroup) | Alloc: none
+// LLM: The arithmetic of lm::kernels::indexerSelect before its selection; the order of the sums differs, the scores may by a few ulp
+
+#version 450
+layout(local_size_x = 64) in;
+layout(constant_id = 0) const uint HALTABLE = 0u;   // of a program that stops at its flag
+layout(std430, set = 0, binding = 1) buffer Work { uint s[]; };   // floats as their bits
+layout(push_constant) uniform Parameters {
+    uint positions;
+    uint heads;
+    uint width;       // of a key, a multiple of 4; one scale each
+    uint codesAt;
+    uint scalesAt;
+    uint queryAt;     // heads x width
+    uint weightsAt;   // heads
+    uint outputAt;
+    float headScale;  // of every weight
+} p;
+float load(uint at) { return uintBitsToFloat(s[at]); }
+void store(uint at, float value) { s[at] = floatBitsToUint(value); }
+// The value of an E4M3 code: below 8 a subnormal, a multiple of 2^-9; above, only the bias moves.
+float e4m3(uint code) {
+    const uint magnitude = code & 0x7Fu;
+    const uint bits = magnitude < 8u ? floatBitsToUint(float(magnitude) * 0.001953125) : (magnitude << 20u) + (120u << 23u);
+    return uintBitsToFloat(bits | ((code & 0x80u) << 24u));
+}
+
+void main() {
+    if (HALTABLE != 0u && s[0] != 0u) return;
+    const uint j = gl_GlobalInvocationID.x;
+    if (j >= p.positions) return;
+    const float scale = load(p.scalesAt + j);
+    float score = 0.0;
+    for (uint h = 0u; h < p.heads; ++h) {
+        float dot = 0.0;
+        for (uint i = 0u; i < p.width; ++i) {
+            const uint code = s[p.codesAt + j * (p.width / 4u) + i / 4u] >> (8u * (i % 4u));
+            dot += load(p.queryAt + h * p.width + i) * (e4m3(code & 0xFFu) * scale);
+        }
+        score += (load(p.weightsAt + h) * p.headScale) * max(0.0, dot);
+    }
+    store(p.outputAt + j, score);
+}

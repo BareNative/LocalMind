@@ -2,7 +2,9 @@
 
 # LocalMind
 
-**Run large language models on everyday hardware.**
+**Run large language models locally, on any hardware.**
+
+Local LLM inference engine in C++23 · Vulkan GPU · OpenAI-compatible API · no Python, no CUDA
 
 [![CI](https://github.com/BareNative/LocalMind/actions/workflows/ci.yml/badge.svg)](https://github.com/BareNative/LocalMind/actions/workflows/ci.yml)
 [![Release](https://img.shields.io/github/v/release/BareNative/LocalMind)](https://github.com/BareNative/LocalMind/releases)
@@ -12,16 +14,26 @@
 
 </div>
 
-LocalMind runs a model on a 16 to 32 GB graphics card, the machine's RAM and its SSD. It measures what the machine can
-really do (memory, PCIe and SSD throughput), spreads the model weights across VRAM, RAM and SSD from those measurements,
-and shows all of it in a live interface.
+LocalMind is an open-source engine and interface for **local LLM inference** whose goal is to **run on any hardware**: with a
+large graphics card, a small one or none. A model does not have to fit in the graphics card: LocalMind measures what the machine can really do (memory, PCIe and SSD
+throughput), spreads the weights across VRAM, RAM and SSD from those measurements, and shows all of it live.
 
 The primary target is **Mistral 5 Nano** (`mistralai/NemoChonk-Nano-95B-A7B-Preview`: 95 billion parameters, of which
 6.7 billion are active for each token, 59 GiB). It is a mixture of experts in which each token reads only 280 of the
-14,336 experts, which is what makes three storage tiers practical.
+14,336 experts, which is what makes three storage tiers practical. It also runs the dense Mistral models (7B v0.3, Nemo, Small, Ministral).
 
 Written in C++23 (modules), with [WebFront](https://github.com/ambroise-leclerc/WebFront) for the interface and
 [cppmcache](https://github.com/ambroise-leclerc/cppmcache) as compiler cache.
+
+## Why LocalMind
+
+- **Models larger than your VRAM**: three storage tiers, with the most used experts closest to the compute.
+- **Measured placement**: the plan starts from the throughput of your machine, not from its data sheet.
+- **Vulkan, not CUDA**: the GPU engine uses the graphics driver; without a GPU, the CPU engine does the work.
+- **Drop-in API**: OpenAI-compatible, with streaming, separate reasoning and function calling.
+- **Private by design**: inference runs on your machine; the model is downloaded once from Hugging Face.
+- **You see what happens**: a live view of the hardware, the placement, the engine and every request.
+- **Checked against references**: tokenisers against `mistral-common`, dense models against `transformers`.
 
 ## A tour
 
@@ -50,13 +62,16 @@ The interface is currently in French.
 | Hardware inventory, telemetry, throughput probes (RAM, PCIe, SSD) | works on Linux; Windows and macOS build and pass the tests in CI, but have not been tried on real hardware |
 | Hugging Face: search, reading a repository without downloading it, resumable downloads | works |
 | VRAM / RAM / SSD placement planner | works; speeds are estimated from the throughput figures |
-| Tekken tokeniser (v15) and conversation format | works; compared token by token with `mistral-common` |
+| Tekken (v3 to v15) and SentencePiece (v3) tokenisers, with their conversation formats | works; compared token by token with `mistral-common` |
 | Mistral 5 Nano engine on the CPU (reference) | works: text, reasoning, FP8 emulation of the training |
 | OpenAI-compatible HTTP API (streaming, separate reasoning, function calling) | works locally; tested with OpenAI's Python client |
-| Vulkan GPU engine: trunk and head in VRAM, expert cache filled on demand, missing experts computed by the CPU | works on Radeon (RADV); not yet tried on NVIDIA, Intel or Apple |
+| Vulkan GPU engine: trunk and head in VRAM, expert cache filled on demand, missing experts computed by the CPU | works on Radeon (RADV) and on an Apple M2 with 16 GB (MoltenVK), without expert cache there; not yet tried on NVIDIA or Intel |
 | Multi-token prediction (MTP): three drafted tokens judged by the trunk | works; faster on the CPU, slower on the GPU, where it is therefore not loaded ([ADR 0010](docs/adr/0010-charger-le-drafter-la-ou-il-accelere.md)) |
-| Explicit SSD tier (direct reads), persistent usage profile, image input | to do |
-| Older (dense) Mistral models | detected and planned, not yet run |
+| SSD tier: experts that do not fit in RAM read with direct I/O into a RAM arena ([ADR 0013](docs/adr/0013-lectures-directes-des-experts.md)) | works on Linux; built and tested on Windows and macOS in CI |
+| Expert usage profile kept from one session to the next used by the planner and to fill the expert caches at load ([ADR 0014](docs/adr/0014-profil-d-usage-des-experts.md)) | works |
+| Routed experts of a block started before its mixer, while generating ([ADR 0015](docs/adr/0015-experts-lances-avant-le-melangeur.md)) | works; 8 to 14 % more tokens/s with a GPU, no gain without |
+| Image input | to do |
+| Dense Mistral models (7B v0.3, Nemo, Small, Ministral) | run on the CPU, the layers that fit in VRAM on the GPU; logits compared with `transformers`. Quantised ones (Ministral 3) not yet |
 
 ## Performance
 
@@ -126,6 +141,27 @@ see below).
 Models are looked up in the Hugging Face cache (`~/.cache/huggingface/hub`) and in LocalMind's folder (`--models <dir>`
 or `LOCALMIND_MODELS`). An `HF_TOKEN` is passed on for gated repositories.
 
+When the routed experts do not all fit in memory, they are read with direct I/O, as the placement plan says;
+`--expert-ram <GiB>` sets the size of that arena for `--run` (0: leave the weight files memory-mapped).
+
+`--vram <GiB>` limits the device memory `--run` gives to the weights; what does not fit stays on the CPU.
+
+`--int8-experts` computes the routed experts with integer W4A8 products (int8 activations), faster on the processor but not
+the arithmetic the model was trained with: the outputs differ. An adapter whose driver has packed integer
+dot products computes them the same way; with any other, the experts stay in floats. The float products stay the default
+and the reference.
+
+### Tools
+
+The interface can offer the model a few built-in, read-only functions: the date and time and, with `--tools-dir <folder>`,
+the listing and reading of that folder (links are not followed). Each call waits until you approve or refuse it; a refused
+call never runs. They are switched off when the server listens beyond this machine. Functions of your own, written in the
+tools panel, are only shown: an API client runs its own.
+
+```sh
+build/localmind --tools-dir ~/notes
+```
+
 ## OpenAI-compatible API
 
 The model loaded in the interface is served on the same port, under `/v1`:
@@ -179,6 +215,8 @@ The tests are scenarios of WebFront's BDD framework; CTest counts one per scenar
 `build/localmind_tests --list` lists them, `--exact "<title>"` runs one. Extra checks are enabled by environment variables:
 
 - `LOCALMIND_TEST_TEKKEN=<tekken.json>`: the tokeniser is compared token by token with the ids of `mistral-common` (CI does this);
+- `LOCALMIND_TEST_TEKKEN_DIR=<folder>`: the same for the versions v3 to v13, each read from `<version>/tekken.json`;
+- `LOCALMIND_TEST_SPM=<tokenizer.model.v3>`: the same for the SentencePiece tokeniser of Mistral 7B Instruct v0.3;
 - `LOCALMIND_TEST_SOFTWARE_GPU=1`: the Vulkan products are also compared with the CPU ones on a software rasteriser
   (lavapipe, with `VK_DRIVER_FILES=/usr/share/vulkan/icd.d/lvp_icd.json`), which is what CI does on Linux;
 - `LOCALMIND_TEST_MODEL=<owner/name>`: a long run with the real model (2,600 tokens by default, past `dsa.topk`, where the

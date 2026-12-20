@@ -1,0 +1,98 @@
+// SPDX-License-Identifier: Apache-2.0 OR CECILL-B
+// Author: Ambroise Leclerc
+// Created: 2026-12-19
+//
+// LocalMind — shaders
+// Role: The k highest of n scores, ties to the lowest index, written as indices in increasing order: a radix selection of the k-th score byte by byte, then a compaction by blocks of 64.
+// Thread: GPU invocations (64 per workgroup) | Alloc: none
+// LLM: The selection of lm::kernels::indexerSelect; needs n >= k > 0, and scratch of 259 + 2 blocks words. No vkCmdFillBuffer within a program: MoltenVK then lost
+// the dispatches that followed
+
+#version 450
+layout(local_size_x = 64) in;
+layout(constant_id = 0) const uint HALTABLE = 0u;   // of a program that stops at its flag
+layout(std430, set = 0, binding = 1) buffer Work { uint s[]; };   // floats as their bits
+layout(push_constant) uniform Parameters {
+    uint pass;        // 5: clear the histogram; 0: histogram of a byte; 1: pick its bin; 2: count a block; 3: offsets of the blocks; 4: write a block
+    uint count;
+    uint k;
+    uint byteIndex;   // 3 first
+    uint scoresAt;
+    uint scratchAt;   // histogram (256), prefix, remaining, spare, then per block: above and equal counts
+    uint outputAt;    // k indices
+} p;
+
+// A score's bits in an order of unsigned integers.
+uint key(uint index) {
+    uint bits = s[p.scoresAt + index];
+    if ((bits & 0x7FFFFFFFu) == 0u) bits = 0u;   // -0 and +0 are equal
+    return (bits & 0x80000000u) != 0u ? ~bits : bits | 0x80000000u;
+}
+
+void main() {
+    if (HALTABLE != 0u && s[0] != 0u) return;
+    const uint i      = gl_GlobalInvocationID.x;
+    const uint prefix = p.scratchAt + 256u, remaining = p.scratchAt + 257u, blocksAt = p.scratchAt + 259u;
+    const uint blocks = (p.count + 63u) / 64u;
+    if (p.pass == 5u) {
+        if (i < 256u) s[p.scratchAt + i] = 0u;
+        return;
+    }
+    if (p.pass == 0u) {
+        if (i >= p.count) return;
+        const uint value = key(i);
+        const uint shift = p.byteIndex * 8u;
+        if (p.byteIndex != 3u && (value >> (shift + 8u)) != (s[prefix] >> (shift + 8u))) return;
+        atomicAdd(s[p.scratchAt + ((value >> shift) & 0xFFu)], 1u);
+        return;
+    }
+    if (p.pass == 1u) {
+        if (i != 0u) return;
+        uint left = p.byteIndex == 3u ? p.k : s[remaining];
+        uint bin  = 255u;
+        while (bin > 0u && s[p.scratchAt + bin] < left) {
+            left -= s[p.scratchAt + bin];
+            --bin;
+        }
+        s[prefix]    = (p.byteIndex == 3u ? 0u : s[prefix]) | (bin << (p.byteIndex * 8u));
+        s[remaining] = left;
+        for (uint b = 0u; b < 256u; ++b) s[p.scratchAt + b] = 0u;
+        return;
+    }
+    const uint threshold = s[prefix];
+    if (p.pass == 2u) {
+        if (i >= blocks) return;
+        uint above = 0u, equal = 0u;
+        for (uint j = i * 64u; j < min(p.count, i * 64u + 64u); ++j) {
+            const uint value = key(j);
+            above += uint(value > threshold);
+            equal += uint(value == threshold);
+        }
+        s[blocksAt + 2u * i]      = above;
+        s[blocksAt + 2u * i + 1u] = equal;
+        return;
+    }
+    if (p.pass == 3u) {
+        if (i != 0u) return;
+        uint ties = s[remaining], taken = 0u, seen = 0u;
+        for (uint b = 0u; b < blocks; ++b) {
+            const uint above = s[blocksAt + 2u * b], equal = s[blocksAt + 2u * b + 1u];
+            const uint here = seen < ties ? min(equal, ties - seen) : 0u;
+            s[blocksAt + 2u * b]      = taken;   // where the block writes
+            s[blocksAt + 2u * b + 1u] = here;    // how many of its ties it takes
+            taken += above + here;
+            seen += equal;
+        }
+        return;
+    }
+    if (i >= blocks) return;
+    uint to = p.outputAt + s[blocksAt + 2u * i], ties = s[blocksAt + 2u * i + 1u];
+    for (uint j = i * 64u; j < min(p.count, i * 64u + 64u); ++j) {
+        const uint value = key(j);
+        if (value > threshold) s[to++] = j;
+        else if (value == threshold && ties > 0u) {
+            s[to++] = j;
+            --ties;
+        }
+    }
+}

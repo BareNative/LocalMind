@@ -20,9 +20,11 @@
 #include <fstream>
 #include <memory>
 #include <mutex>
+#include <optional>
 #include <string>
 #include <string_view>
 #include <thread>
+#include <utility>
 #include <vector>
 
 import lm.engine;
@@ -32,7 +34,9 @@ import lm.json;
 import lm.model;
 import lm.openai;
 import lm.plan;
+import lm.profile;
 import lm.tokenizer;
+import lm.tools;
 import lm.trace;
 import lm.util;
 
@@ -51,6 +55,8 @@ namespace {
         double                        benchFraction = -1;   // < 0: no probe running
         std::function<void(const std::string&)> sink, generationSink;
         trace::History                history;   // the last requests, in memory only (docs/adr/0008)
+        std::optional<tools::Builtins> builtins;   // set once at start; none beyond the local machine (docs/adr/0012)
+        tools::Approvals               approvals;  // the calls of the interface that wait for the user
 
         // Engine: one model, one generation at a time.
         std::mutex                      engineMutex;        // held while loading or generating
@@ -64,6 +70,8 @@ namespace {
         double                          engineFraction = -1;
         bool                            generating     = false;
         std::atomic<bool>               stopGeneration{false};
+        std::atomic<int>                engineWanted{0};   // requests waiting for engineMutex: the warm-up gives way to them
+        std::uint64_t                   engineEpoch = 0;   // which engine is loaded, guarded by engineMutex
         engine::Stats                   liveStats;           // guarded by `mutex`
         Json                            engineDescription;   // guarded by `mutex`
         double                          liveTokensPerSecond = 0;
@@ -73,6 +81,8 @@ namespace {
 
         std::vector<std::thread>          workers;
         std::thread                       telemetry;
+        std::thread                       warmer;          // fills the expert caches, off the pool the calls run on
+        std::uint64_t                     warmEpoch = 0;   // the engine it has to warm up, guarded by `mutex`; 0: none
         std::deque<std::function<void()>> queue;
         std::condition_variable           wake;
         bool                              stopping = false;
@@ -98,6 +108,67 @@ namespace {
 
     std::unique_ptr<Services> services;
 
+    std::filesystem::path profilePath(const std::string& repository) {
+        return profile::pathOf(util::dataDirectory(), repository);
+    }
+
+    /// Says that a request waits for the engine, for as long as it lives.
+    struct Wanted {
+        explicit Wanted(Services& s) : count(s.engineWanted) { ++count; }
+        ~Wanted() { --count; }
+        Wanted(const Wanted&)            = delete;
+        Wanted& operator=(const Wanted&) = delete;
+        std::atomic<int>& count;
+    };
+
+    /// Fills the expert caches of the engine of that epoch from its profile, a few experts at a time while no request wants
+    /// the engine.
+    void warmUp(Services& s, std::uint64_t epoch) {
+        while (!s.shuttingDown) {
+            if (s.engineWanted == 0) {
+                const std::scoped_lock engineLock(s.engineMutex);
+                if (s.engineEpoch != epoch || !s.engine) return;
+                try {
+                    if (!s.engine->warm(32)) return;
+                }
+                catch (const std::exception& e) {
+                    std::fprintf(stderr, "LocalMind: the expert caches could not be filled: %s\n", e.what());
+                    return;
+                }
+            }
+            std::this_thread::sleep_for(std::chrono::milliseconds(s.engineWanted == 0 ? 1 : 20));
+        }
+    }
+
+    void warmLoop(Services& s) {
+        while (true) {
+            std::uint64_t epoch = 0;
+            {
+                std::unique_lock lock(s.mutex);
+                s.wake.wait(lock, [&] { return s.stopping || s.warmEpoch != 0; });
+                if (s.stopping) return;
+                epoch = std::exchange(s.warmEpoch, 0);
+            }
+            warmUp(s, epoch);
+        }
+    }
+
+    /// Adds what the loaded model selected to its saved profile; called once, before the engine goes. `engineMutex` held.
+    void saveProfile(Services& s) {
+        std::string repository;
+        {
+            const std::scoped_lock lock(s.mutex);
+            repository = s.engineRepository;
+        }
+        if (s.engine && !repository.empty()) profile::record(profilePath(repository), s.engine->expertUsage());
+    }
+
+    /// The request with the hit rates measured on this model, when a profile of it was saved.
+    plan::Request profiled(const model::ModelInfo& info, plan::Request request) {
+        if (const auto saved = profile::load(profilePath(info.repository))) request.expertShare = saved->cumulativeShare();
+        return request;
+    }
+
     Json benchmarksJson(Services& s) {
         const std::scoped_lock lock(s.mutex);
         return Json::object().set("memory", s.memoryBench).set("gpu", s.gpuBench).set("disk", s.diskBench);
@@ -108,29 +179,49 @@ namespace {
         if (arguments["contextTokens"].isNumber()) request.contextTokens = static_cast<std::uint64_t>(std::max<std::int64_t>(1024, arguments["contextTokens"].asInt()));
         request.drafter = arguments["drafter"].asBool(true);
         request.vision  = arguments["vision"].asBool(false);
+        request.trainedQuantization = arguments["trainedQuantization"].asBool(true);
         return request;
     }
 
-    /// What the plan says about the drafter for the way the engine will compute: on the adapter `gpu`, or on the CPU alone
-    /// when negative. A caller that names `drafter` does not ask.
-    bool planDrafter(Services& s, const model::ModelInfo& info, const plan::Request& request, int gpu) {
+    /// The plan for the way the engine will compute: on the adapter `gpu`, or on the CPU alone when negative.
+    plan::Plan planFor(Services& s, const model::ModelInfo& info, const plan::Request& request, int gpu) {
         auto machine = s.machine();
         if (gpu < 0) machine.hasGpu = false, machine.unified = false;
-        return plan::place(info, machine, request).drafter;
+        return plan::place(info, machine, profiled(info, request));
+    }
+
+    /// The memory of the expert arena: none while every routed expert fits in memory, else what the plan leaves for them.
+    std::uint64_t arenaOf(const plan::Plan& plan, const model::ModelInfo& info) {
+        if (plan.expertsSsd == 0) return 0;
+        return std::max<std::uint64_t>(std::uint64_t{plan.expertsRam} * info.weights.bytesPerExpert, 1);
+    }
+
+    /// What the engine may take of a unified memory: what the plan found available, less what stays on the host (the
+    /// embedding table and the expert arena). 0, no cap, on the CPU alone and on an adapter with a memory of its own.
+    std::uint64_t deviceLimit(Services& s, const model::ModelInfo& info, const plan::Plan& placement, int gpu, std::uint64_t arenaBytes) {
+        if (gpu < 0 || !s.machine().unified) return 0;
+        const std::uint64_t host = info.weights.embeddingBytes + arenaBytes;
+        return placement.vramBudget > host ? placement.vramBudget - host : 1;   // 1: nothing fits, which 0 would not say
+    }
+
+    /// An arena of `gib` GiB.
+    std::uint64_t arenaOfGiB(double gib) {
+        return gib > 0 ? static_cast<std::uint64_t>(std::min(gib, 1.0e6) * static_cast<double>(std::uint64_t{1} << 30)) : 0;
     }
 
     Json describeModel(Services& s, const model::ModelInfo& info, const plan::Request& request, bool withPresets) {
-        const auto machine = s.machine();
-        Json       out     = Json::object();
+        const auto machine  = s.machine();
+        const auto measured = profiled(info, request);
+        Json       out      = Json::object();
         out.set("info", model::toJson(info));
         out.set("machine", plan::toJson(machine));
-        out.set("plan", plan::toJson(plan::place(info, machine, request)));
+        out.set("plan", plan::toJson(plan::place(info, machine, measured)));
         if (withPresets) {
             Json presets = Json::array();
             for (const auto& preset : plan::presets()) {
                 model::ModelInfo remote = info;
                 remote.complete         = true;   // disk space of a reference machine is not this machine's
-                presets.push(Json::object().set("machine", plan::toJson(preset)).set("plan", plan::toJson(plan::place(remote, preset, request))));
+                presets.push(Json::object().set("machine", plan::toJson(preset)).set("plan", plan::toJson(plan::place(remote, preset, measured))));
             }
             out.set("presets", std::move(presets));
         }
@@ -195,11 +286,12 @@ namespace {
     /// Runs one generation on the loaded model, one at a time, and hands `sink` the events with whole characters only
     /// (a token may end in the middle of a UTF-8 character; control tokens arrive with an empty text). `sink` returns
     /// false to stop. Throws when no model is loaded.
-    engine::Stats generate(Services& s, const std::vector<ChatMessage>& messages, const engine::SamplingOptions& request, const std::function<bool(const engine::TokenEvent&, const Tokenizer&)>& sink, const std::string& expectedModel = {}, const std::function<void()>& start = {}, const std::string& traceId = {}, const std::string& source = {}) {
+    engine::Stats generate(Services& s, const std::vector<ChatMessage>& messages, const engine::SamplingOptions& request, const std::function<bool(const engine::TokenEvent&, const Tokenizer&)>& sink, const std::string& expectedModel = {}, const std::function<void()>& start = {}, const std::string& traceId = {}, const std::string& source = {}, std::vector<ToolCall>* calls = nullptr) {
         // The stop of the interface and the departure of a client of the API both interrupt a generation, even while it reads its prompt.
         engine::SamplingOptions sampling = request;
         sampling.cancelled               = [&s, outer = request.cancelled] { return s.stopGeneration.load() || s.shuttingDown.load() || (outer && outer()); };
         // A request queued behind another leaves the queue when its client goes.
+        const Wanted     wanted(s);
         std::unique_lock engineLock(s.engineMutex, std::defer_lock);
         while (!engineLock.try_lock()) {
             if (start) start();   // it waits for its turn: the answer starts, to notice that its client goes
@@ -236,7 +328,8 @@ namespace {
             const std::scoped_lock lock(s.mutex);
             events = s.generationSink;
         }
-        trace::Recorder recorder(traceId, sampling.maxTokens);
+        // The page chooses the id of its requests and may choose one again: its calls are named after a fresh one.
+        trace::Recorder recorder(traceId, sampling.maxTokens, {}, source == "interface" ? openai::newCompletionId() : std::string{});
         recorder.describe(source, repositoryName(s), messages, sampling);
         const auto      publish = [&](const std::vector<Json>& list) {
             if (events && !traceId.empty())
@@ -285,10 +378,50 @@ namespace {
         const auto closing = recorder.finish(stats);
         remember(s, recorder, stats);
         publish(closing);
+        // A generation the user stopped asks for nothing.
+        if (calls && stats.stopReason != "cancelled") *calls = recorder.readyCalls();
         const std::scoped_lock lock(s.mutex);
         s.generating = false;
         s.liveStats  = stats;
         return stats;
+    }
+
+    void notify(Services& s, const Json& event) {
+        std::function<void(const std::string&)> sink;
+        {
+            const std::scoped_lock lock(s.mutex);
+            sink = s.generationSink;
+        }
+        if (sink) sink(event.dump());
+    }
+
+    /// The end of a call, told to every window: the conversation that made the call gives `content` back to the model.
+    Json settle(Services& s, const tools::Pending& pending, const tools::Outcome& outcome, const char* state, double duration) {
+        Json event = Json::object();
+        event.set("type", "tool_result").set("requestId", pending.requestId).set("callId", pending.call.id).set("content", outcome.content);
+        event.set("state", state).set("duration", duration).set("truncated", outcome.truncated);
+        notify(s, event);
+        return event;
+    }
+
+    /// The calls of an answer of the interface that offered the built-in tools. When one of them is a built-in, every call of
+    /// the answer needs a result before the model can go on: the built-in ones wait for the user, the others fail at once.
+    /// A call that is not whole, or whose arguments are no JSON, is not among `calls`: the interface leaves it out of the
+    /// conversation it sends back, so it needs no result.
+    void awaitApproval(Services& s, const std::string& requestId, const std::vector<ToolCall>& calls) {
+        std::vector<tools::Pending> others, evicted;
+        Json                        waiting = Json::array();
+        for (const auto& call : calls)
+            if (s.builtins->has(call.name)) {
+                for (auto& old : s.approvals.add(requestId, call)) evicted.push_back(std::move(old));
+                waiting.push(Json::object().set("callId", call.id).set("name", call.name).set("arguments", call.arguments));
+            }
+            else
+                others.push_back({requestId, call});
+        if (waiting.items().empty()) return;
+        notify(s, Json::object().set("type", "tool_approval").set("requestId", requestId).set("calls", std::move(waiting)));
+        for (const auto& other : others) settle(s, other, {false, "LocalMind cannot run this function"}, "failed", 0);
+        for (const auto& old : evicted) settle(s, old, {false, "too many calls were waiting for a decision: this one was not run"}, "failed", 0);
     }
 
     Json dispatch(Services& s, const std::string& method, const Json& arguments) {
@@ -343,17 +476,32 @@ namespace {
             const auto       repository = arguments["repository"].asString();
             model::ModelInfo info;
             if (!s.hub->findLocal(repository, info)) throw std::runtime_error(repository + " is not on this machine");
+            const Wanted           wanted(s);
             const std::scoped_lock engineLock(s.engineMutex);
+            ++s.engineEpoch;
             {
                 const std::scoped_lock lock(s.mutex);
                 s.engineFraction = 0;
                 s.engineStage    = "starting";
             }
+            saveProfile(s);
+            {   // nothing is loaded while the next model comes, so that nothing is saved twice if it fails
+                const std::scoped_lock lock(s.mutex);
+                s.engineRepository.clear();
+                s.promptTokenizer.reset();
+                s.promptWindow = 0;
+            }
             s.engine.reset();
             engine::LoadOptions options;
             options.trainedQuantization = arguments["trainedQuantization"].asBool(true);
             options.gpu                 = arguments["gpu"].isNumber() ? static_cast<int>(arguments["gpu"].asInt()) : s.defaultGpu();
-            options.drafter             = arguments["drafter"].isNull() ? planDrafter(s, info, requestFrom(arguments), options.gpu) : arguments["drafter"].asBool(false);
+            const auto placement        = planFor(s, info, requestFrom(arguments), options.gpu);
+            options.drafter             = arguments["drafter"].isNull() ? placement.drafter : arguments["drafter"].asBool(false);
+            if (const auto saved = profile::load(profilePath(repository))) options.expertProfile = saved->weight;
+            options.prefetch            = arguments["prefetch"].asBool(true);
+            options.integerExperts      = arguments["integerExperts"].asBool(false);
+            options.expertArenaBytes    = arguments["expertArenaGiB"].isNumber() ? arenaOfGiB(arguments["expertArenaGiB"].asNumber()) : arenaOf(placement, info);
+            options.vramLimitBytes      = deviceLimit(s, info, placement, options.gpu, options.expertArenaBytes);
             try {
                 s.engine = engine::load(info, options, [&](double fraction, const std::string& stage) {
                     const std::scoped_lock lock(s.mutex);
@@ -373,11 +521,17 @@ namespace {
             s.engineDescription = s.engine->description();
             s.promptTokenizer   = std::make_shared<const Tokenizer>(s.engine->tokenizer());
             s.promptWindow      = s.engine->contextWindow();
+            // The model is usable at once; its expert caches fill behind it.
+            s.warmEpoch = s.engineEpoch;
+            s.wake.notify_all();
             return Json::object().set("loaded", repository).set("engine", s.engineDescription);
         }
         if (method == "unload") {
             s.stopGeneration = true;
+            const Wanted           wanted(s);
             const std::scoped_lock engineLock(s.engineMutex);
+            ++s.engineEpoch;
+            saveProfile(s);
             s.engine.reset();
             const std::scoped_lock lock(s.mutex);
             s.engineRepository.clear();
@@ -399,6 +553,26 @@ namespace {
             s.stopGeneration = true;
             return Json::object().set("stopping", true);
         }
+        if (method == "builtinTools") {
+            Json out = Json::object();
+            out.set("enabled", s.builtins.has_value()).set("directory", s.builtins ? s.builtins->folder() : std::string{});
+            out.set("definitions", s.builtins ? s.builtins->definitions() : Json::array());
+            return out;
+        }
+        if (method == "pendingTools") {
+            Json calls = Json::array();
+            for (const auto& p : s.approvals.list()) calls.push(Json::object().set("requestId", p.requestId).set("callId", p.call.id).set("name", p.call.name).set("arguments", p.call.arguments));
+            return Json::object().set("calls", std::move(calls));
+        }
+        if (method == "runTool" || method == "refuseTool") {
+            const auto pending = s.approvals.take(arguments["callId"].asString());
+            if (!pending) throw std::runtime_error("no call of this id waits for a decision");
+            if (method == "refuseTool") return settle(s, *pending, {false, "The user refused this call."}, "refused", 0);
+            notify(s, Json::object().set("type", "tool_state").set("requestId", pending->requestId).set("callId", pending->call.id).set("state", "running"));
+            const auto begun   = std::chrono::steady_clock::now();
+            const auto outcome = s.builtins->run(pending->call.name, pending->call.arguments);   // a call waits only when there are built-ins
+            return settle(s, *pending, outcome, outcome.ok ? "done" : "failed", std::chrono::duration<double>(std::chrono::steady_clock::now() - begun).count());
+        }
         if (method == "chat") {
             std::vector<ChatMessage> messages;
             for (const auto& m : arguments["messages"].items()) {
@@ -408,9 +582,18 @@ namespace {
             }
             if (messages.empty()) throw std::runtime_error("no message");
             engine::SamplingOptions sampling;
+            Json offered = Json::array();
+            for (const auto& tool : arguments["tools"].items()) offered.push(tool);
+            const bool builtins = arguments["builtinTools"].asBool(false) && s.builtins;
+            if (builtins) {
+                for (const auto& tool : offered.items())
+                    if (s.builtins->has(tool["function"]["name"].asString())) throw std::runtime_error("tools: '" + tool["function"]["name"].asString() + "' is the name of a built-in tool");
+                const Json definitions = s.builtins->definitions();
+                for (const auto& tool : definitions.items()) offered.push(tool);
+            }
             // The functions the model may call: checked and normalised by the parser of the HTTP API, so that both offer the same.
-            if (!arguments["tools"].isNull() && !arguments["tools"].items().empty()) {
-                Json probe = Json::object().set("tools", arguments["tools"]).set("messages", Json::array().push(Json::object().set("role", "user").set("content", "x")));
+            if (!offered.items().empty()) {
+                Json probe = Json::object().set("tools", offered).set("messages", Json::array().push(Json::object().set("role", "user").set("content", "x")));
                 try {
                     sampling.tools = openai::parseChatRequest(probe).sampling.tools;
                 }
@@ -429,9 +612,11 @@ namespace {
             }
             auto requestId = arguments["requestId"].asString();
             if (requestId.empty()) requestId = openai::newCompletionId();   // the panels and the history follow a request by its name
-            const auto stats     = generate(s, messages, sampling, [&](const engine::TokenEvent& event, const Tokenizer&) {
+            std::vector<ToolCall> calls;
+            const auto stats     = generate(s, messages, sampling, [&](const engine::TokenEvent&, const Tokenizer&) {
                 return true;
-            }, {}, {}, requestId, "interface");
+            }, {}, {}, requestId, "interface", &calls);
+            if (builtins) awaitApproval(s, requestId, calls);
             Json result = engine::toJson(stats);
             result.set("requestId", requestId);
             if (sink) sink(Json(result).set("type", "done").dump());
@@ -488,8 +673,22 @@ std::string run(const RunOptions& options, const std::function<void(const std::s
         load.trainedQuantization = options.trainedQuantization;
         load.threads             = options.threads;
         load.gpu                 = options.gpu == -2 ? services->defaultGpu() : options.gpu;
-        load.drafter             = options.drafter < 0 ? planDrafter(*services, info, plan::Request{}, load.gpu) : options.drafter > 0;
+        load.vramBudgetBytes     = static_cast<std::uint64_t>(options.vramGiB * static_cast<double>(1U << 30));
+        plan::Request wanted;
+        wanted.trainedQuantization = load.trainedQuantization;
+        wanted.vramLimitBytes      = load.vramBudgetBytes;
+        const auto placement       = planFor(*services, info, wanted, load.gpu);
+        if (const auto saved = profile::load(profilePath(info.repository))) load.expertProfile = saved->weight;
+        load.drafter             = options.drafter < 0 ? placement.drafter : options.drafter > 0;
+        load.prefetch            = options.prefetch;
+        load.integerExperts      = options.integerExperts;
+        load.expertArenaBytes    = options.expertArenaGiB < 0 ? arenaOf(placement, info) : arenaOfGiB(options.expertArenaGiB);
+        load.vramLimitBytes      = deviceLimit(*services, info, placement, load.gpu, load.expertArenaBytes);
         const auto model = engine::load(info, load, progress);
+        // One prompt is all this run has: the caches are filled before it rather than beside it.
+        if (progress) progress(1.0, "filling the expert caches from the profile");
+        while (model->warm(64)) {
+        }
         std::vector<ChatMessage> messages;
         if (!options.system.empty()) messages.push_back({"system", options.system});
         messages.push_back({"user", options.prompt});
@@ -502,6 +701,7 @@ std::string run(const RunOptions& options, const std::function<void(const std::s
             if (out) out(event.text, event.reasoning);
             return true;
         });
+        profile::record(profilePath(info.repository), model->expertUsage());
         return engine::toJson(stats).set("engine", model->description()).dump();
     }
     catch (const std::exception& e) {
@@ -701,14 +901,17 @@ void handleHttp(const HttpRequest& request, const std::function<void(int, const 
 }
 
 const char* version() {
-    return "0.1.0";
+    return "0.2.0";
 }
 
 void start(const Options& options) {
     if (services) return;
     if (options.remote && options.apiToken.empty()) throw std::runtime_error("a server that listens beyond this machine needs an API token");
+    std::optional<tools::Builtins> builtins;   // made first: a folder that is not one is refused before anything starts
+    if (!options.remote) builtins.emplace(std::filesystem::path(std::u8string(options.toolsDirectory.begin(), options.toolsDirectory.end())));
     services     = std::make_unique<Services>();
     Services& s  = *services;
+    s.builtins   = std::move(builtins);
     s.inventory  = hw::probe();
     s.sampler    = std::make_unique<hw::Sampler>(s.inventory);
     s.lastSample = s.sampler->sample();
@@ -750,6 +953,7 @@ void start(const Options& options) {
             }
         });
     s.telemetry = std::thread([&s] { telemetryLoop(s); });
+    s.warmer    = std::thread([&s] { warmLoop(s); });
 }
 
 void stop() {
@@ -767,12 +971,15 @@ void stop() {
         services->httpIdle.wait(lock, [&] { return services->httpActive == 0; });
     }
     {
+        const Wanted           wanted(*services);
         const std::scoped_lock engineLock(services->engineMutex);   // waits for a generation in progress
+        saveProfile(*services);
         services->engine.reset();
     }
     services->wake.notify_all();
     for (auto& worker : services->workers) worker.join();
     services->telemetry.join();
+    services->warmer.join();
     services.reset();
 }
 

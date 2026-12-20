@@ -3,13 +3,20 @@
 // Created: 2026-12-18
 //
 // LocalMind — core
-// Role: Mistral "Tekken" tokeniser (tekken.json): a byte-pair encoder over a Unicode-aware pre-split, with the control tokens of the chat format.
+// Role: The Mistral tokenisers: Tekken (tekken.json, a byte-pair encoder over a Unicode-aware pre-split) and SentencePiece
+//       (tokenizer.model.v3, byte-pair merging with byte fallback), and the chat formats of versions v3 to v15.
 // Thread: any (read-only after construction) | Alloc: heap
-// LLM: Written from the file format, no dependency; checked token by token against mistral-common (tests/data/tokenizer_reference.json)
+// LLM: Both written from the file formats, no dependency; every version checked token by token against mistral-common (tests/data/tokenizer_reference*.json)
 
 module;
 #include <algorithm>
+#include <array>
+#include <bit>
+#include <charconv>
+#include <queue>
 #include <cstdint>
+#include <cstdlib>
+#include <iterator>
 #include <stdexcept>
 #include <string>
 #include <string_view>
@@ -35,7 +42,8 @@ struct ChatMessage {
 
 class Tokenizer {
 public:
-    /// Loads a tekken.json file; throws std::runtime_error when it cannot be read.
+    /// Loads a tekken.json file, or a SentencePiece model of chat format v3 (tokenizer.model.v3); throws std::runtime_error
+    /// when it cannot be read.
     explicit Tokenizer(const std::string& path);
 
     /// Plain text to token ids (no control token added).
@@ -44,12 +52,19 @@ public:
     /// Control tokens are skipped unless `withControl`.
     std::string decode(const std::vector<std::int32_t>& ids, bool withControl = false) const;
     std::string piece(std::int32_t id, bool withControl = false) const;
+    /// SentencePiece writes a space before the first word of a text: a reply read token by token drops its first one.
+    bool startsWithSpace() const { return sentencePiece; }
 
-    /// A conversation in the instruct format of the tokeniser version (v15: model settings before the first user
-    /// message, `[SYSTEM_PROMPT]`, `[INST]`), ready for the model to continue as the assistant.
-    /// `reasoningEffort`: low, high or max; empty for the default of the model.
+    /// A conversation in the instruct format of the tokeniser version, as mistral-common writes it, ready for the model to
+    /// continue as the assistant:
+    ///   v3   the system prompt is written at the head of the last user message; `[TOOL_CALLS]` then a JSON list of calls;
+    ///   v7   `[SYSTEM_PROMPT]` in place; tool results carry their call id before `[TOOL_CONTENT]`;
+    ///   v11  `[TOOL_CALLS]name[CALL_ID]id[ARGS]{arguments}`, one block per call;
+    ///   v13  `[TOOL_CALLS]name[ARGS]{arguments}`, results without ids, the tools before the first user message;
+    ///   v15  v13 with the model settings.
+    /// `reasoningEffort`: low, high or max; empty for the default of the model; only v15 writes it.
     /// `tools`: the functions the model may call, an array of {type: "function", function: {name, description, parameters}}
-    /// (null: none); they are written as the model settings are, before the first user message.
+    /// (null: none); written before the last user message up to v11, before the first one from v13 on.
     std::vector<std::int32_t> encodeChat(const std::vector<ChatMessage>& messages, const std::string& reasoningEffort = {}, const Json& tools = {}) const;
 
     std::int32_t control(std::string_view name) const;   // id of "[INST]", "</s>", ...; -1 when absent
@@ -69,6 +84,16 @@ private:
     std::unordered_map<std::string, std::uint32_t, Hash, std::equal_to<>> ranks;     // bytes -> rank
     std::string                                                          versionName, defaultEffort;
     std::int32_t                                                         bosId = 1, eosId = 2;
+    int                                                                  format = 0;   // 15 for "v15"
+    // SentencePiece: the pieces are kept with spaces for its "▁", its byte pieces as the byte they stand for.
+    bool                                                                 sentencePiece = false;
+    std::vector<float>                                                   scores;   // of `tokens`
+    std::array<std::int32_t, 256>                                        bytes{};  // id of the piece <0xNN>
+
+    void loadTekken(const std::string& path, const std::string& content);
+    void loadSentencePiece(const std::string& path, const std::string& content);
+    void encodeSentencePiece(std::string_view text, std::vector<std::int32_t>& out) const;
+
 
     void encodePiece(std::string_view piece, std::vector<std::int32_t>& out) const;
 };
@@ -262,11 +287,29 @@ std::vector<std::string_view> tekkenSplit(std::string_view text) {
 Tokenizer::Tokenizer(const std::string& path) {
     const auto text = util::readFile(path);
     if (!text) throw std::runtime_error("cannot read " + path);
-    const Json document = Json::parse(*text);
+    // A tekken.json is a JSON object, maybe after some blank space. A SentencePiece model is a protocol buffer: the tag of its
+    // first piece reads as a new line, but what follows is the length of that piece, never a brace.
+    const auto first = text->find_first_not_of(" \t\r\n");
+    if (first != std::string::npos && (*text)[first] == '{') loadTekken(path, *text);
+    else loadSentencePiece(path, *text);
+    if (tokens.empty()) throw std::runtime_error("empty vocabulary in " + path);
+    bosId = control("<s>");
+    eosId = control("</s>");
+}
+
+void Tokenizer::loadTekken(const std::string& path, const std::string& content) {
+    const Json document = Json::parse(content);
     versionName         = document["config"]["version"].asString();
     defaultEffort       = document["model_settings_builder"]["reasoning_effort"]["default"].asString();
     const auto specialCount = static_cast<std::size_t>(document["config"]["default_num_special_tokens"].asInt(0));
     specials.assign(specialCount, {});
+    format = versionName.size() > 1 && versionName[0] == 'v' ? std::atoi(versionName.c_str() + 1) : 0;
+    // The files of v3 and v7 leave the control tokens out: they are those mistral-common falls back to.
+    if (document["special_tokens"].items().empty()) {
+        static constexpr const char* standard[] = {"<unk>", "<s>", "</s>", "[INST]", "[/INST]", "[AVAILABLE_TOOLS]", "[/AVAILABLE_TOOLS]", "[TOOL_RESULTS]", "[/TOOL_RESULTS]", "[TOOL_CALLS]",
+                                                   "[IMG]", "<pad>", "[IMG_BREAK]", "[IMG_END]", "[PREFIX]", "[MIDDLE]", "[SUFFIX]", "[SYSTEM_PROMPT]", "[/SYSTEM_PROMPT]", "[TOOL_CONTENT]"};
+        for (std::size_t i = 0; i < std::size(standard) && i < specials.size(); ++i) specials[i] = standard[i];
+    }
     for (const auto& s : document["special_tokens"].items()) {
         const auto rank = static_cast<std::size_t>(s["rank"].asInt());
         if (rank >= specials.size()) specials.resize(rank + 1);
@@ -281,9 +324,182 @@ Tokenizer::Tokenizer(const std::string& path) {
         tokens.push_back(base64Decode(vocabulary[i]["token_bytes"].str()));
         ranks.emplace(tokens.back(), static_cast<std::uint32_t>(i));
     }
-    if (tokens.empty()) throw std::runtime_error("empty vocabulary in " + path);
-    bosId = control("<s>");
-    eosId = control("</s>");
+    (void)path;
+}
+
+namespace tokenizerDetail {
+
+/// Reads the fields of a protocol buffer message, as much of the format as a SentencePiece model uses.
+struct Protobuf {
+    std::string_view data;
+    std::uint32_t    field  = 0;
+    std::uint64_t    number = 0;   // varint and fixed values
+    std::string_view bytes{};      // length-delimited values
+
+    std::uint64_t varint() {
+        std::uint64_t value = 0;
+        for (int shift = 0; shift < 64 && !data.empty(); shift += 7) {
+            const auto byte = static_cast<unsigned char>(data.front());
+            data.remove_prefix(1);
+            value |= std::uint64_t{byte & 0x7FU} << shift;
+            if (!(byte & 0x80U)) return value;
+        }
+        throw std::runtime_error("SentencePiece model: a number is cut short");
+    }
+    bool next() {
+        if (data.empty()) return false;
+        const auto tag = varint();
+        field          = static_cast<std::uint32_t>(tag >> 3);
+        number         = 0;
+        bytes          = {};
+        const auto take = [&](std::uint64_t length) {
+            if (length > data.size()) throw std::runtime_error("SentencePiece model: a field is cut short");
+            const auto taken = data.substr(0, static_cast<std::size_t>(length));
+            data.remove_prefix(taken.size());
+            return taken;
+        };
+        const auto fixed = [&](std::size_t length) {
+            const auto taken = take(length);
+            for (std::size_t i = 0; i < taken.size(); ++i) number |= std::uint64_t{static_cast<unsigned char>(taken[i])} << (8 * i);
+        };
+        switch (tag & 7) {
+        case 0: number = varint(); break;
+        case 1: fixed(8); break;
+        case 2: bytes = take(varint()); break;
+        case 5: fixed(4); break;
+        default: throw std::runtime_error("SentencePiece model: unknown wire type");
+        }
+        return true;
+    }
+};
+
+/// The "▁" SentencePiece writes for a space.
+constexpr std::string_view sentenceSpace = "\xE2\x96\x81";
+
+std::string withSpaces(std::string_view text) {
+    std::string out;
+    out.reserve(text.size());
+    for (std::size_t at = 0; at < text.size();) {
+        if (text.substr(at).starts_with(sentenceSpace)) out += ' ', at += sentenceSpace.size();
+        else out += text[at++];
+    }
+    return out;
+}
+
+}   // namespace tokenizerDetail
+
+void Tokenizer::loadSentencePiece(const std::string& path, const std::string& content) {
+    using tokenizerDetail::Protobuf;
+    const auto refuse = [&](const std::string& why) { return std::runtime_error(path + ": " + why); };
+    // Defaults of sentencepiece_model.proto.
+    std::uint64_t modelType = 1;   // unigram
+    bool          dummyPrefix = true, removeSpaces = true, charsMap = false;
+    sentencePiece = true;
+    bytes.fill(-1);
+    Protobuf model{content};
+    while (model.next()) {
+        if (model.field == 1) {   // SentencePiece {piece = 1, score = 2, type = 3}
+            std::string_view text;
+            float            score = 0;
+            std::uint64_t    type  = 1;   // normal
+            Protobuf         piece{model.bytes};
+            while (piece.next()) {
+                if (piece.field == 1) text = piece.bytes;
+                else if (piece.field == 2) score = std::bit_cast<float>(static_cast<std::uint32_t>(piece.number));
+                else if (piece.field == 3) type = piece.number;
+            }
+            if (type == 2 || type == 3) {   // unknown and control pieces lead the vocabulary
+                if (!tokens.empty()) throw refuse("a control piece follows the ordinary ones");
+                specials.emplace_back(text);
+                continue;
+            }
+            const auto index = static_cast<std::uint32_t>(tokens.size());
+            if (type == 6) {   // <0xNN>: the byte itself
+                unsigned value = 0;
+                if (text.size() != 6 || std::from_chars(text.data() + 3, text.data() + 5, value, 16).ec != std::errc{} || value > 255) throw refuse("unreadable byte piece");
+                tokens.emplace_back(1, static_cast<char>(value));
+                bytes[value] = static_cast<std::int32_t>(specials.size() + index);
+            }
+            else if (type == 1) {
+                tokens.push_back(tokenizerDetail::withSpaces(text));
+                ranks.emplace(tokens.back(), index);
+            }
+            else throw refuse("user-defined and unused pieces are not supported");
+            scores.push_back(score);
+        }
+        else if (model.field == 2) {   // TrainerSpec {model_type = 3}
+            Protobuf spec{model.bytes};
+            while (spec.next())
+                if (spec.field == 3) modelType = spec.number;
+        }
+        else if (model.field == 3) {   // NormalizerSpec {precompiled_charsmap = 2, add_dummy_prefix = 3, remove_extra_whitespaces = 4}
+            Protobuf spec{model.bytes};
+            while (spec.next()) {
+                if (spec.field == 2) charsMap = !spec.bytes.empty();
+                else if (spec.field == 3) dummyPrefix = spec.number != 0;
+                else if (spec.field == 4) removeSpaces = spec.number != 0;
+            }
+        }
+    }
+    // What the Mistral models use; another choice would tokenise differently without a word.
+    if (modelType != 2 || !dummyPrefix || removeSpaces || charsMap) throw refuse("only byte-pair SentencePiece models without normalisation are read");
+    if (std::ranges::find(bytes, -1) != bytes.end()) throw refuse("byte pieces are missing");
+    // The version of the chat format is in the name of the file, as mistral-common reads it: tokenizer.model.v3.
+    if (path.ends_with(".v3")) versionName = "v3", format = 3;
+}
+
+/// Byte-pair merging over the characters of the text: the adjacent pair whose piece has the highest score is merged first,
+/// the leftmost of equals; what is left and is no piece is written byte by byte.
+void Tokenizer::encodeSentencePiece(std::string_view text, std::vector<std::int32_t>& out) const {
+    if (text.empty()) return;
+    const std::string      normalized = " " + tokenizerDetail::withSpaces(text);
+    const std::string_view view       = normalized;
+    struct Symbol {
+        std::size_t begin, end;
+        std::size_t previous, next;
+    };
+    constexpr auto      none = static_cast<std::size_t>(-1);
+    std::vector<Symbol> symbols;
+    for (std::size_t at = 0; at < view.size();) {
+        const auto  lead   = static_cast<unsigned char>(view[at]);
+        std::size_t length = lead >= 0xF0 ? 4 : lead >= 0xE0 ? 3 : lead >= 0xC0 ? 2 : 1;
+        length             = std::min(length, view.size() - at);
+        symbols.push_back({at, at + length, symbols.empty() ? none : symbols.size() - 1, symbols.size() + 1});
+        at += length;
+    }
+    symbols.back().next = none;
+    struct Pair {
+        float       score;
+        std::size_t left, begin, end;
+        bool        operator<(const Pair& other) const { return score != other.score ? score < other.score : begin > other.begin; }
+    };
+    std::priority_queue<Pair> pairs;
+    const auto                consider = [&](std::size_t left) {
+        if (left == none || symbols[left].next == none) return;
+        const auto begin = symbols[left].begin, end = symbols[symbols[left].next].end;
+        if (const auto found = ranks.find(view.substr(begin, end - begin)); found != ranks.end()) pairs.push({scores[found->second], left, begin, end});
+    };
+    for (std::size_t i = 0; i < symbols.size(); ++i) consider(i);
+    while (!pairs.empty()) {
+        const Pair pair = pairs.top();
+        pairs.pop();
+        Symbol& left = symbols[pair.left];
+        // A pair one of whose sides has been merged since is out of date.
+        if (left.begin == none || left.next == none || symbols[left.next].end != pair.end) continue;
+        Symbol& right = symbols[left.next];
+        left.end      = right.end;
+        left.next     = right.next;
+        right.begin   = none;
+        if (left.next != none) symbols[left.next].previous = pair.left;
+        consider(left.previous);
+        consider(pair.left);
+    }
+    for (std::size_t i = 0; i != none; i = symbols[i].next) {
+        const auto piece = view.substr(symbols[i].begin, symbols[i].end - symbols[i].begin);
+        if (const auto found = ranks.find(piece); found != ranks.end()) out.push_back(static_cast<std::int32_t>(specials.size() + found->second));
+        else
+            for (const char byte : piece) out.push_back(bytes[static_cast<unsigned char>(byte)]);
+    }
 }
 
 std::int32_t Tokenizer::control(std::string_view name) const {
@@ -330,7 +546,9 @@ void Tokenizer::encodePiece(std::string_view piece, std::vector<std::int32_t>& o
 
 std::vector<std::int32_t> Tokenizer::encode(std::string_view text) const {
     std::vector<std::int32_t> ids;
-    for (const auto piece : tekkenSplit(text)) encodePiece(piece, ids);
+    if (sentencePiece) encodeSentencePiece(text, ids);
+    else
+        for (const auto piece : tekkenSplit(text)) encodePiece(piece, ids);
     return ids;
 }
 
@@ -343,11 +561,37 @@ std::string Tokenizer::piece(std::int32_t id, bool withControl) const {
 
 std::string Tokenizer::decode(const std::vector<std::int32_t>& ids, bool withControl) const {
     std::string out;
-    for (const auto id : ids) out += piece(id, withControl);
+    bool        first = true;   // of its run of text
+    for (const auto id : ids) {
+        if (id >= 0 && static_cast<std::size_t>(id) < specials.size()) {
+            if (withControl) out += specials[static_cast<std::size_t>(id)], first = true;
+            continue;
+        }
+        auto part = piece(id);
+        if (part.empty()) continue;
+        if (sentencePiece && first && part.front() == ' ') part.erase(0, 1);
+        first = false;
+        out += part;
+    }
     return out;
 }
 
+namespace tokenizerDetail {
+
+/// What json.dumps() writes of a text that is JSON; the text itself when it is not.
+std::string asPythonJson(const std::string& text) {
+    try {
+        return Json::parse(text).dumpSpaced();
+    }
+    catch (const std::exception&) {
+        return text;
+    }
+}
+
+}   // namespace tokenizerDetail
+
 std::vector<std::int32_t> Tokenizer::encodeChat(const std::vector<ChatMessage>& messages, const std::string& reasoningEffort, const Json& tools) const {
+    if (format < 3) throw std::runtime_error("the chat format of tokeniser version '" + versionName + "' is not supported");
     std::vector<std::int32_t> ids{bosId};
     const auto                append = [&](std::string_view text) {
         const auto encoded = encode(text);
@@ -363,9 +607,10 @@ std::vector<std::int32_t> Tokenizer::encodeChat(const std::vector<ChatMessage>& 
     // The results of parallel calls are written in the order of the calls, whichever order they came back in (as mistral-common
     // does): the format does not carry the id of the call a result answers.
     std::vector<const ChatMessage*> ordered;
+    // From v11 on mistral-common writes the results in the order of the calls; v3 and v7 keep the order they came in.
     for (std::size_t i = 0; i < messages.size(); ++i) {
         ordered.push_back(&messages[i]);
-        if (messages[i].role != "assistant" || messages[i].toolCalls.empty()) continue;
+        if (format < 11 || messages[i].role != "assistant" || messages[i].toolCalls.empty()) continue;
         std::size_t end = i + 1;
         while (end < messages.size() && messages[end].role == "tool") ++end;
         std::vector<const ChatMessage*> results;
@@ -379,19 +624,46 @@ std::vector<std::int32_t> Tokenizer::encodeChat(const std::vector<ChatMessage>& 
         ordered.insert(ordered.end(), results.begin(), results.end());
         i = end - 1;
     }
-    for (const auto* current : ordered) {
-        const auto& message = *current;
+    // Before v7 there is no system prompt token: the system messages, together, head the last user message. Before v15,
+    // consecutive messages of one user or assistant are one message, as mistral-common merges them.
+    std::vector<ChatMessage> merged;
+    std::string              system;
+    if (format < 15) {
+        for (const auto* current : ordered) {
+            if (format < 7 && current->role == "system") {
+                if (!current->content.empty()) system += (system.empty() ? "" : "\n\n") + current->content;
+                continue;
+            }
+            if (!merged.empty() && current->role == merged.back().role && (current->role == "user" || current->role == "assistant")) {
+                auto& last = merged.back();
+                if (!current->content.empty()) last.content += (last.content.empty() ? "" : "\n\n") + current->content;
+                last.toolCalls.insert(last.toolCalls.end(), current->toolCalls.begin(), current->toolCalls.end());
+                continue;
+            }
+            merged.push_back(*current);
+        }
+        if (format < 7 && (merged.empty() || merged.front().role != "user")) merged.insert(merged.begin(), ChatMessage{"user", "", {}, {}});
+        ordered.clear();
+        for (const auto& message : merged) ordered.push_back(&message);
+    }
+    std::size_t lastUser = ordered.size();
+    for (std::size_t i = 0; i < ordered.size(); ++i)
+        if (ordered[i]->role == "user") lastUser = i;
+    const auto appendTools = [&] {
+        if (tools.items().empty()) return;
+        ids.push_back(need("[AVAILABLE_TOOLS]"));
+        append(tools.dumpSpaced());
+        ids.push_back(need("[/AVAILABLE_TOOLS]"));
+    };
+    for (std::size_t index = 0; index < ordered.size(); ++index) {
+        const auto& message = *ordered[index];
         if (message.role == "system") {
             ids.push_back(need("[SYSTEM_PROMPT]"));
             append(message.content);
             ids.push_back(need("[/SYSTEM_PROMPT]"));
         }
         else if (message.role == "user") {
-            if (firstUser && !tools.items().empty()) {
-                ids.push_back(need("[AVAILABLE_TOOLS]"));
-                append(tools.dumpSpaced());
-                ids.push_back(need("[/AVAILABLE_TOOLS]"));
-            }
+            if (format >= 13 ? firstUser : index == lastUser) appendTools();
             if (firstUser && settings) {
                 // The settings are the JSON text json.dumps() writes: one space after the colon.
                 ids.push_back(need("[MODEL_SETTINGS]"));
@@ -400,22 +672,62 @@ std::vector<std::int32_t> Tokenizer::encodeChat(const std::vector<ChatMessage>& 
             }
             firstUser = false;
             ids.push_back(need("[INST]"));
-            append(message.content);
+            append(index == lastUser && !system.empty() ? system + "\n\n" + message.content : message.content);
             ids.push_back(need("[/INST]"));
         }
         else if (message.role == "assistant") {
-            append(message.content);
-            for (const auto& call : message.toolCalls) {   // [TOOL_CALLS]name[ARGS]{arguments}, one block per call
+            std::string_view text = message.content;
+            while (!text.empty() && text.back() == ' ') text.remove_suffix(1);
+            append(format < 15 ? text : std::string_view(message.content));
+            if (format < 11 && !message.toolCalls.empty()) {   // [TOOL_CALLS] then the list of the calls
+                Json calls = Json::array();
+                for (const auto& call : message.toolCalls) {
+                    Json entry = Json::object();
+                    Json arguments;
+                    try {
+                        arguments = Json::parse(call.arguments.empty() ? "{}" : call.arguments);
+                    }
+                    catch (const std::exception&) {
+                        arguments = Json(call.arguments);
+                    }
+                    entry.set("name", call.name).set("arguments", std::move(arguments));
+                    if (!call.id.empty()) entry.set("id", call.id);
+                    calls.push(std::move(entry));
+                }
                 ids.push_back(need("[TOOL_CALLS]"));
-                append(call.name);
-                ids.push_back(need("[ARGS]"));
-                append(call.arguments);
+                append(calls.dumpSpaced());
             }
+            else
+                for (const auto& call : message.toolCalls) {   // one block per call
+                    ids.push_back(need("[TOOL_CALLS]"));
+                    append(call.name);
+                    if (format == 11 && !call.id.empty()) {
+                        ids.push_back(need("[CALL_ID]"));
+                        append(call.id);
+                    }
+                    ids.push_back(need("[ARGS]"));
+                    append(format < 15 ? asPythonJson(call.arguments.empty() ? "{}" : call.arguments) : call.arguments);
+                }
             ids.push_back(eosId);
         }
         else if (message.role == "tool") {
             ids.push_back(need("[TOOL_RESULTS]"));
-            append(message.content);
+            if (format >= 13) append(message.content);
+            else if (format >= 7) {
+                append(message.toolCallId);
+                ids.push_back(need("[TOOL_CONTENT]"));
+                append(message.content);
+            }
+            else {   // v3: the result and its call id, as one JSON object; a result that is JSON stays so
+                Json content;
+                try {
+                    content = Json::parse(message.content.empty() ? "{}" : message.content);
+                }
+                catch (const std::exception&) {
+                    content = Json(message.content);
+                }
+                append(Json::object().set("content", std::move(content)).set("call_id", message.toolCallId).dumpSpaced());
+            }
             ids.push_back(need("[/TOOL_RESULTS]"));
         }
         else

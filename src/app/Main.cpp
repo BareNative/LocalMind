@@ -20,6 +20,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <deque>
+#include <exception>
 #include <memory>
 #include <mutex>
 #include <random>
@@ -209,6 +210,7 @@ void usage() {
               "  --models <dir>                 where downloaded models are stored\n"
               "  --api-token <token>            bearer token the OpenAI-compatible API (/v1) requires (or LOCALMIND_API_TOKEN);\n"
               "                                 beyond the local machine one is required, and made up when none is given\n"
+              "  --tools-dir <dir>              the folder the built-in tools may list and read, each call once you approve it\n"
               "  --mock-model <tekken.json>     serve a scripted model instead of loading one (development, tests)\n"
               "  --ui <dir>                     serve the interface files from a directory (development)\n"
               "\n"
@@ -216,6 +218,12 @@ void usage() {
               "      [--system <text>] [--effort low|high|max] [--max-tokens n] [--temperature t] [--seed n]\n"
               "      [--threads n] [--full-precision] [--cpu | --gpu <vulkan index>]\n"
               "      [--mtp auto|on|off]        multi-token prediction (default: as the placement plan says)\n"
+              "      [--no-prefetch]            start the routed experts after the mixer of their block, not beside it\n"
+              "      [--int8-experts]           integer W4A8 products for the routed experts (the outputs differ; default:\n"
+              "                                 the float reference)\n"
+              "      [--vram <GiB>]             device memory given to the weights (default: what is free)\n"
+              "      [--expert-ram <GiB>]       read the routed experts with direct I/O into this much memory (0: map the\n"
+              "                                 files; default: as the placement plan says)\n"
               "\n"
               "  --probe                        print the hardware inventory as JSON and exit\n"
               "  --bench                        run the throughput probes (memory, PCIe, SSD), print them and exit\n"
@@ -247,6 +255,7 @@ int main(int argc, char** argv) {
         else if (a == "--models") options.modelsDirectory = next();
         else if (a == "--api-token") options.apiToken = next();
         else if (a == "--mock-model") options.mockTokenizer = next();
+        else if (a == "--tools-dir") options.toolsDirectory = next();
         else if (a == "--ui") ui = next();
         else if (a == "--probe") oneShot = "hardware";
         else if (a == "--bench") oneShot = "bench";
@@ -262,6 +271,10 @@ int main(int argc, char** argv) {
         else if (a == "--full-precision") run.trainedQuantization = false;
         else if (a == "--cpu") run.gpu = -1;
         else if (a == "--gpu") run.gpu = std::stoi(next());
+        else if (a == "--no-prefetch") run.prefetch = false;
+        else if (a == "--int8-experts") run.integerExperts = true;
+        else if (a == "--vram") run.vramGiB = std::max(0.0, std::stod(next()));
+        else if (a == "--expert-ram") run.expertArenaGiB = std::max(0.0, std::stod(next()));
         else if (a == "--mtp") {
             const auto value = next();
             if (value != "auto" && value != "on" && value != "off") {
@@ -300,7 +313,14 @@ int main(int argc, char** argv) {
         std::printf("LocalMind: the server listens on %s: the API token is %s\n", address.c_str(), token);
         std::fflush(stdout);   // a supervisor or a log file reads the token from a pipe: it must not wait in a buffer
     }
-    lm::api::start(options);
+    if (options.remote && !options.toolsDirectory.empty()) std::puts("LocalMind: the server listens beyond this machine: the built-in tools are not run.");
+    try {
+        lm::api::start(options);
+    }
+    catch (const std::exception& e) {
+        std::fprintf(stderr, "localmind: %s\n", e.what());
+        return 2;
+    }
     if (!run.repository.empty()) {
         if (run.prompt.empty()) {
             std::fputs("localmind: --run needs --prompt\n", stderr);

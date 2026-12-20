@@ -3,7 +3,7 @@
 // Created: 2026-12-18
 //
 // LocalMind — core
-// Role: CPU kernels: the number formats of the Mistral 5 checkpoints (BF16, FP8 E4M3, MXFP4) and the products built on them; the reference the GPU is checked against.
+// Role: CPU kernels: the number formats of the Mistral 5 checkpoints (BF16, FP8 E4M3 and its one-byte matrices, MXFP4) and the products built on them; the reference the GPU is checked against.
 // Thread: worker-safe (a shared pool of worker threads) | Alloc: heap-init (the pool, at first use)
 // LLM: Portable C++ with AVX2/FMA paths; the order of the arithmetic is part of the contract (docs/adr/0004)
 
@@ -79,6 +79,10 @@ void fakeQuantFp8(float* x, std::size_t count, std::size_t block);
 // --- Vector operations ---------------------------------------------------------------------------------------------
 
 float dot(const float* a, const float* b, std::size_t count);
+/// The product of one BF16 row with x, on the calling thread: for callers that already run on the workers.
+float dotBf16(const std::uint16_t* weights, const float* x, std::size_t count);
+/// y += factor * bf16(row), on the calling thread.
+void addScaledBf16(const std::uint16_t* row, float factor, float* y, std::size_t count);
 /// y = bf16(W) x for a row-major BF16 matrix (rows x columns); FP32 accumulation; multi-threaded.
 void matvecBf16(const std::uint16_t* weights, std::size_t rows, std::size_t columns, const float* x, float* y);
 /// The same product for `count` vectors (x: count x columns, y: count x rows, contiguous): a row of weights is read once for all of
@@ -86,6 +90,19 @@ void matvecBf16(const std::uint16_t* weights, std::size_t rows, std::size_t colu
 void matmulBf16(const std::uint16_t* weights, std::size_t rows, std::size_t columns, const float* x, std::size_t count, float* y);
 /// Same, for the rows listed in `rowIndices` only (y has one entry per listed row).
 void matvecBf16Rows(const std::uint16_t* weights, std::size_t columns, const std::uint32_t* rowIndices, std::size_t count, const float* x, float* y);
+
+// --- Trunk matrices in FP8: one byte per weight ----------------------------------------------------------------------
+// A weight is an E4M3 code, and 32 consecutive weights of a row share a power-of-two scale, kept as the exponent field of
+// that float (0: the block is zero). Rows of `columns` codes (a multiple of 32) and of columns / 32 scales.
+
+/// Packs the latent weights a checkpoint keeps in BF16 into the FP8 weights the model runs with: each is rounded to E4M3
+/// under the scale of its block (`scales`: rows x columns / 32 floats). Returns false, leaving the output unusable, when a
+/// positive scale is not a power of two one byte can hold.
+bool packFp8(const std::uint16_t* latent, const float* scales, std::size_t rows, std::size_t columns, std::uint8_t* codes, std::uint8_t* exponents);
+/// y = W x. The same bits as matvecBf16 gives on the same weights held in BF16: the arithmetic and its order are its own.
+void matvecFp8(const std::uint8_t* codes, const std::uint8_t* exponents, std::size_t rows, std::size_t columns, const float* x, float* y);
+/// The same for `count` vectors, as matmulBf16.
+void matmulFp8(const std::uint8_t* codes, const std::uint8_t* exponents, std::size_t rows, std::size_t columns, const float* x, std::size_t count, float* y);
 
 /// y = W x for a packed MXFP4 matrix: `codes` holds two E2M1 codes per byte (low nibble first), rows x columns/2
 /// bytes; `scales` one E8M0 exponent per 32 weights, rows x columns/32 bytes. Single-threaded: callers run experts
@@ -95,8 +112,53 @@ void matvecMxfp4(const std::uint8_t* codes, const std::uint8_t* scales, std::siz
 /// all of them. Each vector gets exactly what matvecMxfp4 gives it.
 void matmulMxfp4(const std::uint8_t* codes, const std::uint8_t* scales, std::size_t rows, std::size_t columns, const float* x, std::size_t count, float* y);
 
+// --- W4A8: the integer path of the experts (docs/adr/0016) ------------------------------------------------------------
+// MXFP4 weights as int8 (twice their E2M1 value) and int8 activations, both in groups of 32. The float products above
+// stay the reference; every version of these gives the same result, bit for bit.
+
+/// The instructions the integer products can use. The best one the processor has is chosen at run time, whatever the
+/// build was tuned for.
+enum class IntegerPath { scalar, avx2, avx512Vnni, neonDotProduct };
+/// Those this build and this processor can run, the fastest last.
+std::vector<IntegerPath> integerPaths();
+IntegerPath              integerPath();
+/// For tests and measurements; throws std::invalid_argument for a path that integerPaths() does not list.
+void        setIntegerPath(IntegerPath path);
+const char* integerPathName(IntegerPath path);
+
+/// The int8 form of an activation: per 32 values, with m = max(amax, 127e-12), scales[g] = m / 127 and values[i] =
+/// 127 x[i] / m rounded to nearest (ties to even), in [-127, 127]. For BF16 activations, as the experts read, 127 x is
+/// exact and a quotient is either a tie or far from one: a device whose division is not correctly rounded can give the
+/// same values. `count` is a multiple of 32; `scales` holds count / 32 floats.
+void quantizeInt8(const float* x, std::size_t count, std::int8_t* values, float* scales);
+/// y = W x for a packed MXFP4 matrix (as matvecMxfp4) and an activation in the form quantizeInt8 gives. Single-threaded.
+void matvecW4A8(const std::uint8_t* codes, const std::uint8_t* scales, std::size_t rows, std::size_t columns, const std::int8_t* x, const float* xScales, float* y);
+/// The same product for `count` activations (x: count x columns, xScales: count x columns/32, y: count x rows, all
+/// contiguous): every weight is decoded once for all of them. Each gets exactly what matvecW4A8 gives it.
+void matmulW4A8(const std::uint8_t* codes, const std::uint8_t* scales, std::size_t rows, std::size_t columns, const std::int8_t* x, const float* xScales, std::size_t count, float* y);
+
 /// out = rmsNorm(in) * gain, FP32 with a BF16 gain; the result is rounded to BF16 as the reference stores it.
 void rmsNorm(const float* in, const std::uint16_t* gain, std::size_t count, float epsilon, float* out);
+
+/// The residual streams a sublayer reads and writes: `streams` holds residualStreams vectors of `dim` values, one after the other.
+constexpr std::size_t residualStreams = 3;
+/// out = the streams weighted by `factors`, rounded to BF16: what a sublayer's RMSNorm reads.
+void mixStreams(const float* factors, const float* streams, std::size_t dim, float* out);
+/// What a sublayer writes back: stream s becomes BF16(update * write[s] + stream s * retention[s]).
+void writeStreams(const float* update, const float* write, const float* retention, std::size_t dim, float* streams);
+
+/// out = BF16((in - mean) / sqrt(variance + epsilon) * gain + bias): the LayerNorms of the indexer, with BF16 gain and bias.
+void layerNorm(const float* in, const std::uint16_t* gain, const std::uint16_t* bias, std::size_t count, float epsilon, float* out);
+/// The sparse attention of one query head over `count` decoded key and value rows of `width` values: scaled dot products,
+/// softmax with its weights rounded to BF16, and the weighted values, rounded to BF16.
+void attendHead(const float* query, const float* keys, const float* values, std::size_t count, std::size_t width, float* out);
+
+/// The router of a mixture of experts: into `order` the k experts of highest biased score (the bias added to the sigmoid of
+/// the logit in the score space, to the logit otherwise), best first, ties to the lowest index; into `weights` the sigmoids of
+/// their logits, normalised to sum to `scale`.
+void routeExperts(const float* logits, const float* bias, std::size_t experts, std::size_t k, bool scoreSpace, float scale, std::uint32_t* order, float* weights);
+/// out = BF16(sum over k of weights[k] * outputs[k]), each output `count` values, one after the other.
+void mixOutputs(const float* weights, const float* outputs, std::size_t k, std::size_t count, float* out);
 
 /// relu(scale * tanh(x / scale))^2, rounded to BF16: the activation of every feed-forward of Mistral 5.
 void clampedRelu2(float* x, std::size_t count, float scale);
@@ -126,6 +188,10 @@ public:
     void          truncate(std::size_t number);
     /// Appends a row. In BF16 mode the values must already be on the BF16 grid.
     void push(const float* row);
+    /// The same row as another memory holds it (FP8 only): `width` codes and `width / block` scale exponents.
+    void                pushEncoded(const std::uint8_t* rowCodes, const std::uint8_t* rowScales);
+    const std::uint8_t* codesOf(std::size_t j) const { return codes.data() + j * rowWidth; }
+    const std::uint8_t* scalesOf(std::size_t j) const { return scales.data() + j * (rowWidth / blockSize); }
     /// Writes row `j` as floats.
     void decode(std::size_t j, float* out) const;
     /// Writes the rows listed in `which`, one after the other.
@@ -150,6 +216,26 @@ inline float sigmoid(float x) {
 inline float silu(float x) {
     return x / (1.0F + std::exp(-x));
 }
+
+// --- The Gated DeltaProduct mixer (docs/spec/gdp.md) ------------------------------------------------------------------
+// What follows the projections of one token. The GPU shaders gdp_*.comp do the same: change them together.
+
+/// Causal depthwise convolution over the last four raw projections, then SiLU, rounded to BF16. `filter`: channels x 4
+/// (the last column is for the current token); `state`: channels x 3, the three raw values before this token, oldest
+/// first, moved on by one.
+void gdpConvolve(const std::uint16_t* filter, const float* raw, float* state, float* out, std::size_t channels);
+
+/// The sizes of one head's associative memory.
+struct GdpShape {
+    std::size_t keyDim = 0, valueDim = 0, updates = 0;
+};
+/// One token of one head: `memory` (valueDim x keyDim) decays once, takes `updates` (key, value) pairs by the delta rule,
+/// then is read by the query. `keys`: updates x keyDim; `values`: updates x valueDim; `query`: keyDim; `read`: valueDim,
+/// rounded to BF16. `aLog`, `dtBias` are the decay parameters of the head, `decayLogit` and `betaLogits` what the token gives.
+void gdpRecur(const GdpShape& shape, float* memory, const float* keys, const float* values, const float* query, float aLog, float dtBias, float decayLogit, const float* betaLogits, float* read);
+
+/// The output gate of one head (SiLU of its own projection), then its RMSNorm with the BF16 gain, rounded to BF16.
+void gdpGate(const float* read, const float* gateLogits, const std::uint16_t* gain, std::size_t count, float epsilon, float* out);
 
 }   // namespace lm::kernels
 
@@ -256,31 +342,68 @@ namespace detail {
         bool                     stopping = false;
     };
 
-    inline float dotBf16(const std::uint16_t* w, const float* x, std::size_t count) {
+    /// The dot product of every trunk matrix, whatever holds its weights: `eight(i)` gives the weights i to i + 7,
+    /// `one(i)` the weight i. One order of the arithmetic, so that two formats of the same weights give the same bits.
+    template <class Eight, class One>
+    inline float dotWeights(const float* x, std::size_t count, [[maybe_unused]] const Eight& eight, const One& one) {
 #if defined(LM_AVX2)
         __m256      acc0 = _mm256_setzero_ps(), acc1 = _mm256_setzero_ps(), acc2 = _mm256_setzero_ps(), acc3 = _mm256_setzero_ps();
         std::size_t i = 0;
-        const auto  load = [](const std::uint16_t* p) {
-            return _mm256_castsi256_ps(_mm256_slli_epi32(_mm256_cvtepu16_epi32(_mm_loadu_si128(reinterpret_cast<const __m128i*>(p))), 16));
-        };
         for (; i + 32 <= count; i += 32) {
-            acc0 = _mm256_fmadd_ps(load(w + i), _mm256_loadu_ps(x + i), acc0);
-            acc1 = _mm256_fmadd_ps(load(w + i + 8), _mm256_loadu_ps(x + i + 8), acc1);
-            acc2 = _mm256_fmadd_ps(load(w + i + 16), _mm256_loadu_ps(x + i + 16), acc2);
-            acc3 = _mm256_fmadd_ps(load(w + i + 24), _mm256_loadu_ps(x + i + 24), acc3);
+            acc0 = _mm256_fmadd_ps(eight(i), _mm256_loadu_ps(x + i), acc0);
+            acc1 = _mm256_fmadd_ps(eight(i + 8), _mm256_loadu_ps(x + i + 8), acc1);
+            acc2 = _mm256_fmadd_ps(eight(i + 16), _mm256_loadu_ps(x + i + 16), acc2);
+            acc3 = _mm256_fmadd_ps(eight(i + 24), _mm256_loadu_ps(x + i + 24), acc3);
         }
-        for (; i + 8 <= count; i += 8) acc0 = _mm256_fmadd_ps(load(w + i), _mm256_loadu_ps(x + i), acc0);
+        for (; i + 8 <= count; i += 8) acc0 = _mm256_fmadd_ps(eight(i), _mm256_loadu_ps(x + i), acc0);
         __m256 acc  = _mm256_add_ps(_mm256_add_ps(acc0, acc1), _mm256_add_ps(acc2, acc3));
         __m128 low  = _mm_add_ps(_mm256_castps256_ps128(acc), _mm256_extractf128_ps(acc, 1));
         low         = _mm_add_ps(low, _mm_movehl_ps(low, low));
         float total = _mm_cvtss_f32(_mm_add_ss(low, _mm_shuffle_ps(low, low, 1)));
-        for (; i < count; ++i) total += bf16ToFloat(w[i]) * x[i];
+        for (; i < count; ++i) total += one(i) * x[i];
         return total;
 #else
         float total = 0;
-        for (std::size_t i = 0; i < count; ++i) total += bf16ToFloat(w[i]) * x[i];
+        for (std::size_t i = 0; i < count; ++i) total += one(i) * x[i];
         return total;
 #endif
+    }
+
+    inline float dotRowBf16(const std::uint16_t* w, const float* x, std::size_t count) {
+#if defined(LM_AVX2)
+        const auto eight = [w](std::size_t i) {
+            return _mm256_castsi256_ps(_mm256_slli_epi32(_mm256_cvtepu16_epi32(_mm_loadu_si128(reinterpret_cast<const __m128i*>(w + i))), 16));
+        };
+#else
+        const auto eight = [](std::size_t) {};
+#endif
+        return dotWeights(x, count, eight, [w](std::size_t i) { return bf16ToFloat(w[i]); });
+    }
+
+    /// The value of an E4M3 code, without a table: the SIMD path below does the same eight at a time.
+    inline float e4m3Value(std::uint8_t code) {
+        const std::uint32_t magnitude = code & 0x7FU;
+        // Below 8, a subnormal: a multiple of 2^-9. Above, the exponent and mantissa only move, the bias from 7 to 127.
+        const float value = magnitude < 8 ? static_cast<float>(magnitude) * 0.001953125F : std::bit_cast<float>((magnitude << 20) + (120U << 23));
+        return (code & 0x80U) != 0 ? -value : value;
+    }
+
+    inline float dotFp8(const std::uint8_t* codes, const std::uint8_t* exponents, const float* x, std::size_t count) {
+        const auto scale = [exponents](std::size_t i) { return std::bit_cast<float>(static_cast<std::uint32_t>(exponents[i / 32]) << 23); };
+#if defined(LM_AVX2)
+        const auto eight = [&](std::size_t i) {
+            const __m256i code      = _mm256_cvtepu8_epi32(_mm_loadl_epi64(reinterpret_cast<const __m128i*>(codes + i)));
+            const __m256i magnitude = _mm256_and_si256(code, _mm256_set1_epi32(0x7F));
+            const __m256  normal    = _mm256_castsi256_ps(_mm256_add_epi32(_mm256_slli_epi32(magnitude, 20), _mm256_set1_epi32(120 << 23)));
+            const __m256  subnormal = _mm256_mul_ps(_mm256_cvtepi32_ps(magnitude), _mm256_set1_ps(0.001953125F));
+            const __m256  value     = _mm256_blendv_ps(normal, subnormal, _mm256_castsi256_ps(_mm256_cmpgt_epi32(_mm256_set1_epi32(8), magnitude)));
+            const __m256  sign      = _mm256_castsi256_ps(_mm256_slli_epi32(_mm256_and_si256(code, _mm256_set1_epi32(0x80)), 24));
+            return _mm256_mul_ps(_mm256_xor_ps(value, sign), _mm256_set1_ps(scale(i)));
+        };
+#else
+        const auto eight = [](std::size_t) {};
+#endif
+        return dotWeights(x, count, eight, [&](std::size_t i) { return e4m3Value(codes[i]) * scale(i); });
     }
 }   // namespace detail
 
@@ -332,22 +455,69 @@ float dot(const float* a, const float* b, std::size_t count) {
 #endif
 }
 
+float dotBf16(const std::uint16_t* weights, const float* x, std::size_t count) {
+    return dotRowBf16(weights, x, count);
+}
+
+void addScaledBf16(const std::uint16_t* row, float factor, float* y, std::size_t count) {
+    for (std::size_t i = 0; i < count; ++i) y[i] += factor * bf16ToFloat(row[i]);
+}
+
 void matvecBf16(const std::uint16_t* weights, std::size_t rows, std::size_t columns, const float* x, float* y) {
     // About 64k weights per task: enough work to amortise the wake-up of a thread.
     parallelFor(rows, std::max<std::size_t>(1, 65536 / std::max<std::size_t>(1, columns)), [&](std::size_t begin, std::size_t end) {
-        for (std::size_t r = begin; r < end; ++r) y[r] = dotBf16(weights + r * columns, x, columns);
+        for (std::size_t r = begin; r < end; ++r) y[r] = dotRowBf16(weights + r * columns, x, columns);
     });
 }
 
 void matmulBf16(const std::uint16_t* weights, std::size_t rows, std::size_t columns, const float* x, std::size_t count, float* y) {
     parallelFor(rows, std::max<std::size_t>(1, 65536 / std::max<std::size_t>(1, columns)), [&](std::size_t begin, std::size_t end) {
         for (std::size_t r = begin; r < end; ++r)
-            for (std::size_t t = 0; t < count; ++t) y[t * rows + r] = dotBf16(weights + r * columns, x + t * columns, columns);
+            for (std::size_t t = 0; t < count; ++t) y[t * rows + r] = dotRowBf16(weights + r * columns, x + t * columns, columns);
+    });
+}
+
+bool packFp8(const std::uint16_t* latent, const float* scales, std::size_t rows, std::size_t columns, std::uint8_t* codes, std::uint8_t* exponents) {
+    const std::size_t blocks = columns / 32;
+    std::atomic<bool> exact{true};
+    parallelFor(rows, 8, [&](std::size_t begin, std::size_t end) {
+        for (std::size_t r = begin; r < end; ++r)
+            for (std::size_t block = 0; block < blocks; ++block) {
+                const float         scale    = scales[r * blocks + block];
+                const std::uint32_t bits     = std::bit_cast<std::uint32_t>(scale);
+                std::uint32_t       exponent = 0;   // a scale that is not positive: the block is zero
+                if (scale > 0) {
+                    exponent = bits >> 23;
+                    // Within these bounds every weight, 2^-9 to 448 times the scale, is a finite normal float.
+                    if ((bits & 0x007FFFFFU) != 0 || exponent < 16 || exponent > 240) {
+                        exact.store(false, std::memory_order_relaxed);
+                        exponent = 0;
+                    }
+                }
+                const float inverse = exponent == 0 ? 0.0F : 1.0F / scale;
+                exponents[r * blocks + block] = static_cast<std::uint8_t>(exponent);
+                for (std::size_t i = block * 32; i < block * 32 + 32; ++i)
+                    codes[r * columns + i] = exponent == 0 ? std::uint8_t{0} : encodeE4M3(bf16ToFloat(latent[r * columns + i]) * inverse);
+            }
+    });
+    return exact.load(std::memory_order_relaxed);
+}
+
+void matvecFp8(const std::uint8_t* codes, const std::uint8_t* exponents, std::size_t rows, std::size_t columns, const float* x, float* y) {
+    parallelFor(rows, std::max<std::size_t>(1, 65536 / std::max<std::size_t>(1, columns)), [&](std::size_t begin, std::size_t end) {
+        for (std::size_t r = begin; r < end; ++r) y[r] = dotFp8(codes + r * columns, exponents + r * (columns / 32), x, columns);
+    });
+}
+
+void matmulFp8(const std::uint8_t* codes, const std::uint8_t* exponents, std::size_t rows, std::size_t columns, const float* x, std::size_t count, float* y) {
+    parallelFor(rows, std::max<std::size_t>(1, 65536 / std::max<std::size_t>(1, columns)), [&](std::size_t begin, std::size_t end) {
+        for (std::size_t r = begin; r < end; ++r)
+            for (std::size_t t = 0; t < count; ++t) y[t * rows + r] = dotFp8(codes + r * columns, exponents + r * (columns / 32), x + t * columns, columns);
     });
 }
 
 void matvecBf16Rows(const std::uint16_t* weights, std::size_t columns, const std::uint32_t* rowIndices, std::size_t count, const float* x, float* y) {
-    for (std::size_t i = 0; i < count; ++i) y[i] = dotBf16(weights + static_cast<std::size_t>(rowIndices[i]) * columns, x, columns);
+    for (std::size_t i = 0; i < count; ++i) y[i] = dotRowBf16(weights + static_cast<std::size_t>(rowIndices[i]) * columns, x, columns);
 }
 
 void matvecMxfp4(const std::uint8_t* codes, const std::uint8_t* scales, std::size_t rows, std::size_t columns, const float* x, float* y) {
@@ -449,6 +619,75 @@ void rmsNorm(const float* in, const std::uint16_t* gain, std::size_t count, floa
     for (std::size_t i = 0; i < count; ++i) out[i] = roundBf16(in[i] * inverse * bf16ToFloat(gain[i]));
 }
 
+void mixStreams(const float* factors, const float* streams, std::size_t dim, float* out) {
+    for (std::size_t i = 0; i < dim; ++i) {
+        float mix = 0;
+        for (std::size_t s = 0; s < residualStreams; ++s) mix = std::fma(factors[s], streams[s * dim + i], mix);
+        out[i] = roundBf16(mix);
+    }
+}
+
+void writeStreams(const float* update, const float* write, const float* retention, std::size_t dim, float* streams) {
+    for (std::size_t s = 0; s < residualStreams; ++s) {
+        float* stream = streams + s * dim;
+        for (std::size_t i = 0; i < dim; ++i) stream[i] = roundBf16(std::fma(update[i], write[s], stream[i] * retention[s]));
+    }
+}
+
+void layerNorm(const float* in, const std::uint16_t* gain, const std::uint16_t* bias, std::size_t count, float epsilon, float* out) {
+    double mean = 0, variance = 0;
+    for (std::size_t i = 0; i < count; ++i) mean += in[i];
+    mean /= static_cast<double>(count);
+    for (std::size_t i = 0; i < count; ++i) variance += (in[i] - mean) * (in[i] - mean);
+    const float inverse = 1.0F / std::sqrt(static_cast<float>(variance / static_cast<double>(count)) + epsilon);
+    for (std::size_t i = 0; i < count; ++i) out[i] = roundBf16((in[i] - static_cast<float>(mean)) * inverse * bf16ToFloat(gain[i]) + bf16ToFloat(bias[i]));
+}
+
+void attendHead(const float* query, const float* keys, const float* values, std::size_t count, std::size_t width, float* out) {
+    const float        scale = 1.0F / std::sqrt(static_cast<float>(width));
+    std::vector<float> weight(count);
+    float              maximum = -INFINITY;
+    for (std::size_t n = 0; n < count; ++n) {
+        weight[n] = dot(query, keys + n * width, width) * scale;
+        maximum   = std::max(maximum, weight[n]);
+    }
+    double total = 0;
+    for (auto& w : weight) {
+        w = std::exp(w - maximum);
+        total += w;
+    }
+    std::fill(out, out + width, 0.0F);
+    for (std::size_t n = 0; n < count; ++n) {
+        const float  p = roundBf16(weight[n]);
+        const float* v = values + n * width;
+        if (p != 0.0F)
+            for (std::size_t i = 0; i < width; ++i) out[i] += p * v[i];
+    }
+    const float inverse = static_cast<float>(1.0 / total);
+    for (std::size_t i = 0; i < width; ++i) out[i] = roundBf16(out[i] * inverse);
+}
+
+void routeExperts(const float* logits, const float* bias, std::size_t experts, std::size_t k, bool scoreSpace, float scale, std::uint32_t* order, float* weights) {
+    std::vector<float>         key(experts);
+    std::vector<std::uint32_t> all(experts);
+    for (std::size_t e = 0; e < experts; ++e) key[e] = scoreSpace ? sigmoid(logits[e]) + bias[e] : logits[e] + bias[e];
+    std::iota(all.begin(), all.end(), 0U);
+    std::partial_sort(all.begin(), all.begin() + static_cast<std::ptrdiff_t>(k), all.end(), [&](std::uint32_t l, std::uint32_t r) { return key[l] != key[r] ? key[l] > key[r] : l < r; });
+    float total = 0;
+    for (std::size_t j = 0; j < k; ++j) {
+        order[j] = all[j];
+        total += weights[j] = sigmoid(logits[all[j]]);
+    }
+    for (std::size_t j = 0; j < k; ++j) weights[j] = weights[j] / total * scale;
+}
+
+void mixOutputs(const float* weights, const float* outputs, std::size_t k, std::size_t count, float* out) {
+    std::fill(out, out + count, 0.0F);
+    for (std::size_t j = 0; j < k; ++j)
+        for (std::size_t i = 0; i < count; ++i) out[i] += weights[j] * outputs[j * count + i];
+    for (std::size_t i = 0; i < count; ++i) out[i] = roundBf16(out[i]);
+}
+
 void clampedRelu2(float* x, std::size_t count, float scale) {
     const float inverse = 1.0F / scale;
     for (std::size_t i = 0; i < count; ++i) {
@@ -489,6 +728,55 @@ namespace detail {
     }
 }   // namespace detail
 
+void gdpConvolve(const std::uint16_t* filter, const float* raw, float* state, float* out, std::size_t channels) {
+    for (std::size_t c = 0; c < channels; ++c) {
+        float*      kept  = state + c * 3;
+        const float value = raw[c];
+        float       acc   = kept[0] * bf16ToFloat(filter[c * 4]);
+        acc += kept[1] * bf16ToFloat(filter[c * 4 + 1]);
+        acc += kept[2] * bf16ToFloat(filter[c * 4 + 2]);
+        acc += value * bf16ToFloat(filter[c * 4 + 3]);
+        out[c]  = roundBf16(silu(acc));
+        kept[0] = kept[1];
+        kept[1] = kept[2];
+        kept[2] = value;
+    }
+}
+
+void gdpRecur(const GdpShape& s, float* memory, const float* keys, const float* values, const float* query, float aLog, float dtBias, float decayLogit, const float* betaLogits, float* read) {
+    std::vector<float> unit(s.keyDim);
+    const auto         normalize = [&](const float* v) {
+        const float inverse = 1.0F / std::sqrt(dot(v, v, s.keyDim) + 1e-6F);
+        for (std::size_t i = 0; i < s.keyDim; ++i) unit[i] = v[i] * inverse;
+    };
+    const float t     = decayLogit + dtBias;
+    const float decay = std::exp(-std::exp(aLog) * (t <= 20.0F ? std::log1p(std::exp(t)) : t));
+    for (std::size_t i = 0; i < s.valueDim * s.keyDim; ++i) memory[i] *= decay;
+    for (std::size_t j = 0; j < s.updates; ++j) {
+        normalize(keys + j * s.keyDim);
+        const float* value = values + j * s.valueDim;
+        const float  beta  = sigmoid(betaLogits[j]);
+        for (std::size_t v = 0; v < s.valueDim; ++v) {
+            float*      row     = memory + v * s.keyDim;
+            const float residue = beta * (value[v] - dot(row, unit.data(), s.keyDim));
+            for (std::size_t k = 0; k < s.keyDim; ++k) row[k] += residue * unit[k];
+        }
+    }
+    normalize(query);
+    const float readScale = 1.0F / std::sqrt(static_cast<float>(s.keyDim));
+    for (std::size_t v = 0; v < s.valueDim; ++v) read[v] = roundBf16(dot(memory + v * s.keyDim, unit.data(), s.keyDim) * readScale);
+}
+
+void gdpGate(const float* read, const float* gateLogits, const std::uint16_t* gain, std::size_t count, float epsilon, float* out) {
+    double sum = 0;
+    for (std::size_t v = 0; v < count; ++v) {
+        out[v] = read[v] * silu(gateLogits[v]);
+        sum += static_cast<double>(out[v]) * out[v];
+    }
+    const float inverse = 1.0F / std::sqrt(static_cast<float>(sum / static_cast<double>(count)) + epsilon);
+    for (std::size_t v = 0; v < count; ++v) out[v] = roundBf16(out[v] * inverse * bf16ToFloat(gain[v]));
+}
+
 float decodeE4M3(std::uint8_t code) {
     return e4m3Table().value[code];
 }
@@ -509,6 +797,12 @@ void QuantizedRows::truncate(std::size_t number) {
     }
     else
         halves.resize(number * rowWidth);
+}
+
+void QuantizedRows::pushEncoded(const std::uint8_t* rowCodes, const std::uint8_t* rowScales) {
+    codes.insert(codes.end(), rowCodes, rowCodes + rowWidth);
+    scales.insert(scales.end(), rowScales, rowScales + rowWidth / blockSize);
+    ++count;
 }
 
 void QuantizedRows::push(const float* row) {

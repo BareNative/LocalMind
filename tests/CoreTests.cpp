@@ -76,6 +76,49 @@ const Scenario safetensorsHeader{"Safetensors header", [] {
     });
 }};
 
+const Scenario densePlacement{"A dense model puts its head and layers in VRAM and its attention cache in RAM", [] {
+    given("the parameters of Mistral Nemo, on a card too small for all of its layers", [] {});
+    then("the layers are shared between VRAM and RAM, and the keys and values are counted in RAM", [] {
+        constexpr std::uint64_t GiB = std::uint64_t{1} << 30;
+        lm::model::ModelInfo    info;
+        info.parameters = lm::Json::parse(R"({"dim":5120,"n_layers":40,"vocab_size":131072,"n_heads":32,"n_kv_heads":8,"head_dim":160,"hidden_dim":14336})");
+        info.files        = {{"consolidated.safetensors", 24 * GiB}, {"tekken.json", 1}};
+        info.architecture = lm::model::detectArchitecture(info.parameters, info.files);
+        info.weights      = lm::model::estimate(info.architecture, info.parameters, info.files);
+        lm::plan::Machine machine;
+        machine.hasGpu = true, machine.vramBytes = 16 * GiB, machine.ramBytes = 64 * GiB;
+        machine.ramGBps = 50, machine.gpuGBps = 500, machine.ssdGBps = 3;
+        const auto    plan  = lm::plan::place(info, machine, {.contextTokens = 8192});
+        std::uint64_t cache = 0, onGpu = 0, onCpu = 0;
+        for (const auto& a : plan.allocations) {
+            if (a.what.starts_with("Cache d'attention")) cache = a.tier == lm::plan::Tier::ram ? a.bytes : 0;
+            if (a.what == "Couches sur le GPU") onGpu = a.bytes;
+            if (a.what == "Couches sur le CPU") onCpu = a.bytes;
+        }
+        expect(plan.fits && onGpu > 0 && onCpu > 0, "the layers are shared between the card and the memory");
+        expect(cache == 8192ULL * 40 * 8 * 160 * 2 * 2, "keys and values of every position, in BF16, in RAM");
+        expect(plan.vramBytes <= plan.vramBudget, "VRAM budget respected");
+        const auto full = lm::plan::place(info, machine, {.contextTokens = 8192, .trainedQuantization = false});
+        bool       twice = false;
+        for (const auto& a : full.allocations) twice = twice || (a.what.starts_with("Cache d'attention") && a.bytes == 2 * cache);
+        expect(twice, "full precision doubles the cache");
+        // A card that holds a layer but not the output head still gets layers, as the engine gives it.
+        auto small       = info;
+        small.weights.headBytes = 30 * GiB;
+        const auto without = lm::plan::place(small, machine, {.contextTokens = 8192});
+        bool       layers  = false;
+        for (const auto& a : without.allocations) layers = layers || (a.what == "Couches sur le GPU" && a.bytes > 0);
+        expect(layers, "layers in VRAM without the head");
+        small.weights.headBytes = 200 * GiB;
+        const auto nowhere = lm::plan::place(small, machine, {.contextTokens = 8192});
+        bool       listed  = false;
+        for (const auto& a : nowhere.allocations) listed = listed || (a.what == "Tête de sortie" && a.tier == lm::plan::Tier::ssd);
+        expect(!nowhere.fits && listed, "a head that fits nowhere is listed, and the model does not fit");
+        const auto limited = lm::plan::place(info, machine, {.contextTokens = 8192, .vramLimitBytes = 2 * GiB});
+        expect(limited.vramBudget == 2 * GiB && limited.vramBytes <= 2 * GiB, "a limit on the device memory is respected");
+    });
+}};
+
 const Scenario nanoPlacement{"Placement of Mistral 5 Nano", [] {
     given("the parameters of Mistral 5 Nano and the machines the planner knows", [&] {
         then("the architecture is detected and the planner places every expert once, within the budgets", [&] {
