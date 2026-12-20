@@ -221,6 +221,12 @@ prendraient les mêmes poids en BF16. Chaque invocation calcule une rangée et l
 Q8_0 fait 34 octets : il ne commence pas toujours sur un mot) ; les sommes sont dans un autre ordre que ceux du processeur,
 donc les produits sont proches, non identiques (`tests/GgufEngineTests.cpp`, le même texte glouton).
 
+**Télécharger un GGUF.** Un dépôt de fichiers GGUF contient plusieurs quantifications du même modèle : on en désigne une par
+`propriétaire/dépôt:quantification` (`bartowski/Mistral-7B-Instruct-v0.3-GGUF:Q4_K_M`). Le hub liste les fichiers, lit l'en-tête
+du fichier choisi par requêtes partielles (la table des tenseurs s'affiche avant le téléchargement), et télécharge dans
+`propriétaire--dépôt--quantification` le fichier, plus le tokenizer et la configuration du modèle d'origine, que le dépôt de
+quantifications n'a pas (ADR 0031). L'interface propose les quantifications d'un dépôt qui en a plusieurs.
+
 Avec un GPU, la tête de sortie puis autant de couches entières que le budget de VRAM en contient y sont copiées : leurs
 produits matriciels y sont calculés, le reste (normes, RoPE, attention et son cache) reste sur le CPU. Les produits du
 périphérique n'additionnent pas dans le même ordre que les noyaux du CPU : les logits sont proches, pas identiques au bit

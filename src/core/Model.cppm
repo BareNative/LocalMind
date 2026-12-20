@@ -10,6 +10,7 @@
 module;
 #include <cstdint>
 #include <string>
+#include <string_view>
 #include <vector>
 export module lm.model;
 import lm.gguf;
@@ -120,6 +121,23 @@ GgufModel readGguf(const gguf::Header& header, const Json& parameters);
 
 /// Files of a repository LocalMind needs to run it (weights, configuration, tokenizer), out of the file list.
 std::vector<File> neededFiles(const std::vector<File>& files);
+
+/// A repository as the user names it: "owner/name", or "owner/name:Q4_K_M" to say which GGUF file of a repository of quantisations to run.
+struct RepositoryRef {
+    std::string repository, quantisation;
+};
+RepositoryRef splitRepository(std::string_view id);
+/// The repository of the original model of a GGUF one, where its tokenizer and configuration are (docs/adr/0031): the name without its
+/// "-GGUF" under mistralai/, for the families of Mistral AI; empty when it cannot be told.
+std::string originalRepository(std::string_view repository);
+/// "Q4_K_M" for "Mistral-7B-Instruct-v0.3-Q4_K_M.gguf" (or "...v0.3.Q4_K_M.gguf"); empty for a file that is not a whole GGUF model (one part of several).
+std::string quantisationOf(std::string_view fileName);
+/// The GGUF file of that quantisation in a listing, empty when there is none or when several match.
+std::vector<File> ggufFile(const std::vector<File>& files, std::string_view quantisation);
+/// Reads the tensors and the parameters of a model out of the header of its GGUF file, as inspectDirectory does for a local one: sets the
+/// tensors, the shard, the parameters (those of the metadata over the ones already there), the architecture and `complete` (the file is
+/// whole). Returns the reason why the engine does not run it, empty when it does.
+std::string applyGguf(ModelInfo& info, const gguf::Header& header, const std::string& shard, std::uint64_t size);
 
 /// Reads a model directory: file list, configuration, and the tensor table of every safetensors shard, or of the GGUF file of a dense
 /// model (its tensors then carry the names of the Mistral layout, and its parameters come from the metadata of the file; a

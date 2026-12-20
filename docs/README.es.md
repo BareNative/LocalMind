@@ -72,7 +72,7 @@ La interfaz está por ahora en francés.
 | Perfil de uso de los expertos, conservado de una sesión a otra usado por el planificador y para llenar las cachés de expertos al cargar ([ADR 0014](adr/0014-profil-d-usage-des-experts.md)) | funciona |
 | Expertos enrutados de un bloque lanzados antes de su mezclador, durante la generación ([ADR 0015](adr/0015-experts-lances-avant-le-melangeur.md)) | funciona; con GPU, de un 8 a un 14 % más de tokens/s, sin ella ninguna ganancia |
 | Imágenes (PNG, JPEG) con Mistral 5 Nano, en la interfaz, la API y con `--run --image` | funciona; para una imagen de 1024×768 en la máquina de desarrollo, la respuesta empieza tras unos 75 s, 12 de ellos en el codificador de visión en la GPU; en la CPU, solo el codificador tarda unos dos minutos y medio |
-| Modelos Mistral densos (7B v0.3, Nemo, Small, Ministral) | se ejecutan en la CPU, las capas que caben en la VRAM en la GPU; logits comparados con `transformers`. Los cuantizados (Ministral 3) todavía no |
+| Modelos Mistral densos (7B v0.3, Nemo, Small, Ministral) | se ejecutan en la CPU, las capas que caben en la VRAM en la GPU; logits comparados con `transformers`. los archivos GGUF de estos modelos (Q8_0, Q6_K, Q4_K, [ADR 0019](adr/0019-lire-les-gguf-des-modeles-denses.md)) también se ejecutan, elegidos como `repositorio:cuantización`; Mistral 7B Instruct v0.3 en Q4_K_M da las mismas palabras en la CPU y en la GPU. Ministral 3 y Mistral Small 4 todavía no |
 
 ## Rendimiento
 
