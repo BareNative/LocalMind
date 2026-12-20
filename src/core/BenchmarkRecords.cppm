@@ -39,11 +39,24 @@ Json context(const hw::Inventory& inventory, const model::ModelInfo& model, cons
                        .set("cores", inventory.cpu.physicalCores)
                        .set("memoryGiB", (inventory.memory.totalBytes + gib / 2) / gib)   // a kernel update moves the total by a little
                        .set("gpus", std::move(gpus));
-    // The directory of a download is its revision; a file replaced in place changes the size.
+    // The directory of a cache download is its revision; where it only carries the repository's name (a download of LocalMind's
+    // own) weights replaced by others of the same size still change the date of their files.
+    // Only a mark that changes with the files: the origin of the file clock depends on the library, so it may be negative.
+    std::int64_t modified = 0;
+    bool         first    = true;
+    for (const auto& shard : model.shards) {
+        std::error_code error;
+        const auto      time = std::filesystem::last_write_time(std::filesystem::path(model.directory) / shard, error);
+        if (error) continue;
+        const auto seconds = std::chrono::duration_cast<std::chrono::seconds>(time.time_since_epoch()).count();
+        modified           = first ? seconds : std::max<std::int64_t>(modified, seconds);
+        first              = false;
+    }
     Json what = Json::object()
                     .set("repository", model.repository)
                     .set("revision", std::filesystem::path(model.directory).filename().string())
-                    .set("bytes", model.weights.totalBytes);
+                    .set("bytes", model.weights.totalBytes)
+                    .set("modified", modified);
     return Json::object().set("machine", std::move(machine)).set("model", std::move(what)).set("version", version).set("promptSet", promptSet);
 }
 
@@ -109,7 +122,13 @@ bool append(const std::filesystem::path& path, const Json& record, std::size_t k
     std::error_code error;
     std::filesystem::create_directories(path.parent_path(), error);
     auto records = load(path);
-    if (records.empty() && std::filesystem::exists(path, error)) std::filesystem::rename(path, std::filesystem::path(path).concat(".unreadable"), error);
+    if (records.empty() && std::filesystem::exists(path, error)) {
+        // Set aside, never overwritten: without that copy the only trace of the earlier results would go.
+        const auto aside = std::filesystem::path(path).concat(".unreadable");
+        std::filesystem::remove(aside, error);
+        std::filesystem::rename(path, aside, error);
+        if (error) return false;
+    }
     records.push_back(record);
     if (records.size() > keep) records.erase(records.begin(), records.end() - static_cast<std::ptrdiff_t>(keep));
     Json list = Json::array();

@@ -10,6 +10,7 @@
 // Every standard header TinyModel.hpp uses comes before the first import (GCC rejects them after it).
 #include <algorithm>
 #include <bit>
+#include <chrono>
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
@@ -186,6 +187,15 @@ const Scenario keptResults{"Benchmark results are kept, and those that no longer
             expect(why(lm::records::context(changed, model, "0.2.0", 1)) == std::vector<std::string>{"machine"}, "another card");
             auto other      = model;
             other.directory = "/cache/snapshots/def";
+            auto  reloaded = model;
+            const auto weights = directory / "weights.safetensors";
+            std::filesystem::create_directories(directory);
+            std::ofstream(weights) << "abc";
+            reloaded.directory = directory.string();
+            reloaded.shards    = {"weights.safetensors"};
+            const auto before = lm::records::context(inventory, reloaded, "0.2.0", 1);
+            std::filesystem::last_write_time(weights, std::filesystem::last_write_time(weights) + std::chrono::hours(1));
+            expect(lm::records::stale(before, lm::records::context(inventory, reloaded, "0.2.0", 1)) == std::vector<std::string>{"model"}, "weights replaced by others of the same size");
             expect(why(lm::records::context(inventory, other, "0.3.0", 2)) == std::vector<std::string>({"model", "version", "prompts"}), "another revision, version and prompts");
 
             const auto marked = lm::records::withStaleness(back, lm::records::context(inventory, other, "0.2.0", 1));
