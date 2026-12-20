@@ -17,6 +17,7 @@ src/core/            le cœur, en modules C++23 (aucun en-tête propre ; les en-
   DirectIo.cppm        lm.io         lectures qui contournent le cache de pages, mémoire alignée
   ExpertStore.cppm     lm.experts    arène RAM des experts routés, remplie par des lectures directes (ADR 0013), SSD tenu éveillé sous Linux (ADR 0027)
   Profile.cppm         lm.profile    profil d'usage des experts, gardé d'une session à l'autre (ADR 0014)
+  Gguf.cppm            lm.gguf       conteneur GGUF : métadonnées et table des tenseurs, lus des premiers octets (ADR 0019)
   Model.cppm           lm.model      dépôts : fichiers, en-têtes safetensors, architecture, classes de poids
   Hub.cppm             lm.hub        Hugging Face : recherche, inspection distante, téléchargements
   Planner.cppm         lm.plan       placement VRAM / RAM / SSD
@@ -41,6 +42,7 @@ ui/                  interface (HTML, CSS, JavaScript sans dépendance), embarqu
   attachments.js         images jointes au message : sélecteur, glisser-déposer, collage, vignettes
 tests/               tests unitaires
 tools/gen_unicode.py génère la table des catégories Unicode du tokenizer
+tools/gen_gguf_reference.py   un petit GGUF écrit par la bibliothèque de llama.cpp, référence de tests/data/gguf
 tools/gen_image_reference.py les images de référence de tests/data/image et les empreintes de leurs pixels
 tools/gen_vision_reference.py la tour vision minuscule de tests/data/vision, calculée par les classes de la référence
 ```
