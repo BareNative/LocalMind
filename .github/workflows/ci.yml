@@ -45,8 +45,10 @@ jobs:
             xvfb xauth bubblewrap xdg-dbus-proxy
           echo "CC=gcc-16" >> "$GITHUB_ENV"
           echo "CXX=g++-16" >> "$GITHUB_ENV"
-          # The C++ runtime of GCC 16 is not on most machines: the artifact carries it. Vulkan and WebKitGTK stay system libraries.
-          echo "LDFLAGS=-static-libstdc++ -static-libgcc" >> "$GITHUB_ENV"
+          # The C++ runtime of GCC 16 is not on most machines: the artifact carries it. Vulkan and WebKitGTK stay system libraries,
+          # and so does libgcc_s: with a second, static unwinder, an exception that crosses a frame of a system library (a window
+          # that cannot open, thrown through pthread_once) aborts the process.
+          echo "LDFLAGS=-static-libstdc++" >> "$GITHUB_ENV"
           cmake --version
 
       # The headers, the loader and glslc come from the SDK of LunarG, installed without a window.
