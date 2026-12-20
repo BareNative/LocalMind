@@ -3,9 +3,9 @@
 // Created: 2026-12-19
 //
 // LocalMind — tests
-// Role: Scenarios of the NemoChonk engine on the synthetic checkpoint of TinyModel.hpp: the paths that must give the result of the token-by-token one.
+// Role: Scenarios of the NemoChonk engine on the synthetic checkpoint of TinyModel.hpp: the paths that must give the result of the token-by-token one, and the GPU engine against the CPU one.
 // Thread: main thread | Alloc: heap
-// LLM: The weights are random: a scenario compares paths of the engine with each other, never an answer with an expected text
+// LLM: The weights are random: a scenario compares paths of the engine with each other, never an answer with an expected text; LOCALMIND_TEST_SOFTWARE_GPU=1 runs the GPU one on lavapipe and fails when none is found
 
 // Every standard header TinyModel.hpp uses comes before the first import (GCC rejects them after it).
 #include <algorithm>
@@ -19,6 +19,7 @@
 #include <filesystem>
 #include <fstream>
 #include <iterator>
+#include <limits>
 #include <random>
 #include <stdexcept>
 #include <system_error>
@@ -206,6 +207,68 @@ const Scenario tinyDrafter{"The drafter proposes three tokens after each positio
             const auto resumed = after(1, "How long may I keep a book?");
             engine->reset();
             expect(after(1, "How long may I keep a book?") == resumed, "starting from a kept prefix leaves the drafter as a full reading does");
+        });
+    });
+}};
+
+/// The largest difference between the logits of two readings of the same tokens, relative to the largest logit of the first.
+double difference(const std::vector<std::vector<float>>& reference, const std::vector<std::vector<float>>& other) {
+    double worst = 0, scale = 0;
+    for (std::size_t t = 0; t < reference.size(); ++t)
+        for (std::size_t i = 0; i < reference[t].size(); ++i) {
+            // std::max would skip a NaN difference and let it pass as no difference at all.
+            if (!std::isfinite(reference[t][i]) || !std::isfinite(other[t][i])) return std::numeric_limits<double>::infinity();
+            worst = std::max(worst, static_cast<double>(std::fabs(reference[t][i] - other[t][i])));
+            scale = std::max(scale, static_cast<double>(std::fabs(reference[t][i])));
+        }
+    return scale > 0 ? worst / scale : 1;
+}
+
+const Scenario tinyOnGpu{"The GPU engine against the CPU on a synthetic checkpoint", [] {
+    given("every Vulkan adapter of the machine and a NemoChonk checkpoint of random weights", [&] {
+        then("the engine on the adapter computes what the CPU computes, with every expert cached and with some of them", [&] {
+            const bool softwareGpu    = std::getenv("LOCALMIND_TEST_SOFTWARE_GPU") != nullptr;
+            int        tested         = 0;   // the adapters that went through the comparison
+            int        softwareTested = 0;
+            if (lm::compute::available()) {
+                const tiny::Checkpoint checkpoint;
+                const auto             info      = checkpoint.info();
+                const auto             cpu       = lm::engine::load(info);
+                const auto             ids       = cpu->tokenizer().encode("A library opens at nine and closes at five.");
+                const auto             reference = feed(*cpu, ids, false).first;
+                for (const auto& gpu : lm::hw::enumerateVulkan()) {
+                    if (gpu.kind == lm::hw::GpuKind::software && !softwareGpu) continue;
+                    lm::engine::LoadOptions options;
+                    options.gpu            = gpu.vulkanIndex;
+                    const auto all         = lm::engine::load(info, options);
+                    const auto description = all->description();
+                    const auto slots       = description["expertSlots"].asNumber();
+                    expect(description["backend"].asString() == "vulkan" && description["matricesOnDevice"].asNumber() > 0, "the trunk is on the adapter");
+                    expect(slots > 0 && slots == description["expertsTotal"].asNumber(), "every expert is cached");
+
+                    // A budget that the trunk and a few experts fill: the CPU computes the experts the cache does not hold.
+                    const double expertBytes = static_cast<double>(checkpoint.s.hidden * checkpoint.s.latent) * 17 / 16;
+                    options.vramBudgetBytes  = static_cast<std::uint64_t>(description["vramBytes"].asNumber() - (slots - 5) * expertBytes);
+                    const auto some          = lm::engine::load(info, options);
+                    const auto cached        = some->description()["expertSlots"].asNumber();
+                    expect(cached > 0 && cached < slots, "only some experts have a place on the adapter");
+
+                    const double differenceAll  = difference(reference, feed(*all, ids, false).first);
+                    const double differenceSome = difference(reference, feed(*some, ids, false).first);
+                    std::printf("GPU engine on %s: logits differ from the CPU's by %.2e (every expert cached), %.2e (%.0f of %.0f)\n", gpu.name.c_str(), differenceAll, differenceSome, cached, slots);
+                    expect(differenceAll < 1e-3 && differenceSome < 1e-3, "the logits are those of the CPU engine");
+
+                    // generate() reads the prompt in chunks, the device and the CPU working at once on the experts.
+                    some->reset();
+                    some->setPromptChunk(7);
+                    const auto generation = ask(*some, "When is the library open?");
+                    expect(generation.stats.expertHits > 0 && generation.stats.expertMisses > 0, "both the adapter and the CPU computed experts");
+                    ++tested;
+                    if (gpu.kind == lm::hw::GpuKind::software) ++softwareTested;
+                }
+            }
+            if (softwareGpu) expect(softwareTested > 0, "a software rasteriser was tested (LOCALMIND_TEST_SOFTWARE_GPU is set)");
+            else if (tested == 0) skip("no Vulkan adapter other than a software rasteriser");
         });
     });
 }};
