@@ -109,9 +109,16 @@ bool Reply::emit(std::int32_t id) {
     }
     if (id == thinkBegin) reasoning = true;
     else if (id == thinkEnd) reasoning = false;
-    else if (onToken && !onToken({id, tokenizer.piece(id), reasoning})) {
-        stats.stopReason = "cancelled";
-        return false;
+    else {
+        std::string text = tokenizer.piece(id);
+        if (!wrote && !text.empty()) {
+            wrote = true;
+            if (tokenizer.startsWithSpace() && text.front() == ' ') text.erase(0, 1);
+        }
+        if (onToken && !onToken({id, std::move(text), reasoning})) {
+            stats.stopReason = "cancelled";
+            return false;
+        }
     }
     return stats.generatedTokens < options.maxTokens;
 }

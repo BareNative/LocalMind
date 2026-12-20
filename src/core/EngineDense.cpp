@@ -173,9 +173,10 @@ namespace {
             files.push_back(std::make_unique<io::MappedFile>(info.shards[i]));
         }
         if (progress) progress(0.5, "loading the tokeniser");
-        const auto tekken = std::filesystem::path(info.directory) / "tekken.json";
-        if (!std::filesystem::exists(tekken)) throw std::runtime_error("this engine reads Tekken tokenisers only, and the model has no tekken.json");
-        tokens = std::make_unique<Tokenizer>(tekken.string());
+        auto tokenizerFile = std::filesystem::path(info.directory) / "tekken.json";
+        if (!std::filesystem::exists(tokenizerFile)) tokenizerFile = std::filesystem::path(info.directory) / "tokenizer.model.v3";
+        if (!std::filesystem::exists(tokenizerFile)) throw std::runtime_error("the model has no tekken.json and no tokenizer.model.v3");
+        tokens = std::make_unique<Tokenizer>(tokenizerFile.string());
 
         // params.json (Mistral) and config.json (Hugging Face) name the same things differently.
         const auto number = [&](const char* mistral, const char* hugging, std::int64_t fallback = 0) {

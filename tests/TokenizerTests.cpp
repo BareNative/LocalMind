@@ -175,6 +175,19 @@ const Scenario olderTekkenReference{"Older Tekken versions against mistral-commo
     });
 }};
 
+const Scenario sentencePieceReference{"SentencePiece against mistral-common", [] {
+    if (!std::getenv("LOCALMIND_TEST_SPM")) skip("LOCALMIND_TEST_SPM is not set");
+    given("the ids that mistral-common gives for the tokenizer.model.v3 of Mistral 7B Instruct v0.3", [] {});
+    then("every text and every chat request tokenises to the same ids", [] {
+        const std::string   path = std::getenv("LOCALMIND_TEST_SPM");
+        const lm::Tokenizer tokenizer(path);
+        expect(tokenizer.version() == "v3" && tokenizer.vocabularySize() == 32768, "it is read as version 3");
+        expect(compareWithReference(tokenizer, path, "tokenizer_reference_spm_v3.json"), "it is the file the reference was made from");
+        for (const std::string text : {"", "Hello", " two  spaces ", "line\n\nbreaks\tand tabs", "é, 日本, 🙂", "<s> [INST] are plain text"})
+            expect(tokenizer.decode(tokenizer.encode(text)) == text, "a text comes back from its ids");
+    });
+}};
+
 /// A tekken.json of single bytes with the given control tokens, as much as the parsing of a reply needs.
 std::string writeByteTokenizer(const std::string& version, const std::vector<std::string>& specials) {
     const auto base64 = [](unsigned char byte) {
@@ -189,6 +202,17 @@ std::string writeByteTokenizer(const std::string& version, const std::vector<std
                                                  std::to_string(specials.size() + 256) + "},\"special_tokens\":[" + special + "],\"vocab\":[" + vocabulary + "]}";
     return path.string();
 }
+
+const Scenario tekkenBlankStart{"A tekken.json that opens with blank lines is still read as one", [] {
+    given("a tekken.json preceded by a new line, as the tag of a SentencePiece model reads", [] {});
+    then("it loads as Tekken", [] {
+        const auto path = writeByteTokenizer("v3", {"<unk>", "<s>", "</s>"});
+        const auto text = lm::util::readFile(path);
+        std::ofstream(path, std::ios::binary) << "\n  " << text.value_or(std::string{});
+        expect(lm::Tokenizer(path).vocabularySize() == 259, "every token is there");
+        std::filesystem::remove(path);
+    });
+}};
 
 const Scenario olderToolCalls{"The calls of the older formats are read back", [] {
     given("a reply with a list of calls (v3, v7), and one with call ids (v11)", [] {});
