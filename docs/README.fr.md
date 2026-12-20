@@ -65,7 +65,7 @@ la répartition sur trois niveaux de stockage praticable. Il exécute aussi les 
 | Moteur Mistral 5 Nano sur CPU (référence) | fonctionne : texte, raisonnement, émulation FP8 de l'entraînement |
 | API HTTP compatible OpenAI (flux, raisonnement séparé, appel de fonctions) | fonctionne en local ; testée avec le client Python d'OpenAI |
 | Moteur GPU Vulkan : tronc et tête en VRAM, cache d'experts rempli à la demande, experts absents calculés par le CPU | fonctionne sur Radeon (RADV), sur une GeForce RTX 4060 Ti (Windows) et sur un Apple M2 de 16 Go (MoltenVK), sans cache d'experts sur ce dernier ; pas encore essayé sur Intel |
-| Prédiction multi-tokens (MTP) : brouillon de trois tokens jugé par le tronc | fonctionne ; accélère sur CPU, ralentit sur GPU, où elle n'est donc pas chargée ([ADR 0010](adr/0010-charger-le-drafter-la-ou-il-accelere.md)) |
+| Prédiction multi-tokens (MTP) : brouillon de trois tokens jugé par le tronc | fonctionne ; accélère sur CPU, pas sur GPU, où elle n'est donc pas chargée ([ADR 0010](adr/0010-charger-le-drafter-la-ou-il-accelere.md), [ADR 0025](adr/0025-mtp-quand-la-carte-ne-garde-qu-une-partie-des-experts.md)) |
 | Niveau SSD : les experts qui ne tiennent pas en RAM sont lus par E/S directes dans une arène en RAM ([ADR 0013](adr/0013-lectures-directes-des-experts.md)) | fonctionne sous Linux, Windows et macOS |
 | Profil d'usage des experts gardé d'une session à l'autre utilisé par le planificateur et pour remplir les caches d'experts au chargement ([ADR 0014](adr/0014-profil-d-usage-des-experts.md)) | fonctionne |
 | Experts routés d'un bloc lancés avant son mélangeur, pendant la génération ([ADR 0015](adr/0015-experts-lances-avant-le-melangeur.md)) | fonctionne ; 8 à 14 % de tokens/s en plus avec un GPU, aucun gain sans |
@@ -91,6 +91,10 @@ Avec la prédiction multi-tokens (même machine, génération gloutonne de 120 t
 | --- | --- | --- |
 | CPU seul | 3,0 à 3,2 | 3,3 à 3,8 (+5 à +26 %) |
 | GPU | 9,1 à 9,8 | 5,1 à 6,4 (−35 à −43 %) |
+
+Sur une GeForce RTX 4060 Ti 16 Go, dont la mémoire tient un sixième des experts, une passe va couche par couche avec une
+seule proposition : la prédiction multi-tokens y fait jeu égal avec la lecture token par token (2,0 à 2,3 tokens/s dans les
+deux cas), alors qu'elle divisait la vitesse par deux ([ADR 0025](adr/0025-mtp-quand-la-carte-ne-garde-qu-une-partie-des-experts.md)).
 
 `--mtp on|off` force le choix que fait sinon le plan de placement.
 

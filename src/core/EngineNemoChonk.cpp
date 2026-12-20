@@ -304,6 +304,7 @@ namespace {
         /// A token computed by one program over all the blocks, the residual streams staying on the device: the host comes in only
         /// where the router asks for an expert the device does not hold. `residual` receives the streams after the last block.
         bool        wholeTokenOnDevice(std::size_t tokens) const;
+        bool        deviceHoldsEveryExpert() const;
         /// With `keep`: the state of the mixers after this token, number *keep of a chunk of `chunk`, goes to the journal.
         void        tokenOnDevice(std::optional<std::size_t> keep, std::size_t chunk);
         /// The body of forward(), its token number *keep of a chunk whose journal is being kept, if any.
@@ -1962,6 +1963,8 @@ namespace {
         return streams * g.dim + 5 * g.dim + (g.dim + 63) / 64 + 2 * g.experts + 3 * k + k * (g.expertHidden + g.latent) + 4 * g.latent + 2 * ((g.latent + 63) / 64) + compute::Program::routedScratch(static_cast<std::uint32_t>(k));
     }
 
+    bool NemoChonk::deviceHoldsEveryExpert() const { return slotOwner.size() >= usage.size() * g.experts; }
+
     bool NemoChonk::wholeTokenOnDevice(std::size_t tokens) const {
         if (!tokenPrograms) return false;
         for (const auto& b : blocks) {
@@ -2336,9 +2339,10 @@ namespace {
         }
         midToken                 = true;
         allowance.assign(count, 24);   // experts that may replace cached ones while each token is computed
-        // Tokens whose logits are wanted are few (multi-token prediction): each goes in its own program when it can, with the
-        // arithmetic of forward(); a prompt goes layer by layer, its experts read once.
-        if (logitsOut != nullptr && wholeTokenOnDevice(count)) {
+        // Tokens whose logits are wanted are few (multi-token prediction): each goes in its own program when no expert can stop
+        // it, with the arithmetic of forward(). Otherwise they go layer by layer like a prompt, the experts that the CPU computes
+        // read once for all of them: a program per token stops at almost every layer, and a pass cost more than its tokens.
+        if (logitsOut != nullptr && wholeTokenOnDevice(count) && deviceHoldsEveryExpert()) {
             logitsOut->resize(count);
             if (drafter) journal.hidden.resize(count);
             for (std::size_t t = 0; t < count; ++t) {
@@ -2637,9 +2641,12 @@ namespace {
         std::int32_t id = 0;
         if (options.maxTokens > 0 && !reply.cancelled()) {
             id = draw(distribution(*next, options), random);
+            // Each proposal that the CPU has to judge costs the experts of a whole token, refused or not: beside a device that holds
+            // only part of them, one proposal at a time, the one most often right, is what pays (ADR 0025).
+            const std::size_t depth = device && !deviceHoldsEveryExpert() ? std::min<std::size_t>(draftDepth, 1) : draftDepth;
             while (reply.emit(id) && fed.size() < g.maxPositions) {   // the window is full: a length stop
                 // The drafter proposes what follows `id`; the trunk reads `id` and the proposals in one pass, and judges them.
-                const std::size_t wanted = std::min<std::size_t>({drafter ? options.draftTokens : 0U, draftDepth, options.maxTokens - counters.generatedTokens,
+                const std::size_t wanted = std::min<std::size_t>({drafter ? options.draftTokens : 0U, depth, options.maxTokens - counters.generatedTokens,
                                                                   g.maxPositions - fed.size() - 1});
                 if (wanted == 0) {
                     next = forward(id, true);

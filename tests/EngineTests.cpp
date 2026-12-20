@@ -280,6 +280,59 @@ const Scenario tinyOnGpu{"The GPU engine against the CPU on a synthetic checkpoi
     });
 }};
 
+const Scenario tinySpeculationOnGpu{"A device that holds only some experts judges one proposal at a time, layer by layer", [] {
+    given("every Vulkan adapter of the machine and a NemoChonk checkpoint with its drafter", [&] {
+        then("the whole cache takes three proposals, a partial one takes one and computes what the CPU does", [&] {
+            const bool softwareGpu = std::getenv("LOCALMIND_TEST_SOFTWARE_GPU") != nullptr;
+            int        tested      = 0;
+            if (lm::compute::available()) {
+                const tiny::Checkpoint checkpoint;
+                const auto             info = checkpoint.info();
+                lm::engine::LoadOptions plain;
+                plain.drafter       = true;
+                const auto cpu      = lm::engine::load(info, plain);
+                const auto together = cpu->tokenizer().encode(" Shut");
+                std::vector<std::vector<float>> oneByOne;
+                for (const auto id : together) oneByOne.push_back(*cpu->forward(id, true));
+                const auto proposals = [](lm::engine::Engine& engine) {
+                    lm::engine::SamplingOptions options;
+                    options.temperature = 0;
+                    options.maxTokens   = 8;
+                    std::size_t most    = 0;
+                    options.reviseDraft = [&](std::vector<std::int32_t>& drafted) { most = std::max(most, drafted.size()); };
+                    engine.reset();
+                    engine.generate({{"user", "When is the library open?"}}, options, [](const lm::engine::TokenEvent&) { return true; });
+                    return most;
+                };
+                for (const auto& gpu : lm::hw::enumerateVulkan()) {
+                    if (gpu.kind == lm::hw::GpuKind::software && !softwareGpu) continue;
+                    lm::engine::LoadOptions options = plain;
+                    options.gpu            = gpu.vulkanIndex;
+                    const auto all         = lm::engine::load(info, options);
+                    const auto description = all->description();
+                    const double expertBytes = static_cast<double>(checkpoint.s.hidden * checkpoint.s.latent) * 17 / 16;
+                    options.vramBudgetBytes  = static_cast<std::uint64_t>(description["vramBytes"].asNumber() - (description["expertSlots"].asNumber() - 5) * expertBytes);
+                    const auto some          = lm::engine::load(info, options);
+                    expect(some->description()["expertSlots"].asNumber() < description["expertSlots"].asNumber(), "only some experts have a place on the adapter");
+
+                    expect(proposals(*all) == 3, "three proposals where every expert is cached");
+                    expect(proposals(*some) == 1, "one where the CPU computes some");
+
+                    some->reset();
+                    const auto before = some->stats().tokenPrograms;
+                    const auto logits = some->forwardMany(together);
+                    expect(some->stats().tokenPrograms == before, "the tokens of a pass go layer by layer");
+                    expect(logits.size() == oneByOne.size(), "a pass gives the logits of each token");
+                    expect(difference(oneByOne, logits) < 1e-3, "they are those of the CPU engine");
+                    ++tested;
+                }
+            }
+            if (softwareGpu) expect(tested > 0, "a software rasteriser was tested (LOCALMIND_TEST_SOFTWARE_GPU is set)");
+            else if (tested == 0) skip("no Vulkan adapter other than a software rasteriser");
+        });
+    });
+}};
+
 const Scenario tinyRollBack{"Tokens read together can be taken back", [] {
     given("a synthetic checkpoint and a sequence longer than the positions the indexer keeps", [&] {
         then("the logits and the state after a partly taken back pass are, bit for bit, those of the token-by-token path", [&] {
