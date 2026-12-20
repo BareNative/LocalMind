@@ -15,6 +15,7 @@ export module lm.plan;
 import lm.hw;
 import lm.json;
 import lm.model;
+import lm.settings;
 
 export namespace lm::plan {
 
@@ -38,7 +39,7 @@ struct Machine {
 };
 
 struct Request {
-    std::uint64_t contextTokens = 32768;
+    std::uint64_t contextTokens = settings::defaultContextTokens;
     bool          drafter = true;    // use the multi-token prediction head when the checkpoint has one
     bool          vision  = false;   // keep the image tower loaded
     /// As engine::LoadOptions::trainedQuantization: without it a dense model keeps its attention cache in FP32.
@@ -75,6 +76,9 @@ struct Plan {
     Verdict                  verdict = Verdict::impractical;
     std::vector<std::string> notes;
 };
+
+/// Puts the chosen settings (lm.settings) into what the planner is asked. What was not chosen is left as it is.
+void apply(const settings::Values& values, Request& request);
 
 /// The machine LocalMind runs on. Benchmarks are optional (null JSON when a probe was not run).
 Machine describe(const hw::Inventory& inventory, const hw::Sample& now, const Json& memoryBench, const Json& gpuBench, const Json& diskBench,

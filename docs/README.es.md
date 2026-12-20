@@ -163,6 +163,10 @@ Cuando los expertos enrutados no caben todos en la memoria, se leen con E/S dire
 
 `--vram <GiB>` limita la memoria del dispositivo que `--run` dedica a los pesos; lo que no cabe se queda en la CPU.
 
+`localmind --help` enumera todos los ajustes de velocidad y memoria que admite `--run` (hilos, contexto, bloques del prompt,
+longitud del borrador…), y `--settings` los escribe en JSON: se declaran en un único sitio
+([ADR 0028](adr/0028-reglages-declares-et-choix-automatique.md)). Lo que no se indica queda a criterio de LocalMind.
+
 `--int8-experts` calcula los expertos enrutados con productos enteros W4A8 (activaciones int8): más rápidos en el
 procesador, pero no son la aritmética del entrenamiento, así que las salidas difieren. Una tarjeta cuyo controlador ofrece productos escalares
 enteros empaquetados los calcula del mismo modo; con cualquier otra, los expertos siguen en coma flotante. Los productos

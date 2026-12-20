@@ -164,6 +164,10 @@ eingeblendet).
 
 `--vram <GiB>` begrenzt den Gerätespeicher, den `--run` für die Gewichte nutzt; was nicht hineinpasst, bleibt auf der CPU.
 
+`localmind --help` führt alle Einstellungen für Geschwindigkeit und Speicher auf, die `--run` annimmt (Threads, Kontext,
+Prompt-Blöcke, Entwurfslänge…), und `--settings` gibt sie als JSON aus: Sie sind an einer Stelle deklariert
+([ADR 0028](adr/0028-reglages-declares-et-choix-automatique.md)). Was nicht angegeben ist, bleibt LocalMind überlassen.
+
 `--int8-experts` berechnet die gerouteten Experten mit ganzzahligen W4A8-Produkten (int8-Aktivierungen): auf dem Prozessor
 schneller, aber nicht die Arithmetik des Trainings, die Ausgaben weichen also ab. Eine Grafikkarte, deren Treiber gepackte ganzzahlige
 Skalarprodukte bietet, berechnet sie ebenso; mit jeder anderen bleiben die Experten in Gleitkomma. Die

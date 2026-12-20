@@ -12,6 +12,7 @@
 #include <functional>
 #include <memory>
 #include <string>
+// The settings themselves are in lm.settings: this header only carries their ids and texts.
 #include <vector>
 
 namespace lm::api {
@@ -58,9 +59,13 @@ void onGeneration(std::function<void(const std::string& json)> sink);
 ///   inspect   {repository, contextTokens, drafter, vision}
 ///                                              repository content and placement, here and on reference machines
 ///   download  {repository}   /   cancel {repository}
-///   load      {repository, trainedQuantization, integerExperts, gpu, contextTokens, drafter}
-///                                              loads a local model in the engine (one at a time); the drafter of multi-token
-///                                              prediction is loaded when the plan says so; drafter true or false forces it
+///   settings  {repository}                     every setting of speed and memory: {settings: [{id, label, type, results, default,
+///                                              choices, reload, ..., unavailable}], inUse: {id: value} of the loaded engine}
+///   load      {repository, contextTokens, drafter, settings: {id: value}}
+///                                              loads a local model in the engine (one at a time) with the settings chosen; the
+///                                              drafter of multi-token prediction is loaded when the plan says so; drafter true or
+///                                              false forces it. trainedQuantization, integerExperts, gpu, prefetch and
+///                                              expertArenaGiB are still read, and settings wins over them
 ///   unload
 ///   chat      {messages: [{role, content, toolCallId, toolCalls: [{id, name, arguments}]}], tools, builtinTools, maxTokens, temperature, reasoningEffort, seed}
 ///                                              `content` is a text, or for a user message the parts of the HTTP API: {type:"text",text} and
@@ -94,20 +99,26 @@ void handleHttp(const HttpRequest& request, const std::function<void(int status,
 /// One-shot variants for the command line (blocking).
 std::string callNow(const std::string& method, const std::string& arguments);
 
+/// A command-line flag that chooses a setting of lm.settings (docs/adr/0028).
+struct SettingFlag {
+    std::string name;    // "--threads"
+    std::string id;      // "threads"
+    std::string value;   // the value a switch stands for; empty: the flag takes one
+    std::string help;
+};
+/// The flag of every setting, in the order of the list.
+std::vector<SettingFlag> settingFlags();
+/// Why an "id=value" assignment is not one; empty when it is.
+std::string checkSetting(const std::string& assignment);
+
 /// Command-line generation: loads a local model and answers one prompt, streaming the text to `out`.
 struct RunOptions {
     std::string repository, prompt, system, reasoningEffort;
     std::vector<std::string> images;   // PNG or JPEG files shown with the prompt
-    unsigned    maxTokens = 256, threads = 0;
+    unsigned    maxTokens = 256;
     float       temperature = 1.0F;
     unsigned long long seed = 0;
-    bool        trainedQuantization = true;
-    int         gpu = -2;   // Vulkan index; -1: CPU only; -2: the adapter the planner chose
-    int         drafter = -1;   // multi-token prediction: 1 on, 0 off, -1 as the plan says
-    bool        prefetch = true;       // start the routed experts of a block before its mixer
-    bool        integerExperts = false;   // W4A8 products for the routed experts instead of the float reference
-    double      vramGiB = 0;   // device memory the engine may use; 0: what the adapter reports as free
-    double      expertArenaGiB = -1;   // experts read directly from the storage into an arena of this size; 0: files mapped; < 0: as the plan says
+    std::vector<std::string> settings;   // "id=value" assignments of lm.settings; what is not chosen is left to LocalMind
 };
 /// Returns the statistics of the run as JSON ({"error": ...} on failure). `out(text, reasoning)` gets each piece.
 std::string run(const RunOptions& options, const std::function<void(const std::string& text, bool reasoning)>& out,

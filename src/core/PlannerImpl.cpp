@@ -121,6 +121,13 @@ Machine describe(const hw::Inventory& inventory, const hw::Sample& now, const Js
     return m;
 }
 
+void apply(const settings::Values& values, Request& request) {
+    request.contextTokens = static_cast<std::uint64_t>(values.get("contextTokens").asInt(static_cast<std::int64_t>(request.contextTokens)));
+    if (const auto v = values.get("mtp"); v.isString() && v.str() != "auto") request.drafter = v.str() == "on";
+    request.trainedQuantization = values.get("fp8Emulation").asBool(request.trainedQuantization);
+    if (const auto v = values.get("vramGiB"); v.isNumber()) request.vramLimitBytes = static_cast<std::uint64_t>(v.asNumber() * static_cast<double>(std::uint64_t{1} << 30));
+}
+
 std::vector<Machine> presets() {
     // Throughputs measured on the target machines (issues #65 and #66, README); `assumptions` says which figures are not.
     const auto make = [](const char* name, const char* gpu, bool unified, double vramGiB, double ramGiB, unsigned cores, double ram, double pcie, double ssd, double gpuRate,

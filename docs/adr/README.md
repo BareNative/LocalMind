@@ -50,3 +50,4 @@ qui suit les choix existants n'en demande pas.
 | [0027](0027-arene-des-experts-en-memoire-unifiee.md) | En mémoire unifiée, garder une arène aux experts, puis donner au GPU ce qui tient | proposée |
 | [0030](0030-produits-gguf-en-flottants.md) | Calculer les produits des poids GGUF en flottants, avec l'activation intacte | proposée |
 | [0031](0031-gguf-tokenizer-et-configuration-du-modele-d-origine.md) | Prendre le tokenizer et la configuration d'un GGUF dans le dépôt du modèle d'origine | proposée |
+| [0028](0028-reglages-declares-et-choix-automatique.md) | Déclarer les réglages à un seul endroit et borner ce que le choix automatique peut changer | proposée |

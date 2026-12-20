@@ -280,8 +280,11 @@ namespace detail {
             return pool;
         }
         void resize(unsigned count) {
+            const unsigned         next = count == 0 ? defaultThreads() : count;
+            const std::scoped_lock serial(callers);   // not while a parallel region runs
+            if (next == wanted) return;
             stop();
-            wanted = count == 0 ? defaultThreads() : count;
+            wanted = next;
         }
         unsigned size() const { return wanted; }
 
@@ -291,8 +294,8 @@ namespace detail {
                 if (count > 0) fn(0, count);
                 return;
             }
-            start();
             const std::scoped_lock serial(callers);   // one parallel region at a time
+            start();
             {
                 const std::scoped_lock lock(mutex);
                 job       = &fn;
@@ -360,7 +363,7 @@ namespace detail {
         }
         ~Pool() { stop(); }
 
-        unsigned                 wanted = defaultThreads();
+        std::atomic<unsigned>    wanted = defaultThreads();
         std::vector<std::thread> workers;
         std::mutex               mutex, callers;
         std::condition_variable  wake, done;

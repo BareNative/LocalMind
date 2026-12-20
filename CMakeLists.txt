@@ -35,6 +35,7 @@ add_library(localmind_core STATIC)
 target_sources(localmind_core
     PUBLIC FILE_SET CXX_MODULES BASE_DIRS src/core FILES
         src/core/Json.cppm
+        src/core/Settings.cppm
         src/core/Util.cppm
         src/core/DirectIo.cppm
         src/core/ExpertStore.cppm
@@ -148,6 +149,7 @@ if(LOCALMIND_BUILD_TESTS)
     add_executable(localmind_tests
         tests/Main.cpp
         tests/CoreTests.cpp
+        tests/SettingsTests.cpp
         tests/TokenizerTests.cpp
         tests/ImageTests.cpp
         tests/VisionTests.cpp
