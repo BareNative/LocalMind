@@ -56,6 +56,7 @@ target_sources(localmind_core
     PRIVATE
         src/core/HardwareProbe.cpp
         src/core/KernelsW4A8.cpp
+        src/core/KernelsGguf.cpp
         src/core/HardwareBench.cpp
         src/core/Gpu.cpp
         src/core/HubClient.cpp
@@ -157,6 +158,7 @@ if(LOCALMIND_BUILD_TESTS)
         tests/EngineTests.cpp
         tests/DenseTests.cpp
         tests/GgufTests.cpp
+        tests/GgufEngineTests.cpp
         tests/GpuStepTests.cpp
         tests/GpuEngineTests.cpp
         tests/ExpertStoreTests.cpp

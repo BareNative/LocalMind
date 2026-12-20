@@ -221,7 +221,9 @@ const Scenario denseRefusals{"The dense engine refuses a model it would compute 
         auto gguf = whole;
         std::erase_if(gguf.files, [](const lm::model::File& f) { return f.name.ends_with(".safetensors"); });
         gguf.files.push_back({"model-q4.gguf", 1});
-        expect(!offered(gguf), "a model with GGUF weights only is not offered");
+        expect(offered(gguf), "a model with GGUF weights only is offered (tests/GgufEngineTests.cpp runs them)");
+        std::erase_if(gguf.files, [](const lm::model::File& f) { return f.name == "tekken.json"; });
+        expect(!offered(gguf), "and not without a tokeniser to read");
         auto headless = whole;
         std::erase_if(headless.tensors, [](const lm::model::Tensor& t) { return t.name == "lm_head.weight"; });
         expect(refused(headless), "a missing head is not replaced by the embeddings");
