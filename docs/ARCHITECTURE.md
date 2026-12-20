@@ -1,5 +1,7 @@
 # Architecture de LocalMind
 
+Pour les évolutions proposées, voir [Inférence locale sur plusieurs accélérateurs](inference/README.md) et l’[ADR 0037](adr/0037-plan-execution.md).
+
 ## Organisation
 
 ```
