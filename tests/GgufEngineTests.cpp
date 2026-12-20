@@ -8,6 +8,11 @@
 // LLM: tests/TinyDense.hpp writes the files; the engine that reads the BF16 checkpoint is the reference (docs/adr/0004, 0030)
 
 #include <algorithm>
+#include <bit>
+#include <cstring>
+#include <filesystem>
+#include <random>
+#include <system_error>
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
@@ -23,6 +28,7 @@
 
 #include <webfront/testing/bdd/Core.hpp>
 
+#include "GgufWriter.hpp"   // headers of the standard library come before the first import, here and in TinyDense.hpp
 #include "Support.hpp"
 #include "TinyDense.hpp"
 
