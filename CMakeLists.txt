@@ -41,6 +41,7 @@ target_sources(localmind_core
         src/core/Hardware.cppm
         src/core/Hub.cppm
         src/core/Image.cppm
+        src/core/Vision.cppm
         src/core/Model.cppm
         src/core/Profile.cppm
         src/core/Planner.cppm
@@ -129,6 +130,7 @@ if(LOCALMIND_BUILD_TESTS)
         tests/CoreTests.cpp
         tests/TokenizerTests.cpp
         tests/ImageTests.cpp
+        tests/VisionTests.cpp
         tests/KernelTests.cpp
         tests/OpenAiTests.cpp
         tests/TraceTests.cpp

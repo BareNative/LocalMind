@@ -9,6 +9,7 @@ src/core/            le cœur, en modules C++23 (aucun en-tête propre ; les en-
   Image.cppm           lm.image      images PNG et JPEG décodées comme PIL (ADR 0022)
     ImagePng.cpp, ImageJpeg.cpp        les décodeurs, sans dépendance
     ImagePrepare.cpp                   grille de tokens, redimensionnement et normalisation de mistral-common
+  Vision.cppm          lm.vision     tour vision de Mistral 5 : encodeur Pixtral, fusion de patchs, adaptateur (référence CPU)
   Hardware.cppm        lm.hw         inventaire, télémétrie, sondes de débit
     HardwareProbe.cpp                  procfs/sysfs (Linux), API système (Windows, macOS)
     HardwareBench.cpp                  débits mémoire et SSD
@@ -40,6 +41,7 @@ ui/                  interface (HTML, CSS, JavaScript sans dépendance), embarqu
 tests/               tests unitaires
 tools/gen_unicode.py génère la table des catégories Unicode du tokenizer
 tools/gen_image_reference.py les images de référence de tests/data/image et les empreintes de leurs pixels
+tools/gen_vision_reference.py la tour vision minuscule de tests/data/vision, calculée par les classes de la référence
 ```
 
 WebFront est une bibliothèque d'en-têtes qui ne doit pas être analysée comme module par GCC 16 : `Main.cpp` ne voit que
