@@ -31,3 +31,9 @@ moteur le fait. Sans mesure, il suppose 0,5 Go/s par cœur.
 `--bench` dure un peu plus longtemps, et des mesures enregistrées sans ce débit sont signalées comme incomplètes. L'estimation
 reste optimiste (4,4 tokens/s au lieu de 2,1 sur la machine ci-dessus) : le débit du GPU y est supposé, et les attentes entre
 les niveaux ne sont pas comptées.
+
+## Après la compilation des noyaux AVX2 avec MSVC
+
+Les chiffres Windows du contexte mesuraient des produits flottants scalaires : MSVC ne recevait aucune option AVX2. Avec
+les noyaux AVX2, la sonde donne 12,8 Go/s au lieu de 2,0 sur la même machine, et un expert sur un thread 0,8 ms au lieu de
+5,8. L'estimation est alors de 7,8 tokens/s pour 3,5 à 3,8 mesurés : elle reste environ deux fois trop optimiste.

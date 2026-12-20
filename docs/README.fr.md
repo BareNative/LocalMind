@@ -93,7 +93,7 @@ Avec la prédiction multi-tokens (même machine, génération gloutonne de 120 t
 | GPU | 9,1 à 9,8 | 5,1 à 6,4 (−35 à −43 %) |
 
 Sur une GeForce RTX 4060 Ti 16 Go, dont la mémoire tient un sixième des experts, une passe va couche par couche avec une
-seule proposition : la prédiction multi-tokens y fait jeu égal avec la lecture token par token (2,0 à 2,3 tokens/s dans les
+seule proposition : la prédiction multi-tokens y fait jeu égal avec la lecture token par token (3,5 à 3,9 tokens/s dans les
 deux cas), alors qu'elle divisait la vitesse par deux ([ADR 0025](adr/0025-mtp-quand-la-carte-ne-garde-qu-une-partie-des-experts.md)).
 
 `--mtp on|off` force le choix que fait sinon le plan de placement.
@@ -105,7 +105,7 @@ Mistral 5 Nano, génération gloutonne. Les courses diffèrent par leur longueur
 | Machine | tokens/s | Ce qui a été exécuté |
 | --- | --- | --- |
 | Ryzen 9 3900X, 96 Gio, Radeon AI PRO R9700 32 Go (Linux) | 14,0 | 400 tokens, 6 680 experts en cache sur le GPU |
-| Core i7-8700, 16 Go, GeForce RTX 4060 Ti 16 Go (Windows) | 2,1 | 200 tokens, 2 326 experts en cache sur le GPU, le reste depuis la RAM et le SSD |
+| Core i7-8700, 16 Go, GeForce RTX 4060 Ti 16 Go (Windows) | 3,6 | 100 tokens, environ 2 300 experts en cache sur le GPU, le reste depuis la RAM et le SSD |
 | MacBook Air M2, 16 Go (macOS, MoltenVK) | 0,89 | 18 tokens, sans cache d'experts sur le GPU |
 
 ## Pour commencer

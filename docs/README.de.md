@@ -96,7 +96,7 @@ Mit Multi-Token-Vorhersage (gleiche Maschine, Greedy-Erzeugung von 120 Token, dr
 
 Auf einer GeForce RTX 4060 Ti mit 16 GB, deren Speicher ein Sechstel der Experten fasst, läuft ein Durchgang Schicht für
 Schicht mit einem einzigen Vorschlag: Die Multi-Token-Vorhersage ist dort gleichauf mit dem Lesen Token für Token (jeweils
-2,0 bis 2,3 Token/s), während sie zuvor die Geschwindigkeit halbierte ([ADR 0025](adr/0025-mtp-quand-la-carte-ne-garde-qu-une-partie-des-experts.md)).
+3,5 bis 3,9 Token/s), während sie zuvor die Geschwindigkeit halbierte ([ADR 0025](adr/0025-mtp-quand-la-carte-ne-garde-qu-une-partie-des-experts.md)).
 
 `--mtp on|off` überstimmt die Wahl, die sonst der Platzierungsplan trifft.
 
@@ -107,7 +107,7 @@ Mistral 5 Nano, Greedy-Erzeugung. Die Läufe unterscheiden sich in Länge und Pr
 | Rechner | Token/s | Was ausgeführt wurde |
 | --- | --- | --- |
 | Ryzen 9 3900X, 96 GiB, Radeon AI PRO R9700 32 GB (Linux) | 14,0 | 400 Token, 6.680 Experten im Cache der GPU |
-| Core i7-8700, 16 GB, GeForce RTX 4060 Ti 16 GB (Windows) | 2,1 | 200 Token, 2.326 Experten im Cache der GPU, der Rest aus RAM und SSD |
+| Core i7-8700, 16 GB, GeForce RTX 4060 Ti 16 GB (Windows) | 3,6 | 100 Token, etwa 2.300 Experten im Cache der GPU, der Rest aus RAM und SSD |
 | MacBook Air M2, 16 GB (macOS, MoltenVK) | 0,89 | 18 Token, ohne Experten-Cache auf der GPU |
 
 ## Erste Schritte
