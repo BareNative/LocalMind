@@ -108,7 +108,7 @@ Mistral 5 Nano, generación voraz. Las ejecuciones difieren en longitud y en pro
 | --- | --- | --- |
 | Ryzen 9 3900X, 96 GiB, Radeon AI PRO R9700 de 32 GB (Linux) | 14,0 | 400 tokens, 6.680 expertos en la caché de la GPU |
 | Core i7-8700, 16 GB, GeForce RTX 4060 Ti de 16 GB (Windows) | 3,6 | 100 tokens, unos 2300 expertos en la caché de la GPU, el resto desde la RAM y el SSD |
-| MacBook Air M2, 16 GB (macOS, MoltenVK) | 0,91 | 200 tokens, 4,4 GB del tronco y la cabeza en la GPU, sin caché de expertos; `--expert-ram 1` |
+| MacBook Air M2, 16 GB (macOS, MoltenVK) | 0,86 | 200 tokens, 5,8 GB del tronco y la cabeza en la GPU, sin caché de expertos |
 
 ## Primeros pasos
 

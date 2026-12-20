@@ -34,6 +34,9 @@ namespace {
     constexpr std::uint64_t GiB = std::uint64_t{1} << 30;
     constexpr std::uint64_t MiB = std::uint64_t{1} << 20;
 
+    /// What the expert arena keeps of a unified memory that cannot hold every expert: 320 experts of Mistral 5 Nano.
+    constexpr std::uint64_t unifiedArena = GiB;
+
     /// Share of the expert reads that the hottest `fraction` of the experts serves. Routers of 512-expert, top-10
     /// models concentrate their choices: Strata measures 86 to 95 % of hits with 42 % of the experts cached and an
     /// adaptive tier. A power law through that point, for a model whose profile is not known yet.
@@ -205,18 +208,22 @@ Plan place(const model::ModelInfo& model, const Machine& machine, const Request&
         const std::uint64_t head          = w.headBytes;
         const std::uint64_t essential     = trunk + head + stateBytes;
         bool                trunkOnGpu    = machine.hasGpu && take(vram, essential);
+        bool                trunkPaged    = false;   // on one pool, too large for it: the device takes what fits of it
+        std::uint64_t       onDevice      = 0;
         if (trunkOnGpu) {
             add("Tronc (mixers, experts partagés, routeurs)", Tier::vram, trunk, "lu à chaque token ; FP8 là où le modèle fournit ses échelles");
             add("Tête de sortie", Tier::vram, head, "BF16, lue à chaque token");
             add("État d'attention (" + std::to_string(request.contextTokens) + " tokens)", Tier::vram, stateBytes, "clés/valeurs FP8 + état GDP");
         }
         else {
-            if (machine.hasGpu) plan.notes.push_back("Le tronc (" + gib(essential) + ") ne tient pas dans la mémoire du GPU : le modèle s'exécute sur le CPU.");
-            if (!take(ram, essential)) {
+            const bool inRam = take(ram, essential);
+            trunkPaged       = !inRam && machine.hasGpu && machine.unified;
+            if (machine.hasGpu && !trunkPaged) plan.notes.push_back("Le tronc (" + gib(essential) + ") ne tient pas dans la mémoire du GPU : le modèle s'exécute sur le CPU.");
+            if (!inRam) {
                 plan.fits = false;
                 plan.notes.push_back("Le tronc (" + gib(essential) + ") ne tient pas en mémoire.");
             }
-            add("Tronc + tête + état d'attention", Tier::ram, essential, "calculé par le CPU");
+            if (!trunkPaged) add("Tronc + tête + état d'attention", Tier::ram, essential, "calculé par le CPU");
         }
         // One embedding row per token: never worth VRAM.
         if (take(ram, w.embeddingBytes)) add("Table d'embeddings", Tier::ram, w.embeddingBytes, "une ligne par token");
@@ -234,6 +241,16 @@ Plan place(const model::ModelInfo& model, const Machine& machine, const Request&
         if (request.vision && w.visionBytes > 0 && machine.hasGpu && take(vram, 512 * MiB))
             add("Marge de l'encodeur vision", Tier::vram, 512 * MiB, "libre hors des images");
 
+        // Before the experts take what is left: the engine places the layers one by one, and what of the trunk the device
+        // holds is read at every token, which no expert of the arena is (ADR 0027).
+        if (trunkPaged) {
+            onDevice = std::min({essential, vramLeft, ram - std::min(ram, unifiedArena)});
+            take(vram, onDevice);
+            add("Tronc + tête (part sur le GPU)", Tier::vram, onDevice, "couches placées une à une, tant qu'elles tiennent");
+            add("Tronc + tête + état d'attention (reste)", Tier::ram, essential - onDevice, "calculé par le CPU");
+            plan.notes.push_back("Le tronc (" + gib(essential) + ") ne tient qu'en partie dans la mémoire du GPU : " + gib(onDevice) + " y sont, le reste est calculé par le CPU.");
+        }
+
         // Experts: hottest first. The drafter of multi-token prediction is loaded only where it was measured to pay (ADR
         // 0010): a machine that computes on its CPU and keeps every routed expert in memory beside it. On a GPU the pass
         // that judges the proposals costs as much as reading them one by one, and streamed experts make it worse.
@@ -248,7 +265,11 @@ Plan place(const model::ModelInfo& model, const Machine& machine, const Request&
             add("Tête MTP (prédiction multi-tokens)", Tier::ssd, drafterCost,
                 machine.hasGpu ? "non chargée : sur GPU, elle ralentit la génération" : "non chargée : elle n'est utile que si tous les experts restent en mémoire avec elle");
 
-        plan.expertsVram = static_cast<std::uint32_t>(std::min<std::uint64_t>(w.expertCount, fastBudget / per));
+        // On one pool, what the device's expert cache takes is taken from the arena the experts on the SSD are read into:
+        // the arena comes first (ADR 0027). It is reserved in the pool, not in what a caller lets the device have.
+        const bool          someOnSsd   = machine.unified && ram / per < w.expertCount;
+        const std::uint64_t cacheBudget = someOnSsd ? std::min(fastBudget, ram - std::min(ram, unifiedArena)) : fastBudget;
+        plan.expertsVram = static_cast<std::uint32_t>(std::min<std::uint64_t>(w.expertCount, cacheBudget / per));
         take(vram, std::uint64_t{plan.expertsVram} * per);
         plan.expertsRam = static_cast<std::uint32_t>(std::min<std::uint64_t>(w.expertCount - plan.expertsVram, ram / per));
         take(ram, std::uint64_t{plan.expertsRam} * per);
@@ -281,7 +302,13 @@ Plan place(const model::ModelInfo& model, const Machine& machine, const Request&
         else {
             const double routed   = expertReads * (plan.hitVram + plan.hitRam + plan.hitSsd);
             plan.bytesPerTokenRam = trunkReads + routed;
-            seconds += trunkReads / ramRate + routed / expertRate;
+            const double deviceReads = trunkReads * static_cast<double>(onDevice) / static_cast<double>(essential);
+            if (deviceReads > 0) {
+                plan.bytesPerTokenVram = deviceReads;
+                plan.bytesPerTokenRam -= deviceReads;
+                seconds += deviceReads / gpuRate;
+            }
+            seconds += (trunkReads - deviceReads) / ramRate + routed / expertRate;
         }
         plan.bytesPerTokenSsd = expertReads * plan.hitSsd;
         seconds += plan.bytesPerTokenSsd / ssdRate;

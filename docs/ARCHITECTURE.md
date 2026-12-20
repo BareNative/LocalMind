@@ -101,7 +101,9 @@ Trois propriétés du modèle servent le placement :
 ### Placement
 
 Ordre de remplissage : tête, tronc et état d'attention sur le niveau le plus rapide ; table d'embeddings en RAM ;
-puis les experts, les plus sollicités d'abord, en VRAM, en RAM, enfin sur le SSD. Un expert absent de la VRAM est
+puis les experts, les plus sollicités d'abord, en VRAM, en RAM, enfin sur le SSD. En mémoire
+unifiée, l'arène des experts lus sur le SSD garde 1 Gio avant le cache du GPU, et un tronc trop grand va sur le GPU
+autant qu'il y tient (ADR 0027). Un expert absent de la VRAM est
 calculé sur place par le CPU, au débit mesuré pour ses produits. La tête MTP n'est chargée que là où
 elle accélère : calcul sur CPU et tous les experts en mémoire avec elle (ADR 0010). Sur une machine à mémoire unifiée, VRAM et RAM puisent dans le même budget.
 

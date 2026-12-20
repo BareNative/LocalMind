@@ -108,7 +108,7 @@ Mistral 5 Nano, Greedy-Erzeugung. Die Läufe unterscheiden sich in Länge und Pr
 | --- | --- | --- |
 | Ryzen 9 3900X, 96 GiB, Radeon AI PRO R9700 32 GB (Linux) | 14,0 | 400 Token, 6.680 Experten im Cache der GPU |
 | Core i7-8700, 16 GB, GeForce RTX 4060 Ti 16 GB (Windows) | 3,6 | 100 Token, etwa 2.300 Experten im Cache der GPU, der Rest aus RAM und SSD |
-| MacBook Air M2, 16 GB (macOS, MoltenVK) | 0,91 | 200 Token, 4,4 GB von Rumpf und Kopf auf der GPU, ohne Experten-Cache; `--expert-ram 1` |
+| MacBook Air M2, 16 GB (macOS, MoltenVK) | 0,86 | 200 Token, 5,8 GB von Rumpf und Kopf auf der GPU, ohne Experten-Cache |
 
 ## Erste Schritte
 
