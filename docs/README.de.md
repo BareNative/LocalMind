@@ -2,7 +2,9 @@
 
 # LocalMind
 
-**Große Sprachmodelle auf alltäglicher Hardware ausführen.**
+**Große Sprachmodelle lokal ausführen, auf jeder Hardware.**
+
+Lokale LLM-Inferenz-Engine in C++23 · GPU über Vulkan · OpenAI-kompatible API · ohne Python, ohne CUDA
 
 [![CI](https://github.com/BareNative/LocalMind/actions/workflows/ci.yml/badge.svg)](https://github.com/BareNative/LocalMind/actions/workflows/ci.yml)
 [![Release](https://img.shields.io/github/v/release/BareNative/LocalMind)](https://github.com/BareNative/LocalMind/releases)
@@ -12,16 +14,26 @@
 
 </div>
 
-LocalMind führt ein Modell mit einer Grafikkarte mit 16 bis 32 GB, dem Arbeitsspeicher und der SSD des Rechners aus. Es
-misst, was die Maschine tatsächlich leistet (Durchsatz von Speicher, PCIe und SSD), verteilt die Modellgewichte anhand
-dieser Messungen auf VRAM, RAM und SSD und zeigt alles in einer Live-Oberfläche.
+LocalMind ist eine quelloffene Engine samt Oberfläche für **lokale LLM-Inferenz** mit dem Ziel, **auf jeder Hardware zu laufen**:
+mit großer, kleiner oder ganz ohne Grafikkarte. Ein Modell muss nicht in die Grafikkarte passen: LocalMind misst, was die Maschine tatsächlich leistet (Durchsatz von
+Speicher, PCIe und SSD), verteilt die Gewichte anhand dieser Messungen auf VRAM, RAM und SSD und zeigt alles live.
 
 Hauptziel ist **Mistral 5 Nano** (`mistralai/NemoChonk-Nano-95B-A7B-Preview`: 95 Milliarden Parameter, davon 6,7 Milliarden
 je Token aktiv, 59 GiB). Es ist ein Mixture-of-Experts-Modell, bei dem jedes Token nur 280 der 14.336 Experten liest; erst
-das macht drei Speicherebenen praktikabel.
+das macht drei Speicherebenen praktikabel. Auch die dichten Mistral-Modelle (7B v0.3, Nemo, Small, Ministral) laufen damit.
 
 Geschrieben in C++23 (Module), mit [WebFront](https://github.com/ambroise-leclerc/WebFront) für die Oberfläche und
 [cppmcache](https://github.com/ambroise-leclerc/cppmcache) als Compiler-Cache.
+
+## Warum LocalMind
+
+- **Modelle, die größer sind als Ihr VRAM**: drei Speicherebenen, die meistgenutzten Experten nahe an der Rechnung.
+- **Gemessene Platzierung**: Der Plan geht vom Durchsatz Ihrer Maschine aus, nicht vom Datenblatt.
+- **Vulkan statt CUDA**: Die GPU-Engine nutzt den Grafiktreiber; ohne GPU übernimmt die CPU-Engine.
+- **Sofort anschließbare API**: OpenAI-kompatibel, mit Streaming, getrenntem Gedankengang und Funktionsaufrufen.
+- **Ihre Daten bleiben bei Ihnen**: Die Inferenz läuft auf Ihrem Rechner; das Modell wird einmal von Hugging Face geladen.
+- **Sie sehen, was passiert**: Hardware, Platzierung, Engine und Anfragen live.
+- **Gegen Referenzen geprüft**: Tokenizer gegen `mistral-common`, dichte Modelle gegen `transformers`.
 
 ## Rundgang
 
