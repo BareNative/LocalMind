@@ -40,3 +40,4 @@ qui suit les choix existants n'en demande pas.
 | [0017](0017-tronc-fp8-sur-un-octet.md) | Garder les matrices FP8 du tronc sur un octet par poids | proposée |
 | [0018](0018-programmes-gpu.md) | Enchaîner sur le GPU les étapes d'une sous-couche dans des programmes | proposée |
 | [0019](0019-lire-les-gguf-des-modeles-denses.md) | Lire les fichiers GGUF des modèles denses, pour trois formats | acceptée |
+| [0020](0020-activation-gpu-par-table.md) | Lire sur le GPU l'activation dans une table calculée par le CPU | proposée |

@@ -111,7 +111,7 @@ public:
     void rmsNorm(MatrixId gain, Address in, Address out, Address partials, std::uint32_t count, float epsilon) {
         add({.kind = Kind::rmsNorm, .matrix = gain, .at = {in, out, partials}, .count = count, .epsilon = epsilon});
     }
-    /// lm::kernels::clampedRelu2, in place.
+    /// lm::kernels::clampedRelu2, in place, on BF16 values (what a product and roundBf16() leave): the bits of the CPU.
     void clampedRelu2(Address at, std::uint32_t count, float scale) { add({.kind = Kind::clampedRelu2, .at = {at}, .count = count, .epsilon = scale}); }
     /// to[i] += from[i].
     void add(Address from, Address to, std::uint32_t count) { add({.kind = Kind::add, .at = {from, to}, .count = count}); }

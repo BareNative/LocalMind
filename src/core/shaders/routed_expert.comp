@@ -10,9 +10,10 @@
 #version 450
 layout(local_size_x = 64) in;
 layout(constant_id = 0) const uint HALTABLE = 0u;   // of a program that stops at its flag
-layout(constant_id = 1) const float clampScale = 16.0;
+layout(constant_id = 1) const uint activationAt = 0u;
 layout(std430, set = 0, binding = 0) readonly buffer Weights { uint w[]; };   // one arena of expert slots
 layout(std430, set = 0, binding = 1) buffer Work { float s[]; };
+layout(std430, set = 0, binding = 3) readonly buffer Activation { uint a[]; };   // lm::kernels::clampedRelu2 of every positive BF16 value
 layout(push_constant) uniform Parameters {
     uint rows;
     uint groups;        // columns / 32
@@ -34,6 +35,12 @@ float roundBf16(float value) {
     uint bits = floatBitsToUint(value);
     bits += 0x7FFFu + ((bits >> 16) & 1u);
     return uintBitsToFloat(bits & 0xFFFF0000u);
+}
+
+/// lm::kernels::clampedRelu2 of a BF16 value, read from the table the CPU made: the tanh of a device would not give its bits.
+float activation(float x) {
+    const uint bits = floatBitsToUint(x);
+    return (bits >> 31) != 0u ? 0.0 : uintBitsToFloat(a[activationAt + (bits >> 16)]);
 }
 
 shared float partial[64 * 64];   // [row][invocation]: 16 KiB, what every Vulkan device provides
@@ -71,8 +78,7 @@ void main() {
     float total = 0.0;
     for (uint i = 0u; i < 64u; ++i) total += partial[me * 64u + i];
     if (p.mode == 1u) {
-        const float clamped = max(0.0, clampScale * tanh(roundBf16(total) / clampScale));
-        total = roundBf16(clamped * clamped);
+        total = activation(roundBf16(total));
     }
     s[p.outputAt + expert * p.rows + firstRow + me] = total;
 }
