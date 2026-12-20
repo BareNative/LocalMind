@@ -197,6 +197,12 @@ en a mesuré, pertes comprises. Chacun est automatique ou choisi à la main, gar
 un clic, et un choix qui demande un rechargement le dit. `--settings <owner/name>` écrit la même liste et
 `--choose <owner/name> id=valeur` en fixe un.
 
+La section Benchmark lance une mesure depuis l'interface, avec la durée attendue (une estimation, dite telle), l'avancement et un
+bouton d'annulation. Ses graphiques comparent les configurations mesurées : vitesse de génération et de lecture du prompt avec la
+dispersion des courses, mémoire, et effet de chaque réglage seul, pertes comprises, la référence et la configuration choisie étant
+marquées. Chaque graphique a son tableau des mêmes valeurs, les résultats qui ne valent plus sont signalés, et deux mesures se
+comparent ou s'exportent.
+
 ### Outils
 
 L'interface peut proposer au modèle quelques fonctions intégrées, en lecture seule : la date et l'heure et, avec

@@ -198,6 +198,12 @@ almacenamiento), con un dibujo de lo que hace, si puede cambiar las respuestas, 
 midió de él, pérdidas incluidas. Cada uno es automático o elegido a mano, guardado por modelo; volver a automático es un clic, y
 una elección que exige recargar lo dice. `--settings <owner/name>` escribe la misma lista y `--choose <owner/name> id=valor` fija uno.
 
+La sección Benchmark inicia una medición desde la interfaz, con la duración prevista (una estimación, dicha como tal), el
+avance y un botón para cancelar. Sus gráficos comparan las configuraciones medidas: velocidad de generación y de lectura del
+prompt con la dispersión de las pasadas, memoria y el efecto de cada ajuste por separado, pérdidas incluidas, con la referencia y
+la configuración elegida marcadas. Cada gráfico tiene la tabla de los mismos valores, los resultados que ya no valen se señalan y
+dos mediciones se pueden comparar o exportar.
+
 ### Herramientas
 
 La interfaz puede ofrecer al modelo algunas funciones integradas de solo lectura: la fecha y la hora y, con

@@ -48,10 +48,10 @@ qui suit les choix existants n'en demande pas.
 | [0025](0025-mtp-quand-la-carte-ne-garde-qu-une-partie-des-experts.md) | MTP quand la carte ne garde qu'une partie des experts : une proposition, couche par couche | proposée |
 | [0026](0026-encodeur-vision-sur-le-gpu.md) | Calculer l'encodeur vision sur le GPU sans y garder ses poids | proposée |
 | [0027](0027-arene-des-experts-en-memoire-unifiee.md) | En mémoire unifiée, garder une arène aux experts, puis donner au GPU ce qui tient | proposée |
-| [0030](0030-produits-gguf-en-flottants.md) | Calculer les produits des poids GGUF en flottants, avec l'activation intacte | proposée |
-| [0031](0031-gguf-tokenizer-et-configuration-du-modele-d-origine.md) | Prendre le tokenizer et la configuration d'un GGUF dans le dépôt du modèle d'origine | proposée |
 | [0028](0028-reglages-declares-et-choix-automatique.md) | Déclarer les réglages à un seul endroit et borner ce que le choix automatique peut changer | proposée |
 | [0029](0029-mesurer-les-configurations.md) | Mesurer les configurations en génération gloutonne, depuis le même état des caches | proposée |
+| [0030](0030-produits-gguf-en-flottants.md) | Calculer les produits des poids GGUF en flottants, avec l'activation intacte | proposée |
+| [0031](0031-gguf-tokenizer-et-configuration-du-modele-d-origine.md) | Prendre le tokenizer et la configuration d'un GGUF dans le dépôt du modèle d'origine | proposée |
 | [0032](0032-choisir-un-reglage-a-la-fois.md) | Choisir les réglages un à la fois, et seulement quand l'écart dépasse la dispersion | proposée |
-| [0030](0030-choisir-un-reglage-a-la-fois.md) | Choisir les réglages un à la fois, et seulement quand l'écart dépasse la dispersion | proposée |
 | [0033](0033-reglages-choisis-a-la-main.md) | Garder par modèle les réglages choisis à la main, et les appliquer à chaud quand c'est possible | proposée |
+| [0034](0034-comparer-les-mesures-dans-l-interface.md) | Comparer les mesures dans l'interface : graphiques en HTML, chacun avec son tableau | proposée |

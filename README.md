@@ -197,6 +197,12 @@ storage), with a drawing of what it does, whether it can change the answers, the
 measured of it, losses included. Each is automatic or chosen by hand, kept per model; going back to automatic is one click, and
 a choice that needs a reload says so. `--settings <owner/name>` prints the same list and `--choose <owner/name> id=value` sets one.
 
+The Benchmark section starts a measurement from the interface, with the time it expects (an estimate, said to be one), its
+progress and a cancel button. Its charts compare the configurations measured: speed of generation and of reading the prompt with
+the spread of the runs, memory, and the effect of each setting alone, losses included, with the reference and the chosen
+configuration marked. Every chart has a table of the same values, results that no longer apply are flagged, and two runs can be
+compared or exported.
+
 ### Tools
 
 The interface can offer the model a few built-in, read-only functions: the date and time and, with `--tools-dir <folder>`,
