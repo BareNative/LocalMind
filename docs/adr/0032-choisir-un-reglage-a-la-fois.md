@@ -1,4 +1,4 @@
-# 0030. Choisir les réglages un à la fois, et seulement quand l'écart dépasse la dispersion
+# 0032. Choisir les réglages un à la fois, et seulement quand l'écart dépasse la dispersion
 
 - **Statut** : proposée
 - **Date** : 2026-12-20
