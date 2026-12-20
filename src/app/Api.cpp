@@ -747,7 +747,7 @@ namespace {
 
     /// Measures configurations of a local model (lm.bench). The model in memory is put away meanwhile and loaded again
     /// afterwards. `told` and `cancelled` are for a caller of its own, besides the telemetry and cancelBenchmark.
-    Json runBenchmark(Services& s, const std::string& repository, const std::string& levelName, const std::vector<settings::Values>& asked, bool reference, bool optimising,
+    Json runBenchmark(Services& s, const std::string& repository, const std::string& levelName, const std::vector<settings::Values>& asked, bool reference, bool optimising, bool estimateOnly,
                       const std::function<void(double, const std::string&)>& told, const std::function<bool()>& cancelled) {
         const bool       mock = repository == mockRepository && !s.mockTokenizer.empty();
         model::ModelInfo info;
@@ -776,6 +776,9 @@ namespace {
         for (const auto& values : configurations) expected += expectedSeconds(s, mock ? nullptr : &info, level, values);
         if (optimising) expected += static_cast<double>(searched) * expectedSeconds(s, mock ? nullptr : &info, level, {});
 
+        if (estimateOnly)
+            return Json::object().set("repository", repository).set("level", levelName).set("expectedSeconds", expected)
+                .set("configurations", configurations.size() + (optimising ? searched : 0)).set("estimate", true);
         {   // reserved under the lock the probes take theirs with: the two cannot both start
             const std::scoped_lock lock(s.mutex);
             if (s.benchFraction >= 0) throw std::runtime_error("the hardware probes are running: they would disturb the measurements");
@@ -950,7 +953,7 @@ namespace {
             putAway(s);
             return Json::object().set("unloaded", true);
         }
-        if (method == "benchmark") {
+        if (method == "benchmark" || method == "benchmarkEstimate") {
             std::vector<std::string> assignments;
             for (const auto& a : arguments["assignments"].items()) assignments.push_back(a.asString());
             std::vector<settings::Values> configurations;
@@ -960,7 +963,7 @@ namespace {
                 for (const auto& assignment : assignments) values.parse(assignment);
             }
             return runBenchmark(s, arguments["repository"].asString(), arguments["level"].asString("quick"), configurations, arguments["reference"].asBool(true),
-                                arguments["optimise"].asBool(false), {}, {});
+                                arguments["optimise"].asBool(false), method == "benchmarkEstimate", {}, {});
         }
         if (method == "benchmarkResults") {
             const auto       repository = arguments["repository"].asString();
@@ -1350,7 +1353,7 @@ std::string benchmark(const BenchmarkOptions& options, const std::function<void(
             auto& values = configurations.emplace_back();
             for (const auto& assignment : options.settings) values.parse(assignment);
         }
-        return runBenchmark(*services, options.repository, options.level, configurations, options.reference, options.optimise, progress, cancelled).dump();
+        return runBenchmark(*services, options.repository, options.level, configurations, options.reference, options.optimise, false, progress, cancelled).dump();
     }
     catch (const std::exception& e) {
         return Json::object().set("error", e.what()).dump();

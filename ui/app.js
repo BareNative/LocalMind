@@ -13,6 +13,7 @@ import { approval, connect, decide, loadTools, mountPanels, offeredTools, offers
 import { attachedImages, clearImages, mountAttachments, offerImages, preparingImages } from "/attachments.js";
 import { createMachineView, loadIcons } from "/machine.js";
 import { createSettingsPanel } from "/settings.js";
+import { createBenchmarkPanel } from "/benchmark.js";
 
 const GiB = 2 ** 30;
 const gio = bytes => `${fr.format(bytes / GiB)} Gio`;
@@ -75,6 +76,7 @@ function onTelemetry(document_) {
         progress.children[0].style.width = `${100 * document_.bench.fraction}%`;
         progress.children[1].textContent = benchStages[document_.bench.stage] ?? document_.bench.stage;
     } else progress.hidden = true;
+    benchmarkPanel.progress(document_.benchmark ?? null);
     renderDownloads(document_.downloads ?? []);
     renderEngine(document_.engine ?? {});
 }
@@ -105,6 +107,8 @@ const settingsPanel = createSettingsPanel($("settings-panel"), call, {
     reload: async name => { try { await call("load", { repository: name }); forget(); } catch (error) { alert(`Chargement impossible : ${error.message}`); } },
 });
 
+const benchmarkPanel = createBenchmarkPanel($("benchmark-panel"), call, { models: () => localNames, loaded: () => loadedName, changed: () => settingsPanel.update() });
+
 // --- Models --------------------------------------------------------------------------------------------------------
 
 // The names of repositories and of quantisations do not depend on the case (":q4_k_m" and ":Q4_K_M" are one model).
@@ -122,6 +126,7 @@ async function refreshLocal() {
         const models = await call("local", settings);
         localNames = models.filter(m => m.info.complete && m.info.architecture.engineSupported).map(m => m.info.repository);
         settingsPanel.update();
+        benchmarkPanel.update();
         $("local-list").replaceChildren(...(models.length ? models.map(m => modelItem(m.info.repository,
             [h("span", {}, m.info.architecture.family), h("span", {}, m.info.complete ? gio(m.info.weights.totalBytes) : "copie incomplète"),
              m.info.complete ? h("span", {}, `≈ ${fr.format(m.plan.tokensPerSecond)} tokens/s`) : null], m.info.complete ? m.plan.verdict : null)) : [h("li", { class: "dim" }, "Aucun modèle Mistral sur cette machine.")]));
@@ -279,7 +284,7 @@ function renderEngine(state) {
         $("load-progress").children[1].textContent = "Chargement du modèle…";
     }
     $("engine-model").textContent = state.repository ? state.repository : "aucun modèle chargé";
-    if ((state.repository ?? null) !== loadedName) { loadedName = state.repository ?? null; settingsPanel.update(); }
+    if ((state.repository ?? null) !== loadedName) { loadedName = state.repository ?? null; settingsPanel.update(); benchmarkPanel.update(); }
     $("unload").hidden = !state.repository;
     offerImages(!!state.description?.images && !!state.repository);
     $("send").disabled = !state.repository || state.generating || awaiting() || preparingImages();

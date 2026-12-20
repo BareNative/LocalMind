@@ -86,6 +86,7 @@ void onGeneration(std::function<void(const std::string& json)> sink);
 ///                                              loaded model is put away meanwhile and requests are refused. With optimise, the
 ///                                              fastest settings are searched and kept as `choice`, which later loads apply under
 ///                                              what they ask; `settings` then says which values come from it (`measured`)
+///   benchmarkEstimate {same as benchmark}      {expectedSeconds, configurations}: what it would take, an estimate, nothing runs
 ///   cancelBenchmark
 ///   benchmarkResults {repository}              the kept results of a model, the oldest first, each with `stale`: why it no longer
 ///                                              applies ("machine", "driver", "model", "version", "prompts"); empty: it does

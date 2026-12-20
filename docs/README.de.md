@@ -200,6 +200,12 @@ Wert und dem, was die letzte Suche davon gemessen hat, Verluste eingeschlossen. 
 Modell gespeichert; zurück zu automatisch ist ein Klick, und eine Wahl, die ein Neuladen braucht, sagt das. `--settings <owner/name>`
 gibt dieselbe Liste aus und `--choose <owner/name> id=Wert` setzt eine.
 
+Der Abschnitt Benchmark startet eine Messung aus der Oberfläche, mit der erwarteten Dauer (eine Schätzung, als solche
+gekennzeichnet), dem Fortschritt und einer Abbrechen-Taste. Seine Diagramme vergleichen die gemessenen Konfigurationen:
+Geschwindigkeit der Generierung und des Prompt-Lesens mit der Streuung der Läufe, Speicher und die Wirkung jeder Einstellung
+allein, Verluste eingeschlossen, mit markierter Referenz und gewählter Konfiguration. Jedes Diagramm hat eine Tabelle derselben
+Werte, nicht mehr gültige Ergebnisse sind gekennzeichnet, und zwei Läufe lassen sich vergleichen oder exportieren.
+
 ### Werkzeuge
 
 Die Oberfläche kann dem Modell einige eingebaute, nur lesende Funktionen anbieten: Datum und Uhrzeit sowie, mit

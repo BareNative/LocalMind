@@ -50,6 +50,19 @@ try {
     await report("settings", { fieldsets: panel.querySelectorAll("fieldset.setting").length, modes: panel.querySelectorAll("input[type=radio][value=auto]").length, off: panel.querySelectorAll("fieldset.setting.off").length,
         groups: panel.querySelectorAll(".setting-group").length, ...layout() });
 
+    // The benchmark section: the run controls with the duration it expects, and the charts of the kept results, each with its table.
+    element("benchmark").scrollIntoView();
+    await until(() => document.querySelectorAll("#benchmark-panel figure.chart").length > 0 && /Durée attendue/.test(element("benchmark-panel").textContent));
+    const bench = element("benchmark-panel");
+    const charts = [...bench.querySelectorAll("figure.chart")];
+    await report("benchmark", { charts: charts.length, tables: charts.filter(c => c.querySelector("table")).length, labelled: charts.filter(c => c.querySelector("[role=img][aria-label]")).length,
+        reference: bench.querySelectorAll(".clabel .badge").length, stale: bench.querySelectorAll(".warnings").length, start: !!bench.querySelector("button.primary"),
+        losses: bench.querySelectorAll("tr.loss").length, ...layout() });
+
+    // The effect of each setting alone, losses shown as much as gains.
+    charts.at(-1).scrollIntoView();
+    await report("effects", { rows: charts.at(-1).querySelectorAll(".crow").length, gains: charts.at(-1).querySelectorAll(".dfill.gain").length, losses: charts.at(-1).querySelectorAll(".dfill.loss").length, ...layout() });
+
     let pending = 0;
     addEventListener("resize", () => {
         clearTimeout(pending);
