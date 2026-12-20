@@ -55,3 +55,4 @@ qui suit les choix existants n'en demande pas.
 | [0032](0032-choisir-un-reglage-a-la-fois.md) | Choisir les réglages un à la fois, et seulement quand l'écart dépasse la dispersion | proposée |
 | [0033](0033-reglages-choisis-a-la-main.md) | Garder par modèle les réglages choisis à la main, et les appliquer à chaud quand c'est possible | proposée |
 | [0034](0034-comparer-les-mesures-dans-l-interface.md) | Comparer les mesures dans l'interface : graphiques en HTML, chacun avec son tableau | proposée |
+| [0035](0035-generation-gloutonne-et-etat-du-cache-d-experts.md) | La génération gloutonne sur GPU dépend de l'état du cache d'experts | proposée |

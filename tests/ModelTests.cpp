@@ -56,7 +56,7 @@ const Scenario longContext{"Long context and prompt chunks with the real model",
             if (info.complete) {
                 lm::engine::LoadOptions load;
                 load.gpu          = gpu ? std::atoi(gpu) : -1;
-                const auto engine = lm::engine::load(info, load);
+                auto engine = lm::engine::load(info, load);
                 std::string text;
                 for (int paragraph = 1; engine->tokenizer().encode(text).size() < target; ++paragraph) {
                     text += "Report " + std::to_string(paragraph) + ": the market of town " + std::to_string(paragraph * 7 % 101) + " opened at " + std::to_string(6 + paragraph % 4) +
@@ -85,6 +85,11 @@ const Scenario longContext{"Long context and prompt chunks with the real model",
                 expect(answer.find("4917") != std::string::npos, "the answer found the fact again");
                 expect(stats.generatedTokens > 0 && answer.size() < 400, "the generation stayed on topic");
 
+                // The comparisons below need the same bits from two readings, which a device expert cache does not give (#118, ADR 0035): the
+                // engine is loaded again with every expert on the CPU. Greedy generation with a cache is the subject of the next scenario.
+                engine.reset();
+                load.deviceExperts = 0;
+                engine             = lm::engine::load(info, load);
                 // Prompts in chunks, and the prefix kept between conversations (#9). The same greedy generation is made with the prompt read
                 // token by token (the reference), in chunks, and after another conversation with the same system prompt.
                 const std::string system = "You are a careful assistant for a small library. Answer briefly and plainly. The opening hours are nine to five on weekdays "
@@ -126,6 +131,93 @@ const Scenario longContext{"Long context and prompt chunks with the real model",
                 const auto again = ask(1, "How long can I keep a book?");
                 expect(another.second == again.second, "starting from the kept prefix gives the generation of a full reading");
                 std::printf("kept system prompt: %u of %u tokens not read again\n", another.first.reusedTokens, another.first.promptTokens);
+            }
+        });
+    });
+}};
+
+// Greedy generation at several sizes of the device expert cache (#118): LOCALMIND_TEST_CACHE_SIZES=<n>,<n>,... (default 0,2000,7230, then the
+// whole free VRAM), LOCALMIND_TEST_DRAFT_TOKENS tokens generated (default 8). The prompt is read token by token and in chunks; both generate the same
+// tokens, the same way, so that only the order in which the experts reach the cache differs between the two readings.
+const Scenario cacheSizes{"Greedy generation at several sizes of the device expert cache", [] {
+    const char* repository = std::getenv("LOCALMIND_TEST_MODEL");
+    if (!repository) skip("LOCALMIND_TEST_MODEL is not set");
+    given("Mistral 5 Nano on this machine, a short chat prompt read in two ways", [&] {
+        then("the readings agree exactly without a cache, and part only between near candidates with one", [&] {
+            const char* gpu   = std::getenv("LOCALMIND_TEST_GPU");
+            const char* sizes = std::getenv("LOCALMIND_TEST_CACHE_SIZES");
+            const char* count = std::getenv("LOCALMIND_TEST_DRAFT_TOKENS");
+            const auto  wanted = static_cast<std::size_t>(count ? std::atoi(count) : 8);
+            std::vector<std::size_t> budgets;
+            for (std::string list = sizes ? sizes : "0,2000,7230,-1"; !list.empty();) {
+                const auto comma = list.find(',');
+                budgets.push_back(static_cast<std::size_t>(std::atoll(list.substr(0, comma).c_str())));
+                list = comma == std::string::npos ? "" : list.substr(comma + 1);
+            }
+            lm::hub::Hub         hub(lm::util::env("LOCALMIND_MODELS"));
+            lm::model::ModelInfo info;
+            expect(hub.findLocal(repository, info), "the model is on this machine");
+            if (!info.complete) return;
+            for (const auto budget : budgets) {
+                lm::engine::LoadOptions load;
+                load.gpu           = gpu ? std::atoi(gpu) : -1;
+                load.deviceExperts = budget;
+                const auto engine  = lm::engine::load(info, load);
+                const auto prompt  = engine->tokenizer().encodeChat({{"system", "You are a careful assistant for a small library. Answer briefly and plainly. The opening hours are nine to five on weekdays and ten to two on Saturdays; the library is closed on Sundays and on public holidays. Borrowed books are due after three weeks."},
+                                                                     {"user", "When is the library open on Saturday?"}}, "low", {});
+                struct Reading {
+                    std::vector<std::int32_t> ids;
+                    std::vector<float>        margin, spread;   // best minus second best logit, at each generated token
+                    std::vector<std::vector<float>> logits;
+                    std::uint64_t hits = 0, misses = 0;
+                };
+                const auto read = [&](std::size_t chunk) {
+                    engine->reset();
+                    Reading r;
+                    const std::vector<float>* last = nullptr;
+                    std::vector<float>        held;
+                    for (std::size_t at = 0; at < prompt.size(); at += chunk) {
+                        const auto n = std::min(chunk, prompt.size() - at);
+                        if (n == 1) { last = engine->forward(prompt[at], at + 1 == prompt.size()); if (at + 1 == prompt.size()) held = *last; }
+                        else { auto out = engine->forwardMany(std::span<const std::int32_t>(prompt.data() + at, n)); held = out.back(); }
+                    }
+                    while (r.ids.size() < wanted) {
+                        auto sorted = held;
+                        std::partial_sort(sorted.begin(), sorted.begin() + 2, sorted.end(), std::greater<float>());
+                        const auto next = static_cast<std::int32_t>(std::max_element(held.begin(), held.end()) - held.begin());
+                        r.ids.push_back(next);
+                        r.margin.push_back(sorted[0] - sorted[1]);
+                        r.logits.push_back(held);
+                        held = *engine->forward(next, true);
+                    }
+                    const auto s = engine->stats();
+                    r.hits = s.expertHits; r.misses = s.expertMisses;
+                    return r;
+                };
+                const auto one = read(1), many = read(32);
+                std::size_t diverged = one.ids.size();
+                for (std::size_t i = 0; i < one.ids.size(); ++i) if (one.ids[i] != many.ids[i]) { diverged = i; break; }
+                float worst = 0;
+                for (std::size_t i = 0; i < std::min(diverged + 1, one.ids.size()); ++i)
+                    for (std::size_t k = 0; k < one.logits[i].size(); ++k) worst = std::max(worst, std::fabs(one.logits[i][k] - many.logits[i][k]));
+                std::printf("cache %zu experts: first divergence at %zu (margin %.4f in the reading token by token, %.4f in chunks), largest logit difference up to it %.4f; hits/misses %llu/%llu and %llu/%llu\n", budget,
+                            diverged, diverged < one.ids.size() ? one.margin[diverged] : 0.F, diverged < one.ids.size() ? many.margin[diverged] : 0.F, worst,
+                            static_cast<unsigned long long>(one.hits), static_cast<unsigned long long>(one.misses), static_cast<unsigned long long>(many.hits), static_cast<unsigned long long>(many.misses));
+                // Without a device cache the CPU computes every expert, whatever was read before: the readings are the same bits (ADR 0004).
+                // With one, an expert is computed by the device or by the CPU according to what the reading held, and the two differ in the last
+                // bits; the logits then move (up to several units here), and the greedy choice may change where two candidates are close. What is
+                // guaranteed is that a change of token only happens between near candidates (ADR 0035).
+                if (budget == 0) {
+                    expect(diverged == one.ids.size() && worst == 0, "without a device expert cache both readings give the same tokens and the same logits");
+                } else if (diverged < one.ids.size()) {
+                    const auto rank = [](const std::vector<float>& logits, std::int32_t id) {
+                        std::size_t above = 0;
+                        for (const float v : logits) above += v > logits[static_cast<std::size_t>(id)];
+                        return above;
+                    };
+                    expect(rank(many.logits[diverged], one.ids[diverged]) < 3 && rank(one.logits[diverged], many.ids[diverged]) < 3,
+                           "the two readings part only between candidates that both rank among their best three");
+                }
             }
         });
     });
