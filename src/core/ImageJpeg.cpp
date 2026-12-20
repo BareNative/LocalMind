@@ -393,8 +393,8 @@ namespace {
                     restart = static_cast<std::uint32_t>(static_cast<std::uint8_t>(body[0])) << 8 | static_cast<std::uint8_t>(body[1]);
                 }
                 else if (marker == 0xDA) {
-                    // A progressive file has about ten scans; far more would make a small file cost minutes.
-                    if (++scans > 500) bad("too many scans");
+                    // A progressive file has about ten scans; each one walks every block, so many would make a small file cost minutes.
+                    if (++scans > 100) bad("too many scans");
                     at = scan(body, at);
                 }
                 else if (marker == 0xE0 && body.starts_with(std::string_view("JFIF\0", 5)))
