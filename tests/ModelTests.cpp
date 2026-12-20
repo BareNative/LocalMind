@@ -295,7 +295,7 @@ const Scenario verificationPass{"Several tokens in one pass of the real model, a
             const auto prompt = engine->tokenizer().encodeChat({{"user", "Name the planets of the solar system, from the closest to the Sun."}}, "low", {});
             const auto tail   = engine->tokenizer().encode(" Mercury, Venus, Earth, Mars and Jupiter");
             const char*                     width = std::getenv("LOCALMIND_TEST_PASS");   // tokens of the pass, default 4
-            const std::vector<std::int32_t> together(tail.begin(), tail.begin() + std::min<std::size_t>(tail.size(), width ? static_cast<std::size_t>(std::atoi(width)) : 4));
+            const std::vector<std::int32_t> together(tail.begin(), tail.begin() + std::clamp<std::size_t>(width ? static_cast<std::size_t>(std::max(std::atoi(width), 0)) : 4, 2, tail.size()));   // at least two: one token to keep, one to time alone
             for (const auto id : prompt) engine->forward(id, false);
             const auto timed = [](const auto& work) {
                 const double start = lm::util::seconds();
