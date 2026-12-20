@@ -2,7 +2,9 @@
 
 # LocalMind
 
-**Run large language models on everyday hardware.**
+**Run large language models locally, on any hardware.**
+
+Local LLM inference engine in C++23 · Vulkan GPU · OpenAI-compatible API · no Python, no CUDA
 
 [![CI](https://github.com/BareNative/LocalMind/actions/workflows/ci.yml/badge.svg)](https://github.com/BareNative/LocalMind/actions/workflows/ci.yml)
 [![Release](https://img.shields.io/github/v/release/BareNative/LocalMind)](https://github.com/BareNative/LocalMind/releases)
@@ -12,16 +14,26 @@
 
 </div>
 
-LocalMind runs a model on a 16 to 32 GB graphics card, the machine's RAM and its SSD. It measures what the machine can
-really do (memory, PCIe and SSD throughput), spreads the model weights across VRAM, RAM and SSD from those measurements,
-and shows all of it in a live interface.
+LocalMind is an open-source engine and interface for **local LLM inference** whose goal is to **run on any hardware**: with a
+large graphics card, a small one or none. A model does not have to fit in the graphics card: LocalMind measures what the machine can really do (memory, PCIe and SSD
+throughput), spreads the weights across VRAM, RAM and SSD from those measurements, and shows all of it live.
 
 The primary target is **Mistral 5 Nano** (`mistralai/NemoChonk-Nano-95B-A7B-Preview`: 95 billion parameters, of which
 6.7 billion are active for each token, 59 GiB). It is a mixture of experts in which each token reads only 280 of the
-14,336 experts, which is what makes three storage tiers practical.
+14,336 experts, which is what makes three storage tiers practical. It also runs the dense Mistral models (7B v0.3, Nemo, Small, Ministral).
 
 Written in C++23 (modules), with [WebFront](https://github.com/ambroise-leclerc/WebFront) for the interface and
 [cppmcache](https://github.com/ambroise-leclerc/cppmcache) as compiler cache.
+
+## Why LocalMind
+
+- **Models larger than your VRAM**: three storage tiers, with the most used experts closest to the compute.
+- **Measured placement**: the plan starts from the throughput of your machine, not from its data sheet.
+- **Vulkan, not CUDA**: the GPU engine uses the graphics driver; without a GPU, the CPU engine does the work.
+- **Drop-in API**: OpenAI-compatible, with streaming, separate reasoning and function calling.
+- **Private by design**: inference runs on your machine; the model is downloaded once from Hugging Face.
+- **You see what happens**: a live view of the hardware, the placement, the engine and every request.
+- **Checked against references**: tokenisers against `mistral-common`, dense models against `transformers`.
 
 ## A tour
 

@@ -2,7 +2,9 @@
 
 # LocalMind
 
-**Ejecute grandes modelos de lenguaje en equipos corrientes.**
+**Ejecute en local grandes modelos de lenguaje, en cualquier equipo.**
+
+Motor de inferencia local de LLM en C++23 · GPU con Vulkan · API compatible con OpenAI · sin Python ni CUDA
 
 [![CI](https://github.com/BareNative/LocalMind/actions/workflows/ci.yml/badge.svg)](https://github.com/BareNative/LocalMind/actions/workflows/ci.yml)
 [![Release](https://img.shields.io/github/v/release/BareNative/LocalMind)](https://github.com/BareNative/LocalMind/releases)
@@ -12,16 +14,26 @@
 
 </div>
 
-LocalMind ejecuta un modelo con una tarjeta gráfica de 16 a 32 GB, la memoria RAM del equipo y su SSD. Mide lo que la
-máquina puede hacer realmente (caudal de memoria, PCIe y SSD), reparte los pesos del modelo entre VRAM, RAM y SSD según
-esas medidas y lo muestra todo en una interfaz en vivo.
+LocalMind es un motor y una interfaz de código abierto para la **inferencia local de LLM** cuyo objetivo es **funcionar en cualquier equipo**:
+con una tarjeta gráfica grande, pequeña o ninguna. Un modelo no tiene que caber en la tarjeta gráfica: LocalMind mide lo que la máquina puede hacer
+realmente (caudal de memoria, PCIe y SSD), reparte los pesos entre VRAM, RAM y SSD según esas medidas y lo muestra en vivo.
 
 El objetivo principal es **Mistral 5 Nano** (`mistralai/NemoChonk-Nano-95B-A7B-Preview`: 95.000 millones de parámetros, de
 los cuales 6.700 millones activos por token, 59 GiB). Es una mezcla de expertos en la que cada token lee solo 280 de los
-14.336 expertos, lo que hace viable repartirlo en tres niveles de almacenamiento.
+14.336 expertos, lo que hace viable repartirlo en tres niveles de almacenamiento. También ejecuta los modelos Mistral densos (7B v0.3, Nemo, Small, Ministral).
 
 Escrito en C++23 (módulos), con [WebFront](https://github.com/ambroise-leclerc/WebFront) para la interfaz y
 [cppmcache](https://github.com/ambroise-leclerc/cppmcache) como caché de compilación.
+
+## Por qué LocalMind
+
+- **Modelos más grandes que su VRAM**: tres niveles de almacenamiento, con los expertos más usados cerca del cálculo.
+- **Colocación medida**: el plan parte de los caudales de su máquina, no de su ficha técnica.
+- **Vulkan, no CUDA**: el motor GPU usa el controlador gráfico; sin GPU, trabaja el motor CPU.
+- **API lista para conectar**: compatible con OpenAI, con flujo, razonamiento aparte y llamada a funciones.
+- **Sus datos se quedan en casa**: la inferencia se ejecuta en su equipo; el modelo se descarga una vez de Hugging Face.
+- **Usted ve lo que ocurre**: hardware, colocación, motor y peticiones en vivo.
+- **Contrastado con referencias**: tokenizadores con `mistral-common`, modelos densos con `transformers`.
 
 ## Recorrido
 

@@ -901,7 +901,7 @@ void handleHttp(const HttpRequest& request, const std::function<void(int, const 
 }
 
 const char* version() {
-    return "0.1.0";
+    return "0.2.0";
 }
 
 void start(const Options& options) {
