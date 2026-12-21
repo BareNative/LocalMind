@@ -34,7 +34,7 @@ std::vector<Gpu> enumerateVulkan() {
     return {};
 }
 std::string vulkanUnavailable() {
-    return "LocalMind was built without Vulkan";
+    return "LocalMind a été construit sans Vulkan";
 }
 DeviceBudget deviceBudget(int, std::uint64_t) {
     return {};
@@ -160,7 +160,7 @@ void* vulkanPhysicalDevice(int vulkanIndex) {
 std::string vulkanUnavailable() {
     const auto& vk = instance();
     if (!vk.error.empty()) return vk.error;
-    return vk.devices.empty() ? "no Vulkan driver shows an adapter" : "";
+    return vk.devices.empty() ? "aucun pilote Vulkan ne montre d'adaptateur" : "";
 }
 
 std::vector<Gpu> enumerateVulkan() {

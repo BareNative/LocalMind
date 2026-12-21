@@ -10,6 +10,7 @@
 #include <algorithm>
 #include <cstdint>
 #include <string>
+#include <utility>
 #include <vector>
 
 #include <webfront/testing/bdd/Core.hpp>
@@ -157,11 +158,11 @@ const Scenario unavailableAdapters{"An adapter that cannot compute is listed wit
             const auto found           = lm::hw::catalogue(std::vector<lm::hw::View>{software, noDriver, display, stranger}, systemMemory());
             expect(found.accelerators.size() == 3, "the management controller is left out, the adapter of a vendor nobody knows is not");
             const auto* idle = lm::hw::byId(found, "pci:0000:03:00.0");
-            expect(idle != nullptr && idle->vulkanIndex() < 0 && idle->unavailable == "no Vulkan driver shows this adapter", "the card says why");
+            expect(idle != nullptr && idle->vulkanIndex() < 0 && idle->unavailable == "aucun pilote Vulkan ne montre cet adaptateur", "the card says why");
             const auto* slow = lm::hw::byVulkanIndex(found, 0);
-            expect(slow != nullptr && slow->unavailable.starts_with("software rasteriser"), "so does the rasteriser");
-            const auto without = lm::hw::catalogue(std::vector<lm::hw::View>{noDriver}, systemMemory(), "LocalMind was built without Vulkan");
-            expect(without.accelerators[0].unavailable == "LocalMind was built without Vulkan", "the reason Vulkan itself gives comes first");
+            expect(slow != nullptr && slow->unavailable.starts_with("rastériseur logiciel"), "so does the rasteriser");
+            const auto without = lm::hw::catalogue(std::vector<lm::hw::View>{noDriver}, systemMemory(), "LocalMind a été construit sans Vulkan");
+            expect(without.accelerators[0].unavailable == "LocalMind a été construit sans Vulkan", "the reason Vulkan itself gives comes first");
         });
     });
 }};
@@ -261,6 +262,99 @@ const Scenario unknownBudget{"A card whose free memory nothing tells is not coun
             expect(empty.vramKnown && empty.vramBytes == 24 * GiB, "nothing taken is a figure");
             now.gpus[0].vramBudgetLeftBytes = 20 * GiB;
             expect(lm::plan::describe(inventory, now, {}, {}, {}, {}).vramBytes == 20 * GiB, "a driver that offers less than the heap is believed");
+        });
+    });
+}};
+
+lm::hw::Gpu adapter(const char* name, int index, const char* pci, std::uint64_t vram, lm::hw::GpuKind kind = lm::hw::GpuKind::discrete) {
+    lm::hw::Gpu g;
+    g.name = name, g.kind = kind, g.vulkanIndex = index, g.pciAddress = pci, g.vramTotalBytes = vram, g.linkTheoreticalGBps = 16;
+    return g;
+}
+
+lm::hw::Inventory machineWith(std::vector<lm::hw::Gpu> gpus) {
+    lm::hw::Inventory inventory;
+    inventory.memory                = systemMemory();
+    inventory.memory.availableBytes = 48 * GiB;
+    inventory.cpu.physicalCores     = 16;
+    inventory.gpus                  = std::move(gpus);
+    return inventory;
+}
+
+std::vector<lm::plan::Machine> candidatesOf(const lm::hw::Inventory& inventory, const lm::hw::Sample& now = {}, const lm::Json& gpuBench = {}) {
+    return lm::plan::candidates(inventory, now, {}, gpuBench, {}, {});
+}
+
+const Scenario everyDevice{"Every adapter that can compute is a candidate, the one with most memory first", [] {
+    given("a small card, a large one seen by two drivers, and a software rasteriser", [&] {
+        then("there is one candidate per card, then the processor alone", [&] {
+            const auto inventory = machineWith({adapter("small", 0, "0000:03:00.0", 8 * GiB), adapter("large", 1, "0000:65:00.0", 24 * GiB),
+                                                adapter("large", 2, "0000:65:00.0", 24 * GiB), adapter("llvmpipe", 3, "", 0, lm::hw::GpuKind::software)});
+            const auto found = candidatesOf(inventory);
+            expect(found.size() == 3, "two cards and the processor");
+            expect(found[0].gpuName == "large" && found[0].vulkanIndex == 1 && found[1].gpuName == "small" && !found[2].hasGpu, "in that order");
+            expect(found[0].vramBytes == 24 * GiB, "the memory of a card two drivers show is counted once");
+            expect(lm::plan::describe(inventory, {}, {}, {}, {}, {}).accelerator == found[0].accelerator, "the machine by default is the first");
+        });
+        then("two identical cards are two candidates", [&] {
+            const auto found = candidatesOf(machineWith({adapter("twin", 0, "0000:03:00.0", 16 * GiB), adapter("twin", 1, "0000:65:00.0", 16 * GiB)}));
+            expect(found.size() == 3 && found[0].accelerator != found[1].accelerator && found[0].vulkanIndex != found[1].vulkanIndex, "told apart by where they are");
+        });
+        then("a machine without an adapter has the processor alone", [&] {
+            const auto found = candidatesOf(machineWith({}));
+            expect(found.size() == 1 && !found[0].hasGpu && found[0].vulkanIndex == -1, "as before");
+        });
+    });
+}};
+
+const Scenario unifiedBesideDiscrete{"A discrete card beside an integrated adapter keeps a memory of its own", [] {
+    given("an inventory that the integrated adapter made unified", [&] {
+        then("only the candidate on the integrated adapter shares the system memory", [&] {
+            auto integrated             = adapter("integrated", 1, "0000:00:02.0", 512ULL << 20, lm::hw::GpuKind::integrated);
+            integrated.sharedTotalBytes = 32 * GiB;
+            auto inventory              = machineWith({adapter("card", 0, "0000:03:00.0", 16 * GiB), integrated});
+            inventory.memory.unified    = true;
+            const auto found            = candidatesOf(inventory);
+            for (const auto& m : found)
+                if (m.gpuName == "card") expect(!m.unified && m.vramBytes == 16 * GiB, "its own memory");
+                else if (m.gpuName == "integrated") expect(m.unified && m.vramBytes == m.ramBytes, "one pool");
+        });
+    });
+}};
+
+const Scenario asymmetricLinks{"A link measured on one card says nothing of the others", [] {
+    given("two cards with a measurement of the first", [&] {
+        then("only that one takes it, and a measurement that names no card is stale", [&] {
+            auto inventory = machineWith({adapter("fast", 0, "0000:03:00.0", 24 * GiB), adapter("slow", 1, "0000:65:00.0", 16 * GiB)});
+            inventory.gpus[1].linkTheoreticalGBps = 4;
+            const auto id    = candidatesOf(inventory)[0].accelerator;
+            const auto bench = lm::Json::object().set("accelerator", id).set("name", "fast").set("uploadGBps", 11.0);
+            const auto found = candidatesOf(inventory, {}, bench);
+            expect(found[0].pcieGBps == 11.0 && found[1].pcieGBps < 3.0, "each its own link");
+            expect(candidatesOf(inventory, {}, lm::Json::object().set("uploadGBps", 11.0))[0].pcieGBps != 11.0, "an old measurement is not believed");
+        });
+    });
+}};
+
+const Scenario failedReservation{"A smaller card takes over when the large one has no memory to give", [] {
+    given("Mistral 5 Nano and two cards, the larger one full", [&] {
+        then("the smaller one is chosen, and the larger is still listed", [&] {
+            const auto info      = nano();
+            const auto inventory = machineWith({adapter("large", 0, "0000:03:00.0", 48 * GiB), adapter("small", 1, "0000:65:00.0", 16 * GiB)});
+            const auto free      = candidatesOf(inventory);
+            expect(lm::plan::choose(info, free).selected == 0, "the larger card when it is free, as before");
+            lm::hw::Sample now;
+            now.gpus.resize(2);
+            now.gpus[0].vramUsedKnown = true, now.gpus[0].vramUsedBytes = 48 * GiB;
+            now.gpus[1].vramUsedKnown = true;
+            const auto full   = candidatesOf(inventory, now);
+            const auto choice = lm::plan::choose(info, full);
+            expect(full[choice.selected].gpuName == "small" && choice.plans.size() == 3, "the smaller one holds the trunk");
+        });
+        then("a model no card holds any of is planned on the first candidate it fits on", [&] {
+            const auto inventory = machineWith({adapter("tiny", 0, "0000:03:00.0", 2 * GiB)});
+            const auto choice    = lm::plan::choose(nano(), candidatesOf(inventory));
+            expect(choice.selected == 0 && choice.plans[0].fits, "the single card, as before");
         });
     });
 }};
