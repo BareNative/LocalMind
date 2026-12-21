@@ -11,6 +11,7 @@
 #include <cstdint>
 #include <filesystem>
 #include <fstream>
+#include <memory>
 #include <random>
 #include <stdexcept>
 #include <string>
@@ -23,6 +24,7 @@
 
 import lm.json;
 import lm.readbench;
+import lm.reads;
 
 using namespace webfront::bdd;
 namespace readbench = lm::readbench;
@@ -80,6 +82,11 @@ const Scenario readBenchRoutes{"The read benchmark replays one workload through 
             refused = true;
         }
         expect(refused, "an unknown route is refused");
+
+        const std::vector<readbench::Route> broken{{"broken", [](const std::vector<std::string>&, lm::reads::Done) -> std::unique_ptr<lm::reads::Backend> { throw std::runtime_error("no such thing here"); }}};
+        const auto                          nothing = readbench::run(workload, {}, broken);
+        expect(nothing["routes"].items().at(0)["unavailable"].asString() == "no such thing here", "a route that cannot run says why");
+        expect(!nothing["error"].isNull(), "and a benchmark that measured nothing is an error");
     });
 }};
 

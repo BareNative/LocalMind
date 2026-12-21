@@ -21,6 +21,7 @@ module;
 #include <random>
 #include <span>
 #include <stdexcept>
+#include <stop_token>
 #include <string>
 #include <thread>
 #include <unordered_map>
@@ -84,6 +85,7 @@ struct Options {
 };
 
 /// Each route plays the workload `passes` times: {"workload": {...}, "routes": [{"route", "passes": [...], "bytesEqual"}]}.
+/// A route that cannot run says why in "unavailable"; when it was named, or no route ran, so does a top-level "error".
 Json run(const Workload& workload, const Options& options, const std::vector<Route>& among = routes());
 
 }   // namespace lm::readbench
@@ -162,28 +164,24 @@ namespace {
         };
     }
 
-    /// Threads that compute nothing useful, for a processor that is not free while the drive is read.
+    /// Threads that compute nothing useful, for a processor that is not free while the drive is read. They stop and are
+    /// joined with the object, or with what was started when one cannot be.
     class Load {
     public:
         explicit Load(unsigned count) {
             for (unsigned t = 0; t < count; ++t)
-                threads.emplace_back([this] {
+                threads.emplace_back([this](const std::stop_token& stop) {
                     float value = 1;
-                    while (!stopping.load(std::memory_order_relaxed)) {
+                    while (!stop.stop_requested()) {
                         for (int i = 0; i < 4096; ++i) value = value * 1.0000001F + 1e-7F;
                         sink.store(value, std::memory_order_relaxed);
                     }
                 });
         }
-        ~Load() {
-            stopping = true;
-            for (auto& t : threads) t.join();
-        }
 
     private:
-        std::atomic<bool>        stopping{false};
-        std::atomic<float>       sink{0};
-        std::vector<std::thread> threads;
+        std::atomic<float>        sink{0};
+        std::vector<std::jthread> threads;   // after sink: joined before it goes
     };
 
     Json spread(const std::vector<double>& seconds) {
@@ -335,8 +333,8 @@ namespace {
             for (const auto& burst : workload.bursts) {
                 rest(burst.gapSeconds);
                 const double             asked = util::seconds();
-                std::vector<std::thread> workers;
                 std::atomic<std::size_t> next{0};
+                std::vector<std::jthread> workers;
                 for (std::size_t t = 0; t < std::min<std::size_t>(readers, burst.experts.size()); ++t)
                     workers.emplace_back([&, t] {
                         for (std::size_t i = next++; i < burst.experts.size(); i = next++) {
@@ -344,7 +342,7 @@ namespace {
                             std::memcpy(copies[t].data(), files[at.shard]->data + at.offset, static_cast<std::size_t>(at.bytes));
                         }
                     });
-                for (auto& w : workers) w.join();
+                workers.clear();   // joins them
                 waits.push_back(util::seconds() - asked);
                 for (const auto e : burst.experts) useful += workload.extents[e].bytes;
             }
@@ -428,20 +426,26 @@ Json run(const Workload& workload, const Options& options, const std::vector<Rou
         .set("meanGapMs", 1000 * gaps / static_cast<double>(workload.bursts.size()))
         .set("loadThreads", options.loadThreads)
         .set("keepAwake", options.keepAwake);
-    Json results = Json::array();
+    Json        results = Json::array();
+    std::size_t ran     = 0;
+    std::string broken;
     for (const auto& route : among) {
         if (!options.only.empty() && std::ranges::find(options.only, route.name) == options.only.end()) continue;
         Json one = Json::object().set("route", route.name);
         try {
             if (route.mapped) mappedRoute(workload, options, one);
             else arenaRoute(workload, options, route, one);
+            ++ran;
         }
         catch (const std::exception& e) {
             one.set("unavailable", e.what());
+            broken = route.name + ": " + e.what();
         }
         results.push(std::move(one));
     }
-    return Json::object().set("workload", std::move(described)).set("routes", std::move(results));
+    Json out = Json::object().set("workload", std::move(described)).set("routes", std::move(results));
+    if (!broken.empty() && (!options.only.empty() || ran == 0)) out.set("error", broken);
+    return out;
 }
 
 }   // namespace lm::readbench
