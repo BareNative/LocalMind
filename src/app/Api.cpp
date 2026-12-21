@@ -28,6 +28,7 @@
 #include <vector>
 
 import lm.bench;
+import lm.timeline;
 import lm.engine;
 import lm.hub;
 import lm.hw;
@@ -75,6 +76,7 @@ namespace {
         double                          engineFraction = -1;
         bool                            generating     = false;
         std::atomic<bool>               stopGeneration{false};
+        std::atomic<bool>               tracing{false};   // the next generations record the spans of the engine
         // A benchmark owns the engine slot while it runs: the model in memory is put away, and requests are refused.
         std::atomic<bool>               benchmarking{false};
         std::atomic<bool>               stopBenchmark{false};
@@ -571,6 +573,22 @@ namespace {
         publish(trace::Recorder::results(traceId, messages));
         std::string pending;   // bytes of an unfinished UTF-8 character
         engine::Stats stats;
+        // The spans of this generation, when they are asked for: the engine records into them until the end of this function.
+        // Declared after engineLock, so destroyed before it: the engine is detached while its slot is still held.
+        struct Tracing {
+            engine::Engine*                   engine = nullptr;
+            std::optional<timeline::Timeline> spans;
+            ~Tracing() {
+                if (engine != nullptr) engine->setTimeline(nullptr);
+            }
+            void into(trace::Recorder& recorder) const {
+                if (spans) recorder.attach(timeline::summarise(*spans));
+            }
+        } traced;
+        if (s.tracing) {
+            traced.engine = s.engine.get();
+            traced.engine->setTimeline(&traced.spans.emplace());
+        }
         try {
             stats = s.engine->generate(messages, sampling, [&](const engine::TokenEvent& event) {
                 recorder.observe(s.engine->stats());
@@ -601,6 +619,7 @@ namespace {
             engine::Stats failed;
             failed.stopReason  = "error";
             const auto closing = recorder.finish(failed);
+            traced.into(recorder);
             remember(s, recorder, failed);
             publish(closing);   // after the record is kept: a panel that refreshes at the end finds it
             const std::scoped_lock lock(s.mutex);
@@ -608,6 +627,7 @@ namespace {
             throw;
         }
         const auto closing = recorder.finish(stats);
+        traced.into(recorder);
         remember(s, recorder, stats);
         publish(closing);
         // A generation the user stopped asks for nothing.
@@ -976,6 +996,10 @@ namespace {
         if (method == "cancelBenchmark") {
             s.stopBenchmark = true;
             return Json::object().set("cancelling", s.benchmarking.load());
+        }
+        if (method == "timeline") {   // {enabled}: the generations that follow say where their time went
+            s.tracing = arguments["enabled"].asBool(false);
+            return Json::object().set("enabled", s.tracing.load());
         }
         if (method == "history") {   // {includeText}: the last requests, oldest first
             return Json::object().set("records", s.history.list(arguments["includeText"].asBool(false)));

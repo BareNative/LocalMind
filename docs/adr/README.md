@@ -59,3 +59,4 @@ qui suit les choix existants n'en demande pas.
 | [0036](0036-mtp-sur-gpu-mesures-et-seuil.md) | MTP sur GPU : ce que coûte une passe, et le seuil à franchir | proposée |
 | [0037](0037-plan-execution.md) | Séparer le programme du modèle de son plan d’exécution | proposée |
 | [0038](0038-double-licence-eupl-ou-commerciale.md) | Double licence : EUPL 1.2 ou commerciale | acceptée |
+| [0039](0039-spans-et-deux-horloges.md) | Tracer les attentes du moteur, sans mêler l'horloge de la carte à celle de l'hôte | proposée |

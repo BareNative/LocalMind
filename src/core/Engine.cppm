@@ -23,6 +23,7 @@ export module lm.engine;
 import lm.json;
 import lm.model;
 import lm.settings;
+import lm.timeline;
 import lm.tokenizer;
 
 export namespace lm::engine {
@@ -193,6 +194,9 @@ public:
     /// (see resumePoint); the result is the one a full reading gives.
     virtual Stats generate(const std::vector<ChatMessage>& messages, const SamplingOptions& options, const std::function<bool(const TokenEvent&)>& onToken) = 0;
 
+    /// Records the spans of what the engine does into `timeline` until it is given another or none; null: none, the default.
+    /// What is computed does not change. To call while nothing is generated; the timeline outlives its use.
+    virtual void             setTimeline(timeline::Timeline* /*timeline*/) {}
     virtual const Tokenizer& tokenizer() const = 0;
     /// Whether generate() takes messages that show images; it throws for one otherwise.
     virtual bool             acceptsImages() const { return false; }
