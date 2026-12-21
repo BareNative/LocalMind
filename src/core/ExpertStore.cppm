@@ -3,9 +3,9 @@
 // Created: 2026-12-19
 //
 // LocalMind — core
-// Role: The RAM tier of the routed experts that do not all fit in memory: an arena of expert-sized slots filled by direct reads from the weight files.
-// Thread: one owner calls request() and drops the batches; any thread may wait() on a batch; the reader threads are internal | Alloc: heap-init (the arena, when the store is opened)
-// LLM: A slot is never reused while a batch holds it or a read writes it; the bytes of an expert are those of the file (docs/adr/0013).
+// Role: The RAM tier of the routed experts that do not all fit in memory: an arena of expert-sized slots filled from the weight files by a read route (lm.reads).
+// Thread: one owner calls request() and drops the batches; any thread may wait() on a batch; the route completes on its own threads | Alloc: heap-init (the arena, when the store is opened)
+// LLM: A slot is never reused while a batch holds it or a read writes it; the bytes of an expert are those of the file (docs/adr/0013, 0044).
 // On Linux a thread reads 4 KiB every 2 ms while experts are being asked for, so that the drive does not fall asleep (docs/adr/0027)
 
 module;
@@ -15,7 +15,6 @@ module;
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
-#include <deque>
 #include <functional>
 #include <memory>
 #include <mutex>
@@ -29,6 +28,7 @@ module;
 export module lm.experts;
 import lm.expertcache;
 import lm.io;
+import lm.reads;
 
 export namespace lm::experts {
 
@@ -44,6 +44,8 @@ struct Extent {
 struct Traffic {
     std::uint64_t reads = 0, bytes = 0;
     double        seconds = 0;
+    std::uint64_t joined  = 0;   // experts asked while their read was still in flight
+    std::uint64_t failed  = 0;   // reads that did not bring the expert
 };
 
 /// An expert a request had to read: where the arena put it and whom it gave up for it (lm::expertcache::noKey: nobody).
@@ -77,8 +79,10 @@ public:
         return out;
     }
 
-    /// An arena of about `arenaBytes`, never fewer than `atLeast` experts, filled by `readers` threads.
-    Store(std::vector<std::string> shardPaths, std::vector<Extent> experts, std::uint64_t arenaBytes, unsigned readers, std::size_t atLeast)
+    /// An arena of about `arenaBytes`, never fewer than `atLeast` experts, filled by `readers` threads of the reference
+    /// route, or by the route `open` gives.
+    Store(std::vector<std::string> shardPaths, std::vector<Extent> experts, std::uint64_t arenaBytes, unsigned readers, std::size_t atLeast,
+          const reads::Factory& open = {})
         : paths(std::move(shardPaths)), extents(std::move(experts)) {
         for (const auto& e : extents) {
             if (e.shard >= paths.size()) throw std::runtime_error("an expert is in no weight file");
@@ -90,10 +94,12 @@ public:
         slots.resize(std::min(std::max({fitting, atLeast, std::size_t{1}}), std::max<std::size_t>(extents.size(), 1)));
         resident.assign(extents.size(), none);
         prepare();
-        for (unsigned r = 0; r < std::max(1U, readers); ++r) threads.emplace_back([this] { readLoop(); });
+        const auto told = [this](const reads::Completion& completion) { complete(completion); };
+        route           = open ? open(paths, told) : reads::pool(readers)(paths, told);
+        if (!route) throw std::runtime_error("no route to read the experts");
 #if defined(__linux__)
         // Only where it was measured; a read through the page cache would not reach the drive.
-        if (!extents.empty() && io::DirectFile(paths[extents[0].shard]).direct) threads.emplace_back([this] { keepAwake(); });
+        if (!extents.empty() && io::DirectFile(paths[extents[0].shard]).direct) waking = std::thread([this] { keepAwake(); });
 #endif
     }
     ~Store() {
@@ -101,9 +107,9 @@ public:
             const std::scoped_lock lock(mutex);
             stopping = true;
         }
-        work.notify_all();
         keeping.notify_all();
-        for (auto& t : threads) t.join();
+        if (waking.joinable()) waking.join();
+        route.reset();   // no slot is written past this point: the arena may go
     }
     Store(const Store&)            = delete;
     Store& operator=(const Store&) = delete;
@@ -177,7 +183,7 @@ public:
         lastRequest = std::chrono::steady_clock::now();
         keeping.notify_one();
         // Those already there are pinned first, so that they are not given up for the others.
-        std::vector<std::size_t> missing;
+        std::vector<std::size_t> missing, again;
         batch.held.assign(experts.size(), none);
         for (std::size_t i = 0; i < experts.size(); ++i) {
             const std::size_t slot = resident.at(experts[i]);
@@ -185,6 +191,8 @@ public:
             else {
                 ++slots[slot].pins;
                 batch.held[i] = slot;
+                if (slots[slot].state == State::reading) ++totals.joined;
+                else if (slots[slot].state == State::failed) again.push_back(slot);   // held by another batch: read anew
             }
         }
         std::vector<Read> read;
@@ -201,15 +209,14 @@ public:
                 read.push_back({expert, static_cast<std::uint32_t>(chosen), slot.expert});
                 if (slot.expert != noExpert) resident[slot.expert] = none;
                 slot.expert      = expert;
-                slot.state       = State::reading;
                 resident[expert] = chosen;
-                queue.push_back(chosen);
-                if (inFlight++ == 0) busySince = std::chrono::steady_clock::now();
-                work.notify_one();
+                start(chosen);
             }
             ++slots[chosen].pins;
             batch.held[i] = chosen;
         }
+        for (const auto index : again)
+            if (slots[index].state == State::failed) start(index);
         if (observer) observer(experts, read);
         return batch;
     }
@@ -221,6 +228,7 @@ private:
         std::uint32_t     expert = UINT32_MAX;
         State             state  = State::empty;
         unsigned          pins   = 0;
+        std::uint64_t     ticket = 0;   // of the read in flight
     };
     static constexpr std::size_t   none     = SIZE_MAX;
     static constexpr std::uint32_t noExpert = UINT32_MAX;
@@ -267,12 +275,60 @@ private:
         for (const auto index : held) {
             if (index == none) continue;
             Slot& slot = slots[index];
-            if (--slot.pins == 0 && slot.state == State::failed) {   // the next request reads it again
-                resident[slot.expert] = none;
-                slot.expert           = noExpert;
-                slot.state            = State::empty;
-            }
+            if (--slot.pins == 0 && slot.state == State::failed) discard(slot);   // the next request reads it again
         }
+    }
+
+    /// `mutex` held.
+    void discard(Slot& slot) {
+        resident[slot.expert] = none;
+        slot.expert           = noExpert;
+        slot.state            = State::empty;
+    }
+
+    /// Asks the route for the expert of a slot. `mutex` held.
+    void start(std::size_t index) {
+        Slot&         slot   = slots[index];
+        const Extent& extent = extents[slot.expert];
+        slot.state           = State::reading;
+        slot.ticket          = (++submitted << 32) | index;
+        if (inFlight++ == 0) busySince = std::chrono::steady_clock::now();
+        try {
+            route->submit({slot.ticket, extent.shard, first(extent), static_cast<std::size_t>(span(extent)),
+                           static_cast<std::size_t>(extent.offset - first(extent) + extent.bytes), slot.memory.get()});
+        }
+        catch (...) {   // the batch gets a failed expert, like after a read error
+            settle(index, -1, false);
+        }
+    }
+
+    /// The end of the read of a slot. `mutex` held.
+    void settle(std::size_t index, std::int64_t bytes, bool cached) {
+        Slot&         slot   = slots[index];
+        const Extent& extent = extents[slot.expert];
+        const bool    whole  = bytes >= static_cast<std::int64_t>(extent.offset - first(extent) + extent.bytes);
+        slot.state           = whole ? State::ready : State::failed;
+        buffered             = buffered || cached;
+        if (bytes > 0) {
+            ++totals.reads;
+            totals.bytes += static_cast<std::uint64_t>(bytes);
+        }
+        if (!whole) ++totals.failed;
+        // Every batch that asked has gone: nobody would give the slot up later.
+        if (!whole && slot.pins == 0) discard(slot);
+        if (--inFlight == 0) totals.seconds += elapsed(busySince);
+    }
+
+    /// Called by the route.
+    void complete(const reads::Completion& completion) {
+        {
+            const std::scoped_lock lock(mutex);
+            const auto             index = static_cast<std::size_t>(completion.ticket & UINT32_MAX);
+            // A completion that is not of the read in flight must not publish the slot.
+            if (index >= slots.size() || slots[index].state != State::reading || slots[index].ticket != completion.ticket) return;
+            settle(index, completion.bytes, completion.cached);
+        }
+        done.notify_all();
     }
 
     /// A drive left alone for a few milliseconds saves power, and its next read pays for the waking: on the machine of ADR
@@ -310,63 +366,25 @@ private:
         }
     }
 
-    /// One reader, with its own handles of the weight files.
-    void readLoop() {
-        std::vector<std::unique_ptr<io::DirectFile>> files(paths.size()), cached(paths.size());
-        while (true) {
-            std::unique_lock lock(mutex);
-            work.wait(lock, [&] { return stopping || !queue.empty(); });
-            if (stopping) return;
-            const std::size_t index = queue.front();
-            queue.pop_front();
-            const Extent  extent      = extents[slots[index].expert];
-            std::uint8_t* destination = slots[index].memory.get();
-            lock.unlock();
-
-            const auto length  = static_cast<std::size_t>(span(extent));
-            const auto needed  = static_cast<std::int64_t>(extent.offset - first(extent) + extent.bytes);
-            auto&      file    = files[extent.shard];
-            if (!file) file = std::make_unique<io::DirectFile>(paths[extent.shard]);
-            std::int64_t n         = file->valid() ? file->read(destination, length, first(extent)) : -1;
-            bool         throughCache = !file->direct;
-            if (n < needed) {   // some file systems accept the flag and refuse the read
-                auto& fallback = cached[extent.shard];
-                if (!fallback) fallback = std::make_unique<io::DirectFile>(paths[extent.shard], false);
-                n            = fallback->valid() ? fallback->read(destination, length, first(extent)) : -1;
-                throughCache = true;
-            }
-
-            lock.lock();
-            slots[index].state = n >= needed ? State::ready : State::failed;
-            buffered           = buffered || throughCache;
-            if (n > 0) {
-                ++totals.reads;
-                totals.bytes += static_cast<std::uint64_t>(n);
-            }
-            if (--inFlight == 0) totals.seconds += elapsed(busySince);
-            lock.unlock();
-            done.notify_all();
-        }
-    }
-
     std::vector<std::string> paths;
     std::vector<Extent>      extents;
     std::size_t              slotBytes = 0;
 
     mutable std::mutex                    mutex;   // guards what follows
-    std::condition_variable               work, done, keeping;
+    std::condition_variable               done, keeping;
     std::chrono::steady_clock::time_point lastRequest;
     std::uint64_t                         wakes = 0;
     std::vector<Slot>                     slots;
     std::vector<std::size_t>              resident;   // expert -> slot
-    std::deque<std::size_t>               queue;      // slots to read
     std::size_t                           used = 0, inFlight = 0;
+    std::uint64_t                         submitted = 0;
     std::chrono::steady_clock::time_point busySince;
     Traffic                               totals;
     bool                                  buffered = false, stopping = false;
     expertcache::Draws                    random{97};
     Observer                              observer;
-    std::vector<std::thread>              threads;
+    std::unique_ptr<reads::Backend>       route;
+    std::thread                           waking;
 };
 
 }   // namespace lm::experts

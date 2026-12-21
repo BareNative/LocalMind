@@ -3,7 +3,7 @@
 // Created: 2026-12-19
 //
 // LocalMind — tests
-// Role: Scenarios of the direct reads of the routed experts: the arena gives the bytes of the file.
+// Role: Scenarios of the reads of the routed experts: the arena gives the bytes of the file, and the lifetime of its slots on a simulated device.
 // Thread: main thread | Alloc: heap
 // LLM: The offsets of the files written here are deliberately unaligned
 
@@ -13,6 +13,7 @@
 #include <cstdint>
 #include <filesystem>
 #include <fstream>
+#include <memory>
 #include <random>
 #include <stdexcept>
 #include <string>
@@ -25,6 +26,7 @@
 #include "Support.hpp"
 
 import lm.experts;
+import lm.reads;
 
 using namespace webfront::bdd;
 
@@ -137,6 +139,162 @@ const Scenario arenaFailedRead{"The expert arena reports a read that fails and r
             const auto* given = again.wait(1);
             expect(given != nullptr && std::equal(given, given + bytes, file.content.begin() + static_cast<std::ptrdiff_t>(bytes)), "once the file is whole, the expert is read");
         });
+    });
+}};
+
+/// A route that does nothing until the test says how each read ends.
+struct Device {
+    std::vector<std::uint8_t>      file;
+    std::vector<lm::reads::Request> requests;   // as submitted
+    lm::reads::Done                done;
+    bool                           refuses = false;   // submit() throws
+
+    lm::reads::Factory factory() {
+        struct Route final : lm::reads::Backend {
+            explicit Route(Device& d) : device(d) {}
+            void submit(const lm::reads::Request& request) override {
+                if (device.refuses) throw std::runtime_error("the device refuses the request");
+                device.requests.push_back(request);
+            }
+            Device& device;
+        };
+        return [this](const std::vector<std::string>&, lm::reads::Done told) -> std::unique_ptr<lm::reads::Backend> {
+            done = std::move(told);
+            return std::make_unique<Route>(*this);
+        };
+    }
+    /// Ends the i-th read: the bytes it needs arrive, or `short_` fewer of them.
+    void complete(std::size_t i, std::size_t short_ = 0) {
+        const auto& r    = requests.at(i);
+        const auto  left = std::min<std::size_t>(r.length, file.size() - static_cast<std::size_t>(r.offset));
+        const auto  n    = short_ > 0 ? r.needed - short_ : left;
+        std::copy_n(file.begin() + static_cast<std::ptrdiff_t>(r.offset), n, r.destination);
+        done({r.ticket, static_cast<std::int64_t>(n), false});
+    }
+    void fail(std::size_t i) { done({requests.at(i).ticket, -1, false}); }
+};
+
+/// Experts of 6000 bytes at unaligned offsets, on a simulated device.
+struct Simulated {
+    static constexpr std::size_t bytes = 6000, count = 4, head = 77;
+    PatternFile                  file{head + count * bytes};
+    Device                       device;
+    std::vector<lm::experts::Extent> extents;
+    Simulated() {
+        device.file = file.content;
+        for (std::size_t e = 0; e < count; ++e) extents.push_back({0, head + e * bytes, bytes});
+    }
+    lm::experts::Store store(std::size_t slots) { return {{file.path.string()}, extents, slots * 12288, 1, 1, device.factory()}; }
+    bool matches(const std::uint8_t* given, std::size_t expert) const {
+        return given != nullptr && std::equal(given, given + bytes, file.content.begin() + static_cast<std::ptrdiff_t>(head + expert * bytes));
+    }
+};
+
+const std::vector<std::uint32_t> zero{0}, one{1};
+
+const Scenario arenaJoinsReads{"Two consumers of an expert share one read, and one giving up does not cancel it", [] {
+    given("a device that has not answered yet", [] {});
+    then("the expert is asked once, and the batch that stays gets its bytes", [] {
+        Simulated sim;
+        auto      store = sim.store(2);
+        auto      gone  = std::make_unique<lm::experts::Store::Batch>(store.request(zero, {}));
+        const auto kept = store.request(zero, {});
+        expect(sim.device.requests.size() == 1, "one read for two consumers");
+        expect(store.traffic().joined == 1, "counted as joined");
+        gone.reset();
+        sim.device.complete(0);
+        expect(sim.matches(kept.wait(0), 0), "the other consumer has the bytes");
+    });
+}};
+
+const Scenario arenaKeepsSlotsInFlight{"A slot being read is not given away, even when nobody waits for it", [] {
+    given("an arena of one expert whose read is in flight and whose batch has gone", [] {});
+    then("another expert is refused until the read ends", [] {
+        Simulated sim;
+        auto      store = sim.store(1);
+        store.request(zero, {});   // the batch goes at once
+        bool refused = false;
+        try {
+            store.request(one, {});
+        }
+        catch (const std::runtime_error&) {
+            refused = true;
+        }
+        expect(refused, "the destination is still being written");
+        store.clear();
+        expect(store.contents().experts.at(0) == 0, "clearing does not give it up either");
+        sim.device.complete(0);
+        const auto next = store.request(one, {});
+        sim.device.complete(1);
+        expect(sim.matches(next.wait(0), 1), "then the slot takes the other expert");
+    });
+}};
+
+const Scenario arenaRetriesFailedReads{"A truncated or failed read publishes nothing and is read again", [] {
+    given("reads that stop short or fail, with and without a consumer left", [] {});
+    then("no partial expert is given, and the next request reads it again", [] {
+        Simulated sim;
+        auto      store = sim.store(2);
+        {
+            const auto batch = store.request(zero, {});
+            sim.device.complete(0, 1);   // one byte short of the expert
+            expect(batch.wait(0) == nullptr, "a truncated expert is not published");
+            const auto other = store.request(zero, {});   // still held by the first batch
+            expect(sim.device.requests.size() == 2, "read again while another batch holds the failed slot");
+            sim.device.complete(1);
+            expect(sim.matches(other.wait(0), 0), "with the bytes of the file");
+        }
+        store.clear();
+        store.request(one, {});   // nobody is left when the read fails
+        sim.device.fail(2);
+        const auto again = store.request(one, {});
+        expect(sim.device.requests.size() == 4, "the failure left nothing behind");
+        sim.device.complete(3);
+        expect(sim.matches(again.wait(0), 1), "and the next consumer gets the expert");
+        expect(store.traffic().failed == 2, "both failures are counted");
+
+        sim.device.refuses = true;
+        const auto rejected = store.request(std::vector<std::uint32_t>{2}, {});
+        expect(rejected.wait(0) == nullptr, "a submission that throws is a failed read");
+    });
+}};
+
+const Scenario arenaIgnoresStaleCompletions{"Completions publish their own read only, whatever their order", [] {
+    given("two reads answered backwards, then a completion repeated after its slot was reused", [] {});
+    then("each expert gets its own bytes and the late one changes nothing", [] {
+        Simulated sim;
+        auto      store = sim.store(2);
+        {
+            const auto both = store.request(std::vector<std::uint32_t>{0, 1}, {});
+            sim.device.complete(1);
+            expect(sim.matches(both.wait(1), 1), "the second expert, before the first");
+            sim.device.complete(0);
+            expect(sim.matches(both.wait(0), 0), "then the first");
+        }
+        const auto next = store.request(std::vector<std::uint32_t>{2, 3}, {});
+        const auto reads = store.traffic().reads;
+        sim.device.done({sim.device.requests.at(0).ticket, 1 << 20, false});   // the slot reads another expert now
+        expect(store.traffic().reads == reads, "a stale completion is not counted");
+        sim.device.complete(2);
+        sim.device.complete(3);
+        expect(sim.matches(next.wait(0), 2) && sim.matches(next.wait(1), 3), "and publishes nothing");
+    });
+}};
+
+const Scenario arenaDrainsOnClose{"Closing the arena waits for the reads in flight", [] {
+    given("an arena closed just after reads were asked of the reader pool", [] {});
+    then("it closes without writing into memory it has given back", [] {
+        constexpr std::size_t bytes = 6000, count = 64;
+        const PatternFile     file(count * bytes);
+        std::vector<lm::experts::Extent> extents;
+        for (std::size_t e = 0; e < count; ++e) extents.push_back({0, e * bytes, bytes});
+        std::vector<std::uint32_t> all;
+        for (std::uint32_t e = 0; e < count; ++e) all.push_back(e);
+        for (int round = 0; round < 8; ++round) {
+            lm::experts::Store store({file.path.string()}, extents, count * 12288, 4, 1);
+            store.request(all, {});
+        }
+        expect(true, "closed eight times with reads queued and in flight");
     });
 }};
 

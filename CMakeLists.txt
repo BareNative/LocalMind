@@ -51,6 +51,7 @@ target_sources(localmind_core
         src/core/Routes.cppm
         src/core/Paired.cppm
         src/core/DirectIo.cppm
+        src/core/Reads.cppm
         src/core/ExpertStore.cppm
         src/core/Gguf.cppm
         src/core/Hardware.cppm
