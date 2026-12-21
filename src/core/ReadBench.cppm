@@ -328,7 +328,6 @@ namespace {
         std::uint64_t largest = 0;
         for (const auto& e : workload.extents) largest = std::max(largest, e.bytes);
         Json passes = Json::array();
-        bool equal  = true;
         for (unsigned pass = 0; pass < std::max(1U, options.passes); ++pass) {
             const bool dropped = pass == 0 && dropAll(workload);   // before mapping: mapped pages stay
             std::vector<std::unique_ptr<io::MappedFile>> files;
@@ -357,15 +356,20 @@ namespace {
             one.set("droppedFromPageCache", dropped).set("seconds", seconds).set("usefulBytes", useful).set("waitMs", spread(waits));
             if (options.loadThreads == 0) one.set("cpuSeconds", used);
             passes.push(std::move(one));
-            if (options.verify && pass == 0)
-                for (const auto e : distinct(workload)) {
-                    const auto wanted = reference(workload, e);
-                    copyOut(workload.extents[e], *files[workload.extents[e].shard], copies[0]);
-                    equal = equal && std::memcmp(copies[0].data(), wanted.data(), wanted.size()) == 0;
-                }
         }
         out.set("passes", std::move(passes));
-        if (options.verify) out.set("bytesEqual", equal);
+        if (!options.verify) return;
+        // After every measured pass, so that reading the files to compare warms no cache before a measurement.
+        std::vector<std::unique_ptr<io::MappedFile>> files;
+        for (const auto& path : workload.paths) files.push_back(std::make_unique<io::MappedFile>(path));
+        std::vector<std::uint8_t> copy(static_cast<std::size_t>(largest));
+        bool                      equal = true;
+        for (const auto e : distinct(workload)) {
+            const auto wanted = reference(workload, e);
+            copyOut(workload.extents[e], *files[workload.extents[e].shard], copy);
+            equal = equal && std::memcmp(copy.data(), wanted.data(), wanted.size()) == 0;
+        }
+        out.set("bytesEqual", equal);
     }
 
 }   // namespace
