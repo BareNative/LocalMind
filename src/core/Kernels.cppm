@@ -185,6 +185,8 @@ void attendHead(const float* query, const float* keys, const float* values, std:
 /// the logit in the score space, to the logit otherwise), best first, ties to the lowest index; into `weights` the sigmoids of
 /// their logits, normalised to sum to `scale`.
 void routeExperts(const float* logits, const float* bias, std::size_t experts, std::size_t k, bool scoreSpace, float scale, std::uint32_t* order, float* weights);
+/// The weights routeExperts() gives the k experts of `order`, whoever chose them.
+void expertWeights(const float* logits, const std::uint32_t* order, std::size_t k, float scale, float* weights);
 /// out = BF16(sum over k of weights[k] * outputs[k]), each output `count` values, one after the other.
 void mixOutputs(const float* weights, const float* outputs, std::size_t k, std::size_t count, float* out);
 
@@ -704,11 +706,13 @@ void routeExperts(const float* logits, const float* bias, std::size_t experts, s
     for (std::size_t e = 0; e < experts; ++e) key[e] = scoreSpace ? sigmoid(logits[e]) + bias[e] : logits[e] + bias[e];
     std::iota(all.begin(), all.end(), 0U);
     std::partial_sort(all.begin(), all.begin() + static_cast<std::ptrdiff_t>(k), all.end(), [&](std::uint32_t l, std::uint32_t r) { return key[l] != key[r] ? key[l] > key[r] : l < r; });
+    std::copy_n(all.begin(), k, order);
+    expertWeights(logits, order, k, scale, weights);
+}
+
+void expertWeights(const float* logits, const std::uint32_t* order, std::size_t k, float scale, float* weights) {
     float total = 0;
-    for (std::size_t j = 0; j < k; ++j) {
-        order[j] = all[j];
-        total += weights[j] = sigmoid(logits[all[j]]);
-    }
+    for (std::size_t j = 0; j < k; ++j) total += weights[j] = sigmoid(logits[order[j]]);
     for (std::size_t j = 0; j < k; ++j) weights[j] = weights[j] / total * scale;
 }
 

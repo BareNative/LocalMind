@@ -226,4 +226,128 @@ const Scenario deviceRecording{"What the engine records on a device replays iden
     });
 }};
 
+/// The routes of a recording, one line per lookup, without what the caches did.
+std::vector<std::string> lookups(const std::string& text) {
+    std::vector<std::string> out;
+    for (std::size_t at = 0; at < text.size();) {
+        const auto end  = text.find('\n', at);
+        const auto line = lm::Json::parse(text.substr(at, end - at));
+        if (line["e"].asString() == "lookup") out.push_back(line["p"].dump() + " " + line["l"].dump() + " " + line["x"].dump());
+        at = end + 1;
+    }
+    return out;
+}
+
+const Scenario following{"A run that follows recorded routes computes them, and counts where its router would have differed", [] {
+    given("the routes recorded on the processor", [] {
+        then("the same run gives the same tokens, and other routes give their own experts to the recording", [] {
+            const tiny::Checkpoint checkpoint;
+            const auto             engine = lm::engine::load(checkpoint.info(), {});
+            routes::Recorder       recorder;
+            engine->setRouteRecorder(&recorder);
+            const auto plain = converse(*engine);
+            engine->setRouteRecorder(nullptr);
+            const auto text = recorder.text();
+
+            routes::FixedRoutes same(text);
+            engine->restartCaches();
+            engine->setFixedRoutes(&same);
+            expect(converse(*engine) == plain, "its own routes change no token");
+            const auto agreement = same.agreement();
+            expect(agreement.lookups > 0 && agreement.sameOrder == agreement.lookups && agreement.unknown == 0, "and the router agrees everywhere");
+
+            // The same recording with every first choice replaced by the next expert it has not chosen.
+            std::string other;
+            for (std::size_t at = 0; at < text.size();) {
+                const auto end  = text.find('\n', at);
+                auto       line = lm::Json::parse(text.substr(at, end - at));
+                at              = end + 1;
+                if (line["e"].asString() == "lookup") {
+                    std::vector<std::int64_t> order;
+                    for (const auto& e : line["x"].items()) order.push_back(e.asInt());
+                    const auto experts = static_cast<std::int64_t>(same.experts());
+                    auto       first   = order.front();
+                    do first = (first + 1) % experts;
+                    while (std::find(order.begin(), order.end(), first) != order.end());
+                    order.front()  = first;
+                    lm::Json swapped = lm::Json::array();
+                    for (const auto e : order) swapped.push(e);
+                    line.set("x", swapped);
+                }
+                other += line.dump() + "\n";
+            }
+            routes::FixedRoutes forced(other);
+            routes::Recorder    followed;
+            engine->restartCaches();
+            engine->setFixedRoutes(&forced);
+            engine->setRouteRecorder(&followed);
+            (void)converse(*engine);
+            engine->setRouteRecorder(nullptr);
+            const auto differs = forced.agreement();
+            expect(differs.lookups > 0 && differs.sameExperts < differs.lookups && differs.shared < differs.lookups * forced.expertsPerToken(), "the router would have chosen otherwise");
+            const auto wanted = lookups(other), got = lookups(followed.text());
+            expect(!got.empty() && got.size() <= wanted.size() && std::equal(got.begin(), got.begin() + 8, wanted.begin()), "and the imposed experts are the ones computed");
+
+            engine->setFixedRoutes(nullptr);
+            engine->restartCaches();
+            expect(converse(*engine) == plain, "without them the router is back");
+            auto header = lm::Json::parse(text.substr(0, text.find('\n')));
+            header.set("model", lm::Json::object().set("layers", 1).set("experts", 2).set("expertsPerToken", 1));
+            routes::FixedRoutes elsewhere(header.dump() + "\n");
+            bool                refused = false;
+            try {
+                engine->setFixedRoutes(&elsewhere);
+            }
+            catch (const std::runtime_error&) {
+                refused = true;
+            }
+            expect(refused, "the routes of another model are refused");
+        });
+    });
+}};
+
+const Scenario followingOnDevice{"A device follows routes recorded on the processor whatever its cache holds", [] {
+    given("every Vulkan adapter of the machine, with a partial cache and whole-token programs", [] {
+        then("it routes the recorded experts at every position, and its cache decisions replay", [] {
+            const bool softwareGpu    = std::getenv("LOCALMIND_TEST_SOFTWARE_GPU") != nullptr;
+            int        tested         = 0;
+            int        softwareTested = 0;
+            if (lm::compute::available()) {
+                const tiny::Checkpoint checkpoint;
+                const auto             info = checkpoint.info();
+                routes::Recorder       recorder;
+                const auto             reference = lm::engine::load(info, {});
+                reference->setRouteRecorder(&recorder);
+                (void)converse(*reference);
+                const auto wanted = recorder.text();
+                for (const auto& gpu : lm::hw::enumerateVulkan()) {
+                    if (gpu.kind == lm::hw::GpuKind::software && !softwareGpu) continue;
+                    for (const std::size_t slots : {std::size_t{5}, static_cast<std::size_t>(-1)}) {
+                        lm::engine::LoadOptions options;
+                        options.gpu           = gpu.vulkanIndex;
+                        options.deviceExperts = slots;
+                        const auto          engine = lm::engine::load(info, options);
+                        routes::FixedRoutes fixed(wanted);
+                        routes::Recorder    followed;
+                        engine->setFixedRoutes(&fixed);
+                        engine->setRouteRecorder(&followed);
+                        (void)converse(*engine);
+                        engine->setRouteRecorder(nullptr);
+                        const auto agreement = fixed.agreement();
+                        std::printf("fixed routes on %s: %s\n", gpu.name.c_str(), agreement.toJson().dump().c_str());
+                        const auto asked = lookups(wanted), got = lookups(followed.text());
+                        // The prompt and the first token are read at the same positions whatever the arithmetic.
+                        expect(agreement.lookups > 0 && !got.empty() && std::equal(got.begin(), got.begin() + 8, asked.begin()), "the recorded experts, position for position");
+                        expect(routes::replay(followed.text()).differences == 0, "and what its cache did replays");
+                    }
+                    ++tested;
+                    if (gpu.kind == lm::hw::GpuKind::software) ++softwareTested;
+                }
+            }
+            if (softwareGpu) expect(softwareTested > 0, "a software rasteriser was tested (LOCALMIND_TEST_SOFTWARE_GPU is set)");
+            else if (tested == 0) skip("no Vulkan adapter other than a software rasteriser");
+        });
+    });
+}};
+
 }   // namespace

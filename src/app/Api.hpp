@@ -133,11 +133,16 @@ std::string checkSetting(const std::string& assignment);
 struct RunOptions {
     std::string repository, prompt, system, reasoningEffort;
     std::vector<std::string> images;   // PNG or JPEG files shown with the prompt
+    std::string recordRoutes;          // file the routed experts and the cache decisions are written to (lm.routes)
+    std::string followRoutes;          // file of routes to follow in place of the router (docs/inference/routes.md)
     unsigned    maxTokens = 256;
     float       temperature = 1.0F;
     unsigned long long seed = 0;
     std::vector<std::string> settings;   // "id=value" assignments of lm.settings; what is not chosen is left to LocalMind
 };
+/// Replays the cache decisions of a recording of routes against the policy of this build: the counts and the differences as
+/// JSON ({"error": ...} on failure). Needs no model and no start().
+std::string replayRoutes(const std::string& file);
 /// Returns the statistics of the run as JSON ({"error": ...} on failure). `out(text, reasoning)` gets each piece.
 std::string run(const RunOptions& options, const std::function<void(const std::string& text, bool reasoning)>& out,
                 const std::function<void(double fraction, const std::string& stage)>& progress = {});

@@ -202,6 +202,13 @@ public:
     /// until it is given another or none. What is computed does not change. An engine without routed experts records nothing.
     /// To call while nothing is generated; the recorder outlives its use.
     virtual void             setRouteRecorder(routes::Recorder* /*recorder*/) {}
+    /// Makes the router follow `routes` in place of its own choice, until it is given others or none; its choice is counted
+    /// against them (FixedRoutes::agreement). Tokens are then not chained on a device, whose router could not be overruled.
+    /// Throws std::runtime_error when the routes are those of a model of another shape, or the engine has no routed expert.
+    /// To call while nothing is generated; the routes outlive their use.
+    virtual void             setFixedRoutes(routes::FixedRoutes* routes) {
+        if (routes != nullptr) throw std::runtime_error("this model has no routed experts to follow recorded routes");
+    }
     virtual const Tokenizer& tokenizer() const = 0;
     /// Whether generate() takes messages that show images; it throws for one otherwise.
     virtual bool             acceptsImages() const { return false; }

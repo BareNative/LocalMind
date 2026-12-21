@@ -85,7 +85,11 @@ void usage() {
               "  --run <owner/name> --prompt <text>   answer one prompt in the terminal with a local model\n"
               "      [--system <text>] [--effort low|high|max] [--max-tokens n] [--temperature t] [--seed n]\n"
               "      [--image <file>]                  a PNG or JPEG image shown with the prompt (repeatable)\n"
+              "      [--record-routes <file>]          write which experts each token used and what the caches did\n"
+              "      [--follow-routes <file>]          use the experts of a recording in place of the router's choice\n"
               "      [--cpu | --gpu <vulkan index>] [the settings below]\n"
+              "\n"
+              "  --replay-routes <file>         play a recording of routes against the cache policy (no model needed)\n"
               "\n"
               "  --benchmark <owner/name>       measure a local model and print the figures as JSON (Ctrl+C: stop)\n"
               "      [--level quick|thorough] [the settings below]\n"
@@ -145,6 +149,13 @@ int main(int argc, char** argv) {
         else if (a == "--prompt") run.prompt = next();
         else if (a == "--system") run.system = next();
         else if (a == "--image") run.images.push_back(next());
+        else if (a == "--record-routes") run.recordRoutes = next();
+        else if (a == "--follow-routes") run.followRoutes = next();
+        else if (a == "--replay-routes") {   // needs no model: nothing is started
+            const auto result = lm::api::replayRoutes(next());
+            std::puts(result.c_str());
+            return result.find("\"error\":") == std::string::npos && result.find("\"differences\":0,") != std::string::npos ? 0 : 1;
+        }
         else if (a == "--effort") run.reasoningEffort = next();
         else if (a == "--max-tokens") run.maxTokens = static_cast<unsigned>(std::stoul(next()));
         else if (a == "--temperature") run.temperature = std::stof(next());
