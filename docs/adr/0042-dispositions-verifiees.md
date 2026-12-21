@@ -37,6 +37,6 @@ qu'un tel type existe, et aucun chemin ne doit alors vider ni invalider des plag
 entiers (`nonCoherentAtomSize`) pour le jour où un backend mappera de la mémoire non cohérente ; rien ne l'appelle encore.
 
 Les tampons temporaires des sous-couches de Mistral 5 sont pris dans une arène propre au moteur (`lm.scratch`) au lieu d'être
-alloués à chaque jeton : bornée à 256 Mio, alignée sur 64 octets, rendue par cadres emboîtés et remise à zéro à chaque prise.
+alloués à chaque jeton : bornée (256 Mio, davantage pour un modèle très large) sur ce qui est tenu à la fois, alignée sur 64 octets, rendue par cadres emboîtés et remise à zéro à chaque prise.
 Son pic, ce que l'alignement y ajoute et ce qu'elle garde réservé sont dans les statistiques du moteur. Les tampons qui passent
 au fil d'aide (experts routés) restent des vecteurs : leur propriétaire change de fil.

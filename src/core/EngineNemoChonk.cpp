@@ -508,8 +508,8 @@ namespace {
         std::vector<float>                      residual;   // streams x dim, BF16 values
         std::vector<float>                      logits;
         std::vector<float>                      scratch, normed, shortcut, update, extra, quantized;
-        /// The temporaries of the sublayers, for the thread that runs the trunk. The widest prompt chunk the settings allow (512
-        /// tokens) asks about a hundred MiB of it for the linear attention of Mistral 5.
+        /// The temporaries of the sublayers, for the thread that runs the trunk. The largest prompt chunk (settings::maxPromptChunk)
+        /// asks about a hundred MiB of it for the linear attention of Mistral 5 Nano; the limit grows with the width of the model.
         scratch::Arena                          temporaries{std::size_t{256} << 20};
         Stats                                   withMemory(Stats stats) const {
             const scratch::Usage held = temporaries.usage();
@@ -935,6 +935,8 @@ namespace {
 
         const Json& p        = info.parameters;
         g.dim                = static_cast<std::size_t>(p["dim"].asInt());
+        // A chunk holds some tens of values per token and per unit of width: enough for models wider than Mistral 5 Nano.
+        temporaries.allow(std::uint64_t{settings::maxPromptChunk} * g.dim * 64 * sizeof(float));
         g.vocabulary         = static_cast<std::size_t>(p["vocab_size"].asInt());
         g.normEpsilon        = static_cast<float>(p["norm_eps"].asNumber(1e-5));
         g.heads              = static_cast<std::size_t>(p["gdp"]["n_qk_heads"].asInt());
@@ -2750,7 +2752,8 @@ namespace {
                 ++done;
                 continue;
             }
-            std::size_t end = std::min<std::size_t>(done + std::max<std::size_t>(promptChunk, 1), n - 1);
+            // A caller may ask more than the settings offer: the temporaries of a chunk grow with it.
+            std::size_t end = std::min<std::size_t>(done + std::clamp<std::size_t>(promptChunk, 1, settings::maxPromptChunk), n - 1);
             if (boundary > done) end = std::min(end, boundary);
             if (end - done == 1) next = forward(prompt[done], false);
             else forwardChunk(std::span<const std::int32_t>(prompt.data() + done, end - done));

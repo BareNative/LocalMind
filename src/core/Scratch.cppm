@@ -39,7 +39,8 @@ class Arena {
     };
 
 public:
-    /// An arena that never reserves more than `limitBytes`.
+    /// An arena whose frames never hold more than `limitBytes` at once. What it reserves can exceed that by the unused ends
+    /// of its blocks: less than twice the limit, plus one block.
     explicit Arena(std::size_t limitBytes) : limit(limitBytes) {}
     Arena(const Arena&)            = delete;
     Arena& operator=(const Arena&) = delete;
@@ -75,6 +76,9 @@ public:
         std::size_t depth;
     };
 
+    /// Raises the limit to `bytes` if it is below: for an owner that learns its sizes after the arena is made.
+    void allow(std::uint64_t bytes) { limit = std::max(limit, bytes); }
+
     Usage usage() const { return {peak, peakPadding, reserved}; }
 
 private:
@@ -90,7 +94,7 @@ private:
 
     std::byte* reserve(std::uint64_t bytes) {
         const auto rounded = layout::alignUp(bytes, alignment);
-        if (!rounded || *rounded > limit) throw std::runtime_error("a temporary buffer of " + std::to_string(bytes) + " bytes is beyond the limit of the scratch arena");
+        if (!rounded || *rounded > limit - top.live) throw std::runtime_error("a temporary buffer of " + std::to_string(bytes) + " bytes is beyond the limit of the scratch arena");
         const auto size = static_cast<std::size_t>(*rounded);
         // The block in use, else a later one kept from an earlier use, else a new one in place of those too small.
         std::size_t at = top.block, offset = top.offset;
@@ -101,9 +105,7 @@ private:
                 reserved -= blocks.back().size;
                 blocks.pop_back();
             }
-            const std::uint64_t room = limit - reserved;
-            if (size > room) throw std::runtime_error("the scratch arena is full: " + std::to_string(reserved) + " bytes reserved, " + std::to_string(size) + " asked");
-            const auto wanted = static_cast<std::size_t>(std::min<std::uint64_t>(std::max(size, smallestBlock), room));
+            const auto wanted = static_cast<std::size_t>(std::min<std::uint64_t>(std::max(size, smallestBlock), limit));
             blocks.push_back({std::unique_ptr<std::byte[], Release>(static_cast<std::byte*>(::operator new[](wanted, std::align_val_t{alignment}))), wanted});
             reserved += wanted;
             at = blocks.size() - 1, offset = 0;

@@ -79,6 +79,12 @@ const Scenario scratchLimit{"The arena of temporaries refuses what is beyond its
                 expect(inner.floats(16).size() == 16, "the latest frame");
             }
             expect(frame.floats(16).size() == 16 && arena.usage().reservedBytes <= mebibyte, "and the outer one again, within the limit");
+
+            lm::scratch::Arena        tight(2 * mebibyte);
+            lm::scratch::Arena::Frame whole(tight);
+            whole.take<std::uint8_t>(64);
+            expect(whole.take<std::uint8_t>(2 * mebibyte - 64).size() == 2 * mebibyte - 64, "exactly the limit, across two blocks");
+            expect(refused([&] { whole.take<std::uint8_t>(1); }), "and not one byte more");
         });
     });
 }};
