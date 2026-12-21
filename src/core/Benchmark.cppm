@@ -607,6 +607,11 @@ Json compare(const settings::Values& first, const settings::Values& second, cons
     Json names = Json::array();
     for (const auto& prompt : level.prompts) names.push(prompt.name);
     const std::size_t measured = arms[0].runs.size();
+    const Json        apart    = measured > 0 ? divergences(level, arms[0].runs.front().outputs, arms[1].runs.front().outputs) : Json::array();
+    // A faster configuration that writes something else, or not the same twice, is not the same work done faster.
+    const bool  sameOutputs = apart.items().empty() && arms[0].stable && arms[1].stable;
+    std::string verdict     = incomplete ? std::string("inconclusive") : paired::verdict(primary, guards);
+    if (verdict == "adopt" && !sameOutputs) verdict = "inconclusive";
     return Json::object()
         .set("protocol", Json::object()
                              .set("pairs", protocol.pairs)
@@ -626,8 +631,9 @@ Json compare(const settings::Values& first, const settings::Values& second, cons
         .set("arms", std::move(described))
         .set("comparison", std::move(comparison))
         .set("incompleteRoutes", incomplete)
-        .set("verdict", incomplete ? std::string("inconclusive") : paired::verdict(primary, guards))
-        .set("divergences", measured > 0 ? divergences(level, arms[0].runs.front().outputs, arms[1].runs.front().outputs) : Json::array());
+        .set("sameOutputs", sameOutputs)
+        .set("verdict", verdict)
+        .set("divergences", apart);
 }
 
 Level level(const std::string& name) {
