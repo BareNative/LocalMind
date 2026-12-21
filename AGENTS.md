@@ -56,7 +56,9 @@ machine n'a pas (un fichier, le vrai modèle, un GPU matériel) se saute avec `s
 
 ## Licence
 
-Apache 2.0 ou CeCILL-B, au choix (`LICENSE`, ADR 0005). Une contribution est reçue sous ces licences ; une dépendance doit leur être compatible.
+EUPL 1.2 (`LICENSE`), ou conditions commerciales par accord séparé (`LICENSING.md`, ADR 0038). Les contributions sont acceptées sur
+invitation, sous l'accord de `CLA.md` (`CONTRIBUTING.md`) ; une dépendance doit être compatible avec l'EUPL et avec une
+redistribution commerciale.
 
 ## Décisions d'architecture
 

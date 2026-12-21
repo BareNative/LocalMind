@@ -25,7 +25,7 @@ qui suit les choix existants n'en demande pas.
 | [0002](0002-modules-cpp23-et-facade.md) | Modules C++23 et façade pour le code à en-têtes | acceptée |
 | [0003](0003-placement-mesure-sur-trois-niveaux.md) | Placer les poids sur trois niveaux d'après des mesures | acceptée |
 | [0004](0004-chemin-de-reference-et-egalite-binaire.md) | Garder un chemin de référence et comparer bit à bit | acceptée |
-| [0005](0005-licence.md) | Licence : Apache 2.0 ou CeCILL-B, au choix | acceptée |
+| [0005](0005-licence.md) | Licence : Apache 2.0 ou CeCILL-B, au choix | remplacée par 0038 |
 | [0006](0006-tests-bdd-de-webfront.md) | Tests écrits avec le framework BDD de WebFront | acceptée |
 | [0007](0007-en-tete-des-fichiers-sources.md) | En-tête des fichiers sources | acceptée |
 | [0008](0008-historique-des-requetes-en-memoire.md) | Historique des requêtes en mémoire, exporté à la demande | acceptée |
@@ -58,3 +58,4 @@ qui suit les choix existants n'en demande pas.
 | [0035](0035-generation-gloutonne-et-etat-du-cache-d-experts.md) | La génération gloutonne sur GPU dépend de l'état du cache d'experts | proposée |
 | [0036](0036-mtp-sur-gpu-mesures-et-seuil.md) | MTP sur GPU : ce que coûte une passe, et le seuil à franchir | proposée |
 | [0037](0037-plan-execution.md) | Séparer le programme du modèle de son plan d’exécution | proposée |
+| [0038](0038-double-licence-eupl-ou-commerciale.md) | Double licence : EUPL 1.2 ou commerciale | acceptée |
