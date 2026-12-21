@@ -53,6 +53,7 @@ target_sources(localmind_core
         src/core/Layout.cppm
         src/core/Scratch.cppm
         src/core/Segment.cppm
+        src/core/Execution.cppm
         src/core/DirectIo.cppm
         src/core/ExpertStore.cppm
         src/core/Gguf.cppm
@@ -176,6 +177,7 @@ if(LOCALMIND_BUILD_TESTS)
         tests/LayoutTests.cpp
         tests/ScratchTests.cpp
         tests/SegmentTests.cpp
+        tests/ExecutionTests.cpp
         tests/FootprintTests.cpp
         tests/SettingsTests.cpp
         tests/BenchmarkTests.cpp
