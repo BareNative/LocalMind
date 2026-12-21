@@ -199,7 +199,8 @@ public:
         for (const auto i : missing) {
             const std::uint32_t expert = experts[i];
             std::size_t         chosen = resident[expert];   // the same expert asked twice
-            if (chosen == none) {
+            const bool          taken  = chosen == none;
+            if (taken) {
                 chosen = freeSlot(heat);
                 if (chosen == none) {
                     lock.unlock();
@@ -210,10 +211,11 @@ public:
                 if (slot.expert != noExpert) resident[slot.expert] = none;
                 slot.expert      = expert;
                 resident[expert] = chosen;
-                start(chosen);
             }
+            // Pinned before the read is asked: one that is refused at once must stay with this batch.
             ++slots[chosen].pins;
             batch.held[i] = chosen;
+            if (taken) start(chosen);
         }
         for (const auto index : again)
             if (slots[index].state == State::failed) start(index);
@@ -299,6 +301,7 @@ private:
         }
         catch (...) {   // the batch gets a failed expert, like after a read error
             settle(index, -1, false);
+            done.notify_all();   // a waiter of the read this one retries may still be asleep
         }
     }
 

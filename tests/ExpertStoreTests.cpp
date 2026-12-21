@@ -256,6 +256,17 @@ const Scenario arenaRetriesFailedReads{"A truncated or failed read publishes not
         sim.device.refuses = true;
         const auto rejected = store.request(std::vector<std::uint32_t>{2}, {});
         expect(rejected.wait(0) == nullptr, "a submission that throws is a failed read");
+        const auto held = store.contents().experts;
+        expect(std::count(held.begin(), held.end(), 2U) == 1, "whose slot stays with the batch that holds it");
+        sim.device.refuses = false;
+        bool full = false;
+        try {
+            store.request(std::vector<std::uint32_t>{0, 3}, {});
+        }
+        catch (const std::runtime_error&) {
+            full = true;
+        }
+        expect(full, "and is not given to another expert meanwhile");
     });
 }};
 
