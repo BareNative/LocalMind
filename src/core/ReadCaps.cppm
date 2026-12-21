@@ -14,6 +14,7 @@ module;
 #include <cstdint>
 #include <filesystem>
 #include <memory>
+#include <optional>
 #include <random>
 #include <string>
 #include <system_error>
@@ -24,8 +25,10 @@ module;
 #elif defined(__APPLE__)
 #include <sys/mount.h>
 #include <sys/param.h>
+#include <sys/resource.h>
 #else
 #include <fcntl.h>
+#include <sys/resource.h>
 #include <sys/stat.h>
 #include <sys/statfs.h>
 #include <sys/sysmacros.h>
@@ -50,12 +53,21 @@ struct File {
     std::string   refusal;          // why not
     Alignment     alignment;
     std::string   filesystem;       // empty: unknown
-    std::string   device, raid;     // Linux: the block device, and the level of a software array; empty otherwise
+    std::string   device;           // the block device (Linux), or what the volume is mounted from (macOS); empty: unknown
+    std::string   raid;             // Linux: the level of a software array
     int           rotational = -1;  // Linux; -1: unknown
 };
 
 /// Why reads aligned on `used` bytes cannot be direct where the system asks `asked`; empty when they can, or when it does not say.
 std::string misaligned(const Alignment& asked, std::uint64_t used);
+
+/// The most memory this process may lock, and so register for reads: a limit, or none at all.
+struct LockLimit {
+    bool          unlimited = false;
+    std::uint64_t bytes     = 0;   // when not unlimited
+};
+/// Nothing where the system states no such limit (Windows).
+std::optional<LockLimit> lockLimit();
 
 /// What can be told of a file. A file that cannot be opened has no size and says so in `refusal`.
 File probe(const std::string& path);
@@ -128,7 +140,10 @@ namespace {
 #elif defined(__APPLE__)
     void describeSystem(const std::string& path, File& out) {
         struct statfs volume {};
-        if (statfs(path.c_str(), &volume) == 0) out.filesystem = volume.f_fstypename;
+        if (statfs(path.c_str(), &volume) != 0) return;
+        out.filesystem = volume.f_fstypename;
+        const std::string from = volume.f_mntfromname;   // "/dev/disk3s5"; a network volume names a server, not a device
+        if (from.starts_with("/dev/")) out.device = from.substr(5);
     }
     Alignment askedAlignment(const std::string&) { return {}; }   // F_NOCACHE asks none
 #else
@@ -158,6 +173,17 @@ std::string misaligned(const Alignment& asked, std::uint64_t used) {
     if (asked.offset != 0 && used % asked.offset != 0) return "offsets and lengths must be multiples of " + std::to_string(asked.offset) + " bytes";
     if (asked.memory != 0 && used % asked.memory != 0) return "addresses must be multiples of " + std::to_string(asked.memory) + " bytes";
     return {};
+}
+
+std::optional<LockLimit> lockLimit() {
+#if defined(_WIN32)
+    return std::nullopt;
+#else
+    rlimit limit{};
+    if (getrlimit(RLIMIT_MEMLOCK, &limit) != 0) return std::nullopt;
+    if (limit.rlim_cur == RLIM_INFINITY) return LockLimit{true, 0};
+    return LockLimit{false, static_cast<std::uint64_t>(limit.rlim_cur)};
+#endif
 }
 
 File probe(const std::string& path) {

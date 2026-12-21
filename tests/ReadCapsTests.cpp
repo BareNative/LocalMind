@@ -48,6 +48,9 @@ const Scenario fileCapability{"A weight file is described with what reading it c
         const auto file = readcaps::probe(path.string());
         expect(file.bytes == 100'000, "its size");
         expect(file.direct == file.refusal.empty(), "direct reads, or why not");
+#if defined(__APPLE__)
+        expect(file.device.starts_with("disk"), "what the volume is mounted from");
+#endif
         const auto times = readcaps::latencies(path.string(), {4096, 1 << 20}, {1, 2}, 4);
         expect(times.size() == 2 && times[0].size == 4096 && times[0].depth == 1 && times[1].depth == 2, "each depth of the size that fits");
         expect(times[0].p95Ms >= times[0].p50Ms && times[0].GBps > 0, "with their spread");
@@ -59,6 +62,18 @@ const Scenario fileCapability{"A weight file is described with what reading it c
         const auto gone = readcaps::probe(path.string());
         expect(!gone.direct && !gone.refusal.empty(), "a missing file says so");
         expect(readcaps::toJson(gone)["refusal"].asString() == gone.refusal, "and reports it");
+    });
+}};
+
+const Scenario lockedMemory{"The memory a process may lock is told where the system states it", [] {
+    given("the limit of this process", [] {});
+    then("Linux and macOS state one, Windows none", [] {
+        const auto limit = readcaps::lockLimit();
+#if defined(_WIN32)
+        expect(!limit, "no such limit");
+#else
+        expect(limit && (limit->unlimited || limit->bytes > 0), "a limit, or none at all");
+#endif
     });
 }};
 

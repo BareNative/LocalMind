@@ -1290,7 +1290,11 @@ std::string readCapability(const std::string& target) {
         }
         Json times = Json::array();
         for (const auto& l : readcaps::latencies(largest, {4096, 65536, 1 << 20, 3342336}, {1, 2, 4, 8}, 64)) times.push(readcaps::toJson(l));
-        return Json::object().set("files", std::move(files)).set("latencies", std::move(times)).dump();
+        // Where the bytes may go: the memories of this machine and the adapters that allocate from them, each listed once.
+        Json out = Json::object().set("files", std::move(files)).set("latencies", std::move(times)).set("hardware", hw::toJson(hw::catalogue(hw::probe())));
+        if (const auto limit = readcaps::lockLimit())
+            out.set("lockedMemoryLimit", limit->unlimited ? Json("unlimited") : Json(limit->bytes));
+        return out.dump();
     }
     catch (const std::exception& e) {
         return Json::object().set("error", e.what()).dump();
