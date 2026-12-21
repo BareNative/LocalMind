@@ -25,6 +25,7 @@
 #include "Support.hpp"
 
 import lm.experts;
+import lm.io;
 
 using namespace webfront::bdd;
 
@@ -163,6 +164,36 @@ const Scenario arenaExtents{"The expert arena reads experts at any offset and re
             expect(refused(a + 1, bytes), "one byte past the end");
             expect(refused(0, 0), "an empty expert");
             expect(refused(UINT64_MAX - 16, 32), "a range that wraps around");
+        });
+    });
+}};
+
+
+// A system read may give fewer bytes than it was asked: the direct reader goes on until it has them or the file ends.
+const Scenario shortReads{"A read that comes back short is finished", [] {
+    given("a source that serves a few bytes at a time", [] {
+        constexpr std::size_t block = lm::io::directAlignment;
+        // What each successive read gives, and where each one was asked.
+        const auto gather = [](std::vector<std::int64_t> gives, std::size_t size, bool direct, std::vector<std::size_t>& asked) {
+            std::size_t next = 0;
+            return lm::io::readAll(size, direct, [&](std::size_t done, std::size_t) -> std::int64_t {
+                asked.push_back(done);
+                return next < gives.size() ? gives[next++] : 0;
+            });
+        };
+        then("aligned parts are added up, and an unaligned one ends a direct read only", [gather] {
+            std::vector<std::size_t> asked;
+            const auto one = static_cast<std::int64_t>(block);
+            expect(gather({one, one, one}, 3 * block, true, asked) == 3 * one && asked == std::vector<std::size_t>{0, block, 2 * block}, "three parts make the whole");
+            asked.clear();
+            expect(gather({one, 100, one}, 3 * block, true, asked) == one + 100 && asked.size() == 2, "a direct read does not resume after the end of the file");
+            asked.clear();
+            expect(gather({100, one}, block + 100, false, asked) == one + 100 && asked == std::vector<std::size_t>{0, 100}, "a cached read goes on from any byte");
+        });
+        then("the end of the file and a failure are told apart", [gather] {
+            std::vector<std::size_t> asked;
+            expect(gather({static_cast<std::int64_t>(block), 0}, 2 * block, true, asked) == static_cast<std::int64_t>(block), "what arrived before the end is given");
+            expect(gather({static_cast<std::int64_t>(block), -1}, 2 * block, true, asked) == -1, "a failed part fails the read");
         });
     });
 }};
