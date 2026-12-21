@@ -672,6 +672,8 @@ namespace {
             slotWords   = 2 * codeWords + scaleWords1 + scaleWords2;
             const VkDeviceSize slotBytes = VkDeviceSize{slotWords} * 4;
             slotsPerArena                = static_cast<std::uint32_t>(std::min<VkDeviceSize>(arenaBytes, maxRange) / slotBytes);
+            // An expert goes to the device through the staging buffer, whole.
+            if (slotBytes > stagingBytes) throw std::runtime_error("an expert is larger than the transfer buffer");
             if (slotsPerArena == 0 || latent % 32 != 0 || hidden % 32 != 0) throw std::runtime_error("unsupported expert geometry");
             // Scratch: the latent input, then per expert its hidden activation (raw and quantised) and its output, then the
             // int8 latent and its scales (the integer path; its hidden ones take the place of the FP8 ones).
