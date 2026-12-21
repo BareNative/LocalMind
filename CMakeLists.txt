@@ -33,8 +33,13 @@ endif()
 # ---------------------------------------------------------------------------------------------------------------------
 add_library(localmind_core STATIC)
 # Results of a benchmark only compare between builds of the same type and flags (lm.records).
-string(TOUPPER "${CMAKE_BUILD_TYPE}" build_type)
-string(REGEX REPLACE "[\"\\\\]" "" build_flags "${CMAKE_CXX_FLAGS} ${CMAKE_CXX_FLAGS_${build_type}} native=${LOCALMIND_NATIVE}")
+# Each configuration has its own flags, and a multi-config generator only knows at build time which one it builds.
+set(build_flags "${CMAKE_CXX_FLAGS} native=${LOCALMIND_NATIVE}")
+foreach(config IN ITEMS Release Debug RelWithDebInfo MinSizeRel)
+    string(TOUPPER "${config}" upper)
+    string(APPEND build_flags " $<$<CONFIG:${config}>:${CMAKE_CXX_FLAGS_${upper}}>")
+endforeach()
+string(REGEX REPLACE "[\"\\\\]" "" build_flags "${build_flags}")
 set_property(SOURCE src/core/BenchmarkRecords.cppm APPEND PROPERTY COMPILE_DEFINITIONS "LOCALMIND_BUILD_FLAGS=\"$<CONFIG> ${build_flags}\"")
 target_sources(localmind_core
     PUBLIC FILE_SET CXX_MODULES BASE_DIRS src/core FILES
