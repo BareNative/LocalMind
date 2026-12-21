@@ -225,4 +225,20 @@ const Scenario tensorRanges{"A safetensors header whose ranges contradict its sh
     });
 }};
 
+const Scenario atomRanges{"Ranges of memory that is not coherent cover whole atoms and stay in the allocation", [] {
+    given("writes at the offsets 0, 1, 4, A-1 and A of an allocation of 1000 bytes with atoms of A = 64", [] {
+        then("each range starts and ends on an atom, or at the end of the allocation, and covers the bytes written", [] {
+            constexpr std::uint64_t a = 64, capacity = 1000;
+            for (const std::uint64_t offset : {std::uint64_t{0}, std::uint64_t{1}, std::uint64_t{4}, a - 1, a}) {
+                const auto range = layout::atomRange(offset, 100, a, capacity);
+                expect(range && range->offset % a == 0 && range->offset <= offset && offset + 100 <= range->offset + range->length, "the bytes are covered");
+                expect((range->offset + range->length) % a == 0, "whole atoms");
+            }
+            const auto last = layout::atomRange(990, 10, a, capacity);
+            expect(last->offset == 960 && last->length == 40, "cut at the end of the allocation");
+            expect(!layout::atomRange(990, 11, a, capacity) && !layout::atomRange(0, 0, a, capacity) && !layout::atomRange(0, 1, 0, capacity) && !layout::atomRange(largest, 2, a, largest), "bytes that are not there");
+        });
+    });
+}};
+
 }   // namespace

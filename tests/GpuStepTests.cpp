@@ -18,6 +18,7 @@
 #include <memory>
 #include <numeric>
 #include <random>
+#include <span>
 #include <string>
 #include <vector>
 
@@ -35,14 +36,14 @@ namespace {
 
 /// Runs `check` on every Vulkan adapter, software ones only on request, and says how it went: the scenario is skipped
 /// without an adapter, and fails on request without a software one.
-void onEveryAdapter(void (*check)(lm::compute::Device&)) {
+void onEveryAdapter(void (*check)(lm::compute::Device&), std::uint64_t bindingRange = 0) {
     const bool softwareGpu    = std::getenv("LOCALMIND_TEST_SOFTWARE_GPU") != nullptr;
     int        tested         = 0;
     int        softwareTested = 0;
     if (lm::compute::available())
         for (const auto& gpu : lm::hw::enumerateVulkan()) {
             if (gpu.kind == lm::hw::GpuKind::software && !softwareGpu) continue;
-            const auto device = lm::compute::open(gpu.vulkanIndex);
+            const auto device = lm::compute::open(gpu.vulkanIndex, bindingRange);
             std::printf("GPU steps on %s\n", gpu.name.c_str());
             check(*device);
             ++tested;
@@ -602,6 +603,61 @@ const Scenario gpuSparseAttention{"A sparse attention in GPU programs computes w
 const Scenario gpuRoutedSublayer{"Routed experts in one GPU program compute what the CPU computes", [] {
     given("every Vulkan adapter, random experts in its cache and a router", [] {
         then("the choice, the experts and their mix are those of the CPU, and an absent expert stops the program", [&] { onEveryAdapter(routedSublayer); });
+    });
+}};
+
+/// What an adapter that binds one mebibyte must refuse, and what it must still compute.
+void littleBinding(lm::compute::Device& device) {
+    using namespace lm::kernels;
+    const auto refused = [](auto&& attempt) {
+        try {
+            attempt();
+            return false;
+        }
+        catch (const std::runtime_error&) {
+            return true;
+        }
+    };
+    constexpr std::size_t rows = 256, columns = 1024;   // half a mebibyte of BF16
+    std::mt19937          random(53);
+    const auto            weights = halves(random, rows * columns, 0.5F);
+    const auto            x       = drawn(random, columns, 1.0F);
+    const auto            tooLarge = halves(random, 600 * columns, 0.5F);
+    expect(refused([&] { device.addMatrix(tooLarge.data(), 600, columns); }), "a matrix larger than a binding");
+    expect(refused([&] { device.addMatrix(weights.data(), std::size_t{1} << 62, columns); }), "a shape whose size wraps, before anything is read");
+
+    std::vector<float> reference(rows), given(rows);
+    matvecBf16(weights.data(), rows, columns, x.data(), reference.data());
+    for (int i = 0; i < 5; ++i) {   // together beyond one binding: they go to arenas of their own
+        const auto                  matrix = device.addMatrix(weights.data(), rows, columns);
+        const lm::compute::Operation one{matrix, x.data(), given.data()};
+        device.run(std::span(&one, 1));
+        expect(difference(reference.data(), given.data(), rows) < 1e-4, "the product of the CPU, up to the order of its sums");
+    }
+
+    expect(refused([&] { device.reserveWorkingMemory((std::size_t{1} << 18) + 1); }), "working memory larger than a binding");
+    device.reserveWorkingMemory(4096);
+    const float                  factors[3] = {1.0F, 1.0F, 1.0F};
+    const auto                   program    = [&](auto&& step) {
+        lm::compute::Program one;
+        step(one);
+        return refused([&] { device.run(one); });
+    };
+    std::vector<float> values(64, 1.0F);
+    expect(program([&](auto& p) { p.upload(values.data(), 0xFFFFFFF0U, 64); }), "an upload whose end wraps around");
+    expect(program([&](auto& p) { p.roundBf16(4090, 16); }), "a step that leaves the working memory");
+    expect(program([&](auto& p) { p.mixStreams(0, factors, 8, 0x55555556U); }), "a count whose triple wraps to two");
+    expect(program([&](auto& p) { p.fp8Rows(0, {1024, 2048}, 0x08000000U, 32); }), "a number of blocks whose values wrap to zero");
+    expect(!program([&](auto& p) { p.upload(values.data(), 0, 64); p.roundBf16(0, 64); }), "and the device still works");
+}
+
+}   // namespace
+
+namespace {
+
+const Scenario bindingLimits{"A GPU device refuses what a binding or a 32-bit address cannot hold", [] {
+    given("adapters limited to bindings of one mebibyte", [] {
+        then("larger matrices, working memory and wrapping addresses are refused, and what fits gives the products of the CPU", [] { onEveryAdapter(littleBinding, std::uint64_t{1} << 20); });
     });
 }};
 

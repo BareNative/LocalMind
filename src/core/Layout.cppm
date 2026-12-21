@@ -83,6 +83,21 @@ inline constexpr std::optional<Window> window(std::uint64_t offset, std::uint64_
     return Window{first, *last - first, offset - first, offset - first + bytes};
 }
 
+// --- Memory the device does not keep coherent ----------------------------------------------------------------------------
+
+/// The range to flush or to invalidate for `bytes` bytes written at `offset` of an allocation of `capacity` bytes, when the
+/// memory is not coherent: whole atoms of `atom` bytes, cut at the end of the allocation. Nothing when the bytes are not in it.
+/// Writers that must not undo each other's work get ranges that start `alignUp(size, atom)` apart.
+struct AtomRange {
+    std::uint64_t offset = 0, length = 0;
+};
+inline constexpr std::optional<AtomRange> atomRange(std::uint64_t offset, std::uint64_t bytes, std::uint64_t atom, std::uint64_t capacity) {
+    const auto end = add(offset, bytes);
+    if (atom == 0 || bytes == 0 || !end || *end > capacity) return std::nullopt;
+    const std::uint64_t first = offset - offset % atom, last = alignUp(*end, atom).value_or(capacity);
+    return AtomRange{first, (last < capacity ? last : capacity) - first};
+}
+
 // --- Matrices ---------------------------------------------------------------------------------------------------------
 
 /// Rows of `rowBytes` useful bytes, `stride` bytes apart, the first at `offset`.
