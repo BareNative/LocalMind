@@ -431,12 +431,11 @@ Json compare(const settings::Values& first, const settings::Values& second, cons
     std::array<Arm, 2> arms{Arm{.values = first}, Arm{.values = second}};
     const bool         shared = sameLoad(first, second);
     Loaded             current;
-    std::size_t        loaded = arms.size();   // the arm `current` was loaded for
     timeline::Timeline spans;
     std::vector<std::unique_ptr<routes::FixedRoutes>> followed(level.prompts.size());
     routes::Recorder   recorder;
 
-    const std::size_t each  = (2 * (protocol.warmups + protocol.pairs + 1)) * level.prompts.size();
+    const std::size_t each  = 2 * (1 + (shared ? protocol.warmups + protocol.pairs : protocol.pairs * (protocol.warmups + 1))) * level.prompts.size();
     std::size_t       done  = 0;
     std::string       stage;
     const auto        tell  = [&] {
@@ -460,7 +459,6 @@ Json compare(const settings::Values& first, const settings::Values& second, cons
     const auto loadArm = [&](std::size_t a) {
         current.engine.reset();   // the memory of the other is given back before this one is taken
         current = load(arms[a].values);
-        loaded  = a;
     };
 
     // One run of an arm on the engine at hand. With fixed routes, the first run of all records them.
@@ -514,28 +512,31 @@ Json compare(const settings::Values& first, const settings::Values& second, cons
         arm.inUse       = current.inUse;
         arm.description = current.engine->description();
     }
-    // Warm-ups of both arms; with one engine for the two, once it is loaded they share what it warms.
-    for (std::size_t a = 0; a < arms.size() && !cancelled(); ++a) {
-        if (!shared && loaded != a) loadArm(a);
-        for (unsigned w = 0; w < protocol.warmups && !stopped; ++w) {
+    // Runs that warm an engine before what is measured on it.
+    const auto warm = [&](std::size_t a) {
+        for (unsigned w = 0; w < protocol.warmups && !cancelled(); ++w) {
             stage = std::string("warm-up of ") + (a == 0 ? "A" : "B");
             tell();
             Run ignored;
             run(a, ignored, false);
         }
-    }
+        return !stopped;
+    };
+    // With one engine for the two arms, once it is loaded they share what these warm.
+    for (std::size_t a = 0; shared && a < arms.size(); ++a) warm(a);
     for (unsigned pair = 0; pair < protocol.pairs && !cancelled(); ++pair) {
         const std::size_t lead = paired::secondArmFirst(pair) ? 1 : 0;
         Run               results[2];
         for (const std::size_t a : {lead, 1 - lead}) {
             if (cancelled()) break;
+            // Every measured run of arms loaded apart follows a new load and the same warm-ups. The arm that
+            // leads a pair was the last to run: left loaded, half its runs would start from another cache of experts.
+            if (!shared) {
+                loadArm(a);
+                if (!warm(a)) break;
+            }
             stage = "pair " + std::to_string(pair + 1) + "/" + std::to_string(protocol.pairs) + ", " + (a == 0 ? "A" : "B");
             tell();
-            if (!shared && loaded != a) {   // a new load: one run to warm it, not measured
-                loadArm(a);
-                Run ignored;
-                if (!run(a, ignored, false)) break;
-            }
             Watch watch;
             if (!run(a, results[a], true)) break;
             arms[a].peak = std::max(arms[a].peak, watch.stop());

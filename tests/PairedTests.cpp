@@ -109,8 +109,8 @@ const Scenario comparing{"A comparison measures two configurations in alternatin
             loads = 0;
             settings::Values other;
             other.parse("prefetch=off");
-            const auto reloaded = bench::compare({}, other, {.pairs = 2, .warmups = 0}, level, load);
-            expect(loads > 2 && reloaded["measuredPairs"].asInt() == 2, "another load setting reloads at each change of arm");
+            const auto reloaded = bench::compare({}, other, {.pairs = 2, .warmups = 1}, level, load);
+            expect(loads == 6 && reloaded["measuredPairs"].asInt() == 2, "another load setting: a cold start of each arm, then a new load for each measured run");
 
             int        asked = 0;
             const auto cut   = bench::compare({}, chunked, {.pairs = 3, .warmups = 1}, level, load, {{}, [&] { return ++asked > 20; }, {}});
