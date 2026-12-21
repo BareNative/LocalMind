@@ -89,11 +89,11 @@ namespace {
         return views.front().api + ":" + std::to_string(views.front().index) + suffix;
     }
 
-    /// The system lists the display of a management controller among the adapters: it has no memory and no API computes on it.
+    /// The system lists the display of a management controller among the adapters (ASPEED, Matrox): it has no memory and no
+    /// API computes on it. Any other adapter is kept, and says why it cannot compute.
     bool isDisplayOnly(const std::vector<View>& views) {
         return std::all_of(views.begin(), views.end(), [](const View& v) {
-            const auto vendor = v.identity.vendorId;
-            return v.api == "system" && v.localBytes == 0 && vendor != 0x1002 && vendor != 0x10de && vendor != 0x8086 && vendor != 0x106b;
+            return v.api == "system" && v.localBytes == 0 && (v.identity.vendorId == 0x1a03 || v.identity.vendorId == 0x102b);
         });
     }
 

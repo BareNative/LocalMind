@@ -148,8 +148,10 @@ const Scenario unavailableAdapters{"An adapter that cannot compute is listed wit
             const auto noDriver        = card("system", -1, "0000:03:00.0", "", 16 * GiB, "amdgpu");
             auto       display         = card("system", -1, "0000:07:00.0", "", 0, "ast");
             display.identity.vendorId  = 0x1a03;
-            const auto found           = lm::hw::catalogue(std::vector<lm::hw::View>{software, noDriver, display}, systemMemory());
-            expect(found.accelerators.size() == 2, "the management controller is left out");
+            auto       stranger        = card("system", -1, "0000:09:00.0", "", 0, "unknown");
+            stranger.identity.vendorId = 0x1ed5;
+            const auto found           = lm::hw::catalogue(std::vector<lm::hw::View>{software, noDriver, display, stranger}, systemMemory());
+            expect(found.accelerators.size() == 3, "the management controller is left out, the adapter of a vendor nobody knows is not");
             const auto* idle = lm::hw::byId(found, "pci:0000:03:00.0");
             expect(idle != nullptr && idle->vulkanIndex() < 0 && idle->unavailable == "no Vulkan driver shows this adapter", "the card says why");
             const auto* slow = lm::hw::byVulkanIndex(found, 0);
