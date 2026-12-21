@@ -343,6 +343,7 @@ jobs:
             # It must start without Homebrew in its way.
             DYLD_PRINT_LIBRARIES=1 dist/localmind --version 2>&1 | grep -c "/opt/homebrew" || true
           fi
+          cp LICENSE LICENSING.md dist/
           ls -l dist
 
       # The packaged executable must start where it is, and report the machine (no GPU is needed to do so).

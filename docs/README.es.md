@@ -8,7 +8,7 @@ Motor de inferencia local de Mistral 5 en C++23 · GPU con Vulkan · API compati
 
 [![CI](https://github.com/BareNative/LocalMind/actions/workflows/ci.yml/badge.svg)](https://github.com/BareNative/LocalMind/actions/workflows/ci.yml)
 [![Release](https://img.shields.io/github/v/release/BareNative/LocalMind)](https://github.com/BareNative/LocalMind/releases)
-[![Licencia](https://img.shields.io/badge/licence-Apache--2.0%20OR%20CeCILL--B-blue)](../LICENSE)
+[![Licencia](https://img.shields.io/badge/licence-EUPL--1.2%20OR%20commercial-blue)](../LICENSE)
 
 [English](../README.md) · [Français](README.fr.md) · [Deutsch](README.de.md) · **Español**
 
@@ -67,7 +67,7 @@ La interfaz está por ahora en francés.
 | Motor Mistral 5 Nano en CPU (referencia) | funciona: texto, razonamiento, emulación FP8 del entrenamiento |
 | API HTTP compatible con OpenAI (flujo, razonamiento aparte, llamada a funciones) | funciona en local; probada con el cliente Python de OpenAI |
 | Motor GPU Vulkan: tronco y cabeza en VRAM, caché de expertos llenada bajo demanda, expertos ausentes calculados por la CPU | funciona en Radeon (RADV), en una GeForce RTX 4060 Ti (Windows) y en un Apple M2 de 16 GB (MoltenVK), sin caché de expertos en este último; aún no probado en Intel |
-| Predicción multitoken (MTP): borrador de tres tokens juzgado por el tronco | funciona; acelera en CPU pero no en GPU, donde por tanto no se carga ([ADR 0010](adr/0010-charger-le-drafter-la-ou-il-accelere.md), [ADR 0025](adr/0025-mtp-quand-la-carte-ne-garde-qu-une-partie-des-experts.md)) |
+| Predicción multitoken (MTP): borrador de tres tokens juzgado por el tronco | funciona; acelera en CPU, sin ganancia en GPU, donde por tanto no se carga ([ADR 0010](adr/0010-charger-le-drafter-la-ou-il-accelere.md), [ADR 0025](adr/0025-mtp-quand-la-carte-ne-garde-qu-une-partie-des-experts.md)) |
 | Nivel SSD: los expertos que no caben en la RAM se leen con E/S directa en una arena en RAM ([ADR 0013](adr/0013-lectures-directes-des-experts.md)) | funciona en Linux, Windows y macOS |
 | Perfil de uso de los expertos, conservado de una sesión a otra usado por el planificador y para llenar las cachés de expertos al cargar ([ADR 0014](adr/0014-profil-d-usage-des-experts.md)) | funciona |
 | Expertos enrutados de un bloque lanzados antes de su mezclador, durante la generación ([ADR 0015](adr/0015-experts-lances-avant-le-melangeur.md)) | funciona; con GPU, de un 8 a un 14 % más de tokens/s, sin ella ninguna ganancia |
@@ -93,6 +93,9 @@ Con predicción multitoken (misma máquina, generación voraz de 120 tokens, tre
 | --- | --- | --- |
 | Solo CPU | 3,0 a 3,2 | 3,3 a 3,8 (+5 a +26 %) |
 | GPU | 9,1 a 9,8 | 5,1 a 6,4 (−35 a −43 %) |
+
+Las cifras de GPU anteriores son antiguas: medida de nuevo desde entonces en la misma máquina (160 tokens, dos prompts), la
+predicción multitoken va allí de un 7 % más lenta a un 11 % más rápida, dentro de la dispersión de las pruebas ([ADR 0036](adr/0036-mtp-sur-gpu-mesures-et-seuil.md)).
 
 En una GeForce RTX 4060 Ti de 16 GB, cuya memoria contiene la sexta parte de los expertos, una pasada va capa por capa con
 una sola propuesta: la predicción multitoken iguala allí a la lectura token a token (de 3,5 a 3,9 tokens/s en ambos casos),
@@ -250,7 +253,7 @@ for chunk in client.chat.completions.create(model="mistralai/NemoChonk-Nano-95B-
   decide solo si llama a una función: `tool_choice` vale `auto` o `none`, nunca una función impuesta; `strict: true` se
   rechaza (400), pues los argumentos no se restringen al esquema. El formato del prompt se compara token a token con
   `mistral-common`.
-- Una sola opción (`n = 1`), solo texto. Una generación a la vez: las demás peticiones esperan.
+- Una sola opción (`n = 1`); las respuestas son texto y las imágenes se dan como URL `data:` en partes `image_url`. Una generación a la vez: las demás peticiones esperan.
 - En la máquina local (por defecto), la API está abierta a sus clientes pero no a páginas web de otros sitios (cabecera
   `Origin`) ni a nombres que apunten aquí (cabecera `Host`). Con `--address 0.0.0.0` (o cualquier dirección no local) se
   exige un token: `--api-token <token>` o `LOCALMIND_API_TOKEN`; si no, LocalMind genera uno y lo muestra al arrancar. El
@@ -282,6 +285,7 @@ que se activan con variables de entorno:
 La documentación siguiente está en francés.
 
 - [ARCHITECTURE.md](ARCHITECTURE.md): organización del código, colocación, motor, hoja de ruta.
+- [inference/](inference): diseño de un motor con varios backends (CUDA, ROCm, Metal y otros), seguido en las incidencias.
 - [adr/](adr): las decisiones de arquitectura y sus motivos.
 - [spec/](spec): especificaciones del modelo tomadas de la implementación de referencia de Mistral (atención lineal GDP,
   atención dispersa, MXFP8, MTP).
@@ -289,5 +293,8 @@ La documentación siguiente está en francés.
 
 ## Licencia
 
-Apache License 2.0 o CeCILL-B, a su elección (`SPDX-License-Identifier: Apache-2.0 OR CECILL-B`), como WebFront: véanse
-[LICENSE](../LICENSE) y el [ADR 0005](adr/0005-licence.md). Los pesos de los modelos tienen la licencia de sus autores.
+LocalMind está disponible bajo la [Licencia Pública de la Unión Europea 1.2](../LICENSE) (`SPDX-License-Identifier: EUPL-1.2`)
+o bajo condiciones comerciales acordadas por separado: véanse [LICENSING.md](../LICENSING.md) y el
+[ADR 0038](adr/0038-double-licence-eupl-ou-commerciale.md). Las versiones hasta la v0.2 siguen bajo Apache-2.0 OR CECILL-B.
+Las contribuciones son solo por invitación ([CONTRIBUTING.md](../CONTRIBUTING.md)). Los pesos de los modelos tienen la licencia
+de sus autores.
