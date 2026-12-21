@@ -64,6 +64,20 @@ const Scenario outOfOrder{"Queues end out of order and each starts its work only
     });
 }};
 
+const Scenario reentrant{"A driver may report earlier work while it launches more", [] {
+    given("a driver that runs one submission at a time", [] {
+        then("each launch ends the one before and every ticket completes", [] {
+            Device d(1);
+            d.driver.oneAtATime = true;
+            std::vector<execution::Ticket> tickets;
+            for (int i = 0; i < 40; ++i) tickets.push_back(d.submit(0));
+            expect(d.scheduler.inFlight() == 1 && d.scheduler.allocated() == 64, "only the last one is left");
+            expect(d.scheduler.wait(tickets.back()).has_value(), "and it ends");
+            for (const auto& ticket : tickets) expect(*d.scheduler.poll(ticket) == execution::Status::complete, "complete");
+        });
+    });
+}};
+
 const Scenario retention{"What a submission touches is kept until the device is over with it", [] {
     given("work whose caller drops its buffers and its ticket at once", [] {
         then("the memory stays charged until the end is reported", [] {

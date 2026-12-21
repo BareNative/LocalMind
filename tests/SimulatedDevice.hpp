@@ -42,6 +42,7 @@ struct Driver final : execution::Driver {
     std::uint64_t                            memoryLeft = 1'000'000;
     std::vector<std::uint64_t>               boundBytes;   // of the memory of each binding launched
     bool                                     deaf = false;   // reports nothing
+    bool                                     oneAtATime = false;   // as a driver with one command buffer: ends what runs before it starts more
 
     bool running(const execution::Ticket& t) const { return std::ranges::find(active, t) != active.end(); }
     /// The work of a ticket is over on the device; the scheduler hears of it at its next look.
@@ -70,6 +71,11 @@ struct Driver final : execution::Driver {
                 active.push_back(t);
             }
             return std::unexpected(error);
+        }
+        if (oneAtATime) {
+            const auto before = active;
+            for (const auto& running : before) end(running);
+            report();
         }
         launched.push_back(t);
         active.push_back(t);

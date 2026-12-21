@@ -278,7 +278,10 @@ void Scheduler::pump() {
                 if (!ready) break;   // a queue starts its work in order
                 const Ticket ticket = work.ticket;
                 work.launched       = true;
-                const auto started  = driver.launch(ticket, *work.executable, work.bindings);
+                // Copies: launch() may report earlier work, which moves the queue and the entry with it.
+                const auto executable = work.executable;
+                const auto bindings   = work.bindings;
+                const auto started    = driver.launch(ticket, *executable, bindings);
                 if (!started) {
                     fail(ticket, started.error());
                     // Nothing runs: released at once. Part of it may run: kept until the driver reports it.
