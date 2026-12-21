@@ -1,4 +1,4 @@
-<!-- SPDX-License-Identifier: Apache-2.0 OR CECILL-B
+<!-- SPDX-License-Identifier: EUPL-1.2
      Author: Ambroise Leclerc
      Created: 2026-12-19
 
@@ -84,5 +84,81 @@
   <symbol id="icon-bus-nvme" viewBox="0 0 72 28">
     <path class="bd" d="M3 6h26v4a4 4 0 0 0 8 0V6h32v14H3z"/>
     <path class="ak" d="M9 12v6M15 12v6M21 12v6M44 12v6M50 12v6M56 12v6M62 12v6"/>
+  </symbol>
+
+  <!-- What each setting does, one drawing per setting (96 x 56): the same strokes and colours as the components. Decorative:
+       the description of the setting is written beside each. -->
+  <symbol id="icon-set-device" viewBox="0 0 96 56">
+    <rect class="bd" x="6" y="12" width="26" height="32" rx="5"/><rect class="ac" x="13" y="19" width="12" height="18" rx="2"/>
+    <rect class="bd" x="64" y="12" width="26" height="32" rx="5"/><circle class="ac" cx="77" cy="28" r="8"/>
+    <path class="ln" d="M36 22h24M54 16l6 6-6 6M60 36H36M42 30l-6 6 6 6"/>
+  </symbol>
+  <symbol id="icon-set-threads" viewBox="0 0 96 56">
+    <path class="ln" d="M8 12h56M8 24h72M8 36h44M8 48h64"/>
+    <path class="ak" d="M68 7l6 5-6 5M84 19l6 5-6 5M56 31l6 5-6 5M76 43l6 5-6 5"/>
+    <circle class="ac" cx="8" cy="12" r="3"/><circle class="ac" cx="8" cy="24" r="3"/><circle class="ac" cx="8" cy="36" r="3"/><circle class="ac" cx="8" cy="48" r="3"/>
+  </symbol>
+  <symbol id="icon-set-prompt" viewBox="0 0 96 56">
+    <rect class="bd" x="6" y="6" width="36" height="44" rx="4"/><path class="ln" d="M13 16h22M13 24h22M13 32h16M13 40h20"/>
+    <path class="ak" d="M50 16h20M50 28h30M50 40h14"/><path class="ak" d="M74 11l6 5-6 5M84 23l6 5-6 5M68 35l6 5-6 5"/>
+  </symbol>
+  <symbol id="icon-set-vram" viewBox="0 0 96 56">
+    <rect class="bd" x="6" y="8" width="84" height="40" rx="5"/>
+    <rect class="ac" x="12" y="14" width="14" height="28" rx="2"/><rect class="ac" x="30" y="14" width="14" height="28" rx="2"/><rect class="ac" x="48" y="14" width="14" height="28" rx="2"/>
+    <rect class="ln" x="66" y="14" width="18" height="28" rx="2" stroke-dasharray="4 4"/>
+  </symbol>
+  <symbol id="icon-set-ram" viewBox="0 0 96 56">
+    <rect class="bd" x="6" y="14" width="84" height="28" rx="5"/>
+    <rect class="ac" x="12" y="20" width="10" height="16" rx="2"/><rect class="ac" x="26" y="20" width="10" height="16" rx="2"/><rect class="ac" x="40" y="20" width="10" height="16" rx="2"/>
+    <rect class="ln" x="54" y="20" width="10" height="16" rx="2" stroke-dasharray="3 3"/><rect class="ln" x="68" y="20" width="10" height="16" rx="2" stroke-dasharray="3 3"/>
+    <path class="ln" d="M20 42v8M40 42v8M60 42v8M76 42v8"/>
+  </symbol>
+  <symbol id="icon-set-context" viewBox="0 0 96 56">
+    <path class="ln" d="M4 28h88"/>
+    <path class="ln" d="M12 22v12M22 22v12M32 22v12M42 22v12M52 22v12M62 22v12M72 22v12M82 22v12"/>
+    <rect class="ac" x="30" y="10" width="44" height="36" rx="5" fill-opacity=".25"/>
+    <path class="ak" d="M34 52h36M38 48l-4 4 4 4M66 48l4 4-4 4"/>
+  </symbol>
+  <symbol id="icon-set-chunk" viewBox="0 0 96 56">
+    <rect class="bd" x="6" y="20" width="10" height="16" rx="2"/><rect class="bd" x="19" y="20" width="10" height="16" rx="2"/><rect class="bd" x="32" y="20" width="10" height="16" rx="2"/><rect class="bd" x="45" y="20" width="10" height="16" rx="2"/>
+    <path class="ln" d="M6 14h49M6 14v4M55 14v4"/>
+    <path class="ak" d="M60 28h14M70 22l6 6-6 6"/>
+    <rect class="ac" x="80" y="16" width="10" height="24" rx="3"/>
+  </symbol>
+  <symbol id="icon-set-mtp" viewBox="0 0 96 56">
+    <rect class="ac" x="6" y="22" width="12" height="14" rx="3"/><rect class="ac" x="22" y="22" width="12" height="14" rx="3"/><rect class="ac" x="38" y="22" width="12" height="14" rx="3"/>
+    <rect class="ln" x="56" y="22" width="12" height="14" rx="3" stroke-dasharray="3 3"/><rect class="ln" x="72" y="22" width="12" height="14" rx="3" stroke-dasharray="3 3"/>
+    <path class="ak" d="M56 14c8-8 24-8 30 0M82 10l4 4-5 3"/><path class="ln" d="M10 46l4 4 8-8M26 46l4 4 8-8"/>
+  </symbol>
+  <symbol id="icon-set-draft" viewBox="0 0 96 56">
+    <rect class="bd" x="8" y="22" width="14" height="14" rx="3"/>
+    <rect class="ln" x="30" y="22" width="14" height="14" rx="3" stroke-dasharray="3 3"/><rect class="ln" x="48" y="22" width="14" height="14" rx="3" stroke-dasharray="3 3"/><rect class="ln" x="66" y="22" width="14" height="14" rx="3" stroke-dasharray="3 3"/>
+    <path class="ln" d="M30 14h50M30 14v4M80 14v4"/><path class="ak" d="M44 8h8"/>
+  </symbol>
+  <symbol id="icon-set-prefetch" viewBox="0 0 96 56">
+    <rect class="bd" x="6" y="14" width="22" height="28" rx="4"/><path class="ln" d="M12 22h10M12 28h10M12 34h10"/>
+    <path class="ak" d="M32 28h26M52 22l6 6-6 6"/>
+    <rect class="ac" x="62" y="18" width="12" height="20" rx="3"/><rect class="ln" x="78" y="18" width="12" height="20" rx="3" stroke-dasharray="3 3"/>
+  </symbol>
+  <symbol id="icon-set-pack" viewBox="0 0 96 56">
+    <path class="ln" d="M6 12h28v32H6zM6 22h28M6 33h28M16 12v32M25 12v32"/>
+    <path class="ak" d="M40 28h14M48 22l6 6-6 6"/>
+    <rect class="ac" x="62" y="12" width="12" height="32" rx="2"/><rect class="ac" x="76" y="12" width="12" height="32" rx="2"/>
+  </symbol>
+  <symbol id="icon-set-programs" viewBox="0 0 96 56">
+    <circle class="bd" cx="12" cy="14" r="5"/><circle class="bd" cx="12" cy="42" r="5"/><path class="ln" d="M17 14h14M17 42h14M31 14l-4-3M31 14l-4 3M31 42l-4-3M31 42l-4 3" stroke-dasharray="3 3"/>
+    <path class="ak" d="M44 28h8"/>
+    <rect class="ac" x="60" y="18" width="30" height="20" rx="5"/><path class="ln" d="M66 28h18M80 23l5 5-5 5"/>
+  </symbol>
+  <symbol id="icon-set-precision" viewBox="0 0 96 56">
+    <rect class="ac" x="6" y="10" width="7" height="14" rx="1"/><rect class="ac" x="15" y="10" width="7" height="14" rx="1"/><rect class="ac" x="24" y="10" width="7" height="14" rx="1"/><rect class="ac" x="33" y="10" width="7" height="14" rx="1"/>
+    <rect class="ac" x="42" y="10" width="7" height="14" rx="1"/><rect class="ac" x="51" y="10" width="7" height="14" rx="1"/><rect class="ac" x="60" y="10" width="7" height="14" rx="1"/><rect class="ac" x="69" y="10" width="7" height="14" rx="1"/>
+    <rect class="ac" x="6" y="32" width="7" height="14" rx="1"/><rect class="ac" x="15" y="32" width="7" height="14" rx="1"/><rect class="ac" x="24" y="32" width="7" height="14" rx="1"/><rect class="ac" x="33" y="32" width="7" height="14" rx="1"/>
+    <path class="ak" d="M80 17h10M80 39h10"/>
+  </symbol>
+  <symbol id="icon-set-int8" viewBox="0 0 96 56">
+    <path class="ln" d="M6 8h40v40H6zM6 21h40M6 34h40M19 8v40M32 8v40"/>
+    <path class="ak" d="M52 28h14M60 22l6 6-6 6"/>
+    <text x="74" y="34" font-size="16" font-weight="700" fill="var(--icon-accent, #4da3ff)" font-family="system-ui, sans-serif">int8</text>
   </symbol>
 </svg>

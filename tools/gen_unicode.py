@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-# SPDX-License-Identifier: Apache-2.0 OR CECILL-B
+# SPDX-License-Identifier: EUPL-1.2
 # Author: Ambroise Leclerc
 # Created: 2026-12-18
 #
@@ -28,7 +28,7 @@ if current:
     ranges.append((start, 0x10FFFF, current))
 
 out = sys.stdout
-out.write('// SPDX-License-Identifier: Apache-2.0 OR CECILL-B\n')
+out.write('// SPDX-License-Identifier: EUPL-1.2\n')
 out.write('// Author: Ambroise Leclerc\n')
 out.write('// Created: 2026-12-18\n')
 out.write('//\n')

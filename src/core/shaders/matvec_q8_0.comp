@@ -1,0 +1,47 @@
+// SPDX-License-Identifier: EUPL-1.2
+// Author: Ambroise Leclerc
+// Created: 2026-12-20
+//
+// LocalMind — shaders
+// Role: y = W x for a matrix of Q8_0 blocks (34 bytes: a half scale and 32 signed bytes, 32 weights), the rows one after the other.
+// Thread: GPU invocations (64 per workgroup, a row each) | Alloc: none
+// LLM: The weights are the floats the blocks decode to (d * q), as in kernels::matvecQuant; the order of the sums is the only difference, so the products are close to the CPU's, not equal (docs/adr/0030)
+
+#version 450
+layout(local_size_x = 64) in;
+layout(constant_id = 0) const uint HALTABLE = 0u;   // of a program that stops at its flag
+layout(std430, set = 0, binding = 0) readonly buffer Weights { uint w[]; };
+layout(std430, set = 0, binding = 1) readonly buffer Input { float x[]; };
+layout(std430, set = 0, binding = 2) writeonly buffer Output { float y[]; };
+layout(push_constant) uniform Parameters {
+    uint rows;
+    uint columns;
+    uint weightOffset;   // in words, of the first row
+    uint inputOffset;    // in floats
+    uint outputOffset;   // in floats
+} p;
+
+// The blocks of a GGUF file do not start on a word (34 bytes for Q8_0): bytes are read through their word.
+uint byteAt(uint i) { return (w[i >> 2u] >> ((i & 3u) * 8u)) & 0xFFu; }
+int signedAt(uint i) { return int(byteAt(i) << 24u) >> 24; }
+float halfAt(uint i) { return unpackHalf2x16(byteAt(i) | (byteAt(i + 1u) << 8u)).x; }
+
+const uint WEIGHTS = 32u, BYTES = 34u;
+
+float block(uint at, uint xi) {
+    const float d = halfAt(at);
+    float sum = 0.0;
+    for (uint i = 0u; i < 32u; ++i) sum += float(signedAt(at + 2u + i)) * x[xi + i];
+    return d * sum;
+}
+
+void main() {
+    if (HALTABLE != 0u && floatBitsToUint(x[0]) != 0u) return;
+    const uint row = gl_GlobalInvocationID.x;
+    if (row >= p.rows) return;
+    const uint blocks = p.columns / WEIGHTS;
+    uint at = p.weightOffset * 4u + row * blocks * BYTES;
+    precise float sum = 0.0;
+    for (uint b = 0u; b < blocks; ++b, at += BYTES) sum += block(at, p.inputOffset + b * WEIGHTS);
+    y[p.outputOffset + row] = sum;
+}

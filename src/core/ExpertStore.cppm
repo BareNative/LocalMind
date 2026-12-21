@@ -1,11 +1,12 @@
-// SPDX-License-Identifier: Apache-2.0 OR CECILL-B
+// SPDX-License-Identifier: EUPL-1.2
 // Author: Ambroise Leclerc
 // Created: 2026-12-19
 //
 // LocalMind — core
 // Role: The RAM tier of the routed experts that do not all fit in memory: an arena of expert-sized slots filled by direct reads from the weight files.
 // Thread: one owner calls request() and drops the batches; any thread may wait() on a batch; the reader threads are internal | Alloc: heap-init (the arena, when the store is opened)
-// LLM: A slot is never reused while a batch holds it or a read writes it; the bytes of an expert are those of the file (docs/adr/0013)
+// LLM: A slot is never reused while a batch holds it or a read writes it; the bytes of an expert are those of the file (docs/adr/0013).
+// On Linux a thread reads 4 KiB every 2 ms while experts are being asked for, so that the drive does not fall asleep (docs/adr/0027)
 
 module;
 #include <algorithm>
@@ -63,6 +64,10 @@ public:
         resident.assign(extents.size(), none);
         prepare();
         for (unsigned r = 0; r < std::max(1U, readers); ++r) threads.emplace_back([this] { readLoop(); });
+#if defined(__linux__)
+        // Only where it was measured; a read through the page cache would not reach the drive.
+        if (!extents.empty() && io::DirectFile(paths[extents[0].shard]).direct) threads.emplace_back([this] { keepAwake(); });
+#endif
     }
     ~Store() {
         {
@@ -70,6 +75,7 @@ public:
             stopping = true;
         }
         work.notify_all();
+        keeping.notify_all();
         for (auto& t : threads) t.join();
     }
     Store(const Store&)            = delete;
@@ -87,6 +93,12 @@ public:
         Traffic                out = totals;
         if (inFlight > 0) out.seconds += elapsed(busySince);
         return out;
+    }
+
+    /// The reads made to keep the drive awake since the store was opened; they are not part of traffic().
+    std::uint64_t wakeReads() const {
+        const std::scoped_lock lock(mutex);
+        return wakes;
     }
 
     /// Experts held in memory until the batch goes; those that were not there are being read.
@@ -117,11 +129,26 @@ public:
         std::vector<std::size_t> held;   // slots
     };
 
+    /// Gives up every expert held, so that the next requests read them again. Only while no batch is held.
+    void clear() {
+        const std::scoped_lock lock(mutex);
+        for (auto& slot : slots) {
+            if (slot.pins != 0 || slot.state == State::reading) continue;
+            if (slot.expert != noExpert) resident[slot.expert] = none;
+            slot.expert = noExpert;
+            slot.state  = State::empty;
+        }
+        used = 0;
+        random.seed(97);
+    }
+
     /// Asks for distinct experts, at most capacity() of them together with those of the batches still held.
     Batch request(std::span<const std::uint32_t> experts, const Heat& heat) {
         Batch batch;
         batch.store = this;
         std::unique_lock lock(mutex);
+        lastRequest = std::chrono::steady_clock::now();
+        keeping.notify_one();
         // Those already there are pinned first, so that they are not given up for the others.
         std::vector<std::size_t> missing;
         batch.held.assign(experts.size(), none);
@@ -226,6 +253,41 @@ private:
         }
     }
 
+    /// A drive left alone for a few milliseconds saves power, and its next read pays for the waking: on the machine of ADR
+    /// 0027, two expert reads take 3 ms after 5 ms of rest instead of 1.3. While experts are asked for, a read of one block every
+    /// 2 ms keeps it from resting. A device too slow to serve one in that time (a disk that spins) is left alone.
+    void keepAwake() {
+        constexpr auto period = std::chrono::milliseconds(2), span = std::chrono::milliseconds(500);
+        constexpr int  trial = 8;
+        std::vector<std::unique_ptr<io::DirectFile>> files(paths.size());
+        const auto   block = io::allocateAligned(io::directAlignment);
+        std::mt19937 choose{131};
+        double       fastest = 1;
+        int          tried   = 0;
+        if (!block) return;
+        std::unique_lock lock(mutex);
+        const auto       asked = [&] { return std::chrono::steady_clock::now() - lastRequest < span; };
+        while (!stopping) {
+            if (!asked()) {
+                keeping.wait(lock, [&] { return stopping || asked(); });
+                continue;
+            }
+            if (inFlight == 0 && !buffered) {   // none is started while an expert is being read
+                const Extent extent = extents[choose() % extents.size()];
+                lock.unlock();
+                auto& file = files[extent.shard];
+                if (!file) file = std::make_unique<io::DirectFile>(paths[extent.shard]);
+                const auto since = std::chrono::steady_clock::now();
+                const bool read  = file->valid() && file->direct && file->read(block.get(), io::directAlignment, first(extent)) > 0;
+                fastest          = std::min(fastest, elapsed(since));
+                lock.lock();
+                if (!read || (++tried == trial && fastest > std::chrono::duration<double>(period).count())) return;
+                ++wakes;
+            }
+            keeping.wait_for(lock, period, [&] { return stopping; });
+        }
+    }
+
     /// One reader, with its own handles of the weight files.
     void readLoop() {
         std::vector<std::unique_ptr<io::DirectFile>> files(paths.size()), cached(paths.size());
@@ -270,7 +332,9 @@ private:
     std::size_t              slotBytes = 0;
 
     mutable std::mutex                    mutex;   // guards what follows
-    std::condition_variable               work, done;
+    std::condition_variable               work, done, keeping;
+    std::chrono::steady_clock::time_point lastRequest;
+    std::uint64_t                         wakes = 0;
     std::vector<Slot>                     slots;
     std::vector<std::size_t>              resident;   // expert -> slot
     std::deque<std::size_t>               queue;      // slots to read

@@ -1,34 +1,27 @@
-// SPDX-License-Identifier: Apache-2.0 OR CECILL-B
+// SPDX-License-Identifier: EUPL-1.2
 // Author: Ambroise Leclerc
 // Created: 2026-12-19
 //
 // LocalMind — shaders
-// Role: relu(scale * tanh(x / scale))^2 rounded to BF16, in place: the activation of the feed-forwards of Mistral 5.
+// Role: relu(scale * tanh(x / scale))^2 rounded to BF16, in place, looked up in a table of the CPU: the activation of the feed-forwards of Mistral 5.
 // Thread: GPU invocations (64 per workgroup) | Alloc: none
-// LLM: The arithmetic of lm::kernels::clampedRelu2; tanh has the precision of the device, the BF16 rounding absorbs it
+// LLM: The values are BF16 (a product followed by round_bf16); their results are those of lm::kernels::clampedRelu2, bit for bit, read from a table (docs/adr/0020)
 
 #version 450
 layout(local_size_x = 64) in;
 layout(constant_id = 0) const uint HALTABLE = 0u;   // of a program that stops at its flag
-layout(std430, set = 0, binding = 1) buffer Work { float s[]; };
+layout(std430, set = 0, binding = 1) buffer Work { uint s[]; };   // floats as their bits: a subnormal result is kept as it is
+layout(std430, set = 0, binding = 3) readonly buffer Activation { uint a[]; };   // lm::kernels::clampedRelu2 of every positive BF16 value
 layout(push_constant) uniform Parameters {
     uint count;
     uint at;
-    float scale;
+    uint activationAt;
 } p;
 
-float roundBf16(float value) {
-    uint bits = floatBitsToUint(value);
-    if ((bits & 0x7F800000u) == 0x7F800000u) return value;
-    bits += 0x7FFFu + ((bits >> 16) & 1u);
-    return uintBitsToFloat(bits & 0xFFFF0000u);
-}
-
 void main() {
-    if (HALTABLE != 0u && floatBitsToUint(s[0]) != 0u) return;
+    if (HALTABLE != 0u && s[0] != 0u) return;
     const uint i = gl_GlobalInvocationID.x;
     if (i >= p.count) return;
-    const float inverse = 1.0 / p.scale;
-    const float clamped = max(0.0, p.scale * tanh(s[p.at + i] * inverse));
-    s[p.at + i]         = roundBf16(clamped * clamped);
+    const uint bits = s[p.at + i];
+    s[p.at + i]     = (bits >> 31) != 0u ? 0u : a[p.activationAt + (bits >> 16)];
 }

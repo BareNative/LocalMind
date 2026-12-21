@@ -1,11 +1,11 @@
-// SPDX-License-Identifier: Apache-2.0 OR CECILL-B
+// SPDX-License-Identifier: EUPL-1.2
 // Author: Ambroise Leclerc
 // Created: 2026-12-18
 //
 // LocalMind — core
-// Role: Hardware inventory and live sampling: procfs/sysfs on Linux, system calls on Windows and macOS, Vulkan for the adapters.
+// Role: Hardware inventory and live sampling: procfs/sysfs on Linux, system calls (and the device tree for PCIe links) on Windows, system calls on macOS, Vulkan for the adapters.
 // Thread: single (live sampling keeps state between calls) | Alloc: heap
-// LLM: Three platform branches; the Windows and macOS ones compile in CI but are not yet measured on real machines (#15)
+// LLM: Three platform branches; the macOS one compiles in CI but is not yet measured on a real machine (#15). A link speed kept is a capability, never the idle speed
 
 module;
 #include <algorithm>
@@ -16,7 +16,9 @@ module;
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <cwchar>
 #include <filesystem>
+#include <iterator>
 #include <map>
 #include <optional>
 #include <set>
@@ -37,8 +39,13 @@ module;
 
 #if defined(_WIN32)
 #include <windows.h>
+#include <initguid.h>   // before the headers below: the GUID and property keys they declare are defined here
+#include <cfgmgr32.h>
+#include <devpkey.h>
+#include <pciprop.h>
 #include <psapi.h>
 #include <winioctl.h>
+#include <winternl.h>
 #elif defined(__APPLE__)
 #include <mach/mach.h>
 #include <sys/mount.h>
@@ -122,6 +129,43 @@ namespace {
         return gts * encoding / 8.0 * width;
     }
 
+#if defined(__linux__) || defined(_WIN32)
+    struct Link {
+        double   speed = 0, maxSpeed = 0;
+        unsigned width = 0, maxWidth = 0;
+    };
+
+    /// The link between a PCI function and the root complex is its narrowest hop. A discrete GPU sits behind the switch of
+    /// its own board, whose internal hops advertise speeds that never limit anything: the hop that matters is the slot. The
+    /// speed kept is the capability (the lowest maximum along the path): an idle GPU trains its link down to 2.5 GT/s to
+    /// save power and back up under load, so the current speed says nothing of a transfer. A hop that reports no current
+    /// speed or width is left out.
+    void addHop(Link& link, const Link& hop) {
+        const auto narrowest = [](auto& kept, auto value) {
+            if (value > 0) kept = kept > 0 ? std::min(kept, value) : value;
+        };
+        if (hop.speed <= 0 || hop.width == 0) return;
+        narrowest(link.speed, hop.speed);
+        narrowest(link.width, hop.width);
+        narrowest(link.maxSpeed, hop.maxSpeed);
+        narrowest(link.maxWidth, hop.maxWidth);
+    }
+
+    Link completed(Link link) {
+        if (link.maxSpeed == 0) link.maxSpeed = link.speed;
+        if (link.maxWidth == 0) link.maxWidth = link.width;
+        return link;
+    }
+
+    void setLink(Gpu& gpu, const Link& link) {
+        gpu.linkSpeedGTs        = link.speed;
+        gpu.linkWidth           = link.width;
+        gpu.linkMaxSpeedGTs     = link.maxSpeed;
+        gpu.linkMaxWidth        = link.maxWidth;
+        gpu.linkTheoreticalGBps = theoreticalGBps(link.maxSpeed, link.width);
+    }
+#endif
+
 #if defined(__linux__)
     std::optional<double> linkSpeed(const fs::path& attribute) {
         const auto line = util::readLine(attribute);   // "16.0 GT/s PCIe"
@@ -132,15 +176,7 @@ namespace {
         return value;
     }
 
-    struct Link {
-        double   speed = 0, maxSpeed = 0;
-        unsigned width = 0, maxWidth = 0;
-    };
-
-    /// The link between a PCI function and the root complex, as its narrowest hop. A discrete GPU sits behind the
-    /// switch of its own board, whose internal hops advertise speeds that never limit anything: the hop that matters
-    /// is the slot. The speed kept is the capability (the lowest maximum along the path): an idle GPU trains its
-    /// link down to 2.5 GT/s to save power and back up under load, so the current speed says nothing of a transfer.
+    /// The narrowest hop (addHop) between the PCI function of that sysfs folder and the root complex.
     Link slowestLink(const fs::path& deviceDirectory) {
         Link            link;
         std::error_code ec;
@@ -151,18 +187,10 @@ namespace {
             const auto maxSpeed = linkSpeed(current / "max_link_speed");
             const auto width    = util::readNumber(current / "current_link_width");
             const auto maxWidth = util::readNumber(current / "max_link_width");
-            if (speed && width && *width > 0) {
-                const auto w = static_cast<unsigned>(*width);
-                link.speed    = link.speed == 0 ? *speed : std::min(link.speed, *speed);
-                link.width    = link.width == 0 ? w : std::min(link.width, w);
-                if (maxSpeed) link.maxSpeed = link.maxSpeed == 0 ? *maxSpeed : std::min(link.maxSpeed, *maxSpeed);
-                if (maxWidth && *maxWidth > 0) link.maxWidth = link.maxWidth == 0 ? static_cast<unsigned>(*maxWidth) : std::min(link.maxWidth, static_cast<unsigned>(*maxWidth));
-            }
+            addHop(link, {speed.value_or(0), maxSpeed.value_or(0), static_cast<unsigned>(width.value_or(0)), static_cast<unsigned>(maxWidth.value_or(0))});
             current = current.parent_path();
         }
-        if (link.maxSpeed == 0) link.maxSpeed = link.speed;
-        if (link.maxWidth == 0) link.maxWidth = link.width;
-        return link;
+        return completed(link);
     }
 
     std::optional<fs::path> hwmonOf(const fs::path& deviceDirectory) {
@@ -261,12 +289,7 @@ namespace {
             gpu.vramUsedBytes    = util::readNumber(device / "mem_info_vram_used").value_or(0);
             gpu.sharedTotalBytes = util::readNumber(device / "mem_info_gtt_total").value_or(0);
             gpu.sharedUsedBytes  = util::readNumber(device / "mem_info_gtt_used").value_or(0);
-            const auto link      = slowestLink(device);
-            gpu.linkSpeedGTs     = link.speed;
-            gpu.linkWidth        = link.width;
-            gpu.linkMaxSpeedGTs  = link.maxSpeed;
-            gpu.linkMaxWidth     = link.maxWidth;
-            gpu.linkTheoreticalGBps = theoreticalGBps(link.maxSpeed, link.width);
+            setLink(gpu, slowestLink(device));
             gpu.name             = gpu.vendor + " GPU " + gpu.pciAddress;
             gpus.push_back(std::move(gpu));
         }
@@ -383,6 +406,119 @@ namespace {
     }
 
 #if defined(_WIN32)
+    /// A 32-bit property of a device of the tree; nothing when the device does not have it.
+    std::optional<std::uint32_t> deviceNumberProperty(DEVINST node, const DEVPROPKEY& key) {
+        DEVPROPTYPE   type  = 0;
+        std::uint32_t value = 0;
+        ULONG         size  = sizeof value;
+        if (CM_Get_DevNode_PropertyW(node, &key, &type, reinterpret_cast<PBYTE>(&value), &size, 0) != CR_SUCCESS || type != DEVPROP_TYPE_UINT32) return std::nullopt;
+        return value;
+    }
+
+    bool isPci(DEVINST node) {
+        wchar_t id[MAX_DEVICE_ID_LEN + 1]{};
+        return CM_Get_Device_IDW(node, id, MAX_DEVICE_ID_LEN, 0) == CR_SUCCESS && std::wcsncmp(id, L"PCI\\", 4) == 0;
+    }
+
+    /// The speed of a PCIe generation, which is also the code the link registers give it; 0 for any other number.
+    double pcieSpeed(std::uint32_t generation) {
+        constexpr double gts[] = {0, 2.5, 5, 8, 16, 32, 64};
+        return generation < std::size(gts) ? gts[generation] : 0.0;
+    }
+
+    /// The narrowest hop (addHop) from a device up to the root complex: its first PCI ancestor (or itself) and the bridges above.
+    Link windowsLink(DEVINST node) {
+        const auto speed = [](std::optional<std::uint32_t> code) { return pcieSpeed(code.value_or(0)); };
+        Link link;
+        bool inPci = false;
+        for (;;) {
+            if (isPci(node)) {
+                inPci = true;
+                addHop(link, {speed(deviceNumberProperty(node, DEVPKEY_PciDevice_CurrentLinkSpeed)), speed(deviceNumberProperty(node, DEVPKEY_PciDevice_MaxLinkSpeed)),
+                              deviceNumberProperty(node, DEVPKEY_PciDevice_CurrentLinkWidth).value_or(0), deviceNumberProperty(node, DEVPKEY_PciDevice_MaxLinkWidth).value_or(0)});
+            }
+            else if (inPci)
+                break;
+            DEVINST parent = 0;
+            if (CM_Get_Parent(&parent, node, 0) != CR_SUCCESS) break;
+            node = parent;
+        }
+        return completed(link);
+    }
+
+    /// Domain, bus, device and function of an address written domain:bus:device.function, by Vulkan or by nvidia-smi.
+    std::optional<std::array<unsigned, 4>> pciAddressParts(const std::string& address) {
+        std::array<unsigned, 4> parts{};
+        if (std::sscanf(address.c_str(), "%x:%x:%x.%x", &parts[0], &parts[1], &parts[2], &parts[3]) != 4) return std::nullopt;
+        return parts;
+    }
+
+    /// Windows gives no link properties for a root port: what the device declares says nothing of a slot slower than the
+    /// card. For an NVIDIA adapter its tool knows: the best link of this card in this machine.
+    void limitToNvidiaSlot(Link& link, const std::string& address) {
+        const auto wanted = pciAddressParts(address);
+        const auto result = util::run("nvidia-smi --query-gpu=pci.bus_id,pcie.link.gen.max,pcie.link.width.max --format=csv,noheader,nounits 2>NUL");
+        if (!wanted || result.exitCode != 0) return;
+        std::istringstream lines(result.output);
+        std::string        line;
+        while (std::getline(lines, line)) {
+            const auto fields = util::split(line, ',');
+            if (fields.size() < 3 || pciAddressParts(util::trim(fields[0])) != wanted) continue;
+            const double speed = pcieSpeed(static_cast<std::uint32_t>(std::strtoul(fields[1].c_str(), nullptr, 10)));
+            const auto   width = static_cast<unsigned>(std::strtoul(fields[2].c_str(), nullptr, 10));
+            if (speed > 0) link.maxSpeed = std::min(link.maxSpeed, speed);
+            if (width > 0) {   // the throughput is worked out from the width in use: never more lanes than the slot has
+                link.maxWidth = std::min(link.maxWidth, width);
+                link.width    = std::min(link.width, width);
+            }
+        }
+    }
+
+    /// The PCI function at an address written as Vulkan gives it.
+    std::optional<DEVINST> pciDevice(const std::string& address) {
+        const auto parts = pciAddressParts(address);
+        if (!parts) return std::nullopt;
+        const auto [domain, bus, device, function] = *parts;
+        ULONG length = 0;
+        if (CM_Get_Device_ID_List_SizeW(&length, L"PCI", CM_GETIDLIST_FILTER_ENUMERATOR | CM_GETIDLIST_FILTER_PRESENT) != CR_SUCCESS || length == 0) return std::nullopt;
+        std::vector<wchar_t> ids(length);
+        if (CM_Get_Device_ID_ListW(L"PCI", ids.data(), length, CM_GETIDLIST_FILTER_ENUMERATOR | CM_GETIDLIST_FILTER_PRESENT) != CR_SUCCESS) return std::nullopt;
+        for (wchar_t* id = ids.data(); *id != L'\0'; id += std::wcslen(id) + 1) {
+            DEVINST node = 0;
+            if (CM_Locate_DevNodeW(&node, id, CM_LOCATE_DEVNODE_NORMAL) != CR_SUCCESS) continue;
+            // The bus number of Windows carries the segment (the domain) above the bus; the address is device and function.
+            if (deviceNumberProperty(node, DEVPKEY_Device_BusNumber) == (domain << 8 | bus) && deviceNumberProperty(node, DEVPKEY_Device_Address) == (device << 16 | function))
+                return node;
+        }
+        return std::nullopt;
+    }
+
+    /// The disk of the tree that is PhysicalDrive<number>.
+    std::optional<DEVINST> diskDevice(DWORD number) {
+        GUID  disks  = GUID_DEVINTERFACE_DISK;
+        ULONG length = 0;
+        if (CM_Get_Device_Interface_List_SizeW(&length, &disks, nullptr, CM_GET_DEVICE_INTERFACE_LIST_PRESENT) != CR_SUCCESS || length == 0) return std::nullopt;
+        std::vector<wchar_t> paths(length);
+        if (CM_Get_Device_Interface_ListW(&disks, nullptr, paths.data(), length, CM_GET_DEVICE_INTERFACE_LIST_PRESENT) != CR_SUCCESS) return std::nullopt;
+        for (wchar_t* path = paths.data(); *path != L'\0'; path += std::wcslen(path) + 1) {
+            const HANDLE handle = CreateFileW(path, 0, FILE_SHARE_READ | FILE_SHARE_WRITE, nullptr, OPEN_EXISTING, 0, nullptr);
+            if (handle == INVALID_HANDLE_VALUE) continue;
+            STORAGE_DEVICE_NUMBER found{};
+            DWORD                 returned = 0;
+            const bool            is = DeviceIoControl(handle, IOCTL_STORAGE_GET_DEVICE_NUMBER, nullptr, 0, &found, sizeof found, &returned, nullptr) && found.DeviceNumber == number;
+            CloseHandle(handle);
+            if (!is) continue;
+            DEVPROPTYPE type = 0;
+            wchar_t     id[MAX_DEVICE_ID_LEN + 1]{};
+            ULONG       size = sizeof id;
+            DEVINST     node = 0;
+            if (CM_Get_Device_Interface_PropertyW(path, &DEVPKEY_Device_InstanceId, &type, reinterpret_cast<PBYTE>(id), &size, 0) == CR_SUCCESS &&
+                CM_Locate_DevNodeW(&node, id, CM_LOCATE_DEVNODE_NORMAL) == CR_SUCCESS)
+                return node;
+        }
+        return std::nullopt;
+    }
+
     /// Every fixed volume with a drive letter, with the bus, the model and the seek penalty of the disk under it.
     std::vector<Disk> probeWindowsDisks() {
         std::vector<Disk> disks;
@@ -406,8 +542,8 @@ namespace {
             if (handle != INVALID_HANDLE_VALUE) {
                 DWORD                 returned = 0;
                 STORAGE_DEVICE_NUMBER number{};
-                if (DeviceIoControl(handle, IOCTL_STORAGE_GET_DEVICE_NUMBER, nullptr, 0, &number, sizeof number, &returned, nullptr))
-                    disk.device = "PhysicalDrive" + std::to_string(number.DeviceNumber);
+                const bool numbered = DeviceIoControl(handle, IOCTL_STORAGE_GET_DEVICE_NUMBER, nullptr, 0, &number, sizeof number, &returned, nullptr) != FALSE;
+                if (numbered) disk.device = "PhysicalDrive" + std::to_string(number.DeviceNumber);
                 STORAGE_PROPERTY_QUERY query{};
                 query.PropertyId = StorageDeviceProperty;
                 query.QueryType  = PropertyStandardQuery;
@@ -434,6 +570,12 @@ namespace {
                 if (DeviceIoControl(handle, IOCTL_STORAGE_QUERY_PROPERTY, &query, sizeof query, &seek, sizeof seek, &returned, nullptr) && returned >= sizeof seek)
                     disk.rotational = seek.IncursSeekPenalty != FALSE;
                 CloseHandle(handle);
+                if (numbered && disk.transport == "nvme")
+                    if (const auto node = diskDevice(number.DeviceNumber)) {
+                        const Link link   = windowsLink(*node);
+                        disk.linkSpeedGTs = link.maxSpeed;
+                        disk.linkWidth    = link.width;
+                    }
             }
             disks.push_back(std::move(disk));
         }
@@ -591,6 +733,14 @@ Inventory probe() {
     if (cpu.name.empty()) cpu.name = cpu.architecture + " processor";
 
     mergeVulkan(inventory.gpus);
+#if defined(_WIN32)
+    for (auto& gpu : inventory.gpus)   // the adapters come from Vulkan here: their link is found by their PCI address
+        if (const auto node = pciDevice(gpu.pciAddress)) {
+            Link link = windowsLink(*node);
+            if (gpu.vendorId == 0x10de) limitToNvidiaSlot(link, gpu.pciAddress);
+            setLink(gpu, link);
+        }
+#endif
     for (auto& gpu : inventory.gpus) {
         // An integrated adapter computes out of the system memory: what it can use is the shared pool.
         if (gpu.kind == GpuKind::integrated && gpu.sharedTotalBytes > gpu.vramTotalBytes * 2) inventory.memory.unified = true;
@@ -615,6 +765,15 @@ struct Sampler::State {
     std::map<std::string, DiskTimes> diskTimes;
     std::vector<std::optional<fs::path>> gpuHwmon;
     std::optional<fs::path>              cpuTemperature;
+#elif defined(_WIN32)
+    struct CpuTimes {
+        std::uint64_t idle = 0, total = 0;
+    };
+    std::vector<CpuTimes> cpuTimes;   // [0] is the whole machine, then one per logical processor
+    struct DiskTimes {
+        std::uint64_t read = 0, written = 0, idle = 0, query = 0;   // bytes, and times in the unit of QueryTime
+    };
+    std::map<std::string, DiskTimes> diskTimes;
 #endif
     double        nvidiaLastQuery = 0;
     std::vector<GpuSample> nvidiaCache;
@@ -680,7 +839,7 @@ namespace {
 Sample Sampler::sample() {
     Sample       out;
     const double now     = util::seconds();
-    [[maybe_unused]] const double elapsed = state->lastTime > 0 ? now - state->lastTime : 0;   // only the Linux disk counters use it
+    [[maybe_unused]] const double elapsed = state->lastTime > 0 ? now - state->lastTime : 0;   // the disk counters use it
     out.timestamp        = now;
 
 #if defined(__linux__)
@@ -751,24 +910,54 @@ Sample Sampler::sample() {
     if (GlobalMemoryStatusEx(&status)) {
         out.memoryAvailableBytes = status.ullAvailPhys;
         out.memoryUsedBytes      = status.ullTotalPhys - status.ullAvailPhys;
-        out.cpuPercent           = 0;
     }
-    static ULARGE_INTEGER lastIdle{}, lastKernel{}, lastUser{};
-    FILETIME              idleTime, kernelTime, userTime;
-    if (GetSystemTimes(&idleTime, &kernelTime, &userTime)) {
-        const auto toInt = [](FILETIME f) {
-            ULARGE_INTEGER u;
-            u.LowPart  = f.dwLowDateTime;
-            u.HighPart = f.dwHighDateTime;
-            return u;
+    PERFORMANCE_INFORMATION performance{};
+    if (GetPerformanceInfo(&performance, sizeof performance)) out.memoryCachedBytes = std::uint64_t{performance.SystemCache} * performance.PageSize;
+    {   // CPU load: the whole machine, then each processor of the group this thread runs in (up to 64)
+        const auto load = [&](std::size_t index, std::uint64_t idle, std::uint64_t total) {   // kernel time includes idle time
+            if (state->cpuTimes.size() <= index) state->cpuTimes.resize(index + 1);
+            auto&        previous = state->cpuTimes[index];
+            const double dTotal   = static_cast<double>(total - previous.total);
+            const double percent  = previous.total > 0 && dTotal > 0 ? std::clamp(100.0 * (dTotal - static_cast<double>(idle - previous.idle)) / dTotal, 0.0, 100.0) : 0.0;
+            previous              = {idle, total};
+            return percent;
         };
-        const auto idle = toInt(idleTime), kernel = toInt(kernelTime), user = toInt(userTime);
-        const auto total = (kernel.QuadPart - lastKernel.QuadPart) + (user.QuadPart - lastUser.QuadPart);
-        if (lastKernel.QuadPart != 0 && total > 0) out.cpuPercent = 100.0 * static_cast<double>(total - (idle.QuadPart - lastIdle.QuadPart)) / static_cast<double>(total);
-        lastIdle = idle, lastKernel = kernel, lastUser = user;
+        const auto toInt = [](FILETIME f) { return (std::uint64_t{f.dwHighDateTime} << 32) | f.dwLowDateTime; };
+        FILETIME   idleTime, kernelTime, userTime;
+        if (GetSystemTimes(&idleTime, &kernelTime, &userTime)) out.cpuPercent = load(0, toInt(idleTime), toInt(kernelTime) + toInt(userTime));
+        std::array<SYSTEM_PROCESSOR_PERFORMANCE_INFORMATION, 64> processors{};
+        ULONG                                                    length = 0;
+        if (NtQuerySystemInformation(SystemProcessorPerformanceInformation, processors.data(), sizeof processors, &length) >= 0)
+            for (std::size_t i = 0; i < length / sizeof processors[0]; ++i)
+                out.corePercent.push_back(load(i + 1, static_cast<std::uint64_t>(processors[i].IdleTime.QuadPart),
+                                               static_cast<std::uint64_t>(processors[i].KernelTime.QuadPart + processors[i].UserTime.QuadPart)));
     }
     PROCESS_MEMORY_COUNTERS counters{};
     if (GetProcessMemoryInfo(GetCurrentProcess(), &counters, sizeof counters)) out.processResidentBytes = counters.WorkingSetSize;
+    std::set<std::string> drives;   // several volumes may share a drive
+    for (const auto& disk : state->inventory.disks)
+        if (disk.device.starts_with("PhysicalDrive")) drives.insert(disk.device);
+    for (const auto& name : drives) {   // no access right is asked for: the counters need none
+        const HANDLE drive = CreateFileA(("\\\\.\\" + name).c_str(), 0, FILE_SHARE_READ | FILE_SHARE_WRITE, nullptr, OPEN_EXISTING, 0, nullptr);
+        if (drive == INVALID_HANDLE_VALUE) continue;
+        DISK_PERFORMANCE disk{};
+        DWORD            returned = 0;
+        if (DeviceIoControl(drive, IOCTL_DISK_PERFORMANCE, nullptr, 0, &disk, sizeof disk, &returned, nullptr)) {
+            const State::DiskTimes now_{static_cast<std::uint64_t>(disk.BytesRead.QuadPart), static_cast<std::uint64_t>(disk.BytesWritten.QuadPart),
+                                        static_cast<std::uint64_t>(disk.IdleTime.QuadPart), static_cast<std::uint64_t>(disk.QueryTime.QuadPart)};
+            auto&      previous = state->diskTimes[name];
+            DiskSample s;
+            s.device = name;
+            if (elapsed > 0 && now_.query > previous.query && previous.query > 0) {
+                s.readBytesPerSecond  = static_cast<double>(now_.read - previous.read) / elapsed;
+                s.writeBytesPerSecond = static_cast<double>(now_.written - previous.written) / elapsed;
+                s.busyPercent         = std::clamp(100.0 * (1.0 - static_cast<double>(now_.idle - previous.idle) / static_cast<double>(now_.query - previous.query)), 0.0, 100.0);
+            }
+            previous = now_;
+            out.disks.push_back(s);
+        }
+        CloseHandle(drive);
+    }
 #elif defined(__APPLE__)
     vm_statistics64_data_t vm{};
     mach_msg_type_number_t count = HOST_VM_INFO64_COUNT;
@@ -929,6 +1118,10 @@ Json toJson(const DiskBench& bench) {
         .set("parallelGBps", bench.parallelGBps)
         .set("randomBlockLatencyMs", bench.randomBlockLatencyMs)
         .set("error", bench.error);
+}
+
+Json toJson(const ExpertBench& bench) {
+    return Json::object().set("GBps", bench.GBps).set("threads", bench.threads);
 }
 
 Json toJson(const GpuBench& bench) {

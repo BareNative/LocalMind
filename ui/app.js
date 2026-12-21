@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: Apache-2.0 OR CECILL-B
+// SPDX-License-Identifier: EUPL-1.2
 // Author: Ambroise Leclerc
 // Created: 2026-12-18
 //
@@ -10,7 +10,10 @@
 
 import { $, fr, fr0, css, h, visible } from "/dom.js";
 import { approval, connect, decide, loadTools, mountPanels, offeredTools, offersBuiltins, publish } from "/panels.js";
+import { attachedImages, clearImages, mountAttachments, offerImages, preparingImages } from "/attachments.js";
 import { createMachineView, loadIcons } from "/machine.js";
+import { createSettingsPanel } from "/settings.js";
+import { createBenchmarkPanel } from "/benchmark.js";
 
 const GiB = 2 ** 30;
 const gio = bytes => `${fr.format(bytes / GiB)} Gio`;
@@ -73,6 +76,7 @@ function onTelemetry(document_) {
         progress.children[0].style.width = `${100 * document_.bench.fraction}%`;
         progress.children[1].textContent = benchStages[document_.bench.stage] ?? document_.bench.stage;
     } else progress.hidden = true;
+    benchmarkPanel.progress(document_.benchmark ?? null);
     renderDownloads(document_.downloads ?? []);
     renderEngine(document_.engine ?? {});
 }
@@ -97,10 +101,20 @@ $("bench").addEventListener("click", async () => {
     $("bench").disabled = false;
 });
 
+const settingsPanel = createSettingsPanel($("settings-panel"), call, {
+    models: () => localNames,
+    loaded: () => loadedName,
+    reload: async name => { try { await call("load", { repository: name }); forget(); } catch (error) { alert(`Chargement impossible : ${error.message}`); } },
+});
+
+const benchmarkPanel = createBenchmarkPanel($("benchmark-panel"), call, { models: () => localNames, loaded: () => loadedName, changed: () => settingsPanel.update() });
+
 // --- Models --------------------------------------------------------------------------------------------------------
 
+// The names of repositories and of quantisations do not depend on the case (":q4_k_m" and ":Q4_K_M" are one model).
+const sameModel = (a, b) => String(a).toLowerCase() === String(b).toLowerCase();
 const verdicts = { fluent: "fluide", usable: "utilisable", slow: "lent", impractical: "impraticable" };
-let selected = null, downloads = [], settings = { contextTokens: 32768, drafter: true, vision: false };
+let selected = null, downloads = [], localNames = [], settings = { contextTokens: 32768, contextTouched: false, drafter: true, vision: false };
 
 function modelItem(id, meta, verdict) {
     return h("li", { class: `item${id === selected ? " selected" : ""}`, onclick: () => select(id), "data-id": id },
@@ -110,6 +124,9 @@ function modelItem(id, meta, verdict) {
 async function refreshLocal() {
     try {
         const models = await call("local", settings);
+        localNames = models.filter(m => m.info.complete && m.info.architecture.engineSupported).map(m => m.info.repository);
+        settingsPanel.update();
+        benchmarkPanel.update();
         $("local-list").replaceChildren(...(models.length ? models.map(m => modelItem(m.info.repository,
             [h("span", {}, m.info.architecture.family), h("span", {}, m.info.complete ? gio(m.info.weights.totalBytes) : "copie incomplète"),
              m.info.complete ? h("span", {}, `≈ ${fr.format(m.plan.tokensPerSecond)} tokens/s`) : null], m.info.complete ? m.plan.verdict : null)) : [h("li", { class: "dim" }, "Aucun modèle Mistral sur cette machine.")]));
@@ -171,7 +188,7 @@ async function select(id) {
            ["Vision", w.visionBytes, classColors.vision], ["Autres", w.trunkBytes, classColors.trunk]];
     const total = parts.reduce((sum, p) => sum + p[1], 0) || 1;
     const contextSteps = [8192, 16384, 32768, 65536, 131072, 262144, 524288, 1048576].filter(n => n <= Math.max(8192, a.contextLength || 32768));
-    const download = downloads.find(d => d.repository === id);
+    const download = downloads.find(d => sameModel(d.repository, id));
 
     detail.replaceChildren(
         h("h2", {}, id),
@@ -194,7 +211,7 @@ async function select(id) {
         h("div", { class: "controls" },
             h("label", {}, "Contexte",
                 h("input", { type: "range", min: 0, max: contextSteps.length - 1, value: Math.max(0, contextSteps.indexOf(settings.contextTokens)),
-                             onchange: event => { settings.contextTokens = contextSteps[event.target.value]; select(id); refreshLocal(); } }),
+                             onchange: event => { settings.contextTokens = contextSteps[event.target.value]; settings.contextTouched = true; select(id); refreshLocal(); } }),
                 h("b", {}, `${fr0.format(settings.contextTokens)} tokens`)),
             a.drafter ? h("label", {}, h("input", { type: "checkbox", checked: settings.drafter, onchange: event => { settings.drafter = event.target.checked; select(id); } }), "Prédiction multi-tokens (MTP)") : null,
             a.multimodal ? h("label", {}, h("input", { type: "checkbox", checked: settings.vision, onchange: event => { settings.vision = event.target.checked; select(id); } }), "Encodeur vision chargé") : null),
@@ -223,6 +240,13 @@ function downloadControls(id, result, download) {
                     h("span", {}, `${gio(download.bytesDone)} / ${gio(download.bytesTotal)} · ${rate(download.bytesPerSecond)} · ${download.currentFile}`)),
                 h("button", { onclick: () => call("cancel", { repository: id }) }, "Interrompre")];
     }
+    // A repository of GGUF files holds several quantisations of one model: the one to run is part of its name ("dépôt:Q4_K_M").
+    const quantisations = result.info.quantisations ?? [];
+    if (quantisations.length && !id.includes(":"))
+        return [h("span", { class: "dim" }, "Choisissez une quantification :"),
+                ...quantisations.map(q => h("button", { onclick: () => select(`${id}:${q.name}`) }, `${q.name} · ${gio(q.bytes)}`))];
+    if (quantisations.length && !result.info.architecture.engineSupported)
+        return [h("span", { class: "error" }, result.info.architecture.supportNote)];
     const label = result.local || download?.state === "cancelled" || download?.state === "failed" ? "Reprendre le téléchargement" : `Télécharger (${gio(result.info.downloadBytes)})`;
     return [h("button", { class: "primary", onclick: async event => {
                 event.target.disabled = true;
@@ -237,7 +261,7 @@ let lastDownloadStates = "";
 function renderDownloads(list) {
     downloads = list;
     const row = $("download-row");
-    const current = list.find(d => d.repository === selected);
+    const current = list.find(d => sameModel(d.repository, selected));
     if (row && current && (current.state === "running" || current.state === "queued")) row.replaceChildren(...downloadControls(selected, { info: { downloadBytes: current.bytesTotal } }, current));
     const states = list.map(d => `${d.repository}:${d.state}`).join(",");
     if (states !== lastDownloadStates) {   // a download started, ended or failed: the lists and the detail changed
@@ -249,7 +273,7 @@ function renderDownloads(list) {
 
 // --- Conversation --------------------------------------------------------------------------------------------------
 
-let engineState = {}, conversation = [], currentAnswer = null, currentRequest = null;
+let engineState = {}, conversation = [], currentAnswer = null, currentRequest = null, loadedName = null;
 
 function renderEngine(state) {
     engineState = state;
@@ -260,8 +284,10 @@ function renderEngine(state) {
         $("load-progress").children[1].textContent = "Chargement du modèle…";
     }
     $("engine-model").textContent = state.repository ? state.repository : "aucun modèle chargé";
+    if ((state.repository ?? null) !== loadedName) { loadedName = state.repository ?? null; settingsPanel.update(); benchmarkPanel.update(); }
     $("unload").hidden = !state.repository;
-    $("send").disabled = !state.repository || state.generating || awaiting();
+    offerImages(!!state.description?.images && !!state.repository);
+    $("send").disabled = !state.repository || state.generating || awaiting() || preparingImages();
     $("stop").hidden = !state.generating;
     const stats = state.stats;
     if (!stats) return;
@@ -324,11 +350,16 @@ function renderConversation() {
     box.replaceChildren(...conversation.map(m => h("div", { class: `message ${m.role}` },
         h("div", { class: "who" }, m.role === "user" ? "Vous" : "Modèle"),
         m.reasoning ? h("details", { class: "reasoning", open: m.streaming && !m.content }, h("summary", {}, "Raisonnement"), h("div", {}, m.reasoning)) : null,
+        m.shown ?? null,   // built once, so that the images are not decoded again at every token
         h("div", { class: "text" }, m.content || (m.streaming && !m.reasoning ? "…" : "")),
         ...(m.toolCalls ?? []).map(callView),
         m.note ? h("div", { class: "dim note" }, m.note) : null)));
     box.scrollTop = box.scrollHeight;
-    $("send").disabled = !engineState.repository || engineState.generating || !!currentAnswer || awaiting();
+    updateSend();
+}
+
+function updateSend() {
+    $("send").disabled = !engineState.repository || engineState.generating || !!currentAnswer || awaiting() || preparingImages();
 }
 
 /** The calls the approval events name are the ones the user decides on; a result may come from any window. */
@@ -361,6 +392,7 @@ function resume() {
 function forget() {
     const waiting = conversation.flatMap(m => m.toolCalls ?? []).filter(c => c.waiting && c.result == null);
     conversation = [];
+    clearImages();
     for (const call of waiting) decide(call.id, false);
     renderConversation();
 }
@@ -384,16 +416,24 @@ function onGeneration(event) {
 function chatMessages(history) {
     return history.flatMap(m => {
         const answered = (m.toolCalls ?? []).filter(c => c.result != null);
-        const message = { role: m.role, content: m.content, toolCalls: answered.length ? answered.map(({ id, name, arguments: args }) => ({ id, name, arguments: args })) : undefined };
+        // A message that shows images is the parts of the HTTP API: the images, then the question.
+        const content = m.images ? [...m.images.map(url => ({ type: "image_url", image_url: { url } })), ...(m.content ? [{ type: "text", text: m.content }] : [])] : m.content;
+        const message = { role: m.role, content, toolCalls: answered.length ? answered.map(({ id, name, arguments: args }) => ({ id, name, arguments: args })) : undefined };
         return [message, ...answered.map(c => ({ role: "tool", content: c.result, toolCallId: c.id }))];
-    }).filter(m => m.content || m.toolCalls);
+    }).filter(m => m.content?.length || m.toolCalls);
 }
 
 function send() {
-    const text = $("prompt").value.trim();
-    if (!text || !engineState.repository || currentAnswer || awaiting()) return;
+    const text = $("prompt").value.trim(), images = attachedImages();
+    if ((!text && !images.length) || !engineState.repository || currentAnswer || awaiting() || preparingImages()) return;
     $("prompt").value = "";
-    conversation.push({ role: "user", content: text });
+    clearImages();
+    const message = { role: "user", content: text };
+    if (images.length) {
+        message.images = images;
+        message.shown = h("div", { class: "shown" }, images.map((url, i) => h("img", { src: url, alt: `Image jointe ${i + 1}` })));
+    }
+    conversation.push(message);
     generate();
 }
 
@@ -404,9 +444,12 @@ async function generate() {
     renderConversation();
     currentRequest = `${pageKey}-chat-${++sequence}`;
     try {
+        const messages = chatMessages(history);
+        // The bridge drops the connection beyond 64 MiB: say why instead.
+        if (JSON.stringify(messages).length > 60 * 1024 * 1024) throw new Error("trop d'images dans la conversation, effacez-la pour continuer");
         const stats = await call("chat", {
             requestId: currentRequest,
-            messages: chatMessages(history),
+            messages,
             tools: offeredTools(),
             builtinTools: offersBuiltins(),
             maxTokens: Number($("max-tokens").value) || 512, temperature: Number($("temperature").value), reasoningEffort: $("effort").value,
@@ -429,7 +472,8 @@ $("temperature").addEventListener("input", event => { $("temperature-value").tex
 async function loadModel(id) {
     try {
         document.getElementById("chat").scrollIntoView();
-        await call("load", { repository: id, contextTokens: settings.contextTokens, drafter: settings.drafter ? undefined : false });   // unchecked forbids the drafter, checked leaves it to the plan
+        // The context is sent only once chosen above: otherwise the settings panel and what was measured decide.
+        await call("load", { repository: id, contextTokens: settings.contextTouched ? settings.contextTokens : undefined, drafter: settings.drafter ? undefined : false });   // unchecked forbids the drafter, checked leaves it to the plan
         forget();
     } catch (error) { alert(`Chargement impossible : ${error.message}`); }
 }
@@ -441,6 +485,7 @@ webFront.onConnectionChange?.(() => {
     if (webFront.connection !== "connected") { $("link").textContent = "déconnecté"; $("link").className = "pill bad"; }
 });
 connect(call);
+mountAttachments(document.querySelector("#chat .talk"), updateSend);
 mountPanels($("panel-grid"));
 loadTools();
 

@@ -8,7 +8,7 @@ Moteur d'inférence Mistral 5 en local, en C++23 · GPU par Vulkan · API compat
 
 [![CI](https://github.com/BareNative/LocalMind/actions/workflows/ci.yml/badge.svg)](https://github.com/BareNative/LocalMind/actions/workflows/ci.yml)
 [![Release](https://img.shields.io/github/v/release/BareNative/LocalMind)](https://github.com/BareNative/LocalMind/releases)
-[![Licence](https://img.shields.io/badge/licence-Apache--2.0%20OR%20CeCILL--B-blue)](../LICENSE)
+[![Licence](https://img.shields.io/badge/licence-EUPL--1.2%20OR%20commercial-blue)](../LICENSE)
 
 [English](../README.md) · **Français** · [Deutsch](README.de.md) · [Español](README.es.md)
 
@@ -58,19 +58,19 @@ la répartition sur trois niveaux de stockage praticable. Il exécute aussi les 
 
 | Partie | État |
 | --- | --- |
-| Inventaire matériel, télémétrie, sondes de débit (RAM, PCIe, SSD) | fonctionne sous Linux ; Windows et macOS sont compilés et testés par la CI, mais pas essayés sur du vrai matériel |
+| Inventaire matériel, télémétrie, sondes de débit (RAM, PCIe, SSD) | fonctionne sous Linux et Windows (sans la température du processeur sous Windows) ; sous macOS, les sondes ont été exécutées sur un Apple M2 |
 | Hugging Face : recherche, lecture d'un dépôt sans le télécharger, téléchargements reprenables | fonctionne |
 | Planificateur de placement VRAM / RAM / SSD | fonctionne ; vitesses estimées à partir des débits |
 | Tokenizers Tekken (v3 à v15) et SentencePiece (v3), avec leurs formats de conversation | fonctionne ; comparé jeton à jeton à `mistral-common` |
 | Moteur Mistral 5 Nano sur CPU (référence) | fonctionne : texte, raisonnement, émulation FP8 de l'entraînement |
 | API HTTP compatible OpenAI (flux, raisonnement séparé, appel de fonctions) | fonctionne en local ; testée avec le client Python d'OpenAI |
-| Moteur GPU Vulkan : tronc et tête en VRAM, cache d'experts rempli à la demande, experts absents calculés par le CPU | fonctionne sur Radeon (RADV) et sur un Apple M2 de 16 Go (MoltenVK), sans cache d'experts sur ce dernier ; pas encore essayé sur NVIDIA ni Intel |
-| Prédiction multi-tokens (MTP) : brouillon de trois tokens jugé par le tronc | fonctionne ; accélère sur CPU, ralentit sur GPU, où elle n'est donc pas chargée ([ADR 0010](adr/0010-charger-le-drafter-la-ou-il-accelere.md)) |
-| Niveau SSD : les experts qui ne tiennent pas en RAM sont lus par E/S directes dans une arène en RAM ([ADR 0013](adr/0013-lectures-directes-des-experts.md)) | fonctionne sous Linux ; compilé et testé sous Windows et macOS par la CI |
+| Moteur GPU Vulkan : tronc et tête en VRAM, cache d'experts rempli à la demande, experts absents calculés par le CPU | fonctionne sur Radeon (RADV), sur une GeForce RTX 4060 Ti (Windows) et sur un Apple M2 de 16 Go (MoltenVK), sans cache d'experts sur ce dernier ; pas encore essayé sur Intel |
+| Prédiction multi-tokens (MTP) : brouillon de trois tokens jugé par le tronc | fonctionne ; accélère sur CPU, sans gain sur GPU, où elle n'est donc pas chargée ([ADR 0010](adr/0010-charger-le-drafter-la-ou-il-accelere.md), [ADR 0025](adr/0025-mtp-quand-la-carte-ne-garde-qu-une-partie-des-experts.md)) |
+| Niveau SSD : les experts qui ne tiennent pas en RAM sont lus par E/S directes dans une arène en RAM ([ADR 0013](adr/0013-lectures-directes-des-experts.md)) | fonctionne sous Linux, Windows et macOS |
 | Profil d'usage des experts gardé d'une session à l'autre utilisé par le planificateur et pour remplir les caches d'experts au chargement ([ADR 0014](adr/0014-profil-d-usage-des-experts.md)) | fonctionne |
 | Experts routés d'un bloc lancés avant son mélangeur, pendant la génération ([ADR 0015](adr/0015-experts-lances-avant-le-melangeur.md)) | fonctionne ; 8 à 14 % de tokens/s en plus avec un GPU, aucun gain sans |
-| Image | à faire |
-| Modèles Mistral denses (7B v0.3, Nemo, Small, Ministral) | s'exécutent sur le CPU, les couches qui tiennent en VRAM sur le GPU ; logits comparés à `transformers`. Pas encore les quantifiés (Ministral 3) |
+| Images (PNG, JPEG) avec Mistral 5 Nano, dans l'interface, l'API et `--run --image` | fonctionne ; pour une image de 1024×768 sur la machine de développement, la réponse commence après environ 75 s, dont 12 dans l'encodeur vision sur le GPU ; sur le CPU, l'encodeur seul prend environ deux minutes et demie |
+| Modèles Mistral denses (7B v0.3, Nemo, Small, Ministral) | s'exécutent sur le CPU, les couches qui tiennent en VRAM sur le GPU ; logits comparés à `transformers`. les fichiers GGUF de ces modèles (Q8_0, Q6_K, Q4_K, [ADR 0019](adr/0019-lire-les-gguf-des-modeles-denses.md)) s'exécutent aussi, désignés par `dépôt:quantification` ; Mistral 7B Instruct v0.3 en Q4_K_M donne les mêmes mots sur le CPU et sur le GPU. Pas encore Ministral 3 ni Mistral Small 4 |
 
 ## Performances
 
@@ -92,7 +92,24 @@ Avec la prédiction multi-tokens (même machine, génération gloutonne de 120 t
 | CPU seul | 3,0 à 3,2 | 3,3 à 3,8 (+5 à +26 %) |
 | GPU | 9,1 à 9,8 | 5,1 à 6,4 (−35 à −43 %) |
 
+Les chiffres GPU ci-dessus sont anciens : mesurée de nouveau depuis sur la même machine (160 tokens, deux prompts), la
+prédiction multi-tokens y va de 7 % plus lente à 11 % plus rapide, soit la dispersion des essais ([ADR 0036](adr/0036-mtp-sur-gpu-mesures-et-seuil.md)).
+
+Sur une GeForce RTX 4060 Ti 16 Go, dont la mémoire tient un sixième des experts, une passe va couche par couche avec une
+seule proposition : la prédiction multi-tokens y fait jeu égal avec la lecture token par token (3,5 à 3,9 tokens/s dans les
+deux cas), alors qu'elle divisait la vitesse par deux ([ADR 0025](adr/0025-mtp-quand-la-carte-ne-garde-qu-une-partie-des-experts.md)).
+
 `--mtp on|off` force le choix que fait sinon le plan de placement.
+
+### Sur les machines visées
+
+Mistral 5 Nano, génération gloutonne. Les courses diffèrent par leur longueur et leur prompt : ce sont des ordres de grandeur, pas un banc d'essai des machines.
+
+| Machine | tokens/s | Ce qui a été exécuté |
+| --- | --- | --- |
+| Ryzen 9 3900X, 96 Gio, Radeon AI PRO R9700 32 Go (Linux) | 14,0 | 400 tokens, 6 680 experts en cache sur le GPU |
+| Core i7-8700, 16 Go, GeForce RTX 4060 Ti 16 Go (Windows) | 3,6 | 100 tokens, environ 2 300 experts en cache sur le GPU, le reste depuis la RAM et le SSD |
+| MacBook Air M2, 16 Go (macOS, MoltenVK) | 0,86 | 200 tokens, 5,8 Go du tronc et de la tête sur le GPU, sans cache d'experts |
 
 ## Pour commencer
 
@@ -111,7 +128,8 @@ Windows. Le modèle n'est pas inclus : LocalMind le télécharge depuis Hugging 
 
 Il vous faut CMake ≥ 3.31, Ninja et un compilateur C++23 avec modules (GCC 16, Clang 20+, MSVC 19.40+). Le SDK Vulkan est
 facultatif (sondes et moteur GPU). `curl` doit être dans le PATH (téléchargements). La fenêtre native utilise
-WebKitGTK 6.0 sous Linux, WebView2 sous Windows et WKWebView sous macOS.
+WebKitGTK 6.0 sous Linux, WebView2 sous Windows et WKWebView sous macOS. Quand la fenêtre ne peut pas s'ouvrir (pas de moteur web), LocalMind dit
+pourquoi et sert l'interface pour un navigateur web.
 
 ```sh
 cmake -S . -B build -G Ninja
@@ -131,6 +149,7 @@ build/localmind --probe              # inventaire matériel en JSON
 build/localmind --bench              # sondes de débit
 build/localmind --inspect mistralai/NemoChonk-Nano-95B-A7B-Preview    # contenu et placement d'un dépôt
 build/localmind --run mistralai/NemoChonk-Nano-95B-A7B-Preview --prompt "Bonjour" --effort low
+build/localmind --run mistralai/NemoChonk-Nano-95B-A7B-Preview --image photo.jpg --prompt "Que montre cette image ?"
 ```
 
 En mode headless, l'interface n'écoute que sur la machine locale ; pour y accéder à distance, passez par un tunnel SSH ou
@@ -145,10 +164,47 @@ Quand les experts routés ne tiennent pas tous en mémoire, ils sont lus par E/S
 
 `--vram <Gio>` limite la mémoire du périphérique que `--run` donne aux poids ; ce qui n'y tient pas reste sur le CPU.
 
+`localmind --help` liste tous les réglages de vitesse et de mémoire que `--run` accepte (fils, contexte, lots du prompt, longueur
+du brouillon…), et `--settings` les écrit en JSON : ils sont déclarés à un seul endroit ([ADR 0028](adr/0028-reglages-declares-et-choix-automatique.md)).
+Ce qui n'est pas donné est laissé à LocalMind.
+
 `--int8-experts` calcule les experts routés avec des produits entiers W4A8 (activations int8), plus rapides sur le
 processeur mais qui ne sont pas l'arithmétique de l'entraînement : les sorties diffèrent. Une carte dont le pilote a les produits
 scalaires entiers condensés les calcule de même ; avec toute autre, les experts restent en flottants. Les produits
 flottants restent le réglage par défaut et la référence.
+
+### Benchmark
+
+```sh
+build/localmind --benchmark <owner/name> [--level quick|thorough] [réglages]
+```
+
+mesure les réglages donnés (sans aucun, ce que LocalMind ferait) après la référence (processeur seul, sans prédiction
+multi-tokens) avec un jeu fixe de prompts, et écrit du JSON : temps de chargement, tokens par seconde sur le prompt et en
+génération (médiane, plus petite et plus grande des courses), mémoire, taux de succès du cache d'experts, brouillons acceptés,
+et l'endroit où les sorties s'écartent de celles de la référence ([ADR 0029](adr/0029-mesurer-les-configurations.md)).
+Ctrl+C l'arrête. Sur la machine de développement, un benchmark rapide de Mistral 5 Nano prend environ cinq minutes.
+
+Les résultats sont gardés dans le dossier de données de LocalMind avec ce sur quoi ils ont été mesurés : machine, pilotes des
+GPU, révision du modèle, version de LocalMind. `--benchmark-results <owner/name>` les écrit et dit de chacun pourquoi il ne
+vaut plus quand l'un d'eux a changé. Rien ne quitte la machine.
+
+`--benchmark <owner/name> --optimise` cherche les réglages les plus rapides, un à la fois, et ne garde une valeur que si elle
+l'emporte au-delà de la dispersion des courses. Les chargements suivants appliquent ce choix, sous ce que vous fixez vous-même,
+et seulement tant que la machine, les pilotes, le modèle et la version sont ceux de la mesure. Les réglages qui changent les
+réponses ne sont jamais choisis à votre place.
+
+La section Réglages de l'interface montre chaque réglage sur la partie de la machine qu'il touche (processeur, mémoire, GPU,
+stockage), avec un dessin de ce qu'il fait, s'il peut changer les réponses, la valeur en usage et ce que la dernière recherche
+en a mesuré, pertes comprises. Chacun est automatique ou choisi à la main, gardé par modèle ; revenir à l'automatique se fait en
+un clic, et un choix qui demande un rechargement le dit. `--settings <owner/name>` écrit la même liste et
+`--choose <owner/name> id=valeur` en fixe un.
+
+La section Benchmark lance une mesure depuis l'interface, avec la durée attendue (une estimation, dite telle), l'avancement et un
+bouton d'annulation. Ses graphiques comparent les configurations mesurées : vitesse de génération et de lecture du prompt avec la
+dispersion des courses, mémoire, et effet de chaque réglage seul, pertes comprises, la référence et la configuration choisie étant
+marquées. Chaque graphique a son tableau des mêmes valeurs, les résultats qui ne valent plus sont signalés, et deux mesures se
+comparent ou s'exportent.
 
 ### Outils
 
@@ -196,7 +252,7 @@ for chunk in client.chat.completions.create(model="mistralai/NemoChonk-Nano-95B-
   Le modèle décide seul d'appeler une fonction : `tool_choice` vaut `auto` ou `none` (aucune fonction offerte), jamais une
   fonction imposée ; `strict: true` est refusé (400), les arguments n'étant pas contraints au schéma. Le format du prompt
   est comparé jeton à jeton à `mistral-common`.
-- Un seul choix (`n = 1`), du texte seulement. Une génération à la fois : les requêtes suivantes attendent leur tour.
+- Un seul choix (`n = 1`) ; les réponses sont du texte, et les images sont données en URL `data:` dans des parties `image_url`. Une génération à la fois : les requêtes suivantes attendent leur tour.
 - Sur la machine locale (le défaut), l'API est ouverte à ses clients mais pas aux pages web d'autres sites (en-tête
   `Origin`) ni aux noms qui pointeraient ici (en-tête `Host`). Avec `--address 0.0.0.0` (ou toute autre adresse que la
   machine locale) un jeton d'accès est exigé : `--api-token <jeton>` ou `LOCALMIND_API_TOKEN`, sinon LocalMind en invente
@@ -227,6 +283,7 @@ quand leur variable d'environnement est donnée :
 ## Documentation
 
 - [ARCHITECTURE.md](ARCHITECTURE.md) : organisation du code, placement, moteur, feuille de route.
+- [inference/](inference) : conception d'un moteur à plusieurs backends (CUDA, ROCm, Metal et d'autres), suivie dans les tickets.
 - [adr/](adr) : les décisions d'architecture et leurs raisons.
 - [spec/](spec) : spécifications du modèle tirées de l'implémentation de référence de Mistral (attention linéaire GDP,
   attention sparse, MXFP8, MTP).
@@ -234,5 +291,8 @@ quand leur variable d'environnement est donnée :
 
 ## Licence
 
-Apache License 2.0 ou CeCILL-B, au choix (`SPDX-License-Identifier: Apache-2.0 OR CECILL-B`), comme WebFront : voir
-[LICENSE](../LICENSE) et l'[ADR 0005](adr/0005-licence.md). Les poids des modèles ont la licence de leurs auteurs.
+LocalMind est disponible sous la [licence publique de l'Union européenne 1.2](../LICENSE) (`SPDX-License-Identifier: EUPL-1.2`),
+ou sous des conditions commerciales séparées : voir [LICENSING.md](../LICENSING.md) et
+l'[ADR 0038](adr/0038-double-licence-eupl-ou-commerciale.md). Les versions jusqu'à la v0.2 restent sous Apache-2.0 OR CECILL-B.
+Les contributions se font sur invitation ([CONTRIBUTING.md](../CONTRIBUTING.md)). Les poids des modèles ont la licence de leurs
+auteurs.

@@ -8,14 +8,14 @@ if(NOT CMAKE_BUILD_TYPE AND NOT CMAKE_CONFIGURATION_TYPES)
     set(CMAKE_BUILD_TYPE Release CACHE STRING "Build type" FORCE)
 endif()
 
-project(LocalMind VERSION 0.2.0 LANGUAGES CXX)
+project(LocalMind VERSION 0.3.0 LANGUAGES CXX)
 
 list(APPEND CMAKE_MODULE_PATH "${CMAKE_CURRENT_SOURCE_DIR}/cmake")
 include(Cppmcache)
 include(Dependencies)
 include(Shaders)
 
-option(LOCALMIND_NATIVE "Tune the CPU kernels for the build machine (-march=native)" ON)
+option(LOCALMIND_NATIVE "Tune the CPU kernels for the build machine (-march=native, /arch:AVX2 with MSVC)" ON)
 option(LOCALMIND_VULKAN "Build the Vulkan compute backend and the GPU probes" ON)
 option(LOCALMIND_BUILD_TESTS "Build the unit tests" ON)
 
@@ -35,11 +35,15 @@ add_library(localmind_core STATIC)
 target_sources(localmind_core
     PUBLIC FILE_SET CXX_MODULES BASE_DIRS src/core FILES
         src/core/Json.cppm
+        src/core/Settings.cppm
         src/core/Util.cppm
         src/core/DirectIo.cppm
         src/core/ExpertStore.cppm
+        src/core/Gguf.cppm
         src/core/Hardware.cppm
         src/core/Hub.cppm
+        src/core/Image.cppm
+        src/core/Vision.cppm
         src/core/Model.cppm
         src/core/Profile.cppm
         src/core/Planner.cppm
@@ -49,13 +53,20 @@ target_sources(localmind_core
         src/core/Engine.cppm
         src/core/OpenAi.cppm
         src/core/Trace.cppm
+        src/core/Benchmark.cppm
+        src/core/BenchmarkRecords.cppm
+        src/core/Optimise.cppm
         src/core/Tools.cppm
     PRIVATE
         src/core/HardwareProbe.cpp
         src/core/KernelsW4A8.cpp
+        src/core/KernelsGguf.cpp
         src/core/HardwareBench.cpp
         src/core/Gpu.cpp
         src/core/HubClient.cpp
+        src/core/ImagePng.cpp
+        src/core/ImageJpeg.cpp
+        src/core/ImagePrepare.cpp
         src/core/ModelFiles.cpp
         src/core/PlannerImpl.cpp
         src/core/EngineNemoChonk.cpp
@@ -68,23 +79,44 @@ target_link_libraries(localmind_core PUBLIC Threads::Threads)
 if(LOCALMIND_VULKAN)
     target_link_libraries(localmind_core PRIVATE Vulkan::Vulkan)
     target_compile_definitions(localmind_core PRIVATE LOCALMIND_VULKAN=1)
-    localmind_add_shaders(localmind_core src/core/shaders/matvec_bf16.comp src/core/shaders/matvec_fp8.comp src/core/shaders/matvec_mxfp4.comp src/core/shaders/fake_quant_fp8.comp
+    localmind_add_shaders(localmind_core src/core/shaders/matvec_bf16.comp src/core/shaders/matvec_fp8.comp src/core/shaders/matvec_q8_0.comp src/core/shaders/matvec_q6_k.comp src/core/shaders/matvec_q4_k.comp src/core/shaders/matvec_mxfp4.comp src/core/shaders/fake_quant_fp8.comp
         src/core/shaders/matvec_w4a8.comp src/core/shaders/quantize_int8.comp src/core/shaders/round_bf16.comp src/core/shaders/gdp_convolve.comp src/core/shaders/gdp_recur.comp
         src/core/shaders/gdp_gate.comp src/core/shaders/mix_streams.comp src/core/shaders/write_streams.comp
         src/core/shaders/rms_norm.comp src/core/shaders/clamped_relu2.comp src/core/shaders/add.comp
         src/core/shaders/fp8_rows.comp src/core/shaders/layer_norm.comp src/core/shaders/indexer_scores.comp src/core/shaders/top_k.comp
         src/core/shaders/sparse_attend.comp src/core/shaders/fake_quant_blocks.comp
-        src/core/shaders/route.comp src/core/shaders/routed_expert.comp src/core/shaders/mix_experts.comp src/core/shaders/expert_args.comp)
+        src/core/shaders/route.comp src/core/shaders/routed_expert.comp src/core/shaders/mix_experts.comp src/core/shaders/expert_args.comp
+        src/core/shaders/encoder_matmul.comp src/core/shaders/encoder_attend.comp)
 endif()
 if(MSVC)
     # Every unit that imports the modules must be compiled with the same /utf-8 as they were, or MSVC warns (C5050).
     target_compile_options(localmind_core PRIVATE /W4 PUBLIC /utf-8)
     target_compile_definitions(localmind_core PRIVATE NOMINMAX WIN32_LEAN_AND_MEAN _CRT_SECURE_NO_WARNINGS)
+    # MSVC has no -march=native: ask the build machine whether it has AVX2 and FMA, which every unit importing the modules
+    # must then be compiled for too.
+    if(LOCALMIND_NATIVE AND NOT CMAKE_CROSSCOMPILING AND CMAKE_CXX_COMPILER_ARCHITECTURE_ID STREQUAL "x64")
+        include(CheckCXXSourceRuns)
+        check_cxx_source_runs("
+            #include <intrin.h>
+            int main() {
+                int r[4];
+                __cpuid(r, 1);
+                const bool fma = (r[2] & (1 << 12)) != 0, saved = (r[2] & (1 << 27)) != 0;
+                __cpuidex(r, 7, 0);
+                return fma && saved && (r[1] & (1 << 5)) != 0 && (_xgetbv(0) & 6) == 6 ? 0 : 1;
+            }" LOCALMIND_HOST_AVX2)
+        if(LOCALMIND_HOST_AVX2)
+            target_compile_options(localmind_core PUBLIC /arch:AVX2)
+        endif()
+    endif()
 else()
     target_compile_options(localmind_core PRIVATE -Wall -Wextra -Wpedantic)
     if(LOCALMIND_NATIVE)
         target_compile_options(localmind_core PRIVATE -march=native)
     endif()
+endif()
+if(WIN32)
+    target_link_libraries(localmind_core PRIVATE cfgmgr32 ntdll)   # the device tree for the PCIe links, the load of each processor
 endif()
 if(APPLE)
     target_link_libraries(localmind_core PRIVATE "-framework IOKit" "-framework CoreFoundation")
@@ -110,6 +142,9 @@ webfront_use_native_window(localmind)
 webfront_embed_directory(localmind ui CLASS AppUI NAMESPACE lmui EXCLUDE "(^|/)[.]")
 webfront_disable_module_scan(localmind)
 localmind_enable_cache(localmind)
+if(WIN32)
+    target_sources(localmind PRIVATE src/app/utf8.manifest)   # char is UTF-8 in the whole process (ADR 0021)
+endif()
 
 if(LOCALMIND_BUILD_TESTS)
     enable_testing()
@@ -117,13 +152,20 @@ if(LOCALMIND_BUILD_TESTS)
     add_executable(localmind_tests
         tests/Main.cpp
         tests/CoreTests.cpp
+        tests/SettingsTests.cpp
+        tests/BenchmarkTests.cpp
+        tests/OptimiseTests.cpp
         tests/TokenizerTests.cpp
+        tests/ImageTests.cpp
+        tests/VisionTests.cpp
         tests/KernelTests.cpp
         tests/OpenAiTests.cpp
         tests/TraceTests.cpp
         tests/ToolTests.cpp
         tests/EngineTests.cpp
         tests/DenseTests.cpp
+        tests/GgufTests.cpp
+        tests/GgufEngineTests.cpp
         tests/GpuStepTests.cpp
         tests/GpuEngineTests.cpp
         tests/ExpertStoreTests.cpp
@@ -132,6 +174,24 @@ if(LOCALMIND_BUILD_TESTS)
     target_link_libraries(localmind_tests PRIVATE localmind_api localmind_core WebFront::Bdd)
     target_compile_definitions(localmind_tests PRIVATE LOCALMIND_TEST_DATA="${CMAKE_CURRENT_SOURCE_DIR}/tests/data")
     localmind_enable_cache(localmind_tests)
+    if(WIN32)
+        target_sources(localmind_tests PRIVATE src/app/utf8.manifest)
+    endif()
     # The run with the real model (LOCALMIND_TEST_MODEL) reads thousands of tokens on the CPU by default: the timeout lets it finish.
     webfront_bdd_discover_tests(localmind_tests TEST_PREFIX "LocalMind." PROPERTIES TIMEOUT 7200)
+
+    # The native window on the real application (tests/window/WindowCheck.cpp). It needs a display and a web engine, so it is
+    # no CTest scenario: run it by hand, as the CI does.
+    add_executable(localmind_window_check tests/window/WindowCheck.cpp)
+    target_include_directories(localmind_window_check PRIVATE src/app)
+    target_link_libraries(localmind_window_check PRIVATE localmind_api WebFront::WebFront)
+    target_compile_definitions(localmind_window_check PRIVATE LOCALMIND_UI_DIR="${CMAKE_CURRENT_SOURCE_DIR}/ui"
+        LOCALMIND_WINDOW_CHECK_SCRIPT="${CMAKE_CURRENT_SOURCE_DIR}/tests/window/check.js")
+    webfront_use_native_window(localmind_window_check)
+    webfront_embed_directory(localmind_window_check ui CLASS AppUI NAMESPACE lmui EXCLUDE "(^|/)[.]")
+    webfront_disable_module_scan(localmind_window_check)
+    localmind_enable_cache(localmind_window_check)
+    if(WIN32)
+        target_sources(localmind_window_check PRIVATE src/app/utf8.manifest)
+    endif()
 endif()

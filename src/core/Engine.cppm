@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: Apache-2.0 OR CECILL-B
+// SPDX-License-Identifier: EUPL-1.2
 // Author: Ambroise Leclerc
 // Created: 2026-12-18
 //
@@ -22,6 +22,7 @@ module;
 export module lm.engine;
 import lm.json;
 import lm.model;
+import lm.settings;
 import lm.tokenizer;
 
 export namespace lm::engine {
@@ -57,9 +58,14 @@ struct LoadOptions {
     /// With a device: chain the steps of a sublayer there, in one submission, the recurrent state staying in its memory
     /// (docs/adr/0018). Off: only the products run on the device, the steps between them on the host - the reference.
     bool devicePrograms = true;
+    /// Routed experts the device may cache. 0: the CPU computes them all, so what is computed no longer depends on what was read
+    /// before - for comparisons that need the same bits from two readings (docs/adr/0010).
+    std::size_t deviceExperts = static_cast<std::size_t>(-1);
     /// Positions the attention cache of a sparse layer keeps on the device with devicePrograms; a longer conversation is
     /// attended on the host.
     std::size_t deviceCachePositions = 32768;
+    /// Tokens of a prompt processed together (Engine::setPromptChunk).
+    std::size_t promptChunk = settings::defaultPromptChunk;
 };
 
 struct SamplingOptions {
@@ -74,10 +80,19 @@ struct SamplingOptions {
     Json          tools;                  // the functions the model may call, in the form Tokenizer::encodeChat takes; null: none
     /// With a drafter: how many tokens it proposes before each pass of the trunk (at most its depth; 0: none). The generation
     /// is distributed as without it, and with temperature 0 is the same, only faster or slower.
-    std::uint32_t draftTokens = 3;
+    std::uint32_t draftTokens = settings::defaultDraftTokens;
+    /// Threads of the CPU kernels while the prompt is read; 0: those of the rest. What is computed does not change.
+    unsigned      promptThreads = 0;
     /// For tests, with temperature 0: may replace what the drafter proposed before the trunk judges it.
     std::function<void(std::vector<std::int32_t>&)> reviseDraft;
 };
+
+/// Puts the chosen settings (lm.settings) into the options of a load and of a generation. What was not chosen is left as it
+/// is. The device "cpu" or an adapter replaces `gpu`, which the caller has set to the one the planner chose.
+void apply(const settings::Values& values, LoadOptions& options);
+void apply(const settings::Values& values, SamplingOptions& options);
+/// The values the engine of these options runs with, {id: value}, for those that are decided at load.
+Json inUse(const LoadOptions& options);
 
 /// Time and traffic of the last generation: what the interface shows while tokens stream.
 struct Stats {
@@ -147,6 +162,11 @@ inline std::size_t resumePoint(std::span<const std::int32_t> fed, std::size_t ch
     return checkpoint <= limit ? checkpoint : 0;
 }
 
+/// Whether a message of the conversation shows a picture.
+inline bool showsImages(const std::vector<ChatMessage>& messages) {
+    return std::ranges::any_of(messages, [](const ChatMessage& message) { return std::ranges::any_of(message.parts, [](const ContentPart& part) { return part.picture != nullptr; }); });
+}
+
 class Engine {
 public:
     virtual ~Engine() = default;
@@ -174,6 +194,8 @@ public:
     virtual Stats generate(const std::vector<ChatMessage>& messages, const SamplingOptions& options, const std::function<bool(const TokenEvent&)>& onToken) = 0;
 
     virtual const Tokenizer& tokenizer() const = 0;
+    /// Whether generate() takes messages that show images; it throws for one otherwise.
+    virtual bool             acceptsImages() const { return false; }
     virtual Stats            stats() const = 0;
     /// Where the model runs: {backend, device, vramBytes, threads}.
     virtual Json             description() const = 0;
@@ -181,10 +203,16 @@ public:
     virtual std::uint64_t    contextWindow() const { return 0; }
     /// How many tokens of a prompt are processed together (0 or 1: one by one, as while generating). The result is the same.
     virtual void             setPromptChunk(std::size_t) {}
+    /// Threads of the CPU kernels, for the whole process (0: the physical cores). What is computed does not change.
+    virtual void             setThreads(unsigned count);
     /// Fills the expert caches from the profile given at load, at most `experts` of them per call: the device memory with
     /// the most used, the system memory with those that follow. To call while nothing is generated, as long as it returns
     /// true. What is computed does not change, only where the weights are read from.
     virtual bool             warm(std::size_t /*experts*/) { return false; }
+    /// Forgets the conversation and puts the expert caches back to what a fresh load leaves of them, filled from the profile
+    /// given at load, so that two measurements start from the same state. The counts of expertUsage() start over: not for an
+    /// engine whose profile is saved.
+    virtual void             restartCaches() { reset(); }
     /// How often each routed expert was selected since the model was loaded: [moeLayer][expert]. The profile the
     /// expert cache is ordered by.
     virtual const std::vector<std::vector<std::uint32_t>>& expertUsage() const = 0;
@@ -228,6 +256,18 @@ private:
     bool                                          reasoning = false;
     bool                                          wrote     = false;   // some text has been handed over
     double                                        start;
+};
+
+/// The threads of SamplingOptions::promptThreads, for as long as it lives.
+class PromptThreads {
+public:
+    explicit PromptThreads(unsigned count);
+    ~PromptThreads();
+    PromptThreads(const PromptThreads&)            = delete;
+    PromptThreads& operator=(const PromptThreads&) = delete;
+
+private:
+    unsigned before = 0;   // 0: nothing was changed
 };
 
 /// The engine of the dense Mistral models (EngineDense.cpp).

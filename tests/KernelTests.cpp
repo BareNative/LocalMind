@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: Apache-2.0 OR CECILL-B
+// SPDX-License-Identifier: EUPL-1.2
 // Author: Ambroise Leclerc
 // Created: 2026-12-18
 //
@@ -8,6 +8,7 @@
 // LLM: LOCALMIND_TEST_SOFTWARE_GPU=1 runs the Vulkan products on lavapipe and fails when none is found
 
 #include <algorithm>
+#include <array>
 #include <chrono>
 #include <cmath>
 #include <bit>
@@ -16,6 +17,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <limits>
+#include <stdexcept>
 #include <random>
 #include <string>
 #include <utility>
@@ -27,6 +29,7 @@
 
 import lm.compute;
 import lm.engine;
+import lm.gguf;
 import lm.hub;
 import lm.hw;
 import lm.json;
@@ -567,3 +570,176 @@ const Scenario sparseIndexer{"Sparse attention indexer beyond dsa.topk", [] {
 }};
 
 }   // namespace
+
+// The two operations the vision encoder runs on the device, against the CPU. Sums are taken in another order there: the values
+// agree within a few units of the last place of FP32, not bit for bit.
+const Scenario vulkanEncoder{"Vulkan products and attention of the vision encoder against the CPU", [] {
+    given("every Vulkan adapter of the machine", [] {});
+    then("matrices with many vectors and full attention give the results of the CPU", [] {
+        if (!lm::compute::available()) return skip("built without the GPU engine");
+        const bool softwareGpu = std::getenv("LOCALMIND_TEST_SOFTWARE_GPU") != nullptr;
+        int        tested      = 0;
+        for (const auto& gpu : lm::hw::enumerateVulkan()) {
+            if (gpu.kind == lm::hw::GpuKind::software && !softwareGpu) continue;
+            const auto device = lm::compute::open(gpu.vulkanIndex);
+            ++tested;
+            std::mt19937 random(5);
+            const auto   noise = [&](std::size_t size) {
+                std::vector<float> out(size);
+                for (auto& v : out) v = static_cast<float>(static_cast<int>(random() % 2001) - 1000) / 700.0F;
+                return out;
+            };
+            const auto gap = [](const std::vector<float>& a, const std::vector<float>& b) {
+                float worst = 0, largest = 0;
+                for (std::size_t i = 0; i < a.size(); ++i) worst = std::max(worst, std::fabs(a[i] - b[i])), largest = std::max(largest, std::fabs(a[i]));
+                return largest > 0 ? worst / largest : 1.0F;
+            };
+            // Rows and vectors that leave tiles partial, then more vectors than one submission takes.
+            for (const auto& [rows, columns, count] : {std::array<std::size_t, 3>{70, 588, 37}, {1, 4, 1}, {1, 4, 2'200'000}, {64, 2048, 4100}}) {
+                std::vector<std::uint16_t> w(rows * columns);
+                for (auto& v : w) v = static_cast<std::uint16_t>((random() & 0x8000U) | (0x3800U + random() % 0x800U));
+                const auto         x = noise(columns * count);
+                std::vector<float> cpu(rows * count), fromDevice(rows * count);
+                lm::kernels::matmulBf16(w.data(), rows, columns, x.data(), count, cpu.data());
+                device->matmul(w.data(), rows, columns, x.data(), count, fromDevice.data());
+                const float worst = gap(cpu, fromDevice);
+                std::printf("encoder product %zux%zux%zu on %s: largest relative difference %.2e\n", rows, columns, count, gpu.name.c_str(), worst);
+                expect(worst < 1e-4F, "the product of many vectors matches the CPU");
+            }
+            const std::size_t  count = 300, width = 96, headDim = 48;
+            const auto         q = noise(count * width), k = noise(count * width), v = noise(count * width);
+            std::vector<float> cpu(count * width), fromDevice(count * width);
+            for (std::size_t i = 0; i < count; ++i)
+                for (std::size_t at = 0; at < width; at += headDim) {
+                    std::vector<double> weight(count);
+                    double              highest = -1e300, total = 0;
+                    for (std::size_t j = 0; j < count; ++j) {
+                        double s = 0;
+                        for (std::size_t d = 0; d < headDim; ++d) s += double(q[i * width + at + d]) * k[j * width + at + d];
+                        highest = std::max(highest, weight[j] = s / std::sqrt(double(headDim)));
+                    }
+                    for (auto& w : weight) total += w = std::exp(w - highest);
+                    for (std::size_t d = 0; d < headDim; ++d) {
+                        double s = 0;
+                        for (std::size_t j = 0; j < count; ++j) s += weight[j] * v[j * width + at + d];
+                        cpu[i * width + at + d] = static_cast<float>(s / total);
+                    }
+                }
+            device->attend(q.data(), k.data(), v.data(), count, width, headDim, fromDevice.data());
+            const float worst = gap(cpu, fromDevice);
+            std::printf("encoder attention on %s: largest relative difference %.2e\n", gpu.name.c_str(), worst);
+            expect(worst < 1e-4F, "the attention matches the CPU");
+            device->releaseEncoder();
+            device->attend(q.data(), k.data(), v.data(), count, width, headDim, cpu.data());
+            expect(cpu == fromDevice, "the buffers given back are taken again");
+        }
+        if (softwareGpu) expect(tested > 0, "a Vulkan adapter is found for the software job");
+        else if (tested == 0) skip("no hardware GPU");
+    });
+}};
+
+namespace {
+
+/// The tensors of tests/data/gguf/reference.gguf: blocks that llama.cpp's own library wrote and decoded.
+struct QuantReference {
+    std::string                 file;
+    lm::gguf::Header            header;
+    const lm::gguf::Tensor&     tensor(const std::string& name) const {
+        for (const auto& t : header.tensors)
+            if (t.name == name) return t;
+        throw std::runtime_error("missing " + name);
+    }
+    const std::uint8_t* bytes(const std::string& name) const { return reinterpret_cast<const std::uint8_t*>(file.data()) + tensor(name).offset; }
+    std::vector<float>  floats(const std::string& name) const {
+        const auto&        t = tensor(name);
+        std::vector<float> values(t.size / 4);
+        std::memcpy(values.data(), file.data() + t.offset, t.size);
+        return values;
+    }
+};
+
+QuantReference quantReference() {
+    QuantReference r;
+    const auto     file = lm::util::readFile(std::string(LOCALMIND_TEST_DATA) + "/gguf/reference.gguf");
+    expect(file.has_value(), "the reference file is read");
+    r.file   = *file;
+    r.header = *lm::gguf::parseHeader(r.file);
+    return r;
+}
+
+const std::pair<const char*, lm::kernels::QuantFormat> quantFormats[] = {{"q8_0", lm::kernels::QuantFormat::q8_0}, {"q6_k", lm::kernels::QuantFormat::q6_k}, {"q4_k", lm::kernels::QuantFormat::q4_k}};
+
+}   // namespace
+
+const Scenario quantDecoding{"Quantised weights decode to what the library of llama.cpp makes of them", [] {
+    given("blocks of random codes, and the floats gguf.quants.dequantize gives them", [] {});
+    then("every path decodes every row to the same bits", [] {
+        using namespace lm::kernels;
+        const auto reference = quantReference();
+        for (const auto path : quantPaths()) {
+            setQuantPath(path);
+            for (const auto& [name, format] : quantFormats) {
+                const auto context  = webfront::bdd::info((std::string(quantPathName(path)) + " " + name).c_str());
+                const auto expected = reference.floats(std::string(name) + ".dequantised");
+                const auto bytes    = reference.bytes(name);
+                const std::size_t columns = 512, rowBytes = columns / quantBlockWeights(format) * quantBlockBytes(format);
+                bool same = true;
+                for (std::size_t r = 0; r < 3; ++r) {
+                    std::vector<float> row(columns);
+                    dequantizeRow(format, bytes + r * rowBytes, columns, row.data());
+                    same = same && std::memcmp(row.data(), expected.data() + r * columns, columns * sizeof(float)) == 0;
+                }
+                expect(same, "the weights are those of the reference, bit for bit");
+            }
+            std::printf("quantised weights decoded: %s\n", quantPathName(path));
+        }
+        setQuantPath(quantPaths().back());
+    });
+}};
+
+const Scenario quantProducts{"Products with quantised weights are the products of the floats they decode to", [] {
+    given("matrices of random blocks, and activations of very different sizes", [] {});
+    then("every path gives the bits of the plain C++ one, and the product is that of the decoded weights", [] {
+        using namespace lm::kernels;
+        const auto  reference = quantReference();
+        std::mt19937 random(5);
+        std::normal_distribution<float> normal(0.0F, 1.0F);
+        // Rows of three blocks of every format at once: a matrix is the blocks of the reference side by side, as a real one repeats them.
+        const std::size_t columns = 512, rows = 41, count = 37;   // more vectors than the tile of the kernel
+        std::vector<float> x(count * columns);
+        for (std::size_t i = 0; i < x.size(); ++i) x[i] = normal(random) * ((i / 16) % 3 == 0 ? 50.0F : (i / 16) % 3 == 1 ? 1.0F : 0.01F);
+        for (const auto& [name, format] : quantFormats) {
+            const std::size_t rowBytes = columns / quantBlockWeights(format) * quantBlockBytes(format);
+            std::vector<std::uint8_t> matrix(rows * rowBytes);
+            const auto bytes = reference.bytes(name);
+            for (std::size_t r = 0; r < rows; ++r) std::memcpy(matrix.data() + r * rowBytes, bytes + (r % 3) * rowBytes, rowBytes);
+
+            // What the products must give: the decoded weights times the activation, in double.
+            std::vector<float> decoded(rows * columns);
+            setQuantPath(QuantPath::scalar);
+            for (std::size_t r = 0; r < rows; ++r) dequantizeRow(format, matrix.data() + r * rowBytes, columns, decoded.data() + r * columns);
+            std::vector<float> plain(count * rows);
+            matmulQuant(format, matrix.data(), rows, columns, x.data(), count, plain.data());
+            double worst = 0;
+            for (std::size_t t = 0; t < count; ++t)
+                for (std::size_t r = 0; r < rows; ++r) {
+                    double exact = 0, size = 0;
+                    for (std::size_t i = 0; i < columns; ++i) exact += static_cast<double>(decoded[r * columns + i]) * x[t * columns + i], size += std::fabs(static_cast<double>(decoded[r * columns + i]) * x[t * columns + i]);
+                    worst = std::max(worst, std::fabs(plain[t * rows + r] - exact) / std::max(size, 1e-30));
+                }
+            std::printf("%s product differs from the double evaluation by %.2e of the sum of its terms\n", name, worst);
+            expect(worst < 1e-5, "the product is that of the decoded weights");
+
+            for (const auto path : quantPaths()) {
+                setQuantPath(path);
+                const auto         context = webfront::bdd::info((std::string(quantPathName(path)) + " " + name).c_str());
+                std::vector<float> fast(count * rows), single(count * rows);
+                matmulQuant(format, matrix.data(), rows, columns, x.data(), count, fast.data());
+                expect(std::memcmp(fast.data(), plain.data(), fast.size() * sizeof(float)) == 0, "the bits of the plain C++ path");
+                for (std::size_t t = 0; t < count; ++t) matvecQuant(format, matrix.data(), rows, columns, x.data() + t * columns, single.data() + t * rows);
+                expect(std::memcmp(single.data(), fast.data(), fast.size() * sizeof(float)) == 0, "one vector at a time gives the bits of a batch");
+            }
+        }
+        setQuantPath(quantPaths().back());
+    });
+}};

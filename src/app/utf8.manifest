@@ -1,0 +1,18 @@
+<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<!--
+  SPDX-License-Identifier: EUPL-1.2
+  Author: Ambroise Leclerc
+  Created: 2026-12-19
+
+  LocalMind — app
+  Role: Windows only: the process code page is UTF-8, so that arguments, environment and file names given as char are.
+  Thread: none | Alloc: none
+  LLM: Every executable that calls the core needs it (ADR 0021); the core assumes its narrow strings are UTF-8
+-->
+<assembly xmlns="urn:schemas-microsoft-com:asm.v1" manifestVersion="1.0">
+  <application xmlns="urn:schemas-microsoft-com:asm.v3">
+    <windowsSettings>
+      <activeCodePage xmlns="http://schemas.microsoft.com/SMI/2019/WindowsSettings">UTF-8</activeCodePage>
+    </windowsSettings>
+  </application>
+</assembly>

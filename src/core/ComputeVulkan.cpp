@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: Apache-2.0 OR CECILL-B
+// SPDX-License-Identifier: EUPL-1.2
 // Author: Ambroise Leclerc
 // Created: 2026-12-18
 //
@@ -11,6 +11,7 @@ module;
 #include <algorithm>
 #include <array>
 #include <bit>
+#include <cmath>
 #include <cstdint>
 #include <cstring>
 #include <initializer_list>
@@ -25,6 +26,7 @@ module;
 #endif
 module lm.compute;
 import lm.hw;
+import lm.kernels;
 
 namespace lm::compute {
 
@@ -46,6 +48,15 @@ namespace {
     };
     const std::uint32_t matvecFp8Code[] = {
 #include "matvec_fp8.spv.inc"
+    };
+    const std::uint32_t matvecQ8Code[] = {
+#include "matvec_q8_0.spv.inc"
+    };
+    const std::uint32_t matvecQ6Code[] = {
+#include "matvec_q6_k.spv.inc"
+    };
+    const std::uint32_t matvecQ4Code[] = {
+#include "matvec_q4_k.spv.inc"
     };
     const std::uint32_t matvecMxfp4Code[] = {
 #include "matvec_mxfp4.spv.inc"
@@ -116,6 +127,12 @@ namespace {
     const std::uint32_t expertArgsCode[] = {
 #include "expert_args.spv.inc"
     };
+    const std::uint32_t encoderMatmulCode[] = {
+#include "encoder_matmul.spv.inc"
+    };
+    const std::uint32_t encoderAttendCode[] = {
+#include "encoder_attend.spv.inc"
+    };
 
     void check(VkResult result, const char* what) {
         if (result != VK_SUCCESS) throw std::runtime_error(std::string("Vulkan: ") + what + " failed (" + std::to_string(result) + ")");
@@ -131,6 +148,7 @@ namespace {
             deviceName = properties.deviceName;
             maxRange   = properties.limits.maxStorageBufferRange;
             maxGroups  = properties.limits.maxComputeWorkGroupCount[0];
+            maxGroupsDown = properties.limits.maxComputeWorkGroupCount[1];
             vkGetPhysicalDeviceMemoryProperties(physical, &memory);
 
             std::uint32_t familyCount = 0;
@@ -209,8 +227,9 @@ namespace {
             check(vkCreateFence(device, &fenceInfo, nullptr, &expertFence), "vkCreateFence");
 
             // Pipeline: three storage buffers (weights, inputs, outputs) and the geometry as push constants.
-            VkDescriptorSetLayoutBinding bindings[3]{};
-            for (std::uint32_t i = 0; i < 3; ++i) {
+            // A fourth one for the table of the activation, which the shaders that compute one read.
+            VkDescriptorSetLayoutBinding bindings[4]{};
+            for (std::uint32_t i = 0; i < 4; ++i) {
                 bindings[i].binding         = i;
                 bindings[i].descriptorType  = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
                 bindings[i].descriptorCount = 1;
@@ -218,7 +237,7 @@ namespace {
             }
             VkDescriptorSetLayoutCreateInfo layoutInfo{};
             layoutInfo.sType        = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO;
-            layoutInfo.bindingCount = 3;
+            layoutInfo.bindingCount = 4;
             layoutInfo.pBindings    = bindings;
             check(vkCreateDescriptorSetLayout(device, &layoutInfo, nullptr, &setLayout), "vkCreateDescriptorSetLayout");
             VkPushConstantRange range{VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(StepPush)};
@@ -262,6 +281,17 @@ namespace {
             };
             variant(shader, pipeline);
             variant(fp8Shader, fp8Pipeline);
+            // The products with the blocks of a GGUF file: one pipeline per format, in the order of BlockFormat.
+            const std::uint32_t* const blockCode[3]  = {matvecQ8Code, matvecQ6Code, matvecQ4Code};
+            const std::size_t          blockBytes[3] = {sizeof matvecQ8Code, sizeof matvecQ6Code, sizeof matvecQ4Code};
+            for (std::size_t f = 0; f < 3; ++f) {
+                moduleInfo.codeSize = blockBytes[f];
+                moduleInfo.pCode    = blockCode[f];
+                check(vkCreateShaderModule(device, &moduleInfo, nullptr, &blockShader[f]), "vkCreateShaderModule");
+                pipelineInfo.stage.module = blockShader[f];
+                check(vkCreateComputePipelines(device, VK_NULL_HANDLE, 1, &pipelineInfo, nullptr, &blockPipeline[f]), "vkCreateComputePipelines");
+                variant(blockShader[f], blockPipeline[f]);
+            }
 
             // The steps of a program share the layout of the products: constants, then the working memory twice.
             const auto stepPipeline = [&](const std::uint32_t* code, std::size_t bytes, StepShader& out) {
@@ -291,9 +321,13 @@ namespace {
             stepPipeline(routeCode, sizeof routeCode, routeStep);
             stepPipeline(expertArgsCode, sizeof expertArgsCode, argsStep);
             stepPipeline(mixExpertsCode, sizeof mixExpertsCode, mixExpertsStep);
+            stepPipeline(encoderMatmulCode, sizeof encoderMatmulCode, matmulStep);
+            stepPipeline(encoderAttendCode, sizeof encoderAttendCode, encoderAttendStep);
 
-            // Expert pipelines: the arena of expert slots and a scratch buffer for the activations.
-            layoutInfo.bindingCount = 2;
+            // Expert pipelines: the arena of expert slots, a scratch buffer for the activations and the table of the activation.
+            const VkDescriptorSetLayoutBinding expertBindings[3] = {bindings[0], bindings[1], bindings[3]};
+            layoutInfo.bindingCount                              = 3;
+            layoutInfo.pBindings                                 = expertBindings;
             check(vkCreateDescriptorSetLayout(device, &layoutInfo, nullptr, &expertSetLayout), "vkCreateDescriptorSetLayout");
             VkPushConstantRange expertRange{VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(ExpertPush)};
             pipelineLayoutInfo.pSetLayouts         = &expertSetLayout;
@@ -314,10 +348,10 @@ namespace {
                 expertPipeline(quantizeInt8Code, sizeof quantizeInt8Code, integerQuantShader, integerQuant);
             }
 
-            VkDescriptorPoolSize       poolSize{VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 14 * maxArenas + 3};
+            VkDescriptorPoolSize       poolSize{VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 16 * maxArenas + 8};
             VkDescriptorPoolCreateInfo descriptorPoolInfo{};
             descriptorPoolInfo.sType         = VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO;
-            descriptorPoolInfo.maxSets       = 5 * maxArenas + 1;
+            descriptorPoolInfo.maxSets       = 5 * maxArenas + 2;
             descriptorPoolInfo.poolSizeCount = 1;
             descriptorPoolInfo.pPoolSizes    = &poolSize;
             check(vkCreateDescriptorPool(device, &descriptorPoolInfo, nullptr, &descriptorPool), "vkCreateDescriptorPool");
@@ -331,6 +365,8 @@ namespace {
             expertInputs  = makeBuffer(expertIoFloats * sizeof(float), VK_BUFFER_USAGE_TRANSFER_SRC_BIT, visible, visible);
             expertOutputs = makeBuffer(maxBatch * expertIoFloats * sizeof(float), VK_BUFFER_USAGE_TRANSFER_DST_BIT, visible | VK_MEMORY_PROPERTY_HOST_CACHED_BIT, visible);
             staging = makeBuffer(stagingBytes, VK_BUFFER_USAGE_TRANSFER_SRC_BIT, visible, visible);
+            activations = makeBuffer(VkDeviceSize{maxActivations} * activationEntries * sizeof(float), VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT,
+                                     VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT);
             void* mapped = nullptr;
             check(vkMapMemory(device, inputs.memory, 0, VK_WHOLE_SIZE, 0, &mapped), "vkMapMemory");
             inputData = static_cast<float*>(mapped);
@@ -348,11 +384,12 @@ namespace {
             if (device == VK_NULL_HANDLE) return;
             vkDeviceWaitIdle(device);
             for (auto& arena : arenas) destroy(arena.buffer);
+            releaseEncoder();
             destroy(work);
             destroy(hostUpload);
             destroy(hostDownload);
             for (auto& store : stores) destroy(store.buffer);
-            for (const StepShader& step : {roundStep, quantStep, convolveStep, recurStep, gateStep, mixStep, writeStep, normStep, activationStep, addStep, rowsStep, layerStep, scoreStep, topStep, attendStep, blockQuantStep, routeStep, mixExpertsStep, expertStep, argsStep}) {
+            for (const StepShader& step : {roundStep, quantStep, convolveStep, recurStep, gateStep, mixStep, writeStep, normStep, activationStep, addStep, rowsStep, layerStep, scoreStep, topStep, attendStep, blockQuantStep, routeStep, mixExpertsStep, expertStep, argsStep, matmulStep, encoderAttendStep}) {
                 if (step.pipeline != VK_NULL_HANDLE) vkDestroyPipeline(device, step.pipeline, nullptr);
                 if (step.module != VK_NULL_HANDLE) vkDestroyShaderModule(device, step.module, nullptr);
             }
@@ -370,6 +407,7 @@ namespace {
             destroy(inputs);
             destroy(outputs);
             destroy(staging);
+            destroy(activations);
             destroy(expertInputs);
             destroy(expertOutputs);
             if (descriptorPool != VK_NULL_HANDLE) vkDestroyDescriptorPool(device, descriptorPool, nullptr);
@@ -377,6 +415,10 @@ namespace {
             if (shader != VK_NULL_HANDLE) vkDestroyShaderModule(device, shader, nullptr);
             if (fp8Pipeline != VK_NULL_HANDLE) vkDestroyPipeline(device, fp8Pipeline, nullptr);
             if (fp8Shader != VK_NULL_HANDLE) vkDestroyShaderModule(device, fp8Shader, nullptr);
+            for (std::size_t f = 0; f < 3; ++f) {
+                if (blockPipeline[f] != VK_NULL_HANDLE) vkDestroyPipeline(device, blockPipeline[f], nullptr);
+                if (blockShader[f] != VK_NULL_HANDLE) vkDestroyShaderModule(device, blockShader[f], nullptr);
+            }
             if (pipelineLayout != VK_NULL_HANDLE) vkDestroyPipelineLayout(device, pipelineLayout, nullptr);
             if (setLayout != VK_NULL_HANDLE) vkDestroyDescriptorSetLayout(device, setLayout, nullptr);
             if (fence != VK_NULL_HANDLE) vkDestroyFence(device, fence, nullptr);
@@ -387,12 +429,18 @@ namespace {
         MatrixId addMatrix(const std::uint16_t* weights, std::size_t rows, std::size_t columns) override {
             if (columns % 8 != 0) throw std::runtime_error("matrix width must be a multiple of 8");
             const std::size_t bytes = rows * columns * 2;
-            return place({{reinterpret_cast<const std::uint8_t*>(weights), bytes}}, rows, columns, false);
+            return place({{reinterpret_cast<const std::uint8_t*>(weights), bytes}}, rows, columns, std::uint8_t{0});
         }
 
         MatrixId addMatrixFp8(const std::uint8_t* codes, const std::uint8_t* exponents, std::size_t rows, std::size_t columns) override {
             if (columns % 32 != 0) throw std::runtime_error("the width of an FP8 matrix must be a multiple of 32");
-            return place({{codes, rows * columns}, {exponents, rows * (columns / 32)}}, rows, columns, true);
+            return place({{codes, rows * columns}, {exponents, rows * (columns / 32)}}, rows, columns, std::uint8_t{1});
+        }
+
+        MatrixId addMatrixBlocks(BlockFormat format, const std::uint8_t* blocks, std::size_t rows, std::size_t columns) override {
+            const std::size_t weights = format == BlockFormat::q8_0 ? 32 : 256, bytes = format == BlockFormat::q8_0 ? 34 : format == BlockFormat::q6_k ? 210 : 144;
+            if (rows == 0 || columns == 0 || columns % weights != 0) throw std::runtime_error("the width of a matrix of blocks must be a whole number of blocks");
+            return place({{blocks, rows * (columns / weights) * bytes}}, rows, columns, static_cast<std::uint8_t>(2 + static_cast<int>(format)));
         }
 
         void run(std::span<const Operation> operations) override {
@@ -424,7 +472,7 @@ namespace {
             VkPipeline    running = VK_NULL_HANDLE;
             for (std::size_t i = 0; i < operations.size(); ++i) {
                 const Matrix&    m      = matrices[operations[i].matrix.value];
-                const VkPipeline wanted = m.fp8 ? fp8Pipeline : pipeline;
+                const VkPipeline wanted = pipelineOf(m);
                 if (wanted != running) {
                     vkCmdBindPipeline(command, VK_PIPELINE_BIND_POINT_COMPUTE, wanted);
                     running = wanted;
@@ -442,8 +490,71 @@ namespace {
                 std::memcpy(operations[i].y, outputData + outputOffsets[i], matrices[operations[i].matrix.value].rows * sizeof(float));
         }
 
+        void matmul(const std::uint16_t* weights, std::size_t rows, std::size_t columns, const float* x, std::size_t count, float* y) override {
+            const std::size_t weightBytes = rows * columns * 2;
+            if (rows == 0 || columns == 0 || columns % 4 != 0 || weightBytes > encoderWeightBytes || rows * sizeof(float) > encoderIoBytes || columns * sizeof(float) > encoderIoBytes || (rows + 31) / 32 > maxGroups)
+                throw std::runtime_error("unsupported matrix of the encoder");
+            reserveEncoder();
+            // A submission takes what fits the two regions, what one dispatch counts in workgroups of 32 vectors, and no more work
+            // than a slow adapter does well within a second.
+            const std::size_t fit = std::min({encoderIoBytes / (std::max(rows, columns) * sizeof(float)), std::size_t{maxGroupsDown} * 32,
+                                              std::max<std::size_t>(32, encoderWork / (rows * columns))});
+            for (std::size_t at = 0; at < count; at += fit) {
+                const std::size_t part = std::min(fit, count - at);
+                std::memcpy(encoderSent + encoderWeightBytes, x + at * columns, part * columns * sizeof(float));
+                if (at == 0) std::memcpy(encoderSent, weights, weightBytes);
+                begin();
+                if (at == 0) copyRegion(encoderUpload.buffer, 0, encoder.buffer, 0, weightBytes);
+                copyRegion(encoderUpload.buffer, encoderWeightBytes, encoder.buffer, encoderWeightBytes, part * columns * sizeof(float));
+                barrier();
+                dispatchEncoder(matmulStep.pipeline, {static_cast<std::uint32_t>(rows), static_cast<std::uint32_t>(columns), static_cast<std::uint32_t>(part)},
+                                static_cast<std::uint32_t>((rows + 31) / 32), static_cast<std::uint32_t>((part + 31) / 32));
+                barrier();
+                copyRegion(encoder.buffer, encoderWeightBytes + encoderIoBytes, encoderDownload.buffer, 0, part * rows * sizeof(float));
+                submitAndWait();
+                std::memcpy(y + at * rows, encoderReceived, part * rows * sizeof(float));
+            }
+        }
+
+        void attend(const float* q, const float* k, const float* v, std::size_t count, std::size_t width, std::size_t headDim, float* out) override {
+            const std::size_t head = count * headDim * sizeof(float);
+            if (count == 0 || headDim == 0 || headDim % 4 != 0 || headDim > 256 || width % headDim != 0 || 3 * head > encoderIoBytes)
+                throw std::runtime_error("unsupported attention of the encoder");
+            reserveEncoder();
+            const float         scale   = 1.0F / std::sqrt(static_cast<float>(headDim));
+            const std::size_t   queries = std::min<std::size_t>(maxGroups, std::max<std::size_t>(64, encoderWork / (count * 2 * headDim)));
+            float* const        sent    = reinterpret_cast<float*>(encoderSent + encoderWeightBytes);
+            const float* const  received = reinterpret_cast<const float*>(encoderReceived);
+            for (std::size_t at = 0; at < width; at += headDim) {
+                const float* const from[3] = {q, k, v};
+                for (std::size_t m = 0; m < 3; ++m)
+                    for (std::size_t n = 0; n < count; ++n) std::memcpy(sent + (m * count + n) * headDim, from[m] + n * width + at, headDim * sizeof(float));
+                for (std::size_t first = 0; first < count; first += queries) {
+                    const std::size_t part = std::min(queries, count - first);
+                    begin();
+                    if (first == 0) copyRegion(encoderUpload.buffer, encoderWeightBytes, encoder.buffer, encoderWeightBytes, 3 * head);
+                    barrier();
+                    dispatchEncoder(encoderAttendStep.pipeline,
+                                    {static_cast<std::uint32_t>(count), static_cast<std::uint32_t>(headDim), static_cast<std::uint32_t>(first), static_cast<std::uint32_t>(part), std::bit_cast<std::uint32_t>(scale)},
+                                    static_cast<std::uint32_t>(part), 1);
+                    barrier();
+                    if (first + part == count) copyRegion(encoder.buffer, encoderWeightBytes + encoderIoBytes, encoderDownload.buffer, 0, head);
+                    submitAndWait();
+                }
+                for (std::size_t n = 0; n < count; ++n) std::memcpy(out + n * width + at, received + n * headDim, headDim * sizeof(float));
+            }
+        }
+
+        void releaseEncoder() override {
+            destroy(encoder);
+            destroy(encoderUpload);
+            destroy(encoderDownload);
+            encoderSent     = nullptr;
+            encoderReceived = nullptr;
+        }
+
         MatrixId addData(const void* data, std::size_t bytes) override {
-            return place({{static_cast<const std::uint8_t*>(data), bytes}}, 1, bytes, false);
+            return place({{static_cast<const std::uint8_t*>(data), bytes}}, 1, bytes, std::uint8_t{0});
         }
 
         void reserveWorkingMemory(std::size_t floats) override {
@@ -477,6 +588,9 @@ namespace {
                 if (step.kind == Program::Kind::upload) uploaded += step.count;
                 if (step.kind == Program::Kind::download) downloaded += step.count;
             }
+            // Before any recording: a new table of the activation is a submission of its own.
+            for (const auto& step : program.steps())
+                if (step.kind == Program::Kind::clampedRelu2) activationTable(step.epsilon);
             // Before any recording: growing a transfer buffer destroys the previous one.
             grow(hostUpload, uploadData, uploadFloats, uploaded, VK_BUFFER_USAGE_TRANSFER_SRC_BIT, VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT);
             grow(hostDownload, downloadData, downloadFloats, downloaded, VK_BUFFER_USAGE_TRANSFER_DST_BIT,
@@ -529,7 +643,7 @@ namespace {
             integerExperts = integer;
             latent      = static_cast<std::uint32_t>(latentSize);
             hidden      = static_cast<std::uint32_t>(hiddenSize);
-            clampScale  = clamp;
+            activationAt = activationTable(clamp);
             quantize    = quantizeActivation;
             codeWords   = hidden * latent / 8;    // one matrix: 4 bits per weight
             scaleWords1 = hidden * (latent / 32) / 4;
@@ -561,23 +675,23 @@ namespace {
                 setInfo.descriptorSetCount = 1;
                 setInfo.pSetLayouts        = &expertSetLayout;
                 check(vkAllocateDescriptorSets(device, &setInfo, &arena.set), "vkAllocateDescriptorSets");
-                VkDescriptorBufferInfo buffers[2] = {{arena.buffer.buffer, 0, VK_WHOLE_SIZE}, {scratch.buffer, 0, VK_WHOLE_SIZE}};
-                VkWriteDescriptorSet   writes[2]{};
-                for (std::uint32_t i = 0; i < 2; ++i) {
+                VkDescriptorBufferInfo buffers[3] = {{arena.buffer.buffer, 0, VK_WHOLE_SIZE}, {scratch.buffer, 0, VK_WHOLE_SIZE}, {activations.buffer, 0, VK_WHOLE_SIZE}};
+                VkWriteDescriptorSet   writes[3]{};
+                for (std::uint32_t i = 0; i < 3; ++i) {
                     writes[i].sType           = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
                     writes[i].dstSet          = arena.set;
-                    writes[i].dstBinding      = i;
+                    writes[i].dstBinding      = i == 2 ? 3 : i;
                     writes[i].descriptorCount = 1;
                     writes[i].descriptorType  = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
                     writes[i].pBufferInfo     = &buffers[i];
                 }
-                vkUpdateDescriptorSets(device, 2, writes, 0, nullptr);
+                vkUpdateDescriptorSets(device, 3, writes, 0, nullptr);
                 if (work.buffer != VK_NULL_HANDLE) bindProgramSet(arena.buffer.buffer, arena.programSet);
                 expertArenas.push_back(arena);
                 slotCount += wanted;
                 total += arena.size;
             }
-            // The products of the experts a program routes to: the clamp of their activation is a constant of the pipeline.
+            // The products of the experts a program routes to: where the table of their activation lies is a constant of the pipeline.
             VkShaderModuleCreateInfo moduleInfo{};
             moduleInfo.sType    = VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO;
             moduleInfo.codeSize = sizeof routedExpertCode;
@@ -585,11 +699,11 @@ namespace {
             check(vkCreateShaderModule(device, &moduleInfo, nullptr, &expertStep.module), "vkCreateShaderModule");
             struct Constants {
                 std::uint32_t stops;
-                float         clampScale;
+                std::uint32_t activationAt;
             };
-            const VkSpecializationMapEntry entries[2] = {{0, offsetof(Constants, stops), sizeof(std::uint32_t)}, {1, offsetof(Constants, clampScale), sizeof(float)}};
+            const VkSpecializationMapEntry entries[2] = {{0, offsetof(Constants, stops), sizeof(std::uint32_t)}, {1, offsetof(Constants, activationAt), sizeof(std::uint32_t)}};
             for (std::uint32_t stops = 0; stops < 2; ++stops) {
-                const Constants             constants{stops, clamp};
+                const Constants             constants{stops, activationAt};
                 const VkSpecializationInfo  specialised{2, entries, sizeof constants, &constants};
                 VkComputePipelineCreateInfo info{};
                 info.sType                     = VK_STRUCTURE_TYPE_COMPUTE_PIPELINE_CREATE_INFO;
@@ -672,7 +786,7 @@ namespace {
             for (std::uint32_t k = 0; k < pendingExperts; ++k) {   // hidden = activation(W1 latent)
                 const std::uint32_t base = (slots[k] % slotsPerArena) * slotWords;
                 bind(slots[k]);
-                const ExpertPush push{hidden, latent / 32, base, base + codeWords, 0, rawBase + k * hidden, 1, clampScale};
+                const ExpertPush push{hidden, latent / 32, base, base + codeWords, 0, rawBase + k * hidden, 1, activationAt};
                 vkCmdPushConstants(expertCommand, expertPipelineLayout, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof push, &push);
                 vkCmdDispatch(expertCommand, (hidden + 63) / 64, 1, 1);
             }
@@ -690,7 +804,7 @@ namespace {
             for (std::uint32_t k = 0; k < pendingExperts; ++k) {   // output = W2 hidden
                 const std::uint32_t base = (slots[k] % slotsPerArena) * slotWords + codeWords + scaleWords1;
                 bind(slots[k]);
-                const ExpertPush push{latent, hidden / 32, base, base + codeWords, (quantize ? quantBase : rawBase) + k * hidden, outBase + k * latent, 0, clampScale};
+                const ExpertPush push{latent, hidden / 32, base, base + codeWords, (quantize ? quantBase : rawBase) + k * hidden, outBase + k * latent, 0, activationAt};
                 vkCmdPushConstants(expertCommand, expertPipelineLayout, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof push, &push);
                 vkCmdDispatch(expertCommand, (latent + 63) / 64, 1, 1);
             }
@@ -714,7 +828,7 @@ namespace {
             for (std::uint32_t k = 0; k < pendingExperts; ++k) {   // hidden = activation(W1 latent)
                 const std::uint32_t base = (slots[k] % slotsPerArena) * slotWords;
                 bind(slots[k]);
-                const ExpertPush push{hidden, latent / 32, base, base + codeWords, latentValues, rawBase + k * hidden, 1, clampScale, latentScales};
+                const ExpertPush push{hidden, latent / 32, base, base + codeWords, latentValues, rawBase + k * hidden, 1, activationAt, latentScales};
                 vkCmdPushConstants(expertCommand, expertPipelineLayout, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof push, &push);
                 vkCmdDispatch(expertCommand, (hidden + 63) / 64, 1, 1);
             }
@@ -725,7 +839,7 @@ namespace {
             for (std::uint32_t k = 0; k < pendingExperts; ++k) {   // output = W2 hidden
                 const std::uint32_t base = (slots[k] % slotsPerArena) * slotWords + codeWords + scaleWords1;
                 bind(slots[k]);
-                const ExpertPush push{latent, hidden / 32, base, base + codeWords, quantBase + k * (hidden / 4), outBase + k * latent, 0, clampScale, hiddenScales + k * (hidden / 32)};
+                const ExpertPush push{latent, hidden / 32, base, base + codeWords, quantBase + k * (hidden / 4), outBase + k * latent, 0, activationAt, hiddenScales + k * (hidden / 32)};
                 vkCmdPushConstants(expertCommand, expertPipelineLayout, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof push, &push);
                 vkCmdDispatch(expertCommand, (latent + 63) / 64, 1, 1);
             }
@@ -754,8 +868,9 @@ namespace {
         };
         struct Matrix {
             std::uint32_t arena, wordOffset, rows, columns;
-            bool          fp8;
+            std::uint8_t  kind;   // 0: BF16, 1: FP8, 2 + BlockFormat: blocks of a GGUF file
         };
+        VkPipeline pipelineOf(const Matrix& m) const { return m.kind == 0 ? pipeline : m.kind == 1 ? fp8Pipeline : blockPipeline[m.kind - 2]; }
         struct StepShader {
             VkShaderModule module   = VK_NULL_HANDLE;
             VkPipeline     pipeline = VK_NULL_HANDLE;
@@ -788,11 +903,13 @@ namespace {
         };
         struct ExpertPush {
             std::uint32_t rows, groups, codeOffset, scaleOffset, inputOffset, outputOffset, mode;
-            float         clampScale;
+            std::uint32_t activationAt;
             std::uint32_t inputScaleOffset = 0;   // the integer path only
         };
         static constexpr std::uint32_t maxBatch = 16;   // experts evaluated per submission
         static constexpr std::size_t expertIoFloats = 4096;   // the widest latent space of an expert
+        static constexpr std::uint32_t activationEntries = 1U << 15;   // of a table: the positive BF16 values
+        static constexpr std::uint32_t maxActivations    = 4;          // clamps a device can hold a table for
 
         static constexpr std::uint32_t noConstants  = UINT32_MAX - 1;   // the set of the steps that read no matrix
         static constexpr std::uint32_t maxArenas    = 128;
@@ -801,6 +918,62 @@ namespace {
         static constexpr VkDeviceSize  arenaBytes   = VkDeviceSize{1} << 30;
         static constexpr VkDeviceSize  stagingBytes = VkDeviceSize{64} << 20;
         static constexpr std::uint32_t ioFloats     = 1U << 20;
+
+        // The buffer of the encoder: its weights, its inputs then its outputs.
+        static constexpr std::size_t encoderWeightBytes = std::size_t{64} << 20;
+        static constexpr std::size_t encoderIoBytes     = std::size_t{32} << 20;
+        static constexpr std::size_t encoderWork        = std::size_t{4} << 30;   // products of one submission
+
+        void reserveEncoder() {
+            if (encoderReceived != nullptr) return;
+            releaseEncoder();   // what an earlier failure left
+            constexpr std::size_t       sent    = encoderWeightBytes + encoderIoBytes;
+            const VkMemoryPropertyFlags visible = VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT;
+            if (maxRange < encoderWeightBytes) throw std::runtime_error("the adapter binds buffers too small for the encoder");
+            encoder         = makeBuffer(sent + encoderIoBytes, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_SRC_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT,
+                                         VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT);
+            encoderUpload   = makeBuffer(sent, VK_BUFFER_USAGE_TRANSFER_SRC_BIT, visible, visible);
+            encoderDownload = makeBuffer(encoderIoBytes, VK_BUFFER_USAGE_TRANSFER_DST_BIT, visible | VK_MEMORY_PROPERTY_HOST_CACHED_BIT, visible);
+            void* mapped    = nullptr;
+            check(vkMapMemory(device, encoderUpload.memory, 0, VK_WHOLE_SIZE, 0, &mapped), "vkMapMemory");
+            encoderSent = static_cast<std::uint8_t*>(mapped);
+            check(vkMapMemory(device, encoderDownload.memory, 0, VK_WHOLE_SIZE, 0, &mapped), "vkMapMemory");
+            if (encoderSet == VK_NULL_HANDLE) {
+                VkDescriptorSetAllocateInfo setInfo{};
+                setInfo.sType              = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO;
+                setInfo.descriptorPool     = descriptorPool;
+                setInfo.descriptorSetCount = 1;
+                setInfo.pSetLayouts        = &setLayout;
+                check(vkAllocateDescriptorSets(device, &setInfo, &encoderSet), "vkAllocateDescriptorSets");
+            }
+            const VkDescriptorBufferInfo buffers[4] = {{encoder.buffer, 0, encoderWeightBytes}, {encoder.buffer, encoderWeightBytes, encoderIoBytes},
+                                                       {encoder.buffer, sent, encoderIoBytes}, {activations.buffer, 0, VK_WHOLE_SIZE}};
+            VkWriteDescriptorSet         writes[4]{};
+            for (std::uint32_t i = 0; i < 4; ++i) {
+                writes[i].sType           = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
+                writes[i].dstSet          = encoderSet;
+                writes[i].dstBinding      = i;
+                writes[i].descriptorCount = 1;
+                writes[i].descriptorType  = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
+                writes[i].pBufferInfo     = &buffers[i];
+            }
+            vkUpdateDescriptorSets(device, 4, writes, 0, nullptr);
+            encoderReceived = static_cast<std::uint8_t*>(mapped);   // last: the buffers are whole
+        }
+
+        void copyRegion(VkBuffer from, VkDeviceSize at, VkBuffer to, VkDeviceSize into, VkDeviceSize bytes) {
+            const VkBufferCopy region{at, into, bytes};
+            vkCmdCopyBuffer(command, from, to, 1, &region);
+        }
+
+        void dispatchEncoder(VkPipeline wanted, std::initializer_list<std::uint32_t> values, std::uint32_t across, std::uint32_t down) {
+            vkCmdBindPipeline(command, VK_PIPELINE_BIND_POINT_COMPUTE, wanted);
+            vkCmdBindDescriptorSets(command, VK_PIPELINE_BIND_POINT_COMPUTE, pipelineLayout, 0, 1, &encoderSet, 0, nullptr);
+            StepPush push{};
+            std::copy(values.begin(), values.end(), push.values);
+            vkCmdPushConstants(command, pipelineLayout, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof push, &push);
+            vkCmdDispatch(command, across, down, 1);
+        }
 
         static bool overlap(const std::vector<Range>& ranges, const Range& wanted) {
             return std::any_of(ranges.begin(), ranges.end(), [&](const Range& r) { return r.space == wanted.space && r.begin < wanted.end && wanted.begin < r.end; });
@@ -932,7 +1105,7 @@ namespace {
                 const Matrix& m = matrices.at(step.matrix.value);
                 apart(in(at[1], m.rows), {in(at[0], m.columns)});
                 order(recording, {in(at[0], m.columns)}, {in(at[1], m.rows)});
-                dispatch(recording, m.fp8 ? fp8Pipeline : pipeline, m.arena, {m.rows, m.columns, m.wordOffset, at[0], at[1]}, m.rows);
+                dispatch(recording, pipelineOf(m), m.arena, {m.rows, m.columns, m.wordOffset, at[0], at[1]}, m.rows);
                 return;
             }
             case Kind::roundBf16:
@@ -978,7 +1151,7 @@ namespace {
             }
             case Kind::clampedRelu2:
                 order(recording, {in(at[0], n)}, {in(at[0], n)});
-                dispatch(recording, activationStep.pipeline, any, {n, at[0], bits(step.epsilon)}, n);
+                dispatch(recording, activationStep.pipeline, any, {n, at[0], activationTable(step.epsilon)}, n);
                 return;
             case Kind::add:
                 if (at[0] != at[1]) apart(in(at[1], n), {in(at[0], n)});
@@ -1143,6 +1316,25 @@ namespace {
             }
         }
 
+        /// Where the table of the activation clamped at `scale` starts; made by the CPU kernel the first time it is asked for, so that the device
+        /// gives its bits whatever the precision of its tanh. The first call for a scale submits a copy: not while a program is recorded.
+        std::uint32_t activationTable(float scale) {
+            const auto known = std::find(activationScales.begin(), activationScales.end(), scale);
+            const auto index = static_cast<std::uint32_t>(known - activationScales.begin());
+            if (known != activationScales.end()) return index * activationEntries;
+            if (index == maxActivations) throw std::runtime_error("too many clamps of the activation on one device");
+            std::vector<float> values(activationEntries);
+            for (std::uint32_t i = 0; i < activationEntries; ++i) values[i] = std::bit_cast<float>(i << 16);
+            kernels::clampedRelu2(values.data(), values.size(), scale);
+            std::memcpy(stagingData, values.data(), values.size() * sizeof(float));
+            begin();
+            const VkBufferCopy region{0, VkDeviceSize{index} * activationEntries * sizeof(float), values.size() * sizeof(float)};
+            vkCmdCopyBuffer(command, staging.buffer, activations.buffer, 1, &region);
+            submitAndWait();
+            activationScales.push_back(scale);
+            return index * activationEntries;
+        }
+
         /// Makes a host buffer of the programs hold at least `wanted` floats, and maps it.
         void grow(Buffer& buffer, float*& data, std::size_t& size, std::size_t wanted, VkBufferUsageFlags usage, VkMemoryPropertyFlags properties) {
             if (wanted <= size) return;
@@ -1157,7 +1349,7 @@ namespace {
             size = floats;
         }
 
-        /// The set of the programs for one buffer of constants: it, then the working memory twice.
+        /// The set of the programs for one buffer of constants: it, then the working memory twice, then the table of the activation.
         void bindProgramSet(VkBuffer constants, VkDescriptorSet& set) {
             VkDescriptorSetAllocateInfo setInfo{};
             setInfo.sType              = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO;
@@ -1165,9 +1357,9 @@ namespace {
             setInfo.descriptorSetCount = 1;
             setInfo.pSetLayouts        = &setLayout;
             check(vkAllocateDescriptorSets(device, &setInfo, &set), "vkAllocateDescriptorSets");
-            const VkDescriptorBufferInfo buffers[3] = {{constants, 0, VK_WHOLE_SIZE}, {work.buffer, 0, VK_WHOLE_SIZE}, {work.buffer, 0, VK_WHOLE_SIZE}};
-            VkWriteDescriptorSet         writes[3]{};
-            for (std::uint32_t i = 0; i < 3; ++i) {
+            const VkDescriptorBufferInfo buffers[4] = {{constants, 0, VK_WHOLE_SIZE}, {work.buffer, 0, VK_WHOLE_SIZE}, {work.buffer, 0, VK_WHOLE_SIZE}, {activations.buffer, 0, VK_WHOLE_SIZE}};
+            VkWriteDescriptorSet         writes[4]{};
+            for (std::uint32_t i = 0; i < 4; ++i) {
                 writes[i].sType           = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
                 writes[i].dstSet          = set;
                 writes[i].dstBinding      = i;
@@ -1175,11 +1367,11 @@ namespace {
                 writes[i].descriptorType  = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
                 writes[i].pBufferInfo     = &buffers[i];
             }
-            vkUpdateDescriptorSets(device, 3, writes, 0, nullptr);
+            vkUpdateDescriptorSets(device, 4, writes, 0, nullptr);
         }
 
         /// Copies the parts of a matrix, one after the other, to the end of the last arena.
-        MatrixId place(std::initializer_list<Part> parts, std::size_t rows, std::size_t columns, bool fp8) {
+        MatrixId place(std::initializer_list<Part> parts, std::size_t rows, std::size_t columns, std::uint8_t kind) {
             VkDeviceSize bytes = 0;
             for (const auto& part : parts) bytes += part.bytes;
             // The shaders read 32-bit words: a matrix that fills its own arena must not end in the middle of one.
@@ -1228,7 +1420,7 @@ namespace {
                 }
             arena.used += (bytes + 15) / 16 * 16;
             total += bytes;
-            matrices.push_back({static_cast<std::uint32_t>(arenas.size() - 1), static_cast<std::uint32_t>(offset / 4), static_cast<std::uint32_t>(rows), static_cast<std::uint32_t>(columns), fp8});
+            matrices.push_back({static_cast<std::uint32_t>(arenas.size() - 1), static_cast<std::uint32_t>(offset / 4), static_cast<std::uint32_t>(rows), static_cast<std::uint32_t>(columns), kind});
             return {static_cast<std::uint32_t>(matrices.size() - 1)};
         }
 
@@ -1297,6 +1489,8 @@ namespace {
         VkPipeline                       pipeline       = VK_NULL_HANDLE;
         VkShaderModule                   fp8Shader      = VK_NULL_HANDLE;
         VkPipeline                       fp8Pipeline    = VK_NULL_HANDLE;
+        VkShaderModule                   blockShader[3]   = {VK_NULL_HANDLE, VK_NULL_HANDLE, VK_NULL_HANDLE};
+        VkPipeline                       blockPipeline[3] = {VK_NULL_HANDLE, VK_NULL_HANDLE, VK_NULL_HANDLE};
         VkDescriptorPool                 descriptorPool = VK_NULL_HANDLE;
         VkCommandBuffer                  expertCommand = VK_NULL_HANDLE;
         VkFence                          expertFence   = VK_NULL_HANDLE;
@@ -1311,7 +1505,9 @@ namespace {
         bool                             hasIntegerDot = false, integerExperts = false;
         VkShaderModule                   integerShader = VK_NULL_HANDLE, integerQuantShader = VK_NULL_HANDLE;
         VkPipeline                       integerMatvec = VK_NULL_HANDLE, integerQuant = VK_NULL_HANDLE;
-        float                            clampScale = 16.0F;
+        std::uint32_t                    activationAt = 0;   // of the experts, in the tables
+        Buffer                           activations;
+        std::vector<float>               activationScales;
         bool                             quantize   = true;
         Buffer                           inputs, outputs, staging, expertInputs, expertOutputs;
         float *                          expertInputData = nullptr, *expertOutputData = nullptr;
@@ -1332,9 +1528,12 @@ namespace {
         std::vector<std::uint32_t>         marked;   // the part of each timestamp of the program
         std::array<double, Program::parts> seconds{};
         std::vector<Store>               stores;
-        StepShader                       roundStep, quantStep, convolveStep, recurStep, gateStep, mixStep, writeStep, normStep, activationStep, addStep, rowsStep, layerStep, scoreStep, topStep, attendStep, blockQuantStep, routeStep, mixExpertsStep, expertStep, argsStep;
+        StepShader                       roundStep, quantStep, convolveStep, recurStep, gateStep, mixStep, writeStep, normStep, activationStep, addStep, rowsStep, layerStep, scoreStep, topStep, attendStep, blockQuantStep, routeStep, mixExpertsStep, expertStep, argsStep, matmulStep, encoderAttendStep;
+        Buffer                           encoder, encoderUpload, encoderDownload;
+        std::uint8_t *                   encoderSent = nullptr, *encoderReceived = nullptr;
+        VkDescriptorSet                  encoderSet = VK_NULL_HANDLE;
         VkDeviceSize                     maxRange = 0;
-        std::uint32_t                    maxGroups = 0;
+        std::uint32_t                    maxGroups = 0, maxGroupsDown = 0;
         std::string                      deviceName;
     };
 

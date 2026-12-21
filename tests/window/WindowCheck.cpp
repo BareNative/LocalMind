@@ -1,0 +1,307 @@
+// SPDX-License-Identifier: EUPL-1.2
+// Author: Ambroise Leclerc
+// Created: 2026-12-20
+//
+// LocalMind — tests
+// Role: Opens the native window on the real application, holds one streamed conversation in it, resizes it, captures it and closes it.
+// Thread: main thread runs the window, one driver thread talks to it | Alloc: heap
+// LLM: Not a CTest scenario: it needs a display and a web engine. A display asleep stops the page's rendering, and with it its resize events: macOS keeps it awake for the run. Exit codes: 0 passed, 1 a check failed, 2 bad use, 3 no window
+
+#include "Bindings.hpp"
+
+#include <chrono>
+#include <condition_variable>
+#include <cstdio>
+#include <cstdlib>
+#include <deque>
+#include <filesystem>
+#include <fstream>
+#include <mutex>
+#include <string>
+#include <string_view>
+#include <thread>
+
+#if !defined(WEBFRONT_NATIVE_WINDOW)
+
+int main() {
+    std::puts("window check: this build has no native window");
+    return 3;
+}
+
+#else
+
+#include <webfront/frontend/Capture.hpp>
+#if defined(__APPLE__)
+#include <unistd.h>
+#endif
+
+namespace {
+
+namespace fs = std::filesystem;
+using namespace std::chrono_literals;
+using Frontend = lm::app::WindowFrontend;
+
+/// Keeps the display on until this process ends. An answer of a real model takes many minutes without any input, and WebKit
+/// sends no resize event to a page that is not drawn.
+void keepDisplayAwake() {
+#if defined(__APPLE__)
+    // -u turns a display already asleep back on; -w ends caffeinate with this process, however it ends.
+    const std::string command = "/usr/bin/caffeinate -d -i -u -w " + std::to_string(getpid()) + " >/dev/null 2>&1 &";
+    if (std::system(command.c_str()) != 0) std::puts("window check: the display may sleep during the run");
+#endif
+}
+
+/// What the page reported, in order.
+struct Reports {
+    std::mutex                                       mutex;
+    std::condition_variable                          wake;
+    std::deque<std::pair<std::string, std::string>>  queue;
+
+    void add(const std::string& name, const std::string& data) {
+        {
+            const std::scoped_lock lock(mutex);
+            queue.emplace_back(name, data);
+        }
+        wake.notify_all();
+    }
+    /// The next report of that name; empty after `timeout`, or when the page reported an error.
+    std::string next(std::string_view name, std::chrono::seconds timeout) {
+        std::unique_lock lock(mutex);
+        const auto       deadline = std::chrono::steady_clock::now() + timeout;
+        while (true) {
+            while (!queue.empty()) {
+                const auto [got, data] = queue.front();
+                queue.pop_front();
+                if (got == name) return data;
+                if (got == "error") {
+                    std::printf("  the page failed: %s\n", data.c_str());
+                    return {};
+                }
+            }
+            if (wake.wait_until(lock, deadline) == std::cv_status::timeout && queue.empty()) return {};
+        }
+    }
+};
+
+/// The number a flat JSON object gives for `key`; -1 without one.
+long number(const std::string& json, const std::string& key) {
+    const auto at = json.find("\"" + key + "\":");
+    return at == std::string::npos ? -1 : std::strtol(json.c_str() + at + key.size() + 3, nullptr, 10);
+}
+bool isTrue(const std::string& json, const std::string& key) { return json.find("\"" + key + "\":true") != std::string::npos; }
+bool laidOut(const std::string& json) { return number(json, "overflow") == 0 && isTrue(json, "composerInside"); }
+
+struct Check {
+    Reports& reports;
+    fs::path out;
+    bool     passed = true;
+
+    void expect(bool condition, const std::string& what) {
+        std::printf("  [%s] %s\n", condition ? "ok" : "FAILED", what.c_str());
+        std::fflush(stdout);
+        passed = passed && condition;
+    }
+
+    void capture(const std::string& name) {
+        const auto png = webfront::frontend::capturePng();
+        expect(png.has_value() && !png->empty(), "capture " + name + (png ? "" : ": " + png.error()));
+        if (png) std::ofstream(out / (name + ".png"), std::ios::binary).write(reinterpret_cast<const char*>(png->data()), static_cast<std::streamsize>(png->size()));
+    }
+
+    bool resize(int width, int height) {
+        bool done = false;
+        webfront::frontend::invokeOnUIThread(Frontend::uiExecutor(), [&] {
+            const auto control = Frontend::windowControl().get();
+            done               = control && (*control)->resize(width, height).has_value();
+        });
+        return done;
+    }
+
+    void drive(std::chrono::seconds answerTimeout) {
+        const auto ready = reports.next("ready", 60s);
+        expect(!ready.empty(), "the page loaded and connected");
+        if (ready.empty()) return;
+        const auto chat = reports.next("chat", answerTimeout);
+        expect(!chat.empty(), "a message sent from the page was answered");
+        if (chat.empty()) return;
+        std::printf("  conversation: %s\n", chat.c_str());
+        expect(!isTrue(chat, "failed"), "without an error");
+        // The question, the empty answer and the figures make three changes without a single streamed token.
+        expect(number(chat, "updates") > 3, "the answer was drawn as it came (" + std::to_string(number(chat, "updates")) + " changes of the page)");
+        expect(laidOut(chat), "nothing overflows the window at its first size");
+        capture("conversation");
+
+        const auto panel = reports.next("settings", 30s);
+        std::printf("  settings: %s\n", panel.c_str());
+        expect(number(panel, "fieldsets") >= 14 && number(panel, "fieldsets") == number(panel, "modes") + number(panel, "off"), "every setting is in the panel, with its automatic mode or the reason it is unavailable");
+        expect(number(panel, "groups") >= 2 && laidOut(panel), "grouped by part of the machine, nothing overflowing");
+        capture("settings");
+
+        const auto section = reports.next("benchmark", 30s);
+        std::printf("  benchmark: %s\n", section.c_str());
+        expect(number(section, "charts") >= 5 && number(section, "tables") == number(section, "charts") && number(section, "labelled") == number(section, "charts"),
+               "every chart has its table and says what it shows");
+        expect(isTrue(section, "start") && number(section, "stale") >= 1 && number(section, "losses") >= 1 && number(section, "reference") >= 1,
+               "a run can be started, the reference and a stale result are told, a loss is shown as one");
+        expect(laidOut(section), "nothing overflows");
+        capture("benchmark");
+
+        const auto effectsSection = reports.next("effects", 30s);
+        std::printf("  effects: %s\n", effectsSection.c_str());
+        expect(number(effectsSection, "rows") >= 2 && number(effectsSection, "gains") >= 1 && number(effectsSection, "losses") == 1,
+               "the effect of each setting alone shows its gains and its losses");
+        capture("effects");
+
+        if (reports.next("listening", 10s).empty()) {
+            expect(false, "the page listens for resizes");
+            return;
+        }
+        long previous = number(chat, "width");
+        // Sizes that fit the small screens of CI runners, where the first size is cut to the screen.
+        for (const auto& [name, width, height] : {std::tuple{"narrow", 720, 560}, std::tuple{"wide", 980, 700}}) {
+            expect(resize(width, height), std::string("the window took a new size: ") + name);
+            const auto layout = reports.next("resized", 20s);
+            std::printf("  %s: %s\n", name, layout.c_str());
+            const long now = number(layout, "width");
+            expect(!layout.empty() && (width < previous ? now < previous : now > previous), std::string("the page followed: ") + name);
+            expect(laidOut(layout), std::string("nothing overflows: ") + name);
+            capture(name);
+            previous = now;
+        }
+    }
+};
+
+/// The interface of the source tree with the page side of the check beside it, served before the embedded files.
+fs::path overlay(const fs::path& ui, const fs::path& script, const fs::path& out) {
+    const fs::path root = out / "page";
+    fs::create_directories(root);
+    std::ifstream in(ui / "index.html", std::ios::binary);
+    std::string   page{std::istreambuf_iterator<char>(in), {}};
+    const auto    head = page.find("</head>");
+    if (head == std::string::npos) throw std::runtime_error("no page in " + ui.string());
+    page.insert(head, "<script type=\"module\" src=\"/check.js\"></script>\n");
+    std::ofstream(root / "index.html", std::ios::binary) << page;
+    fs::copy_file(script, root / "check.js", fs::copy_options::overwrite_existing);
+    return root;
+}
+
+/// Two benchmark runs of the scripted model, so that the comparison charts have something to draw: a search that kept one value and
+/// a plain measurement, both measured on a machine that is not this one (so the page also shows what a stale result looks like).
+void writeBenchmarkFixture(const fs::path& home) {
+    const auto figure = [](double median, double spread) {
+        return "{\"median\":" + std::to_string(median) + ",\"min\":" + std::to_string(median - spread) + ",\"max\":" + std::to_string(median + spread) + "}";
+    };
+    const auto config = [&](const std::string& settings, double prompt, double generation, long long ram, long long vram) {
+        return "{\"settings\":" + settings + ",\"promptTokensPerSecond\":" + figure(prompt, 0.4) + ",\"tokensPerSecond\":" + figure(generation, 0.2) +
+               ",\"peakRamBytes\":" + std::to_string(ram) + ",\"vramBytes\":" + std::to_string(vram) + ",\"stable\":true}";
+    };
+    const std::string context = R"({"machine":{"cpu":"Another processor","cores":4,"memoryGiB":16,"gpus":[]},"model":{"repository":"localmind/mock","revision":"","bytes":0},"version":"0.0.0","promptSet":1})";
+    const std::string effects = R"({"promptChunk":[{"value":8,"over":32,"prompt":1.2,"generation":1.0,"ramBytes":0,"vramBytes":0,"diverged":false},)"
+                                R"({"value":128,"over":32,"prompt":0.8,"generation":0.99,"ramBytes":1073741824,"vramBytes":0,"diverged":false}]})";
+    const std::string search = R"({"level":"quick","promptSet":1,"reference":true,"cancelled":false,"configurations":[)" + config(R"({"device":"cpu","mtp":"off"})", 4, 2, 6LL << 30, 0) + "," +
+                               config("{}", 14, 11, 7LL << 30, 14LL << 30) + "," + config(R"({"promptChunk":8})", 16.8, 11, 7LL << 30, 14LL << 30) + "," + config(R"({"promptChunk":128})", 11.2, 10.9, 8LL << 30, 14LL << 30) +
+                               R"(],"choice":{"values":{"promptChunk":8},"why":{"promptChunk":{"value":8,"over":32,"use":"prompt","gain":0.2,"reason":"Lecture du prompt 20 % plus rapide qu'avec 32."}},"effects":)" + effects +
+                               R"(,"under":{"device":0,"fixed":{}}}})";
+    const std::string plain  = R"({"level":"quick","promptSet":1,"reference":false,"cancelled":false,"configurations":[)" + config("{}", 13.5, 10.8, 7LL << 30, 14LL << 30) + "]}";
+    const auto        record = [&](const std::string& date, const std::string& result) { return "{\"date\":\"" + date + "\",\"context\":" + context + ",\"result\":" + result + "}"; };
+    fs::create_directories(home / "results");
+    std::ofstream(home / "results" / "localmind--mock.json", std::ios::binary | std::ios::trunc)
+        << "{\"version\":1,\"records\":[" << record("2026-12-18T10:00:00Z", plain) << "," << record("2026-12-19T10:00:00Z", search) << "]}";
+}
+
+}   // namespace
+
+int main(int argc, char** argv) {
+    lm::api::Options     options;
+    std::string          model;
+    fs::path             out     = "window-check";
+    std::chrono::seconds timeout = 120s;
+    for (int i = 1; i < argc; ++i) {
+        const std::string a    = argv[i];
+        const auto        next = [&]() -> std::string { return i + 1 < argc ? argv[++i] : ""; };
+        if (a == "--mock-model") options.mockTokenizer = next();
+        else if (a == "--model") model = next();
+        else if (a == "--out") out = next();
+        else if (a == "--timeout") timeout = std::chrono::seconds(std::atol(next().c_str()));
+        else {
+            std::puts("localmind_window_check (--mock-model <tekken.json> | --model <owner/name>) [--out <dir>] [--timeout <seconds>]");
+            return 2;
+        }
+    }
+    if (options.mockTokenizer.empty() == model.empty()) {
+        std::puts("window check: give one of --mock-model and --model");
+        return 2;
+    }
+
+    std::setvbuf(stdout, nullptr, _IONBF, 0);   // what was done stays readable if the window brings the process down
+    keepDisplayAwake();
+    Reports reports;
+    Check   check{reports, out};
+    bool    started = false;
+    try {
+        fs::create_directories(out);
+        if (!options.mockTokenizer.empty()) {   // the scripted model has its own data directory: no result of a real run is read or written
+            const auto home = fs::absolute(out / "home");
+            writeBenchmarkFixture(home);
+#if defined(_WIN32)
+            _putenv_s("LOCALMIND_HOME", home.string().c_str());
+#else
+            setenv("LOCALMIND_HOME", home.c_str(), 1);
+#endif
+        }
+        const auto root = overlay(LOCALMIND_UI_DIR, LOCALMIND_WINDOW_CHECK_SCRIPT, out);
+        lm::api::start(options);
+        started = true;
+        if (!model.empty()) {
+            const auto loaded = lm::api::callNow("load", "{\"repository\":\"" + model + "\",\"contextTokens\":4096}");
+            std::printf("  load: %s\n", loaded.c_str());
+            if (loaded.find("\"error\"") != std::string::npos) throw std::runtime_error("the model did not load");
+        }
+
+        webfront::WebFrontConfig config{.window = {.title = "LocalMind", .width = 1480, .height = 960}};
+        config.documentRoot = root;
+        lm::app::App<Frontend> app{config};
+        lm::app::bind(app);
+        const auto api = lm::app::bindApi(app);
+        app.cppFunction("check.report", [&reports](const std::string& name, const std::string& data) {
+            reports.add(name, data);
+            return true;
+        });
+
+        std::thread driver([&] {
+            try {
+                check.drive(timeout);
+            }
+            catch (const std::exception& e) {
+                check.expect(false, std::string("driving the window: ") + e.what());
+            }
+            // The window may still be opening when the page never came: ask until it takes the request, or is gone.
+            for (int attempt = 0; attempt < 200 && !Frontend::requestClose(); ++attempt) std::this_thread::sleep_for(50ms);
+        });
+        bool opened = true;
+        try {
+            app.show();   // returns when the window is closed
+        }
+        catch (const std::exception& e) {
+            std::printf("  the window cannot open: %s\n", e.what());
+            opened = false;
+            reports.add("error", "no window");
+        }
+        driver.join();
+        if (opened) check.expect(true, "the window closed");
+        lm::app::exchangesClosing = true;
+        lm::api::quiesce();
+        app.shutdown();
+        lm::api::stop();
+        if (!opened) return 3;
+    }
+    catch (const std::exception& e) {
+        std::printf("window check: %s\n", e.what());
+        if (started) lm::api::stop();
+        return 1;
+    }
+    std::printf("window check: %s\n", check.passed ? "passed" : "failed");
+    return check.passed ? 0 : 1;
+}
+
+#endif

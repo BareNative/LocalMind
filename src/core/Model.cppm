@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: Apache-2.0 OR CECILL-B
+// SPDX-License-Identifier: EUPL-1.2
 // Author: Ambroise Leclerc
 // Created: 2026-12-18
 //
@@ -10,8 +10,10 @@
 module;
 #include <cstdint>
 #include <string>
+#include <string_view>
 #include <vector>
 export module lm.model;
+import lm.gguf;
 import lm.json;
 
 export namespace lm::model {
@@ -21,7 +23,8 @@ struct File {
     std::uint64_t size = 0;
 };
 
-enum class DType { bf16, f16, f32, f64, u8, i8, i16, i32, i64, boolean, f8e4m3, unknown };
+/// q8_0, q6_k and q4_k are the block formats of GGUF files (docs/adr/0019): a tensor holds blocks, not values.
+enum class DType { bf16, f16, f32, f64, u8, i8, i16, i32, i64, boolean, f8e4m3, q8_0, q6_k, q4_k, unknown };
 
 struct Tensor {
     std::string                name;
@@ -62,7 +65,7 @@ struct Architecture {
     bool          multimodal = false;
     bool          drafter    = false;        // multi-token prediction head in the checkpoint
     std::uint32_t drafterDepth = 0;
-    std::string   weightFormat;              // "MXFP4 experts + BF16 trunk", "BF16", "GGUF Q4_K_M", ...
+    std::string   weightFormat;              // "MXFP4 experts + BF16 trunk", "safetensors", "GGUF Q4_K_M", ...
     bool          engineSupported = false;   // the LocalMind engine runs this family
     std::string   supportNote;
 };
@@ -106,10 +109,39 @@ WeightSummary summarize(const std::vector<Tensor>& tensors, const Architecture& 
 /// Summary from the configuration alone, when the tensors are not known yet (nothing downloaded, no network).
 WeightSummary estimate(const Architecture& architecture, const Json& parameters, const std::vector<File>& files);
 
+/// The tensors, parameters and weight format a GGUF file gives, `header` being parsed from the start of that file. `parameters` is what a
+/// params.json or config.json beside it holds, if any. Fails with the reason when the file is not one of a dense Mistral model.
+struct GgufModel {
+    std::vector<Tensor> tensors;
+    Json                parameters;
+    std::string         weightFormat;   // "GGUF Q4_K_M"
+    std::string         refusal;        // why the engine does not run it, empty when it does
+};
+GgufModel readGguf(const gguf::Header& header, const Json& parameters);
+
 /// Files of a repository LocalMind needs to run it (weights, configuration, tokenizer), out of the file list.
 std::vector<File> neededFiles(const std::vector<File>& files);
 
-/// Reads a model directory: file list, configuration, and the tensor table of every safetensors shard.
+/// A repository as the user names it: "owner/name", or "owner/name:Q4_K_M" to say which GGUF file of a repository of quantisations to run.
+struct RepositoryRef {
+    std::string repository, quantisation;
+};
+RepositoryRef splitRepository(std::string_view id);
+/// The repository of the original model of a GGUF one, where its tokenizer and configuration are (docs/adr/0031): the name without its
+/// "-GGUF" under mistralai/, for the families of Mistral AI; empty when it cannot be told.
+std::string originalRepository(std::string_view repository);
+/// "Q4_K_M" for "Mistral-7B-Instruct-v0.3-Q4_K_M.gguf" (or "...v0.3.Q4_K_M.gguf"); empty for a file that is not a whole GGUF model (one part of several).
+std::string quantisationOf(std::string_view fileName);
+/// The GGUF file of that quantisation in a listing, empty when there is none or when several match.
+std::vector<File> ggufFile(const std::vector<File>& files, std::string_view quantisation);
+/// Reads the tensors and the parameters of a model out of the header of its GGUF file, as inspectDirectory does for a local one: sets the
+/// tensors, the shard, the parameters (those of the metadata over the ones already there), the architecture and `complete` (the file is
+/// whole). Returns the reason why the engine does not run it, empty when it does.
+std::string applyGguf(ModelInfo& info, const gguf::Header& header, const std::string& shard, std::uint64_t size);
+
+/// Reads a model directory: file list, configuration, and the tensor table of every safetensors shard, or of the GGUF file of a dense
+/// model (its tensors then carry the names of the Mistral layout, and its parameters come from the metadata of the file; a
+/// params.json or config.json beside it adds what the metadata lacks).
 ModelInfo inspectDirectory(const std::string& directory, const std::string& repository = {});
 
 Json toJson(const ModelInfo& info);

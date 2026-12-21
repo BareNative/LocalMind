@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: Apache-2.0 OR CECILL-B
+// SPDX-License-Identifier: EUPL-1.2
 // Author: Ambroise Leclerc
 // Created: 2026-12-18
 //
@@ -9,8 +9,8 @@
 
 // Mixture-of-experts models (Mistral 5): what every token reads goes to the fastest tier first (output head, trunk,
 // attention state), then the routed experts fill what is left, hottest first: VRAM, then RAM, then SSD. An expert
-// missing from the VRAM is either computed in place by the CPU or uploaded over PCIe, whichever the measured
-// throughputs make cheaper; an expert missing from the RAM is first read from the SSD with direct I/O.
+// missing from the VRAM is computed in place by the CPU, at the rate measured for its expert products; an expert missing
+// from the RAM is first read from the SSD with direct I/O.
 // Dense models (older Mistral): the unit is the layer; the head then the layers go to the VRAM in order, the rest runs on
 // the CPU, which also holds the attention cache and attends on it (EngineDense.cpp).
 //
@@ -33,6 +33,9 @@ namespace lm::plan {
 namespace {
     constexpr std::uint64_t GiB = std::uint64_t{1} << 30;
     constexpr std::uint64_t MiB = std::uint64_t{1} << 20;
+
+    /// What the expert arena keeps of a unified memory that cannot hold every expert: 320 experts of Mistral 5 Nano.
+    constexpr std::uint64_t unifiedArena = GiB;
 
     /// Share of the expert reads that the hottest `fraction` of the experts serves. Routers of 512-expert, top-10
     /// models concentrate their choices: Strata measures 86 to 95 % of hits with 42 % of the experts cached and an
@@ -61,7 +64,8 @@ namespace {
     }
 }   // namespace
 
-Machine describe(const hw::Inventory& inventory, const hw::Sample& now, const Json& memoryBench, const Json& gpuBench, const Json& diskBench) {
+Machine describe(const hw::Inventory& inventory, const hw::Sample& now, const Json& memoryBench, const Json& gpuBench, const Json& diskBench,
+                 const Json& expertBench) {
     Machine m;
     m.name    = inventory.hostName.empty() ? "this machine" : inventory.hostName;
     m.cores   = inventory.cpu.physicalCores;
@@ -100,6 +104,9 @@ Machine describe(const hw::Inventory& inventory, const hw::Sample& now, const Js
     m.ramGBps = memoryBench["copyGBpsAllThreads"].asNumber() * 2.0;   // a read-only stream moves twice what a copy does
     if (m.ramGBps <= 0) m.ramGBps = 30.0;
     if (m.hasGpu && (m.unified || integrated)) m.gpuGBps = m.ramGBps * 1.5;   // a carve-out sits in the same memory chips
+    // Not measured: half a gigabyte per second and per core, about what the scalar kernels reach.
+    m.expertGBps = expertBench["GBps"].asNumber();
+    if (m.expertGBps <= 0) m.expertGBps = std::min(m.ramGBps, 0.5 * std::max(1U, m.cores));
     m.ssdGBps = std::max(diskBench["parallelGBps"].asNumber(), diskBench["sequentialGBps"].asNumber());
     // A download goes to the volume of the hub cache; when the inventory does not say which it is, the roomiest volume.
     const auto cacheDisk = std::find_if(inventory.disks.begin(), inventory.disks.end(), [](const hw::Disk& d) { return d.holdsModelCache; });
@@ -110,13 +117,21 @@ Machine describe(const hw::Inventory& inventory, const hw::Sample& now, const Js
         for (const auto& d : inventory.disks)
             if (d.transport == "nvme" && d.linkSpeedGTs > 0) m.ssdGBps = std::max(m.ssdGBps, d.linkSpeedGTs * d.linkWidth / 8.0 * 0.6);
     }
-    m.measured = memoryBench.isObject() && (gpuBench.isObject() || !m.hasGpu || m.unified) && diskBench.isObject();
+    m.measured = memoryBench.isObject() && (gpuBench.isObject() || !m.hasGpu || m.unified) && diskBench.isObject() && expertBench.isObject();
     return m;
 }
 
+void apply(const settings::Values& values, Request& request) {
+    request.contextTokens = static_cast<std::uint64_t>(values.get("contextTokens").asInt(static_cast<std::int64_t>(request.contextTokens)));
+    if (const auto v = values.get("mtp"); v.isString() && v.str() != "auto") request.drafter = v.str() == "on";
+    request.trainedQuantization = values.get("fp8Emulation").asBool(request.trainedQuantization);
+    if (const auto v = values.get("vramGiB"); v.isNumber()) request.vramLimitBytes = static_cast<std::uint64_t>(v.asNumber() * static_cast<double>(std::uint64_t{1} << 30));
+}
+
 std::vector<Machine> presets() {
+    // Throughputs measured on the target machines (issues #65 and #66, README); `assumptions` says which figures are not.
     const auto make = [](const char* name, const char* gpu, bool unified, double vramGiB, double ramGiB, unsigned cores, double ram, double pcie, double ssd, double gpuRate,
-                         const char* assumptions) {
+                         double expertRate, const char* assumptions) {
         Machine m;
         m.name         = name;
         m.gpuName      = gpu;
@@ -130,16 +145,19 @@ std::vector<Machine> presets() {
         m.pcieGBps     = pcie;
         m.ssdGBps      = ssd;
         m.gpuGBps      = gpuRate;
+        m.expertGBps   = expertRate;
         m.assumptions  = assumptions;
         return m;
     };
     return {
-        make("Windows · Core i7 + GeForce RTX 4060 Ti 16 Go", "GeForce RTX 4060 Ti 16 GB", false, 15.0, 26.0, 8, 50, 10, 3.5, 120,
-             "32 Gio de RAM supposés ; la 4060 Ti est câblée en PCIe 4.0 x8 (environ 10 Go/s utiles) ; NVMe PCIe 4.0"),
-        make("Linux · Ryzen 9 3900 + Radeon AI PRO R9700 32 Go", "Radeon AI PRO R9700", false, 30.5, 80.0, 12, 32, 23, 6, 150,
-             "96 Gio de DDR4, PCIe 4.0 x16, NVMe PCIe 4.0"),
-        make("macOS · Apple M2, 16 Go unifiés", "Apple M2", true, 11.0, 11.0, 4, 60, 0, 2.5, 60, "environ 11 Gio utilisables sur 16 ; SSD interne"),
-        make("AMD Strix Halo, 128 Go unifiés", "Radeon 8060S", true, 110.0, 110.0, 16, 110, 0, 5, 110, "LPDDR5X-8000 quatre canaux, GTT porté à environ 112 Gio"),
+        make("Windows · Core i7-8700 + GeForce RTX 4060 Ti 16 Go", "GeForce RTX 4060 Ti 16 GB", false, 15.6, 12.5, 6, 23, 6.5, 1.5, 65, 12.8,
+             "mesuré sur une machine de 16 Go de RAM (12,5 Gio disponibles) ; NVMe PCIe 3.0"),
+        make("Linux · Ryzen 9 3900X + Radeon AI PRO R9700 32 Go", "Radeon AI PRO R9700", false, 30.5, 80.0, 12, 32, 23, 6.6, 150, 6,
+             "96 Gio de DDR4 ; débits du GPU et du SSD mesurés, ceux de la mémoire, du lien PCIe et du calcul des experts supposés"),
+        make("macOS · Apple M2, 16 Go unifiés", "Apple M2", true, 11.0, 11.0, 8, 75, 44, 3.4, 8, 5.7,
+             "environ 11 Gio utilisables sur 16 ; SSD interne ; débit du GPU tiré d'une génération mesurée"),
+        make("AMD Strix Halo, 128 Go unifiés", "Radeon 8060S", true, 110.0, 110.0, 16, 110, 0, 5, 110, 8,
+             "machine non mesurée : tout est supposé (LPDDR5X-8000 quatre canaux, GTT porté à environ 112 Gio)"),
     };
 }
 
@@ -183,8 +201,10 @@ Plan place(const model::ModelInfo& model, const Machine& machine, const Request&
         plan.notes.push_back("Espace disque insuffisant pour télécharger le modèle : " + gib(model.downloadBytes) + " nécessaires, " + gib(machine.ssdFreeBytes) + " libres.");
     }
 
-    const double gpuRate = machine.gpuGBps * 1.0e9, ramRate = machine.ramGBps * 1.0e9, pcieRate = machine.pcieGBps * 1.0e9, ssdRate = machine.ssdGBps * 1.0e9;
-    double       seconds = 0;   // per token
+    const double gpuRate = machine.gpuGBps * 1.0e9, ramRate = machine.ramGBps * 1.0e9, ssdRate = machine.ssdGBps * 1.0e9;
+    // Computing an expert is slower than reading it: the processor serves its experts at the lower of the two rates.
+    const double expertRate = machine.expertGBps > 0 ? std::min(machine.expertGBps * 1.0e9, ramRate) : ramRate;
+    double       seconds    = 0;   // per token
 
     if (a.family == model::Family::nemochonk && w.expertCount > 0 && w.bytesPerExpert > 0) {
         // Attention state: the sparse layers keep, per token, an FP8 key and value of the model's KV width and an
@@ -195,29 +215,48 @@ Plan place(const model::ModelInfo& model, const Machine& machine, const Request&
         const std::uint64_t head          = w.headBytes;
         const std::uint64_t essential     = trunk + head + stateBytes;
         bool                trunkOnGpu    = machine.hasGpu && take(vram, essential);
+        bool                trunkPaged    = false;   // on one pool, too large for it: the device takes what fits of it
+        std::uint64_t       onDevice      = 0;
         if (trunkOnGpu) {
             add("Tronc (mixers, experts partagés, routeurs)", Tier::vram, trunk, "lu à chaque token ; FP8 là où le modèle fournit ses échelles");
             add("Tête de sortie", Tier::vram, head, "BF16, lue à chaque token");
             add("État d'attention (" + std::to_string(request.contextTokens) + " tokens)", Tier::vram, stateBytes, "clés/valeurs FP8 + état GDP");
         }
         else {
-            if (machine.hasGpu) plan.notes.push_back("Le tronc (" + gib(essential) + ") ne tient pas dans la mémoire du GPU : le modèle s'exécute sur le CPU.");
-            if (!take(ram, essential)) {
+            const bool inRam = take(ram, essential);
+            trunkPaged       = !inRam && machine.hasGpu && machine.unified;
+            if (machine.hasGpu && !trunkPaged) plan.notes.push_back("Le tronc (" + gib(essential) + ") ne tient pas dans la mémoire du GPU : le modèle s'exécute sur le CPU.");
+            if (!inRam) {
                 plan.fits = false;
                 plan.notes.push_back("Le tronc (" + gib(essential) + ") ne tient pas en mémoire.");
             }
-            add("Tronc + tête + état d'attention", Tier::ram, essential, "calculé par le CPU");
+            if (!trunkPaged) add("Tronc + tête + état d'attention", Tier::ram, essential, "calculé par le CPU");
         }
         // One embedding row per token: never worth VRAM.
         if (take(ram, w.embeddingBytes)) add("Table d'embeddings", Tier::ram, w.embeddingBytes, "une ligne par token");
         else add("Table d'embeddings", Tier::ssd, w.embeddingBytes, "une ligne par token, lecture directe");
+        // The BF16 weights of the tower are never kept in device memory: with a GPU they pass through it layer by layer (ADR 0026),
+        // and without one the CPU computes it. Kept in memory, it is read once; otherwise each new image may read it again
+        // from the storage.
         if (request.vision && w.visionBytes > 0) {
-            if (trunkOnGpu && take(vram, w.visionBytes / 2)) add("Encodeur vision", Tier::vram, w.visionBytes / 2, "FP8");
-            else if (take(ram, w.visionBytes)) add("Encodeur vision", Tier::ram, w.visionBytes);
-            else add("Encodeur vision", Tier::ssd, w.visionBytes, "chargé à la demande");
+            if (take(ram, w.visionBytes)) add("Encodeur vision", Tier::ram, w.visionBytes, machine.hasGpu ? "BF16, passé au GPU couche par couche ; lu à la première image" : "BF16, calculé par le CPU ; lu à la première image");
+            else add("Encodeur vision", Tier::ssd, w.visionBytes, "lu à la demande");
         }
         else if (w.visionBytes > 0)
             add("Encodeur vision", Tier::ssd, w.visionBytes, "non chargé (pas d'image)");
+        // What the engine keeps free for the encoder's buffers while it reads an image.
+        if (request.vision && w.visionBytes > 0 && machine.hasGpu && take(vram, 512 * MiB))
+            add("Marge de l'encodeur vision", Tier::vram, 512 * MiB, "libre hors des images");
+
+        // Before the experts take what is left: the engine places the layers one by one, and what of the trunk the device
+        // holds is read at every token, which no expert of the arena is (ADR 0027).
+        if (trunkPaged) {
+            onDevice = std::min({essential, vramLeft, ram - std::min(ram, unifiedArena)});
+            take(vram, onDevice);
+            add("Tronc + tête (part sur le GPU)", Tier::vram, onDevice, "couches placées une à une, tant qu'elles tiennent");
+            add("Tronc + tête + état d'attention (reste)", Tier::ram, essential - onDevice, "calculé par le CPU");
+            plan.notes.push_back("Le tronc (" + gib(essential) + ") ne tient qu'en partie dans la mémoire du GPU : " + gib(onDevice) + " y sont, le reste est calculé par le CPU.");
+        }
 
         // Experts: hottest first. The drafter of multi-token prediction is loaded only where it was measured to pay (ADR
         // 0010): a machine that computes on its CPU and keeps every routed expert in memory beside it. On a GPU the pass
@@ -233,7 +272,11 @@ Plan place(const model::ModelInfo& model, const Machine& machine, const Request&
             add("Tête MTP (prédiction multi-tokens)", Tier::ssd, drafterCost,
                 machine.hasGpu ? "non chargée : sur GPU, elle ralentit la génération" : "non chargée : elle n'est utile que si tous les experts restent en mémoire avec elle");
 
-        plan.expertsVram = static_cast<std::uint32_t>(std::min<std::uint64_t>(w.expertCount, fastBudget / per));
+        // On one pool, what the device's expert cache takes is taken from the arena the experts on the SSD are read into:
+        // the arena comes first (ADR 0027). It is reserved in the pool, not in what a caller lets the device have.
+        const bool          someOnSsd   = machine.unified && ram / per < w.expertCount;
+        const std::uint64_t cacheBudget = someOnSsd ? std::min(fastBudget, ram - std::min(ram, unifiedArena)) : fastBudget;
+        plan.expertsVram = static_cast<std::uint32_t>(std::min<std::uint64_t>(w.expertCount, cacheBudget / per));
         take(vram, std::uint64_t{plan.expertsVram} * per);
         plan.expertsRam = static_cast<std::uint32_t>(std::min<std::uint64_t>(w.expertCount - plan.expertsVram, ram / per));
         take(ram, std::uint64_t{plan.expertsRam} * per);
@@ -259,20 +302,20 @@ Plan place(const model::ModelInfo& model, const Machine& machine, const Request&
         if (trunkOnGpu) {
             plan.bytesPerTokenVram = trunkReads + expertReads * plan.hitVram;
             seconds += plan.bytesPerTokenVram / gpuRate;
-            // A miss is computed in place by the CPU or uploaded, whichever link is faster on this machine.
-            const double missBytes = expertReads * (plan.hitRam + plan.hitSsd);
-            if (machine.unified || ramRate >= pcieRate) {
-                plan.bytesPerTokenRam = missBytes;
-                seconds += missBytes / ramRate;
-            }
-            else {
-                plan.bytesPerTokenPcie = missBytes;
-                seconds += missBytes / pcieRate;
-            }
+            // The engine computes a miss in place on the CPU; what it then uploads serves later tokens.
+            plan.bytesPerTokenRam = expertReads * (plan.hitRam + plan.hitSsd);
+            seconds += plan.bytesPerTokenRam / expertRate;
         }
         else {
-            plan.bytesPerTokenRam = trunkReads + expertReads * (plan.hitVram + plan.hitRam + plan.hitSsd);
-            seconds += plan.bytesPerTokenRam / ramRate;
+            const double routed   = expertReads * (plan.hitVram + plan.hitRam + plan.hitSsd);
+            plan.bytesPerTokenRam = trunkReads + routed;
+            const double deviceReads = trunkReads * static_cast<double>(onDevice) / static_cast<double>(essential);
+            if (deviceReads > 0) {
+                plan.bytesPerTokenVram = deviceReads;
+                plan.bytesPerTokenRam -= deviceReads;
+                seconds += deviceReads / gpuRate;
+            }
+            seconds += (trunkReads - deviceReads) / ramRate + routed / expertRate;
         }
         plan.bytesPerTokenSsd = expertReads * plan.hitSsd;
         seconds += plan.bytesPerTokenSsd / ssdRate;
@@ -351,6 +394,7 @@ Json toJson(const Machine& m) {
         .set("pcieGBps", m.pcieGBps)
         .set("ssdGBps", m.ssdGBps)
         .set("gpuGBps", m.gpuGBps)
+        .set("expertGBps", m.expertGBps)
         .set("measured", m.measured)
         .set("assumptions", m.assumptions);
 }

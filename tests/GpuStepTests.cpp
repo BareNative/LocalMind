@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: Apache-2.0 OR CECILL-B
+// SPDX-License-Identifier: EUPL-1.2
 // Author: Ambroise Leclerc
 // Created: 2026-12-19
 //
@@ -544,6 +544,28 @@ void chainedSteps(lm::compute::Device& device) {
     expect(difference(product.data(), gotProduct.data(), rows) < 1e-6, "a refused program leaves the device able to run the next one");
 }
 
+/// Every BF16 value but NaN goes through the activation: the device gives the bits of the CPU for each of them, whatever its tanh.
+void activationOfEveryValue(lm::compute::Device& device) {
+    std::vector<float> input;
+    for (std::uint32_t bits = 0; bits < 0x10000U; ++bits)
+        if ((bits & 0x7FFFU) <= 0x7F80U) input.push_back(std::bit_cast<float>(bits << 16));
+    const auto count = static_cast<std::uint32_t>(input.size());
+    device.reserveWorkingMemory(count);
+    for (const float scale : {16.0F, 4.0F}) {   // that of Mistral 5, and another to change it on the same device
+        std::vector<float> expected = input, got(count);
+        lm::kernels::clampedRelu2(expected.data(), count, scale);
+        lm::compute::Program program;
+        program.upload(input.data(), 0, count);
+        program.clampedRelu2(0, count, scale);
+        program.download(0, got.data(), count);
+        device.run(program);
+        std::size_t wrong = 0;
+        for (std::size_t i = 0; i < count; ++i) wrong += std::bit_cast<std::uint32_t>(got[i]) != std::bit_cast<std::uint32_t>(expected[i]);
+        if (wrong != 0) std::printf("activation with scale %g: %zu of %u values differ\n", static_cast<double>(scale), wrong, count);
+        expect(wrong == 0, "every BF16 value gives the bits of the CPU");
+    }
+}
+
 const Scenario gpuGdpMixer{"A GDP mixer in one GPU program computes what the CPU computes", [] {
     given("every Vulkan adapter and three tokens of random projections", [&] {
         then("the convolution, the recurrence and the gate give the values of the CPU kernels, the state staying on the adapter", [&] { onEveryAdapter(gdpMixer); });
@@ -556,6 +578,12 @@ const Scenario gpuChainedSteps{"The steps of a GPU program see what the steps be
             onEveryAdapter(roundingAlone);
             onEveryAdapter(chainedSteps);
         });
+    });
+}};
+
+const Scenario gpuActivation{"The activation in a GPU program gives the bits of the CPU for every BF16 value", [] {
+    given("every Vulkan adapter", [&] {
+        then("the clamped squared ReLU of each BF16 value is that of the CPU kernel", [&] { onEveryAdapter(activationOfEveryValue); });
     });
 }};
 

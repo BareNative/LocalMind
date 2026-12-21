@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: Apache-2.0 OR CECILL-B
+// SPDX-License-Identifier: EUPL-1.2
 // Author: Ambroise Leclerc
 // Created: 2026-12-18
 //
@@ -28,6 +28,14 @@ module;
 #define LM_POPEN popen
 #define LM_POPEN_MODE "r"
 #define LM_PCLOSE pclose
+#endif
+#if defined(_WIN32)
+#include <windows.h>
+#include <psapi.h>
+#elif defined(__APPLE__)
+#include <mach/mach.h>
+#else
+#include <unistd.h>
 #endif
 export module lm.util;
 
@@ -150,6 +158,24 @@ inline std::filesystem::path hubCacheDirectory() {
     return homeDirectory() / ".cache" / "huggingface" / "hub";
 }
 
+/// Memory of this process that is in physical memory now, mapped files included; 0 when the system does not say.
+inline std::uint64_t residentBytes() {
+#if defined(_WIN32)
+    PROCESS_MEMORY_COUNTERS counters{};
+    return K32GetProcessMemoryInfo(GetCurrentProcess(), &counters, sizeof counters) != 0 ? static_cast<std::uint64_t>(counters.WorkingSetSize) : 0;
+#elif defined(__APPLE__)
+    mach_task_basic_info   info{};
+    mach_msg_type_number_t count = MACH_TASK_BASIC_INFO_COUNT;
+    if (task_info(mach_task_self(), MACH_TASK_BASIC_INFO, reinterpret_cast<task_info_t>(&info), &count) != KERN_SUCCESS) return 0;
+    return static_cast<std::uint64_t>(info.resident_size);
+#else
+    std::ifstream statm("/proc/self/statm");
+    std::uint64_t total = 0, resident = 0;
+    if (!(statm >> total >> resident)) return 0;
+    return resident * static_cast<std::uint64_t>(sysconf(_SC_PAGESIZE));
+#endif
+}
+
 /// LocalMind's own data directory (benchmark results, expert profiles, settings).
 inline std::filesystem::path dataDirectory() {
     std::filesystem::path base;
@@ -165,6 +191,29 @@ inline std::filesystem::path dataDirectory() {
     std::error_code ignored;
     std::filesystem::create_directories(base, ignored);
     return base;
+}
+
+/// The bytes a base64 text stands for; characters of another alphabet (padding, line ends) are passed over.
+inline std::string base64Decode(std::string_view in) {
+    std::string   out;
+    std::uint32_t buffer = 0;
+    int           bits   = 0;
+    for (const char ch : in) {
+        int v;
+        if (ch >= 'A' && ch <= 'Z') v = ch - 'A';
+        else if (ch >= 'a' && ch <= 'z') v = ch - 'a' + 26;
+        else if (ch >= '0' && ch <= '9') v = ch - '0' + 52;
+        else if (ch == '+') v = 62;
+        else if (ch == '/') v = 63;
+        else continue;
+        buffer = buffer << 6 | static_cast<std::uint32_t>(v);
+        bits += 6;
+        if (bits >= 8) {
+            bits -= 8;
+            out += static_cast<char>(buffer >> bits & 0xFF);
+        }
+    }
+    return out;
 }
 
 }   // namespace lm::util

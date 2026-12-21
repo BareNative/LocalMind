@@ -1,0 +1,41 @@
+// SPDX-License-Identifier: EUPL-1.2
+// Author: Ambroise Leclerc
+// Created: 2026-12-20
+//
+// LocalMind — shaders
+// Role: y[v] = W x[v] for many vectors at once, W a row-major BF16 matrix, two weights per 32-bit word (low half first).
+// Thread: GPU invocations (8 x 8 per workgroup) | Alloc: none
+// LLM: `columns` is a multiple of 4; an invocation computes 4 rows of 4 vectors, so a workgroup reads 32 rows and 32 vectors together
+
+#version 450
+layout(local_size_x = 8, local_size_y = 8) in;
+layout(std430, set = 0, binding = 0) readonly buffer Weights { uvec2 w[]; };
+layout(std430, set = 0, binding = 1) readonly buffer Input { vec4 x[]; };
+layout(std430, set = 0, binding = 2) writeonly buffer Output { float y[]; };
+layout(push_constant) uniform Parameters {
+    uint rows;
+    uint columns;
+    uint vectors;
+} p;
+
+vec4 weights(uint i) {
+    const uvec2 pair = w[i];
+    return vec4(uintBitsToFloat(pair.x << 16), uintBitsToFloat(pair.x & 0xFFFF0000u), uintBitsToFloat(pair.y << 16), uintBitsToFloat(pair.y & 0xFFFF0000u));
+}
+
+void main() {
+    const uint row = gl_GlobalInvocationID.x * 4u, vector = gl_GlobalInvocationID.y * 4u;
+    if (row >= p.rows || vector >= p.vectors) return;
+    const uint quads = p.columns / 4u;
+    // Past the last row or vector the same one is read again, and not written.
+    const uvec4 r = min(uvec4(row) + uvec4(0u, 1u, 2u, 3u), uvec4(p.rows - 1u)) * quads;
+    const uvec4 v = min(uvec4(vector) + uvec4(0u, 1u, 2u, 3u), uvec4(p.vectors - 1u)) * quads;
+    mat4 sums = mat4(0.0);   // [vector][row]
+    for (uint i = 0u; i < quads; ++i) {
+        const mat4 ws = mat4(weights(r.x + i), weights(r.y + i), weights(r.z + i), weights(r.w + i));
+        const mat4 xs = mat4(x[v.x + i], x[v.y + i], x[v.z + i], x[v.w + i]);
+        sums += transpose(ws) * xs;
+    }
+    for (uint j = 0u; j < min(4u, p.vectors - vector); ++j)
+        for (uint k = 0u; k < min(4u, p.rows - row); ++k) y[(vector + j) * p.rows + row + k] = sums[j][k];
+}

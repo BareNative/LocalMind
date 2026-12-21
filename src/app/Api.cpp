@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: Apache-2.0 OR CECILL-B
+// SPDX-License-Identifier: EUPL-1.2
 // Author: Ambroise Leclerc
 // Created: 2026-12-18
 //
@@ -27,14 +27,19 @@
 #include <utility>
 #include <vector>
 
+import lm.bench;
 import lm.engine;
 import lm.hub;
 import lm.hw;
+import lm.image;
 import lm.json;
 import lm.model;
 import lm.openai;
+import lm.optimise;
 import lm.plan;
 import lm.profile;
+import lm.records;
+import lm.settings;
 import lm.tokenizer;
 import lm.tools;
 import lm.trace;
@@ -50,7 +55,7 @@ namespace {
         std::unique_ptr<hub::Hub>     hub;
         std::mutex                    mutex;   // guards everything below
         hw::Sample                    lastSample;
-        Json                          memoryBench, gpuBench, diskBench;
+        Json                          memoryBench, gpuBench, diskBench, expertBench;
         std::string                   benchStage;
         double                        benchFraction = -1;   // < 0: no probe running
         std::function<void(const std::string&)> sink, generationSink;
@@ -70,10 +75,21 @@ namespace {
         double                          engineFraction = -1;
         bool                            generating     = false;
         std::atomic<bool>               stopGeneration{false};
+        // A benchmark owns the engine slot while it runs: the model in memory is put away, and requests are refused.
+        std::atomic<bool>               benchmarking{false};
+        std::atomic<bool>               stopBenchmark{false};
+        Json                            benchmarkState;      // {repository, fraction, stage, expectedSeconds} while one runs, guarded by `mutex`
+        std::string                     mockTokenizer;       // set once at start
         std::atomic<int>                engineWanted{0};   // requests waiting for engineMutex: the warm-up gives way to them
         std::uint64_t                   engineEpoch = 0;   // which engine is loaded, guarded by engineMutex
         engine::Stats                   liveStats;           // guarded by `mutex`
         Json                            engineDescription;   // guarded by `mutex`
+        settings::Values                engineAsked;         // the settings the load request named, guarded by `mutex`
+        settings::Values                engineLoaded;        // what it was loaded with, to tell what waits for a reload, guarded by `mutex`
+        settings::Values                engineValues;        // the settings chosen for the loaded engine, guarded by `mutex`
+        Json                            engineSettings;      // those it runs with, guarded by `mutex`
+        Json                            engineMeasured;      // the measured choice it was loaded with, null without one, guarded by `mutex`
+        plan::Request                   engineRequest;       // what its placement was asked, guarded by `mutex`
         double                          liveTokensPerSecond = 0;
 
         std::string                       apiToken;       // set once at start
@@ -85,6 +101,8 @@ namespace {
         std::uint64_t                     warmEpoch = 0;   // the engine it has to warm up, guarded by `mutex`; 0: none
         std::deque<std::function<void()>> queue;
         std::condition_variable           wake;
+        // The queue has its own: a notify_one() on `wake` could wake the telemetry or the warm-up instead of a worker.
+        std::condition_variable           queued;
         bool                              stopping = false;
         std::atomic<bool>                 shuttingDown{false};   // set by stop(): requests of the API leave
         int                               httpActive = 0;        // requests of the API in flight, guarded by `mutex`
@@ -102,7 +120,7 @@ namespace {
 
         plan::Machine machine() {
             const std::scoped_lock lock(mutex);
-            return plan::describe(inventory, lastSample, memoryBench, gpuBench, diskBench);
+            return plan::describe(inventory, lastSample, memoryBench, gpuBench, diskBench, expertBench);
         }
     };
 
@@ -171,7 +189,7 @@ namespace {
 
     Json benchmarksJson(Services& s) {
         const std::scoped_lock lock(s.mutex);
-        return Json::object().set("memory", s.memoryBench).set("gpu", s.gpuBench).set("disk", s.diskBench);
+        return Json::object().set("memory", s.memoryBench).set("gpu", s.gpuBench).set("disk", s.diskBench).set("experts", s.expertBench);
     }
 
     plan::Request requestFrom(const Json& arguments) {
@@ -197,16 +215,78 @@ namespace {
     }
 
     /// What the engine may take of a unified memory: what the plan found available, less what stays on the host (the
-    /// embedding table and the expert arena). 0, no cap, on the CPU alone and on an adapter with a memory of its own.
+    /// embedding table and the expert arena). The result never exceeds a limit the caller gave the plan. 0, no cap, on the CPU alone and on an adapter with a memory of its own.
     std::uint64_t deviceLimit(Services& s, const model::ModelInfo& info, const plan::Plan& placement, int gpu, std::uint64_t arenaBytes) {
         if (gpu < 0 || !s.machine().unified) return 0;
         const std::uint64_t host = info.weights.embeddingBytes + arenaBytes;
-        return placement.vramBudget > host ? placement.vramBudget - host : 1;   // 1: nothing fits, which 0 would not say
+        const std::uint64_t pool = placement.ramBudget > host ? placement.ramBudget - host : 1;   // 1: nothing fits, which 0 would not say
+        return std::min(pool, std::max<std::uint64_t>(placement.vramBudget, 1));   // vramBudget holds the caller's limit
     }
 
     /// An arena of `gib` GiB.
     std::uint64_t arenaOfGiB(double gib) {
         return gib > 0 ? static_cast<std::uint64_t>(std::min(gib, 1.0e6) * static_cast<double>(std::uint64_t{1} << 30)) : 0;
+    }
+
+    /// What a model is loaded with: the choices, then what the planner says of the machine for the rest. `gpu` is the adapter
+    /// used when no setting names one.
+    engine::LoadOptions loadOptions(Services& s, const model::ModelInfo& info, const settings::Values& values, plan::Request request, int gpu) {
+        engine::LoadOptions options;
+        options.gpu = gpu;
+        engine::apply(values, options);
+        plan::apply(values, request);
+        const auto placement = planFor(s, info, request, options.gpu);
+        if (const auto v = values.get("mtp"); !v.isString() || v.str() == "auto") options.drafter = placement.drafter;
+        if (const auto saved = profile::load(profilePath(info.repository))) options.expertProfile = saved->weight;
+        if (!values.has("expertRamGiB")) options.expertArenaBytes = arenaOf(placement, info);
+        options.vramLimitBytes = deviceLimit(s, info, placement, options.gpu, options.expertArenaBytes);
+        return options;
+    }
+
+    /// The choice of the last search on this model that still applies to this machine, with its date; null when there is none.
+    Json measuredChoice(Services& s, const model::ModelInfo& info) {
+        const auto kept = records::load(records::pathOf(util::dataDirectory(), info.repository));
+        const auto now  = records::context(s.inventory, info, version(), bench::promptSet);
+        for (auto record = kept.rbegin(); record != kept.rend(); ++record)
+            if (const auto& choice = (*record)["result"]["choice"]; !choice.isNull() && records::stale((*record)["context"], now).empty())
+                return Json(choice).set("date", (*record)["date"]);
+        return {};
+    }
+
+    /// What a load uses of the measured choice, what was asked winning over it, and which measurement it came from.
+    std::pair<settings::Values, Json> withMeasured(Services& s, const model::ModelInfo& info, const settings::Values& asked) {
+        const Json measured = measuredChoice(s, info);
+        bool       used     = false;
+        auto       values   = optimise::applied(measured, asked, &used);
+        return {std::move(values), used ? measured : Json()};
+    }
+
+    /// A benchmark owns the engine while it runs.
+    void refuseWhileBenchmarking(const Services& s) {
+        if (s.benchmarking) throw std::runtime_error("a benchmark is running: cancel it first");
+    }
+
+    std::filesystem::path manualPath(const std::string& repository) { return records::manualPathOf(util::dataDirectory(), repository); }
+
+    /// What a load is asked: the settings chosen by hand for the model, under those of this request.
+    settings::Values askedOf(const std::string& repository, const settings::Values& explicitly) {
+        auto asked = records::loadManual(manualPath(repository));
+        asked.merge(explicitly);
+        return asked;
+    }
+
+    /// The settings a `load` asks for: the arguments that predate the list, then its `settings`, which win.
+    settings::Values valuesFrom(const Json& arguments) {
+        settings::Values values;
+        if (arguments["gpu"].isNumber()) values.set("device", arguments["gpu"].asInt() < 0 ? Json("cpu") : arguments["gpu"]);
+        if (arguments["contextTokens"].isNumber()) values.set("contextTokens", std::clamp<std::int64_t>(arguments["contextTokens"].asInt(), 1024, 1048576));
+        if (arguments["drafter"].isBool()) values.set("mtp", arguments["drafter"].asBool() ? "on" : "off");
+        if (arguments["trainedQuantization"].isBool()) values.set("fp8Emulation", arguments["trainedQuantization"]);
+        if (arguments["integerExperts"].isBool()) values.set("integerExperts", arguments["integerExperts"]);
+        if (arguments["prefetch"].isBool()) values.set("prefetch", arguments["prefetch"]);
+        if (arguments["expertArenaGiB"].isNumber()) values.set("expertRamGiB", std::clamp(arguments["expertArenaGiB"].asNumber(), 0.0, 1.0e6));
+        values.merge(arguments["settings"]);
+        return values;
     }
 
     Json describeModel(Services& s, const model::ModelInfo& info, const plan::Request& request, bool withPresets) {
@@ -258,12 +338,14 @@ namespace {
                     break;
                 }
             }
-        const auto disk = hw::toJson(hw::benchDisk(target, std::uint64_t{4} << 30, progress(0.5, 0.5)));
+        const auto disk    = hw::toJson(hw::benchDisk(target, std::uint64_t{4} << 30, progress(0.5, 0.4)));
+        const auto experts = hw::toJson(hw::benchExperts(progress(0.9, 0.1)));
         {
             const std::scoped_lock lock(s.mutex);
             s.memoryBench   = memory;
             s.gpuBench      = gpu;
             s.diskBench     = disk;
+            s.expertBench   = experts;
             s.benchFraction = -1;
             s.benchStage.clear();
         }
@@ -275,6 +357,146 @@ namespace {
     std::string repositoryName(Services& s) {
         const std::scoped_lock lock(s.mutex);
         return s.engineRepository;
+    }
+
+    /// Every setting, with why it cannot act on this machine with this model, and what the loaded engine runs with.
+    /// What the machine and a model can do, for the list of settings.
+    settings::Context contextOf(Services& s, const model::ModelInfo* info) {
+        settings::Context context;
+        for (const auto& g : s.inventory.gpus) context.gpu = context.gpu || g.vulkanIndex >= 0;
+        context.adapter = s.defaultGpu();
+        context.cores   = s.inventory.cpu.physicalCores;
+        context.threads = s.inventory.cpu.logicalCores;
+        if (info) {
+            context.experts = info->architecture.moeLayers > 0;
+            context.drafter = info->architecture.drafter;
+        }
+        return context;
+    }
+
+    /// The list of settings of a model: for each what it is, whether it was chosen by hand, the value in use (of the loaded
+    /// engine, else what a load would take), what the last search measured of it, and whether it waits for a reload.
+    Json settingsJson(Services& s, const Json& arguments) {
+        std::string repository = arguments["repository"].asString();
+        if (repository.empty()) repository = repositoryName(s);
+        model::ModelInfo info;
+        const bool       local   = !repository.empty() && s.hub->findLocal(repository, info);
+        const auto       context = contextOf(s, local ? &info : nullptr);
+
+        settings::Values chosen, loadedWith, named;
+        Json             inUse, measuredInUse;
+        bool             loaded = false;
+        {
+            const std::scoped_lock lock(s.mutex);
+            loaded = s.engine && s.engineRepository == repository;
+            if (loaded) {
+                chosen        = s.engineValues;
+                loadedWith    = s.engineLoaded;
+                named         = s.engineAsked;
+                inUse         = s.engineSettings;
+                measuredInUse = s.engineMeasured;
+            }
+        }
+        const auto manual             = repository.empty() ? settings::Values{} : records::loadManual(manualPath(repository));
+        const auto asked              = repository.empty() ? settings::Values{} : askedOf(repository, named);
+        auto [next, measured]         = local ? withMeasured(s, info, asked) : std::pair<settings::Values, Json>(asked, Json());
+        const Json search             = local ? measuredChoice(s, info) : Json();
+        Json       memory             = Json::object();
+        Json       warnings           = Json::array();
+        if (local) {
+            plan::Request request;
+            const auto    options = loadOptions(s, info, next, request, s.defaultGpu());
+            if (!loaded) inUse = engine::inUse(options), chosen = next, measuredInUse = measured;
+            plan::apply(next, request);
+            const auto placement = planFor(s, info, request, options.gpu);
+            memory.set("fits", placement.fits).set("vramBytes", placement.vramBytes).set("ramBytes", placement.ramBytes).set("tokensPerSecond", placement.tokensPerSecond);
+            if (!placement.fits)
+                for (const auto& note : placement.notes) warnings.push(note);
+            const double gib = static_cast<double>(std::uint64_t{1} << 30);
+            for (const auto& g : s.inventory.gpus)
+                if (g.vulkanIndex == options.gpu && g.vramTotalBytes > 0 && next.get("vramGiB").asNumber(0) * gib > static_cast<double>(g.vramTotalBytes))
+                    warnings.push("La mémoire de GPU demandée dépasse celle de " + g.name + ".");
+            if (next.get("expertRamGiB").asNumber(0) * gib > static_cast<double>(s.inventory.memory.totalBytes))
+                warnings.push("La mémoire demandée pour les experts dépasse celle de la machine.");
+        }
+
+        Json list = Json::array();
+        for (const auto& setting : settings::all()) {
+            const std::string id(setting.id);
+            const Json        value = chosen.has(id) ? chosen.get(id) : inUse.contains(id) ? inUse[id] : setting.fallback;
+            const bool        waits = loaded && setting.reload && next.get(id).dump() != loadedWith.get(id).dump();
+            list.push(settings::toJson(setting)
+                          .set("unavailable", settings::unavailable(setting, context, next))
+                          .set("manual", manual.get(id))
+                          .set("value", value)
+                          .set("source", named.has(id) ? "request" : manual.has(id) ? "manual" : measuredInUse["values"].contains(id) ? "measured" : "automatic")
+                          .set("why", search["why"][id])
+                          .set("effects", search["effects"][id])
+                          .set("pendingReload", waits));
+        }
+        Json devices = Json::array();
+        for (const auto& g : s.inventory.gpus)
+            if (g.vulkanIndex >= 0) devices.push(Json::object().set("index", g.vulkanIndex).set("name", g.name));
+        return Json::object()
+            .set("repository", repository)
+            .set("loaded", loaded)
+            .set("settings", std::move(list))
+            .set("chosen", chosen.toJson())
+            .set("inUse", inUse)
+            .set("measured", measuredInUse)
+            .set("measuredOn", search["date"])
+            .set("devices", std::move(devices))
+            .set("memory", std::move(memory))
+            .set("warnings", std::move(warnings));
+    }
+
+    /// Keeps a setting chosen by hand for a model ({id, value}; "auto" or null goes back to automatic, {reset: true} for all
+    /// of them). Those that act without a load are applied to the loaded engine at once.
+    Json chooseSetting(Services& s, const Json& arguments) {
+        const auto       repository = arguments["repository"].asString();
+        model::ModelInfo info;
+        if (!s.hub->findLocal(repository, info)) throw std::runtime_error(repository + " is not on this machine");
+        const std::scoped_lock engineLock(s.engineMutex);
+        refuseWhileBenchmarking(s);
+        auto manual = records::loadManual(manualPath(repository));
+        if (arguments["reset"].asBool(false)) manual = {};
+        else {
+            std::string id = arguments["id"].asString();
+            if (const auto assignment = arguments["assignment"].asString(); !assignment.empty()) {
+                settings::Values one;
+                one.parse(assignment);
+                id = assignment.substr(0, assignment.find('='));
+                manual.set(id, one.get(id));
+            }
+            else {
+                if (!settings::find(id)) throw std::invalid_argument("unknown setting " + id);
+                manual.set(id, arguments["value"]);
+            }
+            if (manual.has(id))
+                if (const auto why = settings::unavailable(*settings::find(id), contextOf(s, &info), manual); !why.empty()) throw std::runtime_error(why);
+        }
+        if (!records::saveManual(manualPath(repository), manual)) throw std::runtime_error("the setting could not be saved");
+
+        std::unique_lock lock(s.mutex);
+        if (s.engine && s.engineRepository == repository) {
+            auto asked = manual;
+            asked.merge(s.engineAsked);
+            lock.unlock();
+            const auto now = withMeasured(s, info, asked);
+            lock.lock();
+            auto values = s.engineValues;
+            for (const auto& setting : settings::all())
+                if (!setting.reload) values.set(std::string(setting.id), now.first.get(std::string(setting.id)));
+            const auto threads = values.get("threads").asInt(0);
+            const auto chunk   = values.get("promptChunk").asInt(static_cast<std::int64_t>(settings::defaultPromptChunk));
+            s.engine->setThreads(static_cast<unsigned>(threads));
+            s.engine->setPromptChunk(static_cast<std::size_t>(chunk));
+            s.engineSettings.set("threads", threads).set("promptChunk", chunk);
+            s.engineValues   = std::move(values);
+            s.engineMeasured = now.second;
+        }
+        lock.unlock();
+        return settingsJson(s, arguments);
     }
 
     /// Keeps the request in the history: a request that has a name (the panels follow it by that name) and has reached the model.
@@ -290,6 +512,10 @@ namespace {
         // The stop of the interface and the departure of a client of the API both interrupt a generation, even while it reads its prompt.
         engine::SamplingOptions sampling = request;
         sampling.cancelled               = [&s, outer = request.cancelled] { return s.stopGeneration.load() || s.shuttingDown.load() || (outer && outer()); };
+        const auto busy = [&] {
+            if (s.benchmarking) throw openai::Error(503, "server_error", "a benchmark is running: the model is back when it ends");
+        };
+        busy();
         // A request queued behind another leaves the queue when its client goes.
         const Wanted     wanted(s);
         std::unique_lock engineLock(s.engineMutex, std::defer_lock);
@@ -302,6 +528,7 @@ namespace {
             }
             std::this_thread::sleep_for(std::chrono::milliseconds(50));
         }
+        busy();
         if (!s.engine) throw openai::Error(503, "server_error", "no model is loaded: load one in the LocalMind interface");
         // A request that waited for its turn may find another model loaded: it is not answered by it.
         if (!expectedModel.empty()) {
@@ -309,6 +536,7 @@ namespace {
             if (s.engineRepository != expectedModel) throw openai::Error(409, "invalid_request_error", "the model '" + expectedModel + "' was unloaded while the request waited", "model");
         }
         // The request is whole: what can be known before the model starts is checked while the status is still free to say it.
+        if (engine::showsImages(messages) && !s.engine->acceptsImages()) throw openai::Error(400, "invalid_request_error", "the loaded model does not accept images", "messages");
         if (const auto window = s.engine->contextWindow(); window > 0) {
             const auto prompt = s.engine->tokenizer().encodeChat(messages, sampling.reasoningEffort, sampling.tools);
             if (prompt.size() > window)
@@ -322,6 +550,10 @@ namespace {
             s.liveTokensPerSecond = 0;
         }
         s.stopGeneration = false;
+        {
+            const std::scoped_lock lock(s.mutex);
+            engine::apply(s.engineValues, sampling);
+        }
         // The phases and figures of the request go to the panels of the interface, whoever asked (the interface or a client of the API).
         std::function<void(const std::string&)> events;
         {
@@ -424,7 +656,231 @@ namespace {
         for (const auto& old : evicted) settle(s, old, {false, "too many calls were waiting for a decision: this one was not run"}, "failed", 0);
     }
 
+
+    /// Saves what the loaded model selected and lets it go. `engineMutex` held.
+    void putAway(Services& s) {
+        ++s.engineEpoch;
+        saveProfile(s);
+        {   // nothing is loaded from here on, so that nothing is saved twice if what follows fails
+            const std::scoped_lock lock(s.mutex);
+            s.engineRepository.clear();
+            s.engineValues   = {};
+            s.engineAsked    = {};
+            s.engineLoaded   = {};
+            s.engineSettings = {};
+            s.engineRequest  = {};
+            s.engineMeasured = {};
+            s.promptTokenizer.reset();
+            s.promptWindow = 0;
+        }
+        s.engine.reset();
+    }
+
+    /// Makes `engine` the model the requests are answered with. `engineMutex` held.
+    void install(Services& s, std::unique_ptr<engine::Engine> engine, const std::string& repository, const settings::Values& values, const plan::Request& request, Json inUse) {
+        s.engine = std::move(engine);
+        const std::scoped_lock lock(s.mutex);
+        s.engineFraction    = -1;
+        s.engineRepository  = repository;
+        s.engineDescription = s.engine->description().set("images", s.engine->acceptsImages());
+        s.engineValues      = values;
+        s.engineSettings    = std::move(inUse);
+        s.engineRequest     = request;
+        s.promptTokenizer   = std::make_shared<const Tokenizer>(s.engine->tokenizer());
+        s.promptWindow      = s.engine->contextWindow();
+        // The model is usable at once; its expert caches fill behind it.
+        s.warmEpoch = s.engineEpoch;
+        s.wake.notify_all();
+    }
+
+    /// Loads a model with these choices, telling how far it is. `engineMutex` held.
+    void loadEngine(Services& s, const model::ModelInfo& info, const settings::Values& explicitly, const plan::Request& request) {
+        const auto asked              = askedOf(info.repository, explicitly);
+        const auto [values, measured] = withMeasured(s, info, asked);
+        {
+            const std::scoped_lock lock(s.mutex);
+            s.engineFraction = 0;
+            s.engineStage    = "starting";
+        }
+        try {
+            const auto options = loadOptions(s, info, values, request, s.defaultGpu());
+            auto       engine  = engine::load(info, options, [&](double fraction, const std::string& stage) {
+                const std::scoped_lock lock(s.mutex);
+                s.engineFraction = fraction;
+                s.engineStage    = stage;
+            });
+            install(s, std::move(engine), info.repository, values, request, engine::inUse(options));
+            const std::scoped_lock lock(s.mutex);
+            s.engineAsked    = explicitly;
+            s.engineLoaded   = values;
+            s.engineMeasured = measured;
+        }
+        catch (...) {
+            const std::scoped_lock lock(s.mutex);
+            s.engineFraction = -1;
+            throw;
+        }
+    }
+
+    constexpr const char* mockRepository = "localmind/mock";
+
+    /// What the benchmark measures a configuration against: the processor alone, without multi-token prediction, the float
+    /// products and the arithmetic of training (the defaults).
+    settings::Values referenceConfiguration() {
+        settings::Values reference;
+        reference.set("device", "cpu");
+        reference.set("mtp", "off");
+        return reference;
+    }
+
+    /// What measuring one configuration should take: the load from the storage, then the runs at the speed of its plan.
+    double expectedSeconds(Services& s, const model::ModelInfo* info, const bench::Level& level, const settings::Values& values) {
+        if (info == nullptr) return bench::expectedSeconds(level, 1, 100, 1);
+        plan::Request request;
+        plan::apply(values, request);
+        const auto device    = values.get("device");
+        const auto machine   = s.machine();
+        const auto placement = planFor(s, *info, request, device.isString() ? -1 : device.isNumber() ? static_cast<int>(device.asInt()) : s.defaultGpu());
+        const auto bytes     = static_cast<double>(placement.vramBytes + placement.ramBytes);
+        return bench::expectedSeconds(level, 1, placement.tokensPerSecond, bytes / (std::max(machine.ssdGBps, 0.5) * 1.0e9));
+    }
+
+    /// Measures configurations of a local model (lm.bench). The model in memory is put away meanwhile and loaded again
+    /// afterwards. `told` and `cancelled` are for a caller of its own, besides the telemetry and cancelBenchmark.
+    Json runBenchmark(Services& s, const std::string& repository, const std::string& levelName, const std::vector<settings::Values>& asked, bool reference, bool optimising, bool estimateOnly,
+                      const std::function<void(double, const std::string&)>& told, const std::function<bool()>& cancelled) {
+        const bool       mock = repository == mockRepository && !s.mockTokenizer.empty();
+        model::ModelInfo info;
+        if (!mock && !s.hub->findLocal(repository, info)) throw std::runtime_error(repository + " is not on this machine");
+        const auto level = bench::level(levelName);
+        std::vector<settings::Values> configurations;
+        if (reference) configurations.push_back(referenceConfiguration());
+        // Nothing asked: what LocalMind would do, the measured choice included.
+        const std::vector<settings::Values> what = asked.empty() ? std::vector<settings::Values>{withMeasured(s, info, askedOf(repository, {})).first} : asked;
+        for (const auto& values : what)
+            if (!optimising && (configurations.empty() || configurations.front().toJson().dump() != values.toJson().dump())) configurations.push_back(values);
+        settings::Context context;
+        for (const auto& g : s.inventory.gpus) context.gpu = context.gpu || g.vulkanIndex >= 0;
+        context.adapter = s.defaultGpu();
+        context.cores   = s.inventory.cpu.physicalCores;
+        context.threads = s.inventory.cpu.logicalCores;
+        context.experts = mock || info.architecture.moeLayers > 0;
+        context.drafter = mock || info.architecture.drafter;
+        // A search tries about one configuration for each value it may compare: what the progress is counted against.
+        std::size_t searched = 1;
+        for (const auto& setting : settings::all())
+            if (settings::unavailable(setting, context).empty()) searched += settings::candidates(setting, context).size();
+
+        // Announced before anything is loaded, from what the placement plan expects of each: an estimate, and said to be one.
+        double expected = 0;
+        for (const auto& values : configurations) expected += expectedSeconds(s, mock ? nullptr : &info, level, values);
+        if (optimising) expected += static_cast<double>(searched) * expectedSeconds(s, mock ? nullptr : &info, level, {});
+
+        if (estimateOnly)
+            return Json::object().set("repository", repository).set("level", levelName).set("expectedSeconds", expected)
+                .set("configurations", configurations.size() + (optimising ? searched : 0)).set("estimate", true);
+        {   // reserved under the lock the probes take theirs with: the two cannot both start
+            const std::scoped_lock lock(s.mutex);
+            if (s.benchFraction >= 0) throw std::runtime_error("the hardware probes are running: they would disturb the measurements");
+            if (s.benchmarking.exchange(true)) throw std::runtime_error("a benchmark is already running");
+        }
+        struct Running {
+            Services& s;
+            ~Running() {
+                {
+                    const std::scoped_lock lock(s.mutex);
+                    s.benchmarkState = {};
+                }
+                s.benchmarking = false;
+            }
+        } running{s};
+        s.stopBenchmark  = false;
+        s.stopGeneration = true;
+        const auto tell  = [&](double fraction, const std::string& stage) {
+            {
+                const std::scoped_lock lock(s.mutex);
+                s.benchmarkState = Json::object().set("repository", repository).set("fraction", fraction).set("stage", stage).set("expectedSeconds", expected);
+            }
+            if (told) told(fraction, stage);
+        };
+        tell(0, "waiting for the model to be free");
+        const Wanted           wanted(s);
+        const std::scoped_lock engineLock(s.engineMutex);
+        std::string      previous;
+        settings::Values previousValues;
+        plan::Request    previousRequest;
+        {
+            const std::scoped_lock lock(s.mutex);
+            previous        = s.engineRepository;
+            previousValues  = s.engineAsked;
+            previousRequest = s.engineRequest;
+        }
+        putAway(s);
+
+        // The model that was there is loaded again however the measurements end, an exception included.
+        std::string restoreError;
+        struct Restore {
+            std::function<void()> run;
+            bool                  done = false;
+            void now() {
+                if (!std::exchange(done, true)) run();
+            }
+            ~Restore() { now(); }
+        } restore{[&] {
+            if (previous.empty() || s.shuttingDown) return;
+            try {
+                tell(1, "loading the model again");
+                if (previous == mockRepository) install(s, engine::loadMock(s.mockTokenizer), previous, {}, {}, {});
+                else {
+                    model::ModelInfo before;
+                    if (!s.hub->findLocal(previous, before)) throw std::runtime_error(previous + " is not on this machine any more");
+                    loadEngine(s, before, previousValues, previousRequest);
+                }
+            }
+            catch (const std::exception& e) {
+                restoreError = e.what();
+                std::fprintf(stderr, "LocalMind: %s could not be loaded again after the benchmark: %s\n", previous.c_str(), e.what());
+            }
+        }};
+
+        const bench::Loader load = [&](const settings::Values& values) {
+            if (mock) return bench::Loaded{engine::loadMock(s.mockTokenizer), Json::object()};
+            const auto options = loadOptions(s, info, values, {}, s.defaultGpu());
+            return bench::Loaded{engine::load(info, options), engine::inUse(options)};
+        };
+        const auto stop   = [&] { return s.stopBenchmark.load() || s.shuttingDown.load() || (cancelled && cancelled()); };
+        Json       result;
+        if (optimising) {
+            bench::Session session(level, load, {tell, stop}, configurations.size() + searched);
+            Json           measured = Json::array();
+            for (const auto& values : configurations) {   // the reference first, for the divergences
+                Json one = session.measure(values);
+                if (one.isNull()) break;
+                measured.push(std::move(one));
+            }
+            Json choice = session.cancelled() ? Json() : optimise::search(session, context, asked.empty() ? settings::Values{} : asked.front(), measured);
+            result      = session.report(std::move(measured));
+            if (!choice.isNull()) result.set("choice", std::move(choice));
+        }
+        else
+            result = bench::measure(configurations, level, load, {tell, stop});
+        result.set("repository", repository).set("expectedSeconds", expected).set("reference", reference);
+        // Kept when something was measured; the scripted model is not this machine's business.
+        const auto& measured = result["configurations"].items();
+        if (!mock && std::ranges::any_of(measured, [](const Json& c) { return !c.contains("error"); })) {
+            const auto date = records::timestamp();
+            const auto kept = records::append(records::pathOf(util::dataDirectory(), repository),
+                                              Json::object().set("date", date).set("context", records::context(s.inventory, info, version(), bench::promptSet)).set("result", result));
+            result.set("date", date).set("saved", kept);
+        }
+
+        restore.now();
+        if (!restoreError.empty()) result.set("restoreError", restoreError);
+        return result;
+    }
+
     Json dispatch(Services& s, const std::string& method, const Json& arguments) {
+        if (method == "load" || method == "unload" || method == "bench" || method == "setSetting") refuseWhileBenchmarking(s);
         if (method == "hardware") {
             return Json::object()
                 .set("version", version())
@@ -437,6 +893,7 @@ namespace {
             {
                 const std::scoped_lock lock(s.mutex);
                 if (s.benchFraction >= 0) throw std::runtime_error("the probes are already running");
+                refuseWhileBenchmarking(s);   // checked under the lock a benchmark reserves its slot with
                 s.benchFraction = 0;
             }
             try {
@@ -448,6 +905,8 @@ namespace {
                 throw;
             }
         }
+        if (method == "settings") return settingsJson(s, arguments);
+        if (method == "setSetting") return chooseSetting(s, arguments);
         if (method == "search") return s.hub->search(arguments["query"].asString(), arguments["author"].asString("mistralai"));
         if (method == "local") {
             Json out = Json::array();
@@ -476,68 +935,47 @@ namespace {
             const auto       repository = arguments["repository"].asString();
             model::ModelInfo info;
             if (!s.hub->findLocal(repository, info)) throw std::runtime_error(repository + " is not on this machine");
+            const auto             values  = valuesFrom(arguments);
+            const auto             request = requestFrom(arguments);
             const Wanted           wanted(s);
             const std::scoped_lock engineLock(s.engineMutex);
-            ++s.engineEpoch;
-            {
-                const std::scoped_lock lock(s.mutex);
-                s.engineFraction = 0;
-                s.engineStage    = "starting";
-            }
-            saveProfile(s);
-            {   // nothing is loaded while the next model comes, so that nothing is saved twice if it fails
-                const std::scoped_lock lock(s.mutex);
-                s.engineRepository.clear();
-                s.promptTokenizer.reset();
-                s.promptWindow = 0;
-            }
-            s.engine.reset();
-            engine::LoadOptions options;
-            options.trainedQuantization = arguments["trainedQuantization"].asBool(true);
-            options.gpu                 = arguments["gpu"].isNumber() ? static_cast<int>(arguments["gpu"].asInt()) : s.defaultGpu();
-            const auto placement        = planFor(s, info, requestFrom(arguments), options.gpu);
-            options.drafter             = arguments["drafter"].isNull() ? placement.drafter : arguments["drafter"].asBool(false);
-            if (const auto saved = profile::load(profilePath(repository))) options.expertProfile = saved->weight;
-            options.prefetch            = arguments["prefetch"].asBool(true);
-            options.integerExperts      = arguments["integerExperts"].asBool(false);
-            options.expertArenaBytes    = arguments["expertArenaGiB"].isNumber() ? arenaOfGiB(arguments["expertArenaGiB"].asNumber()) : arenaOf(placement, info);
-            options.vramLimitBytes      = deviceLimit(s, info, placement, options.gpu, options.expertArenaBytes);
-            try {
-                s.engine = engine::load(info, options, [&](double fraction, const std::string& stage) {
-                    const std::scoped_lock lock(s.mutex);
-                    s.engineFraction = fraction;
-                    s.engineStage    = stage;
-                });
-            }
-            catch (...) {
-                const std::scoped_lock lock(s.mutex);
-                s.engineFraction = -1;
-                s.engineRepository.clear();
-                throw;
-            }
+            refuseWhileBenchmarking(s);   // one may have started while this request waited
+            putAway(s);
+            loadEngine(s, info, values, request);
             const std::scoped_lock lock(s.mutex);
-            s.engineFraction   = -1;
-            s.engineRepository = repository;
-            s.engineDescription = s.engine->description();
-            s.promptTokenizer   = std::make_shared<const Tokenizer>(s.engine->tokenizer());
-            s.promptWindow      = s.engine->contextWindow();
-            // The model is usable at once; its expert caches fill behind it.
-            s.warmEpoch = s.engineEpoch;
-            s.wake.notify_all();
             return Json::object().set("loaded", repository).set("engine", s.engineDescription);
         }
         if (method == "unload") {
             s.stopGeneration = true;
             const Wanted           wanted(s);
             const std::scoped_lock engineLock(s.engineMutex);
-            ++s.engineEpoch;
-            saveProfile(s);
-            s.engine.reset();
-            const std::scoped_lock lock(s.mutex);
-            s.engineRepository.clear();
-            s.promptTokenizer.reset();
-            s.promptWindow = 0;
+            refuseWhileBenchmarking(s);
+            putAway(s);
             return Json::object().set("unloaded", true);
+        }
+        if (method == "benchmark" || method == "benchmarkEstimate") {
+            std::vector<std::string> assignments;
+            for (const auto& a : arguments["assignments"].items()) assignments.push_back(a.asString());
+            std::vector<settings::Values> configurations;
+            for (const auto& object : arguments["configurations"].items()) configurations.emplace_back().merge(object);
+            if (!assignments.empty()) {
+                auto& values = configurations.emplace_back();
+                for (const auto& assignment : assignments) values.parse(assignment);
+            }
+            return runBenchmark(s, arguments["repository"].asString(), arguments["level"].asString("quick"), configurations, arguments["reference"].asBool(true),
+                                arguments["optimise"].asBool(false), method == "benchmarkEstimate", {}, {});
+        }
+        if (method == "benchmarkResults") {
+            const auto       repository = arguments["repository"].asString();
+            model::ModelInfo info;
+            // A model that is gone keeps its results, all of them out of date.
+            if (!s.hub->findLocal(repository, info)) info.repository = repository;
+            const auto now = records::context(s.inventory, info, version(), bench::promptSet);
+            return Json::object().set("repository", repository).set("records", records::withStaleness(records::load(records::pathOf(util::dataDirectory(), repository)), now));
+        }
+        if (method == "cancelBenchmark") {
+            s.stopBenchmark = true;
+            return Json::object().set("cancelling", s.benchmarking.load());
         }
         if (method == "history") {   // {includeText}: the last requests, oldest first
             return Json::object().set("records", s.history.list(arguments["includeText"].asBool(false)));
@@ -575,8 +1013,15 @@ namespace {
         }
         if (method == "chat") {
             std::vector<ChatMessage> messages;
+            std::uint64_t            pixels = 0;
             for (const auto& m : arguments["messages"].items()) {
-                ChatMessage message{m["role"].asString(), m["content"].asString(), {}, m["toolCallId"].asString()};
+                ChatMessage message{m["role"].asString(), {}, {}, m["toolCallId"].asString()};
+                try {
+                    openai::readContent(m["content"], message, pixels);
+                }
+                catch (const openai::Error& e) {
+                    throw std::runtime_error(e.what());
+                }
                 for (const auto& call : m["toolCalls"].items()) message.toolCalls.push_back({call["id"].asString(), call["name"].asString(), call["arguments"].asString()});
                 messages.push_back(std::move(message));
             }
@@ -650,6 +1095,7 @@ namespace {
             {
                 const std::scoped_lock lock(s.mutex);
                 s.lastSample = sample;
+                if (!s.benchmarkState.isNull()) document.set("benchmark", s.benchmarkState);
                 if (s.benchFraction >= 0) document.set("bench", Json::object().set("fraction", s.benchFraction).set("stage", s.benchStage));
                 Json engineState = Json::object();
                 engineState.set("repository", s.engineRepository).set("generating", s.generating);
@@ -669,21 +1115,10 @@ std::string run(const RunOptions& options, const std::function<void(const std::s
     try {
         model::ModelInfo info;
         if (!services->hub->findLocal(options.repository, info)) throw std::runtime_error(options.repository + " is not on this machine");
-        engine::LoadOptions load;
-        load.trainedQuantization = options.trainedQuantization;
-        load.threads             = options.threads;
-        load.gpu                 = options.gpu == -2 ? services->defaultGpu() : options.gpu;
-        load.vramBudgetBytes     = static_cast<std::uint64_t>(options.vramGiB * static_cast<double>(1U << 30));
-        plan::Request wanted;
-        wanted.trainedQuantization = load.trainedQuantization;
-        wanted.vramLimitBytes      = load.vramBudgetBytes;
-        const auto placement       = planFor(*services, info, wanted, load.gpu);
-        if (const auto saved = profile::load(profilePath(info.repository))) load.expertProfile = saved->weight;
-        load.drafter             = options.drafter < 0 ? placement.drafter : options.drafter > 0;
-        load.prefetch            = options.prefetch;
-        load.integerExperts      = options.integerExperts;
-        load.expertArenaBytes    = options.expertArenaGiB < 0 ? arenaOf(placement, info) : arenaOfGiB(options.expertArenaGiB);
-        load.vramLimitBytes      = deviceLimit(*services, info, placement, load.gpu, load.expertArenaBytes);
+        settings::Values values;
+        for (const auto& assignment : options.settings) values.parse(assignment);
+        const auto effective = withMeasured(*services, info, askedOf(info.repository, values)).first;
+        const auto load      = loadOptions(*services, info, effective, {}, services->defaultGpu());
         const auto model = engine::load(info, load, progress);
         // One prompt is all this run has: the caches are filled before it rather than beside it.
         if (progress) progress(1.0, "filling the expert caches from the profile");
@@ -692,11 +1127,19 @@ std::string run(const RunOptions& options, const std::function<void(const std::s
         std::vector<ChatMessage> messages;
         if (!options.system.empty()) messages.push_back({"system", options.system});
         messages.push_back({"user", options.prompt});
+        for (const auto& path : options.images) {
+            const auto file = util::readFile(path);
+            if (!file) throw std::runtime_error("cannot read " + path);
+            auto& user = messages.back();
+            if (user.parts.empty()) user.parts.push_back({user.content, {}});
+            user.parts.push_back({{}, std::make_shared<const image::Picture>(image::decode(*file))});
+        }
         engine::SamplingOptions sampling;
         sampling.maxTokens       = options.maxTokens;
         sampling.temperature     = options.temperature;
         sampling.seed            = options.seed;
         sampling.reasoningEffort = options.reasoningEffort;
+        engine::apply(effective, sampling);
         const auto stats = model->generate(messages, sampling, [&](const engine::TokenEvent& event) {
             if (out) out(event.text, event.reasoning);
             return true;
@@ -781,7 +1224,8 @@ namespace {
                 tokenizer = s.promptTokenizer;
                 window    = s.promptWindow;
             }
-            if (tokenizer && window > 0) {
+            // Without a vision encoder the images are refused once the engine is at hand, not by the tokeniser here.
+            if (tokenizer && window > 0 && (!engine::showsImages(chat.messages) || tokenizer->tiling())) {
                 const auto prompt = tokenizer->encodeChat(chat.messages, chat.sampling.reasoningEffort, chat.sampling.tools);
                 if (prompt.size() > window)
                     throw openai::Error(400, "invalid_request_error", "the prompt has " + std::to_string(prompt.size()) + " tokens, more than the context window of " + std::to_string(window), "messages");
@@ -863,6 +1307,7 @@ void quiesce() {
     }
     services->stopGeneration = true;
     services->wake.notify_all();
+    services->queued.notify_all();
 }
 
 void handleHttp(const HttpRequest& request, const std::function<void(int, const std::string&)>& begin, const std::function<bool(const std::string&)>& write) {
@@ -900,6 +1345,39 @@ void handleHttp(const HttpRequest& request, const std::function<void(int, const 
     }
 }
 
+std::string benchmark(const BenchmarkOptions& options, const std::function<void(double, const std::string&)>& progress, const std::function<bool()>& cancelled) {
+    if (!services) return R"({"error":"services not started"})";
+    try {
+        std::vector<settings::Values> configurations;
+        if (!options.settings.empty()) {
+            auto& values = configurations.emplace_back();
+            for (const auto& assignment : options.settings) values.parse(assignment);
+        }
+        return runBenchmark(*services, options.repository, options.level, configurations, options.reference, options.optimise, false, progress, cancelled).dump();
+    }
+    catch (const std::exception& e) {
+        return Json::object().set("error", e.what()).dump();
+    }
+}
+
+std::vector<SettingFlag> settingFlags() {
+    std::vector<SettingFlag> flags;
+    for (const auto& setting : settings::all())
+        flags.push_back({"--" + std::string(setting.flag), std::string(setting.id),
+                         setting.flagValue.isNull() ? std::string{} : setting.flagValue.asBool() ? "on" : "off", std::string(setting.flagHelp)});
+    return flags;
+}
+
+std::string checkSetting(const std::string& assignment) {
+    try {
+        settings::Values().parse(assignment);
+        return {};
+    }
+    catch (const std::invalid_argument& e) {
+        return e.what();
+    }
+}
+
 const char* version() {
     return "0.2.0";
 }
@@ -922,9 +1400,10 @@ void start(const Options& options) {
     s.remote   = options.remote;
     s.hub = std::make_unique<hub::Hub>(models);
     if (!options.mockTokenizer.empty()) {   // a scripted model, loaded from the start
+        s.mockTokenizer     = options.mockTokenizer;
         s.engine            = engine::loadMock(options.mockTokenizer);
-        s.engineRepository  = "localmind/mock";
-        s.engineDescription = s.engine->description();
+        s.engineRepository  = mockRepository;
+        s.engineDescription = s.engine->description().set("images", s.engine->acceptsImages());
         s.promptTokenizer   = std::make_shared<const Tokenizer>(s.engine->tokenizer());
         s.promptWindow      = s.engine->contextWindow();
     }
@@ -934,6 +1413,7 @@ void start(const Options& options) {
             s.memoryBench  = all["memory"];
             s.gpuBench     = all["gpu"];
             s.diskBench    = all["disk"];
+            s.expertBench  = all["experts"];
         }
         catch (const std::exception&) {
         }
@@ -944,7 +1424,7 @@ void start(const Options& options) {
                 std::function<void()> job;
                 {
                     std::unique_lock lock(s.mutex);
-                    s.wake.wait(lock, [&] { return s.stopping || !s.queue.empty(); });
+                    s.queued.wait(lock, [&] { return s.stopping || !s.queue.empty(); });
                     if (s.stopping) return;
                     job = std::move(s.queue.front());
                     s.queue.pop_front();
@@ -977,6 +1457,7 @@ void stop() {
         services->engine.reset();
     }
     services->wake.notify_all();
+    services->queued.notify_all();
     for (auto& worker : services->workers) worker.join();
     services->telemetry.join();
     services->warmer.join();
@@ -1004,7 +1485,7 @@ void call(const std::string& method, const std::string& arguments, std::function
         const std::scoped_lock lock(services->mutex);
         services->queue.emplace_back([method, arguments, done = std::move(done)] { done(execute(*services, method, arguments)); });
     }
-    services->wake.notify_one();
+    services->queued.notify_one();
 }
 
 std::string callNow(const std::string& method, const std::string& arguments) {

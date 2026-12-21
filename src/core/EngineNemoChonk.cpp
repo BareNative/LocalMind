@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: Apache-2.0 OR CECILL-B
+// SPDX-License-Identifier: EUPL-1.2
 // Author: Ambroise Leclerc
 // Created: 2026-12-18
 //
@@ -61,6 +61,8 @@ import lm.kernels;
 import lm.hw;
 import lm.model;
 import lm.tokenizer;
+import lm.image;
+import lm.vision;
 import lm.util;
 
 namespace lm::engine {
@@ -188,6 +190,8 @@ namespace {
         void                      clearState();
         const std::vector<float>* forward(std::int32_t token, bool wantLogits) override;
         std::uint64_t             position() const override { return fed.size(); }
+        void                      restartCaches() override;
+        bool                      acceptsImages() const override { return seesImages; }
         std::vector<std::int32_t> draft(std::int32_t next) override;
         std::vector<std::vector<float>> forwardMany(std::span<const std::int32_t> tokens) override;
         void                            rollBack(std::size_t kept) override;
@@ -301,6 +305,7 @@ namespace {
         /// A token computed by one program over all the blocks, the residual streams staying on the device: the host comes in only
         /// where the router asks for an expert the device does not hold. `residual` receives the streams after the last block.
         bool        wholeTokenOnDevice(std::size_t tokens) const;
+        bool        deviceHoldsEveryExpert() const;
         /// With `keep`: the state of the mixers after this token, number *keep of a chunk of `chunk`, goes to the journal.
         void        tokenOnDevice(std::optional<std::size_t> keep, std::size_t chunk);
         /// The body of forward(), its token number *keep of a chunk whose journal is being kept, if any.
@@ -472,6 +477,13 @@ namespace {
         std::unique_ptr<Drafter>                          drafter;
         std::vector<float>                                draftLogits;
         const std::uint16_t *                             embedding = nullptr, *finalNorm = nullptr;
+        /// The embedding of a token: a row of the vocabulary, or for an id of the gallery what the vision tower made of it.
+        const std::uint16_t* embeddingOf(std::int32_t token) const;
+        /// Puts in `prompt` the ids of the images it shows, the tower loaded at the first one. False when cancelled.
+        bool                          showImages(std::vector<std::int32_t>& prompt, const std::vector<std::shared_ptr<const image::Picture>>& pictures, const std::function<bool()>& cancelled);
+        bool                          seesImages = false;
+        Json                          visionParameters;
+        std::optional<vision::Gallery> gallery;
         Matrix                                            head;
         float                                             readout[streams]{};
 
@@ -498,7 +510,7 @@ namespace {
             std::vector<std::vector<float>> hidden;
         };
         Journal                                 journal;
-        std::size_t                             promptChunk = 32;   // tokens of the prompt processed together; 0 or 1: one by one
+        std::size_t                             promptChunk = settings::defaultPromptChunk;   // tokens of the prompt processed together; 0 or 1: one by one
         /// The state after a prefix every conversation of a client starts with (the system prompt, the tools, the settings), kept
         /// to come back to when another conversation, or this one again, starts with it.
         struct Snapshot {
@@ -515,6 +527,7 @@ namespace {
         std::vector<std::uint32_t>              prior;   // [layer * experts + expert], from the saved profile
         std::vector<std::uint32_t>              ranking;   // what warm() has to bring in: keys, most used first
         std::size_t                             warmed = 0;
+        std::vector<float>                      loadedProfile;   // what rankExperts() was given, for restartCaches()
         std::optional<Helper>                   helper;   // last: it stops before what its jobs use goes
     };
 
@@ -713,6 +726,21 @@ namespace {
         slotsUsed = 0;
     }
 
+    void NemoChonk::restartCaches() {
+        reset();
+        // A device that holds every expert was filled at load and keeps them: there is nothing it could hold differently.
+        if (!slotOwner.empty() && slotOwner.size() < usage.size() * g.experts) forgetCachedExperts();
+        if (store) store->clear();
+        for (auto& layer : usage) std::fill(layer.begin(), layer.end(), 0);
+        cacheRandom.seed(12345);
+        ranking.clear();
+        warmed = 0;
+        seedProfile(loadedProfile);
+        rankExperts(loadedProfile);
+        while (warm(256)) {
+        }
+    }
+
     experts::Store::Heat NemoChonk::heat() const {
         // What the device holds needs no copy in the arena: it goes first.
         return [this](std::uint32_t key) { return !slotOf.empty() && slotOf[key / g.experts][key % g.experts] >= 0 ? 0 : worth(key) + 1; };
@@ -816,7 +844,8 @@ namespace {
         packedTrunk    = options.packedTrunk;
         devicePrograms = options.devicePrograms;
         deviceCachePositions = options.deviceCachePositions;
-        if (options.threads > 0) kernels::setThreads(options.threads);
+        kernels::setThreads(options.threads);
+        promptChunk = options.promptChunk;
         tensors = info.tensors;
         for (const auto& t : tensors) byName.emplace(t.name, &t);
         for (std::size_t i = 0; i < info.shards.size(); ++i) {
@@ -906,6 +935,9 @@ namespace {
             blocks.push_back(std::move(b));
         }
         embedding = vector16("tok_embeddings.weight", g.vocabulary * g.dim);
+        // Only noted here: a prompt without an image loads nothing of the tower.
+        seesImages = p["vision_encoder"].isObject() && has("vision_encoder.patch_conv.weight") && tokens->tiling().has_value();
+        if (seesImages) visionParameters = p;
         finalNorm = vector16("norm.weight", g.dim);
         head      = matrix("output");
         const auto read = floats("wide_residual_readout.read_logit");
@@ -923,7 +955,9 @@ namespace {
             if (budget == 0) {
                 std::uint64_t used = 0, total = 0, shared = 0;
                 budget = hw::vulkanMemoryBudget(options.gpu, used, total, shared) && total > used ? total - used : std::uint64_t{8} << 30;
-                budget -= std::min<std::uint64_t>(budget / 2, std::uint64_t{1} << 30);
+                // A model that sees keeps half a GiB more free: with the memory full, the driver puts the buffers of the vision
+                // encoder where the device reads them slowly, and an image took three times as long (ADR 0026).
+                budget -= std::min<std::uint64_t>(budget / 2, (std::uint64_t{1} << 30) + (seesImages ? std::uint64_t{512} << 20 : 0));
             }
             if (options.vramLimitBytes > 0) budget = std::min(budget, options.vramLimitBytes);
             upload(head, budget);
@@ -941,7 +975,7 @@ namespace {
             // What is left of the budget becomes the expert cache. Unless it holds every expert, it starts empty and
             // fills as the router asks: no waiting at load, and the cache holds what this conversation uses.
             const std::uint64_t expertBytes = g.expertHidden * g.latent + g.expertHidden * g.latent / 16;
-            const auto          wanted      = static_cast<std::uint32_t>(std::min<std::uint64_t>(budget / expertBytes, usage.size() * g.experts));
+            const auto          wanted      = static_cast<std::uint32_t>(std::min<std::uint64_t>({budget / expertBytes, usage.size() * g.experts, options.deviceExperts}));
             if (wanted > 0 && g.expertsPerToken <= 16) {
                 // A device without integer dot products runs the float shader: the CPU then computes in floats too, so that
                 // what is computed does not depend on what the cache holds.
@@ -969,6 +1003,7 @@ namespace {
             }
         }
 
+        loadedProfile = options.expertProfile;
         rankExperts(options.expertProfile);
         residual.resize(streams * g.dim);
         logits.resize(g.vocabulary);
@@ -1949,6 +1984,8 @@ namespace {
         return streams * g.dim + 5 * g.dim + (g.dim + 63) / 64 + 2 * g.experts + 3 * k + k * (g.expertHidden + g.latent) + 4 * g.latent + 2 * ((g.latent + 63) / 64) + compute::Program::routedScratch(static_cast<std::uint32_t>(k));
     }
 
+    bool NemoChonk::deviceHoldsEveryExpert() const { return slotOwner.size() >= usage.size() * g.experts; }
+
     bool NemoChonk::wholeTokenOnDevice(std::size_t tokens) const {
         if (!tokenPrograms) return false;
         for (const auto& b : blocks) {
@@ -2213,7 +2250,7 @@ namespace {
     // --- Forward ----------------------------------------------------------------------------------------------------
 
     const std::vector<float>* NemoChonk::forward(std::int32_t token, bool wantLogits) {
-        if (token < 0 || static_cast<std::size_t>(token) >= g.vocabulary) throw std::runtime_error("token id out of range");
+        (void)embeddingOf(token);   // refused before anything changes
         if (fed.size() >= g.maxPositions) throw std::runtime_error("the context window of " + std::to_string(g.maxPositions) + " tokens is full");
         journal.tokens = 0;
         return readToken(token, wantLogits, std::nullopt, 1);
@@ -2222,7 +2259,7 @@ namespace {
     const std::vector<float>* NemoChonk::readToken(std::int32_t token, bool wantLogits, std::optional<std::size_t> keep, std::size_t chunk) {
         midToken                 = true;
         replacementsLeft         = 24;   // experts that may replace cached ones while this token is computed
-        const std::uint16_t* row = embedding + static_cast<std::size_t>(token) * g.dim;
+        const std::uint16_t* row = embeddingOf(token);
         for (std::size_t s = 0; s < streams; ++s)
             for (std::size_t i = 0; i < g.dim; ++i) residual[s * g.dim + i] = bf16ToFloat(row[i]);
 
@@ -2306,8 +2343,7 @@ namespace {
     void NemoChonk::forwardChunk(std::span<const std::int32_t> chunk, std::vector<std::vector<float>>* logitsOut) {
         const std::size_t count = chunk.size();
         if (fed.size() + count > g.maxPositions) throw std::runtime_error("the context window of " + std::to_string(g.maxPositions) + " tokens is full");
-        for (const auto token : chunk)
-            if (token < 0 || static_cast<std::size_t>(token) >= g.vocabulary) throw std::runtime_error("token id out of range");
+        for (const auto token : chunk) (void)embeddingOf(token);
         journal.tokens           = 0;
         if (logitsOut != nullptr && count > 1) {
             std::size_t size = 0;   // of the blocks on the host: those on the device keep theirs there
@@ -2324,9 +2360,10 @@ namespace {
         }
         midToken                 = true;
         allowance.assign(count, 24);   // experts that may replace cached ones while each token is computed
-        // Tokens whose logits are wanted are few (multi-token prediction): each goes in its own program when it can, with the
-        // arithmetic of forward(); a prompt goes layer by layer, its experts read once.
-        if (logitsOut != nullptr && wholeTokenOnDevice(count)) {
+        // Tokens whose logits are wanted are few (multi-token prediction): each goes in its own program when no expert can stop
+        // it, with the arithmetic of forward(). Otherwise they go layer by layer like a prompt, the experts that the CPU computes
+        // read once for all of them: a program per token stops at almost every layer, and a pass cost more than its tokens.
+        if (logitsOut != nullptr && wholeTokenOnDevice(count) && deviceHoldsEveryExpert()) {
             logitsOut->resize(count);
             if (drafter) journal.hidden.resize(count);
             for (std::size_t t = 0; t < count; ++t) {
@@ -2340,7 +2377,7 @@ namespace {
         const std::size_t   width = streams * g.dim;
         std::vector<float>  state(count * width), shortcuts(count * g.dim), mixes(count * g.dim), updates(count * g.dim), extras(count * g.dim);
         for (std::size_t t = 0; t < count; ++t) {
-            const std::uint16_t* row = embedding + static_cast<std::size_t>(chunk[t]) * g.dim;
+            const std::uint16_t* row = embeddingOf(chunk[t]);
             for (std::size_t s = 0; s < streams; ++s)
                 for (std::size_t i = 0; i < g.dim; ++i) state[t * width + s * g.dim + i] = bf16ToFloat(row[i]);
         }
@@ -2459,7 +2496,7 @@ namespace {
     }
 
     void NemoChonk::drafterInput(std::int32_t following, const float* hidden, std::vector<float>& stream, std::vector<float>& mixerInput) {
-        const std::uint16_t* row = embedding + static_cast<std::size_t>(following) * g.dim;
+        const std::uint16_t* row = embeddingOf(following);
         std::vector<float>   embedded(g.dim), joined(2 * g.dim);
         for (std::size_t i = 0; i < g.dim; ++i) embedded[i] = bf16ToFloat(row[i]);
         kernels::rmsNorm(embedded.data(), drafter->embeddingNorm, g.dim, g.normEpsilon, joined.data());   // [embedding | hidden state]
@@ -2572,16 +2609,48 @@ namespace {
         }
     }
 
+    // --- Images -----------------------------------------------------------------------------------------------------
+
+    const std::uint16_t* NemoChonk::embeddingOf(std::int32_t token) const {
+        if (token >= 0 && static_cast<std::size_t>(token) < g.vocabulary) return embedding + static_cast<std::size_t>(token) * g.dim;
+        if (const auto* row = gallery ? gallery->row(token) : nullptr) return row;
+        throw std::runtime_error("token id out of range");
+    }
+
+    bool NemoChonk::showImages(std::vector<std::int32_t>& prompt, const std::vector<std::shared_ptr<const image::Picture>>& pictures, const std::function<bool()>& cancelled) {
+        if (!gallery) {
+            const vision::Config config = vision::configOf(visionParameters);
+            if (config.textDim != g.dim) throw std::runtime_error("the vision encoder is not made for this trunk");
+            vision::Tower tower(config, [this](const std::string& name, const std::vector<std::uint64_t>& shape) {
+                const auto& t = tensor(name);
+                if (t.dtype != model::DType::bf16 || t.shape != shape) throw std::runtime_error("unexpected shape or type for " + name);
+                return reinterpret_cast<const std::uint16_t*>(files[t.shard]->data + t.offset);
+            });
+            gallery.emplace(std::move(tower), *tokens->tiling(), static_cast<std::int32_t>(g.vocabulary), device ? vision::acceleratorOf(*device) : vision::Accelerator{});
+        }
+        return gallery->place(prompt, tokens->control("[IMG]"), pictures, [&] { return !cancelled || !cancelled(); });
+    }
+
     // --- Generation -------------------------------------------------------------------------------------------------
 
     Stats NemoChonk::generate(const std::vector<ChatMessage>& messages, const SamplingOptions& options, const std::function<bool(const TokenEvent&)>& onToken) {
-        const auto                prompt = tokens->encodeChat(messages, options.reasoningEffort, options.tools);
+        std::vector<std::shared_ptr<const image::Picture>> pictures;
+        auto                      prompt = tokens->encodeChat(messages, options.reasoningEffort, options.tools, &pictures);
+        if (!pictures.empty() && !seesImages) throw std::runtime_error("the model does not accept images");
         if (prompt.size() > g.maxPositions) throw std::runtime_error("the prompt has " + std::to_string(prompt.size()) + " tokens, more than the context window of " + std::to_string(g.maxPositions));
-        const std::size_t         reused = resume(prompt);
         const double              start  = util::seconds();
+        if (!pictures.empty() && !showImages(prompt, pictures, options.cancelled)) {
+            resetCounters();
+            counters.stopReason = "cancelled";
+            return counters;
+        }
+        const std::size_t         reused = resume(prompt);
         const std::vector<float>* next   = nullptr;
         std::size_t               done   = reused;
-        feedPrompt(prompt, reused, options, next, done);
+        {
+            const PromptThreads threads(options.promptThreads);
+            feedPrompt(prompt, reused, options, next, done);
+        }
         counters.promptTokens  = static_cast<std::uint32_t>(done);
         counters.reusedTokens  = static_cast<std::uint32_t>(reused);
         counters.promptSeconds = util::seconds() - start;
@@ -2596,9 +2665,12 @@ namespace {
         std::int32_t id = 0;
         if (options.maxTokens > 0 && !reply.cancelled()) {
             id = draw(distribution(*next, options), random);
+            // Each proposal that the CPU has to judge costs the experts of a whole token, refused or not: beside a device that holds
+            // only part of them, one proposal at a time, the one most often right, is what pays (ADR 0025).
+            const std::size_t depth = device && !deviceHoldsEveryExpert() ? std::min<std::size_t>(draftDepth, 1) : draftDepth;
             while (reply.emit(id) && fed.size() < g.maxPositions) {   // the window is full: a length stop
                 // The drafter proposes what follows `id`; the trunk reads `id` and the proposals in one pass, and judges them.
-                const std::size_t wanted = std::min<std::size_t>({drafter ? options.draftTokens : 0U, draftDepth, options.maxTokens - counters.generatedTokens,
+                const std::size_t wanted = std::min<std::size_t>({drafter ? options.draftTokens : 0U, depth, options.maxTokens - counters.generatedTokens,
                                                                   g.maxPositions - fed.size() - 1});
                 if (wanted == 0) {
                     next = forward(id, true);

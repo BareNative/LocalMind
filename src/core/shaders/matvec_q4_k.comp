@@ -1,0 +1,72 @@
+// SPDX-License-Identifier: EUPL-1.2
+// Author: Ambroise Leclerc
+// Created: 2026-12-20
+//
+// LocalMind — shaders
+// Role: y = W x for a matrix of Q4_K blocks (144 bytes: two half scales, twelve bytes of six-bit scales and minima, 128 bytes of nibbles; 256 weights), the rows one after the other.
+// Thread: GPU invocations (64 per workgroup, a row each) | Alloc: none
+// LLM: A weight is d * scale * q - dmin * min, with the layout of ggml (the low nibbles of 32 bytes, then their high nibbles); kernels::matvecQuant is the reference and the sums differ only in their order (docs/adr/0030)
+
+#version 450
+layout(local_size_x = 64) in;
+layout(constant_id = 0) const uint HALTABLE = 0u;   // of a program that stops at its flag
+layout(std430, set = 0, binding = 0) readonly buffer Weights { uint w[]; };
+layout(std430, set = 0, binding = 1) readonly buffer Input { float x[]; };
+layout(std430, set = 0, binding = 2) writeonly buffer Output { float y[]; };
+layout(push_constant) uniform Parameters {
+    uint rows;
+    uint columns;
+    uint weightOffset;   // in words, of the first row
+    uint inputOffset;    // in floats
+    uint outputOffset;   // in floats
+} p;
+
+// The blocks of a GGUF file do not start on a word (34 bytes for Q8_0): bytes are read through their word.
+uint byteAt(uint i) { return (w[i >> 2u] >> ((i & 3u) * 8u)) & 0xFFu; }
+int signedAt(uint i) { return int(byteAt(i) << 24u) >> 24; }
+float halfAt(uint i) { return unpackHalf2x16(byteAt(i) | (byteAt(i + 1u) << 8u)).x; }
+
+const uint WEIGHTS = 256u, BYTES = 144u;
+
+float block(uint at, uint xi) {
+    const float d = halfAt(at), dmin = halfAt(at + 2u);
+    const uint  s = at + 4u, qs = at + 16u;
+    float sum = 0.0;
+    for (uint j = 0u; j < 4u; ++j) {
+        // The scale and the minimum of the sub-blocks 2j and 2j + 1 (get_scale_min_k4 of ggml).
+        float sc[2], mn[2];
+        for (uint k = 0u; k < 2u; ++k) {
+            const uint i = 2u * j + k;
+            if (i < 4u) {
+                sc[k] = float(byteAt(s + i) & 63u);
+                mn[k] = float(byteAt(s + i + 4u) & 63u);
+            }
+            else {
+                sc[k] = float((byteAt(s + i + 4u) & 0xFu) | ((byteAt(s + i - 4u) >> 6u) << 4u));
+                mn[k] = float((byteAt(s + i + 4u) >> 4u) | ((byteAt(s + i) >> 6u) << 4u));
+            }
+        }
+        float lowDot = 0.0, lowSum = 0.0, highDot = 0.0, highSum = 0.0;
+        for (uint l = 0u; l < 32u; ++l) {
+            const uint q = byteAt(qs + 32u * j + l);
+            const float a = x[xi + 64u * j + l], b = x[xi + 64u * j + 32u + l];
+            lowDot += float(q & 0xFu) * a;
+            lowSum += a;
+            highDot += float(q >> 4u) * b;
+            highSum += b;
+        }
+        sum += d * sc[0] * lowDot - dmin * mn[0] * lowSum + d * sc[1] * highDot - dmin * mn[1] * highSum;
+    }
+    return sum;
+}
+
+void main() {
+    if (HALTABLE != 0u && floatBitsToUint(x[0]) != 0u) return;
+    const uint row = gl_GlobalInvocationID.x;
+    if (row >= p.rows) return;
+    const uint blocks = p.columns / WEIGHTS;
+    uint at = p.weightOffset * 4u + row * blocks * BYTES;
+    precise float sum = 0.0;
+    for (uint b = 0u; b < blocks; ++b, at += BYTES) sum += block(at, p.inputOffset + b * WEIGHTS);
+    y[p.outputOffset + row] = sum;
+}

@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: Apache-2.0 OR CECILL-B
+// SPDX-License-Identifier: EUPL-1.2
 // Author: Ambroise Leclerc
 // Created: 2026-12-19
 //
@@ -18,10 +18,66 @@ module;
 #include <utility>
 #include <vector>
 module lm.engine;
+import lm.json;
+import lm.kernels;
+import lm.settings;
 import lm.tokenizer;
 import lm.util;
 
 namespace lm::engine {
+
+void Engine::setThreads(unsigned count) {
+    kernels::setThreads(count);
+}
+
+PromptThreads::PromptThreads(unsigned count) {
+    if (count == 0) return;
+    before = kernels::threads();
+    kernels::setThreads(count);
+}
+PromptThreads::~PromptThreads() {
+    if (before != 0) kernels::setThreads(before);
+}
+
+void apply(const settings::Values& values, LoadOptions& options) {
+    const auto boolean = [&](const char* id, bool& out) { out = values.get(id).asBool(out); };
+    const auto gib     = [&](const char* id, std::uint64_t& out) {
+        if (const auto v = values.get(id); v.isNumber()) out = static_cast<std::uint64_t>(v.asNumber() * static_cast<double>(std::uint64_t{1} << 30));
+    };
+    if (const auto v = values.get("device"); v.isString()) options.gpu = -1;
+    else if (v.isNumber()) options.gpu = static_cast<int>(v.asInt());
+    options.threads     = static_cast<unsigned>(values.get("threads").asInt(options.threads));
+    options.promptChunk = static_cast<std::size_t>(values.get("promptChunk").asInt(static_cast<std::int64_t>(options.promptChunk)));
+    gib("vramGiB", options.vramBudgetBytes);
+    gib("expertRamGiB", options.expertArenaBytes);
+    if (const auto v = values.get("mtp"); v.isString() && v.str() != "auto") options.drafter = v.str() == "on";
+    boolean("prefetch", options.prefetch);
+    boolean("packedTrunk", options.packedTrunk);
+    boolean("devicePrograms", options.devicePrograms);
+    boolean("fp8Emulation", options.trainedQuantization);
+    boolean("integerExperts", options.integerExperts);
+}
+
+void apply(const settings::Values& values, SamplingOptions& options) {
+    options.draftTokens   = static_cast<std::uint32_t>(values.get("draftTokens").asInt(options.draftTokens));
+    options.promptThreads = static_cast<unsigned>(values.get("promptThreads").asInt(options.promptThreads));
+}
+
+Json inUse(const LoadOptions& options) {
+    const double gib = static_cast<double>(std::uint64_t{1} << 30);
+    return Json::object()
+        .set("device", options.gpu < 0 ? Json("cpu") : Json(options.gpu))
+        .set("threads", options.threads)
+        .set("vramGiB", static_cast<double>(options.vramBudgetBytes) / gib)
+        .set("expertRamGiB", static_cast<double>(options.expertArenaBytes) / gib)
+        .set("promptChunk", options.promptChunk)
+        .set("mtp", options.drafter ? "on" : "off")
+        .set("prefetch", options.prefetch)
+        .set("packedTrunk", options.packedTrunk)
+        .set("devicePrograms", options.devicePrograms)
+        .set("fp8Emulation", options.trainedQuantization)
+        .set("integerExperts", options.integerExperts);
+}
 
 double Distribution::probability(std::int32_t token) const {
     for (const auto& [weight, candidate] : candidates)

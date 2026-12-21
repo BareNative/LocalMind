@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: Apache-2.0 OR CECILL-B
+// SPDX-License-Identifier: EUPL-1.2
 // Author: Ambroise Leclerc
 // Created: 2026-12-19
 //
@@ -275,6 +275,59 @@ const Scenario tinyOnGpu{"The GPU engine against the CPU on a synthetic checkpoi
                 }
             }
             if (softwareGpu) expect(softwareTested > 0, "a software rasteriser was tested (LOCALMIND_TEST_SOFTWARE_GPU is set)");
+            else if (tested == 0) skip("no Vulkan adapter other than a software rasteriser");
+        });
+    });
+}};
+
+const Scenario tinySpeculationOnGpu{"A device that holds only some experts judges one proposal at a time, layer by layer", [] {
+    given("every Vulkan adapter of the machine and a NemoChonk checkpoint with its drafter", [&] {
+        then("the whole cache takes three proposals, a partial one takes one and computes what the CPU does", [&] {
+            const bool softwareGpu = std::getenv("LOCALMIND_TEST_SOFTWARE_GPU") != nullptr;
+            int        tested      = 0;
+            if (lm::compute::available()) {
+                const tiny::Checkpoint checkpoint;
+                const auto             info = checkpoint.info();
+                lm::engine::LoadOptions plain;
+                plain.drafter       = true;
+                const auto cpu      = lm::engine::load(info, plain);
+                const auto together = cpu->tokenizer().encode(" Shut");
+                std::vector<std::vector<float>> oneByOne;
+                for (const auto id : together) oneByOne.push_back(*cpu->forward(id, true));
+                const auto proposals = [](lm::engine::Engine& engine) {
+                    lm::engine::SamplingOptions options;
+                    options.temperature = 0;
+                    options.maxTokens   = 8;
+                    std::size_t most    = 0;
+                    options.reviseDraft = [&](std::vector<std::int32_t>& drafted) { most = std::max(most, drafted.size()); };
+                    engine.reset();
+                    engine.generate({{"user", "When is the library open?"}}, options, [](const lm::engine::TokenEvent&) { return true; });
+                    return most;
+                };
+                for (const auto& gpu : lm::hw::enumerateVulkan()) {
+                    if (gpu.kind == lm::hw::GpuKind::software && !softwareGpu) continue;
+                    lm::engine::LoadOptions options = plain;
+                    options.gpu            = gpu.vulkanIndex;
+                    const auto all         = lm::engine::load(info, options);
+                    const auto description = all->description();
+                    const double expertBytes = static_cast<double>(checkpoint.s.hidden * checkpoint.s.latent) * 17 / 16;
+                    options.vramBudgetBytes  = static_cast<std::uint64_t>(description["vramBytes"].asNumber() - (description["expertSlots"].asNumber() - 5) * expertBytes);
+                    const auto some          = lm::engine::load(info, options);
+                    expect(some->description()["expertSlots"].asNumber() < description["expertSlots"].asNumber(), "only some experts have a place on the adapter");
+
+                    expect(proposals(*all) == 3, "three proposals where every expert is cached");
+                    expect(proposals(*some) == 1, "one where the CPU computes some");
+
+                    some->reset();
+                    const auto before = some->stats().tokenPrograms;
+                    const auto logits = some->forwardMany(together);
+                    expect(some->stats().tokenPrograms == before, "the tokens of a pass go layer by layer");
+                    expect(logits.size() == oneByOne.size(), "a pass gives the logits of each token");
+                    expect(difference(oneByOne, logits) < 1e-3, "they are those of the CPU engine");
+                    ++tested;
+                }
+            }
+            if (softwareGpu) expect(tested > 0, "a software rasteriser was tested (LOCALMIND_TEST_SOFTWARE_GPU is set)");
             else if (tested == 0) skip("no Vulkan adapter other than a software rasteriser");
         });
     });
@@ -559,12 +612,15 @@ const Scenario engineThroughTheArena{"The engine reading experts through the are
                 const auto some          = lm::engine::load(info, onGpu);
                 onGpu.expertArenaBytes   = 1;
                 const auto streamed      = lm::engine::load(info, onGpu);
-                expect(ask(*some, 1) == ask(*streamed, 1) && ask(*some, 7) == ask(*streamed, 7), "the generations of the adapter are the same with its experts read through the arena");
+                const bool sameTokenByToken = ask(*some, 1) == ask(*streamed, 1);
+                // Of the cold cache: once it holds what these questions ask for most, a generation may upload nothing.
+                const auto cold = streamed->stats();
+                expect(sameTokenByToken && ask(*some, 7) == ask(*streamed, 7), "the generations of the adapter are the same with its experts read through the arena");
                 auto inTurn     = onGpu;
                 inTurn.prefetch = false;
                 expect(ask(*lm::engine::load(info, inTurn), 1) == ask(*streamed, 1), "and those of experts started before the mixer, whose products run meanwhile");
                 const auto figures = streamed->stats();
-                expect(figures.expertUploads > 0, "experts were uploaded from the arena");
+                expect(cold.expertUploads > 0, "experts were uploaded from the arena");
                 expect(figures.expertBytesVram > 0 && figures.expertBytesRam > 0 && figures.expertBytesSsd > 0, "each of the three tiers was read");
 
                 // The same adapter, its cache filled from the profile of the session above.
@@ -575,7 +631,7 @@ const Scenario engineThroughTheArena{"The engine reading experts through the are
                 while (warmedUp->warm(3)) {
                 }
                 const auto before = ask(*some, 1);
-                expect(ask(*warmedUp, 1) == before && warmedUp->stats().expertUploads <= figures.expertUploads, "a cache filled from the profile generates the same");
+                expect(ask(*warmedUp, 1) == before && warmedUp->stats().expertUploads <= cold.expertUploads, "a cache filled from the profile generates the same");
             }
         });
     });

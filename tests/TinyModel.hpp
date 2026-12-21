@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: Apache-2.0 OR CECILL-B
+// SPDX-License-Identifier: EUPL-1.2
 // Author: Ambroise Leclerc
 // Created: 2026-12-19
 //
@@ -29,6 +29,10 @@ namespace tiny {
 inline constexpr const char* specials[] = {"<unk>", "<s>", "</s>", "[INST]", "[/INST]", "[SYSTEM_PROMPT]", "[/SYSTEM_PROMPT]", "[THINK]",
                                            "[/THINK]", "[TOOL_CALLS]", "[ARGS]", "[AVAILABLE_TOOLS]", "[/AVAILABLE_TOOLS]", "[TOOL_RESULTS]", "[/TOOL_RESULTS]", "<pad>"};
 
+/// The specials of a tokeniser that sees images, after the others: the byte tokens follow them.
+inline constexpr const char* imageSpecials[] = {"[IMG]", "[IMG_BREAK]", "[IMG_END]", "<pad1>", "<pad2>", "<pad3>", "<pad4>", "<pad5>"};
+inline constexpr std::size_t visionVocabulary = 280;
+
 struct Shape {
     std::size_t dim = 64, vocabulary = 272;
     std::size_t gdpHeads = 2, keyDim = 8, valueDim = 8, updates = 3;
@@ -38,6 +42,9 @@ struct Shape {
     std::string pattern = "M-*EME*-";
     bool        scattered = false;   // another tensor between the two matrices of each expert
     bool        variedScales = false;   // a scale drawn for each block of the scaled matrices, instead of one for all
+    /// A vision tower of one layer, and a tokeniser that cuts images into patches of 2 pixels merged two by two, 16 pixels at
+    /// most. The vocabulary must then be `visionVocabulary`.
+    bool        vision = false;
 };
 
 class Checkpoint {
@@ -91,18 +98,25 @@ private:
 
     void writeTokenizer() {
         std::string special, vocabulary;
-        const auto  count = std::size(specials);
+        std::vector<const char*> names(std::begin(specials), std::end(specials));
+        if (s.vision) names.insert(names.end(), std::begin(imageSpecials), std::end(imageSpecials));
+        const auto count = names.size();
         for (std::size_t i = 0; i < count; ++i)
-            special += std::string(i ? "," : "") + "{\"rank\":" + std::to_string(i) + ",\"token_str\":\"" + specials[i] + "\"}";
+            special += std::string(i ? "," : "") + "{\"rank\":" + std::to_string(i) + ",\"token_str\":\"" + names[i] + "\"}";
         for (int byte = 0; byte < 256; ++byte) vocabulary += std::string(byte ? "," : "") + "{\"token_bytes\":\"" + base64(std::string(1, static_cast<char>(byte))) + "\"}";
         save(directory / "tekken.json", "{\"config\":{\"version\":\"v15\",\"default_num_special_tokens\":" + std::to_string(count) + ",\"default_vocab_size\":" + std::to_string(count + 256) +
-                                            "},\"special_tokens\":[" + special + "],\"vocab\":[" + vocabulary + "]}");
+                                            "}," + (s.vision ? "\"image\":{\"image_patch_size\":2,\"spatial_merge_size\":2,\"max_image_size\":16}," : "") + "\"special_tokens\":[" + special +
+                                            "],\"vocab\":[" + vocabulary + "]}");
     }
 
     void writeParameters() {
         const auto n = [](std::size_t v) { return std::to_string(v); };
         save(directory / "params.json",
-             "{\"dim\":" + n(s.dim) + ",\"vocab_size\":" + n(s.vocabulary) + ",\"norm_eps\":1e-05,\"max_position_embeddings\":4096,\"n_heads\":" + n(s.queryHeads) + ",\"n_kv_heads\":1,\"head_dim\":" + n(s.headDim) +
+             std::string("{") +
+                 (s.vision ? "\"vision_encoder\":{\"patch_size\":2,\"spatial_merge_size\":2,\"hidden_size\":32,\"intermediate_size\":48,\"num_hidden_layers\":1,\"num_attention_heads\":2,\"num_channels\":3,"
+                             "\"rope_theta\":10000.0,\"mm_projector_id\":\"patch_merge\",\"adapter_bias\":false,\"add_pre_mm_projector_layer_norm\":true,\"projector_gelu_tanh_approximate\":true},"
+                           : "") +
+                 "\"dim\":" + n(s.dim) + ",\"vocab_size\":" + n(s.vocabulary) + ",\"norm_eps\":1e-05,\"max_position_embeddings\":4096,\"n_heads\":" + n(s.queryHeads) + ",\"n_kv_heads\":1,\"head_dim\":" + n(s.headDim) +
                  ",\"dsa\":{\"topk\":" + n(s.topK) + ",\"n_heads\":" + n(s.indexHeads) + ",\"head_dim\":" + n(s.indexDim) + ",\"norm_eps\":1e-06}" +
                  ",\"moe\":{\"num_experts\":" + n(s.experts) + ",\"num_experts_per_tok\":" + n(s.expertsPerToken) + ",\"num_shared_experts\":1,\"expert_latent_dim\":" + n(s.latent) + ",\"expert_hidden_dim\":" + n(s.hidden) +
                  ",\"routed_scale\":1.5,\"router_bias_space\":\"score\"}" +
@@ -206,6 +220,23 @@ private:
         experts(layer);
     }
 
+    void tower() {
+        const std::size_t dim = 32, hidden = 48;
+        half("vision_encoder.patch_conv.weight", {dim, 3, 2, 2}, 0.5F);
+        half("vision_encoder.ln_pre.weight", {dim}, 0.2F, 1.0F);
+        const std::string layer = "vision_encoder.transformer.layers.0.";
+        half(layer + "attention_norm.weight", {dim}, 0.2F, 1.0F);
+        for (const char* name : {"wq", "wk", "wv", "wo"}) half(layer + "attention." + name + ".weight", {dim, dim}, 0.3F);
+        half(layer + "ffn_norm.weight", {dim}, 0.2F, 1.0F);
+        half(layer + "feed_forward.w1.weight", {hidden, dim}, 0.3F);
+        half(layer + "feed_forward.w2.weight", {dim, hidden}, 0.3F);
+        half(layer + "feed_forward.w3.weight", {hidden, dim}, 0.3F);
+        half("pre_mm_projector_norm.weight", {dim}, 0.2F, 1.0F);
+        half("patch_merger.merging_layer.weight", {dim, 4 * dim}, 0.2F);
+        half("vision_language_adapter.w_in.weight", {s.dim, dim}, 0.5F);
+        half("vision_language_adapter.w_out.weight", {s.dim, s.dim}, 0.5F);
+    }
+
     void writeWeights() {
         half("tok_embeddings.weight", {s.vocabulary, s.dim}, 1.0F);
         half("norm.weight", {s.dim}, 0.2F, 1.0F);
@@ -256,6 +287,7 @@ private:
         }
 
         drafter();
+        if (s.vision) tower();
 
         std::string json = "{" + header + "}";
         json.append((8 - json.size() % 8) % 8, ' ');

@@ -25,7 +25,7 @@ qui suit les choix existants n'en demande pas.
 | [0002](0002-modules-cpp23-et-facade.md) | Modules C++23 et façade pour le code à en-têtes | acceptée |
 | [0003](0003-placement-mesure-sur-trois-niveaux.md) | Placer les poids sur trois niveaux d'après des mesures | acceptée |
 | [0004](0004-chemin-de-reference-et-egalite-binaire.md) | Garder un chemin de référence et comparer bit à bit | acceptée |
-| [0005](0005-licence.md) | Licence : Apache 2.0 ou CeCILL-B, au choix | acceptée |
+| [0005](0005-licence.md) | Licence : Apache 2.0 ou CeCILL-B, au choix | remplacée par 0038 |
 | [0006](0006-tests-bdd-de-webfront.md) | Tests écrits avec le framework BDD de WebFront | acceptée |
 | [0007](0007-en-tete-des-fichiers-sources.md) | En-tête des fichiers sources | acceptée |
 | [0008](0008-historique-des-requetes-en-memoire.md) | Historique des requêtes en mémoire, exporté à la demande | acceptée |
@@ -40,3 +40,22 @@ qui suit les choix existants n'en demande pas.
 | [0017](0017-tronc-fp8-sur-un-octet.md) | Garder les matrices FP8 du tronc sur un octet par poids | proposée |
 | [0018](0018-programmes-gpu.md) | Enchaîner sur le GPU les étapes d'une sous-couche dans des programmes | proposée |
 | [0019](0019-lire-les-gguf-des-modeles-denses.md) | Lire les fichiers GGUF des modèles denses, pour trois formats | acceptée |
+| [0020](0020-activation-gpu-par-table.md) | Lire sur le GPU l'activation dans une table calculée par le CPU | proposée |
+| [0021](0021-utf8-sous-windows.md) | UTF-8 sous Windows par le manifeste de l'application | proposée |
+| [0022](0022-decoder-les-images-sans-dependance.md) | Décoder les images par du code du projet, au pixel près de PIL | proposée |
+| [0023](0023-images-dans-letat-du-moteur.md) | Nommer chaque place d'une image par un id au-delà du vocabulaire | proposée |
+| [0024](0024-mesurer-le-calcul-des-experts.md) | Mesurer le débit auquel le processeur calcule les experts | proposée |
+| [0025](0025-mtp-quand-la-carte-ne-garde-qu-une-partie-des-experts.md) | MTP quand la carte ne garde qu'une partie des experts : une proposition, couche par couche | proposée |
+| [0026](0026-encodeur-vision-sur-le-gpu.md) | Calculer l'encodeur vision sur le GPU sans y garder ses poids | proposée |
+| [0027](0027-arene-des-experts-en-memoire-unifiee.md) | En mémoire unifiée, garder une arène aux experts, puis donner au GPU ce qui tient | proposée |
+| [0028](0028-reglages-declares-et-choix-automatique.md) | Déclarer les réglages à un seul endroit et borner ce que le choix automatique peut changer | proposée |
+| [0029](0029-mesurer-les-configurations.md) | Mesurer les configurations en génération gloutonne, depuis le même état des caches | proposée |
+| [0030](0030-produits-gguf-en-flottants.md) | Calculer les produits des poids GGUF en flottants, avec l'activation intacte | proposée |
+| [0031](0031-gguf-tokenizer-et-configuration-du-modele-d-origine.md) | Prendre le tokenizer et la configuration d'un GGUF dans le dépôt du modèle d'origine | proposée |
+| [0032](0032-choisir-un-reglage-a-la-fois.md) | Choisir les réglages un à la fois, et seulement quand l'écart dépasse la dispersion | proposée |
+| [0033](0033-reglages-choisis-a-la-main.md) | Garder par modèle les réglages choisis à la main, et les appliquer à chaud quand c'est possible | proposée |
+| [0034](0034-comparer-les-mesures-dans-l-interface.md) | Comparer les mesures dans l'interface : graphiques en HTML, chacun avec son tableau | proposée |
+| [0035](0035-generation-gloutonne-et-etat-du-cache-d-experts.md) | La génération gloutonne sur GPU dépend de l'état du cache d'experts | proposée |
+| [0036](0036-mtp-sur-gpu-mesures-et-seuil.md) | MTP sur GPU : ce que coûte une passe, et le seuil à franchir | proposée |
+| [0037](0037-plan-execution.md) | Séparer le programme du modèle de son plan d’exécution | proposée |
+| [0038](0038-double-licence-eupl-ou-commerciale.md) | Double licence : EUPL 1.2 ou commerciale | acceptée |

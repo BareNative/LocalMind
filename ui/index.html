@@ -1,6 +1,6 @@
 <!doctype html>
 <!--
-SPDX-License-Identifier: Apache-2.0 OR CECILL-B
+SPDX-License-Identifier: EUPL-1.2
 Author: Ambroise Leclerc
 Created: 2026-12-18
 
@@ -58,6 +58,20 @@ LLM: Embedded in the executable with the other files of ui/
       </div>
     </div>
   </section>
+  <section id="settings">
+    <div class="section-head">
+      <h2>Réglages</h2>
+      <p class="dim">Chaque réglage de vitesse et de mémoire est dessiné sur la partie de la machine qu'il touche. Laissé en automatique, LocalMind prend ce qu'il a mesuré sur cette machine, à défaut l'estimation du plan ; un choix de votre part l'emporte toujours.</p>
+    </div>
+    <div id="settings-panel" class="settings-panel"></div>
+  </section>
+  <section id="benchmark">
+    <div class="section-head">
+      <h2>Benchmark</h2>
+      <p class="dim">Mesure cette machine avec ce modèle : quelle configuration est la plus rapide, de combien, et à quel coût en mémoire. Chaque chiffre vient d'une mesure faite ici, ou dit que c'est une estimation ; rien ne quitte la machine.</p>
+    </div>
+    <div id="benchmark-panel" class="benchmark-panel"></div>
+  </section>
   <section id="chat">
     <div class="section-head">
       <h2>Conversation</h2>
@@ -69,15 +83,20 @@ LLM: Embedded in the executable with the other files of ui/
       <div class="card talk">
         <div id="messages" class="messages"></div>
         <form id="chat-form">
+          <div id="attachments" class="attachments" hidden></div>
+          <p id="attach-problem" class="dim" role="alert" hidden></p>
           <textarea id="prompt" rows="3" placeholder="Votre message (Entrée pour envoyer, Maj+Entrée pour une nouvelle ligne)"></textarea>
           <div class="row">
             <label>Raisonnement <select id="effort"><option value="low">faible</option><option value="high" selected>élevé</option><option value="max">maximal</option></select></label>
             <label>Température <input id="temperature" type="range" min="0" max="1.5" step="0.1" value="1"> <b id="temperature-value">1</b></label>
             <label>Tokens max. <input id="max-tokens" type="number" min="16" max="8192" step="16" value="512"></label>
-            <span style="flex:1"></span>
-            <button type="button" id="clear">Effacer</button>
-            <button type="button" id="stop" hidden>Arrêter</button>
-            <button class="primary" id="send" disabled>Envoyer</button>
+            <span class="actions">
+              <button type="button" id="attach" hidden>Joindre une image</button>
+              <input type="file" id="image-file" accept="image/*" multiple hidden>
+              <button type="button" id="clear">Effacer</button>
+              <button type="button" id="stop" hidden>Arrêter</button>
+              <button class="primary" id="send" disabled>Envoyer</button>
+            </span>
           </div>
         </form>
       </div>

@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: Apache-2.0 OR CECILL-B
+// SPDX-License-Identifier: EUPL-1.2
 // Author: Ambroise Leclerc
 // Created: 2026-12-18
 //
@@ -7,6 +7,9 @@
 // Thread: main thread | Alloc: heap
 // LLM: The scripted model needs LOCALMIND_TEST_TEKKEN
 
+#include <stdexcept>
+#include <iterator>
+#include <fstream>
 #include <algorithm>
 #include <cmath>
 #include <cstdint>
@@ -94,6 +97,62 @@ const Scenario chatRequests{"OpenAI chat completions requests", [] {
                       "a batch of calls with a result missing is refused, before the next message and at the end");
             }
         });
+    });
+}};
+
+/// The data: URL of a file of tests/data/image.
+std::string dataUrl(const std::string& name) {
+    std::ifstream in(std::string(LOCALMIND_TEST_DATA) + "/image/" + name, std::ios::binary);
+    if (!in) throw std::runtime_error("cannot read " + name);
+    const std::string     bytes{std::istreambuf_iterator<char>(in), std::istreambuf_iterator<char>()};
+    static constexpr char alphabet[] = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    std::string           out        = "data:image/png;base64,";
+    std::uint32_t         buffer     = 0;
+    int                   bits       = 0;
+    for (const unsigned char c : bytes) {
+        buffer = buffer << 8 | c;
+        bits += 8;
+        while (bits >= 6) {
+            bits -= 6;
+            out += alphabet[buffer >> bits & 63];
+        }
+    }
+    if (bits > 0) out += alphabet[buffer << (6 - bits) & 63];
+    while (out.size() % 4 != 2) out += '=';   // the prefix is 22 characters long
+    return out;
+}
+
+const Scenario imageParts{"The image parts of a request become pictures", [] {
+    given("chat completion requests with image_url parts", [] {});
+    then("data: URLs are decoded in place, and anything else is refused with a status", [] {
+        const auto request = [](const std::string& role, const std::string& parts) {
+            return lm::openai::parseChatRequest(Json::parse(R"({"messages":[{"role":")" + role + R"(","content":[)" + parts + "]}]}"));
+        };
+        const std::string image = R"({"type":"image_url","image_url":{"url":")" + dataUrl("c2d8.png") + R"("}})";
+        const std::string text  = R"({"type":"text","text":"What is this?"})";
+        const auto        shown = request("user", image + "," + text);
+        const auto&       m     = shown.messages.at(0);
+        expect(m.content == "What is this?" && m.parts.size() == 2 && m.parts[0].picture && !m.parts[1].picture && m.parts[1].text == "What is this?", "the parts keep their order");
+        expect(m.parts.size() == 2 && m.parts[0].picture && m.parts[0].picture->width > 0 && m.parts[0].picture->rgb.size() == std::size_t{m.parts[0].picture->width} * m.parts[0].picture->height * 3,
+               "the file is decoded");
+        const auto texts = request("user", text + "," + text);
+        expect(texts.messages.at(0).content == "What is this?What is this?" && texts.messages.at(0).parts.empty(), "texts alone stay one text");
+
+        const auto status = [&](const std::string& role, const std::string& parts) {
+            try {
+                (void)request(role, parts);
+                return 200;
+            }
+            catch (const lm::openai::Error& e) {
+                return e.status;
+            }
+        };
+        const auto url = [](const std::string& value) { return R"({"type":"image_url","image_url":{"url":")" + value + R"("}})"; };
+        expect(status("user", url("https://example.org/cat.png")) == 400, "an address is not fetched");
+        expect(status("user", url("data:image/png;base64,bm90IGFuIGltYWdl")) == 400, "bytes that are no image");
+        expect(status("user", url("data:image/png,raw")) == 400, "a data: URL that is not base64");
+        expect(status("system", image) == 400 && status("assistant", image) == 400, "only the user shows images");
+        expect(status("user", R"({"type":"input_audio"})") == 400, "another kind of part");
     });
 }};
 

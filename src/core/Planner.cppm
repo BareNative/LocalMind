@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: Apache-2.0 OR CECILL-B
+// SPDX-License-Identifier: EUPL-1.2
 // Author: Ambroise Leclerc
 // Created: 2026-12-18
 //
@@ -15,6 +15,7 @@ export module lm.plan;
 import lm.hw;
 import lm.json;
 import lm.model;
+import lm.settings;
 
 export namespace lm::plan {
 
@@ -32,12 +33,13 @@ struct Machine {
     double        pcieGBps = 0;             // host -> device
     double        ssdGBps  = 0;             // parallel expert-sized direct reads
     double        gpuGBps  = 0;             // weight bytes the GPU kernels read per second
+    double        expertGBps = 0;           // weight bytes of routed experts the CPU computes per second; 0: as fast as the memory
     bool          measured = false;         // the throughputs come from the probes of this machine
     std::string   assumptions;              // what was assumed, for presets
 };
 
 struct Request {
-    std::uint64_t contextTokens = 32768;
+    std::uint64_t contextTokens = settings::defaultContextTokens;
     bool          drafter = true;    // use the multi-token prediction head when the checkpoint has one
     bool          vision  = false;   // keep the image tower loaded
     /// As engine::LoadOptions::trainedQuantization: without it a dense model keeps its attention cache in FP32.
@@ -75,8 +77,12 @@ struct Plan {
     std::vector<std::string> notes;
 };
 
+/// Puts the chosen settings (lm.settings) into what the planner is asked. What was not chosen is left as it is.
+void apply(const settings::Values& values, Request& request);
+
 /// The machine LocalMind runs on. Benchmarks are optional (null JSON when a probe was not run).
-Machine describe(const hw::Inventory& inventory, const hw::Sample& now, const Json& memoryBench, const Json& gpuBench, const Json& diskBench);
+Machine describe(const hw::Inventory& inventory, const hw::Sample& now, const Json& memoryBench, const Json& gpuBench, const Json& diskBench,
+                 const Json& expertBench);
 
 /// Reference configurations LocalMind targets, to compare a model across machines without owning them.
 std::vector<Machine> presets();

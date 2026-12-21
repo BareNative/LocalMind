@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: Apache-2.0 OR CECILL-B
+// SPDX-License-Identifier: EUPL-1.2
 // Author: Ambroise Leclerc
 // Created: 2026-12-18
 //
@@ -7,14 +7,19 @@
 // Thread: main thread | Alloc: heap
 // LLM: Scenarios are capture-less lambdas; they share state through locals
 
+#include <utility>
 #include <algorithm>
+#include <chrono>
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <filesystem>
+#include <fstream>
 #include <random>
 #include <string>
+#include <thread>
 #include <vector>
 
 #include <webfront/testing/bdd/Core.hpp>
@@ -25,6 +30,7 @@ import lm.compute;
 import lm.engine;
 import lm.hub;
 import lm.hw;
+import lm.io;
 import lm.json;
 import lm.kernels;
 import lm.model;
@@ -119,6 +125,34 @@ const Scenario densePlacement{"A dense model puts its head and layers in VRAM an
     });
 }};
 
+const Scenario visionPlacement{"The weights of the vision encoder stay off the graphics card, which only gets room to work", [] {
+    given("Mistral 5 Nano and a machine whose card has room to spare, the encoder asked for", [] {});
+    then("it is placed in memory with its BF16 weights, and in storage when memory cannot hold it", [] {
+        constexpr std::uint64_t GiB  = std::uint64_t{1} << 30;
+        const auto              info = nano();
+        lm::plan::Machine       machine;
+        machine.hasGpu = true, machine.vramBytes = 48 * GiB, machine.ramBytes = 128 * GiB;
+        machine.ramGBps = 50, machine.gpuGBps = 500, machine.ssdGBps = 3;
+        const auto where = [&](const lm::plan::Machine& m) {
+            std::vector<std::pair<lm::plan::Tier, std::uint64_t>> found;
+            for (const auto& a : lm::plan::place(info, m, {.contextTokens = 8192, .vision = true}).allocations)
+                if (a.what == "Encodeur vision") found.emplace_back(a.tier, a.bytes);
+            return found;
+        };
+        const auto placed = where(machine);
+        expect(info.weights.visionBytes > 0 && placed.size() == 1 && placed[0].first == lm::plan::Tier::ram && placed[0].second == info.weights.visionBytes, "in memory, whole");
+        const auto room = [&](const lm::plan::Machine& m, bool vision) {
+            for (const auto& a : lm::plan::place(info, m, {.contextTokens = 8192, .vision = vision}).allocations)
+                if (a.what == "Marge de l'encodeur vision") return a.tier == lm::plan::Tier::vram ? a.bytes : 0;
+            return std::uint64_t{0};
+        };
+        expect(room(machine, true) == GiB / 2 && room(machine, false) == 0, "room is left on the card when images are asked for");
+        machine.hasGpu = false, machine.ramBytes = 4 * GiB;   // 2 GiB once the system has its share
+        const auto tight = where(machine);
+        expect(tight.size() == 1 && tight[0].first == lm::plan::Tier::ssd, "in storage on a machine whose memory cannot hold it");
+    });
+}};
+
 const Scenario nanoPlacement{"Placement of Mistral 5 Nano", [] {
     given("the parameters of Mistral 5 Nano and the machines the planner knows", [&] {
         then("the architecture is detected and the planner places every expert once, within the budgets", [&] {
@@ -135,6 +169,7 @@ const Scenario nanoPlacement{"Placement of Mistral 5 Nano", [] {
                 expect(plan.vramBytes <= plan.vramBudget || machine.unified, "VRAM budget respected");
                 expect(machine.unified ? plan.vramBytes + plan.ramBytes <= plan.ramBudget : plan.ramBytes <= plan.ramBudget, "RAM budget respected");
                 expect(plan.tokensPerSecond > 0, "speed estimated");
+                expect(machine.expertGBps > 0, "the machine says how fast its processor computes experts");
             }
             for (const auto& machine : lm::plan::presets()) expect(!lm::plan::place(info, machine).drafter, "no drafter beside a GPU: it slows the generation there");
             {
@@ -156,6 +191,71 @@ const Scenario nanoPlacement{"Placement of Mistral 5 Nano", [] {
     });
 }};
 
+const Scenario expertComputeRate{"The planner counts the time the processor takes to compute experts", [] {
+    given("a 16 GiB card beside a processor that computes experts much slower than its memory delivers them", [&] {
+        then("the estimate follows the expert rate, never faster than the memory, and a probe measures it", [&] {
+            constexpr std::uint64_t GiB = std::uint64_t{1} << 30;
+            const auto              info = nano();
+            lm::plan::Machine       machine;
+            machine.hasGpu = true, machine.vramBytes = 16 * GiB, machine.ramBytes = 16 * GiB;
+            machine.ramGBps = 24, machine.gpuGBps = 65, machine.ssdGBps = 1.5;
+            const auto memoryBound = lm::plan::place(info, machine);
+            machine.expertGBps     = 2;
+            const auto computeBound = lm::plan::place(info, machine);
+            expect(computeBound.tokensPerSecond < memoryBound.tokensPerSecond, "computing experts takes time");
+            expect(computeBound.bytesPerTokenRam == memoryBound.bytesPerTokenRam, "the same bytes are read");
+            machine.expertGBps = 500;
+            expect(lm::plan::place(info, machine).tokensPerSecond == memoryBound.tokensPerSecond, "the memory bounds the rate");
+
+            lm::hw::Inventory inventory;
+            inventory.cpu.physicalCores     = 6;
+            inventory.memory.availableBytes = 12 * GiB;
+            const lm::hw::Sample now;
+            const auto cautious = lm::plan::describe(inventory, now, lm::Json(), lm::Json(), lm::Json(), lm::Json());
+            expect(cautious.expertGBps == 3.0, "half a gigabyte per second and per core until it is measured");
+            const auto measured = lm::plan::describe(inventory, now, lm::Json(), lm::Json(), lm::Json(), lm::Json::object().set("GBps", 2.5));
+            expect(measured.expertGBps == 2.5, "the probe's figure");
+            const auto probe = lm::hw::benchExperts();
+            expect(probe.GBps > 0 && probe.threads > 0, "the probe computes experts");
+        });
+    });
+}};
+
+const Scenario unifiedPartialTrunk{"On a unified memory a trunk too large for it still goes to the device as far as it fits", [] {
+    given("an Apple-like machine whose available memory is smaller than the trunk and head of Mistral 5 Nano", [&] {
+        then("the device takes what fits beside a small expert arena, within the budget the engine is given", [&] {
+            constexpr std::uint64_t GiB = std::uint64_t{1} << 30;
+            const auto              info = nano();
+            lm::plan::Machine       machine;
+            machine.hasGpu = true, machine.unified = true, machine.vramBytes = 8 * GiB, machine.ramBytes = 8 * GiB;
+            machine.ramGBps = 75, machine.gpuGBps = 110, machine.ssdGBps = 3, machine.expertGBps = 5;
+            const auto plan  = lm::plan::place(info, machine);
+            const auto arena = std::uint64_t{plan.expertsRam} * info.weights.bytesPerExpert;
+            std::uint64_t device = 0;
+            for (const auto& a : plan.allocations)
+                if (a.tier == lm::plan::Tier::vram) device += a.bytes;
+            expect(!plan.fits, "the trunk as a whole does not fit");
+            expect(device > 2 * GiB, "most of what is left goes to the device");
+            expect(arena <= GiB && plan.expertsRam > 0, "the arena is kept small");
+            // What the application gives the engine is the budget less the host's share (deviceLimit in Api.cpp).
+            expect(device + info.weights.embeddingBytes + arena <= plan.ramBudget, "the engine's cap holds the planned part");
+            expect(plan.bytesPerTokenVram > 0, "and it is read from the device");
+
+            // With room for the whole trunk, the arena still comes before the device's cache of experts.
+            machine.vramBytes = machine.ramBytes = 16 * GiB;
+            const auto roomy = lm::plan::place(info, machine);
+            expect(roomy.expertsSsd > 0 && roomy.expertsVram > 0, "experts on the device and on the SSD");
+            expect((std::uint64_t{roomy.expertsRam} + 1) * info.weights.bytesPerExpert > GiB, "beside an arena of 1 GiB");
+            const auto capped = lm::plan::place(info, machine, {.vramLimitBytes = roomy.vramBytes});
+            expect(capped.expertsVram == roomy.expertsVram, "a device limit that the pool exceeds does not pay for the arena");
+
+            machine.vramBytes = machine.ramBytes = 8 * GiB;
+            const auto limited = lm::plan::place(info, machine, {.vramLimitBytes = GiB});
+            expect(limited.vramBytes <= GiB, "a limit of the caller is kept");
+        });
+    });
+}};
+
 const Scenario integratedGpuMemory{"Memory of an integrated GPU", [] {
     given("an integrated GPU, with unified memory or with a carve-out reserved by the firmware", [&] {
         then("the planner counts the carve-out as the memory of the GPU and the rest as shared", [&] {
@@ -172,17 +272,44 @@ const Scenario integratedGpuMemory{"Memory of an integrated GPU", [] {
             gpu.sharedTotalBytes = 16 * GiB;
             inventory.gpus.push_back(gpu);
             const lm::hw::Sample now;
-            const auto carveOut = lm::plan::describe(inventory, now, lm::Json(), lm::Json(), lm::Json());
+            const auto carveOut = lm::plan::describe(inventory, now, lm::Json(), lm::Json(), lm::Json(), lm::Json());
             expect(!carveOut.unified && carveOut.vramBytes == 96 * GiB, "a firmware carve-out is the GPU's own memory");
             expect(lm::plan::place(nano(), carveOut).expertsVram > 0, "experts go to a firmware carve-out");
             inventory.gpus[0].vramTotalBytes   = 512 << 20;   // Linux, small carve-out and a large GTT
             inventory.gpus[0].sharedTotalBytes = 24 * GiB;
-            const auto unified = lm::plan::describe(inventory, now, lm::Json(), lm::Json(), lm::Json());
+            const auto unified = lm::plan::describe(inventory, now, lm::Json(), lm::Json(), lm::Json(), lm::Json());
             expect(unified.unified && unified.vramBytes == 7 * GiB, "a small carve-out with a large GTT is unified memory");
             inventory.gpus[0].vramTotalBytes   = 16 * GiB;   // one device-local heap that is part of the system memory
             inventory.gpus[0].sharedTotalBytes = 0;
-            const auto single = lm::plan::describe(inventory, now, lm::Json(), lm::Json(), lm::Json());
+            const auto single = lm::plan::describe(inventory, now, lm::Json(), lm::Json(), lm::Json(), lm::Json());
             expect(single.unified && single.vramBytes == 7 * GiB, "a single device-local heap inside the system memory is unified memory");
+        });
+    });
+}};
+
+const Scenario pcieLinks{"The PCIe links of the discrete adapters and of the NVMe disks are read", [] {
+    given("the inventory of this machine", [&] {
+        then("each discrete adapter has a link of a PCIe speed and width, and an NVMe link is whole or absent", [&] {
+            const auto inventory = lm::hw::probe();
+            const auto isSpeed   = [](double gts) { return gts == 2.5 || gts == 5 || gts == 8 || gts == 16 || gts == 32 || gts == 64; };
+            const auto isWidth   = [](unsigned width) { return width >= 1 && width <= 32; };
+            // A virtual disk may show as NVMe and have no link to report.
+            for (const auto& disk : inventory.disks)
+                if (disk.linkWidth != 0 || disk.linkSpeedGTs != 0) expect(isSpeed(disk.linkSpeedGTs) && isWidth(disk.linkWidth), "the link of an NVMe disk");
+            int adapters = 0;
+            for (const auto& gpu : inventory.gpus) {
+#if defined(__APPLE__)
+                (void)gpu;   // macOS does not tell
+#else
+                if (gpu.kind != lm::hw::GpuKind::discrete || gpu.pciAddress.empty()) continue;
+                if (gpu.linkSpeedGTs == 0 && gpu.linkWidth == 0) continue;   // a virtual machine may not tell
+                ++adapters;
+                std::printf("%s: PCIe %g GT/s x%u (now %g GT/s x%u)\n", gpu.name.c_str(), gpu.linkMaxSpeedGTs, gpu.linkWidth, gpu.linkSpeedGTs, gpu.linkWidth);
+                expect(isSpeed(gpu.linkSpeedGTs) && isSpeed(gpu.linkMaxSpeedGTs) && isWidth(gpu.linkWidth), "the link of a discrete adapter");
+                expect(gpu.linkTheoreticalGBps > 0, "and the throughput it allows");
+#endif
+            }
+            if (adapters == 0) skip("no discrete adapter whose PCIe link the system tells");
         });
     });
 }};
@@ -200,12 +327,12 @@ const Scenario downloadSpace{"Space for a download", [] {
             other.freeBytes  = 900 * GiB;
             inventory.disks  = {other, cache};
             const lm::hw::Sample now;
-            expect(lm::plan::describe(inventory, now, lm::Json(), lm::Json(), lm::Json()).ssdFreeBytes == 100 * GiB, "free space is the one of the cache volume");
+            expect(lm::plan::describe(inventory, now, lm::Json(), lm::Json(), lm::Json(), lm::Json()).ssdFreeBytes == 100 * GiB, "free space is the one of the cache volume");
             inventory.disks[1].freeBytes = 0;
-            expect(lm::plan::describe(inventory, now, lm::Json(), lm::Json(), lm::Json()).ssdFreeBytes > 0, "a full cache volume is not an unknown one");
+            expect(lm::plan::describe(inventory, now, lm::Json(), lm::Json(), lm::Json(), lm::Json()).ssdFreeBytes > 0, "a full cache volume is not an unknown one");
             inventory.disks[1].freeBytes = 100 * GiB;
             inventory.disks[1].holdsModelCache = false;
-            expect(lm::plan::describe(inventory, now, lm::Json(), lm::Json(), lm::Json()).ssdFreeBytes == 900 * GiB, "without a cache volume, the roomiest one");
+            expect(lm::plan::describe(inventory, now, lm::Json(), lm::Json(), lm::Json(), lm::Json()).ssdFreeBytes == 900 * GiB, "without a cache volume, the roomiest one");
         });
     });
 }};
@@ -228,3 +355,36 @@ const Scenario conversationResume{"Resuming a conversation", [] {
 }};
 
 }   // namespace
+
+const Scenario utf8Names{"A file whose name has accents is opened from that name written in UTF-8", [] {
+    given("a file the system created under an accented name, as a user folder or a model directory may have", [&] {
+        const auto path = std::filesystem::temp_directory_path() / u8"localmind-été-Ωmega.bin";
+        std::ofstream(path, std::ios::binary) << "x";
+        then("its UTF-8 name, as the interface and the command line give it, opens it", [&] {
+            const auto name = path.u8string();
+            expect(lm::io::DirectFile(std::string(name.begin(), name.end()), false).valid(), "the file opens from its UTF-8 name");
+        });
+        std::filesystem::remove(path);
+    });
+}};
+
+const Scenario liveSample{"A live sample gives the load of each processor, the cached memory and the activity of the disks", [] {
+    given("a sampler of this machine, a moment after its first sample", [&] {
+        then("the loads are percentages, one per processor, and the rates of the disks are never negative", [&] {
+#if defined(__APPLE__)
+            skip("macOS gives no load per processor yet");
+#else
+            const auto      inventory = lm::hw::probe();
+            lm::hw::Sampler sampler(inventory);
+            std::this_thread::sleep_for(std::chrono::milliseconds(200));
+            const auto sample = sampler.sample();
+            expect(!sample.corePercent.empty(), "one load per processor");
+            for (const double percent : sample.corePercent) expect(percent >= 0 && percent <= 100, "a load is a percentage");
+            expect(sample.memoryCachedBytes > 0, "the memory of the file cache");
+            for (const auto& disk : sample.disks)
+                expect(disk.readBytesPerSecond >= 0 && disk.writeBytesPerSecond >= 0 && disk.busyPercent >= 0 && disk.busyPercent <= 100, "the activity of a disk");
+            std::printf("%zu processors, %zu disks sampled\n", sample.corePercent.size(), sample.disks.size());
+#endif
+        });
+    });
+}};

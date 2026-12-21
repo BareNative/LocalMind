@@ -1,12 +1,12 @@
-// SPDX-License-Identifier: Apache-2.0 OR CECILL-B
+// SPDX-License-Identifier: EUPL-1.2
 // Author: Ambroise Leclerc
 // Created: 2026-12-18
 //
 // LocalMind — core
-// Role: GPU compute device: weight matrices kept in VRAM, the products the engine runs on them and the programs that chain those products with
+// Role: GPU compute device: weight matrices kept in VRAM, the products the engine runs on them, the two operations of the vision encoder, and the programs that chain those products with
 // the steps between them without coming back to the host, Vulkan for every vendor.
 // Thread: single (the engine serialises its calls) | Alloc: heap-init (arenas at load)
-// LLM: Implemented by ComputeVulkan.cpp; every product and every step of a program must match the CPU kernels of Kernels.cppm (tests/KernelTests.cpp, tests/GpuStepTests.cpp)
+// LLM: Implemented by ComputeVulkan.cpp; every product and every step of a program must match the CPU kernels of Kernels.cppm (the products of GGUF blocks: up to the order of the sums) (tests/KernelTests.cpp, tests/GpuStepTests.cpp)
 
 module;
 #include <array>
@@ -111,7 +111,7 @@ public:
     void rmsNorm(MatrixId gain, Address in, Address out, Address partials, std::uint32_t count, float epsilon) {
         add({.kind = Kind::rmsNorm, .matrix = gain, .at = {in, out, partials}, .count = count, .epsilon = epsilon});
     }
-    /// lm::kernels::clampedRelu2, in place.
+    /// lm::kernels::clampedRelu2, in place, on BF16 values (what a product and roundBf16() leave): the bits of the CPU.
     void clampedRelu2(Address at, std::uint32_t count, float scale) { add({.kind = Kind::clampedRelu2, .at = {at}, .count = count, .epsilon = scale}); }
     /// to[i] += from[i].
     void add(Address from, Address to, std::uint32_t count) { add({.kind = Kind::add, .at = {from, to}, .count = count}); }
@@ -178,6 +178,9 @@ private:
     bool              stopping = false;
 };
 
+/// The block formats of a GGUF file that the device multiplies by (lm::kernels::QuantFormat, which this module does not import).
+enum class BlockFormat { q8_0, q6_k, q4_k };
+
 class Device {
 public:
     virtual ~Device() = default;
@@ -188,6 +191,9 @@ public:
     /// The same for a matrix held as FP8 (lm::kernels::packFp8): rows x columns codes and rows x columns / 32 scale
     /// exponents. `columns` must be a multiple of 32. Its products give the bits of those of the same weights in BF16.
     virtual MatrixId addMatrixFp8(const std::uint8_t* codes, const std::uint8_t* exponents, std::size_t rows, std::size_t columns) = 0;
+    /// The same for a matrix of GGUF blocks, as the file holds them (rows one after the other, `columns` a whole number of blocks). Its
+    /// products are those of lm::kernels::matvecQuant up to the order of the sums.
+    virtual MatrixId addMatrixBlocks(BlockFormat format, const std::uint8_t* blocks, std::size_t rows, std::size_t columns) = 0;
     /// Runs the products in one submission and waits for their results.
     virtual void run(std::span<const Operation> operations) = 0;
 
@@ -202,6 +208,20 @@ public:
     virtual StoreId addStore(std::size_t floats) = 0;
     /// Runs the steps in one submission and waits; the downloads are then in the host.
     virtual void run(const Program& program) = 0;
+
+    // --- The vision encoder: matrices that stay in the host, many vectors at a time -----------------------------------
+    // Their buffers have fixed sizes, are allocated at the first call and hold until releaseEncoder(). Vectors and queries are cut
+    // to fit them, however many; a matrix is not, nor a head: a matrix is at most 64 MiB, and the queries, keys and values of one
+    // head 32 MiB together, about twice what the tower of Mistral 5 asks at most. Both throw std::runtime_error beyond, and
+    // when the device cannot, its memory being full among other reasons.
+
+    /// y[n] = W x[n] for `count` vectors, as lm::kernels::matmulBf16 up to the order of the sums. `columns` is a multiple of 4.
+    virtual void matmul(const std::uint16_t* weights, std::size_t rows, std::size_t columns, const float* x, std::size_t count, float* y) = 0;
+    /// Full attention over `count` positions, head by head: q, k, v and out hold count x width floats, a head `headDim` of the
+    /// width (a multiple of 4, at most 256). out[i] = sum over j of softmax_j(q_i . k_j / sqrt(headDim)) v_j.
+    virtual void attend(const float* q, const float* k, const float* v, std::size_t count, std::size_t width, std::size_t headDim, float* out) = 0;
+    /// Gives the buffers of the encoder back to the device.
+    virtual void releaseEncoder() = 0;
 
     // --- Routed experts: a cache of MXFP4 experts in device memory --------------------------------------------------
 

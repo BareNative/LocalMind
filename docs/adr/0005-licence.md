@@ -1,6 +1,6 @@
 # 0005. Licence : Apache 2.0 ou CeCILL-B, au choix
 
-- **Statut** : acceptée
+- **Statut** : remplacée par 0038
 - **Date** : 2026-12-18
 - **Tickets et PR liés** : #16
 

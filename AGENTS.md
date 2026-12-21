@@ -21,6 +21,9 @@ ctest --test-dir build --output-on-failure
   lancer que sur une machine qui l'a). Les scénarios qui en ont besoin sont sautés sans elles.
 - Le moteur de Mistral 5 se teste sans le vrai modèle : `tests/TinyModel.hpp` écrit un checkpoint NemoChonk de quelques centaines
   de Kio aux poids aléatoires. Ses scénarios comparent les chemins du moteur entre eux, jamais une réponse à un texte attendu.
+- La fenêtre native se vérifie à part, avec un écran et un moteur web : `build/localmind_window_check --mock-model <tekken.json>`
+  (ou `--model <owner/name>`) l'ouvre, y tient une conversation, la redimensionne, la capture dans `window-check/` et la ferme.
+  La CI le fait sur les trois systèmes (sous Linux avec `xvfb-run`).
 - Aucun test ne doit exiger un GPU : sans périphérique Vulkan, ce qui en dépend est ignoré. `LOCALMIND_TEST_SOFTWARE_GPU=1` les fait
   tourner sur lavapipe (`VK_DRIVER_FILES=/usr/share/vulkan/icd.d/lvp_icd.json`, paquet `mesa-vulkan-drivers`) et échoue s'il n'en trouve pas ; la CI le fait sous Linux.
 
@@ -53,7 +56,9 @@ machine n'a pas (un fichier, le vrai modèle, un GPU matériel) se saute avec `s
 
 ## Licence
 
-Apache 2.0 ou CeCILL-B, au choix (`LICENSE`, ADR 0005). Une contribution est reçue sous ces licences ; une dépendance doit leur être compatible.
+EUPL 1.2 (`LICENSE`), ou conditions commerciales par accord séparé (`LICENSING.md`, ADR 0038). Les contributions sont acceptées sur
+invitation, sous l'accord de `CLA.md` (`CONTRIBUTING.md`) ; une dépendance doit être compatible avec l'EUPL et avec une
+redistribution commerciale.
 
 ## Décisions d'architecture
 

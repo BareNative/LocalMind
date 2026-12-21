@@ -1,10 +1,10 @@
-// SPDX-License-Identifier: Apache-2.0 OR CECILL-B
+// SPDX-License-Identifier: EUPL-1.2
 // Author: Ambroise Leclerc
 // Created: 2026-12-18
 //
 // LocalMind — core
 // Role: The Mistral tokenisers: Tekken (tekken.json, a byte-pair encoder over a Unicode-aware pre-split) and SentencePiece
-//       (tokenizer.model.v3, byte-pair merging with byte fallback), and the chat formats of versions v3 to v15.
+//       (tokenizer.model.v3, byte-pair merging with byte fallback), and the chat formats of versions v3 to v15, images included.
 // Thread: any (read-only after construction) | Alloc: heap
 // LLM: Both written from the file formats, no dependency; every version checked token by token against mistral-common (tests/data/tokenizer_reference*.json)
 
@@ -13,6 +13,8 @@ module;
 #include <array>
 #include <bit>
 #include <charconv>
+#include <memory>
+#include <optional>
 #include <queue>
 #include <cstdint>
 #include <cstdlib>
@@ -23,6 +25,7 @@ module;
 #include <unordered_map>
 #include <vector>
 export module lm.tokenizer;
+import lm.image;
 import lm.json;
 import lm.util;
 
@@ -33,11 +36,19 @@ struct ToolCall {
     std::string id, name, arguments;
 };
 
+/// A part of a message that shows images: a text, or a picture (`text` is then empty).
+struct ContentPart {
+    std::string                           text;
+    std::shared_ptr<const image::Picture> picture;
+};
+
 struct ChatMessage {
     std::string           role;   // system, user, assistant, tool
     std::string           content;
     std::vector<ToolCall> toolCalls;    // assistant: the calls it made after its text
     std::string           toolCallId;   // tool: the call this is the result of
+    /// user, when it shows images: its texts and pictures in order. `content` then holds its texts alone, for what only reads text.
+    std::vector<ContentPart> parts = {};
 };
 
 class Tokenizer {
@@ -65,7 +76,13 @@ public:
     /// `reasoningEffort`: low, high or max; empty for the default of the model; only v15 writes it.
     /// `tools`: the functions the model may call, an array of {type: "function", function: {name, description, parameters}}
     /// (null: none); written before the last user message up to v11, before the first one from v13 on.
-    std::vector<std::int32_t> encodeChat(const std::vector<ChatMessage>& messages, const std::string& reasoningEffort = {}, const Json& tools = {}) const;
+    /// An image is written as its grid of tokens: rows of [IMG], each ended by [IMG_BREAK] and the last by [IMG_END]; a picture
+    /// alone after the texts of its message goes before them. `pictures` receives those of the conversation in the order of their
+    /// tokens. Throws std::runtime_error for an image the model cannot see.
+    std::vector<std::int32_t> encodeChat(const std::vector<ChatMessage>& messages, const std::string& reasoningEffort = {}, const Json& tools = {},
+                                         std::vector<std::shared_ptr<const image::Picture>>* pictures = nullptr) const;
+    /// How the images are cut into tokens; empty for a tokeniser whose chat format LocalMind writes no image in.
+    const std::optional<image::Tiling>& tiling() const { return imageTiling; }
 
     std::int32_t control(std::string_view name) const;   // id of "[INST]", "</s>", ...; -1 when absent
     std::int32_t bos() const { return bosId; }
@@ -84,6 +101,7 @@ private:
     std::unordered_map<std::string, std::uint32_t, Hash, std::equal_to<>> ranks;     // bytes -> rank
     std::string                                                          versionName, defaultEffort;
     std::int32_t                                                         bosId = 1, eosId = 2;
+    std::optional<image::Tiling>                                         imageTiling;
     int                                                                  format = 0;   // 15 for "v15"
     // SentencePiece: the pieces are kept with spaces for its "▁", its byte pieces as the byte they stand for.
     bool                                                                 sentencePiece = false;
@@ -243,28 +261,6 @@ std::size_t matchAt(const std::vector<Char>& c, std::size_t at) {
     return 1;
 }
 
-std::string base64Decode(std::string_view in) {
-    std::string   out;
-    std::uint32_t buffer = 0;
-    int           bits   = 0;
-    for (const char ch : in) {
-        int v;
-        if (ch >= 'A' && ch <= 'Z') v = ch - 'A';
-        else if (ch >= 'a' && ch <= 'z') v = ch - 'a' + 26;
-        else if (ch >= '0' && ch <= '9') v = ch - '0' + 52;
-        else if (ch == '+') v = 62;
-        else if (ch == '/') v = 63;
-        else continue;
-        buffer = buffer << 6 | static_cast<std::uint32_t>(v);
-        bits += 6;
-        if (bits >= 8) {
-            bits -= 8;
-            out += static_cast<char>(buffer >> bits & 0xFF);
-        }
-    }
-    return out;
-}
-
 }   // namespace lm::tokenizerDetail
 
 namespace lm {
@@ -295,12 +291,18 @@ Tokenizer::Tokenizer(const std::string& path) {
     if (tokens.empty()) throw std::runtime_error("empty vocabulary in " + path);
     bosId = control("<s>");
     eosId = control("</s>");
+    if (format < 7 || control("[IMG]") < 0 || control("[IMG_BREAK]") < 0 || control("[IMG_END]") < 0) imageTiling.reset();
 }
 
 void Tokenizer::loadTekken(const std::string& path, const std::string& content) {
     const Json document = Json::parse(content);
     versionName         = document["config"]["version"].asString();
     defaultEffort       = document["model_settings_builder"]["reasoning_effort"]["default"].asString();
+    if (const auto& image = document["image"]; image.isObject()) {
+        const auto number = [&](const char* key) { return static_cast<std::uint32_t>(std::clamp<std::int64_t>(image[key].asInt(0), 0, 1 << 16)); };
+        image::Tiling tiling{number("image_patch_size"), number("spatial_merge_size"), number("max_image_size")};
+        if (tiling.patch != 0 && tiling.merge != 0 && tiling.maxSize != 0) imageTiling = tiling;
+    }
     const auto specialCount = static_cast<std::size_t>(document["config"]["default_num_special_tokens"].asInt(0));
     specials.assign(specialCount, {});
     format = versionName.size() > 1 && versionName[0] == 'v' ? std::atoi(versionName.c_str() + 1) : 0;
@@ -321,7 +323,7 @@ void Tokenizer::loadTekken(const std::string& path, const std::string& content) 
     tokens.reserve(keep);
     ranks.reserve(keep * 2);
     for (std::size_t i = 0; i < keep; ++i) {
-        tokens.push_back(base64Decode(vocabulary[i]["token_bytes"].str()));
+        tokens.push_back(util::base64Decode(vocabulary[i]["token_bytes"].str()));
         ranks.emplace(tokens.back(), static_cast<std::uint32_t>(i));
     }
     (void)path;
@@ -590,7 +592,8 @@ std::string asPythonJson(const std::string& text) {
 
 }   // namespace tokenizerDetail
 
-std::vector<std::int32_t> Tokenizer::encodeChat(const std::vector<ChatMessage>& messages, const std::string& reasoningEffort, const Json& tools) const {
+std::vector<std::int32_t> Tokenizer::encodeChat(const std::vector<ChatMessage>& messages, const std::string& reasoningEffort, const Json& tools,
+                                                std::vector<std::shared_ptr<const image::Picture>>* pictures) const {
     if (format < 3) throw std::runtime_error("the chat format of tokeniser version '" + versionName + "' is not supported");
     std::vector<std::int32_t> ids{bosId};
     const auto                append = [&](std::string_view text) {
@@ -624,28 +627,47 @@ std::vector<std::int32_t> Tokenizer::encodeChat(const std::vector<ChatMessage>& 
         ordered.insert(ordered.end(), results.begin(), results.end());
         i = end - 1;
     }
-    // Before v7 there is no system prompt token: the system messages, together, head the last user message. Before v15,
-    // consecutive messages of one user or assistant are one message, as mistral-common merges them.
+    // Before v7 there is no system prompt token: the system messages, together, head the last user message. Consecutive messages
+    // of one user or assistant are one message, as mistral-common merges them; so are the adjacent texts of one message, which
+    // v15 writes end to end and the versions before it a blank line apart.
+    const auto coalesce = [&](const std::vector<ContentPart>& parts) {
+        std::vector<ContentPart> joined;
+        for (const auto& part : parts) {
+            if (part.picture) joined.push_back(part);
+            else if (part.text.empty()) continue;
+            else if (!joined.empty() && !joined.back().picture) joined.back().text += (format < 15 ? "\n\n" : "") + part.text;
+            else joined.push_back(part);
+        }
+        return joined;
+    };
     std::vector<ChatMessage> merged;
     std::string              system;
-    if (format < 15) {
-        for (const auto* current : ordered) {
-            if (format < 7 && current->role == "system") {
-                if (!current->content.empty()) system += (system.empty() ? "" : "\n\n") + current->content;
-                continue;
-            }
-            if (!merged.empty() && current->role == merged.back().role && (current->role == "user" || current->role == "assistant")) {
-                auto& last = merged.back();
-                if (!current->content.empty()) last.content += (last.content.empty() ? "" : "\n\n") + current->content;
-                last.toolCalls.insert(last.toolCalls.end(), current->toolCalls.begin(), current->toolCalls.end());
-                continue;
-            }
-            merged.push_back(*current);
+    for (const auto* current : ordered) {
+        if (format < 7 && current->role == "system") {
+            if (!current->content.empty()) system += (system.empty() ? "" : "\n\n") + current->content;
+            continue;
         }
-        if (format < 7 && (merged.empty() || merged.front().role != "user")) merged.insert(merged.begin(), ChatMessage{"user", "", {}, {}});
-        ordered.clear();
-        for (const auto& message : merged) ordered.push_back(&message);
+        ChatMessage message = *current;
+        message.parts       = coalesce(message.parts);
+        if (!merged.empty() && message.role == merged.back().role && (message.role == "user" || message.role == "assistant")) {
+            auto& last = merged.back();
+            if (!message.parts.empty() || !last.parts.empty()) {
+                if (last.parts.empty()) last.parts = coalesce({{last.content, {}}});
+                if (message.parts.empty()) message.parts = coalesce({{message.content, {}}});
+                for (auto& part : message.parts) {
+                    if (!part.picture && !last.parts.empty() && !last.parts.back().picture) last.parts.back().text += "\n\n" + part.text;
+                    else last.parts.push_back(std::move(part));
+                }
+            }
+            if (!message.content.empty()) last.content += (last.content.empty() ? "" : "\n\n") + message.content;
+            last.toolCalls.insert(last.toolCalls.end(), message.toolCalls.begin(), message.toolCalls.end());
+            continue;
+        }
+        merged.push_back(std::move(message));
     }
+    if (format < 7 && (merged.empty() || merged.front().role != "user")) merged.insert(merged.begin(), ChatMessage{"user", "", {}, {}});
+    ordered.clear();
+    for (const auto& message : merged) ordered.push_back(&message);
     std::size_t lastUser = ordered.size();
     for (std::size_t i = 0; i < ordered.size(); ++i)
         if (ordered[i]->role == "user") lastUser = i;
@@ -655,8 +677,31 @@ std::vector<std::int32_t> Tokenizer::encodeChat(const std::vector<ChatMessage>& 
         append(tools.dumpSpaced());
         ids.push_back(need("[/AVAILABLE_TOOLS]"));
     };
+    // The texts and pictures of a message that shows some, coalesced above.
+    const auto appendParts = [&](std::vector<ContentPart> joined, const std::string& head) {
+        // An image that follows the texts of its message is written before them.
+        if (joined.size() >= 2 && joined.back().picture && std::none_of(joined.begin(), joined.end() - 1, [](const ContentPart& p) { return p.picture != nullptr; }))
+            std::rotate(joined.begin(), joined.end() - 1, joined.end());
+        if (!head.empty()) append(head);
+        for (const auto& part : joined) {
+            if (!part.picture) {
+                append(part.text);
+                continue;
+            }
+            if (!imageTiling) throw std::runtime_error("the model does not accept images");
+            const auto grid  = image::gridOf(part.picture->width, part.picture->height, *imageTiling);
+            const auto token = need("[IMG]"), turn = need("[IMG_BREAK]"), end = need("[IMG_END]");
+            for (std::uint32_t row = 0; row < grid.rows; ++row) {
+                ids.insert(ids.end(), grid.columns, token);
+                ids.push_back(row + 1 < grid.rows ? turn : end);
+            }
+            if (pictures) pictures->push_back(part.picture);
+        }
+    };
+    if (pictures) pictures->clear();
     for (std::size_t index = 0; index < ordered.size(); ++index) {
         const auto& message = *ordered[index];
+        if (message.role != "user" && !message.parts.empty()) throw std::runtime_error("only a user message can show images");
         if (message.role == "system") {
             ids.push_back(need("[SYSTEM_PROMPT]"));
             append(message.content);
@@ -672,7 +717,8 @@ std::vector<std::int32_t> Tokenizer::encodeChat(const std::vector<ChatMessage>& 
             }
             firstUser = false;
             ids.push_back(need("[INST]"));
-            append(index == lastUser && !system.empty() ? system + "\n\n" + message.content : message.content);
+            if (message.parts.empty()) append(index == lastUser && !system.empty() ? system + "\n\n" + message.content : message.content);
+            else appendParts(message.parts, index == lastUser && !system.empty() ? system + "\n\n" : std::string{});
             ids.push_back(need("[/INST]"));
         }
         else if (message.role == "assistant") {

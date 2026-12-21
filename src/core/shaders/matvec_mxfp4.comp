@@ -1,19 +1,20 @@
-// SPDX-License-Identifier: Apache-2.0 OR CECILL-B
+// SPDX-License-Identifier: EUPL-1.2
 // Author: Ambroise Leclerc
 // Created: 2026-12-18
 //
 // LocalMind — shaders
 // Role: y = W x for a packed MXFP4 matrix of an expert: two E2M1 codes per byte, one E8M0 scale per 32 weights.
 // Thread: GPU invocations (64 per workgroup) | Alloc: none
-// LLM: Same row order as matvec_bf16.comp; mode 1 applies the activation of the experts to the result
+// LLM: Same row order as matvec_bf16.comp; mode 1 applies the activation of the experts to the result, read from a table of the CPU (docs/adr/0020)
 
 // scale per 32 weights. Inputs and outputs are regions of the scratch buffer. A workgroup computes 64 rows one after
 // the other, its invocations sharing the columns, so that it reads the weights in order (see matvec_bf16.comp).
-// mode 1 applies the activation of the experts to the result: BF16 rounding, relu(c * tanh(x / c))^2, BF16 rounding.
+// mode 1 applies the activation of the experts to the result: BF16 rounding, then relu(c * tanh(x / c))^2 rounded to BF16, looked up.
 #version 450
 layout(local_size_x = 64) in;
 layout(std430, set = 0, binding = 0) readonly buffer Weights { uint w[]; };
 layout(std430, set = 0, binding = 1) buffer Scratch { float s[]; };
+layout(std430, set = 0, binding = 3) readonly buffer Activation { uint a[]; };   // lm::kernels::clampedRelu2 of every positive BF16 value
 layout(push_constant) uniform Parameters {
     uint  rows;
     uint  groups;        // columns / 32
@@ -22,7 +23,7 @@ layout(push_constant) uniform Parameters {
     uint  inputOffset;   // in floats
     uint  outputOffset;  // in floats
     uint  mode;
-    float clampScale;
+    uint  activationAt;
 } p;
 
 const float E2M1[16] = float[16](0.0, 0.5, 1.0, 1.5, 2.0, 3.0, 4.0, 6.0, -0.0, -0.5, -1.0, -1.5, -2.0, -3.0, -4.0, -6.0);
@@ -31,6 +32,12 @@ float roundBf16(float value) {
     uint bits = floatBitsToUint(value);
     bits += 0x7FFFu + ((bits >> 16) & 1u);
     return uintBitsToFloat(bits & 0xFFFF0000u);
+}
+
+/// lm::kernels::clampedRelu2 of a BF16 value, read from the table the CPU made: the tanh of a device would not give its bits.
+float activation(float x) {
+    const uint bits = floatBitsToUint(x);
+    return (bits >> 31) != 0u ? 0.0 : uintBitsToFloat(a[p.activationAt + (bits >> 16)]);
 }
 
 shared float partial[64 * 64];   // [row][invocation]: 16 KiB, what every Vulkan device provides
@@ -63,8 +70,7 @@ void main() {
     float total = 0.0;
     for (uint i = 0u; i < 64u; ++i) total += partial[me * 64u + i];
     if (p.mode == 1u) {
-        const float clamped = max(0.0, p.clampScale * tanh(roundBf16(total) / p.clampScale));
-        total = roundBf16(clamped * clamped);
+        total = activation(roundBf16(total));
     }
     s[p.outputOffset + firstRow + me] = total;
 }

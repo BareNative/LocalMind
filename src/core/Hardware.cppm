@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: Apache-2.0 OR CECILL-B
+// SPDX-License-Identifier: EUPL-1.2
 // Author: Ambroise Leclerc
 // Created: 2026-12-18
 //
@@ -152,6 +152,14 @@ struct DiskBench {
     std::string error;
 };
 
+/// What the processor computes of the routed experts of Mistral 5: the float products of the engine (lm.kernels) on
+/// weights of the size of its experts, on all the threads of the engine. A missed expert costs this, and it is well below
+/// what the memory could deliver.
+struct ExpertBench {
+    double   GBps = 0;   // weight bytes computed per second
+    unsigned threads = 0;
+};
+
 struct GpuBench {
     int         vulkanIndex = -1;
     double      uploadGBps = 0;     // host -> device: what a missed expert costs on the PCIe link
@@ -162,6 +170,7 @@ struct GpuBench {
 using Progress = std::function<void(double fraction, const std::string& stage)>;
 
 MemoryBench benchMemory(const Inventory& inventory, const Progress& progress = {});
+ExpertBench benchExperts(const Progress& progress = {});
 /// Reads `bytes` of the file at `path` (a model shard, typically); creates a scratch file there when it is a directory.
 DiskBench   benchDisk(const std::string& path, std::uint64_t bytes = std::uint64_t{2} << 30, const Progress& progress = {});
 GpuBench    benchGpuTransfer(int vulkanIndex, const Progress& progress = {});
@@ -184,6 +193,7 @@ Json toJson(const Inventory& inventory);
 Json toJson(const Sample& sample);
 Json toJson(const MemoryBench& bench);
 Json toJson(const DiskBench& bench);
+Json toJson(const ExpertBench& bench);
 Json toJson(const GpuBench& bench);
 
 }   // namespace lm::hw
