@@ -74,7 +74,7 @@ de 64 transferts, p95 entre parenthèses.
 |---|---|---|---|
 | Transit, pages ordinaires | 0,93 à 1,00 ms (0,96 à 1,07) | 15,8 à 16,1 ms (16,7 à 17,0), 4,2 Go/s | aucune |
 | Transit, pages verrouillées | 0,94 à 0,98 ms (1,00 à 1,09) | 15,8 à 16,2 ms (16,2 à 24,5), 4,2 Go/s | 20 ms pour 28 Mio, 92 ms pour 256 Mio |
-| Pages importées | 0,65 à 0,68 ms (0,68 à 0,69) | 10,5 à 10,7 ms (10,8 à 10,9), 6,3 Go/s | 2,5 à 22 ms |
+| Pages importées | 0,65 à 0,68 ms (0,68 à 0,69) | 10,5 à 10,7 ms (10,8 à 10,9), 6,3 Go/s | 2,5 à 69 ms |
 
 Verrouiller les pages ne change rien au chemin existant ici. L'import supprime la recopie et gagne environ un tiers sur cette
 carte ; le moteur ne l'emploie pas. L'adopter demande de vérifier la durée de vie de l'arène pendant les copies et l'effet de
