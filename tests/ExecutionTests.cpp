@@ -85,6 +85,17 @@ const Scenario retention{"What a submission touches is kept until the device is 
     });
 }};
 
+const Scenario ownObjects{"A binding gives the driver the allocation it made", [] {
+    given("an allocation bound to a submission", [] {
+        then("the driver finds its own object in it", [] {
+            Device d(1);
+            const auto memory = *d.scheduler.allocate(64);
+            expect(dynamic_cast<simulated::Memory*>(memory.get()) != nullptr, "the driver's type is kept");
+            expect(d.scheduler.submit(0, d.executable(), {{0, memory, 0}}).has_value() && d.driver.boundBytes == std::vector<std::uint64_t>{64}, "and reached from launch()");
+        });
+    });
+}};
+
 const Scenario budget{"A reservation beyond the budget or the device is refused and leaves nothing", [] {
     given("a budget of 100 bytes", [] {
         then("the second half that does not fit is refused, then accepted once the first is gone", [] {

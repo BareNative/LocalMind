@@ -40,6 +40,7 @@ struct Driver final : execution::Driver {
     std::vector<execution::Ticket>           launched, active, ended;
     std::optional<execution::Error>          refuseNext;
     std::uint64_t                            memoryLeft = 1'000'000;
+    std::vector<std::uint64_t>               boundBytes;   // of the memory of each binding launched
     bool                                     deaf = false;   // reports nothing
 
     bool running(const execution::Ticket& t) const { return std::ranges::find(active, t) != active.end(); }
@@ -58,7 +59,9 @@ struct Driver final : execution::Driver {
         out->order   = std::move(order);
         return std::shared_ptr<const execution::Executable>(std::move(out));
     }
-    execution::Result<void> launch(const execution::Ticket& t, const execution::Executable&, const execution::Bindings&) override {
+    execution::Result<void> launch(const execution::Ticket& t, const execution::Executable&, const execution::Bindings& bindings) override {
+        for (const auto& b : bindings)
+            if (const auto* memory = dynamic_cast<const Memory*>(b.memory.get())) boundBytes.push_back(memory->bytes);
         if (refuseNext) {
             const auto error = *refuseNext;
             refuseNext.reset();

@@ -169,18 +169,6 @@ namespace lm::execution {
 namespace {
     std::unexpected<Error> refuse(Fault fault, std::string what, bool started = false) { return std::unexpected(Error{fault, std::move(what), started}); }
 
-    /// An allocation that gives its bytes back to the budget of its scheduler, which it may outlive.
-    class Charged final : public Allocation {
-    public:
-        Charged(std::shared_ptr<Allocation> memory, std::shared_ptr<std::uint64_t> used, std::uint64_t bytes) : memory(std::move(memory)), used(std::move(used)), bytes(bytes) { *this->used += bytes; }
-        ~Charged() override { *used -= bytes; }
-        std::uint64_t size() const override { return bytes; }
-
-    private:
-        std::shared_ptr<Allocation>    memory;
-        std::shared_ptr<std::uint64_t> used;
-        std::uint64_t                  bytes;
-    };
 }   // namespace
 
 Scheduler::Scheduler(Driver& driver, std::uint32_t device, std::uint32_t queueCount, std::uint64_t budget)
@@ -200,7 +188,11 @@ Result<std::shared_ptr<Allocation>> Scheduler::allocate(std::uint64_t bytes) {
     if (bytes > budget - std::min(budget, *used)) return refuse(Fault::outOfBudget, std::to_string(bytes) + " bytes asked, " + std::to_string(budget - std::min(budget, *used)) + " left");
     auto memory = driver.allocate(bytes);
     if (!memory) return refuse(Fault::outOfBudget, "the device has no " + std::to_string(bytes) + " bytes left");
-    return std::shared_ptr<Allocation>(std::make_shared<Charged>(std::move(memory), used, bytes));
+    // The driver's own object is what callers hold and bind, so that it finds its buffer in it; the pointer handed out gives
+    // the bytes back to the budget when its last owner drops it, which may be after the scheduler.
+    *used += bytes;
+    Allocation* const object = memory.get();
+    return std::shared_ptr<Allocation>(object, [memory = std::move(memory), used = used, bytes](Allocation*) { *used -= bytes; });
 }
 
 Result<std::shared_ptr<const Executable>> Scheduler::prepare(segment::Segment segment) {
