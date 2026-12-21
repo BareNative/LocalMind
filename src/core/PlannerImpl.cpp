@@ -226,7 +226,15 @@ Plan place(const model::ModelInfo& model, const Machine& machine, const Request&
         plan.notes.push_back("Espace disque insuffisant pour télécharger le modèle : " + gib(model.downloadBytes) + " nécessaires, " + gib(machine.ssdFreeBytes) + " libres.");
     }
 
-    if (machine.hasGpu && take(vram, compute::transferBytes)) add("Tampons de transfert", Tier::vram, compute::transferBytes, "copies vers le GPU et retour");
+    // Any use of the device allocates them: without room for them, nothing goes to it.
+    if (machine.hasGpu) {
+        if (take(vram, compute::transferBytes)) add("Tampons de transfert", Tier::vram, compute::transferBytes, "copies vers le GPU et retour");
+        else {
+            plan.deviceUnusable = true;
+            vram = vramLeft = 0;
+            plan.notes.push_back("La mémoire libre du GPU ne suffit pas à ses tampons de transfert (" + std::to_string(compute::transferBytes / MiB) + " Mio) : le modèle s'exécute sur le CPU.");
+        }
+    }
     if (!machine.vramKnown) plan.notes.push_back("La mémoire libre de la carte n'est pas connue : au plus " + gib(hw::unknownBudgetBound) + " en sont comptés, et réservés avant d'être employés.");
 
     const double gpuRate = machine.gpuGBps * 1.0e9, ramRate = machine.ramGBps * 1.0e9, ssdRate = machine.ssdGBps * 1.0e9;
@@ -461,6 +469,7 @@ Json toJson(const Plan& plan) {
         .set("bytesPerTokenSsd", plan.bytesPerTokenSsd)
         .set("bytesPerTokenPcie", plan.bytesPerTokenPcie)
         .set("drafter", plan.drafter)
+        .set("deviceUnusable", plan.deviceUnusable)
         .set("fits", plan.fits)
         .set("verdict", verdict)
         .set("notes", std::move(notes));

@@ -73,6 +73,7 @@ struct Plan {
     double                   tokensPerSecond = 0;                                  // estimate, decode
     double                   bytesPerTokenVram = 0, bytesPerTokenRam = 0, bytesPerTokenSsd = 0, bytesPerTokenPcie = 0;
     bool                     drafter = false;
+    bool                     deviceUnusable = false;   // the device cannot even hold the buffers any use of it allocates
     bool                     fits = true;
     Verdict                  verdict = Verdict::impractical;
     std::vector<std::string> notes;

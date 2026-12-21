@@ -231,6 +231,8 @@ const Scenario chargedMemory{"The plan charges the transfer buffers and the snap
             const auto snapshot = count(plan, "Instantané de l'état récurrent");
             expect(snapshot > 0 && snapshot % 4 == 0, "the recurrent state, in floats");
             expect(plan.vramBytes <= plan.vramBudget && plan.ramBytes <= plan.ramBudget, "within the budgets");
+            const auto cramped = lm::plan::place(info, machine, {.vramLimitBytes = lm::compute::transferBytes / 2});
+            expect(cramped.deviceUnusable && cramped.vramBytes == 0, "a device without room for its buffers holds nothing");
             machine.unified = true, machine.vramBytes = machine.ramBytes = 16 * GiB;
             const auto one = lm::plan::place(info, machine);
             expect(one.vramBytes + one.ramBytes <= one.ramBudget, "one pool: what the device holds and what the host holds add up within it");

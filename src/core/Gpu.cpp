@@ -320,7 +320,8 @@ namespace {
 
 DeviceBudget deviceBudget(int vulkanIndex, std::uint64_t bound) {
     std::uint64_t used = 0, budget = 0, shared = 0;
-    if (vulkanMemoryBudget(vulkanIndex, used, budget, shared) && budget > 0) return {budget > used ? budget - used : 0, true};
+    // A budget of zero the driver gives is a figure: nothing is left. Only the absence of the extension is unknown.
+    if (vulkanMemoryBudget(vulkanIndex, used, budget, shared)) return {budget > used ? budget - used : 0, true};
     auto& vk = instance();
     if (vulkanIndex < 0 || static_cast<std::size_t>(vulkanIndex) >= vk.devices.size()) return {};
     return {reservable(vk.devices[static_cast<std::size_t>(vulkanIndex)], bound), false};

@@ -242,6 +242,8 @@ namespace {
         engine::apply(values, options);
         plan::apply(values, request);
         const auto placement = planFor(s, info, request, options.gpu);
+        // An adapter nobody named and that has no room at all is not opened.
+        if (placement.deviceUnusable && !values.has("device")) options.gpu = -1;
         if (const auto v = values.get("mtp"); !v.isString() || v.str() == "auto") options.drafter = placement.drafter;
         if (const auto saved = profile::load(profilePath(info.repository))) options.expertProfile = saved->weight;
         if (!values.has("expertRamGiB")) options.expertArenaBytes = arenaOf(placement, info);

@@ -1038,8 +1038,8 @@ Sample Sampler::sample() {
         if (!s.vramUsedKnown && gpu.vulkanIndex >= 0) {
             std::uint64_t used = 0, budget = 0, shared = 0;
             if (vulkanMemoryBudget(gpu.vulkanIndex, used, budget, shared)) {
-                s.vramUsedBytes   = used;
-                s.vramUsedKnown   = budget > 0;
+                s.vramUsedBytes   = budget > 0 ? used : gpu.vramTotalBytes;   // no budget left: all of it is taken
+                s.vramUsedKnown   = true;
                 s.sharedUsedBytes = shared;
             }
         }
