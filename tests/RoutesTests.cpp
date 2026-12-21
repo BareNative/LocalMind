@@ -30,6 +30,7 @@
 #include <webfront/testing/bdd/Core.hpp>
 
 #include "Support.hpp"
+#include "TinyDense.hpp"
 #include "TinyModel.hpp"
 
 import lm.compute;
@@ -37,6 +38,7 @@ import lm.engine;
 import lm.expertcache;
 import lm.hw;
 import lm.json;
+import lm.model;
 import lm.routes;
 import lm.tokenizer;
 
@@ -302,6 +304,29 @@ const Scenario following{"A run that follows recorded routes computes them, and 
                 refused = true;
             }
             expect(refused, "the routes of another model are refused");
+        });
+    });
+}};
+
+const Scenario withoutExperts{"An engine without routed experts refuses to record or to follow routes", [] {
+    given("a dense checkpoint", [] {
+        then("both are refused, and withdrawing them is not", [] {
+            const tiny::DenseCheckpoint checkpoint;
+            const auto        engine = lm::engine::load(lm::model::inspectDirectory((checkpoint.directory / "bf16").string(), "test/tiny-dense"));
+            routes::Recorder  recorder;
+            routes::FixedRoutes fixed("{\"format\":\"localmind.routes\",\"version\":1,\"model\":{\"layers\":1,\"experts\":2,\"expertsPerToken\":1}}\n");
+            const auto          refused = [](const auto& call) {
+                try {
+                    call();
+                }
+                catch (const std::runtime_error&) {
+                    return true;
+                }
+                return false;
+            };
+            expect(refused([&] { engine->setRouteRecorder(&recorder); }) && refused([&] { engine->setFixedRoutes(&fixed); }), "there is nothing to record or follow");
+            engine->setRouteRecorder(nullptr);
+            engine->setFixedRoutes(nullptr);
         });
     });
 }};
