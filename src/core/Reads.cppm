@@ -15,6 +15,7 @@ module;
 #include <functional>
 #include <memory>
 #include <mutex>
+#include <span>
 #include <string>
 #include <thread>
 #include <utility>
@@ -48,6 +49,9 @@ using Done = std::function<void(const Completion&)>;
 class Backend {
 public:
     virtual ~Backend() = default;
+    /// Told once, before the first request, the buffers of `bytes` each that the requests will read into: a route may
+    /// register them with the system. It may throw: the route cannot be used.
+    virtual void reserve(std::span<std::uint8_t* const> /*destinations*/, std::size_t /*bytes*/) {}
     /// Takes a request; the completion comes later, from another thread. It may throw: the request is then not taken.
     virtual void submit(const Request& request) = 0;
 };

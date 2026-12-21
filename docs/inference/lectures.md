@@ -20,6 +20,9 @@ localmind --read-benchmark <modèle> --route direct --load 12 --gap-ms 0     # u
 | `direct` | la référence : le pool de fils en lectures directes (ADR 0013) |
 | `buffered` | le même pool à travers le cache de pages |
 | `mapped` | les fichiers projetés, sans arène : un expert déjà en cache ne coûte pas de lecture |
+| `uring` | Linux : `io_uring` en lectures directes, fichiers enregistrés ([ADR 0045](../adr/0045-io-uring-mesure-et-ecarte.md)) |
+| `uring-fixed` | la même, arène enregistrée auprès du noyau (limite de mémoire verrouillée) |
+| `uring-sqpoll` | la même, un fil du noyau prenant les soumissions |
 
 Sous `--from-routes`, chaque demande relit ce que la course avait lu pour elle, arène vidée entre deux demandes : ce sont
 les lectures de la course, sans rejouer sa politique d'arène. Les pauses sont celles de l'enregistrement, bornées à 100 ms ; elles comprennent le temps que la

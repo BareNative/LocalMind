@@ -52,6 +52,7 @@ target_sources(localmind_core
         src/core/Paired.cppm
         src/core/DirectIo.cppm
         src/core/Reads.cppm
+        src/core/ReadsUring.cppm
         src/core/ExpertStore.cppm
         src/core/Gguf.cppm
         src/core/Hardware.cppm
@@ -181,6 +182,7 @@ if(LOCALMIND_BUILD_TESTS)
         tests/RoutesTests.cpp
         tests/ReadBenchTests.cpp
         tests/ReadCapsTests.cpp
+        tests/ReadRouteTests.cpp
         tests/PairedTests.cpp
         tests/ToolTests.cpp
         tests/EngineTests.cpp
