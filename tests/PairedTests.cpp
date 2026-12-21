@@ -27,6 +27,12 @@
 #include <utility>
 #include <vector>
 
+#if defined(__APPLE__)
+#include <fcntl.h>
+#include <sys/mman.h>
+#include <unistd.h>
+#endif
+
 #include <webfront/testing/bdd/Core.hpp>
 
 #include "Support.hpp"
@@ -130,10 +136,10 @@ const Scenario comparing{"A comparison measures two configurations in alternatin
 
 const Scenario evicting{"A file can be asked out of the page cache where the system has such a request", [] {
     given("a file and a path that does not exist", [] {
-        then("Linux drops the one and not the other", [] {
+        then("Linux and macOS drop the one and not the other", [] {
             const auto path = std::filesystem::temp_directory_path() / ("localmind-evict-" + std::to_string(std::random_device{}()));
             std::ofstream(path) << "abc";
-#if defined(__linux__)
+#if defined(__linux__) || defined(__APPLE__)
             expect(lm::io::dropCached(path.string()), "asked");
 #else
             expect(!lm::io::dropCached(path.string()), "no such request here");
@@ -141,6 +147,30 @@ const Scenario evicting{"A file can be asked out of the page cache where the sys
             expect(!lm::io::dropCached(path.string() + ".missing"), "no file");
             std::filesystem::remove(path);
         });
+#if defined(__APPLE__)
+        then("on macOS the pages that were cached are gone", [] {
+            const auto path = std::filesystem::temp_directory_path() / ("localmind-evict-" + std::to_string(std::random_device{}()));
+            constexpr std::size_t size = 1 << 20;
+            std::ofstream(path, std::ios::binary) << std::string(size, 'x');
+            std::string read(size, '\0');
+            std::ifstream(path, std::ios::binary).read(read.data(), static_cast<std::streamsize>(size));
+            const auto resident = [&] {
+                const int   fd    = ::open(path.c_str(), O_RDONLY);
+                void*       base  = mmap(nullptr, size, PROT_READ, MAP_SHARED, fd, 0);
+                const auto  page  = static_cast<std::size_t>(getpagesize());
+                std::vector<char> pages((size + page - 1) / page);
+                const bool  asked = base != MAP_FAILED && mincore(base, size, pages.data()) == 0;
+                if (base != MAP_FAILED) munmap(base, size);
+                ::close(fd);
+                return asked ? std::ranges::count_if(pages, [](char p) { return (p & MINCORE_INCORE) != 0; }) : std::ptrdiff_t{-1};
+            };
+            const auto before = resident();
+            expect(before > 0, "the file was cached");
+            expect(lm::io::dropCached(path.string()), "asked");
+            expect(resident() == 0, "and no page of it is cached any more");
+            std::filesystem::remove(path);
+        });
+#endif
     });
 }};
 
