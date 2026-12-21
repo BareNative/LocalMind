@@ -15,6 +15,7 @@ src/core/            le cœur, en modules C++23 (aucun en-tête propre ; les en-
   Vision.cppm          lm.vision     tour vision de Mistral 5 : encodeur Pixtral, fusion de patchs, adaptateur (référence CPU ; produits et attention sur GPU)
   Hardware.cppm        lm.hw         inventaire, télémétrie, sondes de débit
     HardwareProbe.cpp                  procfs/sysfs (Linux), API système (Windows, macOS)
+    Devices.cpp                        catalogue des accélérateurs et des domaines mémoire (ADR 0044)
     HardwareBench.cpp                  débits mémoire et SSD
     Gpu.cpp                            Vulkan : adaptateurs, budget mémoire, débit hôte <-> GPU
   DirectIo.cppm        lm.io         lectures qui contournent le cache de pages, mémoire alignée

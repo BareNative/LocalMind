@@ -597,9 +597,25 @@ namespace {
     }
 #endif
 
-    /// Merges the adapters seen by Vulkan (names, memory heaps, features) into the ones found by the system probe.
-    void mergeVulkan(std::vector<Gpu>& gpus) {
+    View viewOf(const Gpu& gpu, const char* api) {
+        View view;
+        view.api         = api;
+        view.index       = gpu.vulkanIndex;
+        view.name        = gpu.name;
+        view.driver      = gpu.driver;
+        view.kind        = gpu.kind;
+        view.identity    = {gpu.uuid, gpu.luid, gpu.nodeMask, gpu.pciAddress, {}, gpu.vendorId, gpu.deviceId};
+        view.localBytes  = gpu.vramTotalBytes;
+        view.sharedBytes = gpu.sharedTotalBytes;
+        return view;
+    }
+
+    /// Merges the adapters seen by Vulkan (names, memory heaps, features) into the ones found by the system probe. `views`
+    /// keeps each of them as it was told.
+    void mergeVulkan(std::vector<Gpu>& gpus, std::vector<View>& views) {
         auto vulkan = enumerateVulkan();
+        for (const auto& g : gpus) views.push_back(viewOf(g, "system"));
+        for (const auto& v : vulkan) views.push_back(viewOf(v, "vulkan"));
         for (auto& v : vulkan) {
             if (v.kind == GpuKind::software) continue;
             auto match = std::find_if(gpus.begin(), gpus.end(), [&](const Gpu& g) {
@@ -613,6 +629,9 @@ namespace {
             match->kind               = v.kind;
             match->apiVersion         = v.apiVersion;
             match->vulkanIndex        = v.vulkanIndex;
+            match->uuid               = v.uuid;
+            match->luid               = v.luid;
+            match->nodeMask           = v.nodeMask;
             match->fp16               = v.fp16;
             match->int8               = v.int8;
             match->int16              = v.int16;
@@ -732,7 +751,8 @@ Inventory probe() {
     if (cpu.physicalCores == 0) cpu.physicalCores = cpu.logicalCores;
     if (cpu.name.empty()) cpu.name = cpu.architecture + " processor";
 
-    mergeVulkan(inventory.gpus);
+    mergeVulkan(inventory.gpus, inventory.views);
+    inventory.vulkanUnavailable = vulkanUnavailable();
 #if defined(_WIN32)
     for (auto& gpu : inventory.gpus)   // the adapters come from Vulkan here: their link is found by their PCI address
         if (const auto node = pciDevice(gpu.pciAddress)) {
@@ -1073,7 +1093,7 @@ Json toJson(const Inventory& inventory) {
         disk.set("linkSpeedGTs", d.linkSpeedGTs).set("linkWidth", d.linkWidth).set("linkTheoreticalGBps", theoreticalGBps(d.linkSpeedGTs, d.linkWidth));
         disks.push(std::move(disk));
     }
-    Json out = Json::object();
+    Json out = toJson(catalogue(inventory));
     out.set("hostName", inventory.hostName).set("os", inventory.os).set("kernel", inventory.kernel);
     out.set("cpu", std::move(cpu)).set("memory", std::move(memory)).set("gpus", std::move(gpus)).set("disks", std::move(disks));
     return out;
