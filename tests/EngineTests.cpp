@@ -101,6 +101,20 @@ std::pair<std::vector<std::vector<float>>, std::vector<std::vector<std::int32_t>
     return {logits, drafts};
 }
 
+const Scenario misalignedCheckpoint{"A checkpoint whose tensors are at odd addresses computes the same", [] {
+    given("the same synthetic checkpoint written on a multiple of 8 and one byte off it", [] {
+        then("both load and generate the same tokens with the same experts", [] {
+            const tiny::Checkpoint aligned;
+            tiny::Shape            shape;
+            shape.misalignment = 1;
+            const tiny::Checkpoint shifted(shape);
+            const auto             first = lm::engine::load(aligned.info()), second = lm::engine::load(shifted.info());
+            const auto             one = ask(*first, "When is the library open?"), other = ask(*second, "When is the library open?");
+            expect(one.ids == other.ids && one.stats.expertReads == other.stats.expertReads, "the same generation");
+        });
+    });
+}};
+
 const Scenario tinyWarmUp{"The expert caches are filled from the profile before anything is asked", [] {
     given("a synthetic checkpoint and the profile an earlier session left of it", [&] {
         then("warm() brings the experts in a few at a time, what is computed stays the same, and the arena serves them without reading again", [&] {

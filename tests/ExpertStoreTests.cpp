@@ -140,4 +140,31 @@ const Scenario arenaFailedRead{"The expert arena reports a read that fails and r
     });
 }};
 
+const Scenario arenaExtents{"The expert arena reads experts at any offset and refuses those the file does not hold", [] {
+    given("experts at the offsets 0, 1, 4, A-1 and A of a file, A being what a direct read is aligned on", [] {
+        then("each gives its bytes, and a range past the end, empty or wrapping is refused when the store opens", [] {
+            constexpr std::size_t a = 4096, bytes = 6000;
+            const PatternFile     file(a + bytes);
+            for (const std::size_t offset : {std::size_t{0}, std::size_t{1}, std::size_t{4}, a - 1, a}) {
+                lm::experts::Store store({file.path.string()}, {{0, offset, bytes}}, 1 << 20, 1, 1);
+                const auto         batch = store.request(std::vector<std::uint32_t>{0}, {});
+                const auto*        given = batch.wait(0);
+                expect(given != nullptr && std::equal(given, given + bytes, file.content.begin() + static_cast<std::ptrdiff_t>(offset)), "the bytes of the file");
+            }
+            const auto refused = [&](std::uint64_t offset, std::uint64_t length) {
+                try {
+                    lm::experts::Store store({file.path.string()}, {{0, offset, length}}, 1 << 20, 1, 1);
+                    return false;
+                }
+                catch (const std::runtime_error&) {
+                    return true;
+                }
+            };
+            expect(refused(a + 1, bytes), "one byte past the end");
+            expect(refused(0, 0), "an empty expert");
+            expect(refused(UINT64_MAX - 16, 32), "a range that wraps around");
+        });
+    });
+}};
+
 }   // namespace

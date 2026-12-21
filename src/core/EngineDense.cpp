@@ -40,6 +40,7 @@ import lm.hw;
 import lm.io;
 import lm.json;
 import lm.kernels;
+import lm.layout;
 import lm.model;
 import lm.timeline;
 import lm.tokenizer;
@@ -179,6 +180,7 @@ namespace {
         std::map<std::string, const model::Tensor*> byName;
         std::vector<model::Tensor>                  tensors;
         std::vector<std::unique_ptr<io::MappedFile>> files;
+        mutable layout::AlignedViews                 views;   // of the BF16 matrices a file places at odd addresses
         std::unique_ptr<Tokenizer>                  tokens;
         std::unique_ptr<compute::Device>            device;
         std::size_t                                 layersOnDevice      = 0;
@@ -201,8 +203,9 @@ namespace {
 
     const std::uint8_t* Dense::bytesOf(const model::Tensor& t) const {
         const auto& file = *files.at(t.shard);
-        if (t.offset + t.size > file.bytes) throw std::runtime_error("truncated weight file: " + t.name);
-        return file.data + t.offset;
+        const auto whole = layout::slice({file.data, file.bytes}, t.offset, t.size);
+        if (!whole) throw std::runtime_error("truncated weight file: " + t.name);
+        return whole->data();
     }
 
     std::vector<float> Dense::gains(const std::string& name, std::size_t count) const {
@@ -235,7 +238,8 @@ namespace {
         for (const auto d : t.shape) n *= d;
         if (n != std::uint64_t{rows} * columns || t.size != m.bytes() || (m.storage != Storage::bf16 && columns % kernels::quantBlockWeights(quantFormat(m.storage)) != 0))
             throw std::runtime_error("unexpected shape of " + name);
-        m.data = bytesOf(t);
+        // BF16 is read as 16-bit words; the blocks of a GGUF file byte by byte.
+        m.data = views.view({bytesOf(t), static_cast<std::size_t>(t.size)}, m.storage == Storage::bf16 ? 2 : 1);
         return m;
     }
 
