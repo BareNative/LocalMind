@@ -87,6 +87,18 @@ const Scenario readBenchRoutes{"The read benchmark replays one workload through 
         const auto                          nothing = readbench::run(workload, {}, broken);
         expect(nothing["routes"].items().at(0)["unavailable"].asString() == "no such thing here", "a route that cannot run says why");
         expect(!nothing["error"].isNull(), "and a benchmark that measured nothing is an error");
+
+        const std::vector<readbench::Route> failing{{"failing", [](const std::vector<std::string>&, lm::reads::Done done) -> std::unique_ptr<lm::reads::Backend> {
+            struct Failing final : lm::reads::Backend {
+                explicit Failing(lm::reads::Done told) : done(std::move(told)) {}
+                void submit(const lm::reads::Request&) override { throw std::runtime_error("refused"); }
+                lm::reads::Done done;
+            };
+            return std::make_unique<Failing>(std::move(done));
+        }, false}};
+        readbench::Options unchecked;
+        unchecked.verify = false;
+        expect(!readbench::run(workload, unchecked, failing)["error"].isNull(), "and so is one whose reads failed");
     });
 }};
 

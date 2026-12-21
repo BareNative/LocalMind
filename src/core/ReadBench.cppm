@@ -312,6 +312,10 @@ namespace {
         out.set("bytesEqual", equal);
     }
 
+    void copyOut(const experts::Extent& at, const io::MappedFile& file, std::vector<std::uint8_t>& into) {
+        std::memcpy(into.data(), file.data + at.offset, static_cast<std::size_t>(at.bytes));
+    }
+
     /// The mapped files: the page cache is the only store, and an expert that is in it costs no read. The bytes are copied
     /// out by as many threads as the arena has readers, which faults in the pages as the kernels would.
     void mappedRoute(const Workload& workload, const Options& options, Json& out) {
@@ -337,7 +341,7 @@ namespace {
                     workers.emplace_back([&, t] {
                         for (std::size_t i = next++; i < burst.experts.size(); i = next++) {
                             const auto& at = workload.extents[burst.experts[i]];
-                            std::memcpy(copies[t].data(), files[at.shard]->data + at.offset, static_cast<std::size_t>(at.bytes));
+                            copyOut(at, *files[at.shard], copies[t]);
                         }
                     });
                 workers.clear();   // joins them
@@ -352,7 +356,8 @@ namespace {
             if (options.verify && pass == 0)
                 for (const auto e : distinct(workload)) {
                     const auto wanted = reference(workload, e);
-                    equal = equal && std::memcmp(files[workload.extents[e].shard]->data + workload.extents[e].offset, wanted.data(), wanted.size()) == 0;
+                    copyOut(workload.extents[e], *files[workload.extents[e].shard], copies[0]);
+                    equal = equal && std::memcmp(copies[0].data(), wanted.data(), wanted.size()) == 0;
                 }
         }
         out.set("passes", std::move(passes));
@@ -425,7 +430,7 @@ Json run(const Workload& workload, const Options& options, const std::vector<Rou
         .set("keepAwake", options.keepAwake);
     Json        results = Json::array();
     std::size_t ran     = 0;
-    std::string broken;
+    std::string broken, failed;
     for (const auto& route : among) {
         if (!options.only.empty() && std::ranges::find(options.only, route.name) == options.only.end()) continue;
         Json one = Json::object().set("route", route.name);
@@ -433,6 +438,8 @@ Json run(const Workload& workload, const Options& options, const std::vector<Rou
             if (route.mapped) mappedRoute(workload, options, one);
             else arenaRoute(workload, options, route, one);
             ++ran;
+            for (const auto& pass : one["passes"].items())
+                if (pass["failed"].asInt() > 0) failed = route.name + ": " + std::to_string(pass["failed"].asInt()) + " reads failed, its figures are not those of the workload";
         }
         catch (const std::exception& e) {
             one.set("unavailable", e.what());
@@ -442,6 +449,7 @@ Json run(const Workload& workload, const Options& options, const std::vector<Rou
     }
     Json out = Json::object().set("workload", std::move(described)).set("routes", std::move(results));
     if (!broken.empty() && (!options.only.empty() || ran == 0)) out.set("error", broken);
+    if (!failed.empty()) out.set("error", failed);
     return out;
 }
 
