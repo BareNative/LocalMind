@@ -70,3 +70,4 @@ qui suit les choix existants n'en demande pas.
 | [0053](0053-tickets-par-file-et-proprietes-retenues.md) | Suivre le travail asynchrone par des tickets par file, et retenir ce qu'il touche jusqu'à sa fin | proposée |
 | [0054](0054-publier-l-etat-quand-chaque-proprietaire-a-fini.md) | Publier l'état d'une session quand chaque propriétaire a fini, et garder les emplacements lus | proposée |
 | [0055](0055-attendre-la-copie-des-experts-vers-le-cache.md) | Attendre la copie des experts vers le cache, faute de gain mesuré à la recouvrir | proposée |
+| [0056](0056-garder-les-allocations-et-le-niveau-c23-du-chemin-processeur.md) | Garder les allocations par lot d'experts et le niveau C++23 sur le chemin processeur | proposée |
