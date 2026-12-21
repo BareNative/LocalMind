@@ -11,6 +11,7 @@
 | Où aligner, où copier, comment répartir ? | [Mémoire et exécution multi-GPU](placement.md) |
 | Dans quel ordre investir et quand renoncer ? | [Expériences, tests et déploiement](evolution.md) |
 | Que rejouer pour comparer des caches ? | [Enregistrement des routes](routes.md) |
+| Comment comparer deux configurations, et qu'a-t-on mesuré ? | [Protocole apparié](mesures.md), [rapports](rapports.md) |
 
 ## Où le temps peut partir aujourd’hui
 

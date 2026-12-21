@@ -192,6 +192,10 @@ Los resultados se guardan en la carpeta de datos de LocalMind junto con aquello 
 controladores de la GPU, revisión del modelo, versión de LocalMind y cómo se compiló. `--benchmark-results <owner/name>` los escribe y dice de
 cada uno por qué ya no vale cuando algo de eso ha cambiado. Nada sale de la máquina.
 
+`--benchmark <owner/name> [ajustes] --against <id>=<valor>` compara dos configuraciones en pasadas emparejadas, A B y luego
+B A, y `--trace-overhead` mide lo que cuesta registrar una traza. El [protocolo](inference/mesures.md) y los
+[informes](inference/rapports.md) están en francés.
+
 `--benchmark <owner/name> --optimise` busca los ajustes más rápidos, uno por uno, y solo conserva un valor cuando es más rápido
 más allá de la dispersión de las pasadas. Las cargas siguientes aplican esa elección, por debajo de lo que usted fije, y solo
 mientras la máquina, los controladores, el modelo y la versión sean los de la medición. Los ajustes que cambian las respuestas
