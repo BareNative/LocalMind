@@ -123,6 +123,7 @@ const Scenario temporaryBuffers{"The temporaries of a session are reserved once 
             const auto             first  = ask(*engine, "When is the library open?");
             const auto             held   = engine->stats();
             expect(held.scratchPeakBytes > 0 && held.scratchPaddingBytes < held.scratchPeakBytes && held.scratchReservedBytes >= held.scratchPeakBytes, "the figures of the arena");
+            expect(lm::engine::toJson(held)["scratchPeakBytes"].asInt() == static_cast<std::int64_t>(held.scratchPeakBytes), "and they are in the statistics of the API");
             engine->reset();
             const auto again = ask(*engine, "When is the library open?");
             expect(again.ids == first.ids, "the same tokens from buffers used before");

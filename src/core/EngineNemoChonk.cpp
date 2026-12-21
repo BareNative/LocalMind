@@ -2915,6 +2915,9 @@ Json toJson(const Stats& s) {
         .set("draftedTokens", s.draftedTokens)
         .set("acceptedTokens", s.acceptedTokens)
         .set("draftSeconds", s.draftSeconds)
+        .set("scratchPeakBytes", s.scratchPeakBytes)
+        .set("scratchPaddingBytes", s.scratchPaddingBytes)
+        .set("scratchReservedBytes", s.scratchReservedBytes)
         .set("stopReason", s.stopReason);
 }
 
