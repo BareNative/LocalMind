@@ -271,6 +271,7 @@ Json Session::measure(const settings::Values& values, const Hopeless& hopeless) 
         Run                 total;
         Outputs             outputs;
         bool                stable = true, dropped = false;
+        unsigned            measured = 0;   // runs: fewer than asked when the configuration is dropped
         for (unsigned r = 0; r < level.warmups + level.runs && !dropped; ++r) {
             const bool warm = r < level.warmups;
             Run        run;
@@ -281,6 +282,7 @@ Json Session::measure(const settings::Values& values, const Hopeless& hopeless) 
                 return {};
             }
             if (warm) continue;
+            ++measured;
             const double promptRate     = run.promptSeconds > 0 ? run.promptTokens / run.promptSeconds : 0;
             const double generationRate = run.generationSeconds > 0 ? run.generatedTokens / run.generationSeconds : 0;
             if (promptRate > 0) promptRates.push_back(promptRate);
@@ -305,7 +307,7 @@ Json Session::measure(const settings::Values& values, const Hopeless& hopeless) 
         result.set("firstTokenSeconds", spread(firstTokens));
         result.set("tokenGapSeconds", Json::object().set("p50", spread(medianGaps)).set("p95", spread(tailGaps)));
         result.set("usefulTokensPerSecond", spread(usefulRates));
-        result.set("promptTokens", total.promptTokens / std::max(1U, level.runs)).set("generatedTokens", total.answered / std::max(1U, level.runs));
+        result.set("promptTokens", total.promptTokens / std::max(1U, measured)).set("generatedTokens", total.answered / std::max(1U, measured));
         result.set("peakRamBytes", peakRam).set("vramBytes", description["vramBytes"]);
         // Each domain with how its figure was had: none of them is an estimate, and none sees more than it says.
         result.set("memory",
@@ -313,7 +315,7 @@ Json Session::measure(const settings::Values& values, const Hopeless& hopeless) 
                        .set("ram", Json::object().set("peakBytes", peakRam).set("how", "resident set of the process, sampled every 100 ms"))
                        .set("vram", Json::object().set("bytes", description["vramBytes"]).set("how", "allocated by the engine, not sampled"))
                        .set("storage", Json::object()
-                                           .set("readBytes", total.storageBytes / std::max(1U, level.runs))
+                                           .set("readBytes", total.storageBytes / std::max(1U, measured))
                                            .set("how", "direct reads into the expert arena, per run; pages read behind mapped files are not seen")));
         result.set("expertHitRate", total.hits + total.misses > 0 ? Json(static_cast<double>(total.hits) / static_cast<double>(total.hits + total.misses)) : Json());
         result.set("acceptedDraftRate", total.drafted > 0 ? Json(static_cast<double>(total.accepted) / static_cast<double>(total.drafted)) : Json());

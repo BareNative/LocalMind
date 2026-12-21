@@ -31,7 +31,8 @@ import lm.util;
 
 export namespace lm::records {
 
-/// How this binary was compiled, as far as it changes what it measures: compiler, optimisation, instruction sets assumed.
+/// How this binary was compiled, as far as it changes what it measures: compiler, build type and flags (given by CMake, as
+/// no macro tells -O2 from -O3), assertions and instruction sets assumed.
 std::string build() {
     std::string out;
 #if defined(__clang__)
@@ -42,6 +43,9 @@ std::string build() {
     out = "msvc " + std::to_string(_MSC_FULL_VER);
 #else
     out = "unknown compiler";
+#endif
+#if defined(LOCALMIND_BUILD_FLAGS)
+    out += ", " LOCALMIND_BUILD_FLAGS;
 #endif
 #if !defined(NDEBUG)
     out += ", assertions";

@@ -32,6 +32,10 @@ endif()
 # Core: every subsystem is a named module. Third-party and standard headers only appear in global module fragments.
 # ---------------------------------------------------------------------------------------------------------------------
 add_library(localmind_core STATIC)
+# Results of a benchmark only compare between builds of the same type and flags (lm.records).
+string(TOUPPER "${CMAKE_BUILD_TYPE}" build_type)
+string(REGEX REPLACE "[\"\\\\]" "" build_flags "${CMAKE_CXX_FLAGS} ${CMAKE_CXX_FLAGS_${build_type}} native=${LOCALMIND_NATIVE}")
+set_property(SOURCE src/core/BenchmarkRecords.cppm APPEND PROPERTY COMPILE_DEFINITIONS "LOCALMIND_BUILD_FLAGS=\"$<CONFIG> ${build_flags}\"")
 target_sources(localmind_core
     PUBLIC FILE_SET CXX_MODULES BASE_DIRS src/core FILES
         src/core/Json.cppm

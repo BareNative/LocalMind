@@ -123,6 +123,10 @@ const Scenario measuring{"A benchmark measures configurations one after the othe
             expect(all[1]["divergences"].items().empty() && all[3]["divergences"].items().empty(), "settings declared identical do not diverge");
             expect(!all[2]["error"].asString().empty(), "the configuration that does not load says why");
             expect(std::is_sorted(fractions.begin(), fractions.end()) && !fractions.empty() && fractions.back() <= 1, "the progress only grows");
+            bench::Session session(tinyLevel(), load);
+            const auto     dropped = session.measure({}, [](double, double) { return true; });
+            expect(dropped["dropped"].asBool() && dropped["generatedTokens"].asInt() == all[0]["generatedTokens"].asInt() && dropped["promptTokens"].asInt() == all[0]["promptTokens"].asInt(),
+                   "a configuration dropped after one run is averaged over that run");
         });
     });
 }};
@@ -194,6 +198,7 @@ const Scenario keptResults{"Benchmark results are kept, and those that no longer
             auto rebuilt = now;
             rebuilt.set("build", "another compiler");
             expect(!now["build"].asString().empty() && why(rebuilt) == std::vector<std::string>{"build"}, "another build");
+            expect(now["build"].asString().find("native=") != std::string::npos, "with the type and the flags CMake built it with");
             changed.gpus[0].name = "another card";
             expect(why(lm::records::context(changed, model, "0.2.0", 1)) == std::vector<std::string>{"machine"}, "another card");
             auto other      = model;
