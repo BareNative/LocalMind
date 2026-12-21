@@ -8,6 +8,7 @@
 // LLM: Scenarios are capture-less lambdas; no scenario here needs a GPU
 
 #include <algorithm>
+#include <atomic>
 #include <cstdint>
 #include <string>
 #include <utility>
@@ -426,6 +427,19 @@ const Scenario sharedPort{"Two cards under one root port share it", [] {
             expect(lm::hw::shareRootPort(a, b) && !lm::hw::shareRootPort(a, a), "two devices of one port");
             b.rootPort = "0000:00:03.0";
             expect(!lm::hw::shareRootPort(a, b), "two ports");
+        });
+    });
+}};
+
+const Scenario loads{"A load says whether it ran for as long as it was asked", [] {
+    given("a machine and no model file to read", [&] {
+        then("there is the load of the processor alone, and it ends when told to", [&] {
+            lm::hw::Inventory inventory;
+            inventory.cpu.physicalCores = 2;
+            const auto found = lm::hw::backgroundLoads(inventory, "");
+            expect(found.size() == 1 && found[0].load == lm::hw::LinkLoad::compute, "no file, no storage load");
+            const std::atomic<bool> stop{true};
+            expect(found[0].run(stop), "it did what was asked");
         });
     });
 }};

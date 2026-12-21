@@ -542,11 +542,13 @@ GpuBench benchGpuTransfer(int vulkanIndex, const Progress& progress, const std::
     for (const auto& background : beside) {
         if (progress) progress(0.93, std::string("pcie: beside ") + name(background.load));
         std::atomic<bool> stop{false};
-        std::thread       worker([&] { background.run(stop); });
+        bool              kept = false;
+        std::thread       worker([&] { kept = background.run(stop); });
         std::this_thread::sleep_for(std::chrono::milliseconds(100));   // let it get going
         measure(background.load);
         stop = true;
         worker.join();
+        if (!kept) bench.links.resize(bench.links.size() - 2);   // as good as idle: both directions are dropped
     }
     if (reverseFamily != UINT32_MAX) {
         if (progress) progress(0.97, "pcie: against reverse traffic");

@@ -260,16 +260,23 @@ std::vector<BackgroundLoad> backgroundLoads(const Inventory& inventory, const st
     // All the cores but the one that submits the transfers, each streaming through more than the caches hold.
     const unsigned threads = std::max(1U, inventory.cpu.physicalCores > 1 ? inventory.cpu.physicalCores - 1 : 1);
     loads.push_back({LinkLoad::compute, [threads](const std::atomic<bool>& stop) {
+        std::atomic<bool>        failed{false};
         std::vector<std::thread> workers;
         for (unsigned t = 0; t < threads; ++t)
-            workers.emplace_back([&stop] {
+            workers.emplace_back([&stop, &failed] {
                 const std::size_t half   = 32 << 20;
                 auto              buffer = allocate(2 * half);
-                if (!buffer) return;
+                if (!buffer) {
+                    failed = true;
+                    return;
+                }
                 std::memset(buffer.get(), 1, 2 * half);
-                while (!stop) std::memcpy(buffer.get() + half, buffer.get(), half);
+                // Nothing reads what is copied: called through a volatile pointer, the copy cannot be left out.
+                void* (*volatile copy)(void*, const void*, std::size_t) = std::memcpy;
+                while (!stop) copy(buffer.get() + half, buffer.get(), half);
             });
         for (auto& w : workers) w.join();
+        return !failed;
     }});
     std::error_code     ec;
     const std::uint64_t size = fs::is_regular_file(file, ec) ? fs::file_size(file, ec) : 0;
@@ -278,10 +285,11 @@ std::vector<BackgroundLoad> backgroundLoads(const Inventory& inventory, const st
             const std::size_t    block = 3 << 20;
             const io::DirectFile input(file);
             auto                 buffer = allocate(block);
-            if (!input.valid() || !buffer) return;
+            if (!input.valid() || !input.direct || !buffer) return false;   // cached reads are no traffic of the storage
             std::mt19937_64 random(7);
             while (!stop)
-                if (input.read(buffer.get(), block, (random() % (size / block)) * block) < 0) return;
+                if (input.read(buffer.get(), block, (random() % (size / block)) * block) < 0) return false;
+            return true;
         }});
     return loads;
 }
