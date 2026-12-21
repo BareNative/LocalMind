@@ -274,11 +274,12 @@ struct GpuBench {
     std::string               error;
 };
 
-/// A load to measure the links beside: `run` works until `stop` is set, and says whether it did all that time. What was
-/// measured beside a load that gave up is not kept.
+/// A load to measure the links beside: `run` works until `stop` is set, sets `ready` once all of it is at work, and says
+/// whether it then did so all that time. Nothing is measured before it is ready, and what was measured beside a load that
+/// gave up is not kept.
 struct BackgroundLoad {
     LinkLoad                                           load = LinkLoad::compute;
-    std::function<bool(const std::atomic<bool>& stop)> run;
+    std::function<bool(const std::atomic<bool>& stop, std::atomic<bool>& ready)> run;
 };
 
 using Progress = std::function<void(double fraction, const std::string& stage)>;

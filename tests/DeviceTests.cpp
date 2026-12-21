@@ -439,7 +439,8 @@ const Scenario loads{"A load says whether it ran for as long as it was asked", [
             const auto found = lm::hw::backgroundLoads(inventory, "");
             expect(found.size() == 1 && found[0].load == lm::hw::LinkLoad::compute, "no file, no storage load");
             const std::atomic<bool> stop{true};
-            expect(found[0].run(stop), "it did what was asked");
+            std::atomic<bool>       ready{false};
+            expect(found[0].run(stop, ready) && ready, "all of it was at work before it did what was asked");
         });
     });
 }};
