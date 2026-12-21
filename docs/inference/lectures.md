@@ -1,7 +1,7 @@
 # Lectures des experts
 
 [Architecture](README.md) · [Enregistrement des routes](routes.md) · [Protocole de mesure appariée](mesures.md) ·
-[ADR 0013](../adr/0013-lectures-directes-des-experts.md) · [ADR 0044](../adr/0044-voie-de-lecture-separee-de-l-arene.md)
+[ADR 0013](../adr/0013-lectures-directes-des-experts.md) · [ADR 0048](../adr/0048-voie-de-lecture-separee-de-l-arene.md)
 
 ## Banc de lecture
 

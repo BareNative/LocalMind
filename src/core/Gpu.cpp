@@ -9,11 +9,14 @@
 
 module;
 #include <algorithm>
+#include <atomic>
+#include <chrono>
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
 #include <mutex>
 #include <string>
+#include <thread>
 #include <vector>
 #if defined(LOCALMIND_VULKAN)
 #include <vulkan/vulkan.h>
@@ -33,10 +36,16 @@ namespace lm::hw {
 std::vector<Gpu> enumerateVulkan() {
     return {};
 }
+std::string vulkanUnavailable() {
+    return "LocalMind a été construit sans Vulkan";
+}
+DeviceBudget deviceBudget(int, std::uint64_t) {
+    return {};
+}
 bool vulkanMemoryBudget(int, std::uint64_t&, std::uint64_t&, std::uint64_t&) {
     return false;
 }
-GpuBench benchGpuTransfer(int vulkanIndex, const Progress&) {
+GpuBench benchGpuTransfer(int vulkanIndex, const Progress&, const std::vector<BackgroundLoad>&) {
     GpuBench bench;
     bench.vulkanIndex = vulkanIndex;
     bench.error       = "LocalMind was built without Vulkan";
@@ -112,6 +121,18 @@ namespace {
         return std::any_of(extensions.begin(), extensions.end(), [&](const auto& e) { return std::strcmp(e.extensionName, name) == 0; });
     }
 
+    /// Lower-case hexadecimal digits of an identifier; empty when the driver left it at zero.
+    std::string hexadecimal(const std::uint8_t* bytes, std::size_t count) {
+        if (std::all_of(bytes, bytes + count, [](std::uint8_t b) { return b == 0; })) return {};
+        std::string out;
+        for (std::size_t i = 0; i < count; ++i) {
+            constexpr char digits[] = "0123456789abcdef";
+            out += digits[bytes[i] >> 4];
+            out += digits[bytes[i] & 0x0f];
+        }
+        return out;
+    }
+
     std::string vendorName(std::uint32_t id) {
         switch (id) {
         case 0x1002: return "AMD";
@@ -139,6 +160,12 @@ void* vulkanPhysicalDevice(int vulkanIndex) {
     return vulkanIndex >= 0 && static_cast<std::size_t>(vulkanIndex) < vk.devices.size() ? vk.devices[static_cast<std::size_t>(vulkanIndex)] : nullptr;
 }
 
+std::string vulkanUnavailable() {
+    const auto& vk = instance();
+    if (!vk.error.empty()) return vk.error;
+    return vk.devices.empty() ? "aucun pilote Vulkan ne montre d'adaptateur" : "";
+}
+
 std::vector<Gpu> enumerateVulkan() {
     std::vector<Gpu> gpus;
     auto&            vk = instance();
@@ -154,6 +181,10 @@ std::vector<Gpu> enumerateVulkan() {
         pci.sType          = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PCI_BUS_INFO_PROPERTIES_EXT;
         const bool hasPci  = hasExtension(device, VK_EXT_PCI_BUS_INFO_EXTENSION_NAME);
         if (hasPci) driver.pNext = &pci;
+        VkPhysicalDeviceIDProperties identity{};
+        identity.sType     = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_ID_PROPERTIES;
+        identity.pNext     = driver.pNext;
+        driver.pNext       = &identity;
         VkPhysicalDeviceProperties2 properties{};
         properties.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2;
         properties.pNext = &maintenance3;
@@ -175,6 +206,11 @@ std::vector<Gpu> enumerateVulkan() {
         gpu.vendorId    = properties.properties.vendorID;
         gpu.deviceId    = properties.properties.deviceID;
         gpu.vendor      = vendorName(gpu.vendorId);
+        gpu.uuid        = hexadecimal(identity.deviceUUID, VK_UUID_SIZE);
+        if (identity.deviceLUIDValid == VK_TRUE) {
+            gpu.luid     = hexadecimal(identity.deviceLUID, VK_LUID_SIZE);
+            gpu.nodeMask = identity.deviceNodeMask;
+        }
         switch (properties.properties.deviceType) {
         case VK_PHYSICAL_DEVICE_TYPE_DISCRETE_GPU: gpu.kind = GpuKind::discrete; break;
         case VK_PHYSICAL_DEVICE_TYPE_INTEGRATED_GPU: gpu.kind = GpuKind::integrated; break;
@@ -233,7 +269,68 @@ bool vulkanMemoryBudget(int vulkanIndex, std::uint64_t& deviceUsed, std::uint64_
     return true;
 }
 
-GpuBench benchGpuTransfer(int vulkanIndex, const Progress& progress) {
+namespace {
+    /// Allocates device memory piece by piece up to `bound`, frees it, and tells how much was obtained.
+    std::uint64_t reservable(VkPhysicalDevice physical, std::uint64_t bound) {
+        VkPhysicalDeviceMemoryProperties memory{};
+        vkGetPhysicalDeviceMemoryProperties(physical, &memory);
+        std::uint32_t type = findMemoryType(memory, UINT32_MAX, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT, VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT);
+        if (type == UINT32_MAX) type = findMemoryType(memory, UINT32_MAX, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT);
+        if (type == UINT32_MAX) return 0;
+        bound = std::min<std::uint64_t>(bound, memory.memoryHeaps[memory.memoryTypes[type].heapIndex].size);
+
+        std::uint32_t familyCount = 0;
+        vkGetPhysicalDeviceQueueFamilyProperties(physical, &familyCount, nullptr);
+        std::vector<VkQueueFamilyProperties> families(familyCount);
+        vkGetPhysicalDeviceQueueFamilyProperties(physical, &familyCount, families.data());
+        std::uint32_t family = 0;
+        while (family < familyCount && !(families[family].queueFlags & VK_QUEUE_COMPUTE_BIT)) ++family;
+        if (family == familyCount) return 0;
+
+        const float             priority = 1.0F;
+        VkDeviceQueueCreateInfo queueInfo{};
+        queueInfo.sType            = VK_STRUCTURE_TYPE_DEVICE_QUEUE_CREATE_INFO;
+        queueInfo.queueFamilyIndex = family;
+        queueInfo.queueCount       = 1;
+        queueInfo.pQueuePriorities = &priority;
+        VkDeviceCreateInfo deviceInfo{};
+        deviceInfo.sType                = VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO;
+        deviceInfo.queueCreateInfoCount = 1;
+        deviceInfo.pQueueCreateInfos    = &queueInfo;
+        std::vector<const char*> extensions;
+        if (hasExtension(physical, "VK_KHR_portability_subset")) extensions.push_back("VK_KHR_portability_subset");
+        deviceInfo.enabledExtensionCount   = static_cast<std::uint32_t>(extensions.size());
+        deviceInfo.ppEnabledExtensionNames = extensions.data();
+        VkDevice device                    = VK_NULL_HANDLE;
+        if (vkCreateDevice(physical, &deviceInfo, nullptr, &device) != VK_SUCCESS) return 0;
+
+        std::vector<VkDeviceMemory> kept;
+        const auto reservation = reserveUpTo(bound, std::uint64_t{256} << 20, std::uint64_t{16} << 20, [&](std::uint64_t bytes) {
+            VkMemoryAllocateInfo allocation{};
+            allocation.sType           = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO;
+            allocation.allocationSize  = bytes;
+            allocation.memoryTypeIndex = type;
+            VkDeviceMemory block       = VK_NULL_HANDLE;
+            if (vkAllocateMemory(device, &allocation, nullptr, &block) != VK_SUCCESS) return false;
+            kept.push_back(block);
+            return true;
+        });
+        for (const VkDeviceMemory block : kept) vkFreeMemory(device, block, nullptr);
+        vkDestroyDevice(device, nullptr);
+        return reservation.bytes;
+    }
+}   // namespace
+
+DeviceBudget deviceBudget(int vulkanIndex, std::uint64_t bound) {
+    std::uint64_t used = 0, budget = 0, shared = 0;
+    // A budget of zero the driver gives is a figure: nothing is left. Only the absence of the extension is unknown.
+    if (vulkanMemoryBudget(vulkanIndex, used, budget, shared)) return {budget > used ? budget - used : 0, true};
+    auto& vk = instance();
+    if (vulkanIndex < 0 || static_cast<std::size_t>(vulkanIndex) >= vk.devices.size()) return {};
+    return {reservable(vk.devices[static_cast<std::size_t>(vulkanIndex)], bound), false};
+}
+
+GpuBench benchGpuTransfer(int vulkanIndex, const Progress& progress, const std::vector<BackgroundLoad>& beside) {
     GpuBench bench;
     bench.vulkanIndex = vulkanIndex;
     auto& vk          = instance();
@@ -262,16 +359,29 @@ GpuBench benchGpuTransfer(int vulkanIndex, const Progress& progress) {
         return bench;
     }
 
-    const float             priority = 1.0F;
-    VkDeviceQueueCreateInfo queueInfo{};
-    queueInfo.sType            = VK_STRUCTURE_TYPE_DEVICE_QUEUE_CREATE_INFO;
-    queueInfo.queueFamilyIndex = family;
-    queueInfo.queueCount       = 1;
-    queueInfo.pQueuePriorities = &priority;
+    // A second queue carries the traffic against the measured one: of a family that only transfers when there is one (the
+    // copy engines of a discrete card), else another queue of the compute family.
+    std::uint32_t reverseFamily = UINT32_MAX, reverseQueue = 0;
+    for (std::uint32_t i = 0; i < familyCount; ++i)
+        if (i != family && (families[i].queueFlags & VK_QUEUE_TRANSFER_BIT) && !(families[i].queueFlags & (VK_QUEUE_COMPUTE_BIT | VK_QUEUE_GRAPHICS_BIT))) {
+            reverseFamily = i;
+            break;
+        }
+    if (reverseFamily == UINT32_MAX && families[family].queueCount > 1) reverseFamily = family, reverseQueue = 1;
+
+    const float             priorities[] = {1.0F, 1.0F};
+    VkDeviceQueueCreateInfo queueInfos[2]{};
+    queueInfos[0].sType            = VK_STRUCTURE_TYPE_DEVICE_QUEUE_CREATE_INFO;
+    queueInfos[0].queueFamilyIndex = family;
+    queueInfos[0].queueCount       = reverseFamily == family ? 2 : 1;
+    queueInfos[0].pQueuePriorities = priorities;
+    queueInfos[1]                  = queueInfos[0];
+    queueInfos[1].queueFamilyIndex = reverseFamily;
+    queueInfos[1].queueCount       = 1;
     VkDeviceCreateInfo deviceInfo{};
     deviceInfo.sType                = VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO;
-    deviceInfo.queueCreateInfoCount = 1;
-    deviceInfo.pQueueCreateInfos    = &queueInfo;
+    deviceInfo.queueCreateInfoCount = reverseFamily != UINT32_MAX && reverseFamily != family ? 2 : 1;
+    deviceInfo.pQueueCreateInfos    = queueInfos;
     std::vector<const char*> extensions;
     if (hasExtension(physical, "VK_KHR_portability_subset")) extensions.push_back("VK_KHR_portability_subset");
     deviceInfo.enabledExtensionCount   = static_cast<std::uint32_t>(extensions.size());
@@ -357,12 +467,13 @@ GpuBench benchGpuTransfer(int vulkanIndex, const Progress& progress) {
     fenceInfo.sType = VK_STRUCTURE_TYPE_FENCE_CREATE_INFO;
     vkCreateFence(device, &fenceInfo, nullptr, &fence);
 
-    const auto copy = [&](VkBuffer source, VkBuffer destination) {
+    // Seconds from the submission of a copy to its end; 0 when it could not be submitted.
+    const auto timed = [&](VkBuffer source, VkBuffer destination, VkDeviceSize bytes) {
         VkCommandBufferBeginInfo begin{};
         begin.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO;
         begin.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
         vkBeginCommandBuffer(command, &begin);
-        VkBufferCopy region{0, 0, size};
+        VkBufferCopy region{0, 0, bytes};
         vkCmdCopyBuffer(command, source, destination, 1, &region);
         vkEndCommandBuffer(command);
         VkSubmitInfo submit{};
@@ -373,7 +484,10 @@ GpuBench benchGpuTransfer(int vulkanIndex, const Progress& progress) {
         const double start = util::seconds();
         if (vkQueueSubmit(queue, 1, &submit, fence) != VK_SUCCESS) return 0.0;
         vkWaitForFences(device, 1, &fence, VK_TRUE, UINT64_MAX);
-        const double elapsed = util::seconds() - start;
+        return util::seconds() - start;
+    };
+    const auto copy = [&](VkBuffer source, VkBuffer destination) {
+        const double elapsed = timed(source, destination, size);
         return elapsed > 0 ? static_cast<double>(size) / elapsed / 1.0e9 : 0.0;
     };
 
@@ -385,6 +499,114 @@ GpuBench benchGpuTransfer(int vulkanIndex, const Progress& progress) {
     for (int round = 0; round < 4; ++round) {
         if (progress) progress(0.5 + 0.1 * round, "pcie: device to host");
         bench.downloadGBps = std::max(bench.downloadGBps, copy(local.buffer, host.buffer));
+    }
+
+    // A pattern that goes to the adapter and comes back as it was: both directions carry the data they were given.
+    bool verified = false;
+    {
+        const std::size_t checked = 64 << 20;
+        auto* const       words   = static_cast<std::uint32_t*>(mapped);
+        const auto        pattern = [](std::size_t i) { return static_cast<std::uint32_t>(i) * 2654435761U + 1U; };
+        for (std::size_t i = 0; i < checked / 4; ++i) words[i] = pattern(i);
+        const bool sent = timed(host.buffer, local.buffer, checked) > 0;
+        std::memset(mapped, 0, checked);
+        if (sent && timed(local.buffer, host.buffer, checked) > 0) {
+            verified = true;
+            for (std::size_t i = 0; verified && i < checked / 4; ++i) verified = words[i] == pattern(i);
+        }
+    }
+
+    // By size, from a few values of an activation to a slab of weights; 3456 KiB is an expert of Mistral 5 Nano.
+    constexpr VkDeviceSize sizes[] = {4 << 10, 16 << 10, 256 << 10, 3456 << 10, 64 << 20};
+    const auto             measureOne = [&](LinkLoad load, bool up) {
+        DirectedLink link;
+        link.from     = up ? "host" : "";
+        link.to       = up ? "" : "host";
+        link.load     = load;
+        link.verified = verified;
+        for (const VkDeviceSize bytes : sizes) {
+            const int           rounds = bytes <= (256 << 10) ? 64 : bytes <= (4 << 20) ? 32 : 12;
+            std::vector<double> times;
+            for (int round = 0; round < rounds; ++round) {
+                const double elapsed = up ? timed(host.buffer, local.buffer, bytes) : timed(local.buffer, host.buffer, bytes);
+                if (elapsed > 0) times.push_back(elapsed * 1.0e6);
+            }
+            if (!times.empty()) link.points.push_back(linkPoint(bytes, std::move(times)));
+        }
+        bench.links.push_back(std::move(link));
+    };
+    const auto measure = [&](LinkLoad load) { measureOne(load, true), measureOne(load, false); };
+
+    if (progress) progress(0.9, "pcie: by size");
+    measure(LinkLoad::idle);
+    for (const auto& background : beside) {
+        if (progress) progress(0.93, std::string("pcie: beside ") + name(background.load));
+        std::atomic<bool> stop{false}, ready{false}, over{false};
+        bool              kept = false;
+        std::thread       worker([&] {
+            kept = background.run(stop, ready);
+            over = true;
+        });
+        while (!ready && !over) std::this_thread::sleep_for(std::chrono::milliseconds(1));
+        if (ready) measure(background.load);
+        stop = true;
+        worker.join();
+        if (ready && !kept) bench.links.resize(bench.links.size() - 2);   // as good as idle: both directions are dropped
+    }
+    if (reverseFamily != UINT32_MAX) {
+        if (progress) progress(0.97, "pcie: against reverse traffic");
+        VkQueue back = VK_NULL_HANDLE;
+        vkGetDeviceQueue(device, reverseFamily, reverseQueue, &back);
+        // Each direction is measured while the other runs on the second queue, in buffers of its own.
+        const VkDeviceSize load = VkDeviceSize{64} << 20;
+        Buffer             backHost, backLocal;
+        VkCommandPool      backPool  = VK_NULL_HANDLE;
+        VkFence            backFence = VK_NULL_HANDLE;
+        poolInfo.queueFamilyIndex    = reverseFamily;
+        fenceInfo.flags              = 0;
+        if (makeBuffer(VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT, backHost) &&
+            makeBuffer(VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT, VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT, backLocal) &&
+            vkCreateCommandPool(device, &poolInfo, nullptr, &backPool) == VK_SUCCESS && vkCreateFence(device, &fenceInfo, nullptr, &backFence) == VK_SUCCESS) {
+            VkCommandBuffer backCommand = VK_NULL_HANDLE;
+            commandInfo.commandPool     = backPool;
+            const bool allocated        = vkAllocateCommandBuffers(device, &commandInfo, &backCommand) == VK_SUCCESS;
+            for (const bool up : {true, false}) {
+                if (!allocated) break;   // the reverse traffic stays unknown
+                VkCommandBufferBeginInfo begin{};
+                begin.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO;
+                vkResetCommandBuffer(backCommand, 0);
+                vkBeginCommandBuffer(backCommand, &begin);
+                VkBufferCopy region{0, 0, load};
+                vkCmdCopyBuffer(backCommand, up ? backLocal.buffer : backHost.buffer, up ? backHost.buffer : backLocal.buffer, 1, &region);
+                vkEndCommandBuffer(backCommand);
+                std::atomic<bool> stop{false}, failed{false};
+                std::thread       worker([&] {
+                    VkSubmitInfo submit{};
+                    submit.sType              = VK_STRUCTURE_TYPE_SUBMIT_INFO;
+                    submit.commandBufferCount = 1;
+                    submit.pCommandBuffers    = &backCommand;
+                    while (!stop) {
+                        vkResetFences(device, 1, &backFence);
+                        if (vkQueueSubmit(back, 1, &submit, backFence) != VK_SUCCESS) {
+                            failed = true;
+                            return;
+                        }
+                        vkWaitForFences(device, 1, &backFence, VK_TRUE, UINT64_MAX);
+                    }
+                });
+                std::this_thread::sleep_for(std::chrono::milliseconds(20));
+                measureOne(LinkLoad::reverse, up);
+                stop = true;
+                worker.join();
+                if (failed) bench.links.pop_back();   // nothing ran against it
+            }
+        }
+        if (backFence != VK_NULL_HANDLE) vkDestroyFence(device, backFence, nullptr);
+        if (backPool != VK_NULL_HANDLE) vkDestroyCommandPool(device, backPool, nullptr);
+        for (Buffer* b : {&backHost, &backLocal}) {
+            if (b->buffer != VK_NULL_HANDLE) vkDestroyBuffer(device, b->buffer, nullptr);
+            if (b->memory != VK_NULL_HANDLE) vkFreeMemory(device, b->memory, nullptr);
+        }
     }
     vkUnmapMemory(device, host.memory);
     destroy();
