@@ -277,7 +277,7 @@ std::vector<BackgroundLoad> backgroundLoads(const Inventory& inventory, const st
                 void* (*volatile copy)(void*, const void*, std::size_t) = std::memcpy;
                 copy(buffer.get() + half, buffer.get(), half);
                 if (++working == threads) ready = true;
-                while (!stop) copy(buffer.get() + half, buffer.get(), half);
+                while (!stop && !failed) copy(buffer.get() + half, buffer.get(), half);   // one without memory ends them all
             });
         for (auto& w : workers) w.join();
         return !failed;
