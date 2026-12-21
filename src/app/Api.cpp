@@ -352,6 +352,13 @@ namespace {
         return out;
     }
 
+    /// The memory domain of an accelerator of the catalogue.
+    std::string domainOf(const Services& s, const std::string& accelerator) {
+        const auto        catalogue = hw::catalogue(s.inventory);
+        const auto* const found     = hw::byId(catalogue, accelerator);
+        return found != nullptr ? found->domain : accelerator;
+    }
+
     Json runBenchmarks(Services& s) {
         const auto progress = [&](double base, double span) {
             return [&s, base, span](double fraction, const std::string& stage) {
@@ -361,12 +368,6 @@ namespace {
             };
         };
         const auto memory = hw::toJson(hw::benchMemory(s.inventory, progress(0.0, 0.25)));
-        Json       gpu;
-        const auto machine = s.machine();
-        if (machine.vulkanIndex >= 0) {
-            gpu = hw::toJson(hw::benchGpuTransfer(machine.vulkanIndex, progress(0.25, 0.25)));
-            gpu.set("accelerator", machine.accelerator).set("name", machine.gpuName);   // what the figures are those of
-        }
         // The storage that matters is the one holding the models: read a weight file when there is one.
         std::string target = s.hub->modelsDirectory();
         for (const auto& local : s.hub->localModels())
@@ -381,6 +382,30 @@ namespace {
                     break;
                 }
             }
+        // Every card is measured, the chosen one first: a route between two cards is made of the links of both. The
+        // throughputs are those of the chosen one.
+        Json                         gpu;
+        std::vector<hw::DirectedLink> links;
+        const auto                   machines = s.machines();
+        const auto                   loads    = hw::backgroundLoads(s.inventory, target);
+        const auto                   cards    = static_cast<double>(std::ranges::count_if(machines, [](const plan::Machine& m) { return m.vulkanIndex >= 0; }));
+        double                       done     = 0;
+        for (const auto& machine : machines) {
+            if (machine.vulkanIndex < 0) continue;
+            auto       transfers = hw::benchGpuTransfer(machine.vulkanIndex, progress(0.25 + 0.25 * done++ / cards, 0.25 / cards), loads);
+            const auto domain    = domainOf(s, machine.accelerator);
+            // An adapter on the memory of the processor has no link: its copies stay there.
+            if (domain != "host")
+                for (auto& link : transfers.links) {   // the probe knows the adapter by its queue, the catalogue by its domain
+                    if (link.from.empty()) link.from = domain;
+                    if (link.to.empty()) link.to = domain;
+                    links.push_back(std::move(link));
+                }
+            if (gpu.isObject()) continue;
+            gpu = hw::toJson(transfers);
+            gpu.set("accelerator", machine.accelerator).set("name", machine.gpuName);   // what the figures are those of
+        }
+        if (gpu.isObject()) gpu.set("links", hw::toJson(links));
         const auto disk    = hw::toJson(hw::benchDisk(target, std::uint64_t{4} << 30, progress(0.5, 0.4)));
         const auto experts = hw::toJson(hw::benchExperts(progress(0.9, 0.1)));
         {

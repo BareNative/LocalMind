@@ -16,6 +16,7 @@ src/core/            le cœur, en modules C++23 (aucun en-tête propre ; les en-
   Hardware.cppm        lm.hw         inventaire, télémétrie, sondes de débit
     HardwareProbe.cpp                  procfs/sysfs (Linux), API système (Windows, macOS)
     Devices.cpp                        catalogue des accélérateurs et des domaines mémoire (ADR 0044)
+    Links.cpp                          liens orientés entre domaines mémoire (ADR 0047)
     HardwareBench.cpp                  débits mémoire et SSD
     Gpu.cpp                            Vulkan : adaptateurs, budget mémoire, débit hôte <-> GPU
   DirectIo.cppm        lm.io         lectures qui contournent le cache de pages, mémoire alignée

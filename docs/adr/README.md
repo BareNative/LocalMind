@@ -64,3 +64,4 @@ qui suit les choix existants n'en demande pas.
 | [0044](0044-identite-des-accelerateurs.md) | Identifier les accélérateurs sans réunir ce qui est incertain | proposée |
 | [0045](0045-budget-inconnu-et-reservation.md) | Garder un budget inconnu comme tel, et le vérifier par une réservation bornée | proposée |
 | [0046](0046-candidats-du-planificateur.md) | Évaluer chaque accélérateur avant d'en choisir un | proposée |
+| [0047](0047-liens-orientes.md) | Mesurer des liens orientés, par taille et sous charge | proposée |

@@ -493,6 +493,19 @@ namespace {
         return std::nullopt;
     }
 
+    /// The address of the topmost PCI device above an adapter: the root port it hangs from.
+    std::string rootPortOf(DEVINST node) {
+        std::optional<DEVINST> top;
+        for (DEVINST parent = 0; CM_Get_Parent(&parent, node, 0) == CR_SUCCESS && isPci(parent); node = parent) top = parent;
+        if (!top) return {};
+        const auto bus     = deviceNumberProperty(*top, DEVPKEY_Device_BusNumber);
+        const auto address = deviceNumberProperty(*top, DEVPKEY_Device_Address);
+        if (!bus || !address) return {};
+        char text[32];
+        std::snprintf(text, sizeof text, "%04x:%02x:%02x.%x", *bus >> 8, *bus & 0xFF, *address >> 16, *address & 0xFFFF);
+        return text;
+    }
+
     /// The disk of the tree that is PhysicalDrive<number>.
     std::optional<DEVINST> diskDevice(DWORD number) {
         GUID  disks  = GUID_DEVINTERFACE_DISK;
@@ -759,7 +772,23 @@ Inventory probe() {
             Link link = windowsLink(*node);
             if (gpu.vendorId == 0x10de) limitToNvidiaSlot(link, gpu.pciAddress);
             setLink(gpu, link);
+            gpu.rootPort = rootPortOf(*node);
+            if (const auto numa = deviceNumberProperty(*node, DEVPKEY_Device_Numa_Node)) gpu.numaNode = static_cast<int>(*numa);
         }
+#elif defined(__linux__)
+    for (auto& gpu : inventory.gpus) {
+        if (gpu.pciAddress.empty()) continue;
+        std::error_code ec;
+        const fs::path  device = fs::canonical(fs::path("/sys/bus/pci/devices") / gpu.pciAddress, ec);
+        if (ec) continue;
+        if (const auto numa = util::readNumber(device / "numa_node")) gpu.numaNode = static_cast<int>(*numa);
+        // .../pci0000:00/<root port>/.../<device>: the component under the host bridge, unless it is the device itself.
+        for (auto step = device.begin(); step != device.end(); ++step)
+            if (step->string().starts_with("pci") && std::next(step) != device.end() && *std::next(step) != device.filename()) {
+                gpu.rootPort = std::next(step)->string();
+                break;
+            }
+    }
 #endif
     for (auto& gpu : inventory.gpus) {
         // An integrated adapter computes out of the system memory: what it can use is the shared pool.
@@ -1090,6 +1119,7 @@ Json toJson(const Inventory& inventory) {
         gpu.set("vramTotalBytes", g.vramTotalBytes).set("sharedTotalBytes", g.sharedTotalBytes);
         gpu.set("linkSpeedGTs", g.linkSpeedGTs).set("linkWidth", g.linkWidth).set("linkMaxSpeedGTs", g.linkMaxSpeedGTs).set("linkMaxWidth", g.linkMaxWidth);
         gpu.set("linkTheoreticalGBps", g.linkTheoreticalGBps).set("pciAddress", g.pciAddress).set("vulkanIndex", g.vulkanIndex);
+        gpu.set("rootPort", g.rootPort).set("numaNode", g.numaNode);
         gpu.set("fp16", g.fp16).set("int8", g.int8).set("maxAllocationBytes", g.maxAllocationBytes);
         gpus.push(std::move(gpu));
     }
@@ -1153,7 +1183,7 @@ Json toJson(const ExpertBench& bench) {
 }
 
 Json toJson(const GpuBench& bench) {
-    return Json::object().set("vulkanIndex", bench.vulkanIndex).set("uploadGBps", bench.uploadGBps).set("downloadGBps", bench.downloadGBps).set("error", bench.error);
+    return Json::object().set("vulkanIndex", bench.vulkanIndex).set("uploadGBps", bench.uploadGBps).set("downloadGBps", bench.downloadGBps).set("links", toJson(bench.links)).set("error", bench.error);
 }
 
 }   // namespace lm::hw

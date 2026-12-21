@@ -8,6 +8,7 @@
 // LLM: Scenarios are capture-less lambdas; no scenario here needs a GPU
 
 #include <algorithm>
+#include <atomic>
 #include <cstdint>
 #include <string>
 #include <utility>
@@ -355,6 +356,91 @@ const Scenario failedReservation{"A smaller card takes over when the large one h
             const auto inventory = machineWith({adapter("tiny", 0, "0000:03:00.0", 2 * GiB)});
             const auto choice    = lm::plan::choose(nano(), candidatesOf(inventory));
             expect(choice.selected == 0 && choice.plans[0].fits, "the single card, as before");
+        });
+    });
+}};
+
+lm::hw::DirectedLink link(const char* from, const char* to, lm::hw::LinkLoad load, double microsecondsPerMiB) {
+    lm::hw::DirectedLink l;
+    l.from = from, l.to = to, l.load = load, l.verified = true;
+    for (const std::uint64_t bytes : {std::uint64_t{1} << 20, std::uint64_t{64} << 20}) {
+        const double us = 10 + microsecondsPerMiB * static_cast<double>(bytes >> 20);
+        l.points.push_back({bytes, us, 2 * us});
+    }
+    return l;
+}
+
+const Scenario percentiles{"The percentiles of a transfer are times that were measured", [] {
+    given("twenty times with one slow among them", [&] {
+        then("the median is one of the common ones and the 95th centile is not the worst", [&] {
+            std::vector<double> times(19, 5.0);
+            times.push_back(500.0);
+            const auto point = lm::hw::linkPoint(4096, std::move(times));
+            expect(point.p50Us == 5.0 && point.p95Us == 5.0, "nineteen in twenty");
+            expect(lm::hw::linkPoint(4096, {1, 2, 3, 4}).p50Us == 2.0, "nearest rank");
+        });
+    });
+}};
+
+const Scenario directedLinks{"A link has a direction and a load, and what was not measured is unknown", [] {
+    given("a card faster one way than the other", [&] {
+        using lm::hw::LinkLoad;
+        const std::vector<lm::hw::DirectedLink> links{link("host", "a", LinkLoad::idle, 100), link("a", "host", LinkLoad::idle, 400),
+                                                      link("host", "a", LinkLoad::storage, 150)};
+        const std::uint64_t MiB = 1 << 20;
+        then("each way has its own figures, between and beyond the sizes measured", [&] {
+            expect(lm::hw::route(links, "host", "a", MiB).p50Us == 110 && lm::hw::route(links, "a", "host", MiB).p50Us == 410, "asymmetric");
+            expect(lm::hw::route(links, "host", "a", 100).p50Us == 110, "a small transfer costs the submission");
+            const auto middle = lm::hw::route(links, "host", "a", 32 * MiB).p50Us;
+            expect(middle > 3200 && middle < 3220, "between two sizes");
+            expect(lm::hw::route(links, "host", "a", 128 * MiB).p50Us == 2 * lm::hw::route(links, "host", "a", 64 * MiB).p50Us, "at the rate of the largest");
+            expect(lm::hw::route(links, "host", "a", MiB).p95Us == 220, "and its tail");
+        });
+        then("a load that was not measured is not answered with the idle figures", [&] {
+            expect(lm::hw::route(links, "host", "a", MiB, LinkLoad::storage).p50Us == 160, "measured");
+            expect(!lm::hw::route(links, "a", "host", MiB, LinkLoad::storage).known, "not the other way");
+            expect(!lm::hw::route(links, "host", "a", MiB, LinkLoad::compute).known, "not the idle one");
+        });
+    });
+    given("two cards measured with the host only", [&] {
+        using lm::hw::LinkLoad;
+        std::vector<lm::hw::DirectedLink> links{link("a", "host", LinkLoad::idle, 100), link("host", "b", LinkLoad::idle, 200)};
+        const std::uint64_t MiB = 1 << 20;
+        then("one reaches the other through the host, not the reverse", [&] {
+            const auto there = lm::hw::route(links, "a", "b", MiB);
+            expect(there.known && there.via == "host" && there.verified && there.p50Us == 320, "a copy in, a copy out");
+            expect(!lm::hw::route(links, "b", "a", MiB).known, "the legs back were not measured");
+        });
+        then("an unverified leg leaves the relay unverified", [&] {
+            links[1].verified = false;
+            expect(!lm::hw::route(links, "a", "b", MiB).verified, "one leg is enough");
+        });
+    });
+}};
+
+const Scenario sharedPort{"Two cards under one root port share it", [] {
+    given("adapters with and without a known root port", [&] {
+        then("only a known and equal port is a shared one", [&] {
+            auto a = adapter("a", 0, "0000:03:00.0", GiB), b = adapter("b", 1, "0000:04:00.0", GiB);
+            expect(!lm::hw::shareRootPort(a, b), "unknown is not shared");
+            a.rootPort = b.rootPort = "0000:00:01.0";
+            expect(lm::hw::shareRootPort(a, b) && !lm::hw::shareRootPort(a, a), "two devices of one port");
+            b.rootPort = "0000:00:03.0";
+            expect(!lm::hw::shareRootPort(a, b), "two ports");
+        });
+    });
+}};
+
+const Scenario loads{"A load says whether it ran for as long as it was asked", [] {
+    given("a machine and no model file to read", [&] {
+        then("there is the load of the processor alone, and it ends when told to", [&] {
+            lm::hw::Inventory inventory;
+            inventory.cpu.physicalCores = 2;
+            const auto found = lm::hw::backgroundLoads(inventory, "");
+            expect(found.size() == 1 && found[0].load == lm::hw::LinkLoad::compute, "no file, no storage load");
+            const std::atomic<bool> stop{true};
+            std::atomic<bool>       ready{false};
+            expect(found[0].run(stop, ready) && ready, "all of it was at work before it did what was asked");
         });
     });
 }};

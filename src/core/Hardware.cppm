@@ -11,6 +11,7 @@
 // from what the hardware advertises: a PCIe 4.0 x16 slot wired x4, a QLC drive or single-channel memory change the
 // plan more than the name of the GPU does.
 module;
+#include <atomic>
 #include <cstdint>
 #include <functional>
 #include <span>
@@ -60,6 +61,8 @@ struct Gpu {
     unsigned      linkWidth = 0, linkMaxWidth = 0;
     double        linkTheoreticalGBps = 0;   // after 128b/130b (or 8b/10b) encoding
     std::string   pciAddress;
+    std::string   rootPort;                // PCI address of the root port it hangs from; empty when unknown
+    int           numaNode = -1;           // of the memory and processors nearest to it; -1 when unknown
     std::string   sysfsPath;               // Linux: /sys/class/drm/cardN/device
     int           vulkanIndex = -1;        // index among the Vulkan physical devices, -1 when Vulkan does not see it
     std::string   uuid, luid;              // as Vulkan gives them (Identity)
@@ -225,11 +228,58 @@ struct ExpertBench {
     unsigned threads = 0;
 };
 
+// --- Links between memory domains, implemented in Links.cpp -------------------------------------------------------
+
+/// What runs beside a measured transfer: nothing, the threads of the processor moving memory as computing experts does,
+/// reads from the model storage, or transfers the other way.
+enum class LinkLoad { idle, compute, storage, reverse };
+const char* name(LinkLoad load);
+
+struct LinkPoint {
+    std::uint64_t bytes = 0;
+    double        p50Us = 0, p95Us = 0;   // microseconds from the submission to the end of the transfer
+};
+/// The percentiles of the times measured for one size.
+LinkPoint linkPoint(std::uint64_t bytes, std::vector<double> microseconds);
+
+/// One direction between two memory domains of the catalogue ("host", or the one of an accelerator).
+struct DirectedLink {
+    std::string            from, to;
+    LinkLoad               load = LinkLoad::idle;
+    std::vector<LinkPoint> points;             // by increasing size
+    bool                   verified = false;   // a data pattern sent this way was read back as it was
+};
+
+struct Route {
+    bool        known    = false;
+    bool        verified = false;
+    std::string via;                 // "host" when the data is staged there, empty for a direct link
+    double      p50Us = 0, p95Us = 0;   // of a relayed route, the sums of the two legs
+};
+/// How `bytes` go from a domain to another under a load: the measured link, else through the host when both legs are
+/// measured, else unknown.
+Route route(const std::vector<DirectedLink>& links, std::string_view from, std::string_view to, std::uint64_t bytes, LinkLoad load = LinkLoad::idle);
+
+/// Whether two adapters hang from the same root port, and so share what goes to the host; false when either is unknown.
+bool shareRootPort(const Gpu& a, const Gpu& b);
+
+/// The form results are saved in, shared with the measurements of expert delivery (#174).
+Json toJson(const std::vector<DirectedLink>& links);
+
 struct GpuBench {
-    int         vulkanIndex = -1;
-    double      uploadGBps = 0;     // host -> device: what a missed expert costs on the PCIe link
-    double      downloadGBps = 0;
-    std::string error;
+    int                       vulkanIndex = -1;
+    double                    uploadGBps = 0;     // host -> device: what a missed expert costs on the PCIe link
+    double                    downloadGBps = 0;
+    std::vector<DirectedLink> links;              // from and to are "host" and "" (the adapter): the caller names its domain
+    std::string               error;
+};
+
+/// A load to measure the links beside: `run` works until `stop` is set, sets `ready` once all of it is at work, and says
+/// whether it then did so all that time. Nothing is measured before it is ready, and what was measured beside a load that
+/// gave up is not kept.
+struct BackgroundLoad {
+    LinkLoad                                           load = LinkLoad::compute;
+    std::function<bool(const std::atomic<bool>& stop, std::atomic<bool>& ready)> run;
 };
 
 using Progress = std::function<void(double fraction, const std::string& stage)>;
@@ -238,7 +288,11 @@ MemoryBench benchMemory(const Inventory& inventory, const Progress& progress = {
 ExpertBench benchExperts(const Progress& progress = {});
 /// Reads `bytes` of the file at `path` (a model shard, typically); creates a scratch file there when it is a directory.
 DiskBench   benchDisk(const std::string& path, std::uint64_t bytes = std::uint64_t{2} << 30, const Progress& progress = {});
-GpuBench    benchGpuTransfer(int vulkanIndex, const Progress& progress = {});
+/// The transfers both ways, by size, idle, against reverse traffic where the adapter has a second queue, and beside each
+/// load given.
+GpuBench    benchGpuTransfer(int vulkanIndex, const Progress& progress = {}, const std::vector<BackgroundLoad>& beside = {});
+/// The loads of this machine: the processor's threads at work, and reads of `file` when there is one.
+std::vector<BackgroundLoad> backgroundLoads(const Inventory& inventory, const std::string& file);
 
 // --- GPU enumeration (Vulkan), implemented in Gpu.cpp ---------------------------------------------------------------
 
