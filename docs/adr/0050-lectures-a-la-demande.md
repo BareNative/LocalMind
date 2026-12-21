@@ -29,6 +29,9 @@ Une course de Mistral 5 Nano (160 jetons, arène de 8 Gio, cache de la carte de 
 - **Anticipation de la couche suivante** (experts absents de l'arène et de la carte), décidée quand la couche courante est
   passée, qu'elle ait demandé quelque chose à l'arène ou non :
 
+L'anticipation est supposée partir en même temps que les lectures de la couche courante, sans les ralentir : c'est
+l'hypothèse la plus favorable, et « à temps » est un majorant.
+
 | Prédiction | Profondeur | Lectures anticipées à bon escient | dont à temps (part de toutes les lectures) | Octets utiles | Octets inutiles |
 |---|---:|---:|---:|---:|---:|
 | Usage | 1 | 14 | 6 (0,6 %) | 0,05 Go | 10,3 Go |
