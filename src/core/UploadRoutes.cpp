@@ -176,6 +176,12 @@ namespace {
             begin.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO;
             begin.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
             if (vkBeginCommandBuffer(command, &begin) != VK_SUCCESS) return false;
+            // What an earlier submission copied is read by this one: its fence ordered them, not their memory accesses.
+            VkMemoryBarrier earlier{};
+            earlier.sType         = VK_STRUCTURE_TYPE_MEMORY_BARRIER;
+            earlier.srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
+            earlier.dstAccessMask = VK_ACCESS_TRANSFER_READ_BIT | VK_ACCESS_TRANSFER_WRITE_BIT;
+            vkCmdPipelineBarrier(command, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT, 0, 1, &earlier, 0, nullptr, 0, nullptr);
             const VkBufferCopy region{at, into, bytes};
             vkCmdCopyBuffer(command, from, to, 1, &region);
             VkMemoryBarrier toHost{};
