@@ -120,6 +120,9 @@ const Scenario viewChecks{"A view is refused when its address, pitch or last tra
             expect(layout::check(matrix, 0, 4096, 4, 4) == Fault::misaligned, "unaligned scales");
             matrix.scales.offset = 8;
             expect(layout::check(matrix, 0, 4096, 1, 1) == Fault::overlap, "scales over the codes");
+            matrix = *layout::layoutOf(layout::Format::mxfp4, 4, 64, 64);
+            matrix.scales.offset = 3 * 64 + 32;   // right after the last useful byte, inside the padding of the last row
+            expect(layout::check(matrix, 0, 4096, 1, 1) == Fault::overlap, "scales in the padding the data owns");
             matrix = *layout::layoutOf(layout::Format::mxfp4, 4, 64);
             matrix.columns = 80;
             expect(layout::check(matrix, 0, 4096, 1, 1) == Fault::partialBlock, "a width that is no whole block");

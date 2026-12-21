@@ -149,6 +149,14 @@ inline constexpr std::optional<std::uint64_t> accessEnd(const Plane& plane, std:
     return add(*start, *row);
 }
 
+/// One past the last byte a plane owns: its rows and the padding after each of them, the last one included.
+inline constexpr std::optional<std::uint64_t> ownedEnd(const Plane& plane) {
+    if (!plane.present()) return plane.offset;
+    const auto last = multiply(plane.rows - 1, plane.stride);
+    const auto start = last ? add(plane.offset, *last) : std::nullopt;
+    return start ? add(*start, plane.stride > plane.rowBytes ? plane.stride : plane.rowBytes) : std::nullopt;
+}
+
 /// The layout of a matrix whose rows start every multiple of `rowAlignment` bytes, from the start of its allocation: the data
 /// plane, then the scales. With `rowAlignment` 1 it is the compact layout of the checkpoint.
 inline constexpr std::optional<Matrix> layoutOf(Format format, std::uint64_t rows, std::uint64_t columns, std::uint64_t rowAlignment = 1) {
@@ -175,13 +183,9 @@ inline constexpr std::optional<Matrix> layoutOf(Format format, std::uint64_t row
 /// Bytes an allocation must hold for the layout, from where its offsets count: the end of its last plane, the padding of the
 /// last row included. Nothing when it does not fit.
 inline constexpr std::optional<std::uint64_t> sizeOf(const Matrix& m) {
-    const auto end = [](const Plane& plane) -> std::optional<std::uint64_t> {
-        const auto rows = multiply(plane.rows, plane.stride);
-        return rows ? add(plane.offset, *rows) : std::nullopt;
-    };
-    const auto data = end(m.data);
+    const auto data = ownedEnd(m.data);
     if (!data || !m.scales.present()) return data;
-    const auto scales = end(m.scales);
+    const auto scales = ownedEnd(m.scales);
     if (!scales) return std::nullopt;
     return *scales > *data ? *scales : *data;
 }
@@ -200,7 +204,7 @@ inline constexpr Fault check(const Plane& plane, std::uint64_t base, std::uint64
     return *end <= capacity ? Fault::none : Fault::outOfBounds;
 }
 
-/// The same for a whole matrix: both planes, which must not share useful bytes. A read transaction may run past a row into
+/// The same for a whole matrix: both planes, neither of which may own bytes of the other (ownedEnd). A read transaction may run past a row into
 /// the other plane: it is allocated, initialised memory that the kernel masks, and the checkpoint packs them that closely.
 inline constexpr Fault check(const Matrix& m, std::uint64_t base, std::uint64_t capacity, std::uint64_t alignment, std::uint64_t width) {
     const Block block = blockOf(m.format);
@@ -215,8 +219,9 @@ inline constexpr Fault check(const Matrix& m, std::uint64_t base, std::uint64_t 
     if (!scaleRow) return Fault::overflow;
     if (m.scales.rows != m.rows || m.scales.rowBytes != *scaleRow) return Fault::shape;
     if (const Fault fault = check(m.scales, base, capacity, alignment, width); fault != Fault::none) return fault;
-    const auto dataEnd = accessEnd(m.data, 1), scalesEnd = accessEnd(m.scales, 1);
-    const bool apart   = *dataEnd <= m.scales.offset || *scalesEnd <= m.data.offset;
+    const auto dataEnd = ownedEnd(m.data), scalesEnd = ownedEnd(m.scales);
+    if (!dataEnd || !scalesEnd) return Fault::overflow;
+    const bool apart = *dataEnd <= m.scales.offset || *scalesEnd <= m.data.offset;
     return apart ? Fault::none : Fault::overlap;
 }
 
@@ -232,7 +237,7 @@ inline bool repack(std::span<const std::uint8_t> source, const Plane& from, std:
     for (std::uint64_t r = 0; r < from.rows; ++r) {
         std::uint8_t* out = destination.data() + to.offset + r * to.stride;
         std::memcpy(out, source.data() + from.offset + r * from.stride, static_cast<std::size_t>(from.rowBytes));
-        // The last row ends where the destination says it does: its padding is cleared only as far as the buffer goes.
+        // Only the padding the plane owns, and of the last row only as far as the buffer goes.
         const std::uint64_t end     = to.offset + r * to.stride + to.rowBytes;
         const std::uint64_t padding = to.stride > to.rowBytes ? to.stride - to.rowBytes : 0;
         const std::uint64_t room    = destination.size() - end;
