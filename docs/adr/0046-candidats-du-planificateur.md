@@ -1,4 +1,4 @@
-# 0042. Évaluer chaque accélérateur avant d'en choisir un
+# 0046. Évaluer chaque accélérateur avant d'en choisir un
 
 - **Statut** : proposée
 - **Date** : 2026-12-21
@@ -11,7 +11,7 @@ disparaissaient sans un mot. La façade la retrouvait par son nom, et la mesure 
 
 ## Décision
 
-- Le planificateur décrit un candidat par accélérateur utilisable du catalogue (ADR 0040), du plus au moins de mémoire,
+- Le planificateur décrit un candidat par accélérateur utilisable du catalogue (ADR 0044), du plus au moins de mémoire,
   puis le processeur seul, et place le modèle sur chacun.
 - Le choix reste celui d'avant tant que le modèle tient et que la carte garde une part de ce que chaque token lit. Sinon
   le suivant qui le fait, puis le premier candidat où le modèle tient.

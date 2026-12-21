@@ -63,4 +63,4 @@ qui suit les choix existants n'en demande pas.
 | [0040](0040-enregistrer-les-routes-et-rejouer-les-decisions.md) | Enregistrer les routes, et rejouer les décisions de cache avec le code du moteur | proposée |
 | [0044](0044-identite-des-accelerateurs.md) | Identifier les accélérateurs sans réunir ce qui est incertain | proposée |
 | [0045](0045-budget-inconnu-et-reservation.md) | Garder un budget inconnu comme tel, et le vérifier par une réservation bornée | proposée |
-| [0042](0042-candidats-du-planificateur.md) | Évaluer chaque accélérateur avant d'en choisir un | proposée |
+| [0046](0046-candidats-du-planificateur.md) | Évaluer chaque accélérateur avant d'en choisir un | proposée |
