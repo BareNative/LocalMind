@@ -5,7 +5,7 @@
 // LocalMind — core
 // Role: Reads that bypass the page cache (O_DIRECT, F_NOCACHE, FILE_FLAG_NO_BUFFERING), the aligned memory they need, and mapped files.
 // Thread: one DirectFile per reading thread (a synchronous Windows handle serialises its reads) | Alloc: heap
-// LLM: Offset, length and destination of a read are multiples of directAlignment; past an unaligned end nothing more is asked
+// LLM: Offset, length and destination of a read are multiples of directAlignment; past an unaligned end nothing more is asked (readAll)
 
 module;
 #include <cstddef>
@@ -55,6 +55,21 @@ inline AlignedBuffer allocateAligned(std::size_t bytes, std::size_t alignment = 
     return AlignedBuffer(static_cast<std::uint8_t*>(p));
 }
 
+/// Gathers `size` bytes with as many reads as it takes, for a system read may give only a part of them. `some(done, left)`
+/// makes one read `done` bytes further and gives what it got, 0 at the end of the file, -1 on failure. A direct read goes on
+/// from aligned counts only: an unaligned one is the end of the file.
+template <class Some>
+std::int64_t readAll(std::size_t size, bool direct, Some some) {
+    std::size_t total = 0;
+    while (total < size) {
+        const std::int64_t n = some(total, size - total);
+        if (n < 0) return -1;
+        total += static_cast<std::size_t>(n);
+        if (n == 0 || (direct && total % directAlignment != 0)) break;
+    }
+    return static_cast<std::int64_t>(total);
+}
+
 /// File opened for reads that bypass the page cache when the platform and the file system allow it; `direct` says whether
 /// they do.
 class DirectFile {
@@ -99,25 +114,20 @@ public:
     /// Reads `size` bytes at `offset` (both multiples of directAlignment) into an aligned destination; the number of bytes
     /// read, short at the end of the file, or -1.
     std::int64_t read(std::uint8_t* destination, std::size_t size, std::uint64_t offset) const {
+        return readAll(size, direct, [&](std::size_t done, std::size_t left) -> std::int64_t {
 #if defined(_WIN32)
-        if (!layout::narrow<DWORD>(size)) return -1;
-        OVERLAPPED overlapped{};
-        overlapped.Offset     = static_cast<DWORD>(offset);
-        overlapped.OffsetHigh = static_cast<DWORD>(offset >> 32);
-        DWORD done            = 0;
-        if (!ReadFile(handle, destination, static_cast<DWORD>(size), &done, &overlapped)) return GetLastError() == ERROR_HANDLE_EOF ? 0 : -1;
-        return done;
+            if (!layout::narrow<DWORD>(left)) return -1;
+            const std::uint64_t at = offset + done;
+            OVERLAPPED          overlapped{};
+            overlapped.Offset     = static_cast<DWORD>(at);
+            overlapped.OffsetHigh = static_cast<DWORD>(at >> 32);
+            DWORD got             = 0;
+            if (!ReadFile(handle, destination + done, static_cast<DWORD>(left), &got, &overlapped)) return GetLastError() == ERROR_HANDLE_EOF ? 0 : -1;
+            return got;
 #else
-        std::size_t total = 0;
-        while (total < size) {
-            const auto n = ::pread(fd, destination + total, size - total, static_cast<off_t>(offset + total));
-            if (n < 0) return -1;
-            total += static_cast<std::size_t>(n);
-            // An unaligned count is the end of the file: a direct read may not resume there.
-            if (n == 0 || (direct && total % directAlignment != 0)) break;
-        }
-        return static_cast<std::int64_t>(total);
+            return ::pread(fd, destination + done, left, static_cast<off_t>(offset + done));
 #endif
+        });
     }
 
     bool direct = false;
