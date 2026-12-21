@@ -111,7 +111,8 @@ public:
     bool isBroken() const { return broken; }
     /// Waits for what of the session still runs: before the owners are rebuilt, or it would write over them.
     void drain();
-    /// The owners have been rebuilt from `position` tokens. Refused while work of before runs: drain() first.
+    /// The owners have been rebuilt from `position` tokens. Refused while work of before may run: drain() first, and after
+    /// the loss of a device, reopen its scheduler.
     bool reset(std::uint64_t position);
 
 private:
@@ -122,6 +123,7 @@ private:
 
     std::vector<Owner*>             owners;
     std::vector<Work>               running;
+    std::vector<Work>               isolated;   // failed, but not known to have stopped: no reset() before
     std::uint64_t                   published = 0, numbers = 0, target = 0;
     std::uint32_t                   proposed = 0;
     Phase                           phase    = Phase::idle;
@@ -135,10 +137,14 @@ private:
 namespace lm::session {
 
 namespace {
+    /// Failed by the loss of the device after it was launched: it may run until the scheduler is reopened on a new context.
+    bool stranded(const Work& work, const execution::Error& error) {
+        return error.fault == execution::Fault::deviceLost && error.started && work.ticket.epoch == work.on->epoch();
+    }
     /// Over, whatever its outcome: nothing of it runs or will.
     bool over(const Work& work) {
         const auto state = work.on->poll(work.ticket);
-        return !state || *state == execution::Status::complete;
+        return state ? *state == execution::Status::complete : !stranded(work, state.error());
     }
 }   // namespace
 
@@ -239,7 +245,10 @@ execution::Result<execution::Status> State::poll(std::vector<Work>& work, std::o
             ++i;
             continue;
         }
-        if (!state && !first) first = state.error();
+        if (!state) {
+            if (!first) first = state.error();
+            if (stranded(work[i], state.error())) isolated.push_back(work[i]);
+        }
         work.erase(work.begin() + static_cast<std::ptrdiff_t>(i));
     }
     if (first && !failed) failed = std::move(first);
@@ -307,7 +316,11 @@ execution::Result<void> State::wait() {
         const auto state = settle();
         if (!state) return std::unexpected(state.error());
         if (*state == execution::Status::complete) return {};
-        if (!running.empty()) (void)running.front().on->wait(running.front().ticket);   // settle() reads the outcome
+        if (running.empty()) continue;
+        const Work work = running.front();
+        // settle() reads the outcome; an error that leaves the work pending would only repeat.
+        if (const auto ended = work.on->wait(work.ticket); !ended)
+            if (const auto now = work.on->poll(work.ticket); now && *now == execution::Status::pending) return std::unexpected(ended.error());
     }
 }
 
@@ -316,8 +329,9 @@ void State::drain() {
 }
 
 bool State::reset(std::uint64_t to) {
-    if (!std::all_of(running.begin(), running.end(), over)) return false;
+    if (!std::all_of(running.begin(), running.end(), over) || !std::all_of(isolated.begin(), isolated.end(), over)) return false;
     running.clear();
+    isolated.clear();
     failure.reset();
     unrestored.reset();
     published = to;

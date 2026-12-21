@@ -187,6 +187,33 @@ const Scenario drained{"A broken state is told only once every restoration start
             expect(p.state.reset(0) && p.state.open().has_value(), "then reset");
         });
     });
+    given("work launched on a device that is then lost", [] {
+        then("its slot is kept and the session cannot be reset until that scheduler is reopened", [] {
+            Pair           p;
+            session::Slots cache(1);
+            const auto     request = *p.state.open();
+            const auto     a       = on(p.a);
+            const auto     held    = *cache.claim(0);
+            expect(cache.filling(held, a).has_value() && p.state.propose(request, 1, {a}).has_value(), "in flight");
+            p.a.scheduler.lost("unplugged");
+            (void)p.state.settle();
+            expect(cache.busy(0) && cache.claim(0) == std::unexpected(session::SlotFault::inFlight), "kept");
+            p.state.drain();
+            expect(!p.state.reset(0), "it may still run");
+            p.a.scheduler.reopen();
+            expect(!cache.busy(0) && p.state.reset(0), "its context is gone");
+        });
+    });
+    given("a driver that does not report what it is waited for", [] {
+        then("waiting on the session fails instead of looping", [] {
+            Pair p;
+            const auto request = *p.state.open();
+            expect(p.state.propose(request, 1, {on(p.a)}).has_value() && p.state.accept(request, 1).has_value(), "accepted");
+            p.a.driver.deaf = true;
+            expect(!p.state.wait() && p.state.position() == 0, "the failure is returned");
+            p.a.driver.deaf = false;
+        });
+    });
     given("a proposal not decided yet", [] {
         then("it is pending while its work runs, and waiting ends it", [] {
             Pair p;
