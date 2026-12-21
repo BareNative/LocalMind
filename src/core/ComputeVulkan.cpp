@@ -859,7 +859,7 @@ namespace {
             run.ticket = ticket;
             run.marked = marked;
             for (const auto& step : program.steps())
-                if (step.kind == Program::Kind::download) run.to.emplace_back(step.to, step.count);
+                if (step.kind == Program::Kind::download && step.count != 0) run.to.emplace_back(step.to, step.count);
             run.received = received;
             current      = std::move(run);
         }

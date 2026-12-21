@@ -605,6 +605,15 @@ void tickets(lm::compute::Device& device) {
     expect(gotCancelled == std::vector<float>(4, -1), "a cancelled ticket writes nothing");
     expect(cancelled || device.complete(c), "waiting for it fails unless it was over before it was cancelled");
 
+    // An empty download gives nothing to wait for.
+    float none = -1;
+    for (int i = 0; i < 6; ++i) {
+        lm::compute::Program empty;
+        empty.copy(0, 8, 4);
+        empty.download(8, &none, 0);
+        (void)device.submit(empty);
+    }
+
     // Results are held for their wait(), four programs of them at most.
     std::vector<std::vector<float>>    into(5, std::vector<float>(4, -1));
     std::vector<lm::execution::Ticket> held;
