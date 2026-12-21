@@ -153,6 +153,12 @@ struct BenchmarkOptions {
     std::vector<std::string> settings;    // "id=value"; none: what LocalMind would do
     bool                     reference = true;
     bool                     optimise  = false;   // search the fastest settings (lm.optimise); `settings` are then held fixed
+    // The paired protocol (docs/inference/mesures.md), when `against` is not empty or `traceOverhead`: `settings` are the
+    // first arm, the same changed by `against` the second.
+    std::vector<std::string> against;
+    bool                     traceOverhead = false;   // the second arm records its spans
+    bool                     withImage = false, fixedRoutes = false;
+    unsigned                 pairs     = 10;
 };
 /// Returns the measurements as JSON ({"error": ...} on failure); blocks until they are done or `cancelled` says so.
 std::string benchmark(const BenchmarkOptions& options, const std::function<void(double fraction, const std::string& stage)>& progress = {},

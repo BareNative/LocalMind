@@ -40,6 +40,7 @@ import lm.optimise;
 import lm.plan;
 import lm.profile;
 import lm.routes;
+import lm.io;
 import lm.records;
 import lm.settings;
 import lm.tokenizer;
@@ -766,10 +767,21 @@ namespace {
         return bench::expectedSeconds(level, 1, placement.tokensPerSecond, bytes / (std::max(machine.ssdGBps, 0.5) * 1.0e9));
     }
 
+    /// What a paired comparison asks beyond the first configuration.
+    struct Comparison {
+        std::vector<std::string> against;
+        bench::Protocol          protocol;
+    };
+
+    /// Where paired results are kept, apart from the results the interface shows.
+    std::filesystem::path pairedPath(const std::string& repository) {
+        return records::pathOf(util::dataDirectory(), repository).replace_extension(".paired.json");
+    }
+
     /// Measures configurations of a local model (lm.bench). The model in memory is put away meanwhile and loaded again
     /// afterwards. `told` and `cancelled` are for a caller of its own, besides the telemetry and cancelBenchmark.
     Json runBenchmark(Services& s, const std::string& repository, const std::string& levelName, const std::vector<settings::Values>& asked, bool reference, bool optimising, bool estimateOnly,
-                      const std::function<void(double, const std::string&)>& told, const std::function<bool()>& cancelled) {
+                      const std::function<void(double, const std::string&)>& told, const std::function<bool()>& cancelled, const Comparison* comparison = nullptr) {
         const bool       mock = repository == mockRepository && !s.mockTokenizer.empty();
         model::ModelInfo info;
         if (!mock && !s.hub->findLocal(repository, info)) throw std::runtime_error(repository + " is not on this machine");
@@ -871,6 +883,27 @@ namespace {
         };
         const auto stop   = [&] { return s.stopBenchmark.load() || s.shuttingDown.load() || (cancelled && cancelled()); };
         Json       result;
+        if (comparison != nullptr) {
+            const auto first  = asked.empty() ? what.front() : asked.front();
+            auto       second = first;
+            for (const auto& assignment : comparison->against) second.parse(assignment);
+            const auto evict = [&] {
+                bool dropped = !mock && !info.shards.empty();
+                for (const auto& shard : info.shards) dropped = io::dropCached((std::filesystem::path(info.directory) / shard).string()) && dropped;
+                return dropped;
+            };
+            result = bench::compare(first, second, comparison->protocol, level, load, {tell, stop, evict});
+            result.set("repository", repository);
+            if (!mock && result["measuredPairs"].asInt() > 0) {
+                const auto date = records::timestamp();
+                const auto kept = records::append(pairedPath(repository),
+                                                  Json::object().set("date", date).set("context", records::context(s.inventory, info, version(), bench::promptSet)).set("result", result));
+                result.set("date", date).set("saved", kept);
+            }
+            restore.now();
+            if (!restoreError.empty()) result.set("restoreError", restoreError);
+            return result;
+        }
         if (optimising) {
             bench::Session session(level, load, {tell, stop}, configurations.size() + searched);
             Json           measured = Json::array();
@@ -992,7 +1025,10 @@ namespace {
             // A model that is gone keeps its results, all of them out of date.
             if (!s.hub->findLocal(repository, info)) info.repository = repository;
             const auto now = records::context(s.inventory, info, version(), bench::promptSet);
-            return Json::object().set("repository", repository).set("records", records::withStaleness(records::load(records::pathOf(util::dataDirectory(), repository)), now));
+            return Json::object()
+                .set("repository", repository)
+                .set("records", records::withStaleness(records::load(records::pathOf(util::dataDirectory(), repository)), now))
+                .set("paired", records::withStaleness(records::load(pairedPath(repository)), now));
         }
         if (method == "cancelBenchmark") {
             s.stopBenchmark = true;
@@ -1410,6 +1446,12 @@ std::string benchmark(const BenchmarkOptions& options, const std::function<void(
         if (!options.settings.empty()) {
             auto& values = configurations.emplace_back();
             for (const auto& assignment : options.settings) values.parse(assignment);
+        }
+        if (!options.against.empty() || options.traceOverhead) {
+            if (options.optimise) throw std::runtime_error("a comparison of two configurations does not search: leave out --optimise");
+            const Comparison comparison{options.against,
+                                        {.pairs = options.pairs, .traceSecond = options.traceOverhead, .withImage = options.withImage, .fixedRoutes = options.fixedRoutes}};
+            return runBenchmark(*services, options.repository, options.level, configurations, false, false, false, progress, cancelled, &comparison).dump();
         }
         return runBenchmark(*services, options.repository, options.level, configurations, options.reference, options.optimise, false, progress, cancelled).dump();
     }
