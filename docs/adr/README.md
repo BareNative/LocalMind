@@ -60,3 +60,4 @@ qui suit les choix existants n'en demande pas.
 | [0037](0037-plan-execution.md) | Séparer le programme du modèle de son plan d’exécution | proposée |
 | [0038](0038-double-licence-eupl-ou-commerciale.md) | Double licence : EUPL 1.2 ou commerciale | acceptée |
 | [0039](0039-spans-et-deux-horloges.md) | Tracer les attentes du moteur, sans mêler l'horloge de la carte à celle de l'hôte | proposée |
+| [0040](0040-enregistrer-les-routes-et-rejouer-les-decisions.md) | Enregistrer les routes, et rejouer les décisions de cache avec le code du moteur | proposée |

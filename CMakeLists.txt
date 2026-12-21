@@ -38,6 +38,8 @@ target_sources(localmind_core
         src/core/Settings.cppm
         src/core/Util.cppm
         src/core/Timeline.cppm
+        src/core/ExpertCache.cppm
+        src/core/Routes.cppm
         src/core/DirectIo.cppm
         src/core/ExpertStore.cppm
         src/core/Gguf.cppm
@@ -163,6 +165,7 @@ if(LOCALMIND_BUILD_TESTS)
         tests/OpenAiTests.cpp
         tests/TraceTests.cpp
         tests/TimelineTests.cpp
+        tests/RoutesTests.cpp
         tests/ToolTests.cpp
         tests/EngineTests.cpp
         tests/DenseTests.cpp

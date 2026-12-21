@@ -10,6 +10,7 @@
 | Quels objets traversent la frontière C++ ? | [Contrats, migration de Program et évolutions du C++](api.md) |
 | Où aligner, où copier, comment répartir ? | [Mémoire et exécution multi-GPU](placement.md) |
 | Dans quel ordre investir et quand renoncer ? | [Expériences, tests et déploiement](evolution.md) |
+| Que rejouer pour comparer des caches ? | [Enregistrement des routes](routes.md) |
 
 ## Où le temps peut partir aujourd’hui
 

@@ -1,0 +1,400 @@
+// SPDX-License-Identifier: EUPL-1.2
+// Author: Ambroise Leclerc
+// Created: 2026-12-21
+//
+// LocalMind — core
+// Role: The recorded routes of a run (which experts each token used at each layer, what the caches did with them) as JSON lines, and their replay against the cache policy.
+// Thread: any for the recorder (the engine records from its thread and its helper); a replay is single | Alloc: heap
+// LLM: The format is shared with the disk experiments of #174 and described in docs/inference/routes.md: a change needs a new version. It holds no prompt, no token id and no weight
+
+module;
+#include <algorithm>
+#include <cstddef>
+#include <cstdint>
+#include <mutex>
+#include <span>
+#include <stdexcept>
+#include <string>
+#include <string_view>
+#include <utility>
+#include <vector>
+export module lm.routes;
+import lm.expertcache;
+import lm.json;
+import lm.util;
+
+export namespace lm::routes {
+
+inline constexpr const char* formatName = "localmind.routes";
+inline constexpr int         formatVersion = 1;
+
+/// What the replay starts from: the shape of the mixtures, the caches as they stand and the figures the choice of a victim
+/// reads. `key` is layer * experts + expert.
+struct Start {
+    std::size_t layers = 0, experts = 0, expertsPerToken = 0;
+    std::uint64_t expertBytes = 0;
+
+    std::size_t                slots = 0, used = 0;   // of the cache of the device; 0 slots: none
+    std::uint64_t              drawn = 0;
+    std::vector<std::uint32_t> owners;
+
+    std::size_t                arenaSlots = 0, arenaUsed = 0;   // 0 slots: no arena
+    std::uint64_t              arenaDrawn = 0;
+    std::vector<std::uint32_t> arena;
+
+    std::vector<std::uint32_t> usage;   // [key]: how often each expert was chosen
+    std::vector<std::uint32_t> prior;   // [key], from the saved profile; empty: none
+    /// Where the weights of each expert are, [key]: shard, offset, bytes. Empty without an arena.
+    struct Extent {
+        std::uint32_t shard = 0;
+        std::uint64_t offset = 0, bytes = 0;
+    };
+    std::vector<Extent> extents;
+};
+
+/// An expert an arena request had to read.
+struct ArenaRead {
+    std::uint32_t expert = 0, slot = 0, evicted = expertcache::noKey;
+};
+
+/// Keeps the events of a run, one JSON line each, the first line being the start. Events are dropped, and counted, beyond
+/// `capacity` lines.
+class Recorder {
+public:
+    explicit Recorder(std::size_t capacity = std::size_t{1} << 20, double (*clock)() = util::seconds) : limit(capacity), clock(clock) {}
+
+    /// Forgets what was recorded and writes the first line.
+    void begin(const Start& start);
+    /// The router chose `order` for the token at `position` in layer `layer`; `held` are the positions in `order` of the
+    /// experts the device cache computes.
+    void lookup(std::uint64_t position, std::size_t layer, std::span<const std::uint32_t> order, std::span<const std::uint32_t> held);
+    /// The experts of `order` at the positions `missed` were offered to the cache, which could still replace `budget`;
+    /// `taken` came in.
+    void admit(std::uint64_t position, std::size_t layer, std::span<const std::uint32_t> order, std::span<const std::uint32_t> missed, std::uint32_t budget,
+               std::span<const expertcache::Taken> taken);
+    /// The experts of `order` are counted as used.
+    void use(std::size_t layer, std::span<const std::uint32_t> order);
+    /// The arena was asked for `asked` (keys) and had to read `read`.
+    void arena(std::span<const std::uint32_t> asked, std::span<const ArenaRead> read);
+    /// Experts put in free slots of the device before anything asks for them.
+    void put(std::span<const std::uint32_t> keys);
+    /// The cache of the device was emptied.
+    void forget();
+    /// The caches and the counts of use went back to what a fresh load leaves (Engine::restartCaches).
+    void restart(bool deviceForgets);
+
+    std::vector<std::string> lines() const {
+        const std::scoped_lock lock(mutex);
+        return rows;
+    }
+    std::string text() const {
+        std::string out;
+        for (const auto& line : lines()) out += line + "\n";
+        return out;
+    }
+    std::uint64_t dropped() const {
+        const std::scoped_lock lock(mutex);
+        return lost;
+    }
+
+private:
+    void add(Json event);
+
+    mutable std::mutex       mutex;
+    std::vector<std::string> rows;
+    std::size_t              limit;
+    std::uint64_t            lost = 0;
+    double (*clock)();
+    double origin = 0;
+};
+
+/// What a replay found. `mismatches`: {line, what}, the first 20 decisions the recording made differently; empty: the policy
+/// reproduces them all.
+struct Outcome {
+    std::uint64_t events = 0, lookups = 0, hits = 0, misses = 0, uploads = 0, evictions = 0;
+    std::uint64_t arenaRequests = 0, arenaReads = 0, arenaEvictions = 0, arenaBytes = 0;
+    std::uint64_t differences = 0;
+    Json          mismatches = Json::array();
+    Json          toJson() const;
+};
+
+/// Plays the events of a recording against the cache policy of this build and compares each decision with the recorded one.
+/// Throws std::runtime_error for a text that is no recording of this version.
+Outcome replay(std::string_view text);
+
+}   // namespace lm::routes
+
+namespace lm::routes {
+namespace {
+
+    Json list(std::span<const std::uint32_t> values) {
+        Json out = Json::array();
+        for (const auto v : values) out.push(v);
+        return out;
+    }
+    /// Keys, the absent one written -1.
+    Json keys(std::span<const std::uint32_t> values) {
+        Json out = Json::array();
+        for (const auto v : values) out.push(v == expertcache::noKey ? Json(-1) : Json(v));
+        return out;
+    }
+    /// Values below `below`; -1, nobody, only where the format allows an empty slot.
+    std::vector<std::uint32_t> numbers(const Json& array, std::uint64_t below, bool mayBeAbsent = false) {
+        std::vector<std::uint32_t> out;
+        for (const auto& v : array.items()) {
+            const auto n = v.asInt(-2);
+            if (n == -1 && mayBeAbsent) out.push_back(expertcache::noKey);
+            else if (n < 0 || static_cast<std::uint64_t>(n) >= below) throw std::runtime_error("a recorded value is out of range");
+            else out.push_back(static_cast<std::uint32_t>(n));
+        }
+        return out;
+    }
+
+}   // namespace
+
+void Recorder::begin(const Start& start) {
+    Json header = Json::object();
+    header.set("format", formatName).set("version", formatVersion);
+    header.set("model", Json::object().set("layers", start.layers).set("experts", start.experts).set("expertsPerToken", start.expertsPerToken).set("expertBytes", start.expertBytes));
+    header.set("cache", Json::object().set("slots", start.slots).set("used", start.used).set("drawn", start.drawn).set("owners", keys(start.owners)));
+    header.set("arena", Json::object().set("slots", start.arenaSlots).set("used", start.arenaUsed).set("drawn", start.arenaDrawn).set("experts", keys(start.arena)));
+    header.set("usage", list(start.usage)).set("prior", list(start.prior));
+    Json extents = Json::array();
+    for (const auto& e : start.extents) extents.push(Json::array().push(e.shard).push(e.offset).push(e.bytes));
+    header.set("extents", std::move(extents));
+    const std::scoped_lock lock(mutex);
+    rows.clear();
+    lost   = 0;
+    origin = clock();
+    rows.push_back(header.dump());
+}
+
+void Recorder::add(Json event) {
+    const std::scoped_lock lock(mutex);
+    if (rows.empty() || rows.size() > limit) {
+        ++lost;
+        return;
+    }
+    event.set("t", clock() - origin);
+    rows.push_back(event.dump());
+}
+
+void Recorder::lookup(std::uint64_t position, std::size_t layer, std::span<const std::uint32_t> order, std::span<const std::uint32_t> held) {
+    add(Json::object().set("e", "lookup").set("p", position).set("l", layer).set("x", list(order)).set("h", list(held)));
+}
+
+void Recorder::admit(std::uint64_t position, std::size_t layer, std::span<const std::uint32_t> order, std::span<const std::uint32_t> missed, std::uint32_t budget,
+                     std::span<const expertcache::Taken> taken) {
+    Json out = Json::array();
+    for (const auto& t : taken) out.push(Json::array().push(t.slot).push(t.key).push(t.evicted == expertcache::noKey ? Json(-1) : Json(t.evicted)));
+    add(Json::object().set("e", "admit").set("p", position).set("l", layer).set("x", list(order)).set("m", list(missed)).set("b", budget).set("k", std::move(out)));
+}
+
+void Recorder::use(std::size_t layer, std::span<const std::uint32_t> order) { add(Json::object().set("e", "use").set("l", layer).set("x", list(order))); }
+
+void Recorder::arena(std::span<const std::uint32_t> asked, std::span<const ArenaRead> read) {
+    Json out = Json::array();
+    for (const auto& r : read) out.push(Json::array().push(r.slot).push(r.expert).push(r.evicted == expertcache::noKey ? Json(-1) : Json(r.evicted)));
+    add(Json::object().set("e", "arena").set("k", list(asked)).set("r", std::move(out)));
+}
+
+void Recorder::put(std::span<const std::uint32_t> experts) { add(Json::object().set("e", "put").set("k", list(experts))); }
+void Recorder::forget() { add(Json::object().set("e", "forget")); }
+void Recorder::restart(bool deviceForgets) { add(Json::object().set("e", "restart").set("forget", deviceForgets)); }
+
+Json Outcome::toJson() const {
+    return Json::object()
+        .set("events", events)
+        .set("lookups", lookups)
+        .set("hits", hits)
+        .set("misses", misses)
+        .set("uploads", uploads)
+        .set("evictions", evictions)
+        .set("arenaRequests", arenaRequests)
+        .set("arenaReads", arenaReads)
+        .set("arenaEvictions", arenaEvictions)
+        .set("arenaBytes", arenaBytes)
+        .set("differences", differences)
+        .set("mismatches", mismatches);
+}
+
+namespace {
+
+    /// The state a replay keeps: the device cache itself, and the arena as lm::experts::Store keeps it.
+    class Player {
+    public:
+        explicit Player(const Json& header) {
+            const auto& model = header["model"];
+            layers  = static_cast<std::size_t>(model["layers"].asInt());
+            experts = static_cast<std::size_t>(model["experts"].asInt());
+            perToken    = static_cast<std::size_t>(model["expertsPerToken"].asInt());
+            expertBytes = static_cast<std::uint64_t>(model["expertBytes"].asInt());
+            if (layers == 0 || experts == 0 || perToken == 0 || perToken > experts || layers > 1024 || experts > 65536) throw std::runtime_error("the recorded model has no sensible shape");
+            keyCount = layers * experts;
+            usage    = numbers(header["usage"], UINT32_MAX);
+            prior    = numbers(header["prior"], UINT32_MAX);
+            if (usage.size() != keyCount || (!prior.empty() && prior.size() != keyCount)) throw std::runtime_error("the recorded counts do not match the model");
+
+            const auto& recorded = header["cache"];
+            const auto  slots    = static_cast<std::size_t>(recorded["slots"].asInt());
+            if (slots > keyCount) throw std::runtime_error("the recorded cache is larger than the model");
+            if (slots > 0) {
+                device.configure(layers, experts, slots);
+                device.restore(numbers(recorded["owners"], keyCount, true), static_cast<std::size_t>(recorded["used"].asInt()), static_cast<std::uint64_t>(recorded["drawn"].asInt()));
+            }
+            const auto& arena = header["arena"];
+            residents         = numbers(arena["experts"], keyCount, true);
+            if (residents.size() != static_cast<std::size_t>(arena["slots"].asInt())) throw std::runtime_error("the recorded arena has another size");
+            arenaUsed = static_cast<std::size_t>(arena["used"].asInt());
+            if (arenaUsed > residents.size()) throw std::runtime_error("the recorded arena has used more slots than it has");
+            draws.restart(static_cast<std::uint64_t>(arena["drawn"].asInt()));
+            slotOfResident.assign(keyCount, expertcache::noSlot);
+            for (std::size_t s = 0; s < residents.size(); ++s)
+                if (residents[s] != expertcache::noKey) slotOfResident[residents[s]] = s;
+        }
+
+        void apply(const Json& event, std::uint64_t line, Outcome& out) {
+            const std::string kind = event["e"].asString();
+            const auto        differ = [&](const char* what) {
+                if (++out.differences <= 20) out.mismatches.push(Json::object().set("line", line).set("what", what));
+            };
+            const auto layerOf = [&] {
+                const auto l = event["l"].asInt(-1);
+                if (l < 0 || static_cast<std::size_t>(l) >= layers) throw std::runtime_error("a recorded layer is out of range");
+                return static_cast<std::size_t>(l);
+            };
+            const auto orderOf = [&] {
+                auto order = numbers(event["x"], experts);
+                if (order.size() != perToken) throw std::runtime_error("a recorded route has another number of experts");
+                return order;
+            };
+            if (kind == "lookup") {
+                const auto                 layer = layerOf();
+                const auto                 order = orderOf();
+                std::vector<std::uint32_t> held;
+                for (std::uint32_t k = 0; k < order.size(); ++k)
+                    if (device.slotOf(layer, order[k]) >= 0) held.push_back(k);
+                ++out.lookups;
+                out.hits += held.size();
+                if (device.enabled()) out.misses += order.size() - held.size();
+                if (held != numbers(event["h"], perToken)) differ("the experts the device holds");
+            }
+            else if (kind == "admit") {
+                const auto layer  = layerOf();
+                const auto order  = orderOf();
+                const auto missed = numbers(event["m"], perToken);
+                auto       budget = static_cast<std::uint32_t>(event["b"].asInt());
+                const auto taken  = device.admit(layer, order, missed, budget, [this](std::uint32_t key) { return worth(key); });
+                out.uploads += taken.size();
+                const auto& recorded = event["k"].items();
+                bool        same     = recorded.size() == taken.size();
+                for (std::size_t i = 0; i < taken.size(); ++i) {
+                    const auto evicted = taken[i].evicted == expertcache::noKey ? std::int64_t{-1} : std::int64_t{taken[i].evicted};
+                    if (taken[i].evicted != expertcache::noKey) ++out.evictions;
+                    same = same && recorded[i].items().size() == 3 && recorded[i].items()[0].asInt(-2) == taken[i].slot && recorded[i].items()[1].asInt(-2) == taken[i].key &&
+                           recorded[i].items()[2].asInt(-2) == evicted;
+                }
+                if (!same) differ("the experts admitted to the device");
+            }
+            else if (kind == "use") {
+                const auto layer = layerOf();
+                for (const auto e : orderOf()) ++usage[layer * experts + e];
+            }
+            else if (kind == "arena") request(numbers(event["k"], keyCount), event["r"], out, differ);
+            else if (kind == "put") {
+                for (const auto key : numbers(event["k"], keyCount))
+                    if (!device.holds(key)) device.put(key);
+            }
+            else if (kind == "forget")
+                device.forget();
+            else if (kind == "restart") {
+                if (event["forget"].asBool()) device.forget();
+                device.reseed();
+                std::fill(residents.begin(), residents.end(), expertcache::noKey);
+                std::fill(slotOfResident.begin(), slotOfResident.end(), expertcache::noSlot);
+                std::fill(usage.begin(), usage.end(), 0U);
+                arenaUsed = 0;
+                draws.restart();
+            }
+            else
+                throw std::runtime_error("unknown recorded event: " + kind);
+        }
+
+    private:
+        std::uint64_t worth(std::uint32_t key) const { return (prior.empty() ? 0 : prior[key]) + std::uint64_t{usage[key]}; }
+
+        void request(const std::vector<std::uint32_t>& asked, const Json& recorded, Outcome& out, const auto& differ) {
+            if (residents.empty()) throw std::runtime_error("a recorded request to an arena the recording does not have");
+            ++out.arenaRequests;
+            std::vector<unsigned>    pinned(residents.size(), 0);
+            std::vector<std::size_t> missing;
+            for (std::size_t i = 0; i < asked.size(); ++i) {
+                const auto slot = slotOfResident[asked[i]];
+                if (slot == expertcache::noSlot) missing.push_back(i);
+                else ++pinned[slot];
+            }
+            std::vector<ArenaRead> read;
+            for (const auto i : missing) {
+                const std::uint32_t expert = asked[i];
+                std::size_t         chosen = slotOfResident[expert];
+                if (chosen == expertcache::noSlot) {
+                    if (arenaUsed < residents.size()) chosen = arenaUsed++;
+                    else
+                        chosen = expertcache::leastWorthy(
+                            draws, residents.size(), [&](std::size_t s) { return pinned[s] == 0; },
+                            // What the device holds needs no copy in the arena: it goes first.
+                            [&](std::size_t s) -> std::uint64_t { return residents[s] == expertcache::noKey || device.holds(residents[s]) ? 0 : worth(residents[s]) + 1; });
+                    if (chosen == expertcache::noSlot) throw std::runtime_error("a recorded request does not fit in the arena");
+                    read.push_back({expert, static_cast<std::uint32_t>(chosen), residents[chosen]});
+                    if (residents[chosen] != expertcache::noKey) slotOfResident[residents[chosen]] = expertcache::noSlot;
+                    residents[chosen]      = expert;
+                    slotOfResident[expert] = chosen;
+                }
+                ++pinned[chosen];
+            }
+            out.arenaReads += read.size();
+            out.arenaBytes += read.size() * expertBytes;
+            bool same = recorded.items().size() == read.size();
+            for (std::size_t i = 0; i < read.size(); ++i) {
+                const auto evicted = read[i].evicted == expertcache::noKey ? std::int64_t{-1} : std::int64_t{read[i].evicted};
+                if (read[i].evicted != expertcache::noKey) ++out.arenaEvictions;
+                same = same && recorded.items()[i].items().size() == 3 && recorded.items()[i].items()[0].asInt(-2) == read[i].slot && recorded.items()[i].items()[1].asInt(-2) == read[i].expert &&
+                       recorded.items()[i].items()[2].asInt(-2) == evicted;
+            }
+            if (!same) differ("what the arena read and gave up");
+        }
+
+        std::size_t                layers = 0, experts = 0, perToken = 0, keyCount = 0, arenaUsed = 0;
+        std::uint64_t              expertBytes = 0;
+        std::vector<std::uint32_t> usage, prior, residents;
+        std::vector<std::size_t>   slotOfResident;
+        expertcache::DeviceCache   device;
+        expertcache::Draws         draws{97};
+    };
+
+}   // namespace
+
+Outcome replay(std::string_view text) {
+    Outcome       out;
+    std::uint64_t number = 0;
+    std::vector<Player> player;   // empty until the header is read
+    while (!text.empty()) {
+        const auto end  = text.find('\n');
+        const auto line = text.substr(0, end);
+        text.remove_prefix(end == std::string_view::npos ? text.size() : end + 1);
+        ++number;
+        if (line.empty()) continue;
+        const Json event = Json::parse(std::string(line));
+        if (player.empty()) {
+            if (event["format"].asString() != formatName || event["version"].asInt() != formatVersion) throw std::runtime_error("not a recording of routes of this version");
+            player.emplace_back(event);
+            continue;
+        }
+        ++out.events;
+        player.front().apply(event, number, out);
+    }
+    if (player.empty()) throw std::runtime_error("an empty recording");
+    return out;
+}
+
+}   // namespace lm::routes
