@@ -127,6 +127,10 @@ struct Stats {
     // Temporary buffers of the session (lm.scratch): the most held at once since the load, what alignment added to it, and
     // what stays allocated.
     std::uint64_t scratchPeakBytes = 0, scratchPaddingBytes = 0, scratchReservedBytes = 0;
+    // What reading the checkpoint in another form costs, since the load: the copies of the tensors a file places at odd
+    // addresses (lm.layout, padding included), and the matrices rebuilt from the stored weights (FP8 rounding), with their time.
+    std::uint64_t alignmentCopyBytes = 0, convertedBytes = 0;
+    double        conversionSeconds = 0;
 };
 
 struct TokenEvent {
