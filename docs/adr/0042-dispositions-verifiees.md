@@ -32,9 +32,12 @@ Un nouveau format ou un nouveau backend décrit sa disposition et ses contrainte
 refus se testent sans GPU. Les chemins existants sont branchés sur ce module au fil des changements de #197.
 
 Côté Vulkan, une arène n'est jamais plus grande que ce qu'une liaison prend, et les adresses d'un programme se calculent sur
-64 bits avant d'être réduites aux mots des shaders. Les tampons que l'hôte projette restent **cohérents** : la norme garantit
-qu'un tel type existe, et aucun chemin ne doit alors vider ni invalider des plages. `atomRange` donne les plages par atomes
-entiers (`nonCoherentAtomSize`) pour le jour où un backend mappera de la mémoire non cohérente ; rien ne l'appelle encore.
+64 bits avant d'être réduites aux mots des shaders. Les tampons que l'hôte projette **préfèrent** la mémoire cohérente sans
+l'exiger : sur une mémoire qui ne l'est pas, ce que l'hôte écrit est vidé avant la soumission et ce qu'il lit est invalidé après
+la clôture, par atomes entiers (`atomRange`, `nonCoherentAtomSize`). Chaque soumission qui rend des données à l'hôte se termine
+par une barrière vers lui, que la norme demande même en mémoire cohérente. La norme garantit un type cohérent et les cartes
+courantes n'offrent que lui : ce chemin se teste en le forçant (`compute::HostMemory::flushed`, `LoadOptions::flushHostMemory`),
+ce qui vérifie les plages et l'ordre, pas le comportement d'une mémoire réellement non cohérente.
 
 Les tampons temporaires des sous-couches de Mistral 5 sont pris dans une arène propre au moteur (`lm.scratch`) au lieu d'être
 alloués à chaque jeton : bornée (256 Mio, davantage pour un modèle très large) sur ce qui est tenu à la fois, alignée sur 64 octets, rendue par cadres emboîtés et remise à zéro à chaque prise.
