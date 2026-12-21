@@ -8,9 +8,9 @@
 // LLM: No result may wrap around: a size that does not fit is reported, never truncated. A layout describes the bytes of the checkpoint, it does not change them (docs/adr/0042)
 
 module;
+#include <algorithm>
 #include <cstddef>
 #include <cstdint>
-#include <cstring>
 #include <functional>
 #include <limits>
 #include <optional>
@@ -236,12 +236,13 @@ inline bool repack(std::span<const std::uint8_t> source, const Plane& from, std:
     if (before(source.data(), destination.data() + destination.size()) && before(destination.data(), source.data() + source.size())) return false;
     for (std::uint64_t r = 0; r < from.rows; ++r) {
         std::uint8_t* out = destination.data() + to.offset + r * to.stride;
-        std::memcpy(out, source.data() + from.offset + r * from.stride, static_cast<std::size_t>(from.rowBytes));
+        // Not memcpy and memset: GCC 16 fails on their fortified forms in an inline function imported from a module.
+        std::copy_n(source.data() + from.offset + r * from.stride, static_cast<std::size_t>(from.rowBytes), out);
         // Only the padding the plane owns, and of the last row only as far as the buffer goes.
         const std::uint64_t end     = to.offset + r * to.stride + to.rowBytes;
         const std::uint64_t padding = to.stride > to.rowBytes ? to.stride - to.rowBytes : 0;
         const std::uint64_t room    = destination.size() - end;
-        std::memset(out + to.rowBytes, 0, static_cast<std::size_t>(padding < room ? padding : room));
+        std::fill_n(out + to.rowBytes, static_cast<std::size_t>(padding < room ? padding : room), std::uint8_t{0});
     }
     return true;
 }
