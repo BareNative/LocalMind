@@ -137,7 +137,7 @@ const Scenario failed{"Work that fails restores the state, a restoration that fa
             expect(p.state.propose(request, 2, {a, b}).has_value() && p.state.accept(request, 2).has_value(), "proposed");
             p.b.scheduler.lost("unplugged");
             end(a, p.a);
-            expect(!p.state.settle() && p.state.isBroken() && p.state.position() == 0, "nothing published");
+            expect(!p.state.wait() && p.state.isBroken() && p.state.position() == 0, "nothing published");
             expect(p.state.open() == std::unexpected(session::Fault::broken), "refused");
             p.b.scheduler.reopen();
             p.state.reset(0);
@@ -156,6 +156,33 @@ const Scenario failed{"Work that fails restores the state, a restoration that fa
             expect(!told && told.error().fault == execution::Fault::executionFailed, "the failure is told");
             expect(p.state.position() == 0 && !p.state.isBroken() && p.left.asked == std::vector<std::uint64_t>{0}, "restored");
             expect(p.state.open().has_value(), "the next request starts clean");
+        });
+    });
+}};
+
+const Scenario drained{"A broken state is told only once every restoration started has ended", [] {
+    given("a proposal partly accepted on two devices, one of which cannot restore", [] {
+        then("the restoration of the other is waited for first", [] {
+            Pair p;
+            const auto request = *p.state.open();
+            const auto a = on(p.a);
+            expect(p.state.propose(request, 2, {a}).has_value() && p.state.accept(request, 1).has_value(), "one of two kept");
+            end(a, p.a);
+            p.b.driver.refuseNext = execution::Error{execution::Fault::executionFailed, "no restore", false};
+            expect(pending(p.state.settle()) && pending(p.state.settle()) && !p.state.isBroken(), "the first restoration still runs");
+            expect(p.left.asked == std::vector<std::uint64_t>{1} && p.right.asked.empty(), "the other never started");
+            end(p.left.last, p.a);
+            expect(!p.state.settle() && p.state.isBroken(), "then broken");
+        });
+    });
+    given("a proposal not decided yet", [] {
+        then("it is pending while its work runs, and waiting ends it", [] {
+            Pair p;
+            const auto request = *p.state.open();
+            const auto a       = on(p.a);
+            expect(p.state.propose(request, 1, {a}).has_value() && pending(p.state.settle()), "running");
+            expect(p.state.wait().has_value() && p.state.position() == 0, "over, nothing published");
+            expect(p.state.accept(request, 1).has_value() && p.state.wait().has_value() && p.state.position() == 1, "then decided");
         });
     });
 }};

@@ -101,21 +101,21 @@ public:
     /// Ends the request: nothing more is proposed. Its accepted tokens stay.
     void close(const Request& request);
 
-    /// Moves on what can without waiting: `pending` while work of the proposal or of a restoration runs. Once `complete`,
-    /// position() holds what was accepted. An error when the work of the proposal failed (the state is then restored, and
+    /// Moves on what can without waiting: `pending` while work of the proposal, decided or not, or of a restoration runs.
+    /// Once `complete` after accept(), position() holds what was accepted. An error when the work of the proposal failed (the state is then restored, and
     /// the request is over) or when a restoration failed (the state is broken).
     execution::Result<execution::Status> settle();
     /// The same, waiting.
     execution::Result<void> wait();
 
     bool isBroken() const { return broken; }
-    /// The owners have been rebuilt from `position` tokens: nothing of before runs.
+    /// The owners have been rebuilt from `position` tokens. Waits for what of before still runs.
     void reset(std::uint64_t position);
 
 private:
     enum class Phase { idle, open, proposed, deciding, restoring };
 
-    execution::Result<execution::Status> poll(std::vector<Work>& work);
+    execution::Result<execution::Status> poll(std::vector<Work>& work, std::optional<execution::Error>& failed);
     execution::Result<execution::Status> restore(std::uint64_t position);
 
     std::vector<Owner*>             owners;
@@ -124,6 +124,7 @@ private:
     std::uint32_t                   proposed = 0;
     Phase                           phase    = Phase::idle;
     std::optional<execution::Error> failure;   // of the proposal, told once its restoration is over
+    std::optional<execution::Error> unrestored;   // of a restoration, told once the others have ended
     bool                            broken = false, abandoned = false, last = false;
 };
 
@@ -185,6 +186,7 @@ std::expected<Request, Fault> State::open() {
     phase     = Phase::open;
     abandoned = last = false;
     failure.reset();
+    unrestored.reset();
     return Request{++numbers};
 }
 
@@ -227,7 +229,7 @@ void State::close(const Request& request) {
     else last = true;
 }
 
-execution::Result<execution::Status> State::poll(std::vector<Work>& work) {
+execution::Result<execution::Status> State::poll(std::vector<Work>& work, std::optional<execution::Error>& failed) {
     std::optional<execution::Error> first;
     for (std::size_t i = 0; i < work.size();) {
         const auto state = work[i].on->poll(work[i].ticket);
@@ -238,7 +240,7 @@ execution::Result<execution::Status> State::poll(std::vector<Work>& work) {
         if (!state && !first) first = state.error();
         work.erase(work.begin() + static_cast<std::ptrdiff_t>(i));
     }
-    if (first && !failure) failure = std::move(first);
+    if (first && !failed) failed = std::move(first);
     return work.empty() ? execution::Status::complete : execution::Status::pending;
 }
 
@@ -246,9 +248,9 @@ execution::Result<execution::Status> State::restore(std::uint64_t to) {
     phase = Phase::restoring;
     for (Owner* owner : owners) {
         auto work = owner->restore(to);
-        if (!work) {
-            broken = true;
-            return std::unexpected(work.error());
+        if (!work) {   // those already started still write: settle() waits for them before it says so
+            unrestored = work.error();
+            break;
         }
         running.push_back(*work);
     }
@@ -256,11 +258,12 @@ execution::Result<execution::Status> State::restore(std::uint64_t to) {
 }
 
 execution::Result<execution::Status> State::settle() {
-    if (broken) return std::unexpected(failure ? *failure : execution::Error{execution::Fault::executionFailed, "the state of the session is broken"});
-    if (phase == Phase::idle || phase == Phase::open || phase == Phase::proposed) return execution::Status::complete;
+    if (broken) return std::unexpected(unrestored ? *unrestored : execution::Error{execution::Fault::executionFailed, "the state of the session is broken"});
+    if (phase == Phase::idle || phase == Phase::open) return execution::Status::complete;
+    if (phase == Phase::proposed) return *poll(running, failure);   // a failure is told once the proposal is decided
 
     if (phase == Phase::deciding) {
-        if (*poll(running) == execution::Status::pending) return execution::Status::pending;
+        if (*poll(running, failure) == execution::Status::pending) return execution::Status::pending;
         const bool cancelled = abandoned;
         // What was cancelled fails as cancelled: that is not a failure of the request.
         if (cancelled) failure.reset();
@@ -277,14 +280,11 @@ execution::Result<execution::Status> State::settle() {
     }
 
     // Restoring.
-    std::optional<execution::Error> ofProposal = std::exchange(failure, std::nullopt);
-    const auto                      state      = poll(running);
-    if (failure) {   // of a restoration
+    if (*poll(running, unrestored) == execution::Status::pending) return execution::Status::pending;
+    if (unrestored) {
         broken = true;
-        return std::unexpected(*failure);
+        return std::unexpected(*unrestored);
     }
-    failure = std::move(ofProposal);
-    if (*state == execution::Status::pending) return execution::Status::pending;
     // Cancelled while keeping part of its proposal: that part goes too.
     if (abandoned && target != published) {
         target = published;
@@ -310,8 +310,10 @@ execution::Result<void> State::wait() {
 }
 
 void State::reset(std::uint64_t to) {
+    for (const Work& w : running) (void)w.on->wait(w.ticket);   // nothing of before writes over what was rebuilt
     running.clear();
     failure.reset();
+    unrestored.reset();
     published = to;
     phase     = Phase::idle;
     broken = abandoned = last = false;
