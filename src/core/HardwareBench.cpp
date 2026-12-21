@@ -255,4 +255,49 @@ DiskBench benchDisk(const std::string& path, std::uint64_t bytes, const Progress
     return bench;
 }
 
+std::vector<BackgroundLoad> backgroundLoads(const Inventory& inventory, const std::string& file) {
+    std::vector<BackgroundLoad> loads;
+    // All the cores but the one that submits the transfers, each streaming through more than the caches hold.
+    const unsigned threads = std::max(1U, inventory.cpu.physicalCores > 1 ? inventory.cpu.physicalCores - 1 : 1);
+    // Past the caches for each, within half a gigabyte of copied data for all: a gigabyte at most with the destinations.
+    const std::size_t half = std::clamp<std::size_t>((std::size_t{512} << 20) / threads, 4 << 20, 32 << 20);
+    loads.push_back({LinkLoad::compute, [threads, half](const std::atomic<bool>& stop, std::atomic<bool>& ready) {
+        std::atomic<bool>        failed{false};
+        std::atomic<unsigned>    working{0};
+        std::vector<std::thread> workers;
+        for (unsigned t = 0; t < threads; ++t)
+            workers.emplace_back([&, half] {
+                auto buffer = allocate(2 * half);
+                if (!buffer) {
+                    failed = true;
+                    return;
+                }
+                std::memset(buffer.get(), 1, 2 * half);
+                // Nothing reads what is copied: called through a volatile pointer, the copy cannot be left out.
+                void* (*volatile copy)(void*, const void*, std::size_t) = std::memcpy;
+                copy(buffer.get() + half, buffer.get(), half);
+                if (++working == threads) ready = true;
+                while (!stop && !failed) copy(buffer.get() + half, buffer.get(), half);   // one without memory ends them all
+            });
+        for (auto& w : workers) w.join();
+        return !failed;
+    }});
+    std::error_code     ec;
+    const std::uint64_t size = fs::is_regular_file(file, ec) ? fs::file_size(file, ec) : 0;
+    if (!ec && size >= (std::uint64_t{64} << 20))
+        loads.push_back({LinkLoad::storage, [file, size](const std::atomic<bool>& stop, std::atomic<bool>& ready) {
+            const std::size_t    block = 3 << 20;
+            const io::DirectFile input(file);
+            auto                 buffer = allocate(block);
+            if (!input.valid() || !input.direct || !buffer) return false;   // cached reads are no traffic of the storage
+            std::mt19937_64 random(7);
+            do {
+                if (input.read(buffer.get(), block, (random() % (size / block)) * block) < 0) return false;
+                ready = true;
+            } while (!stop);
+            return true;
+        }});
+    return loads;
+}
+
 }   // namespace lm::hw

@@ -916,8 +916,6 @@ namespace {
         static constexpr std::uint32_t expertArenaBase = 1U << 20;   // of the sets of the arenas of experts, for the steps
         static constexpr std::uint32_t maxMarks        = 4096;
         static constexpr VkDeviceSize  arenaBytes   = VkDeviceSize{1} << 30;
-        static constexpr VkDeviceSize  stagingBytes = VkDeviceSize{64} << 20;
-        static constexpr std::uint32_t ioFloats     = 1U << 20;
 
         // The buffer of the encoder: its weights, its inputs then its outputs.
         static constexpr std::size_t encoderWeightBytes = std::size_t{64} << 20;

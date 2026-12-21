@@ -77,6 +77,8 @@ target_sources(localmind_core
         src/core/Tools.cppm
     PRIVATE
         src/core/HardwareProbe.cpp
+        src/core/Devices.cpp
+        src/core/Links.cpp
         src/core/KernelsW4A8.cpp
         src/core/KernelsGguf.cpp
         src/core/HardwareBench.cpp
@@ -170,6 +172,7 @@ if(LOCALMIND_BUILD_TESTS)
     add_executable(localmind_tests
         tests/Main.cpp
         tests/CoreTests.cpp
+        tests/DeviceTests.cpp
         tests/SettingsTests.cpp
         tests/BenchmarkTests.cpp
         tests/OptimiseTests.cpp

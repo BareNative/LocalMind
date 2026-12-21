@@ -1,4 +1,4 @@
-# 0044. Séparer la voie de lecture de l'arène des experts
+# 0048. Séparer la voie de lecture de l'arène des experts
 
 - **Statut** : proposée
 - **Date** : 2026-12-21

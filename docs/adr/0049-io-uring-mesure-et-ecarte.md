@@ -1,4 +1,4 @@
-# 0045. Garder le pool de fils : `io_uring` mesuré et non adopté
+# 0049. Garder le pool de fils : `io_uring` mesuré et non adopté
 
 - **Statut** : proposée
 - **Date** : 2026-12-21

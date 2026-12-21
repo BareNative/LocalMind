@@ -5,7 +5,7 @@
 // LocalMind — core
 // Role: The reader of the expert arena, apart from the arena: the contract of a read route (submit, complete) and the portable one, a pool of threads doing direct reads.
 // Thread: submit() from the owner of the arena, under its lock; completions on the threads of the route, never from inside submit() | Alloc: heap
-// LLM: A route never writes a destination after its completion, and none at all once it is destroyed; the bytes of every route are those of the file (ADR 0044)
+// LLM: A route never writes a destination after its completion, and none at all once it is destroyed; the bytes of every route are those of the file (ADR 0048)
 
 module;
 #include <condition_variable>
