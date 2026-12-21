@@ -846,6 +846,7 @@ namespace {
             GpuSample s;
             s.busyPercent    = number(0);
             s.vramUsedBytes  = static_cast<std::uint64_t>(std::max(0.0, number(1))) << 20;
+            s.vramUsedKnown  = number(1) >= 0;   // "[N/A]" and the like: the tool does not say
             s.vramTotalBytes = static_cast<std::uint64_t>(std::max(0.0, number(2))) << 20;
             s.temperatureC   = number(3);
             s.powerWatts     = number(4);
@@ -1019,7 +1020,9 @@ Sample Sampler::sample() {
         else if (!gpu.sysfsPath.empty()) {
             const fs::path device = gpu.sysfsPath;
             if (const auto busy = util::readNumber(device / "gpu_busy_percent")) s.busyPercent = static_cast<double>(*busy);
-            s.vramUsedBytes   = util::readNumber(device / "mem_info_vram_used").value_or(0);
+            const auto used   = util::readNumber(device / "mem_info_vram_used");
+            s.vramUsedKnown   = used.has_value();
+            s.vramUsedBytes   = used.value_or(0);
             s.sharedUsedBytes = util::readNumber(device / "mem_info_gtt_used").value_or(0);
             if (i < state->gpuHwmon.size() && state->gpuHwmon[i]) {
                 const auto& hwmon = *state->gpuHwmon[i];
@@ -1032,11 +1035,16 @@ Sample Sampler::sample() {
             }
         }
 #endif
-        if (s.vramUsedBytes == 0 && gpu.vulkanIndex >= 0) {
+        // Asked even when the usage is known: what the driver offers this process may be less than what nothing has taken.
+        if (gpu.vulkanIndex >= 0) {
             std::uint64_t used = 0, budget = 0, shared = 0;
             if (vulkanMemoryBudget(gpu.vulkanIndex, used, budget, shared)) {
-                s.vramUsedBytes   = used;
-                s.sharedUsedBytes = shared;
+                s.vramBudgetLeftBytes = budget > used ? budget - used : 0;   // may be far below the size of the heap
+                if (!s.vramUsedKnown) {
+                    s.vramUsedBytes   = used;
+                    s.vramUsedKnown   = true;
+                    s.sharedUsedBytes = shared;
+                }
             }
         }
         out.gpus.push_back(s);

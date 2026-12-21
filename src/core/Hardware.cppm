@@ -148,6 +148,8 @@ struct GpuSample {
     double        busyPercent = -1;   // -1: not available
     std::uint64_t vramUsedBytes = 0, vramTotalBytes = 0;
     std::uint64_t sharedUsedBytes = 0;
+    bool          vramUsedKnown = false;   // something told how much of the device memory is taken: 0 is not "unknown"
+    std::uint64_t vramBudgetLeftBytes = UINT64_MAX;   // what the budget of the driver still offers, where it was asked
     double        temperatureC = -1;
     double        powerWatts   = -1;
     double        fanPercent   = -1;
@@ -251,6 +253,27 @@ bool vulkanMemoryBudget(int vulkanIndex, std::uint64_t& deviceUsed, std::uint64_
 /// for the compute backend; null when Vulkan is not available.
 void* vulkanInstance();
 void* vulkanPhysicalDevice(int vulkanIndex);
+
+// --- Device memory: what may be taken now -------------------------------------------------------------------------
+
+/// What is taken of a device whose driver gives no budget: never more than this, and only what an allocation confirms.
+inline constexpr std::uint64_t unknownBudgetBound = std::uint64_t{8} << 30;
+
+struct Reservation {
+    std::uint64_t bytes    = 0;
+    unsigned      attempts = 0;
+};
+/// Takes up to `wanted` bytes in pieces of at most `chunk`: `grow(n)` keeps n more bytes, or refuses. A refused piece is
+/// halved, never below `smallest`, so the number of attempts is bounded.
+Reservation reserveUpTo(std::uint64_t wanted, std::uint64_t chunk, std::uint64_t smallest, const std::function<bool(std::uint64_t)>& grow);
+
+struct DeviceBudget {
+    std::uint64_t bytes    = 0;
+    bool          measured = false;   // the driver told; otherwise what a reservation obtained, within unknownBudgetBound
+};
+/// The device-local memory of the adapter that may be allocated now. Without VK_EXT_memory_budget the figure is unknown:
+/// memory is allocated up to `bound` to find out, and given back.
+DeviceBudget deviceBudget(int vulkanIndex, std::uint64_t bound = unknownBudgetBound);
 
 // --- JSON for the interface ------------------------------------------------------------------------------------------
 

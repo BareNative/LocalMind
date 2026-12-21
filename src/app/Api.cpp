@@ -31,6 +31,7 @@ import lm.bench;
 import lm.timeline;
 import lm.engine;
 import lm.hub;
+import lm.compute;
 import lm.hw;
 import lm.image;
 import lm.json;
@@ -222,7 +223,8 @@ namespace {
     /// embedding table and the expert arena). The result never exceeds a limit the caller gave the plan. 0, no cap, on the CPU alone and on an adapter with a memory of its own.
     std::uint64_t deviceLimit(Services& s, const model::ModelInfo& info, const plan::Plan& placement, int gpu, std::uint64_t arenaBytes) {
         if (gpu < 0 || !s.machine().unified) return 0;
-        const std::uint64_t host = info.weights.embeddingBytes + arenaBytes;
+        // And what the plan charges to the pool that the engine does not count against its own budget.
+        const std::uint64_t host = info.weights.embeddingBytes + arenaBytes + compute::transferBytes;
         const std::uint64_t pool = placement.ramBudget > host ? placement.ramBudget - host : 1;   // 1: nothing fits, which 0 would not say
         return std::min(pool, std::max<std::uint64_t>(placement.vramBudget, 1));   // vramBudget holds the caller's limit
     }
@@ -240,6 +242,8 @@ namespace {
         engine::apply(values, options);
         plan::apply(values, request);
         const auto placement = planFor(s, info, request, options.gpu);
+        // An adapter nobody named and that has no room at all is not opened.
+        if (placement.deviceUnusable && !values.has("device")) options.gpu = -1;
         if (const auto v = values.get("mtp"); !v.isString() || v.str() == "auto") options.drafter = placement.drafter;
         if (const auto saved = profile::load(profilePath(info.repository))) options.expertProfile = saved->weight;
         if (!values.has("expertRamGiB")) options.expertArenaBytes = arenaOf(placement, info);

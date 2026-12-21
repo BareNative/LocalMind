@@ -36,6 +36,9 @@ std::vector<Gpu> enumerateVulkan() {
 std::string vulkanUnavailable() {
     return "LocalMind was built without Vulkan";
 }
+DeviceBudget deviceBudget(int, std::uint64_t) {
+    return {};
+}
 bool vulkanMemoryBudget(int, std::uint64_t&, std::uint64_t&, std::uint64_t&) {
     return false;
 }
@@ -261,6 +264,67 @@ bool vulkanMemoryBudget(int vulkanIndex, std::uint64_t& deviceUsed, std::uint64_
             sharedUsed += budget.heapUsage[h];
     }
     return true;
+}
+
+namespace {
+    /// Allocates device memory piece by piece up to `bound`, frees it, and tells how much was obtained.
+    std::uint64_t reservable(VkPhysicalDevice physical, std::uint64_t bound) {
+        VkPhysicalDeviceMemoryProperties memory{};
+        vkGetPhysicalDeviceMemoryProperties(physical, &memory);
+        std::uint32_t type = findMemoryType(memory, UINT32_MAX, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT, VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT);
+        if (type == UINT32_MAX) type = findMemoryType(memory, UINT32_MAX, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT);
+        if (type == UINT32_MAX) return 0;
+        bound = std::min<std::uint64_t>(bound, memory.memoryHeaps[memory.memoryTypes[type].heapIndex].size);
+
+        std::uint32_t familyCount = 0;
+        vkGetPhysicalDeviceQueueFamilyProperties(physical, &familyCount, nullptr);
+        std::vector<VkQueueFamilyProperties> families(familyCount);
+        vkGetPhysicalDeviceQueueFamilyProperties(physical, &familyCount, families.data());
+        std::uint32_t family = 0;
+        while (family < familyCount && !(families[family].queueFlags & VK_QUEUE_COMPUTE_BIT)) ++family;
+        if (family == familyCount) return 0;
+
+        const float             priority = 1.0F;
+        VkDeviceQueueCreateInfo queueInfo{};
+        queueInfo.sType            = VK_STRUCTURE_TYPE_DEVICE_QUEUE_CREATE_INFO;
+        queueInfo.queueFamilyIndex = family;
+        queueInfo.queueCount       = 1;
+        queueInfo.pQueuePriorities = &priority;
+        VkDeviceCreateInfo deviceInfo{};
+        deviceInfo.sType                = VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO;
+        deviceInfo.queueCreateInfoCount = 1;
+        deviceInfo.pQueueCreateInfos    = &queueInfo;
+        std::vector<const char*> extensions;
+        if (hasExtension(physical, "VK_KHR_portability_subset")) extensions.push_back("VK_KHR_portability_subset");
+        deviceInfo.enabledExtensionCount   = static_cast<std::uint32_t>(extensions.size());
+        deviceInfo.ppEnabledExtensionNames = extensions.data();
+        VkDevice device                    = VK_NULL_HANDLE;
+        if (vkCreateDevice(physical, &deviceInfo, nullptr, &device) != VK_SUCCESS) return 0;
+
+        std::vector<VkDeviceMemory> kept;
+        const auto reservation = reserveUpTo(bound, std::uint64_t{256} << 20, std::uint64_t{16} << 20, [&](std::uint64_t bytes) {
+            VkMemoryAllocateInfo allocation{};
+            allocation.sType           = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO;
+            allocation.allocationSize  = bytes;
+            allocation.memoryTypeIndex = type;
+            VkDeviceMemory block       = VK_NULL_HANDLE;
+            if (vkAllocateMemory(device, &allocation, nullptr, &block) != VK_SUCCESS) return false;
+            kept.push_back(block);
+            return true;
+        });
+        for (const VkDeviceMemory block : kept) vkFreeMemory(device, block, nullptr);
+        vkDestroyDevice(device, nullptr);
+        return reservation.bytes;
+    }
+}   // namespace
+
+DeviceBudget deviceBudget(int vulkanIndex, std::uint64_t bound) {
+    std::uint64_t used = 0, budget = 0, shared = 0;
+    // A budget of zero the driver gives is a figure: nothing is left. Only the absence of the extension is unknown.
+    if (vulkanMemoryBudget(vulkanIndex, used, budget, shared)) return {budget > used ? budget - used : 0, true};
+    auto& vk = instance();
+    if (vulkanIndex < 0 || static_cast<std::size_t>(vulkanIndex) >= vk.devices.size()) return {};
+    return {reservable(vk.devices[static_cast<std::size_t>(vulkanIndex)], bound), false};
 }
 
 GpuBench benchGpuTransfer(int vulkanIndex, const Progress& progress) {

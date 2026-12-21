@@ -25,6 +25,7 @@ struct Machine {
     std::string   gpuName;
     bool          hasGpu  = false;
     bool          unified = false;          // one memory pool for the CPU and the GPU
+    bool          vramKnown = true;         // false: nothing told how much of the device memory is free
     std::uint64_t vramBytes = 0;            // usable now by LocalMind (free device memory)
     std::uint64_t ramBytes  = 0;            // usable now (available system memory)
     std::uint64_t ssdFreeBytes = 0;
@@ -72,6 +73,7 @@ struct Plan {
     double                   tokensPerSecond = 0;                                  // estimate, decode
     double                   bytesPerTokenVram = 0, bytesPerTokenRam = 0, bytesPerTokenSsd = 0, bytesPerTokenPcie = 0;
     bool                     drafter = false;
+    bool                     deviceUnusable = false;   // the device cannot even hold the buffers any use of it allocates
     bool                     fits = true;
     Verdict                  verdict = Verdict::impractical;
     std::vector<std::string> notes;
