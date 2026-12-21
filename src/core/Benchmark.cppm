@@ -11,6 +11,7 @@ module;
 #include <algorithm>
 #include <atomic>
 #include <chrono>
+#include <cmath>
 #include <cstddef>
 #include <cstdint>
 #include <exception>
@@ -72,6 +73,17 @@ Json spread(std::vector<double> values) {
     const std::size_t half   = values.size() / 2;
     const double      median = values.size() % 2 != 0 ? values[half] : (values[half - 1] + values[half]) / 2;
     return Json::object().set("median", median).set("min", values.front()).set("max", values.back());
+}
+
+/// The value below which a share `q` (0 to 1) of the values lie, between the two nearest when it falls between them; 0
+/// without values.
+double percentile(std::vector<double> values, double q) {
+    if (values.empty()) return 0;
+    std::ranges::sort(values);
+    const double      at    = std::clamp(q, 0.0, 1.0) * static_cast<double>(values.size() - 1);
+    const std::size_t below = static_cast<std::size_t>(at);
+    const std::size_t above = std::min(below + 1, values.size() - 1);
+    return values[below] + (at - static_cast<double>(below)) * (values[above] - values[below]);
 }
 
 /// Where `outputs` leaves `reference`: [{prompt, token}], the first difference of each prompt that has one.
@@ -168,8 +180,12 @@ namespace {
 
     struct Run {
         double        promptTokens = 0, promptSeconds = 0, generatedTokens = 0, generationSeconds = 0;
-        std::uint64_t hits = 0, misses = 0, drafted = 0, accepted = 0;
+        std::uint64_t hits = 0, misses = 0, drafted = 0, accepted = 0, storageBytes = 0;
         Outputs       outputs;
+        // What a caller sees, from the clock at each token it is given.
+        std::vector<double> firstToken, gaps;   // per prompt; between two tokens of one answer
+        double              answerSeconds = 0;  // from each request to its last token, summed
+        std::uint64_t       answered      = 0;  // tokens given to the caller
     };
 
     /// Every prompt, each as a conversation of its own, from the same state of the caches.
@@ -179,11 +195,20 @@ namespace {
             if (cancelled && cancelled()) return false;
             engine.reset();
             auto& ids = out.outputs.emplace_back();
-            const auto stats = engine.generate({{"user", prompt.text}}, sampling, [&](const engine::TokenEvent& event) {
+            const double asked = util::seconds();
+            double       last  = asked;
+            const auto   stats = engine.generate({{"user", prompt.text}}, sampling, [&](const engine::TokenEvent& event) {
+                const double now = util::seconds();
+                if (ids.empty()) out.firstToken.push_back(now - asked);
+                else out.gaps.push_back(now - last);
+                last = now;
                 ids.push_back(event.id);
                 return true;
             });
             if (stats.stopReason == "cancelled") return false;
+            out.answerSeconds += last - asked;
+            out.answered += ids.size();
+            out.storageBytes += stats.expertBytesSsd;
             out.promptTokens += stats.promptTokens - stats.reusedTokens;
             out.promptSeconds += stats.promptSeconds;
             out.generatedTokens += stats.generatedTokens;
@@ -242,6 +267,7 @@ Json Session::measure(const settings::Values& values, const Hopeless& hopeless) 
 
         Watch               watch;
         std::vector<double> promptRates, generationRates;
+        std::vector<double> firstTokens, medianGaps, tailGaps, usefulRates;
         Run                 total;
         Outputs             outputs;
         bool                stable = true, dropped = false;
@@ -259,6 +285,10 @@ Json Session::measure(const settings::Values& values, const Hopeless& hopeless) 
             const double generationRate = run.generationSeconds > 0 ? run.generatedTokens / run.generationSeconds : 0;
             if (promptRate > 0) promptRates.push_back(promptRate);
             if (generationRate > 0) generationRates.push_back(generationRate);
+            if (!run.firstToken.empty()) firstTokens.push_back(percentile(run.firstToken, 0.5));
+            if (!run.gaps.empty()) medianGaps.push_back(percentile(run.gaps, 0.5)), tailGaps.push_back(percentile(run.gaps, 0.95));
+            if (run.answerSeconds > 0) usefulRates.push_back(static_cast<double>(run.answered) / run.answerSeconds);
+            total.storageBytes += run.storageBytes, total.promptTokens += run.promptTokens, total.answered += run.answered;
             total.hits += run.hits, total.misses += run.misses, total.drafted += run.drafted, total.accepted += run.accepted;
             if (outputs.empty()) {
                 outputs = std::move(run.outputs);
@@ -271,7 +301,20 @@ Json Session::measure(const settings::Values& values, const Hopeless& hopeless) 
         result.set("inUse", current.inUse).set("engine", description);
         result.set("loadSeconds", reused ? Json() : Json(loadSeconds));
         result.set("promptTokensPerSecond", spread(promptRates)).set("tokensPerSecond", spread(generationRates));
-        result.set("peakRamBytes", std::max(loadPeak, watch.stop())).set("vramBytes", description["vramBytes"]);
+        const std::uint64_t peakRam = std::max(loadPeak, watch.stop());
+        result.set("firstTokenSeconds", spread(firstTokens));
+        result.set("tokenGapSeconds", Json::object().set("p50", spread(medianGaps)).set("p95", spread(tailGaps)));
+        result.set("usefulTokensPerSecond", spread(usefulRates));
+        result.set("promptTokens", total.promptTokens / std::max(1U, level.runs)).set("generatedTokens", total.answered / std::max(1U, level.runs));
+        result.set("peakRamBytes", peakRam).set("vramBytes", description["vramBytes"]);
+        // Each domain with how its figure was had: none of them is an estimate, and none sees more than it says.
+        result.set("memory",
+                   Json::object()
+                       .set("ram", Json::object().set("peakBytes", peakRam).set("how", "resident set of the process, sampled every 100 ms"))
+                       .set("vram", Json::object().set("bytes", description["vramBytes"]).set("how", "allocated by the engine, not sampled"))
+                       .set("storage", Json::object()
+                                           .set("readBytes", total.storageBytes / std::max(1U, level.runs))
+                                           .set("how", "direct reads into the expert arena, per run; pages read behind mapped files are not seen")));
         result.set("expertHitRate", total.hits + total.misses > 0 ? Json(static_cast<double>(total.hits) / static_cast<double>(total.hits + total.misses)) : Json());
         result.set("acceptedDraftRate", total.drafted > 0 ? Json(static_cast<double>(total.accepted) / static_cast<double>(total.drafted)) : Json());
         result.set("stable", stable);
