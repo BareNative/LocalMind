@@ -124,6 +124,9 @@ struct Stats {
     std::uint64_t draftedTokens = 0, acceptedTokens = 0;
     double        draftSeconds = 0;
     std::string   stopReason;               // eos, length, cancelled
+    // Temporary buffers of the session (lm.scratch): the most held at once since the load, what alignment added to it, and
+    // what stays allocated.
+    std::uint64_t scratchPeakBytes = 0, scratchPaddingBytes = 0, scratchReservedBytes = 0;
 };
 
 struct TokenEvent {

@@ -115,6 +115,23 @@ const Scenario misalignedCheckpoint{"A checkpoint whose tensors are at odd addre
     });
 }};
 
+const Scenario temporaryBuffers{"The temporaries of a session are reserved once and counted", [] {
+    given("a synthetic checkpoint and two generations of one conversation from the same state", [] {
+        then("the second reserves nothing more and gives the same tokens", [] {
+            const tiny::Checkpoint checkpoint;
+            const auto             engine = lm::engine::load(checkpoint.info());
+            const auto             first  = ask(*engine, "When is the library open?");
+            const auto             held   = engine->stats();
+            expect(held.scratchPeakBytes > 0 && held.scratchPaddingBytes < held.scratchPeakBytes && held.scratchReservedBytes >= held.scratchPeakBytes, "the figures of the arena");
+            expect(lm::engine::toJson(held)["scratchPeakBytes"].asInt() == static_cast<std::int64_t>(held.scratchPeakBytes), "and they are in the statistics of the API");
+            engine->reset();
+            const auto again = ask(*engine, "When is the library open?");
+            expect(again.ids == first.ids, "the same tokens from buffers used before");
+            expect(engine->stats().scratchReservedBytes == held.scratchReservedBytes, "nothing more is reserved");
+        });
+    });
+}};
+
 const Scenario tinyWarmUp{"The expert caches are filled from the profile before anything is asked", [] {
     given("a synthetic checkpoint and the profile an earlier session left of it", [&] {
         then("warm() brings the experts in a few at a time, what is computed stays the same, and the arena serves them without reading again", [&] {
