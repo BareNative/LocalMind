@@ -62,7 +62,12 @@ Json analyse(std::string_view recording, const Options& options) {
     std::vector<std::uint32_t> usage;                              // [key]
     std::vector<std::uint32_t> follows;                            // [layer of the first][expert][expert of the next]
     std::vector<std::unordered_map<std::int64_t, std::vector<std::uint32_t>>> routed;   // [layer][position]
-    std::vector<std::vector<std::uint32_t>> current;               // [layer]: what was chosen since its last request
+    struct {   // the layer the pass is at, until it has asked the arena or the pass has left it
+        std::size_t                layer = 0;
+        std::vector<std::uint32_t> route;
+        double                     at   = 0;
+        bool                       open = false;
+    } due;
     std::vector<Trial>         trials;
     std::uint64_t              requests = 0, asked = 0, reads = 0, readBytes = 0, adjacent = 0, byPosition = 0, saved = 0;
 
@@ -70,6 +75,44 @@ Json analyse(std::string_view recording, const Options& options) {
         const auto k = value.asInt(-1);
         if (k < 0 || static_cast<std::uint64_t>(k) >= shard.size()) throw std::runtime_error("a recorded expert is out of range");
         return static_cast<std::uint32_t>(k);
+    };
+
+    // The pass is done with a layer: what was fetched ahead for it meets what it read, none when the device had it all, and
+    // the next layer of the same pass is fetched ahead.
+    const auto leave = [&](double now, const std::vector<std::uint32_t>& demanded) {
+        const std::size_t layer = due.layer;
+        for (auto& trial : trials) {
+            auto& ahead = trial.pending[layer];
+            for (const auto k : ahead.keys) {
+                if (std::ranges::find(demanded, k) != demanded.end()) {
+                    ++trial.used;
+                    trial.usedBytes += bytes[k];
+                    if (now - ahead.at < options.readSeconds) ++trial.late;
+                }
+                else
+                    trial.unusedBytes += bytes[k];
+            }
+            ahead.keys.clear();
+            const std::size_t next = layer + 1;
+            if (next >= layers) continue;
+            std::vector<std::pair<std::uint64_t, std::uint32_t>> scored;
+            for (std::size_t e = 0; e < experts; ++e) {
+                const auto k = static_cast<std::uint32_t>(next * experts + e);
+                if (resident[k] != 0 || onDevice[k] != 0) continue;
+                std::uint64_t score = 0;
+                if (trial.follow)
+                    for (const auto a : due.route) score += follows[(layer * experts + a) * experts + e];
+                else score = usage[k];
+                if (score > 0) scored.emplace_back(score, k);
+            }
+            const auto count = std::min<std::size_t>(trial.depth, scored.size());
+            std::ranges::partial_sort(scored, scored.begin() + static_cast<std::ptrdiff_t>(count), [](const auto& a, const auto& b) { return a.first != b.first ? a.first > b.first : a.second < b.second; });
+            trial.pending[next].at = now;
+            for (std::size_t i = 0; i < count; ++i) trial.pending[next].keys.push_back(scored[i].second);
+            trial.issued += count;
+        }
+        due.route.clear();
+        due.open = false;
     };
 
     routes::forEachEvent(
@@ -88,7 +131,7 @@ Json analyse(std::string_view recording, const Options& options) {
             if (shard.size() != layers * experts) throw std::runtime_error("the recording was made without an arena: it has no expert reads to schedule");
             resident.assign(shard.size(), 0), onDevice.assign(shard.size(), 0), usage.assign(shard.size(), 0);
             follows.assign(layers * experts * experts, 0);
-            routed.assign(layers, {}), current.assign(layers, {});
+            routed.assign(layers, {});
             for (const auto& owner : header["cache"]["owners"].items())
                 if (owner.asInt(-1) >= 0) onDevice[key(owner)] = 1;
             for (const auto& held : header["arena"]["experts"].items())
@@ -113,8 +156,9 @@ Json analyse(std::string_view recording, const Options& options) {
                     if (const auto before = routed[static_cast<std::size_t>(l - 1)].find(p); before != routed[static_cast<std::size_t>(l - 1)].end())
                         for (const auto a : before->second)
                             for (const auto b : order) ++follows[(static_cast<std::size_t>(l - 1) * experts + a) * experts + b];
-                auto& now = current[static_cast<std::size_t>(l)];
-                now.insert(now.end(), order.begin(), order.end());
+                if (due.open && due.layer != static_cast<std::size_t>(l)) leave(due.at, {});
+                due.layer = static_cast<std::size_t>(l), due.open = true, due.at = event["t"].asNumber();
+                due.route.insert(due.route.end(), order.begin(), order.end());
                 routed[static_cast<std::size_t>(l)][p] = std::move(order);
             }
             else if (kind == "admit") {
@@ -128,6 +172,7 @@ Json analyse(std::string_view recording, const Options& options) {
                 for (const auto& k : event["k"].items()) onDevice[key(k)] = 1;
             }
             else if (kind == "forget" || kind == "restart") {
+                if (due.open) leave(due.at, {});
                 if (kind == "forget" || event["forget"].asBool()) std::fill(onDevice.begin(), onDevice.end(), 0);
                 if (kind == "restart") std::fill(resident.begin(), resident.end(), 0), std::fill(usage.begin(), usage.end(), 0U);
             }
@@ -135,6 +180,8 @@ Json analyse(std::string_view recording, const Options& options) {
                 if (event["k"].items().empty()) return;
                 const double      now   = event["t"].asNumber();
                 const std::size_t layer = key(event["k"].items().front()) / experts;
+                if (due.open && due.layer != layer) leave(due.at, {});
+                due.layer = layer;
                 ++requests;
                 asked += event["k"].size();
                 std::vector<std::uint32_t> demanded;
@@ -155,41 +202,10 @@ Json analyse(std::string_view recording, const Options& options) {
                     for (std::size_t i = 1; i < sorted.size(); ++i)
                         if (shard[sorted[i]] == shard[sorted[i - 1]] && offset[sorted[i - 1]] + bytes[sorted[i - 1]] == offset[sorted[i]]) ++adjacent, ++saved;
                 }
-                for (auto& trial : trials) {
-                    // What was fetched ahead for this layer meets what it now reads.
-                    auto& ahead = trial.pending[layer];
-                    for (const auto k : ahead.keys) {
-                        if (std::ranges::find(demanded, k) != demanded.end()) {
-                            ++trial.used;
-                            trial.usedBytes += bytes[k];
-                            if (now - ahead.at < options.readSeconds) ++trial.late;
-                        }
-                        else
-                            trial.unusedBytes += bytes[k];
-                    }
-                    ahead.keys.clear();
-                    // And the next layer of the same pass is fetched ahead.
-                    const std::size_t next = layer + 1;
-                    if (next >= layers) continue;
-                    std::vector<std::pair<std::uint64_t, std::uint32_t>> scored;
-                    for (std::size_t e = 0; e < experts; ++e) {
-                        const auto k = static_cast<std::uint32_t>(next * experts + e);
-                        if (resident[k] != 0 || onDevice[k] != 0) continue;
-                        std::uint64_t score = 0;
-                        if (trial.follow)
-                            for (const auto a : current[layer]) score += follows[(layer * experts + a) * experts + e];
-                        else score = usage[k];
-                        if (score > 0) scored.emplace_back(score, k);
-                    }
-                    const auto count = std::min<std::size_t>(trial.depth, scored.size());
-                    std::ranges::partial_sort(scored, scored.begin() + static_cast<std::ptrdiff_t>(count), [](const auto& a, const auto& b) { return a.first != b.first ? a.first > b.first : a.second < b.second; });
-                    trial.pending[next].at = now;
-                    for (std::size_t i = 0; i < count; ++i) trial.pending[next].keys.push_back(scored[i].second);
-                    trial.issued += count;
-                }
-                current[layer].clear();
+                leave(now, demanded);
             }
         });
+    if (due.open) leave(due.at, {});
     if (requests == 0) throw std::runtime_error("the recording asks the arena nothing");
 
     Json prefetch = Json::array();

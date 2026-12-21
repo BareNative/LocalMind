@@ -53,6 +53,16 @@ const Scenario scheduleAnalysis{"The analysis of a recording counts what coalesc
         expect(follow["usedBytes"].asInt() == 200, "and are not waste");
         const auto late = lm::readsched::analyse(twoTokens(), {{2}, 1.0});
         expect(late["prefetch"].items().at(1)["late"].asInt() == 2 && late["prefetch"].items().at(1)["readsAvoided"].asNumber() == 0, "with slow reads they come too late");
+        // A third token finds layer 1 on the device: what was fetched for it is waste, not a later token's gain.
+        std::string skipped = twoTokens();
+        skipped += R"({"e":"lookup","p":2,"l":0,"x":[1,0],"h":[],"t":0.030})" "\n";
+        skipped += R"({"e":"arena","k":[2],"r":[[2,2,6],[3,3,7]],"t":0.031})" "\n";
+        skipped += R"({"e":"lookup","p":2,"l":1,"x":[2,3],"h":[],"t":0.032})" "\n";
+        skipped += R"({"e":"lookup","p":3,"l":0,"x":[1,0],"h":[],"t":0.040})" "\n";
+        skipped += R"({"e":"lookup","p":3,"l":1,"x":[2,3],"h":[],"t":0.042})" "\n";
+        const auto after = lm::readsched::analyse(skipped, {{2}, 0.0007})["prefetch"].items().at(1);
+        expect(after["used"].asInt() == 2, "a layer that asked the arena nothing uses nothing");
+        expect(after["unused"].asInt() == after["issued"].asInt() - 2 && after["unusedBytes"].asInt() == 100 * after["unused"].asInt(), "each prediction is counted once");
         bool refused = false;
         try {
             lm::readsched::analyse("{}\n");
