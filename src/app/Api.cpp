@@ -1388,9 +1388,10 @@ std::string run(const RunOptions& options, const std::function<void(const std::s
             if (out) out(event.text, event.reasoning);
             return true;
         });
+        const Json waited = caller.report();   // before anything that is not the generation
         model->setRouteRecorder(nullptr);
         profile::record(profilePath(info.repository), model->expertUsage());
-        Json result = engine::toJson(stats).set("engine", model->description()).set("loadSeconds", loadSeconds).set("caller", caller.report());
+        Json result = engine::toJson(stats).set("engine", model->description()).set("loadSeconds", loadSeconds).set("caller", waited);
         if (followed) result.set("fixedRoutes", followed->agreement().toJson());
         if (!options.recordRoutes.empty()) {
             std::ofstream file(std::filesystem::path(std::u8string(options.recordRoutes.begin(), options.recordRoutes.end())), std::ios::binary | std::ios::trunc);
