@@ -20,6 +20,7 @@ module;
 #include <initializer_list>
 #include <memory>
 #include <optional>
+#include <set>
 #include <span>
 #include <stdexcept>
 #include <string>
@@ -633,6 +634,7 @@ namespace {
         void wait(const execution::Ticket& ticket) override {
             if (ticket.value == 0) return;
             if (const auto over = tickets.wait(ticket); !over) throw std::runtime_error(over.error().what);
+            if (dropped.contains(ticket.value)) throw std::runtime_error("the results of this program were not waited for in time and are gone");
             deliver(ticket);
         }
 
@@ -893,7 +895,10 @@ namespace {
             if (!current->to.empty()) {
                 current->kept.assign(downloadData, downloadData + current->received);
                 unclaimed.push_back(std::move(*current));
-                if (unclaimed.size() > mostUnclaimed) unclaimed.pop_front();
+                if (unclaimed.size() > mostUnclaimed) {
+                    dropped.insert(unclaimed.front().ticket.value);
+                    unclaimed.pop_front();
+                }
             }
             current.reset();
         }
@@ -1851,6 +1856,7 @@ namespace {
         std::optional<execution::Ticket> expertsRunning;                   // until its fence has been seen
         std::optional<Run>               current;                          // the last program, until its buffers are needed again
         std::deque<Run>                  unclaimed;                        // programs over that nobody has waited for yet
+        std::set<std::uint64_t>          dropped;                          // values of the program tickets whose results were dropped
         execution::Scheduler             tickets{*this, 0, 2, UINT64_MAX};
         bool                             hasIntegerDot = false, integerExperts = false;
         VkShaderModule                   integerShader = VK_NULL_HANDLE, integerQuantShader = VK_NULL_HANDLE;

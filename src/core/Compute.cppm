@@ -263,8 +263,8 @@ public:
     virtual void run(const Program& program) = 0;
 
     /// The same without waiting. The program and what it uploads are read before this returns. The downloads are written by
-    /// wait() and by nothing else, so their pointers only have to be valid then. A ticket left unwaited is forgotten after a
-    /// few later programs.
+    /// wait() and by nothing else, so their pointers only have to be valid then. The results of a ticket left unwaited are dropped after
+    /// a few later programs, and wait() then throws.
     virtual execution::Ticket submit(const Program& program) = 0;
     /// Whether the work of a ticket is over, without waiting. Throws when it failed or was cancelled.
     virtual bool complete(const execution::Ticket& ticket) = 0;

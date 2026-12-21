@@ -604,6 +604,20 @@ void tickets(lm::compute::Device& device) {
     expect(gotCancelled == std::vector<float>(4, -1), "a cancelled ticket writes nothing");
     expect(cancelled || device.complete(c), "waiting for it fails unless it was over before it was cancelled");
 
+    // Left unwaited too long: the results are dropped, and waiting says so rather than leave the old values in place.
+    std::vector<float> late(4, -1);
+    const auto         forgotten = device.submit(program(second, late, 0));
+    std::vector<std::vector<float>> others(6, std::vector<float>(4));
+    for (auto& into : others) (void)device.submit(program(second, into, 16));
+    bool gone = false;
+    try {
+        device.wait(forgotten);
+    }
+    catch (const std::runtime_error&) {
+        gone = true;
+    }
+    expect(gone && late == std::vector<float>(4, -1), "a dropped result is an error");
+
     lm::compute::Program faulty;
     faulty.copy(0, 2, 4);
     bool refused = false;
