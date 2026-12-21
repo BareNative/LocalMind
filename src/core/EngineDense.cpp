@@ -41,6 +41,7 @@ import lm.io;
 import lm.json;
 import lm.kernels;
 import lm.model;
+import lm.timeline;
 import lm.tokenizer;
 import lm.util;
 
@@ -130,6 +131,7 @@ namespace {
             chunkSize = 0;
         }
         std::uint64_t position() const override { return fed.size(); }
+        void          setTimeline(timeline::Timeline* to) override { probe.attach(to); }
         void          setPromptChunk(std::size_t tokens) override { promptChunk = tokens; }
         Stats         generate(const std::vector<ChatMessage>& messages, const SamplingOptions& options, const std::function<bool(const TokenEvent&)>& onToken) override;
         const Tokenizer& tokenizer() const override { return *tokens; }
@@ -194,6 +196,7 @@ namespace {
         std::vector<std::vector<float>> logits;
         Stats                           counters;
         std::vector<std::vector<std::uint32_t>> noExperts;
+        timeline::Probe                         probe;
     };
 
     const std::uint8_t* Dense::bytesOf(const model::Tensor& t) const {
@@ -358,7 +361,10 @@ namespace {
         std::vector<const float*>       sent;   // inputs shared by operations are sent once
         std::size_t                     inputs = 0, outputs = 0;
         const auto                      flush = [&] {
-            if (!operations.empty()) device->run(operations);
+            if (!operations.empty()) {
+                const auto wait = probe.wait(timeline::Queue::deviceCompute);
+                device->run(operations);
+            }
             operations.clear();
             sent.clear();
             inputs = outputs = 0;
@@ -489,10 +495,15 @@ namespace {
             else
                 kernels::dequantizeRow(quantFormat(embedding.storage), row, g.dim, x.data() + t * g.dim);
         }
+        const auto part = probe.part(count == 1 ? timeline::Segment::token : timeline::Segment::chunk, timeline::noLayer, fed.size());
         try {
-            for (auto& layer : layers) {
-                attend(layer, count, x);
-                feedForward(layer, count, x);
+            for (std::size_t i = 0; i < layers.size(); ++i) {
+                {
+                    const auto span = probe.part(timeline::Segment::sparseAttention, static_cast<std::int32_t>(i));
+                    attend(layers[i], count, x);
+                }
+                const auto span = probe.part(timeline::Segment::sharedExpert, static_cast<std::int32_t>(i));
+                feedForward(layers[i], count, x);
             }
         }
         catch (...) {
@@ -503,6 +514,7 @@ namespace {
         logits.assign(wanted, std::vector<float>(g.vocabulary));
         if (wanted == 0) return;
         const DenseTimer   timer(counters.headSeconds);
+        const auto         span = probe.part(timeline::Segment::head);
         std::vector<float> normed(wanted * g.dim), all(wanted * g.vocabulary);
         normalize(finalNorm, wanted, x.data() + (count - wanted) * g.dim, normed.data());
         products(wanted, {{&head, normed.data(), all.data()}});

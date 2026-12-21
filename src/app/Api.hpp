@@ -76,6 +76,9 @@ void onGeneration(std::function<void(const std::string& json)> sink);
 ///                                              {type:"image_url",image_url:{url:"data:..."}} of PNG or JPEG files, when the engine says `images`
 ///                                              answers with the loaded model; the text streams through
 ///                                              onGeneration, the result holds the statistics
+///   timeline  {enabled}                        while enabled, the engine records the spans of each generation and its record in the history
+///                                              carries `criticalPath`: what the engine waited for, by queue, and the segments
+///                                              (lm.timeline). It holds no word of the request
 ///   history   {includeText}                   the last requests (timeline, prompt tokens reused, cache samples, result), oldest first;
 ///                                              the conversations are left out unless includeText is true
 ///   exportHistory {includeText}                the same as JSON lines: {jsonl, count}. Memory only, never written to disk by LocalMind

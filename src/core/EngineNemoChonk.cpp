@@ -62,6 +62,7 @@ import lm.hw;
 import lm.model;
 import lm.tokenizer;
 import lm.image;
+import lm.timeline;
 import lm.vision;
 import lm.util;
 
@@ -190,6 +191,7 @@ namespace {
         void                      clearState();
         const std::vector<float>* forward(std::int32_t token, bool wantLogits) override;
         std::uint64_t             position() const override { return fed.size(); }
+        void                      setTimeline(timeline::Timeline* to) override { probe.attach(to); }
         void                      restartCaches() override;
         bool                      acceptsImages() const override { return seesImages; }
         std::vector<std::int32_t> draft(std::int32_t next) override;
@@ -472,6 +474,12 @@ namespace {
         std::mt19937                                      cacheRandom{12345};
         std::unordered_map<std::string_view, const model::Tensor*> byName;
         std::vector<model::Tensor>                        tensors;
+        timeline::Probe                                   probe;
+        experts::Traffic                                  storeSpanned;   // what the timeline already holds of the reads
+        /// The index of a block of the trunk, or noLayer for the drafter's.
+        std::int32_t layerOf(const Block& b) const { return b.drafter ? timeline::noLayer : static_cast<std::int32_t>(&b - blocks.data()); }
+        /// A program on the device: the engine waits for it. The id of that wait, for the device's own figures.
+        std::uint32_t submit(const compute::Program& program) const;
         std::unique_ptr<Tokenizer>                        tokens;
         std::vector<Block>                                blocks;
         std::unique_ptr<Drafter>                          drafter;
@@ -709,7 +717,7 @@ namespace {
 
     void NemoChonk::resetCounters() {
         counters = Stats{};
-        if (store) storeBefore = store->traffic();
+        if (store) storeBefore = storeSpanned = store->traffic();
     }
 
     void NemoChonk::countStorageReads() {
@@ -718,6 +726,14 @@ namespace {
         counters.expertBytesSsd = traffic.bytes - storeBefore.bytes;
         counters.ssdReads       = traffic.reads - storeBefore.reads;
         counters.ssdReadSeconds = traffic.seconds - storeBefore.seconds;
+        probe.read(traffic.bytes - storeSpanned.bytes, traffic.seconds - storeSpanned.seconds);
+        storeSpanned = traffic;
+    }
+
+    std::uint32_t NemoChonk::submit(const compute::Program& program) const {
+        const auto wait = probe.wait(timeline::Queue::deviceCompute);
+        device->run(program);
+        return wait.id();
     }
 
     void NemoChonk::forgetCachedExperts() {
@@ -1029,7 +1045,7 @@ namespace {
         if (mixersOnDevice > 0) {
             compute::Program program;
             program.zero(0, static_cast<std::uint32_t>(deviceStateSize));
-            device->run(program);
+            submit(program);
         }
         for (Block* b : cachedBlocks()) {
             b->keys.clear();
@@ -1053,7 +1069,7 @@ namespace {
             else std::copy(b.convState.begin(), b.convState.end(), std::copy(b.memory.begin(), b.memory.end(), to));
             to += stateSize(b);
         }
-        if (!program.empty()) device->run(program);
+        if (!program.empty()) submit(program);
     }
 
     void NemoChonk::saveCheckpoint() {
@@ -1073,7 +1089,7 @@ namespace {
             }
             from += stateSize(b);
         }
-        if (!program.empty()) device->run(program);
+        if (!program.empty()) submit(program);
     }
 
     void NemoChonk::restoreJournal(std::size_t token) {
@@ -1088,7 +1104,7 @@ namespace {
         compute::Program program;
         if (journal.onHost) program.upload(journal.device[token].data(), 0, static_cast<std::uint32_t>(deviceStateSize));
         else program.restore(journalStores[token], 0, 0, static_cast<std::uint32_t>(deviceStateSize));
-        device->run(program);
+        submit(program);
     }
 
     void NemoChonk::truncateCaches(std::size_t length) {
@@ -1190,7 +1206,10 @@ namespace {
             else if (p.matrix->packed()) kernels::matvecFp8(p.matrix->codes, p.matrix->exponents, p.matrix->rows, p.matrix->columns, p.x, p.y);
             else kernels::matvecBf16(p.matrix->data, p.matrix->rows, p.matrix->columns, p.x, p.y);
         }
-        if (!onDevice.empty()) device->run(onDevice);
+        if (!onDevice.empty()) {
+            const auto wait = probe.wait(timeline::Queue::deviceCompute);
+            device->run(onDevice);
+        }
     }
 
     void NemoChonk::linear(const Matrix& m, const float* x, float* y, bool round) {
@@ -1212,7 +1231,10 @@ namespace {
         std::size_t                     inputs = 0, outputs = 0;
         std::vector<const float*>       seen;
         const auto                      flush = [&] {
-            if (!onDevice.empty()) device->run(onDevice);
+            if (!onDevice.empty()) {
+                const auto wait = probe.wait(timeline::Queue::deviceCompute);
+                device->run(onDevice);
+            }
             onDevice.clear();
             seen.clear();
             inputs = outputs = 0;
@@ -1464,7 +1486,7 @@ namespace {
             for (std::uint32_t t = 0; t < n; ++t)
                 appendFeedForward(program, b, streamsAt + t * width, mixedAt + t * dim, routed != nullptr ? std::optional(routedAt + t * dim) : std::nullopt, rowsAt + t * row, partialsAt);
             program.download(streamsAt, streamsOf + first * width, n * width);
-            device->run(program);
+            submit(program);
         }
     }
 
@@ -1483,7 +1505,7 @@ namespace {
         program.upload(x, xAt, n * dim);
         appendAttention(program, b, count, xAt, outAt, outAt + n * dim, run);
         program.download(outAt, out, n * dim);
-        device->run(program);
+        submit(program);
         finishAttention(b, run);
     }
 
@@ -1639,7 +1661,7 @@ namespace {
         program.upload(x, xAt, n * dim);
         appendMixer(program, b, count, xAt, outAt, outAt + n * dim, keepFrom, chunk);
         program.download(outAt, out, n * dim);
-        device->run(program);
+        submit(program);
     }
 
     void NemoChonk::appendMixer(compute::Program& program, Block& b, std::size_t count, compute::Address xAt, compute::Address outAt, compute::Address scratch,
@@ -1889,7 +1911,10 @@ namespace {
             else
                 missing.push_back(static_cast<std::uint32_t>(k));
         }
-        if (!slots.empty()) device->submitExperts(slots, latent);
+        if (!slots.empty()) {
+            const auto sent = probe.transfer(timeline::Queue::deviceExperts, timeline::Domain::ram, timeline::Domain::vram, g.latent * sizeof(float));
+            device->submitExperts(slots, latent);
+        }
         counters.expertHits += slots.size();
         counters.expertBytesVram += slots.size() * bytesPerExpert();
         counters.expertMisses += slotOf.empty() ? 0 : missing.size();
@@ -1898,7 +1923,10 @@ namespace {
     void NemoChonk::collectCached(const std::vector<std::uint32_t>& cached, std::vector<float>& outputs) {
         if (cached.empty()) return;
         std::vector<float> fromDevice(cached.size() * g.latent);
-        device->collectExperts(fromDevice.data());
+        {
+            const auto wait = probe.wait(timeline::Queue::deviceExperts, fromDevice.size() * sizeof(float), timeline::Domain::vram, timeline::Domain::ram);
+            device->collectExperts(fromDevice.data());
+        }
         for (std::size_t i = 0; i < cached.size(); ++i) std::copy_n(fromDevice.data() + i * g.latent, g.latent, outputs.data() + cached[i] * g.latent);
     }
 
@@ -1943,6 +1971,7 @@ namespace {
             if (store && !uploads.empty()) {   // the mapped pointers are replaced by those of the arena
                 if (held == nullptr) again = store->request(taken, heat());
                 for (std::size_t u = 0; u < uploads.size(); ++u) {
+                    const auto          wait = probe.wait(timeline::Queue::storage);
                     const std::uint8_t* read = held != nullptr ? held->wait(position[u]) : again.wait(u);
                     if (read == nullptr) {   // the slots just given out hold nothing: the cache starts over
                         forgetCachedExperts();
@@ -1953,7 +1982,10 @@ namespace {
                 }
             }
             if (!uploads.empty()) {
-                device->storeExperts(uploads);
+                {
+                    const auto sent = probe.transfer(timeline::Queue::deviceExperts, timeline::Domain::ram, timeline::Domain::vram, uploads.size() * bytesPerExpert());
+                    device->storeExperts(uploads);
+                }
                 counters.expertUploads += uploads.size();
                 counters.expertUploadBytes += uploads.size() * (g.expertHidden * g.latent + g.expertHidden * g.latent / 16);
             }
@@ -2067,10 +2099,15 @@ namespace {
             // Of the block the program stopped at, if any: the steps after its router left them.
             program.download(updateAt, update.data(), dim);
             program.download(shortcutAt, shortcut.data(), dim);
-            device->run(program);
+            const std::uint32_t waited = submit(program);
             ++counters.tokenPrograms;
 
             const auto spent = device->partSeconds();
+            probe.device(waited, timeline::Segment::residual, spent[residualPart]);
+            probe.device(waited, timeline::Segment::linearAttention, spent[linearPart]);
+            probe.device(waited, timeline::Segment::sparseAttention, spent[sparsePart]);
+            probe.device(waited, timeline::Segment::routedExperts, spent[routedPart]);
+            probe.device(waited, timeline::Segment::sharedExpert, spent[sharedPart]);
             counters.residualSeconds += spent[residualPart];
             counters.linearAttentionSeconds += spent[linearPart];
             counters.sparseAttentionSeconds += spent[sparsePart];
@@ -2094,6 +2131,7 @@ namespace {
             }
             if (halted == blocks.size()) break;
             const Timer timer(counters.routedExpertSeconds);
+            const auto  span = probe.part(timeline::Segment::routedExperts, static_cast<std::int32_t>(halted));
             routedExperts(blocks[halted], shortcut.data(), extra.data());
             next    = halted;
             resumed = true;
@@ -2112,7 +2150,9 @@ namespace {
             submitCached(static_cast<std::size_t>(b.moeIndex), r.order, r.latent.data(), r.cached, r.missing);
         if (r.missing.empty()) return;
         // Touches nothing that the mixer or its products use: the store, the weights and `r`.
-        const auto compute = [this, &b, &r, fromStore] {
+        const auto compute = [this, &b, &r, fromStore, at = probe.here(), by = ahead ? timeline::Queue::helper : timeline::Queue::engine] {
+            const auto span   = probe.aside(at, timeline::Kind::work, by);
+            const auto within = timeline::Context{span.id() != 0 ? span.id() : at.parent, at.segment, at.layer, at.position};
             if (fromStore) {
                 std::vector<std::uint32_t> keys;
                 for (const auto k : r.missing) keys.push_back(static_cast<std::uint32_t>(static_cast<std::size_t>(b.moeIndex) * g.experts + r.order[k]));
@@ -2121,7 +2161,11 @@ namespace {
             kernels::parallelFor(r.missing.size(), 1, [&](std::size_t begin, std::size_t end) {
                 std::vector<float> hidden(g.expertHidden);
                 for (std::size_t m = begin; m < end; ++m) {
-                    const std::uint8_t* read = fromStore ? r.held.wait(m) : nullptr;
+                    const std::uint8_t* read = nullptr;
+                    if (fromStore) {
+                        const auto wait = probe.aside(within, timeline::Kind::wait, timeline::Queue::storage);
+                        read            = r.held.wait(m);
+                    }
                     if (fromStore && read == nullptr) {
                         r.lost = true;
                         continue;
@@ -2140,7 +2184,10 @@ namespace {
 
     void NemoChonk::endExperts(Block& b, Routed& r, float* out) {
         if (r.helper != nullptr) {
-            r.helper->wait();
+            {
+                const auto join = probe.wait(timeline::Queue::helper);   // the mixer is done, the experts it started before are not
+                r.helper->wait();
+            }
             if (const auto failure = r.helper->error()) std::rethrow_exception(failure);
         }
         if (!b.drafter) {
@@ -2194,9 +2241,16 @@ namespace {
                 held = store->request(keys, heat());
             }
             std::atomic<bool> lost{false};
+            const auto        span   = probe.aside(probe.here(), timeline::Kind::work, timeline::Queue::engine);
+            const auto        here   = probe.here();
+            const auto        within = timeline::Context{span.id() != 0 ? span.id() : here.parent, here.segment, here.layer, here.position};
             kernels::parallelFor(some, 1, [&](std::size_t begin, std::size_t end) {
                 for (std::size_t j = first + begin; j < first + end; ++j) {
-                    const std::uint8_t* read = store ? held.wait(j - first) : nullptr;
+                    const std::uint8_t* read = nullptr;
+                    if (store) {
+                        const auto wait = probe.aside(within, timeline::Kind::wait, timeline::Queue::storage);
+                        read            = held.wait(j - first);
+                    }
                     if (store && read == nullptr) {
                         lost = true;
                         continue;
@@ -2257,6 +2311,7 @@ namespace {
     }
 
     const std::vector<float>* NemoChonk::readToken(std::int32_t token, bool wantLogits, std::optional<std::size_t> keep, std::size_t chunk) {
+        const auto part          = probe.part(timeline::Segment::token, timeline::noLayer, fed.size());
         midToken                 = true;
         replacementsLeft         = 24;   // experts that may replace cached ones while this token is computed
         const std::uint16_t* row = embeddingOf(token);
@@ -2270,8 +2325,10 @@ namespace {
         if (whole) tokenOnDevice(keep, chunk);
         for (std::size_t i = 0; i < blocks.size() && !whole; ++i) {
             Block& b = blocks[i];
+            const auto layer = static_cast<std::int32_t>(i);
             {
                 const Timer timer(counters.residualSeconds);
+                const auto  span = probe.part(timeline::Segment::residual, layer);
                 readNorm(b.attention.read, b.attentionNorm, normed.data());
                 if (b.feedForward == 2) readNorm(b.shortcutRead, b.shortcutNorm, shortcut.data());   // before the mixer writes
             }
@@ -2279,18 +2336,22 @@ namespace {
             std::optional<Routed> routed;
             if (helper && b.feedForward == 2) {
                 const Timer timer(counters.routedExpertSeconds);
+                const auto  span = probe.part(timeline::Segment::routedExperts, layer);
                 beginExperts(b, shortcut.data(), routed.emplace(), true);
             }
             if (b.linearAttention) {
                 const Timer timer(counters.linearAttentionSeconds);
+                const auto  span = probe.part(timeline::Segment::linearAttention, layer);
                 linearAttention(b, normed.data(), update.data());
             }
             else {
                 const Timer timer(counters.sparseAttentionSeconds);
+                const auto  span = probe.part(timeline::Segment::sparseAttention, layer);
                 sparseAttention(b, normed.data(), update.data());
             }
             {
                 const Timer timer(counters.residualSeconds);
+                const auto  span = probe.part(timeline::Segment::residual, layer);
                 if (!b.feedForwardOnDevice) {
                     write(b.attention, update.data());
                     if (b.feedForward != 0) readNorm(b.ffn.read, b.ffnNorm, normed.data());
@@ -2299,29 +2360,35 @@ namespace {
             if (b.feedForwardOnDevice) {
                 if (b.feedForward == 2) {
                     const Timer timer(counters.routedExpertSeconds);
+                    const auto  span = probe.part(timeline::Segment::routedExperts, layer);
                     if (!routed) beginExperts(b, shortcut.data(), routed.emplace(), false);
                     endExperts(b, *routed, extra.data());
                 }
                 const Timer timer(counters.sharedExpertSeconds);
+                const auto  span = probe.part(timeline::Segment::sharedExpert, layer);
                 feedForwardSublayerOnDevice(b, 1, residual.data(), update.data(), b.feedForward == 2 ? extra.data() : nullptr);
                 continue;
             }
             if (b.feedForward == 1) {
                 const Timer timer(counters.sharedExpertSeconds);
+                const auto  span = probe.part(timeline::Segment::sharedExpert, layer);
                 feedForward(b.w1, b.w2, normed.data(), update.data());
             }
             else if (b.feedForward == 2) {
                 {
                     const Timer timer(counters.routedExpertSeconds);
+                    const auto  span = probe.part(timeline::Segment::routedExperts, layer);
                     if (!routed) beginExperts(b, shortcut.data(), routed.emplace(), false);
                     endExperts(b, *routed, extra.data());
                 }
                 const Timer timer(counters.sharedExpertSeconds);
+                const auto  span = probe.part(timeline::Segment::sharedExpert, layer);
                 feedForward(b.w1, b.w2, normed.data(), update.data());
                 for (std::size_t i = 0; i < g.dim; ++i) update[i] += extra[i];
             }
             if (b.feedForward != 0) {
                 const Timer timer(counters.residualSeconds);
+                const auto  span = probe.part(timeline::Segment::residual, layer);
                 write(b.ffn, update.data());
             }
         }
@@ -2332,6 +2399,7 @@ namespace {
         for (const Block* b : cachedBlocks()) counters.attentionCacheBytes += b->keys.bytes() + b->values.bytes() + b->indexKeys.bytes();
         if (!wantLogits) return nullptr;
         const Timer timer(counters.headSeconds);
+        const auto  span = probe.part(timeline::Segment::head);
         readOut(normed.data());
         products({{&head, normed.data(), logits.data()}});   // the head works in FP32
         return &logits;
@@ -2358,6 +2426,7 @@ namespace {
                 for (auto& state : journal.device) state.resize(deviceStateSize);
             }
         }
+        const auto part          = probe.part(timeline::Segment::chunk, timeline::noLayer, fed.size());
         midToken                 = true;
         allowance.assign(count, 24);   // experts that may replace cached ones while each token is computed
         // Tokens whose logits are wanted are few (multi-token prediction): each goes in its own program when no expert can stop
@@ -2387,9 +2456,11 @@ namespace {
         std::vector<float> inputs(count * g.dim);
         std::size_t        recurrentOffset = 0;
         for (auto& b : blocks) {
+            const auto layer = layerOf(b);
             for (std::size_t t = 0; t < count; ++t) {   // what the mixer reads
                 load(t);
                 const Timer timer(counters.residualSeconds);
+                const auto  span = probe.part(timeline::Segment::residual, layer);
                 readNorm(b.attention.read, b.attentionNorm, normed.data());
                 std::copy_n(normed.data(), g.dim, inputs.data() + t * g.dim);
                 if (b.feedForward == 2) {
@@ -2399,16 +2470,19 @@ namespace {
             }
             if (b.linearAttention) {
                 const Timer timer(counters.linearAttentionSeconds);
+                const auto  span = probe.part(timeline::Segment::linearAttention, layer);
                 linearAttentionChunk(b, count, inputs.data(), updates.data(), logitsOut != nullptr ? &journal.recurrent : nullptr, recurrentOffset);
                 if (!b.onDevice) recurrentOffset += stateSize(b);
             }
             else {
                 const Timer timer(counters.sparseAttentionSeconds);
+                const auto  span = probe.part(timeline::Segment::sparseAttention, layer);
                 sparseAttentionChunk(b, count, inputs.data(), updates.data());
             }
             for (std::size_t t = 0; t < count && !b.feedForwardOnDevice; ++t) {
                 load(t);
                 const Timer timer(counters.residualSeconds);
+                const auto  span = probe.part(timeline::Segment::residual, layer);
                 write(b.attention, updates.data() + t * g.dim);
                 if (b.feedForward != 0) {
                     readNorm(b.ffn.read, b.ffnNorm, normed.data());
@@ -2419,15 +2493,18 @@ namespace {
             if (b.feedForward == 0) continue;
             if (b.feedForward == 2) {
                 const Timer timer(counters.routedExpertSeconds);
+                const auto  span = probe.part(timeline::Segment::routedExperts, layer);
                 routedExpertsChunk(b, count, shortcuts.data(), extras.data());
             }
             if (b.feedForwardOnDevice) {
                 const Timer timer(counters.sharedExpertSeconds);
+                const auto  span = probe.part(timeline::Segment::sharedExpert, layer);
                 feedForwardSublayerOnDevice(b, count, state.data(), updates.data(), b.feedForward == 2 ? extras.data() : nullptr);
                 continue;
             }
             {
                 const Timer timer(counters.sharedExpertSeconds);
+                const auto  span = probe.part(timeline::Segment::sharedExpert, layer);
                 feedForwardChunk(b.w1, b.w2, count, mixes.data(), updates.data());
                 if (b.feedForward == 2)
                     for (std::size_t i = 0; i < count * g.dim; ++i) updates[i] += extras[i];
@@ -2435,6 +2512,7 @@ namespace {
             for (std::size_t t = 0; t < count; ++t) {
                 load(t);
                 const Timer timer(counters.residualSeconds);
+                const auto  span = probe.part(timeline::Segment::residual, layer);
                 write(b.ffn, updates.data() + t * g.dim);
                 store(t);
             }
@@ -2455,6 +2533,7 @@ namespace {
         if (logitsOut == nullptr) return;
 
         const Timer        timer(counters.headSeconds);
+        const auto         head_ = probe.part(timeline::Segment::head);
         std::vector<float> read(count * g.dim), all(count * g.vocabulary);
         for (std::size_t t = 0; t < count; ++t) {
             load(t);
@@ -2535,6 +2614,7 @@ namespace {
     }
 
     void NemoChonk::propose(std::int32_t next, std::size_t count, const SamplingOptions& options, std::mt19937_64& random, std::vector<std::int32_t>& chunk, std::vector<Distribution>& from) {
+        const auto         part   = probe.part(timeline::Segment::draft, timeline::noLayer, fed.size());
         std::vector<float> hidden = drafter->hidden, out(g.dim);
         Block&             b      = drafter->block;
         const std::size_t  rows   = b.keys.rows();
@@ -2639,7 +2719,11 @@ namespace {
         if (!pictures.empty() && !seesImages) throw std::runtime_error("the model does not accept images");
         if (prompt.size() > g.maxPositions) throw std::runtime_error("the prompt has " + std::to_string(prompt.size()) + " tokens, more than the context window of " + std::to_string(g.maxPositions));
         const double              start  = util::seconds();
-        if (!pictures.empty() && !showImages(prompt, pictures, options.cancelled)) {
+        const auto encodeImages = [&] {
+            const auto part = probe.part(timeline::Segment::vision, timeline::noLayer, 0);
+            return showImages(prompt, pictures, options.cancelled);
+        };
+        if (!pictures.empty() && !encodeImages()) {
             resetCounters();
             counters.stopReason = "cancelled";
             return counters;
