@@ -112,6 +112,9 @@ const Scenario refusals{"A segment that cannot run safely is refused before it i
             expect(fault(node("n", {{0, 0, 8}}, {{0, 4, 12}})) == static_cast<int>(segment::Fault::overlap), "an output over its input");
             expect(fault(node("n", {}, {{0, 0, 8}, {0, 4, 12}})) == static_cast<int>(segment::Fault::overlap), "two outputs that share bytes");
         });
+        then("an empty range shares no byte, wherever it lies", [&] {
+            expect(fault(node("n", {{0, 4, 4}}, {{0, 0, 8}})) == -1, "an empty read inside an output");
+        });
         then("a node in place writes exactly what it reads", [&] {
             auto exact    = node("round", {{0, 0, 8}}, {{0, 0, 8}});
             exact.inPlace = true;

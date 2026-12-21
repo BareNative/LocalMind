@@ -43,7 +43,7 @@ struct Range {
     std::uint64_t begin = 0, end = 0;
 
     bool empty() const { return begin == end; }
-    bool overlaps(const Range& other) const { return buffer == other.buffer && begin < other.end && other.begin < end; }
+    bool overlaps(const Range& other) const { return buffer == other.buffer && !empty() && !other.empty() && begin < other.end && other.begin < end; }
     bool contains(const Range& other) const { return buffer == other.buffer && begin <= other.begin && other.end <= end; }
     bool operator==(const Range&) const = default;
 };
