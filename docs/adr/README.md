@@ -63,3 +63,4 @@ qui suit les choix existants n'en demande pas.
 | [0040](0040-enregistrer-les-routes-et-rejouer-les-decisions.md) | Enregistrer les routes, et rejouer les décisions de cache avec le code du moteur | proposée |
 | [0044](0044-voie-de-lecture-separee-de-l-arene.md) | Séparer la voie de lecture de l'arène des experts | proposée |
 | [0045](0045-io-uring-mesure-et-ecarte.md) | Garder le pool de fils : `io_uring` mesuré et non adopté | proposée |
+| [0046](0046-lectures-a-la-demande.md) | Lire les experts à la demande, sans regroupement, tri ni anticipation | proposée |

@@ -42,6 +42,7 @@ import lm.profile;
 import lm.routes;
 import lm.readbench;
 import lm.readcaps;
+import lm.readsched;
 import lm.io;
 import lm.records;
 import lm.settings;
@@ -1237,6 +1238,7 @@ std::string readBenchmark(const ReadBenchmarkOptions& options) {
         }
         else
             workload = readbench::recorded(recordingText(options.recording), shards, options.gapSeconds);
+        if (options.byPosition) readbench::byPosition(workload);
         readbench::Options how;
         how.only        = options.routes;
         how.passes      = options.passes;
@@ -1244,6 +1246,15 @@ std::string readBenchmark(const ReadBenchmarkOptions& options) {
         how.keepAwake   = options.keepAwake;
         how.verify      = options.verify;
         return readbench::run(workload, how).dump();
+    }
+    catch (const std::exception& e) {
+        return Json::object().set("error", e.what()).dump();
+    }
+}
+
+std::string scheduleRoutes(const std::string& file) {
+    try {
+        return readsched::analyse(recordingText(file)).dump();
     }
     catch (const std::exception& e) {
         return Json::object().set("error", e.what()).dump();

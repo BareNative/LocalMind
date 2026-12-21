@@ -91,12 +91,13 @@ void usage() {
               "      [--cpu | --gpu <vulkan index>] [the settings below]\n"
               "\n"
               "  --replay-routes <file>         play a recording of routes against the cache policy (no model needed)\n"
+              "  --schedule-routes <file>       what coalescing, ordering and prefetch would have done on a recording\n"
               "\n"
               "  --read-capability <file|directory|owner/name>  what the files and their volume offer to expert reads\n"
               "  --read-benchmark <file|directory|owner/name>   replay expert reads through each read route and print the figures\n"
               "      [--from-routes <file>]     the requests of a recording of routes (default: a synthetic pattern)\n"
               "      [--route <name>]           direct, buffered, mapped; uring[-fixed|-sqpoll], iocp, dispatch, rdadvise by system\n"
-              "      [--bursts n] [--gap-ms n] [--passes n] [--load threads] [--no-keep-awake] [--no-verify]\n"
+              "      [--bursts n] [--gap-ms n] [--passes n] [--load threads] [--by-position] [--no-keep-awake] [--no-verify]\n"
               "\n"
               "  --benchmark <owner/name>       measure a local model and print the figures as JSON (Ctrl+C: stop)\n"
               "      [--level quick|thorough] [the settings below]\n"
@@ -194,6 +195,12 @@ int main(int argc, char** argv) {
         }
         else if (a == "--no-keep-awake") reading.keepAwake = false;
         else if (a == "--no-verify") reading.verify = false;
+        else if (a == "--schedule-routes") {   // needs no model: nothing is started
+            const auto result = lm::api::scheduleRoutes(next());
+            std::puts(result.c_str());
+            return result.find("\"error\":") == std::string::npos ? 0 : 1;
+        }
+        else if (a == "--by-position") reading.byPosition = true;
         else if (a == "--effort") run.reasoningEffort = next();
         else if (a == "--max-tokens") run.maxTokens = static_cast<unsigned>(std::stoul(next()));
         else if (a == "--temperature") run.temperature = std::stof(next());

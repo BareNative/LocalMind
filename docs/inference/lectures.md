@@ -68,3 +68,11 @@ un refus. Puis, sur le plus gros fichier : la durée et le débit de lectures à
 
 La fiche des fichiers est jointe au résultat du banc. Le planificateur ne la lit pas : ses domaines mémoire et ses
 accélérateurs viennent de l'inventaire de #196.
+
+## Ordonnancement
+
+`--schedule-routes <enregistrement>` compte, sur les demandes d'une course, ce qu'auraient fait le regroupement des extents
+voisins, la lecture par position et l'anticipation de la couche suivante, par l'usage (`usage`) ou par ce qui a suivi les
+experts choisis (`follow`). Une prédiction n'utilise que ce que la course avait vu ; une lecture anticipée est `late` quand
+moins de 0,7 ms séparent sa demande de son usage. Aucun modèle n'est chargé. `--read-benchmark --by-position` demande les
+experts d'une rafale dans l'ordre des fichiers. Les résultats sont dans l'[ADR 0046](../adr/0046-lectures-a-la-demande.md).

@@ -24,6 +24,7 @@ src/core/            le cœur, en modules C++23 (aucun en-tête propre ; les en-
   ExpertStore.cppm     lm.experts    arène RAM des experts routés, remplie par une voie de lecture (ADR 0013), SSD tenu éveillé sous Linux (ADR 0027)
   ReadBench.cppm       lm.readbench  rejoue les lectures d'experts par chaque voie et compare les octets (--read-benchmark)
   ReadCaps.cppm        lm.readcaps   ce qu'un fichier de poids et son volume offrent aux lectures (--read-capability)
+  ReadSchedule.cppm    lm.readsched  ce qu'un autre ordonnancement aurait fait d'une course enregistrée (--schedule-routes)
   Profile.cppm         lm.profile    profil d'usage des experts, gardé d'une session à l'autre (ADR 0014)
   Gguf.cppm            lm.gguf       conteneur GGUF : métadonnées et table des tenseurs, lus des premiers octets (ADR 0019)
   Timeline.cppm        lm.timeline   spans d'une génération tracée : segments, files, domaines mémoire, attentes exposées (ADR 0039)
