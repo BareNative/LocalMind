@@ -92,6 +92,7 @@ void usage() {
               "\n"
               "  --replay-routes <file>         play a recording of routes against the cache policy (no model needed)\n"
               "\n"
+              "  --read-capability <file|directory|owner/name>  what the files and their volume offer to expert reads\n"
               "  --read-benchmark <file|directory|owner/name>   replay expert reads through each read route and print the figures\n"
               "      [--from-routes <file>]     the requests of a recording of routes (default: a synthetic pattern)\n"
               "      [--route <name>]           direct, buffered or mapped (repeatable; default: all)\n"
@@ -133,6 +134,7 @@ int main(int argc, char** argv) {
     lm::api::RunOptions                 run;
     lm::api::BenchmarkOptions           measuring;
     lm::api::ReadBenchmarkOptions       reading;
+    std::string                         capability;
     const auto                          flags = lm::api::settingFlags();
     for (std::size_t i = 0; i < arguments.size(); ++i) {
         const auto& a    = arguments[i];
@@ -167,6 +169,7 @@ int main(int argc, char** argv) {
             return result.find("\"error\":") == std::string::npos && result.find("\"differences\":0,") != std::string::npos ? 0 : 1;
         }
         else if (a == "--read-benchmark") reading.target = next();
+        else if (a == "--read-capability") capability = next();
         else if (a == "--from-routes") reading.recording = next();
         else if (a == "--route") reading.routes.push_back(next());
         else if (a == "--bursts" || a == "--passes" || a == "--load") {
@@ -256,7 +259,7 @@ int main(int argc, char** argv) {
         }
     }
 
-    const bool serving = run.repository.empty() && oneShot.empty() && measuring.repository.empty() && reading.target.empty();
+    const bool serving = run.repository.empty() && oneShot.empty() && measuring.repository.empty() && reading.target.empty() && capability.empty();
 #if defined(__linux__)
     // No display server (SSH session, container): the window cannot exist, the browser interface can.
     if (serving && !headless && std::getenv("DISPLAY") == nullptr && std::getenv("WAYLAND_DISPLAY") == nullptr) {
@@ -302,6 +305,12 @@ int main(int argc, char** argv) {
         std::fprintf(stderr, "\n%s\n", stats.c_str());
         lm::api::stop();
         return stats.find("\"error\"") == std::string::npos ? 0 : 1;
+    }
+    if (!capability.empty()) {
+        const auto result = lm::api::readCapability(capability);
+        std::puts(result.c_str());
+        lm::api::stop();
+        return result.find("\"error\":") == std::string::npos ? 0 : 1;
     }
     if (!reading.target.empty()) {
         const auto result = lm::api::readBenchmark(reading);

@@ -33,6 +33,7 @@ import lm.experts;
 import lm.io;
 import lm.json;
 import lm.kernels;
+import lm.readcaps;
 import lm.reads;
 import lm.routes;
 import lm.util;
@@ -450,7 +451,10 @@ Json run(const Workload& workload, const Options& options, const std::vector<Rou
         }
         results.push(std::move(one));
     }
-    Json out = Json::object().set("workload", std::move(described)).set("routes", std::move(results));
+    Json out   = Json::object().set("workload", std::move(described));
+    Json files = Json::array();
+    for (const auto& path : workload.paths) files.push(readcaps::toJson(readcaps::probe(path)));
+    out.set("files", std::move(files)).set("routes", std::move(results));
     if (!broken.empty() && (!options.only.empty() || ran == 0)) out.set("error", broken);
     if (!failed.empty()) out.set("error", failed);
     return out;

@@ -1,0 +1,62 @@
+// SPDX-License-Identifier: EUPL-1.2
+// Author: Ambroise Leclerc
+// Created: 2026-12-21
+//
+// LocalMind — tests
+// Role: Scenarios of what is told of a weight file for expert reads: its size, the alignment asked, refusals and read times.
+// Thread: main thread | Alloc: heap
+// LLM: What a file system offers differs between machines: only what every one of them must say is expected
+
+#include <cstddef>
+#include <filesystem>
+#include <fstream>
+#include <random>
+#include <string>
+#include <system_error>
+
+#include <webfront/testing/bdd/Core.hpp>
+
+#include "Support.hpp"
+
+import lm.json;
+import lm.readcaps;
+
+using namespace webfront::bdd;
+namespace readcaps = lm::readcaps;
+
+namespace {
+
+const Scenario alignmentRefusals{"An alignment the engine does not meet refuses direct reads", [] {
+    given("what a system asks of offsets and of addresses", [] {});
+    then("each is judged on its own, and silence is not a refusal", [] {
+        expect(readcaps::misaligned({}, 4096).empty(), "nothing said");
+        expect(readcaps::misaligned({512, 4}, 4096).empty(), "less than is used");
+        expect(readcaps::misaligned({8192, 4}, 4096).find("offsets") != std::string::npos, "offsets and lengths");
+        expect(readcaps::misaligned({512, 8192}, 4096).find("addresses") != std::string::npos, "addresses");
+    });
+}};
+
+const Scenario fileCapability{"A weight file is described with what reading it costs", [] {
+    given("a file of 100 000 bytes and one that is not there", [] {});
+    then("the first has its size and read times for the sizes it can hold, the second a refusal", [] {
+        std::mt19937 random(std::random_device{}());
+        const auto   path = std::filesystem::temp_directory_path() / ("localmind-readcaps-" + std::to_string(random()));
+        {
+            std::ofstream out(path, std::ios::binary);
+            for (std::size_t i = 0; i < 100'000; ++i) out.put(static_cast<char>(i));
+        }
+        const auto file = readcaps::probe(path.string());
+        expect(file.bytes == 100'000, "its size");
+        expect(file.direct == file.refusal.empty(), "direct reads, or why not");
+        const auto times = readcaps::latencies(path.string(), {4096, 1 << 20}, {1, 2}, 4);
+        expect(times.size() == 2 && times[0].size == 4096 && times[0].depth == 1 && times[1].depth == 2, "each depth of the size that fits");
+        expect(times[0].p95Ms >= times[0].p50Ms && times[0].GBps > 0, "with their spread");
+        std::error_code ignored;
+        std::filesystem::remove(path, ignored);
+        const auto gone = readcaps::probe(path.string());
+        expect(!gone.direct && !gone.refusal.empty(), "a missing file says so");
+        expect(readcaps::toJson(gone)["refusal"].asString() == gone.refusal, "and reports it");
+    });
+}};
+
+}   // namespace
