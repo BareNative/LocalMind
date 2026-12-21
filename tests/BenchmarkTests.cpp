@@ -82,6 +82,8 @@ const Scenario figures{"Figures of several runs are given as their median, least
         then("the spread is theirs and the first difference of each prompt is told", [&] {
             expect(bench::spread({3, 1, 2}).dump() == R"({"median":2,"min":1,"max":3})", "an odd count");
             expect(bench::spread({4, 1, 2, 3})["median"].asNumber() == 2.5 && bench::spread({}).isNull(), "an even count, and none");
+            expect(bench::percentile({4, 1, 3, 2}, 0.5) == 2.5 && bench::percentile({1, 2, 3, 4, 5}, 0.95) == 4.8 && bench::percentile({7}, 0.95) == 7 && bench::percentile({}, 0.5) == 0,
+                   "percentiles, between the two nearest values");
             const auto level = tinyLevel();
             const auto found = bench::divergences(level, {{1, 2, 3}, {4, 5}}, {{1, 2, 3}, {4, 6}});
             expect(found.dump() == R"([{"prompt":"loan","token":1}])", "where the second prompt leaves the reference");
@@ -111,10 +113,20 @@ const Scenario measuring{"A benchmark measures configurations one after the othe
             expect(all.size() == 4 && !result["cancelled"].asBool(true), "every configuration has a result");
             expect(loads == 2, "a prompt chunk is applied to the loaded engine, a load setting takes a new one");
             expect(all[0]["tokensPerSecond"]["median"].asNumber() > 0 && all[0]["promptTokensPerSecond"]["min"].asNumber() > 0 && all[0]["peakRamBytes"].asNumber() > 0, "speeds and memory");
+            expect(all[0]["firstTokenSeconds"]["median"].asNumber() > 0 && all[0]["tokenGapSeconds"]["p50"]["median"].asNumber() > 0 &&
+                       all[0]["tokenGapSeconds"]["p95"]["median"].asNumber() >= all[0]["tokenGapSeconds"]["p50"]["median"].asNumber() && all[0]["usefulTokensPerSecond"]["median"].asNumber() > 0,
+                   "what a caller waits for: the first token, the gaps between the others, and the tokens per second of the whole answer");
+            expect(all[0]["generatedTokens"].asInt() > 0 && all[0]["promptTokens"].asInt() > 0, "the shape of what was measured");
+            expect(all[0]["memory"]["storage"]["readBytes"].asNumber() > 0 && !all[0]["memory"]["ram"]["how"].asString().empty() && !all[0]["memory"]["vram"]["how"].asString().empty(),
+                   "each memory domain says how its figure was had");
             expect(all[0]["stable"].asBool(false) && all[0]["loadSeconds"].isNumber() && all[1]["loadSeconds"].isNull(), "the same ids each run; only a load is timed");
             expect(all[1]["divergences"].items().empty() && all[3]["divergences"].items().empty(), "settings declared identical do not diverge");
             expect(!all[2]["error"].asString().empty(), "the configuration that does not load says why");
             expect(std::is_sorted(fractions.begin(), fractions.end()) && !fractions.empty() && fractions.back() <= 1, "the progress only grows");
+            bench::Session session(tinyLevel(), load);
+            const auto     dropped = session.measure({}, [](double, double) { return true; });
+            expect(dropped["dropped"].asBool() && dropped["generatedTokens"].asInt() == all[0]["generatedTokens"].asInt() && dropped["promptTokens"].asInt() == all[0]["promptTokens"].asInt(),
+                   "a configuration dropped after one run is averaged over that run");
         });
     });
 }};
@@ -183,6 +195,10 @@ const Scenario keptResults{"Benchmark results are kept, and those that no longer
             auto       changed = inventory;
             changed.gpus[0].driver = "driver 2";
             expect(why(lm::records::context(changed, model, "0.2.0", 1)) == std::vector<std::string>{"driver"}, "a new driver");
+            auto rebuilt = now;
+            rebuilt.set("build", "another compiler");
+            expect(!now["build"].asString().empty() && why(rebuilt) == std::vector<std::string>{"build"}, "another build");
+            expect(now["build"].asString().find("native=") != std::string::npos, "with the type and the flags CMake built it with");
             changed.gpus[0].name = "another card";
             expect(why(lm::records::context(changed, model, "0.2.0", 1)) == std::vector<std::string>{"machine"}, "another card");
             auto other      = model;

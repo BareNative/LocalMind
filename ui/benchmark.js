@@ -10,7 +10,7 @@
 import { fr, fr0, h } from "/dom.js";
 
 const GiB = 2 ** 30;
-const reasons = { machine: "la machine", driver: "le pilote", model: "le modèle", version: "la version de LocalMind", prompts: "les prompts du benchmark" };
+const reasons = { machine: "la machine", driver: "le pilote", model: "le modèle", version: "la version de LocalMind", build: "la compilation de LocalMind", prompts: "les prompts du benchmark" };
 const levels = [["quick", "Rapide (2 prompts, 3 courses)"], ["thorough", "Complet (6 prompts, 5 courses)"]];
 
 const gio = bytes => bytes == null ? "–" : `${fr.format(bytes / GiB)} Gio`;

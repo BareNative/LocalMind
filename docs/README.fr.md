@@ -181,12 +181,13 @@ build/localmind --benchmark <owner/name> [--level quick|thorough] [réglages]
 
 mesure les réglages donnés (sans aucun, ce que LocalMind ferait) après la référence (processeur seul, sans prédiction
 multi-tokens) avec un jeu fixe de prompts, et écrit du JSON : temps de chargement, tokens par seconde sur le prompt et en
-génération (médiane, plus petite et plus grande des courses), mémoire, taux de succès du cache d'experts, brouillons acceptés,
+génération (médiane, plus petite et plus grande des courses), délai du premier jeton, médiane et 95e centile des écarts entre jetons,
+jetons par seconde d'une réponse entière, mémoire par domaine, taux de succès du cache d'experts, brouillons acceptés,
 et l'endroit où les sorties s'écartent de celles de la référence ([ADR 0029](adr/0029-mesurer-les-configurations.md)).
 Ctrl+C l'arrête. Sur la machine de développement, un benchmark rapide de Mistral 5 Nano prend environ cinq minutes.
 
 Les résultats sont gardés dans le dossier de données de LocalMind avec ce sur quoi ils ont été mesurés : machine, pilotes des
-GPU, révision du modèle, version de LocalMind. `--benchmark-results <owner/name>` les écrit et dit de chacun pourquoi il ne
+GPU, révision du modèle, version de LocalMind et sa compilation. `--benchmark-results <owner/name>` les écrit et dit de chacun pourquoi il ne
 vaut plus quand l'un d'eux a changé. Rien ne quitte la machine.
 
 `--benchmark <owner/name> --optimise` cherche les réglages les plus rapides, un à la fois, et ne garde une valeur que si elle
