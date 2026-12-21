@@ -1,4 +1,4 @@
-# 0043. Mesurer des liens orientés, par taille et sous charge
+# 0047. Mesurer des liens orientés, par taille et sous charge
 
 - **Statut** : proposée
 - **Date** : 2026-12-21
@@ -11,7 +11,7 @@ tranches d'activation ou un expert pendant que le processeur calcule et que le S
 
 ## Décision
 
-- Un lien va d'un domaine mémoire du catalogue (ADR 0040) vers un autre, sous une charge : repos, fils du processeur qui
+- Un lien va d'un domaine mémoire du catalogue (ADR 0044) vers un autre, sous une charge : repos, fils du processeur qui
   déplacent de la mémoire, lectures du disque des modèles, trafic inverse sur une seconde file.
 - Il garde la médiane et le 95e centile du temps de soumission à la fin, pour 4 Kio, 16 Kio, 256 Kio, un expert de
   Mistral 5 Nano et 64 Mio.
