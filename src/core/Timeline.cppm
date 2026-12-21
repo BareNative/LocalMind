@@ -49,6 +49,28 @@ inline const char* name(Clock value) { return clockNames[static_cast<std::size_t
 
 inline constexpr std::int32_t noLayer = -1;
 
+/// What the host saw of the submissions of a device, summed: what a span under a wait does not separate. Host seconds.
+struct DeviceActivity {
+    std::uint64_t programs = 0, expertBatches = 0, immediate = 0;   // submissions: programs, experts, those waited for at once
+    double        recording = 0;       // writing command buffers and handing them to the queue
+    double        programWait = 0;     // blocked on the fence of a program
+    double        expertWait = 0;      // blocked on the fence of the experts
+    double        immediateWait = 0;   // blocked on an immediate one: a product or an attention outside a program, a copy
+                                       // into a cache of the device
+    double        readback = 0;        // copying results out of the memory the device wrote
+    double        idle = 0;            // nothing known to be queued between two submissions: a lower bound of the time the
+                                       // device had nothing to do, since the end of a work is seen when it is waited for
+
+    DeviceActivity& operator+=(const DeviceActivity& other) { return combine(other, 1); }
+    DeviceActivity& operator-=(const DeviceActivity& other) { return combine(other, -1); }
+    DeviceActivity& combine(const DeviceActivity& o, int sign) {
+        programs += sign * o.programs, expertBatches += sign * o.expertBatches, immediate += sign * o.immediate;
+        recording += sign * o.recording, programWait += sign * o.programWait, expertWait += sign * o.expertWait;
+        immediateWait += sign * o.immediateWait, readback += sign * o.readback, idle += sign * o.idle;
+        return *this;
+    }
+};
+
 struct Span {
     std::uint32_t id = 0, parent = 0;   // 1-based; 0: none
     Segment       segment = Segment::token;

@@ -580,7 +580,8 @@ void tickets(lm::compute::Device& device) {
         p.download(at + 8, to.data(), 4);
         return p;
     };
-    lm::compute::Program one = program(first, gotFirst, 0);
+    const auto           before = device.activity();
+    lm::compute::Program one    = program(first, gotFirst, 0);
     const auto           a   = device.submit(one);
     one.clear();   // read before submit() returned
     first.assign(4, 0);
@@ -591,6 +592,9 @@ void tickets(lm::compute::Device& device) {
     expect(device.complete(a), "the first is over");
     device.wait(a);
     expect(gotFirst == std::vector<float>({1, 2, 3, 4}), "its results were kept while the second ran");
+    auto spent = device.activity();
+    spent -= before;
+    expect(spent.programs == 2 && spent.expertBatches == 0 && spent.recording > 0 && spent.readback > 0 && spent.programWait >= 0 && spent.idle >= 0, "both submissions are counted");
 
     const auto c = device.submit(program(second, gotCancelled, 0));
     device.cancel(c);

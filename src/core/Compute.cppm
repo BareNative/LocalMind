@@ -20,6 +20,7 @@ module;
 export module lm.compute;
 import lm.segment;
 import lm.execution;
+import lm.timeline;
 
 export namespace lm::compute {
 
@@ -311,6 +312,9 @@ public:
 
     /// Seconds the last program spent in each part it marked, from the clock of the device (zeros without one).
     virtual std::array<double, Program::parts> partSeconds() const = 0;
+    /// What the submissions of this device have cost the host since it was opened. The idle time that precedes the next
+    /// submission is not counted, so that what two calls differ by holds none from before the first.
+    virtual timeline::DeviceActivity activity() = 0;
 
     /// The sizes of what the programs run on, as they are now.
     virtual Geometry geometry() const = 0;
