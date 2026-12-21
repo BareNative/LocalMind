@@ -569,8 +569,9 @@ GpuBench benchGpuTransfer(int vulkanIndex, const Progress& progress, const std::
             vkCreateCommandPool(device, &poolInfo, nullptr, &backPool) == VK_SUCCESS && vkCreateFence(device, &fenceInfo, nullptr, &backFence) == VK_SUCCESS) {
             VkCommandBuffer backCommand = VK_NULL_HANDLE;
             commandInfo.commandPool     = backPool;
-            vkAllocateCommandBuffers(device, &commandInfo, &backCommand);
+            const bool allocated        = vkAllocateCommandBuffers(device, &commandInfo, &backCommand) == VK_SUCCESS;
             for (const bool up : {true, false}) {
+                if (!allocated) break;   // the reverse traffic stays unknown
                 VkCommandBufferBeginInfo begin{};
                 begin.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO;
                 vkResetCommandBuffer(backCommand, 0);
