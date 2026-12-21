@@ -186,6 +186,27 @@ moteur ne fait pas pour ses experts. Dans les courses ci-dessus, aucun expert n'
 l'ADR 0051 reste : le moteur garde le tampon intermédiaire. La revoir demanderait une arène alignée sur 16 Kio et un chemin
 qui envoie des experts à la carte pendant la génération.
 
+### Arène paginable ou verrouillée
+
+`--arena-paging` remplit une arène de 1 Gio (321 experts) avec les premiers experts du modèle, la verrouille ou non (`mlock`),
+puis, trois fois, écrit une page sur quatre d'une mémoire aléatoire de la taille de « pression » et relit chaque expert de
+l'arène en le parcourant en entier. L'arène est laissée seule pendant ce temps, comme entre deux tours de conversation. Médiane
+de trois courses, temps d'un expert en ms ; la relecture d'un expert depuis le SSD, cache vidé, prend 1,2 à 1,4 ms.
+
+| Pression | Paginable, p50 | p95 | p99 | max | Verrouillée, p50 | p95 | p99 | max |
+|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+| avant (arène juste remplie) | 0,17 | 0,18 | 0,19 | 0,22 | 0,18 | 0,19 | 0,2 | 0,2 |
+| 4 Gio | 0,17 | 0,18 | 0,2 | 0,24 | 0,17 | 0,18 | 0,2 | 0,21 |
+| 8 Gio | 0,17 | 0,18 | 0,2 | 0,22 | 0,17 | 0,18 | 0,19 | 0,22 |
+| 12 Gio | 13,3 | 34,5 | 54,9 | 79,5 | 0,17 | 0,18 | 0,19 | 0,58 |
+| 16 Gio | 14,4 | 46,8 | 77,2 | 156 | 0,18 | 0,19 | 0,23 | 0,93 |
+
+Tant que le système a de quoi les garder, les pages de l'arène restent en mémoire. Dès qu'il swappe (jusqu'à 11 Go de swap
+occupés pendant ces courses), relire un expert paginable coûte **onze fois sa relecture depuis le SSD**, et jusqu'à cent
+fois. L'arène verrouillée ne varie pas, et les octets sont ceux d'avant dans toutes les courses. Les deux arènes comptent le
+même 1 Gio : verrouiller reprend à d'autres programmes la mémoire que le système leur aurait laissée. Ce banc ne mesure pas
+l'effet de ce transfert sur eux.
+
 ## Statut de chaque piste
 
 *Adoptée* : dans le moteur ou le banc. *Écartée* : mesurée ici, sans gain. *Différée* : non mesurée, avec ce qui manque.
@@ -203,7 +224,8 @@ Une voie non adoptée n'est pas activée dans le moteur.
 | Ordre par échéance | sans objet | le moteur attend une demande avant la suivante |
 | Changements de sujet, vérification spéculative, rejeu à routes fixes en direct | différée | des courses enregistrées qui les contiennent |
 | Alignements de décalage, longueur et adresse | mesurés | `--read-capability` ; la fenêtre de 4096 octets suffit sur ce volume |
-| Arène paginable, verrouillée ou partagée, NUMA, double tampon, formats compacts | différée | une machine à plusieurs nœuds pour NUMA ; des variantes d'arène à comparer |
+| Arène paginable ou verrouillée | mesurée, non adoptée | [ADR 0053](../adr/0053-ne-pas-verrouiller-l-arene-des-experts.md) ; sous macOS seulement |
+| Arène partagée, NUMA, double tampon, formats compacts | différée | une machine à plusieurs nœuds pour NUMA ; des variantes d'arène à comparer |
 | Disque seul contre volume en bandes | mesuré | ci-dessus |
 | Disques indépendants, contention du swap et d'autres lecteurs | différée | des fragments répartis sur deux disques ; un disque sans swap |
 

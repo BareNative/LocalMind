@@ -1327,6 +1327,20 @@ std::string readBenchmark(const ReadBenchmarkOptions& options) {
     }
 }
 
+std::string arenaPaging(const std::string& target, unsigned long long arenaMib, unsigned long long pressureMib) {
+    try {
+        readbench::Synthetic shape;
+        shape.bursts = 1;
+        readbench::Paging how;
+        how.arenaBytes    = arenaMib << 20;
+        how.pressureBytes = pressureMib << 20;
+        return readbench::arenaPaging(readbench::synthetic(weightFiles(target), shape), how).dump();
+    }
+    catch (const std::exception& e) {
+        return Json::object().set("error", e.what()).dump();
+    }
+}
+
 std::string scheduleRoutes(const std::string& file) {
     try {
         return readsched::analyse(recordingText(file)).dump();

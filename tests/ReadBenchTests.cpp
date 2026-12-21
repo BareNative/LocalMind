@@ -105,6 +105,29 @@ const Scenario readBenchRoutes{"The read benchmark replays one workload through 
     });
 }};
 
+const Scenario readBenchPaging{"An arena is used again, pageable and locked, after other memory was walked", [] {
+    given("a small file and an arena of four experts of it", [] {});
+    then("both arenas report their times and keep their bytes, unless locking is refused", [] {
+        const Weights        file(64 * 6000 + 1100);
+        readbench::Synthetic shape;
+        shape.expertBytes = 6000;
+        shape.bursts      = 1;
+        readbench::Paging paging;
+        paging.arenaBytes    = 4 * 6000;
+        paging.pressureBytes = 1 << 20;
+        paging.rounds        = 2;
+        const auto result = readbench::arenaPaging(readbench::synthetic({file.path.string()}, shape), paging);
+        expect(result["experts"].asInt() == 4 && result["readMs"]["p50"].asNumber() > 0, "four experts, and what reading one takes");
+        const auto& arenas = result["arenas"].items();
+        expect(arenas.size() == 2 && arenas.at(0)["unavailable"].isNull(), "the pageable arena runs");
+        for (const auto& arena : arenas) {
+            if (!arena["unavailable"].isNull()) continue;
+            expect(arena["unchanged"].asBool(), "with the same bytes after the pressure");
+            expect(arena["afterMs"]["max"].asNumber() >= arena["afterMs"]["p50"].asNumber(), "and the spread of the times");
+        }
+    });
+}};
+
 const Scenario readBenchRecording{"The read benchmark replays the arena requests of a recording", [] {
     given("a recording with an arena of two slots: a request half held, one held whole, and one that reads two experts", [] {});
     then("the bursts are the reads of the run, apart as they were, and a recording without an arena is refused", [] {

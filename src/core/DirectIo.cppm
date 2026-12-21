@@ -3,7 +3,7 @@
 // Created: 2026-12-19
 //
 // LocalMind — core
-// Role: Reads that bypass the page cache (O_DIRECT, F_NOCACHE, FILE_FLAG_NO_BUFFERING), the aligned memory they need, and mapped files.
+// Role: Reads that bypass the page cache (O_DIRECT, F_NOCACHE, FILE_FLAG_NO_BUFFERING), the aligned memory they need, keeping memory out of the swap, and mapped files.
 // Thread: one DirectFile per reading thread (a synchronous Windows handle serialises its reads) | Alloc: heap
 // LLM: Offset, length and destination of a read are multiples of directAlignment; past an unaligned end nothing more is asked
 
@@ -50,6 +50,24 @@ inline AlignedBuffer allocateAligned(std::size_t bytes, std::size_t alignment = 
     void* p = std::aligned_alloc(alignment, bytes);
 #endif
     return AlignedBuffer(static_cast<std::uint8_t*>(p));
+}
+
+/// Asks the system to keep these bytes in physical memory (mlock, VirtualLock): the pages they touch, until
+/// unlockMemory. False when it refuses, as past the lockable limit of the process.
+bool lockMemory(const void* bytes, std::size_t size) {
+#if defined(_WIN32)
+    return VirtualLock(const_cast<void*>(bytes), size) != 0;
+#else
+    return mlock(bytes, size) == 0;
+#endif
+}
+
+void unlockMemory(const void* bytes, std::size_t size) {
+#if defined(_WIN32)
+    VirtualUnlock(const_cast<void*>(bytes), size);
+#else
+    munlock(bytes, size);
+#endif
 }
 
 /// File opened for reads that bypass the page cache when the platform and the file system allow it; `direct` says whether

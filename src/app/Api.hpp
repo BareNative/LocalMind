@@ -156,6 +156,10 @@ struct ReadBenchmarkOptions {
 /// The figures of each route as JSON ({"error": ...} on failure). A repository needs start(); a path does not.
 std::string readBenchmark(const ReadBenchmarkOptions& options);
 
+/// What an arena of experts left alone under memory pressure costs to use again, pageable and locked (lm.readbench), as
+/// JSON; same targets and failures as readBenchmark.
+std::string arenaPaging(const std::string& target, unsigned long long arenaMib = 1024, unsigned long long pressureMib = 1024);
+
 /// What each weight file of the target and its volume offer to expert reads (lm.readcaps), with the read times by size
 /// and number in flight on the largest one; same targets and failures as readBenchmark.
 std::string readCapability(const std::string& target);
