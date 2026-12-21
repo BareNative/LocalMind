@@ -19,6 +19,7 @@ module;
 #include <vector>
 export module lm.compute;
 import lm.segment;
+import lm.execution;
 
 export namespace lm::compute {
 
@@ -258,8 +259,18 @@ public:
     virtual void reserveWorkingMemory(std::size_t floats) = 0;
     /// Allocates a buffer of `floats` floats that save() and restore() use.
     virtual StoreId addStore(std::size_t floats) = 0;
-    /// Runs the steps in one submission and waits; the downloads are then in the host.
+    /// Runs the steps in one submission and waits; the downloads are then in the host: wait(submit(program)).
     virtual void run(const Program& program) = 0;
+
+    /// The same without waiting. The program and what it uploads are read before this returns. The downloads are written by
+    /// wait() and by nothing else, so their pointers only have to be valid then. A ticket left unwaited is forgotten after a
+    /// few later programs.
+    virtual execution::Ticket submit(const Program& program) = 0;
+    /// Whether the work of a ticket is over, without waiting. Throws when it failed or was cancelled.
+    virtual bool complete(const execution::Ticket& ticket) = 0;
+    virtual void wait(const execution::Ticket& ticket)     = 0;
+    /// The results are no longer wanted: they are never written. The work, once started, goes on.
+    virtual void cancel(const execution::Ticket& ticket) = 0;
 
     // --- The vision encoder: matrices that stay in the host, many vectors at a time -----------------------------------
     // Their buffers have fixed sizes, are allocated at the first call and hold until releaseEncoder(). Vectors and queries are cut
@@ -295,7 +306,7 @@ public:
     /// Starts the evaluation of the experts in `slots` on `latent` (already quantised when the model asks for it)
     /// and returns at once; collectExperts() waits and gives one output of `latent` floats per slot, in order.
     /// Between the two, run() may be called: the experts share nothing with the products.
-    virtual void submitExperts(std::span<const std::uint32_t> slots, const float* latent) = 0;
+    virtual execution::Ticket submitExperts(std::span<const std::uint32_t> slots, const float* latent) = 0;
     virtual void collectExperts(float* outputs) = 0;
 
     /// Seconds the last program spent in each part it marked, from the clock of the device (zeros without one).

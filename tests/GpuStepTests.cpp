@@ -19,6 +19,7 @@
 #include <numeric>
 #include <random>
 #include <span>
+#include <stdexcept>
 #include <string>
 #include <vector>
 
@@ -566,6 +567,62 @@ void activationOfEveryValue(lm::compute::Device& device) {
         expect(wrong == 0, "every BF16 value gives the bits of the CPU");
     }
 }
+
+/// Programs that are submitted and waited for apart: each ticket gives its own downloads, when waited for and not before.
+void tickets(lm::compute::Device& device) {
+    device.reserveWorkingMemory(64);
+    std::vector<float> first{1, 2, 3, 4}, second{5, 6, 7, 8}, gotFirst(4, -1), gotSecond(4, -1), gotCancelled(4, -1);
+    const auto program = [](const std::vector<float>& from, std::vector<float>& to, std::uint32_t at) {
+        lm::compute::Program p;
+        p.upload(from.data(), at, 4);
+        p.copy(at, at + 8, 4);
+        p.download(at + 8, to.data(), 4);
+        return p;
+    };
+    lm::compute::Program one = program(first, gotFirst, 0);
+    const auto           a   = device.submit(one);
+    one.clear();   // read before submit() returned
+    first.assign(4, 0);
+    const auto b = device.submit(program(second, gotSecond, 16));
+    expect(gotFirst == std::vector<float>(4, -1) && gotSecond == std::vector<float>(4, -1), "nothing is written before its ticket is waited for");
+    device.wait(b);
+    expect(gotSecond == std::vector<float>({5, 6, 7, 8}) && gotFirst == std::vector<float>(4, -1), "the second alone");
+    expect(device.complete(a), "the first is over");
+    device.wait(a);
+    expect(gotFirst == std::vector<float>({1, 2, 3, 4}), "its results were kept while the second ran");
+
+    const auto c = device.submit(program(second, gotCancelled, 0));
+    device.cancel(c);
+    bool cancelled = false;
+    try {
+        device.wait(c);
+    }
+    catch (const std::runtime_error&) {
+        cancelled = true;
+    }
+    device.run(program(second, gotSecond, 32));
+    expect(gotCancelled == std::vector<float>(4, -1), "a cancelled ticket writes nothing");
+    expect(cancelled || device.complete(c), "waiting for it fails unless it was over before it was cancelled");
+
+    lm::compute::Program faulty;
+    faulty.copy(0, 2, 4);
+    bool refused = false;
+    try {
+        (void)device.submit(faulty);
+    }
+    catch (const std::runtime_error&) {
+        refused = true;
+    }
+    gotSecond.assign(4, -1);
+    device.run(program(second, gotSecond, 0));
+    expect(refused && gotSecond == std::vector<float>({5, 6, 7, 8}), "a refused program leaves the device usable");
+}
+
+const Scenario gpuTickets{"Programs submitted without waiting give their downloads when their ticket is waited for", [] {
+    given("an adapter", [] {
+        then("results are kept apart, a cancelled one is never written and a refused program changes nothing", [&] { onEveryAdapter(tickets); });
+    });
+}};
 
 const Scenario gpuGdpMixer{"A GDP mixer in one GPU program computes what the CPU computes", [] {
     given("every Vulkan adapter and three tokens of random projections", [&] {
