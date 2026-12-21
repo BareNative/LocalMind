@@ -574,6 +574,7 @@ namespace {
         std::string pending;   // bytes of an unfinished UTF-8 character
         engine::Stats stats;
         // The spans of this generation, when they are asked for: the engine records into them until the end of this function.
+        // Declared after engineLock, so destroyed before it: the engine is detached while its slot is still held.
         struct Tracing {
             engine::Engine*                   engine = nullptr;
             std::optional<timeline::Timeline> spans;
