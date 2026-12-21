@@ -157,6 +157,8 @@ private:
     std::uint32_t                  device;
     std::uint64_t                  current = 0, budget;
     std::shared_ptr<std::uint64_t> used;
+    /// The allocations of this scheduler still alive, with the epoch they were made in.
+    std::shared_ptr<std::map<const Allocation*, std::uint64_t>> owned;
     std::vector<Queue>             queues;
     std::vector<Work>              isolated;   // of a lost device
     bool                           closed = false, pumping = false;
@@ -172,7 +174,7 @@ namespace {
 }   // namespace
 
 Scheduler::Scheduler(Driver& driver, std::uint32_t device, std::uint32_t queueCount, std::uint64_t budget)
-    : driver(driver), device(device), budget(budget), used(std::make_shared<std::uint64_t>(0)), queues(queueCount) {
+    : driver(driver), device(device), budget(budget), used(std::make_shared<std::uint64_t>(0)), owned(std::make_shared<std::map<const Allocation*, std::uint64_t>>()), queues(queueCount) {
     if (queueCount == 0) throw std::invalid_argument("a scheduler needs a queue");
 }
 
@@ -190,9 +192,13 @@ Result<std::shared_ptr<Allocation>> Scheduler::allocate(std::uint64_t bytes) {
     if (!memory) return refuse(Fault::outOfBudget, "the device has no " + std::to_string(bytes) + " bytes left");
     // The driver's own object is what callers hold and bind, so that it finds its buffer in it; the pointer handed out gives
     // the bytes back to the budget when its last owner drops it, which may be after the scheduler.
-    *used += bytes;
     Allocation* const object = memory.get();
-    return std::shared_ptr<Allocation>(object, [memory = std::move(memory), used = used, bytes](Allocation*) { *used -= bytes; });
+    (*owned)[object] = current;
+    *used += bytes;
+    return std::shared_ptr<Allocation>(object, [memory = std::move(memory), used = used, owned = owned, bytes](Allocation* gone) {
+        owned->erase(gone);
+        *used -= bytes;
+    });
 }
 
 Result<std::shared_ptr<const Executable>> Scheduler::prepare(segment::Segment segment) {
@@ -228,6 +234,9 @@ Result<Ticket> Scheduler::submit(QueueId queueId, std::shared_ptr<const Executab
     for (const Binding& b : bindings)
         if (b.buffer >= segment.buffers.size() || !b.memory || b.offset > b.memory->size() || segment.buffers[b.buffer].size > b.memory->size() - b.offset)
             return refuse(Fault::invalidView, "a binding does not hold its buffer");
+    for (const Binding& b : bindings)
+        if (const auto made = owned->find(b.memory.get()); made == owned->end() || made->second != current)
+            return refuse(Fault::invalidView, "a binding is not memory of this context of the device");
     for (segment::BufferId id = 0; id < segment.buffers.size(); ++id) {
         const auto bound = std::count_if(bindings.begin(), bindings.end(), [&](const Binding& b) { return b.buffer == id; });
         if (bound > 1 || (bound == 0 && segment.buffers[id].lifetime != segment::Lifetime::scratch && segment.buffers[id].size != 0))

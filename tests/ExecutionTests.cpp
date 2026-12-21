@@ -138,6 +138,16 @@ const Scenario bindings{"A submission is refused before launch when its bindings
             expect(refused(d.scheduler.submit(0, exe, {{0, memory, 0}, {0, memory, 0}}), execution::Fault::invalidView), "twice");
             expect(d.driver.launched.empty(), "nothing was launched");
         });
+        then("memory of another scheduler or of an earlier context is refused", [] {
+            Device d(1), other(1);
+            const auto foreign = *other.scheduler.allocate(64);
+            expect(refused(d.scheduler.submit(0, d.executable(), {{0, foreign, 0}}), execution::Fault::invalidView), "of another device");
+            const auto stale = *d.scheduler.allocate(64);
+            d.scheduler.lost("unplugged");
+            d.scheduler.reopen();
+            expect(refused(d.scheduler.submit(0, d.executable(), {{0, stale, 0}}), execution::Fault::invalidView), "of before the loss");
+            expect(d.driver.launched.empty(), "nothing was launched");
+        });
         then("a segment with a hazard of its own is refused at preparation", [] {
             Device d(1);
             segment::Segment bad{{{"state", 16, segment::Lifetime::session}}, {{"copy", {{0, 0, 8}}, {{0, 4, 12}}}}};
