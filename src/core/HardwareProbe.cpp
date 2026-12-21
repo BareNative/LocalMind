@@ -846,6 +846,7 @@ namespace {
             GpuSample s;
             s.busyPercent    = number(0);
             s.vramUsedBytes  = static_cast<std::uint64_t>(std::max(0.0, number(1))) << 20;
+            s.vramUsedKnown  = number(1) >= 0;   // "[N/A]" and the like: the tool does not say
             s.vramTotalBytes = static_cast<std::uint64_t>(std::max(0.0, number(2))) << 20;
             s.temperatureC   = number(3);
             s.powerWatts     = number(4);
@@ -1013,7 +1014,6 @@ Sample Sampler::sample() {
         s.vramTotalBytes = gpu.vramTotalBytes;
         if (gpu.vendor == "NVIDIA" && nvidiaIndex < state->nvidiaCache.size()) {
             s = state->nvidiaCache[nvidiaIndex++];
-            s.vramUsedKnown = true;
             if (s.vramTotalBytes == 0) s.vramTotalBytes = gpu.vramTotalBytes;
         }
 #if defined(__linux__)
@@ -1035,13 +1035,16 @@ Sample Sampler::sample() {
             }
         }
 #endif
-        if (!s.vramUsedKnown && gpu.vulkanIndex >= 0) {
+        // Asked even when the usage is known: what the driver offers this process may be less than what nothing has taken.
+        if (gpu.vulkanIndex >= 0) {
             std::uint64_t used = 0, budget = 0, shared = 0;
             if (vulkanMemoryBudget(gpu.vulkanIndex, used, budget, shared)) {
-                s.vramUsedBytes       = used;
                 s.vramBudgetLeftBytes = budget > used ? budget - used : 0;   // may be far below the size of the heap
-                s.vramUsedKnown       = true;
-                s.sharedUsedBytes = shared;
+                if (!s.vramUsedKnown) {
+                    s.vramUsedBytes   = used;
+                    s.vramUsedKnown   = true;
+                    s.sharedUsedBytes = shared;
+                }
             }
         }
         out.gpus.push_back(s);
