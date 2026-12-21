@@ -67,3 +67,4 @@ qui suit les choix existants n'en demande pas.
 | [0047](0047-liens-orientes.md) | Mesurer des liens orientés, par taille et sous charge | proposée |
 | [0048](0048-voie-de-lecture-separee-de-l-arene.md) | Séparer la voie de lecture de l'arène des experts | proposée |
 | [0049](0049-io-uring-mesure-et-ecarte.md) | Garder le pool de fils : `io_uring` mesuré et non adopté | proposée |
+| [0050](0050-lectures-a-la-demande.md) | Lire les experts à la demande, sans regroupement, tri ni anticipation | proposée |

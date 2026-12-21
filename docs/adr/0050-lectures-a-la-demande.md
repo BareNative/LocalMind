@@ -1,4 +1,4 @@
-# 0046. Lire les experts à la demande, sans regroupement, tri ni anticipation
+# 0050. Lire les experts à la demande, sans regroupement, tri ni anticipation
 
 - **Statut** : proposée
 - **Date** : 2026-12-21
@@ -19,7 +19,7 @@ modèle ni carte : la décision se revoit sur d'autres courses.
 ## Mesures
 
 Une course de Mistral 5 Nano (160 jetons, arène de 8 Gio, cache de la carte de 6768 experts), 1916 demandes à l'arène,
-964 lectures ; machine de l'[ADR 0045](0045-io-uring-mesure-et-ecarte.md).
+964 lectures ; machine de l'[ADR 0049](0049-io-uring-mesure-et-ecarte.md).
 
 - **Regroupement** : 2 lectures sur 964 touchent une autre de la même demande (0,2 % de demandes au disque en moins).
 - **Ordre** : 624 demandes sont déjà dans l'ordre du fichier. Trier par position ne change pas l'attente (trois courses du

@@ -5,7 +5,7 @@
 // LocalMind — core
 // Role: What other ways of scheduling expert reads could have done on a recorded run: coalescing of adjacent extents, reads by position, and prefetch of the next layer from usage or from what followed before.
 // Thread: any | Alloc: heap (the counts of the pairs of experts: layers x experts x experts)
-// LLM: A prediction uses only what the run had seen when it is made; nothing is read and no policy of the engine is replayed (ADR 0046)
+// LLM: A prediction uses only what the run had seen when it is made; nothing is read and no policy of the engine is replayed (ADR 0050)
 
 module;
 #include <algorithm>
