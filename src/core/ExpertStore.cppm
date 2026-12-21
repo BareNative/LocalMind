@@ -5,7 +5,7 @@
 // LocalMind — core
 // Role: The RAM tier of the routed experts that do not all fit in memory: an arena of expert-sized slots filled from the weight files by a read route (lm.reads).
 // Thread: one owner calls request() and drops the batches; any thread may wait() on a batch; the route completes on its own threads | Alloc: heap-init (the arena, when the store is opened)
-// LLM: A slot is never reused while a batch holds it or a read writes it; the bytes of an expert are those of the file (docs/adr/0013, 0044).
+// LLM: A slot is never reused while a batch holds it or a read writes it; the bytes of an expert are those of the file (docs/adr/0013, 0048).
 // On Linux a thread reads 4 KiB every 2 ms while experts are being asked for, so that the drive does not fall asleep (docs/adr/0027)
 
 module;
