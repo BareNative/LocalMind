@@ -260,7 +260,9 @@ public:
 };
 
 /// Opens the adapter of that Vulkan index (see lm.hw); throws std::runtime_error with the reason when it cannot.
-std::unique_ptr<Device> open(int vulkanIndex);
+/// `bindingRange`, when not zero, lowers the bytes one binding of the weights or of the working memory may take below what the
+/// adapter reports, for the tests of adapters that bind little.
+std::unique_ptr<Device> open(int vulkanIndex, std::uint64_t bindingRange = 0);
 /// True when LocalMind was built with the GPU engine.
 bool available();
 

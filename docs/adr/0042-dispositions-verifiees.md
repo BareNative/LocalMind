@@ -30,3 +30,8 @@ est nul : code et échelle nuls valent zéro dans tous les formats.
 
 Un nouveau format ou un nouveau backend décrit sa disposition et ses contraintes au lieu de recalculer des tailles. Les cas de
 refus se testent sans GPU. Les chemins existants sont branchés sur ce module au fil des changements de #197.
+
+Côté Vulkan, une arène n'est jamais plus grande que ce qu'une liaison prend, et les adresses d'un programme se calculent sur
+64 bits avant d'être réduites aux mots des shaders. Les tampons que l'hôte projette restent **cohérents** : la norme garantit
+qu'un tel type existe, et aucun chemin ne doit alors vider ni invalider des plages. `atomRange` donne les plages par atomes
+entiers (`nonCoherentAtomSize`) pour le jour où un backend mappera de la mémoire non cohérente ; rien ne l'appelle encore.
