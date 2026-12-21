@@ -1,0 +1,447 @@
+// SPDX-License-Identifier: EUPL-1.2
+// Author: Ambroise Leclerc
+// Created: 2026-12-21
+//
+// LocalMind — core
+// Role: Replays the expert reads of the engine (a few at a time, apart from each other) through each read route, and reports what each route took and whether it brought the bytes of the file.
+// Thread: one call at a time; it starts its own load and reader threads | Alloc: heap
+// LLM: Every route replays the same bursts in the same order on the same extents; figures of routes whose bytes differ from the file must not be compared (ADR 0004)
+
+module;
+#include <algorithm>
+#include <atomic>
+#include <chrono>
+#include <cstddef>
+#include <cstdint>
+#include <cstring>
+#include <filesystem>
+#include <fstream>
+#include <memory>
+#include <mutex>
+#include <random>
+#include <span>
+#include <stdexcept>
+#include <string>
+#include <thread>
+#include <unordered_map>
+#include <utility>
+#include <vector>
+export module lm.readbench;
+import lm.bench;
+import lm.experts;
+import lm.io;
+import lm.json;
+import lm.reads;
+import lm.routes;
+import lm.util;
+
+export namespace lm::readbench {
+
+/// Experts asked together, after the reader has been left alone for `gapSeconds`.
+struct Burst {
+    std::vector<std::uint32_t> experts;   // distinct
+    double                     gapSeconds = 0;
+    bool                       restart    = false;   // the arena is emptied first
+};
+
+struct Workload {
+    std::string                  source;   // "synthetic" or "recorded"
+    std::vector<std::string>     paths;
+    std::vector<experts::Extent> extents;
+    std::vector<std::uint64_t>   worth;   // [expert], for the choice of a victim; empty: all alike
+    std::vector<Burst>           bursts;
+    std::size_t                  arenaSlots = 0;
+};
+
+struct Synthetic {
+    std::uint64_t expertBytes = 3342336;   // one expert of Mistral 5 Nano
+    std::size_t   bursts = 256, fewest = 2, most = 3, arenaSlots = 16;
+    double        gapSeconds = 0.01;
+    std::uint32_t seed = 1;
+};
+
+/// Experts laid end to end in the given files, asked a few at a time at random: what a layer of the engine misses.
+Workload synthetic(const std::vector<std::string>& paths, const Synthetic& shape);
+/// The requests of a recording (lm.routes) against the weight files of its model, in shard order. The pauses are those of
+/// the recording, at most `longestGap`; a negative `gapSeconds` keeps them, another value replaces them all.
+Workload recorded(std::string_view recording, const std::vector<std::string>& shards, double gapSeconds = -1, double longestGap = 0.1);
+
+/// A way of reading experts: a route of the arena, or the mapped files, which have no arena.
+struct Route {
+    std::string    name;
+    reads::Factory open;   // empty: mapped
+    bool           mapped = false;
+};
+/// The routes of this build and system, the reference first.
+std::vector<Route> routes();
+
+struct Options {
+    std::vector<std::string> only;   // names of routes; empty: all of them
+    unsigned                 loadThreads = 0;   // threads that keep the processor busy meanwhile
+    unsigned                 passes      = 2;   // the first from a cold page cache where the system allows it
+    double                   slowSeconds = 0.1;
+    bool                     keepAwake = true, verify = true;
+};
+
+/// Each route plays the workload `passes` times: {"workload": {...}, "routes": [{"route", "passes": [...], "bytesEqual"}]}.
+Json run(const Workload& workload, const Options& options, const std::vector<Route>& among = routes());
+
+}   // namespace lm::readbench
+
+namespace lm::readbench {
+namespace {
+
+    constexpr unsigned readers = 8;   // as many as the engine
+
+    std::uint64_t sizeOf(const std::string& path) {
+        std::error_code failed;
+        const auto      size = std::filesystem::file_size(std::filesystem::path(std::u8string(path.begin(), path.end())), failed);
+        if (failed) throw std::runtime_error("cannot read " + path);
+        return size;
+    }
+
+    /// Every extent asked for lies in its file: the mapped route has nothing else to stop it.
+    void check(const Workload& workload) {
+        std::vector<std::uint64_t> sizes;
+        for (const auto& path : workload.paths) sizes.push_back(sizeOf(path));
+        for (const auto& burst : workload.bursts)
+            for (const auto e : burst.experts) {
+                if (e >= workload.extents.size()) throw std::runtime_error("a burst asks for an expert that is not there");
+                const auto& at = workload.extents[e];
+                if (at.shard >= sizes.size() || at.bytes == 0 || at.offset > sizes[at.shard] || at.bytes > sizes[at.shard] - at.offset)
+                    throw std::runtime_error("an expert lies outside its weight file");
+            }
+        if (workload.bursts.empty()) throw std::runtime_error("nothing to read");
+    }
+
+    /// When each read was asked and ended.
+    struct Log {
+        struct Entry {
+            double        asked = 0, ended = 0;
+            std::uint32_t shard = 0;
+            std::uint64_t offset = 0;
+        };
+        std::mutex                                     mutex;
+        std::vector<Entry>                             entries;
+        std::unordered_map<std::uint64_t, std::size_t> pending;   // ticket -> entry
+        std::size_t                                    deepest = 0, depths = 0;
+    };
+
+    class Timed final : public reads::Backend {
+    public:
+        Timed(Log& into, std::unique_ptr<reads::Backend> route) : log(into), inner(std::move(route)) {}
+        void submit(const reads::Request& request) override {
+            {
+                const std::scoped_lock lock(log.mutex);
+                log.pending[request.ticket] = log.entries.size();
+                log.entries.push_back({util::seconds(), 0, request.shard, request.offset});
+                log.deepest = std::max(log.deepest, log.pending.size());
+                log.depths += log.pending.size();
+            }
+            inner->submit(request);
+        }
+
+    private:
+        Log&                            log;
+        std::unique_ptr<reads::Backend> inner;
+    };
+
+    reads::Factory timed(Log& log, const reads::Factory& open) {
+        return [&log, open](const std::vector<std::string>& paths, reads::Done done) -> std::unique_ptr<reads::Backend> {
+            auto told = [&log, done = std::move(done)](const reads::Completion& completion) {
+                {
+                    const std::scoped_lock lock(log.mutex);
+                    if (const auto found = log.pending.find(completion.ticket); found != log.pending.end()) {
+                        log.entries[found->second].ended = util::seconds();
+                        log.pending.erase(found);
+                    }
+                }
+                done(completion);
+            };
+            return std::make_unique<Timed>(log, open(paths, std::move(told)));
+        };
+    }
+
+    /// Threads that compute nothing useful, for a processor that is not free while the drive is read.
+    class Load {
+    public:
+        explicit Load(unsigned count) {
+            for (unsigned t = 0; t < count; ++t)
+                threads.emplace_back([this] {
+                    float value = 1;
+                    while (!stopping.load(std::memory_order_relaxed)) {
+                        for (int i = 0; i < 4096; ++i) value = value * 1.0000001F + 1e-7F;
+                        sink.store(value, std::memory_order_relaxed);
+                    }
+                });
+        }
+        ~Load() {
+            stopping = true;
+            for (auto& t : threads) t.join();
+        }
+
+    private:
+        std::atomic<bool>        stopping{false};
+        std::atomic<float>       sink{0};
+        std::vector<std::thread> threads;
+    };
+
+    Json spread(const std::vector<double>& seconds) {
+        return Json::object()
+            .set("p50", 1000 * bench::percentile(seconds, 0.5))
+            .set("p95", 1000 * bench::percentile(seconds, 0.95))
+            .set("p99", 1000 * bench::percentile(seconds, 0.99))
+            .set("max", 1000 * bench::percentile(seconds, 1.0));
+    }
+
+    void rest(double seconds) {
+        if (seconds > 0) std::this_thread::sleep_for(std::chrono::duration<double>(seconds));
+    }
+
+    /// The bytes of an expert read the ordinary way: what every route is compared with.
+    std::vector<std::uint8_t> reference(const Workload& workload, std::uint32_t expert) {
+        const auto&   at   = workload.extents[expert];
+        const auto&   path = workload.paths[at.shard];
+        std::ifstream file(std::filesystem::path(std::u8string(path.begin(), path.end())), std::ios::binary);
+        std::vector<std::uint8_t> bytes(static_cast<std::size_t>(at.bytes));
+        file.seekg(static_cast<std::streamoff>(at.offset));
+        file.read(reinterpret_cast<char*>(bytes.data()), static_cast<std::streamsize>(bytes.size()));
+        if (!file) throw std::runtime_error("cannot read " + path);
+        return bytes;
+    }
+
+    std::vector<std::uint32_t> distinct(const Workload& workload) {
+        std::vector<std::uint32_t> all;
+        for (const auto& burst : workload.bursts) all.insert(all.end(), burst.experts.begin(), burst.experts.end());
+        std::ranges::sort(all);
+        all.erase(std::ranges::unique(all).begin(), all.end());
+        return all;
+    }
+
+    bool dropAll(const Workload& workload) {
+        bool all = true;
+        for (const auto& path : workload.paths) all = io::dropCached(path) && all;
+        return all;
+    }
+
+    std::size_t arenaSlots(const Workload& workload) {
+        std::size_t slots = workload.arenaSlots;
+        for (const auto& burst : workload.bursts) slots = std::max(slots, burst.experts.size());
+        return slots;
+    }
+
+    void arenaRoute(const Workload& workload, const Options& options, const Route& route, Json& out) {
+        Log log;
+        // One byte of arena: the number of slots is the one asked for.
+        experts::Store store(workload.paths, workload.extents, 1, readers, arenaSlots(workload), timed(log, route.open), options.keepAwake);
+        std::uint64_t  useful = 0;
+        store.observe([&](std::span<const std::uint32_t>, std::span<const experts::Read> read) {
+            for (const auto& r : read) useful += workload.extents[r.expert].bytes;
+        });
+        const auto heat = [&](std::uint32_t expert) -> std::uint64_t { return workload.worth.empty() ? 0 : workload.worth[expert]; };
+        Json       passes = Json::array();
+        for (unsigned pass = 0; pass < std::max(1U, options.passes); ++pass) {
+            store.clear();
+            const bool dropped = pass == 0 && dropAll(workload);
+            {
+                const std::scoped_lock lock(log.mutex);
+                log.entries.clear();
+                log.deepest = log.depths = 0;
+            }
+            useful = 0;
+            const auto          before = store.traffic();
+            const auto          wakes  = store.wakeReads();
+            std::vector<double> waits;
+            std::uint64_t       unread = 0;
+            const Load          load(options.loadThreads);
+            const double        cpu = util::processCpuSeconds(), start = util::seconds();
+            for (const auto& burst : workload.bursts) {
+                if (burst.restart) store.clear();
+                rest(burst.gapSeconds);
+                const double asked = util::seconds();
+                const auto   batch = store.request(burst.experts, heat);
+                for (std::size_t i = 0; i < burst.experts.size(); ++i)
+                    if (batch.wait(i) == nullptr) ++unread;
+                waits.push_back(util::seconds() - asked);
+            }
+            const double seconds = util::seconds() - start, used = util::processCpuSeconds() - cpu;
+            const auto   traffic = store.traffic();
+
+            std::vector<double> service;
+            Json                slow = Json::array();
+            std::size_t         deepest = 0, depths = 0;
+            {
+                const std::scoped_lock lock(log.mutex);
+                deepest = log.deepest, depths = log.depths;
+                for (const auto& e : log.entries) {
+                    const double taken = e.ended - e.asked;
+                    service.push_back(taken);
+                    if (taken >= options.slowSeconds && slow.size() < 50)
+                        slow.push(Json::object().set("atSeconds", e.asked - start).set("shard", e.shard).set("offset", e.offset).set("ms", 1000 * taken));
+                }
+            }
+            const auto reads = traffic.reads - before.reads;
+            Json       one   = Json::object();
+            one.set("droppedFromPageCache", dropped)
+                .set("seconds", seconds)
+                .set("reads", reads)
+                .set("usefulBytes", useful)
+                .set("physicalBytes", traffic.bytes - before.bytes)
+                .set("usefulGBps", traffic.seconds > before.seconds ? static_cast<double>(useful) / (traffic.seconds - before.seconds) / 1.0e9 : 0.0)
+                .set("busySeconds", traffic.seconds - before.seconds)
+                .set("failed", unread)
+                .set("waitMs", spread(waits))
+                .set("serviceMs", spread(service))
+                .set("queueDepth", Json::object().set("mean", service.empty() ? 0.0 : static_cast<double>(depths) / static_cast<double>(service.size())).set("max", deepest))
+                .set("wakeReads", store.wakeReads() - wakes)
+                .set("slow", std::move(slow));
+            // The load threads would be counted with the reads.
+            if (options.loadThreads == 0) one.set("cpuSeconds", used);
+            passes.push(std::move(one));
+        }
+        out.set("direct", store.direct()).set("passes", std::move(passes));
+        if (!options.verify) return;
+        store.clear();
+        bool       equal = true;
+        const auto all   = distinct(workload);
+        for (std::size_t first = 0; first < all.size(); first += store.capacity()) {
+            const std::vector<std::uint32_t> group(all.begin() + static_cast<std::ptrdiff_t>(first), all.begin() + static_cast<std::ptrdiff_t>(std::min(all.size(), first + store.capacity())));
+            const auto                       batch = store.request(group, heat);
+            for (std::size_t i = 0; i < group.size(); ++i) {
+                const std::uint8_t* given  = batch.wait(i);
+                const auto          wanted = reference(workload, group[i]);
+                equal = equal && given != nullptr && std::memcmp(given, wanted.data(), wanted.size()) == 0;
+            }
+        }
+        out.set("bytesEqual", equal);
+    }
+
+    /// The mapped files: the page cache is the only store, and an expert that is in it costs no read. The bytes are copied
+    /// out by as many threads as the arena has readers, which faults in the pages as the kernels would.
+    void mappedRoute(const Workload& workload, const Options& options, Json& out) {
+        std::uint64_t largest = 0;
+        for (const auto& e : workload.extents) largest = std::max(largest, e.bytes);
+        Json passes = Json::array();
+        bool equal  = true;
+        for (unsigned pass = 0; pass < std::max(1U, options.passes); ++pass) {
+            const bool dropped = pass == 0 && dropAll(workload);   // before mapping: mapped pages stay
+            std::vector<std::unique_ptr<io::MappedFile>> files;
+            for (const auto& path : workload.paths) files.push_back(std::make_unique<io::MappedFile>(path));
+            std::vector<std::vector<std::uint8_t>> copies(readers, std::vector<std::uint8_t>(static_cast<std::size_t>(largest)));
+            std::vector<double>                    waits;
+            std::uint64_t                          useful = 0;
+            const Load                             load(options.loadThreads);
+            const double                           cpu = util::processCpuSeconds(), start = util::seconds();
+            for (const auto& burst : workload.bursts) {
+                rest(burst.gapSeconds);
+                const double             asked = util::seconds();
+                std::vector<std::thread> workers;
+                std::atomic<std::size_t> next{0};
+                for (std::size_t t = 0; t < std::min<std::size_t>(readers, burst.experts.size()); ++t)
+                    workers.emplace_back([&, t] {
+                        for (std::size_t i = next++; i < burst.experts.size(); i = next++) {
+                            const auto& at = workload.extents[burst.experts[i]];
+                            std::memcpy(copies[t].data(), files[at.shard]->data + at.offset, static_cast<std::size_t>(at.bytes));
+                        }
+                    });
+                for (auto& w : workers) w.join();
+                waits.push_back(util::seconds() - asked);
+                for (const auto e : burst.experts) useful += workload.extents[e].bytes;
+            }
+            const double seconds = util::seconds() - start, used = util::processCpuSeconds() - cpu;
+            Json         one     = Json::object();
+            one.set("droppedFromPageCache", dropped).set("seconds", seconds).set("usefulBytes", useful).set("waitMs", spread(waits));
+            if (options.loadThreads == 0) one.set("cpuSeconds", used);
+            passes.push(std::move(one));
+            if (options.verify && pass == 0)
+                for (const auto e : distinct(workload)) {
+                    const auto wanted = reference(workload, e);
+                    equal = equal && std::memcmp(files[workload.extents[e].shard]->data + workload.extents[e].offset, wanted.data(), wanted.size()) == 0;
+                }
+        }
+        out.set("passes", std::move(passes));
+        if (options.verify) out.set("bytesEqual", equal);
+    }
+
+}   // namespace
+
+Workload synthetic(const std::vector<std::string>& paths, const Synthetic& shape) {
+    if (shape.expertBytes == 0 || shape.bursts == 0 || shape.fewest == 0 || shape.most < shape.fewest) throw std::runtime_error("a synthetic workload needs experts and bursts");
+    Workload out;
+    out.source     = "synthetic";
+    out.paths      = paths;
+    out.arenaSlots = shape.arenaSlots;
+    for (std::size_t shard = 0; shard < paths.size(); ++shard)
+        // Off the alignment, as the experts of a checkpoint are behind its header.
+        for (std::uint64_t at = 1000, size = sizeOf(paths[shard]); size > at && size - at >= shape.expertBytes; at += shape.expertBytes)
+            out.extents.push_back({static_cast<std::uint32_t>(shard), at, shape.expertBytes});
+    if (out.extents.size() < shape.most) throw std::runtime_error("the files are too small for this many experts at once");
+    std::mt19937 random(shape.seed);
+    for (std::size_t b = 0; b < shape.bursts; ++b) {
+        Burst      burst{{}, shape.gapSeconds, false};
+        const auto wanted = shape.fewest + random() % (shape.most - shape.fewest + 1);
+        while (burst.experts.size() < wanted) {
+            const auto e = static_cast<std::uint32_t>(random() % out.extents.size());
+            if (std::ranges::find(burst.experts, e) == burst.experts.end()) burst.experts.push_back(e);
+        }
+        out.bursts.push_back(std::move(burst));
+    }
+    return out;
+}
+
+Workload recorded(std::string_view recording, const std::vector<std::string>& shards, double gapSeconds, double longestGap) {
+    const auto read = lm::routes::arenaRequests(recording);
+    Workload   out;
+    out.source     = "recorded";
+    out.paths      = shards;
+    out.arenaSlots = read.slots;
+    out.worth      = read.worth;
+    for (const auto& e : read.extents) out.extents.push_back({e.shard, e.offset, e.bytes});
+    double last = read.requests.front().seconds;
+    for (const auto& request : read.requests) {
+        Burst burst{{}, gapSeconds >= 0 ? gapSeconds : std::clamp(request.seconds - last, 0.0, longestGap), request.restarted};
+        for (const auto key : request.keys)
+            if (std::ranges::find(burst.experts, key) == burst.experts.end()) burst.experts.push_back(key);
+        last = request.seconds;
+        out.bursts.push_back(std::move(burst));
+    }
+    return out;
+}
+
+std::vector<Route> routes() {
+    return {{"direct", reads::pool(readers), false}, {"buffered", reads::pool(readers, false), false}, {"mapped", {}, true}};
+}
+
+Json run(const Workload& workload, const Options& options, const std::vector<Route>& among) {
+    check(workload);
+    for (const auto& name : options.only)
+        if (std::ranges::find(among, name, &Route::name) == among.end()) throw std::runtime_error("no read route is named " + name);
+    double      gaps = 0;
+    std::size_t asked = 0;
+    for (const auto& b : workload.bursts) gaps += b.gapSeconds, asked += b.experts.size();
+    Json described = Json::object();
+    described.set("source", workload.source)
+        .set("bursts", workload.bursts.size())
+        .set("expertsAsked", asked)
+        .set("distinctExperts", distinct(workload).size())
+        .set("arenaSlots", arenaSlots(workload))
+        .set("meanGapMs", 1000 * gaps / static_cast<double>(workload.bursts.size()))
+        .set("loadThreads", options.loadThreads)
+        .set("keepAwake", options.keepAwake);
+    Json results = Json::array();
+    for (const auto& route : among) {
+        if (!options.only.empty() && std::ranges::find(options.only, route.name) == options.only.end()) continue;
+        Json one = Json::object().set("route", route.name);
+        try {
+            if (route.mapped) mappedRoute(workload, options, one);
+            else arenaRoute(workload, options, route, one);
+        }
+        catch (const std::exception& e) {
+            one.set("unavailable", e.what());
+        }
+        results.push(std::move(one));
+    }
+    return Json::object().set("workload", std::move(described)).set("routes", std::move(results));
+}
+
+}   // namespace lm::readbench

@@ -82,7 +82,7 @@ public:
     /// An arena of about `arenaBytes`, never fewer than `atLeast` experts, filled by `readers` threads of the reference
     /// route, or by the route `open` gives.
     Store(std::vector<std::string> shardPaths, std::vector<Extent> experts, std::uint64_t arenaBytes, unsigned readers, std::size_t atLeast,
-          const reads::Factory& open = {})
+          const reads::Factory& open = {}, bool keepDriveAwake = true)
         : paths(std::move(shardPaths)), extents(std::move(experts)) {
         for (const auto& e : extents) {
             if (e.shard >= paths.size()) throw std::runtime_error("an expert is in no weight file");
@@ -99,7 +99,9 @@ public:
         if (!route) throw std::runtime_error("no route to read the experts");
 #if defined(__linux__)
         // Only where it was measured; a read through the page cache would not reach the drive.
-        if (!extents.empty() && io::DirectFile(paths[extents[0].shard]).direct) waking = std::thread([this] { keepAwake(); });
+        if (keepDriveAwake && !extents.empty() && io::DirectFile(paths[extents[0].shard]).direct) waking = std::thread([this] { keepAwake(); });
+#else
+        (void)keepDriveAwake;
 #endif
     }
     ~Store() {

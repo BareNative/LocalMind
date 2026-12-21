@@ -34,7 +34,9 @@ module;
 #include <psapi.h>
 #elif defined(__APPLE__)
 #include <mach/mach.h>
+#include <sys/resource.h>
 #else
+#include <sys/resource.h>
 #include <unistd.h>
 #endif
 export module lm.util;
@@ -159,6 +161,21 @@ inline std::filesystem::path hubCacheDirectory() {
 }
 
 /// Memory of this process that is in physical memory now, mapped files included; 0 when the system does not say.
+/// Processor time the whole process has used, in seconds; 0 where it cannot be told.
+inline double processCpuSeconds() {
+#if defined(_WIN32)
+    FILETIME created, exited, kernel, user;
+    if (!GetProcessTimes(GetCurrentProcess(), &created, &exited, &kernel, &user)) return 0;
+    const auto of = [](const FILETIME& t) { return static_cast<double>((static_cast<std::uint64_t>(t.dwHighDateTime) << 32) | t.dwLowDateTime) * 1.0e-7; };
+    return of(kernel) + of(user);
+#else
+    rusage used{};
+    if (getrusage(RUSAGE_SELF, &used) != 0) return 0;
+    const auto of = [](const timeval& t) { return static_cast<double>(t.tv_sec) + static_cast<double>(t.tv_usec) * 1.0e-6; };
+    return of(used.ru_utime) + of(used.ru_stime);
+#endif
+}
+
 inline std::uint64_t residentBytes() {
 #if defined(_WIN32)
     PROCESS_MEMORY_COUNTERS counters{};

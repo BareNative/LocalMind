@@ -1,0 +1,42 @@
+# Lectures des experts
+
+[Architecture](README.md) · [Enregistrement des routes](routes.md) · [Protocole de mesure appariée](mesures.md) ·
+[ADR 0013](../adr/0013-lectures-directes-des-experts.md) · [ADR 0044](../adr/0044-voie-de-lecture-separee-de-l-arene.md)
+
+## Banc de lecture
+
+`--read-benchmark` rejoue les lectures d'experts du moteur, sans le charger : quelques experts demandés ensemble, puis une
+pause, dans une arène comme celle du moteur ([lm.readbench](../../src/core/ReadBench.cppm)). Il sert à comparer les voies
+de lecture sur une machine, pas à prédire les tokens par seconde.
+
+```
+localmind --read-benchmark <fichier|dossier|owner/name>                     # motif synthétique : 2 ou 3 experts, 10 ms
+localmind --read-benchmark <modèle> --from-routes routes.jsonl              # les demandes d'une course enregistrée
+localmind --read-benchmark <modèle> --route direct --load 12 --gap-ms 0     # une voie, processeur occupé, sans pause
+```
+
+| Voie | Ce qu'elle fait |
+|---|---|
+| `direct` | la référence : le pool de fils en lectures directes (ADR 0013) |
+| `buffered` | le même pool à travers le cache de pages |
+| `mapped` | les fichiers projetés, sans arène : un expert déjà en cache ne coûte pas de lecture |
+
+Sous `--from-routes`, les pauses sont celles de l'enregistrement, bornées à 100 ms ; elles comprennent le temps que la
+course a passé à attendre ses propres lectures. `--gap-ms` les remplace.
+
+### Ce qui est rapporté, par voie et par passe
+
+| Champ | Contenu |
+|---|---|
+| `droppedFromPageCache` | la passe est partie d'un cache de pages vidé des fichiers (première passe, Linux seulement) |
+| `waitMs` | du `request` à la dernière attente d'une rafale : ce que le moteur subirait |
+| `serviceMs` | d'une demande à sa complétion, attente dans la file comprise |
+| `usefulBytes`, `physicalBytes` | poids des experts lus ; octets réellement lus, alignement compris |
+| `usefulGBps`, `busySeconds` | débit utile pendant qu'une lecture au moins est en vol |
+| `queueDepth` | lectures en vol à chaque demande |
+| `cpuSeconds` | temps processeur du programme ; absent avec `--load`, qui le noierait |
+| `wakeReads` | lectures qui gardent le SSD éveillé (ADR 0027), hors des autres chiffres ; `--no-keep-awake` les retire |
+| `slow` | les lectures de 100 ms et plus, avec leur place dans le fichier |
+
+Après les passes, chaque expert demandé est comparé octet pour octet à une lecture ordinaire du fichier (`bytesEqual`) ;
+la commande échoue s'ils diffèrent (ADR 0004).
