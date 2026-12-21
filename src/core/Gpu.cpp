@@ -819,8 +819,9 @@ HostImport probeHostImport(int vulkanIndex, std::uint64_t arenaBytes) {
     if (vkCreateBuffer(own.device, &bufferInfo, nullptr, &own.imported.buffer) != VK_SUCCESS) return failed("cannot create the imported buffer");
     VkMemoryRequirements requirements{};
     vkGetBufferMemoryRequirements(own.device, own.imported.buffer, &requirements);
-    const std::uint32_t importType = findMemoryType(memory, requirements.memoryTypeBits & pointer.memoryTypeBits, 0);
-    if (importType == UINT32_MAX || requirements.size > size) return failed("no memory type takes the host pointer");
+    // A type that is not coherent would need flushes of the host's writes, which an arena filled by reads would not make.
+    const std::uint32_t importType = findMemoryType(memory, requirements.memoryTypeBits & pointer.memoryTypeBits, VK_MEMORY_PROPERTY_HOST_COHERENT_BIT);
+    if (importType == UINT32_MAX || requirements.size > size) return failed("no coherent memory type takes the host pointer");
     VkImportMemoryHostPointerInfoEXT import{};
     import.sType        = VK_STRUCTURE_TYPE_IMPORT_MEMORY_HOST_POINTER_INFO_EXT;
     import.handleType   = handle;
