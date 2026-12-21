@@ -184,7 +184,7 @@ namespace {
         Outputs       outputs;
         // What a caller sees, from the clock at each token it is given.
         std::vector<double> firstToken, gaps;   // per prompt; between two tokens of one answer
-        double              answerSeconds = 0;  // from each request to its last token, summed
+        double              answerSeconds = 0;  // from each request to its last token, or to its end without one, summed
         std::uint64_t       answered      = 0;  // tokens given to the caller
     };
 
@@ -206,7 +206,8 @@ namespace {
                 return true;
             });
             if (stats.stopReason == "cancelled") return false;
-            out.answerSeconds += last - asked;
+            // A response of no token still took its time: left out, the others would look faster.
+            out.answerSeconds += (ids.empty() ? util::seconds() : last) - asked;
             out.answered += ids.size();
             out.storageBytes += stats.expertBytesSsd;
             out.promptTokens += stats.promptTokens - stats.reusedTokens;

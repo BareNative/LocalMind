@@ -34,7 +34,7 @@ endif()
 add_library(localmind_core STATIC)
 # Results of a benchmark only compare between builds of the same type and flags (lm.records).
 # Each configuration has its own flags, and a multi-config generator only knows at build time which one it builds.
-set(build_flags "${CMAKE_CXX_FLAGS} native=${LOCALMIND_NATIVE}")
+set(build_flags "${CMAKE_CXX_FLAGS} native=${LOCALMIND_NATIVE} vulkan=${LOCALMIND_VULKAN}")
 foreach(config IN ITEMS Release Debug RelWithDebInfo MinSizeRel)
     string(TOUPPER "${config}" upper)
     string(APPEND build_flags " $<$<CONFIG:${config}>:${CMAKE_CXX_FLAGS_${upper}}>")
