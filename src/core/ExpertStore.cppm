@@ -27,6 +27,7 @@ module;
 #include <utility>
 #include <vector>
 export module lm.experts;
+import lm.expertcache;
 import lm.io;
 
 export namespace lm::experts {
@@ -45,10 +46,36 @@ struct Traffic {
     double        seconds = 0;
 };
 
+/// An expert a request had to read: where the arena put it and whom it gave up for it (lm::expertcache::noKey: nobody).
+struct Read {
+    std::uint32_t expert = 0, slot = 0, evicted = expertcache::noKey;
+};
+
 class Store {
 public:
     /// How much an expert is worth keeping: the arena gives up the least worthy first.
     using Heat = std::function<std::uint64_t(std::uint32_t)>;
+    /// Told each request once its slots are chosen: the experts asked for and those that are read. Called with the store
+    /// locked, on the thread that asks.
+    using Observer = std::function<void(std::span<const std::uint32_t> asked, std::span<const Read> read)>;
+    void observe(Observer told) {
+        const std::scoped_lock lock(mutex);
+        observer = std::move(told);
+    }
+
+    /// Where the arena stands: what each slot holds (lm::expertcache::noKey: nothing), how many have been used once and how
+    /// many values the choice of the slot to give up has drawn.
+    struct Contents {
+        std::vector<std::uint32_t> experts;
+        std::size_t                used  = 0;
+        std::uint64_t              drawn = 0;
+    };
+    Contents contents() const {
+        const std::scoped_lock lock(mutex);
+        Contents               out{{}, used, random.drawn()};
+        for (const auto& slot : slots) out.experts.push_back(slot.expert);
+        return out;
+    }
 
     /// An arena of about `arenaBytes`, never fewer than `atLeast` experts, filled by `readers` threads.
     Store(std::vector<std::string> shardPaths, std::vector<Extent> experts, std::uint64_t arenaBytes, unsigned readers, std::size_t atLeast)
@@ -139,7 +166,7 @@ public:
             slot.state  = State::empty;
         }
         used = 0;
-        random.seed(97);
+        random.restart();
     }
 
     /// Asks for distinct experts, at most capacity() of them together with those of the batches still held.
@@ -160,6 +187,7 @@ public:
                 batch.held[i] = slot;
             }
         }
+        std::vector<Read> read;
         for (const auto i : missing) {
             const std::uint32_t expert = experts[i];
             std::size_t         chosen = resident[expert];   // the same expert asked twice
@@ -170,6 +198,7 @@ public:
                     throw std::runtime_error("the expert arena is too small for this batch");   // the batch releases what it holds
                 }
                 Slot& slot = slots[chosen];
+                read.push_back({expert, static_cast<std::uint32_t>(chosen), slot.expert});
                 if (slot.expert != noExpert) resident[slot.expert] = none;
                 slot.expert      = expert;
                 slot.state       = State::reading;
@@ -181,6 +210,7 @@ public:
             ++slots[chosen].pins;
             batch.held[i] = chosen;
         }
+        if (observer) observer(experts, read);
         return batch;
     }
 
@@ -219,17 +249,9 @@ private:
     /// A slot never used, else the least worthy of a few drawn at random among those nothing holds. `mutex` held.
     std::size_t freeSlot(const Heat& heat) {
         if (used < slots.size()) return used++;
-        const auto    idle   = [&](std::size_t s) { return slots[s].pins == 0 && slots[s].state != State::reading; };
-        std::size_t   victim = none;
-        std::uint64_t lowest = UINT64_MAX;
-        const auto    weigh  = [&](std::size_t s) {
-            if (!idle(s)) return;
-            const std::uint64_t value = slots[s].expert == noExpert || !heat ? 0 : heat(slots[s].expert);
-            if (victim == none || value < lowest) victim = s, lowest = value;
-        };
-        for (int draw = 0; draw < 8; ++draw) weigh(random() % slots.size());
-        for (std::size_t s = 0; victim == none && s < slots.size(); ++s) weigh(s);
-        return victim;
+        return expertcache::leastWorthy(
+            random, slots.size(), [&](std::size_t s) { return slots[s].pins == 0 && slots[s].state != State::reading; },
+            [&](std::size_t s) -> std::uint64_t { return slots[s].expert == noExpert || !heat ? 0 : heat(slots[s].expert); });
     }
 
     const std::uint8_t* wait(std::size_t index) {
@@ -342,7 +364,8 @@ private:
     std::chrono::steady_clock::time_point busySince;
     Traffic                               totals;
     bool                                  buffered = false, stopping = false;
-    std::mt19937                          random{97};
+    expertcache::Draws                    random{97};
+    Observer                              observer;
     std::vector<std::thread>              threads;
 };
 

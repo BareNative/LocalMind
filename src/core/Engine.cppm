@@ -22,6 +22,7 @@ module;
 export module lm.engine;
 import lm.json;
 import lm.model;
+import lm.routes;
 import lm.settings;
 import lm.timeline;
 import lm.tokenizer;
@@ -197,6 +198,10 @@ public:
     /// Records the spans of what the engine does into `timeline` until it is given another or none; null: none, the default.
     /// What is computed does not change. To call while nothing is generated; the timeline outlives its use.
     virtual void             setTimeline(timeline::Timeline* /*timeline*/) {}
+    /// Records into `recorder` which experts each token uses and what the caches do with them, starting from where they stand,
+    /// until it is given another or none. What is computed does not change. An engine without routed experts records nothing.
+    /// To call while nothing is generated; the recorder outlives its use.
+    virtual void             setRouteRecorder(routes::Recorder* /*recorder*/) {}
     virtual const Tokenizer& tokenizer() const = 0;
     /// Whether generate() takes messages that show images; it throws for one otherwise.
     virtual bool             acceptsImages() const { return false; }

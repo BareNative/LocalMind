@@ -1,0 +1,45 @@
+# Enregistrement des routes d'experts
+
+[Architecture](README.md) · [Passage à plusieurs backends](evolution.md) · [ADR 0040](../adr/0040-enregistrer-les-routes-et-rejouer-les-decisions.md)
+
+Format `localmind.routes`, version 1, écrit par [lm.routes](../../src/core/Routes.cppm) et partagé avec les expériences
+disque de #174. Des lignes JSON : la première décrit l'état de départ, chacune des suivantes un événement, dans l'ordre.
+Aucune ne contient de prompt, d'id de jeton ni de poids. La suite des experts choisis dépend tout de même du texte : ne pas
+publier l'enregistrement d'une conversation privée.
+
+Une **clé** désigne un expert : `couche × experts + expert`, la couche étant comptée parmi les mélanges d'experts du tronc.
+Les experts du drafter ne sont pas mis en cache et ne sont pas enregistrés. `-1` : personne.
+
+## Départ
+
+| Champ | Contenu |
+|---|---|
+| `format`, `version` | `localmind.routes`, 1 |
+| `model` | `layers`, `experts`, `expertsPerToken`, `expertBytes` (poids d'un expert) |
+| `cache` | cache de la carte : `slots` (0 : aucun), `used`, `drawn` (tirages déjà faits), `owners` (clé de chaque emplacement) |
+| `arena` | arène en mémoire système : `slots` (0 : aucune), `used`, `drawn`, `experts` (clé de chaque emplacement) |
+| `usage` | par clé, combien de fois l'expert a été choisi |
+| `prior` | par clé, le poids du profil d'usage ; vide sans profil |
+| `extents` | par clé, `[fichier, position, octets]` de ses poids, le fichier étant son rang parmi les fragments ; vide sans arène |
+
+## Événements
+
+Chacun porte `e` (sa nature) et `t`, les secondes depuis le départ, qui ne servent à aucune décision.
+
+| `e` | Champs | Sens |
+|---|---|---|
+| `lookup` | `p` position du jeton, `l` couche, `x` experts choisis par le routeur, du meilleur au moins bon, `h` rangs dans `x` de ceux que la carte tient | La carte calcule `h`, le processeur les autres |
+| `admit` | `p`, `l`, `x`, `m` rangs manquants, `b` remplacements encore permis, `k` liste de `[emplacement, clé, clé évincée]` | Les experts manqués proposés au cache |
+| `use` | `l`, `x` | Les experts de `x` comptent comme utilisés |
+| `arena` | `k` clés demandées, `r` liste de `[emplacement, clé, clé évincée]` | Une demande à l'arène et ce qu'elle a dû lire |
+| `put` | `k` clés | Experts mis dans des emplacements libres de la carte avant qu'on les demande |
+| `forget` | | Le cache de la carte est vidé |
+| `restart` | `forget` | Retour à l'état d'un chargement (`Engine::restartCaches`) |
+
+## Rejeu
+
+`routes::replay` applique les événements à la politique de cache de la version courante
+([lm.expertcache](../../src/core/ExpertCache.cppm)) et à une arène tenue comme [lm.experts](../../src/core/ExpertStore.cppm)
+la tient, compare chaque décision à la décision enregistrée et compte les succès, les envois, les évictions et les lectures.
+Aucune carte ni aucun poids n'est nécessaire. Le rejeu suppose que les lectures d'une demande sont finies avant la suivante,
+ce que le moteur garantit.
