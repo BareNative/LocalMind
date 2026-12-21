@@ -195,6 +195,7 @@ namespace {
         std::uint64_t             position() const override { return fed.size(); }
         void                      setTimeline(timeline::Timeline* to) override { probe.attach(to); }
         void                      setRouteRecorder(routes::Recorder* to) override;
+        void                      setFixedRoutes(routes::FixedRoutes* to) override;
         void                      restartCaches() override;
         bool                      acceptsImages() const override { return seesImages; }
         std::vector<std::int32_t> draft(std::int32_t next) override;
@@ -479,6 +480,7 @@ namespace {
         timeline::Probe                                   probe;
         experts::Traffic                                  storeSpanned;   // what the timeline already holds of the reads
         routes::Recorder*                                 recorder = nullptr;
+        routes::FixedRoutes*                              fixed    = nullptr;
         /// The index of a block of the trunk, or noLayer for the drafter's.
         std::int32_t layerOf(const Block& b) const { return b.drafter ? timeline::noLayer : static_cast<std::int32_t>(&b - blocks.data()); }
         /// A program on the device: the engine waits for it. The id of that wait, for the device's own figures.
@@ -742,6 +744,12 @@ namespace {
     void NemoChonk::forgetCachedExperts() {
         cache.forget();
         if (recorder) recorder->forget();
+    }
+
+    void NemoChonk::setFixedRoutes(routes::FixedRoutes* to) {
+        if (to != nullptr && (to->layers() != usage.size() || to->experts() != g.experts || to->expertsPerToken() != g.expertsPerToken))
+            throw std::runtime_error("the recorded routes are those of a model of another shape");
+        fixed = to;
     }
 
     void NemoChonk::setRouteRecorder(routes::Recorder* to) {
@@ -1900,6 +1908,11 @@ namespace {
         order.resize(g.expertsPerToken);
         weight.resize(g.expertsPerToken);
         kernels::routeExperts(routerLogits.data(), b.routerBias, g.experts, g.expertsPerToken, g.biasOnScores, g.routedScale, order.data(), weight.data());
+        if (fixed && !b.drafter)
+            if (const auto* wanted = fixed->take(routing, static_cast<std::size_t>(b.moeIndex), order)) {
+                order = *wanted;
+                kernels::expertWeights(routerLogits.data(), order.data(), order.size(), g.routedScale, weight.data());
+            }
         // The experts read an FP8 activation, unless they quantise it to int8 themselves: not both roundings in a row.
         if (quantize && !integerExperts) kernels::fakeQuantFp8(latent.data(), g.latent, 32);
     }
@@ -2028,7 +2041,7 @@ namespace {
     bool NemoChonk::deviceHoldsEveryExpert() const { return cache.slots() >= usage.size() * g.experts; }
 
     bool NemoChonk::wholeTokenOnDevice(std::size_t tokens) const {
-        if (!tokenPrograms) return false;
+        if (!tokenPrograms || fixed) return false;   // the router of a program cannot be overruled
         for (const auto& b : blocks) {
             if (!b.linearAttention && b.keys.rows() + tokens > deviceCapacity) return false;
             // The programs compute float experts, and need their cache.

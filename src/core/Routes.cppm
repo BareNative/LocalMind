@@ -3,7 +3,7 @@
 // Created: 2026-12-21
 //
 // LocalMind — core
-// Role: The recorded routes of a run (which experts each token used at each layer, what the caches did with them) as JSON lines, and their replay against the cache policy.
+// Role: The recorded routes of a run (which experts each token used at each layer, what the caches did with them) as JSON lines, their replay against the cache policy, and the routes a run is made to follow.
 // Thread: any for the recorder (the engine records from its thread and its helper); a replay is single | Alloc: heap
 // LLM: The format is shared with the disk experiments of #174 and described in docs/inference/routes.md: a change needs a new version. It holds no prompt, no token id and no weight
 
@@ -11,6 +11,7 @@ module;
 #include <algorithm>
 #include <cstddef>
 #include <cstdint>
+#include <map>
 #include <mutex>
 #include <span>
 #include <stdexcept>
@@ -106,6 +107,40 @@ private:
     std::uint64_t            lost = 0;
     double (*clock)();
     double origin = 0;
+};
+
+/// How what the router would have chosen compares with the routes imposed on it, a lookup being one token at one layer.
+struct Agreement {
+    std::uint64_t lookups = 0;       // imposed
+    std::uint64_t sameOrder = 0;     // the same experts in the same order
+    std::uint64_t sameExperts = 0;   // the same experts, in any order
+    std::uint64_t shared = 0;        // experts chosen by both, over `lookups * expertsPerToken`
+    std::uint64_t unknown = 0;       // lookups the recording has no route for: the router's own is followed
+    Json          toJson() const;
+};
+
+/// The routes of a recording, for a run that follows them instead of its router's choice: the workload of two runs is then
+/// the same whatever their arithmetic or their caches, which is what a free generation cannot promise (ADR 0035). The last
+/// recorded route of a position and layer is the one. Not thread-safe: the engine asks from the thread that routes.
+class FixedRoutes {
+public:
+    /// Throws std::runtime_error for a text that is no recording of this version.
+    explicit FixedRoutes(std::string_view recording);
+
+    std::size_t layers() const { return layerCount; }
+    std::size_t experts() const { return expertCount; }
+    std::size_t expertsPerToken() const { return perToken; }
+    std::size_t size() const { return routes.size(); }
+
+    /// The route to follow at this position and layer, where the router chose `own`; null when there is none. Counted.
+    const std::vector<std::uint32_t>* take(std::uint64_t position, std::size_t layer, std::span<const std::uint32_t> own);
+    const Agreement&                  agreement() const { return counts; }
+    void                              resetAgreement() { counts = {}; }
+
+private:
+    std::size_t                                                              layerCount = 0, expertCount = 0, perToken = 0;
+    std::map<std::pair<std::uint64_t, std::size_t>, std::vector<std::uint32_t>> routes;
+    Agreement                                                                counts;
 };
 
 /// What a replay found. `mismatches`: {line, what}, the first 20 decisions the recording made differently; empty: the policy
@@ -374,26 +409,78 @@ namespace {
 
 }   // namespace
 
-Outcome replay(std::string_view text) {
-    Outcome       out;
-    std::uint64_t number = 0;
-    std::vector<Player> player;   // empty until the header is read
-    while (!text.empty()) {
-        const auto end  = text.find('\n');
-        const auto line = text.substr(0, end);
-        text.remove_prefix(end == std::string_view::npos ? text.size() : end + 1);
-        ++number;
-        if (line.empty()) continue;
-        const Json event = Json::parse(std::string(line));
-        if (player.empty()) {
-            if (event["format"].asString() != formatName || event["version"].asInt() != formatVersion) throw std::runtime_error("not a recording of routes of this version");
-            player.emplace_back(event);
-            continue;
+Json Agreement::toJson() const {
+    return Json::object().set("lookups", lookups).set("sameOrder", sameOrder).set("sameExperts", sameExperts).set("sharedExperts", shared).set("unknown", unknown);
+}
+
+namespace {
+    /// Calls `header` with the first line of a recording of this version, then `event` with each following one and its number.
+    void read(std::string_view text, const auto& header, const auto& event) {
+        std::uint64_t number = 0;
+        bool          begun  = false;
+        while (!text.empty()) {
+            const auto end  = text.find('\n');
+            const auto line = text.substr(0, end);
+            text.remove_prefix(end == std::string_view::npos ? text.size() : end + 1);
+            ++number;
+            if (line.empty()) continue;
+            const Json value = Json::parse(std::string(line));
+            if (!begun) {
+                if (value["format"].asString() != formatName || value["version"].asInt() != formatVersion) throw std::runtime_error("not a recording of routes of this version");
+                header(value);
+                begun = true;
+                continue;
+            }
+            event(value, number);
         }
-        ++out.events;
-        player.front().apply(event, number, out);
+        if (!begun) throw std::runtime_error("an empty recording");
     }
-    if (player.empty()) throw std::runtime_error("an empty recording");
+}   // namespace
+
+FixedRoutes::FixedRoutes(std::string_view recording) {
+    read(
+        recording,
+        [&](const Json& header) {
+            const auto& model = header["model"];
+            layerCount        = static_cast<std::size_t>(model["layers"].asInt());
+            expertCount       = static_cast<std::size_t>(model["experts"].asInt());
+            perToken          = static_cast<std::size_t>(model["expertsPerToken"].asInt());
+            if (layerCount == 0 || expertCount == 0 || perToken == 0 || perToken > expertCount) throw std::runtime_error("the recorded model has no sensible shape");
+        },
+        [&](const Json& event, std::uint64_t) {
+            if (event["e"].asString() != "lookup") return;
+            const auto position = event["p"].asInt(-1), layer = event["l"].asInt(-1);
+            auto       order    = numbers(event["x"], expertCount);
+            if (position < 0 || layer < 0 || static_cast<std::size_t>(layer) >= layerCount || order.size() != perToken) throw std::runtime_error("a recorded route does not fit its model");
+            routes[{static_cast<std::uint64_t>(position), static_cast<std::size_t>(layer)}] = std::move(order);
+        });
+}
+
+const std::vector<std::uint32_t>* FixedRoutes::take(std::uint64_t position, std::size_t layer, std::span<const std::uint32_t> own) {
+    const auto found = routes.find({position, layer});
+    if (found == routes.end()) {
+        ++counts.unknown;
+        return nullptr;
+    }
+    const auto& order = found->second;
+    std::size_t both  = 0;
+    for (const auto e : own) both += std::find(order.begin(), order.end(), e) != order.end() ? 1 : 0;
+    ++counts.lookups;
+    counts.shared += both;
+    counts.sameExperts += both == order.size() ? 1 : 0;
+    counts.sameOrder += std::equal(order.begin(), order.end(), own.begin(), own.end()) ? 1 : 0;
+    return &order;
+}
+
+Outcome replay(std::string_view text) {
+    Outcome             out;
+    std::vector<Player> player;   // empty until the header is read
+    read(
+        text, [&](const Json& header) { player.emplace_back(header); },
+        [&](const Json& event, std::uint64_t number) {
+            ++out.events;
+            player.front().apply(event, number, out);
+        });
     return out;
 }
 

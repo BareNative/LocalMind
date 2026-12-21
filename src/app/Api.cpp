@@ -39,6 +39,7 @@ import lm.openai;
 import lm.optimise;
 import lm.plan;
 import lm.profile;
+import lm.routes;
 import lm.records;
 import lm.settings;
 import lm.tokenizer;
@@ -1134,6 +1135,23 @@ namespace {
 
 }   // namespace
 
+namespace {
+    std::string recordingText(const std::string& path) {
+        const auto file = util::readFile(path);
+        if (!file) throw std::runtime_error("cannot read " + path);
+        return std::string(file->begin(), file->end());
+    }
+}   // namespace
+
+std::string replayRoutes(const std::string& file) {
+    try {
+        return routes::replay(recordingText(file)).toJson().dump();
+    }
+    catch (const std::exception& e) {
+        return Json::object().set("error", e.what()).dump();
+    }
+}
+
 std::string run(const RunOptions& options, const std::function<void(const std::string&, bool)>& out, const std::function<void(double, const std::string&)>& progress) {
     if (!services) return R"({"error":"services not started"})";
     try {
@@ -1164,12 +1182,28 @@ std::string run(const RunOptions& options, const std::function<void(const std::s
         sampling.seed            = options.seed;
         sampling.reasoningEffort = options.reasoningEffort;
         engine::apply(effective, sampling);
+        std::optional<routes::FixedRoutes> followed;
+        if (!options.followRoutes.empty()) {
+            followed.emplace(recordingText(options.followRoutes));
+            model->setFixedRoutes(&*followed);
+        }
+        routes::Recorder recorder;
+        if (!options.recordRoutes.empty()) model->setRouteRecorder(&recorder);
         const auto stats = model->generate(messages, sampling, [&](const engine::TokenEvent& event) {
             if (out) out(event.text, event.reasoning);
             return true;
         });
+        model->setRouteRecorder(nullptr);
         profile::record(profilePath(info.repository), model->expertUsage());
-        return engine::toJson(stats).set("engine", model->description()).dump();
+        Json result = engine::toJson(stats).set("engine", model->description());
+        if (followed) result.set("fixedRoutes", followed->agreement().toJson());
+        if (!options.recordRoutes.empty()) {
+            std::ofstream file(std::filesystem::path(std::u8string(options.recordRoutes.begin(), options.recordRoutes.end())), std::ios::binary | std::ios::trunc);
+            file << recorder.text();
+            if (!file) throw std::runtime_error("cannot write " + options.recordRoutes);
+            result.set("recordedRoutes", Json::object().set("file", options.recordRoutes).set("events", recorder.lines().size() - 1).set("dropped", recorder.dropped()));
+        }
+        return result.dump();
     }
     catch (const std::exception& e) {
         return Json::object().set("error", e.what()).dump();

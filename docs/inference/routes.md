@@ -36,6 +36,23 @@ Chacun porte `e` (sa nature) et `t`, les secondes depuis le départ, qui ne serv
 | `forget` | | Le cache de la carte est vidé |
 | `restart` | `forget` | Retour à l'état d'un chargement (`Engine::restartCaches`) |
 
+## Suivre des routes
+
+Avec un cache partiel sur la carte, deux générations libres ne demandent pas les mêmes experts (ADR 0035).
+`routes::FixedRoutes` impose au routeur les experts d'un enregistrement, à la même position et à la même couche (la dernière
+route enregistrée l'emporte) ; les poids du mélange restent ceux des logits courants. La charge de deux courses est alors la
+même, quels que soient leurs caches ou leur arithmétique. L'accord compte ce que le routeur aurait choisi : `lookups`,
+`sameOrder`, `sameExperts`, `sharedExperts`, et `unknown` pour les positions que l'enregistrement n'a pas.
+
+Un programme de jeton entier route sur la carte et ne peut pas être contredit : avec des routes imposées, les jetons ne sont
+pas enchaînés. Les temps se comparent donc entre deux courses qui suivent des routes, pas avec une génération libre.
+
+```
+localmind --run <modèle> --prompt <texte> --temperature 0 --cpu --record-routes routes.jsonl
+localmind --run <modèle> --prompt <texte> --temperature 0 --follow-routes routes.jsonl
+localmind --replay-routes routes.jsonl
+```
+
 ## Rejeu
 
 `routes::replay` applique les événements à la politique de cache de la version courante
