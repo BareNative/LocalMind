@@ -431,20 +431,27 @@ namespace {
 
         MatrixId addMatrix(const std::uint16_t* weights, std::size_t rows, std::size_t columns) override {
             if (columns % 8 != 0) throw std::runtime_error("matrix width must be a multiple of 8");
-            const std::size_t bytes = matrixBytes(layout::Format::bf16, rows, columns);
-            return place({{reinterpret_cast<const std::uint8_t*>(weights), bytes}}, rows, columns, std::uint8_t{0});
+            matrixBytes(layout::Format::bf16, rows, columns);
+            return placeRows(rows, columns, std::uint8_t{0}, columns * 2, [&](std::size_t first, std::size_t count) {
+                return std::vector<Part>{{reinterpret_cast<const std::uint8_t*>(weights + first * columns), count * columns * 2}};
+            });
         }
 
         MatrixId addMatrixFp8(const std::uint8_t* codes, const std::uint8_t* exponents, std::size_t rows, std::size_t columns) override {
             if (columns % 32 != 0) throw std::runtime_error("the width of an FP8 matrix must be a multiple of 32");
             matrixBytes(layout::Format::fp8, rows, columns);
-            return place({{codes, rows * columns}, {exponents, rows * (columns / 32)}}, rows, columns, std::uint8_t{1});
+            return placeRows(rows, columns, std::uint8_t{1}, columns + columns / 32, [&](std::size_t first, std::size_t count) {
+                return std::vector<Part>{{codes + first * columns, count * columns}, {exponents + first * (columns / 32), count * (columns / 32)}};
+            });
         }
 
         MatrixId addMatrixBlocks(BlockFormat format, const std::uint8_t* blocks, std::size_t rows, std::size_t columns) override {
             const layout::Format layoutFormat = format == BlockFormat::q8_0 ? layout::Format::q8_0 : format == BlockFormat::q6_k ? layout::Format::q6_k : layout::Format::q4_k;
             if (rows == 0 || columns == 0 || columns % layout::blockOf(layoutFormat).weights != 0) throw std::runtime_error("the width of a matrix of blocks must be a whole number of blocks");
-            return place({{blocks, matrixBytes(layoutFormat, rows, columns)}}, rows, columns, static_cast<std::uint8_t>(2 + static_cast<int>(format)));
+            const std::size_t rowBytes = matrixBytes(layoutFormat, rows, columns) / rows;
+            return placeRows(rows, columns, static_cast<std::uint8_t>(2 + static_cast<int>(format)), rowBytes, [&](std::size_t first, std::size_t count) {
+                return std::vector<Part>{{blocks + first * rowBytes, count * rowBytes}};
+            });
         }
 
         void run(std::span<const Operation> operations) override {
@@ -459,40 +466,44 @@ namespace {
             for (std::size_t i = 0; i < operations.size(); ++i) {
                 const Matrix& m     = matrices.at(operations[i].matrix.value);
                 const auto    known = std::find_if(placed.begin(), placed.end(), [&](const Placed& p) { return p.x == operations[i].x; });
+                for (const Matrix& segment : segmentsOf(operations[i].matrix))
+                    if ((std::uint64_t{segment.rows} + 63) / 64 > maxGroups) throw std::runtime_error("a matrix is larger than the device dispatches at once");
                 if (known != placed.end()) inputOffsets[i] = known->offset;
                 else {
-                    if ((std::uint64_t{m.rows} + 63) / 64 > maxGroups) throw std::runtime_error("a matrix is larger than the device dispatches at once");
                     if (std::uint64_t{inputUsed} + m.columns > ioFloats) throw std::runtime_error("too many inputs in one submission");
                     std::memcpy(inputData + inputUsed, operations[i].x, m.columns * sizeof(float));
                     placed.push_back({operations[i].x, inputUsed});
                     inputOffsets[i] = inputUsed;
                     inputUsed += m.columns;
                 }
-                if (std::uint64_t{outputUsed} + m.rows > ioFloats) throw std::runtime_error("too many outputs in one submission");
+                if (std::uint64_t{outputUsed} + m.wholeRows > ioFloats) throw std::runtime_error("too many outputs in one submission");
                 outputOffsets[i] = outputUsed;
-                outputUsed += m.rows;
+                outputUsed += m.wholeRows;
             }
             begin();
             std::uint32_t bound   = UINT32_MAX;
             VkPipeline    running = VK_NULL_HANDLE;
             for (std::size_t i = 0; i < operations.size(); ++i) {
-                const Matrix&    m      = matrices[operations[i].matrix.value];
-                const VkPipeline wanted = pipelineOf(m);
-                if (wanted != running) {
-                    vkCmdBindPipeline(command, VK_PIPELINE_BIND_POINT_COMPUTE, wanted);
-                    running = wanted;
+                std::uint32_t at = outputOffsets[i];
+                for (const Matrix& m : segmentsOf(operations[i].matrix)) {
+                    const VkPipeline wanted = pipelineOf(m);
+                    if (wanted != running) {
+                        vkCmdBindPipeline(command, VK_PIPELINE_BIND_POINT_COMPUTE, wanted);
+                        running = wanted;
+                    }
+                    if (m.arena != bound) {
+                        vkCmdBindDescriptorSets(command, VK_PIPELINE_BIND_POINT_COMPUTE, pipelineLayout, 0, 1, &arenas[m.arena].set, 0, nullptr);
+                        bound = m.arena;
+                    }
+                    const Push push{m.rows, m.columns, m.wordOffset, inputOffsets[i], at};
+                    vkCmdPushConstants(command, pipelineLayout, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof push, &push);
+                    vkCmdDispatch(command, (m.rows + 63) / 64, 1, 1);
+                    at += m.rows;
                 }
-                if (m.arena != bound) {
-                    vkCmdBindDescriptorSets(command, VK_PIPELINE_BIND_POINT_COMPUTE, pipelineLayout, 0, 1, &arenas[m.arena].set, 0, nullptr);
-                    bound = m.arena;
-                }
-                const Push push{m.rows, m.columns, m.wordOffset, inputOffsets[i], outputOffsets[i]};
-                vkCmdPushConstants(command, pipelineLayout, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof push, &push);
-                vkCmdDispatch(command, (m.rows + 63) / 64, 1, 1);
             }
             submitAndWait();
             for (std::size_t i = 0; i < operations.size(); ++i)
-                std::memcpy(operations[i].y, outputData + outputOffsets[i], matrices[operations[i].matrix.value].rows * sizeof(float));
+                std::memcpy(operations[i].y, outputData + outputOffsets[i], matrices[operations[i].matrix.value].wholeRows * sizeof(float));
         }
 
         void matmul(const std::uint16_t* weights, std::size_t rows, std::size_t columns, const float* x, std::size_t count, float* y) override {
@@ -559,7 +570,9 @@ namespace {
         }
 
         MatrixId addData(const void* data, std::size_t bytes) override {
-            return place({{static_cast<const std::uint8_t*>(data), bytes}}, 1, bytes, std::uint8_t{0});
+            // Read by the shaders at any index: never split.
+            const Part whole{static_cast<const std::uint8_t*>(data), bytes};
+            return place(std::span(&whole, 1), 1, bytes, std::uint8_t{0});
         }
 
         void reserveWorkingMemory(std::size_t floats) override {
@@ -875,10 +888,25 @@ namespace {
             VkDescriptorSet set  = VK_NULL_HANDLE;
             VkDescriptorSet programSet = VK_NULL_HANDLE;   // of an arena of matrices: its weights and the working memory
         };
+        /// A matrix, or a run of its rows: one that no binding holds whole is kept as consecutive entries, each in the
+        /// layout of the checkpoint, and `wholeRows` of the first one says how many rows they make together.
         struct Matrix {
             std::uint32_t arena, wordOffset, rows, columns;
             std::uint8_t  kind;   // 0: BF16, 1: FP8, 2 + BlockFormat: blocks of a GGUF file
+            std::uint32_t wholeRows;
         };
+        std::span<const Matrix> segmentsOf(MatrixId id) const {
+            const Matrix& head = matrices.at(id.value);
+            std::size_t   end  = id.value;
+            for (std::uint32_t rows = 0; rows < head.wholeRows; ++end) rows += matrices.at(end).rows;
+            return std::span(matrices).subspan(id.value, end - id.value);
+        }
+        /// The constants of a step, which its shader reads at any index: in one binding.
+        const Matrix& constants(MatrixId id) const {
+            const Matrix& m = matrices.at(id.value);
+            if (m.rows != m.wholeRows) throw std::runtime_error("the constants of a step are in several bindings");
+            return m;
+        }
         VkPipeline pipelineOf(const Matrix& m) const { return m.kind == 0 ? pipeline : m.kind == 1 ? fp8Pipeline : blockPipeline[m.kind - 2]; }
         struct StepShader {
             VkShaderModule module   = VK_NULL_HANDLE;
@@ -1112,10 +1140,14 @@ namespace {
                 return;
             }
             case Kind::matvec: {
-                const Matrix& m = matrices.at(step.matrix.value);
-                apart(in(at[1], m.rows), {in(at[0], m.columns)});
-                order(recording, {in(at[0], m.columns)}, {in(at[1], m.rows)});
-                dispatch(recording, pipelineOf(m), m.arena, {m.rows, m.columns, m.wordOffset, at[0], at[1]}, m.rows);
+                const Matrix& head = matrices.at(step.matrix.value);
+                apart(in(at[1], head.wholeRows), {in(at[0], head.columns)});
+                order(recording, {in(at[0], head.columns)}, {in(at[1], head.wholeRows)});
+                Address out = at[1];
+                for (const Matrix& m : segmentsOf(step.matrix)) {
+                    dispatch(recording, pipelineOf(m), m.arena, {m.rows, m.columns, m.wordOffset, at[0], out}, m.rows);
+                    out += m.rows;
+                }
                 return;
             }
             case Kind::roundBf16:
@@ -1148,7 +1180,7 @@ namespace {
                 return;
             }
             case Kind::rmsNorm: {
-                const Matrix&       m      = matrices.at(step.matrix.value);
+                const Matrix&       m      = constants(step.matrix);
                 const std::uint32_t blocks = (n + 63) / 64;
                 const auto          partials = in(at[2], blocks);
                 apart(partials, {in(at[0], n), in(at[1], n)});
@@ -1179,7 +1211,7 @@ namespace {
                 return;
             }
             case Kind::layerNorm: {
-                const Matrix&       m        = matrices.at(step.matrix.value);
+                const Matrix&       m        = constants(step.matrix);
                 const std::uint32_t blocks   = (n + 63) / 64;
                 const auto          partials = in(at[2], 2 * std::uint64_t{blocks});
                 apart(partials, {in(at[0], n), in(at[1], n)});
@@ -1237,7 +1269,7 @@ namespace {
                 return;
             }
             case Kind::route: {
-                const Matrix&       m      = matrices.at(step.matrix.value);
+                const Matrix&       m      = constants(step.matrix);
                 const std::uint32_t k      = step.gdp.heads;
                 if (k == 0 || k > n || n > 1024) throw std::runtime_error("a router chooses between one and all of its experts, at most 1024");
                 const auto logits = in(at[0], n), table = in(at[1], n), chosen = in(at[2], 3 * std::uint64_t{k});
@@ -1294,7 +1326,7 @@ namespace {
                 marked.push_back(n);
                 return;
             case Kind::gdpConvolve: {
-                const Matrix& m = matrices.at(step.matrix.value);
+                const Matrix& m = constants(step.matrix);
                 const Range state = in(at[1], std::uint64_t{n} * 3);
                 apart(in(at[2], n), {in(at[0], n), state});
                 apart(state, {in(at[0], n)});
@@ -1303,7 +1335,7 @@ namespace {
                 return;
             }
             case Kind::gdpRecur: {
-                const Matrix&   m = matrices.at(step.matrix.value);
+                const Matrix&   m = constants(step.matrix);
                 const GdpSizes& z = step.gdp;
                 if (z.keyDim > 256) throw std::runtime_error("keys wider than the recurrence shader holds");
                 const Address       decay = at[4], beta = at[4] + z.heads;
@@ -1318,7 +1350,7 @@ namespace {
                 return;
             }
             case Kind::gdpGate: {
-                const Matrix&       m     = matrices.at(step.matrix.value);
+                const Matrix&       m     = constants(step.matrix);
                 const std::uint64_t width = std::uint64_t{step.gdp.heads} * step.gdp.valueDim;
                 apart(in(at[2], width), {in(at[0], width), in(at[1], width)});   // every value reads its whole head
                 order(recording, {in(at[0], width), in(at[1], width)}, {in(at[2], width)});
@@ -1391,8 +1423,22 @@ namespace {
             return static_cast<std::size_t>(*bytes);
         }
 
+        /// place() for a matrix of `rows` rows of `rowBytes` bytes, in as many runs of rows as bindings ask; `partsOf` gives
+        /// the parts of a run.
+        template <class Parts>
+        MatrixId placeRows(std::size_t rows, std::size_t columns, std::uint8_t kind, std::size_t rowBytes, const Parts& partsOf) {
+            const VkDeviceSize binding = maxRange / 4 * 4;
+            if (rows * VkDeviceSize{rowBytes} <= binding) return place(partsOf(0, rows), rows, columns, kind);
+            const auto perRun = static_cast<std::size_t>(binding / rowBytes);
+            if (perRun == 0) throw std::runtime_error("a row of the matrix is larger than the device accepts in one buffer");
+            const auto head = static_cast<std::uint32_t>(matrices.size());
+            for (std::size_t first = 0; first < rows; first += perRun) place(partsOf(first, std::min(perRun, rows - first)), std::min(perRun, rows - first), columns, kind);
+            matrices[head].wholeRows = static_cast<std::uint32_t>(rows);
+            return {head};
+        }
+
         /// Copies the parts of a matrix, one after the other, to the end of the last arena.
-        MatrixId place(std::initializer_list<Part> parts, std::size_t rows, std::size_t columns, std::uint8_t kind) {
+        MatrixId place(std::span<const Part> parts, std::size_t rows, std::size_t columns, std::uint8_t kind) {
             VkDeviceSize bytes = 0;
             for (const auto& part : parts) bytes += part.bytes;
             // The shaders read 32-bit words: a matrix that fills its own arena must not end in the middle of one.
@@ -1442,7 +1488,7 @@ namespace {
                 }
             arena.used += (bytes + 15) / 16 * 16;
             total += bytes;
-            matrices.push_back({static_cast<std::uint32_t>(arenas.size() - 1), static_cast<std::uint32_t>(offset / 4), static_cast<std::uint32_t>(rows), static_cast<std::uint32_t>(columns), kind});
+            matrices.push_back({static_cast<std::uint32_t>(arenas.size() - 1), static_cast<std::uint32_t>(offset / 4), static_cast<std::uint32_t>(rows), static_cast<std::uint32_t>(columns), kind, static_cast<std::uint32_t>(rows)});
             return {static_cast<std::uint32_t>(matrices.size() - 1)};
         }
 

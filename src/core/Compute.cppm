@@ -191,7 +191,8 @@ class Device {
 public:
     virtual ~Device() = default;
 
-    /// Copies a row-major BF16 matrix to the device memory. `columns` must be a multiple of 8.
+    /// Copies a row-major BF16 matrix to the device memory. `columns` must be a multiple of 8. A matrix larger than one binding
+    /// takes is kept in runs of rows, and its products are the same: only one row has to fit.
     /// Throws std::runtime_error when the device memory is exhausted.
     virtual MatrixId addMatrix(const std::uint16_t* weights, std::size_t rows, std::size_t columns) = 0;
     /// The same for a matrix held as FP8 (lm::kernels::packFp8): rows x columns codes and rows x columns / 32 scale
