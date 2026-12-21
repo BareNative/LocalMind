@@ -1851,6 +1851,7 @@ namespace {
         }
         void begin() {
             keep();
+            recordingSince = util::seconds();
             VkCommandBufferBeginInfo info{};
             info.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO;
             info.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
@@ -1858,6 +1859,7 @@ namespace {
         }
         void submitAndWait() {
             send(command, fence);
+            done.recording += util::seconds() - recordingSince;
             ++done.immediate;
             waitFor(fence, done.immediateWait);
             ended(programOut);
@@ -1891,6 +1893,7 @@ namespace {
         std::vector<Arena>               expertArenas;
         std::uint32_t                    latent = 0, hidden = 0, codeWords = 0, scaleWords1 = 0, scaleWords2 = 0, slotWords = 0, slotsPerArena = 0, slotCount = 0;
         timeline::DeviceActivity         done;
+        double                           recordingSince = 0;               // when begin() was last called
         double                           idleSince = 0;                    // when the queue was last seen empty
         bool                             programOut = false, expertsOut = false;
         std::uint32_t                    pendingExperts = 0;
