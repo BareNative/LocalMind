@@ -54,11 +54,11 @@ struct Driver final : execution::Driver {
         if (bytes > memoryLeft) return nullptr;
         return std::make_shared<Memory>(bytes);
     }
-    execution::Result<std::shared_ptr<const execution::Executable>> prepare(segment::Segment s, segment::Order order) override {
+    execution::Result<std::shared_ptr<execution::Executable>> prepare(segment::Segment s, segment::Order order) override {
         auto out     = std::make_shared<execution::Executable>();
         out->segment = std::move(s);
         out->order   = std::move(order);
-        return std::shared_ptr<const execution::Executable>(std::move(out));
+        return out;
     }
     execution::Result<void> launch(const execution::Ticket& t, const execution::Executable&, const execution::Bindings& bindings) override {
         for (const auto& b : bindings)

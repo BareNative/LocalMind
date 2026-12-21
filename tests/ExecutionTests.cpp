@@ -148,6 +148,17 @@ const Scenario bindings{"A submission is refused before launch when its bindings
             expect(refused(d.scheduler.submit(0, d.executable(), {{0, stale, 0}}), execution::Fault::invalidView), "of before the loss");
             expect(d.driver.launched.empty(), "nothing was launched");
         });
+        then("an executable of another device or of an earlier context is refused", [] {
+            Device d(1), other(1);
+            const auto foreign = other.executable();
+            expect(refused(d.scheduler.submit(0, foreign, {{0, *d.scheduler.allocate(64), 0}}), execution::Fault::unsupported), "of another device");
+            const auto stale = d.executable();
+            d.scheduler.lost("unplugged");
+            expect(refused(d.scheduler.allocate(64), execution::Fault::deviceLost), "a closed device allocates nothing");
+            d.scheduler.reopen();
+            expect(refused(d.scheduler.submit(0, stale, {{0, *d.scheduler.allocate(64), 0}}), execution::Fault::unsupported), "of before the loss");
+            expect(d.driver.launched.empty(), "nothing was launched");
+        });
         then("a segment with a hazard of its own is refused at preparation", [] {
             Device d(1);
             segment::Segment bad{{{"state", 16, segment::Lifetime::session}}, {{"copy", {{0, 0, 8}}, {{0, 4, 12}}}}};

@@ -9,6 +9,7 @@
 
 module;
 #include <algorithm>
+#include <atomic>
 #include <cstddef>
 #include <cstdint>
 #include <deque>
@@ -71,6 +72,7 @@ using Bindings = std::vector<Binding>;
 struct Executable {
     segment::Segment segment;
     segment::Order   order;
+    std::uint64_t    context = 0;   // of the scheduler that may run it (Scheduler::adopt)
     virtual ~Executable() = default;
 };
 
@@ -83,7 +85,7 @@ public:
     /// Memory of the device, or nothing when it has none left.
     virtual std::shared_ptr<Allocation> allocate(std::uint64_t bytes) = 0;
     /// Prepares a checked segment; `order` is the one segment::order() gave.
-    virtual Result<std::shared_ptr<const Executable>> prepare(segment::Segment segment, segment::Order order) = 0;
+    virtual Result<std::shared_ptr<Executable>> prepare(segment::Segment segment, segment::Order order) = 0;
     /// Starts the work of a ticket. Its end is reported to Scheduler::finished(), from report() or block().
     virtual Result<void> launch(const Ticket& ticket, const Executable& executable, const Bindings& bindings) = 0;
     /// Reports what has ended, without waiting.
@@ -107,6 +109,8 @@ public:
 
     /// Refuses, before the driver sees it, a segment that segment::order() refuses.
     Result<std::shared_ptr<const Executable>> prepare(segment::Segment segment);
+    /// Ties to this context an executable its driver built some other way than by prepare(). submit() takes no other.
+    void adopt(Executable& executable) const { executable.context = context; }
 
     /// Refuses bindings that do not cover the buffers the executable reads or writes (all but scratch ones), and a ticket to
     /// follow that has failed. Nothing of a refused submission is kept, unless the driver says part of it started.
@@ -147,6 +151,7 @@ private:
         std::map<std::pair<std::uint64_t, std::uint64_t>, Error> failed;   // by epoch and value
     };
 
+    static std::uint64_t newContext();
     bool         known(const Ticket& ticket) const;
     Work*        find(const Ticket& ticket);
     const Error* failureOf(const Ticket& ticket) const;
@@ -156,6 +161,7 @@ private:
     Driver&                        driver;
     std::uint32_t                  device;
     std::uint64_t                  current = 0, budget;
+    std::uint64_t                  context = newContext();   // this scheduler and epoch, among all
     std::shared_ptr<std::uint64_t> used;
     /// The allocations of this scheduler still alive, with the epoch they were made in.
     std::shared_ptr<std::map<const Allocation*, std::uint64_t>> owned;
@@ -186,7 +192,13 @@ Scheduler::~Scheduler() {
     }
 }
 
+std::uint64_t Scheduler::newContext() {
+    static std::atomic<std::uint64_t> last{0};
+    return ++last;
+}
+
 Result<std::shared_ptr<Allocation>> Scheduler::allocate(std::uint64_t bytes) {
+    if (closed) return refuse(Fault::deviceLost, "the device takes no work");
     if (bytes > budget - std::min(budget, *used)) return refuse(Fault::outOfBudget, std::to_string(bytes) + " bytes asked, " + std::to_string(budget - std::min(budget, *used)) + " left");
     auto memory = driver.allocate(bytes);
     if (!memory) return refuse(Fault::outOfBudget, "the device has no " + std::to_string(bytes) + " bytes left");
@@ -204,7 +216,11 @@ Result<std::shared_ptr<Allocation>> Scheduler::allocate(std::uint64_t bytes) {
 Result<std::shared_ptr<const Executable>> Scheduler::prepare(segment::Segment segment) {
     auto order = segment::order(segment);
     if (!order) return refuse(Fault::invalidView, order.error().what);
-    return driver.prepare(std::move(segment), std::move(*order));
+    if (closed) return refuse(Fault::deviceLost, "the device takes no work");
+    auto prepared = driver.prepare(std::move(segment), std::move(*order));
+    if (!prepared) return std::unexpected(prepared.error());
+    adopt(**prepared);
+    return std::shared_ptr<const Executable>(std::move(*prepared));
 }
 
 bool Scheduler::known(const Ticket& t) const {
@@ -230,6 +246,7 @@ void Scheduler::fail(const Ticket& ticket, Error error) { queues[ticket.queue].f
 Result<Ticket> Scheduler::submit(QueueId queueId, std::shared_ptr<const Executable> executable, Bindings bindings, std::span<const Ticket> after) {
     if (closed) return refuse(Fault::deviceLost, "the device takes no work");
     if (queueId >= queues.size() || !executable) return refuse(Fault::unsupported, "no such queue or executable");
+    if (executable->context != context) return refuse(Fault::unsupported, "the executable is not one of this context of the device");
     const segment::Segment& segment = executable->segment;
     for (const Binding& b : bindings)
         if (b.buffer >= segment.buffers.size() || !b.memory || b.offset > b.memory->size() || segment.buffers[b.buffer].size > b.memory->size() - b.offset)
@@ -413,7 +430,8 @@ void Scheduler::reopen() {
         queue.last = 0;
     }
     ++current;
-    closed = false;
+    context = newContext();
+    closed  = false;
 }
 
 std::size_t Scheduler::inFlight() const {
