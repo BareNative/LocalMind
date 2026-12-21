@@ -32,7 +32,9 @@ les lectures de la course, sans rejouer sa politique d'arène. Les pauses sont c
 course a passé à attendre ses propres lectures. `--gap-ms` les remplace.
 
 `iocp`, `dispatch` et `rdadvise` sont compilées et essayées par la CI (octets du fichier, fermeture avec des lectures en
-vol). Aucune n'a été mesurée sur du vrai matériel : le moteur ne les utilise pas et rien n'est annoncé de leur vitesse.
+vol). `dispatch` et `rdadvise` ont été mesurées sur un MacBook Air M2 ([bilan](lectures-bilan.md#macos)) et ne sont pas
+adoptées ([ADR 0052](../adr/0052-garder-les-lectures-directes-sous-macos.md)) ; `iocp` n'a pas été mesurée sur du vrai
+matériel.
 
 ### Ce qui est rapporté, par voie et par passe
 
@@ -45,7 +47,7 @@ vol). Aucune n'a été mesurée sur du vrai matériel : le moteur ne les utilise
 | `usefulGBps`, `busySeconds` | débit utile pendant qu'une lecture au moins est en vol |
 | `queueDepth` | lectures en vol à chaque demande |
 | `cpuSeconds` | temps processeur du programme ; absent avec `--load`, qui le noierait |
-| `wakeReads` | lectures qui gardent le SSD éveillé (ADR 0027), hors des autres chiffres ; `--no-keep-awake` les retire |
+| `wakeReads` | lectures qui gardent le SSD éveillé (ADR 0027), hors des autres chiffres ; `--no-keep-awake` les retire. Sous Linux seulement : ailleurs, `keepAwake` du motif est faux |
 | `slow` | les lectures de 100 ms et plus, avec leur place dans le fichier |
 
 Après les passes, chaque expert demandé est comparé octet pour octet à une lecture ordinaire du fichier (`bytesEqual`) ;

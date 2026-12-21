@@ -22,6 +22,7 @@
 
 #include "Support.hpp"
 
+import lm.experts;
 import lm.json;
 import lm.readbench;
 import lm.reads;
@@ -59,6 +60,7 @@ const Scenario readBenchRoutes{"The read benchmark replays one workload through 
         expect(workload.extents.size() == 64 && workload.bursts.size() == 12, "experts laid end to end, a few at a time");
         const auto result = readbench::run(workload, {});
         const auto& routes = result["routes"].items();
+        expect(result["workload"]["keepAwake"].asBool() == lm::experts::keepsDriveAwake, "the report claims to keep the drive awake only where it can");
         expect(routes.size() >= 3, "direct, buffered and mapped at least");
         expect(result["files"].size() == 1 && result["files"].items().at(0)["bytes"].asInt() > 0, "with what the file offers");
         for (const auto& route : routes) {

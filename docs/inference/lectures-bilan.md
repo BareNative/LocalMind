@@ -3,17 +3,19 @@
 [Architecture](README.md) · [Banc de lecture](lectures.md) · [ADR 0013](../adr/0013-lectures-directes-des-experts.md) ·
 [ADR 0027](../adr/0027-garder-le-ssd-eveille.md)
 
-Mesures du 21 décembre 2026 pour l'épique #174. Elles valent pour **une machine et un système** ; Windows et macOS ne sont
-pas mesurés.
+Mesures du 21 décembre 2026 pour l'épique #174. Chacune vaut pour **la machine et le système qui l'ont donnée** : un poste
+Linux, puis un MacBook Air ([macOS](#macos)). Windows n'est pas mesuré.
 
-## Machine
+## Linux
+
+### Machine
 
 Ryzen 9 3900X, 92 Gio, Radeon AI PRO R9700 (RADV), Linux 7.0.0-48. « Disque seul » : NVMe PCIe 4.0 Lexar NM1090 PRO 4 To,
 ext4, qui porte aussi le système, le swap et le modèle. « RAID 0 » : deux Lexar NM790 2 To, tranches de 512 Kio, XFS. Les
 deux volumes diffèrent aussi par leur système de fichiers et leur occupation : leur comparaison ne sépare pas ces causes.
 Environ 23 Gio de swap étaient occupés par d'autres programmes pendant les mesures.
 
-## Génération et sonde (Linux)
+### Génération et sonde
 
 Mistral 5 Nano sur le disque seul, `--run --expert-ram 8`, `--effort low`, température 0, 200 tokens, trois courses
 successives. La sonde est `--bench`.
@@ -37,7 +39,7 @@ Le débit en génération est de **76 à 78 % de la sonde en parallèle**, avec 
 `--run` ne rapporte ni les centiles de la latence entre tokens, ni le processeur, ni la mémoire de pointe : ils manquent à
 ce bilan.
 
-## Pauses et réveil du disque
+### Pauses et réveil du disque
 
 Voie `direct`, motif synthétique (2 ou 3 experts de 3,3 Mo puis une pause), fichier aléatoire de 16 Gio. Attente médiane
 d'une demande, en ms, avec et sans les lectures d'entretien. Trois répétitions à 10, 100 et 1000 ms (médiane), une aux
@@ -60,7 +62,7 @@ autres pauses.
 - Après 1 s, hors de la fenêtre d'entretien (500 ms), le disque seul met 16 ms à répondre : la première lecture d'un tour
   de conversation le paie.
 
-## Pression mémoire
+### Pression mémoire
 
 Les 964 lectures d'une course enregistrée, deux passes (la première après avoir vidé le cache de pages), sous
 `systemd-run -p MemoryMax=1G -p MemorySwapMax=0` pour la contrainte. Attente en ms, p50 / p99, médiane de trois courses.
@@ -74,13 +76,90 @@ Les 964 lectures d'une course enregistrée, deux passes (la première après avo
 Quand la mémoire contient les experts, le cache de pages divise l'attente par deux. Quand elle ne les contient pas, les
 lectures directes sont trois à neuf fois plus courtes et ne varient pas. C'est le choix actuel du moteur.
 
-## Lectures de 1,7 s
+### Lectures de 1,7 s
 
 Sur le disque seul, 13 passes du banc sur 80 ont au moins une lecture de 1,63 à 1,76 s ; aucune sur 26 sur le RAID 0, moins
 exposé. Elles arrivent avec `direct`, `buffered`, `mapped` et `uring`, avec et sans lectures d'entretien, et les lectures
 en vol au même moment finissent ensemble : **le blocage vient du périphérique ou de dessous la voie de lecture**, pas du
 moteur. La cause reste inconnue. La chercher demande les droits d'administrateur (journal d'erreurs et états d'énergie du
 disque, trace `nvme`) : différé.
+
+## macOS
+
+### Machine
+
+MacBook Air M2 (8 cœurs), 16 Go de mémoire unifiée, SSD interne (APFS), macOS (Darwin 27.2), MoltenVK 1.4.2, sur secteur,
+capot ouvert, veille empêchée par `caffeinate`. 2 Go de swap occupés et des programmes ouverts pendant les mesures (charge
+moyenne de 1,6 à 5,7). Des courses faites sur batterie avec la mémoire saturée (0,2 token/s) ont été écartées.
+
+### Génération et sonde
+
+Mistral 5 Nano, `--run`, `--effort low`, température 0, 200 tokens, prompt de 28 tokens, trois courses successives.
+
+| | Sonde, séquentiel | Sonde, 8 lectures de la taille d'un expert | SSD pendant la génération |
+|---|---:|---:|---:|
+| Go/s | 3,07 | 3,43 | 3,15 à 3,24 |
+
+Le débit en génération atteint **92 à 95 % de la sonde en parallèle**.
+
+| Par course | 1 | 2 | 3 |
+|---|---:|---:|---:|
+| Tokens/s | 0,85 | 0,87 | 0,85 |
+| Premier token, s | 33,6 | 34,4 | 33,8 |
+| Entre deux tokens, p50 / p99, s | 1,18 / 1,23 | 1,16 / 1,23 | 1,18 / 1,20 |
+| Lectures du SSD | 55 157 | 43 095 | 41 737 |
+| Octets lus sur le SSD, Go (sur 212 d'experts) | 185 | 144 | 140 |
+| Attente des lectures, s (sur 231 à 235) | 57 | 46 | 44 |
+| Processeur, s | 434 | 446 | 406 |
+| Mémoire résidente de pointe, Gio | 2,7 | 2,4 | 2,8 |
+| Matrices sur la carte | 337 | 334 | 370 |
+
+La part du tronc portée par la carte suit la mémoire libre au chargement. La mémoire résidente peut ne pas compter les
+allocations du pilote Metal.
+
+### Pauses
+
+Voie `direct`, motif synthétique, sur les fichiers du modèle, médiane de trois répétitions. Temps de service d'une lecture,
+sans lectures d'entretien : le moteur n'en fait pas sous macOS.
+
+| Pause, ms | 0 | 5 | 10 | 20 | 30 | 50 | 100 | 1000 |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|
+| p50, ms | 3,0 | 3,0 | 3,1 | 3,2 | 3,1 | 3,7 | 3,5 | 3,8 |
+| p99, ms | 3,6 | 3,7 | 3,8 | 3,8 | 3,7 | 5,2 | 4,5 | 4,7 |
+
+Après 50 ms et plus sans lecture, la médiane monte de 0,4 à 0,8 ms. Dans la première des trois courses enregistrées, 263
+des 5 662 intervalles entre deux demandes à l'arène (4,6 %) atteignent 50 ms (médiane : 28 ms). Ces intervalles comprennent
+la lecture précédente, donc le repos du disque est plus court encore : le réveil coûterait de l'ordre de 0,2 s sur 235.
+
+### Voies de lecture
+
+Attente d'une demande, p50 / p95 en ms, première passe (cache de pages vidé), médiane de trois répétitions. « Court » : 256
+demandes synthétiques, 2,1 Go. « Enregistré » : les 600 premières des 5 663 demandes d'une course (la course entière,
+198 Go par passe, aurait pris des heures), 8 342 experts dont 4 237 distincts, pauses d'origine. « Long » : 4 000 demandes
+synthétiques, 34 Go lus dont 26 Go distincts, plus que la mémoire. « Chargé » : « court » avec 8 fils de calcul.
+
+| Voie | Court | Enregistré | Long | Chargé |
+|---|---:|---:|---:|---:|
+| `direct` | 3,3 / 3,8 | 10,2 / 66 | 3,3 / 3,7 | 4,3 / 10,1 |
+| `buffered` | 3,2 / 4,2 | 6,0 / 65 | 3,1 / 4,2 | non mesuré |
+| `mapped` | 7,8 / 10,1 | 17,6 / 192 | 11,8 / 20,4 | non mesuré |
+| `dispatch` | 4,2 / 4,9 | 10,1 / 77 | 4,0 / 5,1 | 5,1 / 10,3 |
+| `rdadvise` | 3,4 / 4,1 | 5,8 / 70 | 3,2 / 4,2 | 3,6 / 10,9 |
+
+| Rejeu enregistré, première passe | `direct` | `buffered` | `mapped` | `dispatch` | `rdadvise` |
+|---|---:|---:|---:|---:|---:|
+| Durée, pauses comprises, s | 38,1 | 36,2 | 49,5 | 38,9 | 35,8 |
+| Processeur, s | 2,5 | 13,6 | 13,1 | 8,6 | 14,0 |
+
+À travers le cache de pages (`buffered`, `rdadvise`), le rejeu attend deux fois moins en médiane parce qu'il redemande des
+experts encore en mémoire ; il finit 6 % plus tôt et coûte plus de cinq fois le processeur. Les octets n'ont été comparés au
+fichier que dans le motif court (tous égaux).
+
+### Pression mémoire
+
+macOS n'offre pas l'équivalent d'une limite de groupe de contrôle : la contrainte est ici le motif long, plus grand que la
+mémoire. La seconde passe n'y gagne rien par le cache (`buffered` 72 s contre 71 à la première), et `direct` garde la même
+attente (3,3 ms) pour un processeur trois fois moindre.
 
 ## Statut de chaque piste
 
@@ -91,7 +170,7 @@ Une voie non adoptée n'est pas activée dans le moteur.
 
 | Piste | Statut | Preuve ou condition |
 |---|---|---|
-| Banc qui rejoue les lectures du moteur | adoptée | `--read-benchmark` ; Windows et macOS : essayé par la CI, pas mesuré |
+| Banc qui rejoue les lectures du moteur | adoptée | `--read-benchmark` ; mesuré sous Linux et [macOS](#macos) ; Windows : essayé par la CI, pas mesuré |
 | Capacités par fichier et volume | adoptée en partie | `--read-capability` ; domaines mémoire, adaptateurs et limites d'enregistrement non décrits, et le planificateur ne les lit pas |
 | Voie soumission/complétion, durées de vie, appareils simulés | adoptée | [ADR 0048](../adr/0048-voie-de-lecture-separee-de-l-arene.md) |
 | Identité du checkpoint, priorité et échéance dans une demande | différée | le contrat d'exécution de l'ADR 0037 |
@@ -112,9 +191,10 @@ Une voie non adoptée n'est pas activée dans le moteur.
 | `io_uring`, `IOPOLL` | non prise en charge ici | `nvme.poll_queues=0` |
 | Ports de complétion (Windows) | différée | une machine Windows ; la voie `iocp` est dans le banc |
 | `IoRing` (Windows 11) | différée | les mêmes mesures d'`iocp` d'abord |
-| `dispatch_io`, `F_RDADVISE` (macOS) | différée | une machine macOS ; les voies sont dans le banc |
+| `dispatch_io`, `F_RDADVISE` (macOS) | écartée | [ADR 0052](../adr/0052-garder-les-lectures-directes-sous-macos.md) ; les voies restent dans le banc |
 | DirectStorage, Metal IO, MLX | différée | un moteur D3D12 ou Metal qui consomme le résultat ; la dépendance se discute d'abord |
-| Coût des pauses sous Windows et macOS | différée | ces machines ; `--no-keep-awake` et `--gap-ms` le mesurent |
+| Coût des pauses sous macOS | mesuré ; entretien écarté | [ADR 0052](../adr/0052-garder-les-lectures-directes-sous-macos.md) |
+| Coût des pauses sous Windows | différée | une machine Windows ; `--gap-ms` le mesure |
 
 ### Chemins vers la carte et plusieurs cartes
 

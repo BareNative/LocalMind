@@ -32,6 +32,13 @@ import lm.reads;
 
 export namespace lm::experts {
 
+/// Whether a store keeps its drive awake on this system (docs/adr/0027); on the others, asking for it does nothing.
+#if defined(__linux__)
+inline constexpr bool keepsDriveAwake = true;
+#else
+inline constexpr bool keepsDriveAwake = false;
+#endif
+
 /// Where an expert's weights are: its tensors, contiguous in one shard.
 struct Extent {
     std::uint32_t shard  = 0;

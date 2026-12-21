@@ -69,3 +69,4 @@ qui suit les choix existants n'en demande pas.
 | [0049](0049-io-uring-mesure-et-ecarte.md) | Garder le pool de fils : `io_uring` mesuré et non adopté | proposée |
 | [0050](0050-lectures-a-la-demande.md) | Lire les experts à la demande, sans regroupement, tri ni anticipation | proposée |
 | [0051](0051-ne-pas-importer-l-arene-dans-vulkan.md) | Ne pas importer l'arène des experts dans Vulkan | proposée |
+| [0052](0052-garder-les-lectures-directes-sous-macos.md) | Garder sous macOS les lectures directes, sans entretien du SSD | proposée |
