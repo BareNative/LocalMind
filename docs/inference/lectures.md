@@ -23,10 +23,16 @@ localmind --read-benchmark <modèle> --route direct --load 12 --gap-ms 0     # u
 | `uring` | Linux : `io_uring` en lectures directes, fichiers enregistrés ([ADR 0045](../adr/0045-io-uring-mesure-et-ecarte.md)) |
 | `uring-fixed` | la même, arène enregistrée auprès du noyau (limite de mémoire verrouillée) |
 | `uring-sqpoll` | la même, un fil du noyau prenant les soumissions |
+| `iocp` | Windows : lectures recouvertes sans tampon, complétions prises sur un port |
+| `dispatch` | macOS : canaux `dispatch_io` sur des fichiers `F_NOCACHE`, avec une copie depuis les tampons du système |
+| `rdadvise` | macOS : le pool à travers le cache, chaque plage annoncée par `F_RDADVISE` |
 
 Sous `--from-routes`, chaque demande relit ce que la course avait lu pour elle, arène vidée entre deux demandes : ce sont
 les lectures de la course, sans rejouer sa politique d'arène. Les pauses sont celles de l'enregistrement, bornées à 100 ms ; elles comprennent le temps que la
 course a passé à attendre ses propres lectures. `--gap-ms` les remplace.
+
+`iocp`, `dispatch` et `rdadvise` sont compilées et essayées par la CI (octets du fichier, fermeture avec des lectures en
+vol). Aucune n'a été mesurée sur du vrai matériel : le moteur ne les utilise pas et rien n'est annoncé de leur vitesse.
 
 ### Ce qui est rapporté, par voie et par passe
 

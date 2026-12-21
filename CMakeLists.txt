@@ -53,6 +53,7 @@ target_sources(localmind_core
         src/core/DirectIo.cppm
         src/core/Reads.cppm
         src/core/ReadsUring.cppm
+        src/core/ReadsSystem.cppm
         src/core/ExpertStore.cppm
         src/core/Gguf.cppm
         src/core/Hardware.cppm

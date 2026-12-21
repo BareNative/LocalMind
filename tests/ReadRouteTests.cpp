@@ -79,7 +79,8 @@ const Scenario readRoutes{"Every read route gives the arena the bytes of the fil
                 }
             }
             catch (const std::runtime_error& e) {
-                expect(route.name != "direct" && route.name != "buffered", "the reference routes run everywhere");
+                // A kernel or a container may refuse io_uring; every other route listed for a system must run on it.
+                expect(route.name.starts_with("uring"), "only io_uring may be refused");
                 std::cout << route.name << " is not available here: " << e.what() << '\n';
             }
         }
