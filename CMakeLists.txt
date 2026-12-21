@@ -50,6 +50,7 @@ target_sources(localmind_core
         src/core/ExpertCache.cppm
         src/core/Routes.cppm
         src/core/Paired.cppm
+        src/core/Layout.cppm
         src/core/DirectIo.cppm
         src/core/ExpertStore.cppm
         src/core/Gguf.cppm
@@ -168,6 +169,7 @@ if(LOCALMIND_BUILD_TESTS)
         tests/Main.cpp
         tests/CoreTests.cpp
         tests/DeviceTests.cpp
+        tests/LayoutTests.cpp
         tests/SettingsTests.cpp
         tests/BenchmarkTests.cpp
         tests/OptimiseTests.cpp
