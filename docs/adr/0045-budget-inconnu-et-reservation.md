@@ -1,4 +1,4 @@
-# 0041. Garder un budget inconnu comme tel, et le vérifier par une réservation bornée
+# 0045. Garder un budget inconnu comme tel, et le vérifier par une réservation bornée
 
 - **Statut** : proposée
 - **Date** : 2026-12-21
