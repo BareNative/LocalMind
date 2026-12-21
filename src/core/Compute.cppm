@@ -19,6 +19,12 @@ export module lm.compute;
 
 export namespace lm::compute {
 
+/// The buffers of a device that hold neither weights nor states, allocated whatever the model: the staging of the uploads
+/// and the floats that go to the products and come back. The planner charges them to the device (lm.plan).
+inline constexpr std::uint64_t stagingBytes = std::uint64_t{64} << 20;
+inline constexpr std::uint32_t ioFloats     = 1U << 20;
+inline constexpr std::uint64_t transferBytes = stagingBytes + 2 * std::uint64_t{ioFloats} * sizeof(float);
+
 struct MatrixId {
     std::uint32_t value = UINT32_MAX;
     bool          valid() const { return value != UINT32_MAX; }

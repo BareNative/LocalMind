@@ -5,7 +5,7 @@
 // LocalMind — core
 // Role: A read route on io_uring with O_DIRECT, written against the system calls: one thread fills the ring and reaps it; registered files, and on request registered buffers and a kernel submission thread.
 // Thread: submit() from the owner of the arena; completions on the thread of the ring | Alloc: heap
-// LLM: The kernel writes a destination until its completion is reaped: the ring thread leaves only once none is in flight (ADR 0045)
+// LLM: The kernel writes a destination until its completion is reaped: the ring thread leaves only once none is in flight (ADR 0049)
 
 module;
 #include <algorithm>
@@ -44,6 +44,7 @@ struct UringOptions {
     unsigned entries      = 64;      // reads the ring holds at once
     bool     fixedBuffers = false;   // register the arena with the kernel (counts against the locked memory limit)
     bool     sqPoll       = false;   // a kernel thread takes the submissions
+    unsigned breakAfter   = 0;       // tests only: the system call fails from this call on (0: never)
 };
 
 /// Opening fails, with the reason, where io_uring is not there or refuses what is asked.
@@ -202,13 +203,10 @@ namespace {
         /// What a completion says of a flight: ask for the rest, or end it.
         void reaped(unsigned flight, std::int32_t result) {
             Flight& f = flights[flight];
-            if (result == -EINTR || result == -EAGAIN) {
-                prepareRead(flight);
-                return;
-            }
             if (result > 0) f.got += static_cast<std::size_t>(result);
-            // A short read goes on where it stopped, as long as that is a place a direct read may start from.
-            if (result > 0 && f.got < f.request.needed && f.got % io::directAlignment == 0) {
+            const bool again = result == -EINTR || result == -EAGAIN || (result > 0 && f.got < f.request.needed && f.got % io::directAlignment == 0);
+            if (again && !failing) {
+                // A short read goes on where it stopped, as long as that is a place a direct read may start from.
                 prepareRead(flight);
                 return;
             }
@@ -217,6 +215,35 @@ namespace {
             idle.push_back(flight);
             if (got >= request.needed) done({request.ticket, static_cast<std::int64_t>(got), false});
             else readOrdinarily(request);   // refused, or stopped short of the expert
+        }
+
+        /// Submits what is prepared and waits for one completion; false when the ring cannot be used any more.
+        bool enter() {
+            if (options.breakAfter != 0 && ++calls >= options.breakAfter) return false;
+            unsigned flags = IORING_ENTER_GETEVENTS;
+            if (options.sqPoll && (loaded(sqFlags) & IORING_SQ_NEED_WAKEUP) != 0) flags |= IORING_ENTER_SQ_WAKEUP;
+            const std::uint32_t waiting = *sqTail - loaded(sqHead);
+            return syscall(__NR_io_uring_enter, ring.fd, waiting, 1U, flags, nullptr, 0) >= 0 || errno == EINTR || errno == EAGAIN || errno == EBUSY;
+        }
+
+        /// Takes back the entries the kernel has not taken, and serves their requests the ordinary way.
+        void withdraw(bool& armed) {
+            // A submission thread stops looking once it sleeps, after sq_thread_idle without a submission.
+            if (options.sqPoll)
+                while ((loaded(sqFlags) & IORING_SQ_NEED_WAKEUP) == 0) std::this_thread::sleep_for(std::chrono::milliseconds(1));
+            const std::uint32_t head = loaded(sqHead), tail = *sqTail;
+            stored(sqTail, head);
+            for (std::uint32_t at = head; at != tail; ++at) {
+                const auto& entry = static_cast<const io_uring_sqe*>(entries.at)[sqArray[at & sqMask]];
+                if (entry.user_data == counterRead) {
+                    armed = false;
+                    continue;
+                }
+                const auto    flight  = static_cast<unsigned>(entry.user_data);
+                const Request request = flights[flight].request;
+                idle.push_back(flight);
+                readOrdinarily(request);
+            }
         }
 
         void run() {
@@ -234,13 +261,17 @@ namespace {
                     }
                 }
                 if (closing && !armed && idle.size() == depth) return;
+                if (failing) {   // the ring takes nothing any more: what is left goes through the page cache
+                    for (const auto& request : taken) readOrdinarily(request);
+                    taken.clear();
+                }
                 for (const auto& request : taken) {
                     const unsigned flight = idle.back();
                     idle.pop_back();
                     flights[flight] = {request, 0};
                     prepareRead(flight);
                 }
-                if (!armed && !closing) {
+                if (!armed && !closing && !failing) {
                     auto& entry     = next();
                     entry.opcode    = IORING_OP_READ;
                     entry.fd        = wake.fd;
@@ -250,16 +281,17 @@ namespace {
                     publish();
                     armed = true;
                 }
-                unsigned flags = IORING_ENTER_GETEVENTS;
-                if (options.sqPoll && (loaded(sqFlags) & IORING_SQ_NEED_WAKEUP) != 0) flags |= IORING_ENTER_SQ_WAKEUP;
-                const std::uint32_t waiting = *sqTail - loaded(sqHead);
-                if (syscall(__NR_io_uring_enter, ring.fd, waiting, 1U, flags, nullptr, 0) < 0 && errno != EINTR && errno != EAGAIN && errno != EBUSY) {
+                if (failing) {
+                    // What the kernel had taken still completes into the ring, which is read without a call.
+                    std::this_thread::sleep_for(std::chrono::milliseconds(1));
+                }
+                else if (!enter()) {
                     {
                         const std::scoped_lock lock(mutex);
                         broken = true;
                     }
-                    // What the kernel has taken still completes into the ring: it is waited for below.
-                    std::this_thread::sleep_for(std::chrono::milliseconds(1));
+                    failing = true;
+                    withdraw(armed);
                 }
                 std::uint32_t head = *cqHead;
                 while (head != loaded(cqTail)) {
@@ -292,6 +324,8 @@ namespace {
         std::vector<Flight>   flights;
         std::vector<unsigned> idle;
         std::uint64_t         counter = 0;
+        unsigned              calls   = 0;
+        bool                  failing = false;
 
         std::mutex          mutex;   // guards the queue, stopping and broken
         std::deque<Request> queue;

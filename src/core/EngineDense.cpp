@@ -320,10 +320,11 @@ namespace {
         device               = compute::open(options.gpu);
         std::uint64_t budget = options.vramBudgetBytes;
         if (budget == 0) {
-            std::uint64_t used = 0, total = 0, shared = 0;
-            budget = hw::vulkanMemoryBudget(options.gpu, used, total, shared) && total > used ? total - used : std::uint64_t{8} << 30;
+            // A driver that gives no budget leaves it unknown: what a bounded reservation obtains stands in.
+            budget = hw::deviceBudget(options.gpu, options.vramLimitBytes > 0 ? std::min(hw::unknownBudgetBound, options.vramLimitBytes) : hw::unknownBudgetBound).bytes;
             budget -= std::min<std::uint64_t>(budget / 2, std::uint64_t{1} << 30);
         }
+        if (options.vramLimitBytes > 0) budget = std::min(budget, options.vramLimitBytes);
         const auto place = [&](DenseMatrix& m) {
             if (m.bytes() > budget || m.columns % 8 != 0) return false;
             try {

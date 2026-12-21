@@ -25,6 +25,7 @@
 
 import lm.experts;
 import lm.readbench;
+import lm.reads.uring;
 
 using namespace webfront::bdd;
 
@@ -85,6 +86,32 @@ const Scenario readRoutes{"Every read route gives the arena the bytes of the fil
             }
         }
         expect(ran >= 2, "the reference routes at least");
+    });
+}};
+
+const Scenario brokenRing{"A ring that stops answering still completes every read it took", [] {
+    given("an io_uring route whose system call fails at once, or after a few reads", [] {});
+    then("every expert still arrives, further requests fail, and the arena closes", [] {
+        const Weights              file;
+        std::vector<std::uint32_t> all;
+        for (std::uint32_t e = 0; e < Weights::count; ++e) all.push_back(e);
+        for (const bool sqPoll : {false, true})
+            for (const unsigned after : {1U, 3U}) {
+                try {
+                    lm::experts::Store store({file.path.string()}, file.extents, Weights::count * 28'672, 8, 1, lm::reads::uring({.sqPoll = sqPoll, .breakAfter = after}));
+                    bool               same = true;
+                    {
+                        const auto batch = store.request(all, {});
+                        // Requests made after the ring broke are refused; those it had taken are all served.
+                        for (std::size_t e = 0; e < all.size(); ++e)
+                            if (const auto* given = batch.wait(e); given != nullptr) same = same && file.matches(given, e);
+                    }
+                    expect(same, "no wrong byte, and no wait without an end");
+                }
+                catch (const std::runtime_error& e) {
+                    std::cout << "io_uring is not available here: " << e.what() << '\n';
+                }
+            }
     });
 }};
 

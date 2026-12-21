@@ -1,7 +1,7 @@
 # Lectures des experts
 
 [Architecture](README.md) · [Enregistrement des routes](routes.md) · [Protocole de mesure appariée](mesures.md) ·
-[ADR 0013](../adr/0013-lectures-directes-des-experts.md) · [ADR 0044](../adr/0044-voie-de-lecture-separee-de-l-arene.md)
+[ADR 0013](../adr/0013-lectures-directes-des-experts.md) · [ADR 0048](../adr/0048-voie-de-lecture-separee-de-l-arene.md)
 
 ## Banc de lecture
 
@@ -20,7 +20,7 @@ localmind --read-benchmark <modèle> --route direct --load 12 --gap-ms 0     # u
 | `direct` | la référence : le pool de fils en lectures directes (ADR 0013) |
 | `buffered` | le même pool à travers le cache de pages |
 | `mapped` | les fichiers projetés, sans arène : un expert déjà en cache ne coûte pas de lecture |
-| `uring` | Linux : `io_uring` en lectures directes, fichiers enregistrés ([ADR 0045](../adr/0045-io-uring-mesure-et-ecarte.md)) |
+| `uring` | Linux : `io_uring` en lectures directes, fichiers enregistrés ([ADR 0049](../adr/0049-io-uring-mesure-et-ecarte.md)) |
 | `uring-fixed` | la même, arène enregistrée auprès du noyau (limite de mémoire verrouillée) |
 | `uring-sqpoll` | la même, un fil du noyau prenant les soumissions |
 | `iocp` | Windows : lectures recouvertes sans tampon, complétions prises sur un port |
@@ -75,4 +75,4 @@ accélérateurs viennent de l'inventaire de #196.
 voisins, la lecture par position et l'anticipation de la couche suivante, par l'usage (`usage`) ou par ce qui a suivi les
 experts choisis (`follow`). Une prédiction n'utilise que ce que la course avait vu ; une lecture anticipée est `late` quand
 moins de 0,7 ms séparent sa demande de son usage. Aucun modèle n'est chargé. `--read-benchmark --by-position` demande les
-experts d'une rafale dans l'ordre des fichiers. Les résultats sont dans l'[ADR 0046](../adr/0046-lectures-a-la-demande.md).
+experts d'une rafale dans l'ordre des fichiers. Les résultats sont dans l'[ADR 0050](../adr/0050-lectures-a-la-demande.md).
