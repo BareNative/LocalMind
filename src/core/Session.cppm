@@ -109,8 +109,10 @@ public:
     execution::Result<void> wait();
 
     bool isBroken() const { return broken; }
-    /// The owners have been rebuilt from `position` tokens. Waits for what of before still runs.
-    void reset(std::uint64_t position);
+    /// Waits for what of the session still runs: before the owners are rebuilt, or it would write over them.
+    void drain();
+    /// The owners have been rebuilt from `position` tokens. Refused while work of before runs: drain() first.
+    bool reset(std::uint64_t position);
 
 private:
     enum class Phase { idle, open, proposed, deciding, restoring };
@@ -309,14 +311,19 @@ execution::Result<void> State::wait() {
     }
 }
 
-void State::reset(std::uint64_t to) {
-    for (const Work& w : running) (void)w.on->wait(w.ticket);   // nothing of before writes over what was rebuilt
+void State::drain() {
+    for (const Work& w : running) (void)w.on->wait(w.ticket);   // its outcome no longer matters
+}
+
+bool State::reset(std::uint64_t to) {
+    if (!std::all_of(running.begin(), running.end(), over)) return false;
     running.clear();
     failure.reset();
     unrestored.reset();
     published = to;
     phase     = Phase::idle;
     broken = abandoned = last = false;
+    return true;
 }
 
 }   // namespace lm::session

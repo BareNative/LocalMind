@@ -140,7 +140,8 @@ const Scenario failed{"Work that fails restores the state, a restoration that fa
             expect(!p.state.wait() && p.state.isBroken() && p.state.position() == 0, "nothing published");
             expect(p.state.open() == std::unexpected(session::Fault::broken), "refused");
             p.b.scheduler.reopen();
-            p.state.reset(0);
+            p.state.drain();
+            expect(p.state.reset(0), "nothing runs");
             expect(p.state.open().has_value(), "usable once rebuilt");
         });
     });
@@ -173,6 +174,17 @@ const Scenario drained{"A broken state is told only once every restoration start
             expect(p.left.asked == std::vector<std::uint64_t>{1} && p.right.asked.empty(), "the other never started");
             end(p.left.last, p.a);
             expect(!p.state.settle() && p.state.isBroken(), "then broken");
+        });
+    });
+    given("work still running when a rebuild is asked for", [] {
+        then("the state is reset only once it has been drained", [] {
+            Pair p;
+            const auto request = *p.state.open();
+            const auto a       = on(p.a);
+            expect(p.state.propose(request, 1, {a}).has_value(), "proposed");
+            expect(!p.state.reset(0) && p.state.open() == std::unexpected(session::Fault::busy), "refused while it runs");
+            p.state.drain();
+            expect(p.state.reset(0) && p.state.open().has_value(), "then reset");
         });
     });
     given("a proposal not decided yet", [] {
