@@ -192,6 +192,10 @@ The results are kept in LocalMind's data directory with what they were measured 
 version of LocalMind and how it was compiled. `--benchmark-results <owner/name>` prints them, and says of each why it no longer applies when one of
 those has changed. Nothing leaves the machine.
 
+`--benchmark <owner/name> [settings] --against <id>=<value>` compares two configurations in paired runs, A B then B A, and
+`--trace-overhead` measures what recording a trace costs. The [protocol](docs/inference/mesures.md) and the
+[reports](docs/inference/rapports.md) are in French.
+
 `--benchmark <owner/name> --optimise` searches the fastest settings, one at a time, and keeps a value only when it is faster
 beyond the spread of the runs. Later loads apply that choice, under whatever you set yourself, and only while the machine, the
 drivers, the model and the version are those it was measured with. Settings that change the answers are never chosen for you.

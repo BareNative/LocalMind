@@ -25,6 +25,7 @@ src/core/            le cœur, en modules C++23 (aucun en-tête propre ; les en-
   ExpertCache.cppm     lm.expertcache politique du cache d'experts de la carte et choix de l'emplacement cédé dans l'arène
   Routes.cppm          lm.routes     routes d'experts enregistrées, et leur rejeu contre la politique de cache (ADR 0040)
   Benchmark.cppm       lm.bench      mesure des configurations de réglages : vitesses, mémoire, divergences (ADR 0029)
+  Paired.cppm          lm.paired    rapports par paire, intervalle et verdict d'une comparaison A/B (docs/inference/mesures.md)
   Optimise.cppm        lm.optimise  recherche des réglages les plus rapides, un à la fois ; quand un choix mesuré s'applique (ADR 0032)
   BenchmarkRecords.cppm lm.records   résultats gardés par modèle, avec ce sur quoi ils ont été mesurés ; ce qui est périmé
   Model.cppm           lm.model      dépôts : fichiers, en-têtes safetensors, architecture, classes de poids
