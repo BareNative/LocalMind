@@ -69,3 +69,4 @@ qui suit les choix existants n'en demande pas.
 | [0052](0052-decrire-les-segments-par-les-plages-lues-et-ecrites.md) | Décrire un segment par les plages que ses nœuds lisent et écrivent | proposée |
 | [0053](0053-tickets-par-file-et-proprietes-retenues.md) | Suivre le travail asynchrone par des tickets par file, et retenir ce qu'il touche jusqu'à sa fin | proposée |
 | [0054](0054-publier-l-etat-quand-chaque-proprietaire-a-fini.md) | Publier l'état d'une session quand chaque propriétaire a fini, et garder les emplacements lus | proposée |
+| [0055](0055-attendre-la-copie-des-experts-vers-le-cache.md) | Attendre la copie des experts vers le cache, faute de gain mesuré à la recouvrir | proposée |
