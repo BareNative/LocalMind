@@ -116,6 +116,8 @@ Machine describe(const hw::Inventory& inventory, const hw::Sample& now, const Js
         }
         m.vramKnown = m.unified || known;
         m.vramBytes = m.unified ? m.ramBytes : (g.vramTotalBytes > used ? g.vramTotalBytes - used : 0);
+        // The driver may offer less than what is not taken.
+        if (!m.unified && static_cast<std::size_t>(best) < now.gpus.size()) m.vramBytes = std::min(m.vramBytes, now.gpus[static_cast<std::size_t>(best)].vramBudgetLeftBytes);
         // What is free of the card is unknown: no more is counted than the engine will try to reserve.
         if (!m.vramKnown) m.vramBytes = std::min(m.vramBytes, hw::unknownBudgetBound);
         m.pcieGBps  = gpuBench["uploadGBps"].asNumber();
@@ -271,7 +273,13 @@ Plan place(const model::ModelInfo& model, const Machine& machine, const Request&
         // What the engine keeps to go back to: the state of the mixers at the last checkpoint and, with the drafter, after
         // each proposal (ADR 0009). It is held by the host.
         const std::uint64_t mixerState = recurrentBytes(model);
-        if (mixerState > 0 && take(ram, mixerState)) add("Instantané de l'état récurrent", Tier::ram, mixerState, "pour reprendre ou corriger une génération");
+        if (mixerState > 0) {
+            if (take(ram, mixerState)) add("Instantané de l'état récurrent", Tier::ram, mixerState, "pour reprendre ou corriger une génération");
+            else {
+                plan.fits = false;
+                plan.notes.push_back("L'instantané de l'état récurrent (" + std::to_string(mixerState / MiB) + " Mio) ne tient pas en mémoire.");
+            }
+        }
         // One embedding row per token: never worth VRAM.
         if (take(ram, w.embeddingBytes)) add("Table d'embeddings", Tier::ram, w.embeddingBytes, "une ligne par token");
         else add("Table d'embeddings", Tier::ssd, w.embeddingBytes, "une ligne par token, lecture directe");

@@ -149,6 +149,7 @@ struct GpuSample {
     std::uint64_t vramUsedBytes = 0, vramTotalBytes = 0;
     std::uint64_t sharedUsedBytes = 0;
     bool          vramUsedKnown = false;   // something told how much of the device memory is taken: 0 is not "unknown"
+    std::uint64_t vramBudgetLeftBytes = UINT64_MAX;   // what the budget of the driver still offers, where it was asked
     double        temperatureC = -1;
     double        powerWatts   = -1;
     double        fanPercent   = -1;

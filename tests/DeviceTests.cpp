@@ -233,6 +233,10 @@ const Scenario chargedMemory{"The plan charges the transfer buffers and the snap
             expect(plan.vramBytes <= plan.vramBudget && plan.ramBytes <= plan.ramBudget, "within the budgets");
             const auto cramped = lm::plan::place(info, machine, {.vramLimitBytes = lm::compute::transferBytes / 2});
             expect(cramped.deviceUnusable && cramped.vramBytes == 0, "a device without room for its buffers holds nothing");
+            lm::plan::Machine tight = machine;
+            tight.ramBytes          = 2 * GiB;   // all of it is the reserve of the system
+            const auto none         = lm::plan::place(info, tight);
+            expect(!none.fits && count(none, "Instantané de l'état récurrent") == 0, "a snapshot that does not fit is not passed over");
             machine.unified = true, machine.vramBytes = machine.ramBytes = 16 * GiB;
             const auto one = lm::plan::place(info, machine);
             expect(one.vramBytes + one.ramBytes <= one.ramBudget, "one pool: what the device holds and what the host holds add up within it");
@@ -255,6 +259,8 @@ const Scenario unknownBudget{"A card whose free memory nothing tells is not coun
             now.gpus[0].vramUsedKnown = true;
             const auto empty = lm::plan::describe(inventory, now, {}, {}, {}, {});
             expect(empty.vramKnown && empty.vramBytes == 24 * GiB, "nothing taken is a figure");
+            now.gpus[0].vramBudgetLeftBytes = 20 * GiB;
+            expect(lm::plan::describe(inventory, now, {}, {}, {}, {}).vramBytes == 20 * GiB, "a driver that offers less than the heap is believed");
         });
     });
 }};
