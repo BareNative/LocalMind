@@ -12,7 +12,6 @@ module;
 #include <cstddef>
 #include <cstdint>
 #include <string>
-#include <utility>
 #include <vector>
 module lm.compute;
 import lm.segment;
@@ -200,26 +199,42 @@ Footprint footprint(const Program::Step& step, const Geometry& geometry, bool st
 }
 
 segment::Segment segmentOf(const Program& program, const Geometry& geometry, std::uint64_t sessionFloats) {
-    constexpr std::uint64_t bytes   = sizeof(float);
+    constexpr std::uint64_t bytes = sizeof(float);
     const std::uint64_t     session = std::min(sessionFloats, geometry.workFloats);
     segment::Segment        out;
     out.buffers = {{"session state", session * bytes, segment::Lifetime::session}, {"scratch", (geometry.workFloats - session) * bytes, segment::Lifetime::scratch}};
     for (std::size_t s = 0; s < geometry.stores.size(); ++s) out.buffers.push_back({"store " + std::to_string(s), geometry.stores[s] * bytes, segment::Lifetime::session});
-    std::vector<std::pair<const float*, segment::BufferId>> hosts;
-    const auto hostOf = [&](const float* pointer, std::uint64_t floats) {
-        for (const auto& [known, id] : hosts)
-            if (known == pointer) {
-                out.buffers[id].size = std::max(out.buffers[id].size, floats * bytes);
-                return id;
-            }
-        const auto id = static_cast<segment::BufferId>(out.buffers.size());
-        out.buffers.push_back({"host " + std::to_string(hosts.size()), floats * bytes, segment::Lifetime::host});
-        hosts.emplace_back(pointer, id);
-        return id;
+    std::vector<Footprint> touched;
+    touched.reserve(program.steps().size());
+    for (const auto& step : program.steps()) touched.push_back(footprint(step, geometry, program.stops()));
+    // The memory of the host is one address space: pointers whose floats overlap are one buffer, or the order between them
+    // would be lost.
+    struct Span {
+        std::uintptr_t begin, end;
+    };
+    std::vector<Span> hosts;
+    const auto        addressOf = [](const Place& place) { return reinterpret_cast<std::uintptr_t>(place.host) + static_cast<std::uintptr_t>(place.begin * bytes); };
+    for (const Footprint& f : touched)
+        for (const auto list : {f.read(), f.written()})
+            for (const Place& place : list)
+                if (place.space == Place::Space::host) hosts.push_back({addressOf(place), addressOf(place) + static_cast<std::uintptr_t>((place.end - place.begin) * bytes)});
+    std::sort(hosts.begin(), hosts.end(), [](const Span& a, const Span& b) { return a.begin < b.begin; });
+    std::vector<Span> merged;
+    for (const Span& span : hosts)
+        if (!merged.empty() && span.begin < merged.back().end) merged.back().end = std::max(merged.back().end, span.end);
+        else merged.push_back(span);
+    const auto firstHost = static_cast<segment::BufferId>(out.buffers.size());
+    for (std::size_t h = 0; h < merged.size(); ++h) out.buffers.push_back({"host " + std::to_string(h), merged[h].end - merged[h].begin, segment::Lifetime::host});
+    const auto hostRange = [&](const Place& place) {
+        const auto address = addressOf(place);
+        const auto after   = std::upper_bound(merged.begin(), merged.end(), address, [](std::uintptr_t a, const Span& s) { return a < s.begin; });
+        const auto index   = static_cast<std::size_t>(after - merged.begin()) - 1;
+        const std::uint64_t offset = address - merged[index].begin;
+        return segment::Range{static_cast<segment::BufferId>(firstHost + index), offset, offset + (place.end - place.begin) * bytes};
     };
     const auto add = [&](std::vector<segment::Range>& list, const Place& place) {
         switch (place.space) {
-        case Place::Space::host: list.push_back({hostOf(place.host, place.end), place.begin * bytes, place.end * bytes}); return;
+        case Place::Space::host: list.push_back(hostRange(place)); return;
         case Place::Space::store: list.push_back({static_cast<segment::BufferId>(2 + place.store.value), place.begin * bytes, place.end * bytes}); return;
         case Place::Space::work:   // the two halves of the working memory are two buffers
             if (place.begin < session) list.push_back({0, place.begin * bytes, std::min(place.end, session) * bytes});
@@ -228,13 +243,13 @@ segment::Segment segmentOf(const Program& program, const Geometry& geometry, std
         }
     };
     out.nodes.reserve(program.steps().size());
-    for (const auto& step : program.steps()) {
-        const Footprint touched = footprint(step, geometry, program.stops());
-        segment::Node   node;
+    for (std::size_t i = 0; i < program.steps().size(); ++i) {
+        const auto&   step = program.steps()[i];
+        segment::Node node;
         node.operation = nameOf(step.kind);
-        node.inPlace   = touched.inPlace;
-        for (const Place& place : touched.read()) add(node.reads, place);
-        for (const Place& place : touched.written()) add(node.writes, place);
+        node.inPlace   = touched[i].inPlace;
+        for (const Place& place : touched[i].read()) add(node.reads, place);
+        for (const Place& place : touched[i].written()) add(node.writes, place);
         if (step.kind == Program::Kind::roundBf16) node.arithmetic.rounding = segment::Rounding::bf16;
         if (step.kind == Program::Kind::fakeQuantFp8 || step.kind == Program::Kind::fp8Rows) node.arithmetic.rounding = segment::Rounding::fp8;
         if (step.kind == Program::Kind::matvec) node.arithmetic.sumsMayReorder = geometry.matrix(step.matrix).sumsMayReorder;

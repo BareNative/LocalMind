@@ -56,6 +56,22 @@ const Scenario chained{"A program orders its steps by the floats they share", []
     });
 }};
 
+const Scenario hostMemory{"Pointers into the same host floats are one buffer of the segment", [] {
+    given("a download, then an upload from the middle of what it wrote", [] {
+        std::vector<float> values(16), other(4);
+        compute::Program   program;
+        program.download(0, values.data(), 8);          // 0
+        program.upload(values.data() + 4, 100, 8);      // 1: reads four of the floats just written
+        program.upload(other.data(), 200, 4);           // 2
+        then("the upload waits for the download, the unrelated one does not", [&] {
+            const auto order = segment::order(compute::segmentOf(program, geometry(), 0));
+            if (!order) return expect(false, "the program is accepted");
+            expect(order->before[1] == Edges{0}, "the shared floats order them");
+            expect(order->before[2].empty(), "another pointer shares nothing");
+        });
+    });
+}};
+
 const Scenario state{"The session bytes a program writes are those below the scratch and in its stores", [] {
     given("a program that updates the state, saves it and computes in the scratch", [] {
         compute::Program program;
