@@ -16,7 +16,11 @@
 
 #include "Support.hpp"
 
+import lm.compute;
 import lm.hw;
+import lm.json;
+import lm.model;
+import lm.plan;
 
 using webfront::bdd::Scenario;
 using webfront::bdd::given;
@@ -182,6 +186,73 @@ const Scenario machineCatalogue{"The catalogue of this machine gives each adapte
                 if (gpu.vulkanIndex >= 0) expect(lm::hw::byVulkanIndex(found, gpu.vulkanIndex) != nullptr, "found by its index");
             for (const auto& a : found.accelerators)
                 expect(std::count_if(found.accelerators.begin(), found.accelerators.end(), [&](const auto& b) { return b.id == a.id; }) == 1, "one identity each");
+        });
+    });
+}};
+
+const Scenario boundedReservation{"A reservation that is refused settles for less in a bounded number of attempts", [] {
+    given("a device that gives no more than a part of what is asked", [&] {
+        then("what it gives is taken, to within the smallest piece", [&] {
+            std::uint64_t taken = 0;
+            const auto    upTo  = [&](std::uint64_t limit) {
+                taken = 0;
+                return lm::hw::reserveUpTo(8 * GiB, 256ULL << 20, 16ULL << 20, [&, limit](std::uint64_t bytes) {
+                    if (taken + bytes > limit) return false;
+                    taken += bytes;
+                    return true;
+                });
+            };
+            const auto whole = upTo(16 * GiB);
+            expect(whole.bytes == 8 * GiB && whole.attempts == 32, "all that was wanted");
+            const auto part = upTo(3 * GiB + (100ULL << 20));
+            expect(part.bytes == taken && part.bytes <= 3 * GiB + (100ULL << 20) && part.bytes > 3 * GiB + (100ULL << 20) - (16ULL << 20), "what there is");
+            expect(part.attempts < 32, "and no endless retries");
+            const auto none = upTo(0);
+            expect(none.bytes == 0 && none.attempts <= 5, "a device that refuses everything is given up on");
+        });
+    });
+}};
+
+const Scenario chargedMemory{"The plan charges the transfer buffers and the snapshots, and never counts a unified memory twice", [] {
+    given("Mistral 5 Nano on a discrete card and on a unified memory", [&] {
+        then("both charges appear once, within the budgets", [&] {
+            auto info = nano();
+            info.parameters.set("gdp", lm::Json::parse(R"({"n_qk_heads":24,"qk_head_dim":64,"v_head_dim":128,"num_householder":2,"conv_kernel_size":4})"));
+            lm::plan::Machine machine;
+            machine.hasGpu = true, machine.vramBytes = 24 * GiB, machine.ramBytes = 64 * GiB;
+            const auto count = [](const lm::plan::Plan& plan, const char* what) {
+                std::uint64_t bytes = 0;
+                for (const auto& a : plan.allocations)
+                    if (a.what == what) bytes += a.bytes;
+                return bytes;
+            };
+            const auto plan = lm::plan::place(info, machine);
+            expect(count(plan, "Tampons de transfert") == lm::compute::transferBytes, "the buffers of the device");
+            const auto snapshot = count(plan, "Instantané de l'état récurrent");
+            expect(snapshot > 0 && snapshot % 4 == 0, "the recurrent state, in floats");
+            expect(plan.vramBytes <= plan.vramBudget && plan.ramBytes <= plan.ramBudget, "within the budgets");
+            machine.unified = true, machine.vramBytes = machine.ramBytes = 16 * GiB;
+            const auto one = lm::plan::place(info, machine);
+            expect(one.vramBytes + one.ramBytes <= one.ramBudget, "one pool: what the device holds and what the host holds add up within it");
+        });
+    });
+}};
+
+const Scenario unknownBudget{"A card whose free memory nothing tells is not counted as empty", [] {
+    given("a 24 GiB card, with and without a figure of what is taken", [&] {
+        then("without it the plan counts no more than the engine will try to reserve, and says so", [&] {
+            lm::hw::Inventory inventory;
+            inventory.memory = systemMemory();
+            lm::hw::Gpu gpu;
+            gpu.name = "a card", gpu.kind = lm::hw::GpuKind::discrete, gpu.vulkanIndex = 0, gpu.vramTotalBytes = 24 * GiB;
+            inventory.gpus.push_back(gpu);
+            lm::hw::Sample now;
+            now.gpus.resize(1);
+            const auto unknown = lm::plan::describe(inventory, now, {}, {}, {}, {});
+            expect(!unknown.vramKnown && unknown.vramBytes == lm::hw::unknownBudgetBound, "bounded");
+            now.gpus[0].vramUsedKnown = true;
+            const auto empty = lm::plan::describe(inventory, now, {}, {}, {}, {});
+            expect(empty.vramKnown && empty.vramBytes == 24 * GiB, "nothing taken is a figure");
         });
     });
 }};

@@ -24,6 +24,7 @@ module;
 #include <string>
 #include <vector>
 module lm.plan;
+import lm.compute;
 import lm.hw;
 import lm.json;
 import lm.model;
@@ -42,6 +43,21 @@ namespace {
     /// adaptive tier. A power law through that point, for a model whose profile is not known yet.
     double hitRate(double fraction) {
         return fraction <= 0 ? 0 : fraction >= 1 ? 1 : std::pow(fraction, 0.2);
+    }
+
+    /// The floats the GDP mixers of a model carry from one token to the next (their memories and the tails of their
+    /// convolutions), in bytes; 0 when the checkpoint does not give the sizes.
+    std::uint64_t recurrentBytes(const model::ModelInfo& model) {
+        const Json& p = model.parameters;
+        if (!p.contains("gdp") || !p.contains("hybrid_layer_pattern")) return 0;
+        const Json& gdp    = p["gdp"];
+        const auto  number = [&](const char* name) { return static_cast<std::uint64_t>(std::max<std::int64_t>(0, gdp[name].asInt(0))); };
+        const std::uint64_t heads = number("n_qk_heads"), key = number("qk_head_dim"), value = number("v_head_dim"), updates = number("num_householder"),
+                            width = number("conv_kernel_size");
+        const std::string pattern = p["hybrid_layer_pattern"].asString();
+        const auto        mixers  = static_cast<std::uint64_t>(std::count(pattern.begin(), pattern.end(), 'M'));
+        const std::uint64_t channels = heads * key * (1 + updates) + heads * value * updates;
+        return mixers * (heads * key * value + channels * (width > 0 ? width - 1 : 0)) * sizeof(float);
     }
 
     std::string gib(std::uint64_t bytes) {
@@ -92,9 +108,16 @@ Machine describe(const hw::Inventory& inventory, const hw::Sample& now, const Js
         integrated   = g.kind == hw::GpuKind::integrated;
         const bool carveOut = integrated && g.vramTotalBytes > inventory.memory.totalBytes && g.sharedTotalBytes <= g.vramTotalBytes * 2;
         if (integrated && !carveOut) m.unified = true;
-        std::uint64_t used = 0;
-        if (static_cast<std::size_t>(best) < now.gpus.size()) used = now.gpus[static_cast<std::size_t>(best)].vramUsedBytes;
+        std::uint64_t used  = 0;
+        bool          known = true;   // without a sample of the card there is nothing to go by: its whole memory
+        if (static_cast<std::size_t>(best) < now.gpus.size()) {
+            used  = now.gpus[static_cast<std::size_t>(best)].vramUsedBytes;
+            known = now.gpus[static_cast<std::size_t>(best)].vramUsedKnown;
+        }
+        m.vramKnown = m.unified || known;
         m.vramBytes = m.unified ? m.ramBytes : (g.vramTotalBytes > used ? g.vramTotalBytes - used : 0);
+        // What is free of the card is unknown: no more is counted than the engine will try to reserve.
+        if (!m.vramKnown) m.vramBytes = std::min(m.vramBytes, hw::unknownBudgetBound);
         m.pcieGBps  = gpuBench["uploadGBps"].asNumber();
         if (m.pcieGBps <= 0) m.pcieGBps = m.unified ? 0 : g.linkTheoreticalGBps * 0.7;
         // Bytes of weights the GPU kernels read per second. Not measured yet: a discrete card reads its own memory
@@ -173,7 +196,9 @@ Plan place(const model::ModelInfo& model, const Machine& machine, const Request&
     const std::uint64_t ramReserve = std::max<std::uint64_t>(2 * GiB, machine.ramBytes / 12);
     std::uint64_t       ram        = machine.ramBytes > ramReserve ? machine.ramBytes - ramReserve : 0;
     std::uint64_t       vram       = 0;
-    if (machine.hasGpu && !machine.unified) vram = machine.vramBytes > machine.vramBytes / 25 + 512 * MiB ? machine.vramBytes - machine.vramBytes / 25 - 512 * MiB : 0;
+    // The margin is for the driver and the desktop; the buffers LocalMind itself allocates are charged below, out of what it left.
+    const std::uint64_t margin = machine.vramBytes / 25 + 512 * MiB - compute::transferBytes;
+    if (machine.hasGpu && !machine.unified) vram = machine.vramBytes > margin ? machine.vramBytes - margin : 0;
     // Unified memory: one pool. The GPU-visible part is taken out of the same budget as the RAM.
     if (machine.unified) vram = ram;
     std::uint64_t vramLeft = request.vramLimitBytes > 0 ? request.vramLimitBytes : UINT64_MAX;   // what the caller lets the device have
@@ -200,6 +225,9 @@ Plan place(const model::ModelInfo& model, const Machine& machine, const Request&
         plan.fits = false;
         plan.notes.push_back("Espace disque insuffisant pour télécharger le modèle : " + gib(model.downloadBytes) + " nécessaires, " + gib(machine.ssdFreeBytes) + " libres.");
     }
+
+    if (machine.hasGpu && take(vram, compute::transferBytes)) add("Tampons de transfert", Tier::vram, compute::transferBytes, "copies vers le GPU et retour");
+    if (!machine.vramKnown) plan.notes.push_back("La mémoire libre de la carte n'est pas connue : au plus " + gib(hw::unknownBudgetBound) + " en sont comptés, et réservés avant d'être employés.");
 
     const double gpuRate = machine.gpuGBps * 1.0e9, ramRate = machine.ramGBps * 1.0e9, ssdRate = machine.ssdGBps * 1.0e9;
     // Computing an expert is slower than reading it: the processor serves its experts at the lower of the two rates.
@@ -232,6 +260,10 @@ Plan place(const model::ModelInfo& model, const Machine& machine, const Request&
             }
             if (!trunkPaged) add("Tronc + tête + état d'attention", Tier::ram, essential, "calculé par le CPU");
         }
+        // What the engine keeps to go back to: the state of the mixers at the last checkpoint and, with the drafter, after
+        // each proposal (ADR 0009). It is held by the host.
+        const std::uint64_t mixerState = recurrentBytes(model);
+        if (mixerState > 0 && take(ram, mixerState)) add("Instantané de l'état récurrent", Tier::ram, mixerState, "pour reprendre ou corriger une génération");
         // One embedding row per token: never worth VRAM.
         if (take(ram, w.embeddingBytes)) add("Table d'embeddings", Tier::ram, w.embeddingBytes, "une ligne par token");
         else add("Table d'embeddings", Tier::ssd, w.embeddingBytes, "une ligne par token, lecture directe");
@@ -264,8 +296,10 @@ Plan place(const model::ModelInfo& model, const Machine& machine, const Request&
         const std::uint64_t per         = w.bytesPerExpert;
         const std::uint64_t drafterCost = (w.drafterTrunkCompactBytes > 0 ? w.drafterTrunkCompactBytes : w.drafterTrunkBytes) + w.drafterExpertBytes;
         const std::uint64_t fastBudget  = trunkOnGpu ? vram : 0;
-        if (request.drafter && a.drafter && !machine.hasGpu && plan.fits && ram >= drafterCost + std::uint64_t{w.expertCount} * per && take(ram, drafterCost)) {
+        const std::uint64_t journal = std::uint64_t{a.drafterDepth} * mixerState;
+        if (request.drafter && a.drafter && !machine.hasGpu && plan.fits && ram >= drafterCost + journal + std::uint64_t{w.expertCount} * per && take(ram, drafterCost)) {
             plan.drafter = true;
+            if (journal > 0 && take(ram, journal)) add("Journal de la prédiction multi-tokens", Tier::ram, journal, "un instantané par proposition");
             add("Tête MTP (prédiction multi-tokens)", Tier::ram, drafterCost, "brouillon de " + std::to_string(a.drafterDepth) + " tokens, vérifié en une passe");
         }
         else if (a.drafter)
@@ -386,6 +420,7 @@ Json toJson(const Machine& m) {
         .set("gpuName", m.gpuName)
         .set("hasGpu", m.hasGpu)
         .set("unified", m.unified)
+        .set("vramKnown", m.vramKnown)
         .set("vramBytes", m.vramBytes)
         .set("ramBytes", m.ramBytes)
         .set("ssdFreeBytes", m.ssdFreeBytes)

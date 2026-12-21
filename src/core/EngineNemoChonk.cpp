@@ -1010,8 +1010,8 @@ namespace {
             device               = compute::open(options.gpu);
             std::uint64_t budget = options.vramBudgetBytes;
             if (budget == 0) {
-                std::uint64_t used = 0, total = 0, shared = 0;
-                budget = hw::vulkanMemoryBudget(options.gpu, used, total, shared) && total > used ? total - used : std::uint64_t{8} << 30;
+                // A driver that gives no budget leaves it unknown: what a bounded reservation obtains stands in.
+                budget = hw::deviceBudget(options.gpu, options.vramLimitBytes > 0 ? std::min(hw::unknownBudgetBound, options.vramLimitBytes) : hw::unknownBudgetBound).bytes;
                 // A model that sees keeps half a GiB more free: with the memory full, the driver puts the buffers of the vision
                 // encoder where the device reads them slowly, and an image took three times as long (ADR 0026).
                 budget -= std::min<std::uint64_t>(budget / 2, (std::uint64_t{1} << 30) + (seesImages ? std::uint64_t{512} << 20 : 0));

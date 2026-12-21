@@ -10,6 +10,7 @@
 module;
 #include <algorithm>
 #include <cstdint>
+#include <functional>
 #include <span>
 #include <string>
 #include <string_view>
@@ -198,6 +199,21 @@ const Accelerator* byId(const Catalogue& catalogue, std::string_view id) {
     for (const auto& a : catalogue.accelerators)
         if (a.id == id) return &a;
     return nullptr;
+}
+
+Reservation reserveUpTo(std::uint64_t wanted, std::uint64_t chunk, std::uint64_t smallest, const std::function<bool(std::uint64_t)>& grow) {
+    Reservation   out;
+    std::uint64_t piece = std::max<std::uint64_t>(chunk, 1);
+    smallest            = std::max<std::uint64_t>(smallest, 1);
+    while (out.bytes < wanted) {
+        // The last piece may be smaller than `smallest`: it is what is left to take, not a halved one.
+        const std::uint64_t step = std::min(piece, wanted - out.bytes);
+        ++out.attempts;
+        if (grow(step)) out.bytes += step;
+        else if (step / 2 >= smallest) piece = step / 2;
+        else break;
+    }
+    return out;
 }
 
 Json toJson(const Catalogue& catalogue) {
