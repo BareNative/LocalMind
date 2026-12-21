@@ -61,5 +61,13 @@ qui suit les choix existants n'en demande pas.
 | [0038](0038-double-licence-eupl-ou-commerciale.md) | Double licence : EUPL 1.2 ou commerciale | acceptée |
 | [0039](0039-spans-et-deux-horloges.md) | Tracer les attentes du moteur, sans mêler l'horloge de la carte à celle de l'hôte | proposée |
 | [0040](0040-enregistrer-les-routes-et-rejouer-les-decisions.md) | Enregistrer les routes, et rejouer les décisions de cache avec le code du moteur | proposée |
+<<<<<<< HEAD
 | [0044](0044-voie-de-lecture-separee-de-l-arene.md) | Séparer la voie de lecture de l'arène des experts | proposée |
 | [0045](0045-io-uring-mesure-et-ecarte.md) | Garder le pool de fils : `io_uring` mesuré et non adopté | proposée |
+=======
+| [0044](0044-identite-des-accelerateurs.md) | Identifier les accélérateurs sans réunir ce qui est incertain | proposée |
+| [0045](0045-budget-inconnu-et-reservation.md) | Garder un budget inconnu comme tel, et le vérifier par une réservation bornée | proposée |
+| [0046](0046-candidats-du-planificateur.md) | Évaluer chaque accélérateur avant d'en choisir un | proposée |
+| [0047](0047-liens-orientes.md) | Mesurer des liens orientés, par taille et sous charge | proposée |
+| [0048](0048-voie-de-lecture-separee-de-l-arene.md) | Séparer la voie de lecture de l'arène des experts | proposée |
+>>>>>>> origin/reads/capability

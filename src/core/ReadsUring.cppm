@@ -5,7 +5,7 @@
 // LocalMind — core
 // Role: A read route on io_uring with O_DIRECT, written against the system calls: one thread fills the ring and reaps it; registered files, and on request registered buffers and a kernel submission thread.
 // Thread: submit() from the owner of the arena; completions on the thread of the ring | Alloc: heap
-// LLM: The kernel writes a destination until its completion is reaped: the ring thread leaves only once none is in flight (ADR 0045)
+// LLM: The kernel writes a destination until its completion is reaped: the ring thread leaves only once none is in flight (ADR 0049)
 
 module;
 #include <algorithm>
