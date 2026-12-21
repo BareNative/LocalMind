@@ -12,7 +12,13 @@
 #include <fstream>
 #include <random>
 #include <string>
+#include <string_view>
 #include <system_error>
+
+#if defined(__APPLE__)
+#include <sys/mount.h>
+#include <sys/param.h>
+#endif
 
 #include <webfront/testing/bdd/Core.hpp>
 
@@ -49,7 +55,9 @@ const Scenario fileCapability{"A weight file is described with what reading it c
         expect(file.bytes == 100'000, "its size");
         expect(file.direct == file.refusal.empty(), "direct reads, or why not");
 #if defined(__APPLE__)
-        expect(file.device.starts_with("disk"), "what the volume is mounted from");
+        struct statfs volume {};
+        const bool mounted = statfs(path.string().c_str(), &volume) == 0 && std::string_view(volume.f_mntfromname).starts_with("/dev/");
+        expect(file.device.empty() != mounted, "the device the volume is mounted from, when there is one");
 #endif
         const auto times = readcaps::latencies(path.string(), {4096, 1 << 20}, {1, 2}, 4);
         expect(times.size() == 2 && times[0].size == 4096 && times[0].depth == 1 && times[1].depth == 2, "each depth of the size that fits");
@@ -72,7 +80,7 @@ const Scenario lockedMemory{"The memory a process may lock is told where the sys
 #if defined(_WIN32)
         expect(!limit, "no such limit");
 #else
-        expect(limit && (limit->unlimited || limit->bytes > 0), "a limit, or none at all");
+        expect(limit.has_value(), "a limit, which may be zero, or none at all");
 #endif
     });
 }};
