@@ -33,6 +33,8 @@ namespace {
         const auto      differ = []<typename T>(const T& left, const T& right) { return left != T{} && right != T{} && left != right; };
         if (differ(x.partition, y.partition) || differ(x.vendorId, y.vendorId) || differ(x.deviceId, y.deviceId)) return Relation::distinct;
         const bool sameLister = a.api == b.api && a.driver == b.driver;
+        // Two entries of one list are two adapters, unless they give one place in the machine.
+        const bool twoEntries = sameLister && a.index != b.index;
         const bool sameUuid   = !x.uuid.empty() && x.uuid == y.uuid;
         const bool sameLuid   = !x.luid.empty() && x.luid == y.luid && (x.nodeMask & y.nodeMask) != 0;
         if (!x.pciAddress.empty() && !y.pciAddress.empty()) {
@@ -43,8 +45,8 @@ namespace {
         }
         // Windows gives one LUID to an adapter, whatever the driver: two of them, or two node masks, are two adapters.
         if (!x.luid.empty() && !y.luid.empty() && !sameLuid) return Relation::distinct;
-        if (sameUuid || sameLuid) return sameLister || x.partition != y.partition ? Relation::unknown : Relation::same;
-        return sameLister && a.index != b.index ? Relation::distinct : Relation::unknown;
+        if (twoEntries) return Relation::distinct;
+        return (sameUuid || sameLuid) && !sameLister && x.partition == y.partition ? Relation::same : Relation::unknown;
     }
 
     /// The relation of a view to the views of one piece of hardware.
@@ -133,11 +135,17 @@ Catalogue catalogue(std::span<const View> views, const Memory& memory, std::stri
         a.partition        = smallest(group, &Identity::partition);
         if (a.kind == GpuKind::software) a.unavailable = "software rasteriser: the processor computes faster by itself";
         else if (a.vulkanIndex() < 0) a.unavailable = vulkanUnavailable.empty() ? "no Vulkan driver shows this adapter" : std::string(vulkanUnavailable);
-        std::size_t twins = 1;
-        for (const auto& other : out.accelerators)
-            if (other.id == a.id || other.id.starts_with(a.id + "#")) ++twins;
-        if (twins > 1) a.id += "#" + std::to_string(twins), a.persistent = false;
         out.accelerators.push_back(std::move(a));
+    }
+
+    // An identifier two pieces of hardware give names neither from one session to the next: which of them comes first is up
+    // to the drivers. They are numbered to be told apart in this one.
+    for (std::size_t i = 0; i < out.accelerators.size(); ++i) {
+        const std::string id    = out.accelerators[i].id;
+        std::size_t       twins = 1;
+        for (std::size_t j = i + 1; j < out.accelerators.size(); ++j)
+            if (auto& other = out.accelerators[j]; other.id == id) other.id += "#" + std::to_string(++twins), other.persistent = false;
+        if (twins > 1) out.accelerators[i].persistent = false;
     }
 
     for (std::size_t i = 0; i < groups.size(); ++i)

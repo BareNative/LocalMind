@@ -72,7 +72,8 @@ const Scenario twinCards{"Two identical cards stay two accelerators", [] {
             const std::vector<lm::hw::View> views{card("vulkan", 0, "", "aa"), card("vulkan", 1, "", "aa")};
             const auto found = lm::hw::catalogue(views, systemMemory());
             expect(found.accelerators.size() == 2 && found.accelerators[0].id != found.accelerators[1].id, "two identities");
-            expect(!found.accelerators[1].persistent, "an identity made up to tell them apart is not kept between sessions");
+            expect(!found.accelerators[0].persistent && !found.accelerators[1].persistent, "neither identity is kept between sessions");
+            expect(found.accelerators[0].mayBe.empty() && found.accelerators[1].mayBe.empty(), "and they may be used together");
         });
     });
 }};
