@@ -275,6 +275,12 @@ execution::Result<execution::Status> State::settle() {
 
     if (phase == Phase::deciding) {
         if (*poll(running, failure) == execution::Status::pending) return execution::Status::pending;
+        // Nothing may be restored next to work that may still write: the owners are to be rebuilt.
+        if (!std::all_of(isolated.begin(), isolated.end(), over)) {
+            unrestored = execution::Error{execution::Fault::deviceLost, "work of the session may still run on a lost device", true};
+            broken     = true;
+            return std::unexpected(*unrestored);
+        }
         const bool cancelled = abandoned;
         // What was cancelled fails as cancelled: that is not a failure of the request.
         if (cancelled) failure.reset();

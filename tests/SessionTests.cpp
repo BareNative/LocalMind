@@ -130,7 +130,7 @@ const Scenario cancelledLate{"A request cancelled while it keeps part of its pro
 
 const Scenario failed{"Work that fails restores the state, a restoration that fails breaks it", [] {
     given("a device lost under a proposal", [] {
-        then("the other owner is restored and the lost one cannot be: the state is broken until rebuilt", [] {
+        then("nothing is restored next to work that may still run: the state is broken until rebuilt", [] {
             Pair p;
             const auto request = *p.state.open();
             const auto a = on(p.a), b = on(p.b);
@@ -138,6 +138,7 @@ const Scenario failed{"Work that fails restores the state, a restoration that fa
             p.b.scheduler.lost("unplugged");
             end(a, p.a);
             expect(!p.state.wait() && p.state.isBroken() && p.state.position() == 0, "nothing published");
+            expect(p.left.asked.empty() && p.right.asked.empty(), "no restoration started");
             expect(p.state.open() == std::unexpected(session::Fault::broken), "refused");
             p.b.scheduler.reopen();
             p.state.drain();
