@@ -606,6 +606,49 @@ const Scenario gpuRoutedSublayer{"Routed experts in one GPU program compute what
     });
 }};
 
+/// Matrices that no binding of `device` holds whole, in the three kinds of storage: run() and a program give the products of the CPU.
+void splitMatrices(lm::compute::Device& device) {
+    using namespace lm::kernels;
+    constexpr std::size_t rows = 2500, columns = 1024;   // 5 MiB of BF16, five runs of rows
+    std::mt19937          random(59);
+    const auto            x       = drawn(random, columns, 1.0F);
+    const auto            weights = halves(random, rows * columns, 0.5F);
+
+    std::vector<std::uint8_t> codes(rows * columns), exponents(rows * columns / 32);
+    for (auto& c : codes) c = static_cast<std::uint8_t>(random());
+    for (auto& c : codes) if ((c & 0x78) == 0x78) c &= 0xF0;   // no NaN of E4M3
+    for (auto& e : exponents) e = static_cast<std::uint8_t>(120 + random() % 8);
+    std::vector<std::uint8_t> blocks(rows * (columns / 32) * 34);
+    for (std::size_t b = 0; b < blocks.size(); b += 34) {
+        blocks[b] = 0x00, blocks[b + 1] = 0x20;   // an FP16 scale of 2^-7
+        for (std::size_t i = 2; i < 34; ++i) blocks[b + i] = static_cast<std::uint8_t>(random());
+    }
+
+    const lm::compute::MatrixId ids[3] = {device.addMatrix(weights.data(), rows, columns), device.addMatrixFp8(codes.data(), exponents.data(), rows, columns),
+                                          device.addMatrixBlocks(lm::compute::BlockFormat::q8_0, blocks.data(), rows, columns)};
+    std::vector<float>          expected[3], given[3];
+    for (auto& v : expected) v.resize(rows);
+    for (auto& v : given) v.resize(rows);
+    matvecBf16(weights.data(), rows, columns, x.data(), expected[0].data());
+    matvecFp8(codes.data(), exponents.data(), rows, columns, x.data(), expected[1].data());
+    matvecQuant(QuantFormat::q8_0, blocks.data(), rows, columns, x.data(), expected[2].data());
+
+    const lm::compute::Operation operations[3] = {{ids[0], x.data(), given[0].data()}, {ids[1], x.data(), given[1].data()}, {ids[2], x.data(), given[2].data()}};
+    device.run(operations);
+    for (int k = 0; k < 3; ++k) expect(difference(expected[k].data(), given[k].data(), rows) < 1e-3, "a split matrix in one submission of products");
+
+    device.reserveWorkingMemory(columns + rows);
+    for (int k = 0; k < 3; ++k) {
+        std::vector<float>   out(rows);
+        lm::compute::Program program;
+        program.upload(x.data(), 0, columns);
+        program.matvec(ids[k], 0, columns);
+        program.download(columns, out.data(), rows);
+        device.run(program);
+        expect(out == given[k], "and in a program, to the bit");
+    }
+}
+
 /// What an adapter that binds one mebibyte must refuse, and what it must still compute.
 void littleBinding(lm::compute::Device& device) {
     using namespace lm::kernels;
@@ -623,7 +666,8 @@ void littleBinding(lm::compute::Device& device) {
     const auto            weights = halves(random, rows * columns, 0.5F);
     const auto            x       = drawn(random, columns, 1.0F);
     const auto            tooLarge = halves(random, 600 * columns, 0.5F);
-    expect(refused([&] { device.addMatrix(tooLarge.data(), 600, columns); }), "a matrix larger than a binding");
+    expect(refused([&] { device.addData(tooLarge.data(), 600 * columns * 2); }), "constants larger than a binding");
+    expect(refused([&] { device.addMatrix(tooLarge.data(), 1, 600 * columns); }), "a row larger than a binding");
     expect(refused([&] { device.addMatrix(weights.data(), std::size_t{1} << 62, columns); }), "a shape whose size wraps, before anything is read");
 
     std::vector<float> reference(rows), given(rows);
@@ -658,6 +702,12 @@ namespace {
 const Scenario bindingLimits{"A GPU device refuses what a binding or a 32-bit address cannot hold", [] {
     given("adapters limited to bindings of one mebibyte", [] {
         then("larger matrices, working memory and wrapping addresses are refused, and what fits gives the products of the CPU", [] { onEveryAdapter(littleBinding, std::uint64_t{1} << 20); });
+    });
+}};
+
+const Scenario splitBindings{"A matrix larger than a binding gives the products of the CPU in runs of rows", [] {
+    given("adapters limited to bindings of one mebibyte and matrices of up to five, in BF16, FP8 and Q8_0", [] {
+        then("products in one submission and in a program are those of the CPU", [] { onEveryAdapter(splitMatrices, std::uint64_t{1} << 20); });
     });
 }};
 
