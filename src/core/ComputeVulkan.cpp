@@ -620,7 +620,7 @@ namespace {
             if (program.empty()) return {};
             auto run     = std::make_shared<ProgramRun>();
             run->program = &program;
-            return sent_(programQueue, std::move(run));
+            return dispatchTicket(programQueue, std::move(run));
         }
 
         bool complete(const execution::Ticket& ticket) override {
@@ -763,7 +763,7 @@ namespace {
             auto run    = std::make_shared<ExpertRun>();
             run->slots  = slots;
             run->latent = latentInput;
-            expertTicket   = sent_(expertQueue, std::move(run));
+            expertTicket   = dispatchTicket(expertQueue, std::move(run));
             pendingExperts = static_cast<std::uint32_t>(slots.size());
             return expertTicket;
         }
@@ -922,7 +922,7 @@ namespace {
         // --- The driver of the tickets (lm.execution) ----------------------------------------------------------------------
 
         std::shared_ptr<execution::Allocation> allocate(std::uint64_t) override { return nullptr; }   // the arenas are the device's own
-        execution::Result<std::shared_ptr<const execution::Executable>> prepare(segment::Segment, segment::Order) override {
+        execution::Result<std::shared_ptr<execution::Executable>> prepare(segment::Segment, segment::Order) override {
             return std::unexpected(execution::Error{execution::Fault::unsupported, "a program is recorded when it is submitted"});
         }
 
@@ -993,7 +993,8 @@ namespace {
             check(result, "vkQueueSubmit");
         }
 
-        execution::Ticket sent_(execution::QueueId on, std::shared_ptr<const execution::Executable> executable) {
+        execution::Ticket dispatchTicket(execution::QueueId on, std::shared_ptr<execution::Executable> executable) {
+            tickets.adopt(*executable);
             const auto ticket = tickets.submit(on, std::move(executable), {});
             if (!ticket) throw std::runtime_error(ticket.error().what);
             return *ticket;
