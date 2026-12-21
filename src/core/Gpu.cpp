@@ -33,6 +33,9 @@ namespace lm::hw {
 std::vector<Gpu> enumerateVulkan() {
     return {};
 }
+std::string vulkanUnavailable() {
+    return "LocalMind was built without Vulkan";
+}
 bool vulkanMemoryBudget(int, std::uint64_t&, std::uint64_t&, std::uint64_t&) {
     return false;
 }
@@ -112,6 +115,18 @@ namespace {
         return std::any_of(extensions.begin(), extensions.end(), [&](const auto& e) { return std::strcmp(e.extensionName, name) == 0; });
     }
 
+    /// Lower-case hexadecimal digits of an identifier; empty when the driver left it at zero.
+    std::string hexadecimal(const std::uint8_t* bytes, std::size_t count) {
+        if (std::all_of(bytes, bytes + count, [](std::uint8_t b) { return b == 0; })) return {};
+        std::string out;
+        for (std::size_t i = 0; i < count; ++i) {
+            constexpr char digits[] = "0123456789abcdef";
+            out += digits[bytes[i] >> 4];
+            out += digits[bytes[i] & 0x0f];
+        }
+        return out;
+    }
+
     std::string vendorName(std::uint32_t id) {
         switch (id) {
         case 0x1002: return "AMD";
@@ -139,6 +154,12 @@ void* vulkanPhysicalDevice(int vulkanIndex) {
     return vulkanIndex >= 0 && static_cast<std::size_t>(vulkanIndex) < vk.devices.size() ? vk.devices[static_cast<std::size_t>(vulkanIndex)] : nullptr;
 }
 
+std::string vulkanUnavailable() {
+    const auto& vk = instance();
+    if (!vk.error.empty()) return vk.error;
+    return vk.devices.empty() ? "no Vulkan driver shows an adapter" : "";
+}
+
 std::vector<Gpu> enumerateVulkan() {
     std::vector<Gpu> gpus;
     auto&            vk = instance();
@@ -154,6 +175,10 @@ std::vector<Gpu> enumerateVulkan() {
         pci.sType          = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PCI_BUS_INFO_PROPERTIES_EXT;
         const bool hasPci  = hasExtension(device, VK_EXT_PCI_BUS_INFO_EXTENSION_NAME);
         if (hasPci) driver.pNext = &pci;
+        VkPhysicalDeviceIDProperties identity{};
+        identity.sType     = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_ID_PROPERTIES;
+        identity.pNext     = driver.pNext;
+        driver.pNext       = &identity;
         VkPhysicalDeviceProperties2 properties{};
         properties.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2;
         properties.pNext = &maintenance3;
@@ -175,6 +200,11 @@ std::vector<Gpu> enumerateVulkan() {
         gpu.vendorId    = properties.properties.vendorID;
         gpu.deviceId    = properties.properties.deviceID;
         gpu.vendor      = vendorName(gpu.vendorId);
+        gpu.uuid        = hexadecimal(identity.deviceUUID, VK_UUID_SIZE);
+        if (identity.deviceLUIDValid == VK_TRUE) {
+            gpu.luid     = hexadecimal(identity.deviceLUID, VK_LUID_SIZE);
+            gpu.nodeMask = identity.deviceNodeMask;
+        }
         switch (properties.properties.deviceType) {
         case VK_PHYSICAL_DEVICE_TYPE_DISCRETE_GPU: gpu.kind = GpuKind::discrete; break;
         case VK_PHYSICAL_DEVICE_TYPE_INTEGRATED_GPU: gpu.kind = GpuKind::integrated; break;

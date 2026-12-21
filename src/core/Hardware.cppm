@@ -3,7 +3,7 @@
 // Created: 2026-12-18
 //
 // LocalMind — core
-// Role: Hardware inventory, live telemetry and throughput probes (RAM, VRAM, PCIe, SSD).
+// Role: Hardware inventory, identities of the accelerators, live telemetry and throughput probes (RAM, VRAM, PCIe, SSD).
 // Thread: any (values; sampling keeps its state in HardwareProbe.cpp) | Alloc: heap
 // LLM: The planner places weights from what this module measures, not from datasheets (docs/adr/0003)
 
@@ -13,7 +13,9 @@
 module;
 #include <cstdint>
 #include <functional>
+#include <span>
 #include <string>
+#include <string_view>
 #include <vector>
 export module lm.hw;
 import lm.json;
@@ -60,9 +62,59 @@ struct Gpu {
     std::string   pciAddress;
     std::string   sysfsPath;               // Linux: /sys/class/drm/cardN/device
     int           vulkanIndex = -1;        // index among the Vulkan physical devices, -1 when Vulkan does not see it
+    std::string   uuid, luid;              // as Vulkan gives them (Identity)
+    std::uint32_t nodeMask = 0;
     bool          fp16 = false, int8 = false, int16 = false;
     std::uint64_t maxAllocationBytes = 0;
     std::uint64_t maxBufferBytes     = 0;
+};
+
+/// What names an adapter, as one API tells it. Empty or zero: that API does not tell.
+struct Identity {
+    std::string   uuid;         // 32 hexadecimal digits, chosen by the driver
+    std::string   luid;         // Windows: the locally unique identifier of the adapter, 16 hexadecimal digits
+    std::uint32_t nodeMask = 0;   // the nodes of that LUID the adapter is made of
+    std::string   pciAddress;   // domain:bus:device.function
+    std::string   partition;    // a slice of a card with its own compute and memory; empty: the whole function
+    std::uint32_t vendorId = 0, deviceId = 0;
+};
+
+/// An adapter as one API shows it. A card seen by two drivers, or by the system and by Vulkan, gives two views.
+struct View {
+    std::string   api;          // "vulkan" or "system" (the kernel's list)
+    int           index = -1;   // index in that API, which holds for this session only; -1: none
+    std::string   name, driver;
+    GpuKind       kind = GpuKind::other;
+    Identity      identity;
+    std::uint64_t localBytes = 0, sharedBytes = 0;   // device-local memory, and host memory the adapter may map
+};
+
+/// A piece of physical hardware that may compute, whatever the number of APIs that show it.
+struct Accelerator {
+    std::string              id;                // the same from one session to the next when `persistent`
+    bool                     persistent = false;
+    std::string              name;
+    GpuKind                  kind = GpuKind::other;
+    std::string              partition;
+    std::vector<View>        views;
+    std::string              domain;            // the id of the memory it computes out of
+    std::vector<std::string> mayBe;             // accelerators that may be this same hardware: never used together with it
+    std::string              unavailable;       // why it cannot compute; empty: it can
+
+    /// The Vulkan index that reaches it in this session, or -1.
+    int vulkanIndex() const;
+};
+
+/// A memory that accelerators allocate from. Two views of one memory never add up.
+struct MemoryDomain {
+    std::string   id;               // "host" for the system memory, else the id of the accelerator that owns it
+    std::uint64_t totalBytes = 0;   // 0: unknown
+    bool          host = false;
+};
+
+struct Catalogue {
+    std::vector<Accelerator>  accelerators;
+    std::vector<MemoryDomain> domains;
 };
 
 struct Disk {
@@ -87,6 +139,9 @@ struct Inventory {
     Memory            memory;
     std::vector<Gpu>  gpus;
     std::vector<Disk> disks;
+    /// Every adapter as each API shows it, unmerged; empty in an inventory made by hand, whose `gpus` stand for them.
+    std::vector<View> views;
+    std::string       vulkanUnavailable;   // why Vulkan shows no adapter; empty when it does
 };
 
 struct GpuSample {
@@ -117,6 +172,14 @@ struct Sample {
     std::vector<GpuSample>  gpus;
     std::vector<DiskSample> disks;
 };
+
+/// Sorts the views of the adapters into pieces of hardware. Two views are one piece only when an identifier says so;
+/// when nothing tells them apart either, both are kept and marked as possibly the same (`mayBe`).
+Catalogue catalogue(std::span<const View> views, const Memory& memory, std::string_view vulkanUnavailable = {});
+Catalogue catalogue(const Inventory& inventory);
+/// The accelerator a saved Vulkan index (the setting "device") stands for in this session, or null.
+const Accelerator* byVulkanIndex(const Catalogue& catalogue, int vulkanIndex);
+const Accelerator* byId(const Catalogue& catalogue, std::string_view id);
 
 /// Static description of the machine. Cheap enough to call at start-up (tens of milliseconds).
 Inventory probe();
@@ -179,6 +242,8 @@ GpuBench    benchGpuTransfer(int vulkanIndex, const Progress& progress = {});
 
 /// Adapters as Vulkan sees them; empty when LocalMind is built without Vulkan or no loader is installed.
 std::vector<Gpu> enumerateVulkan();
+/// Why Vulkan shows no adapter (not built in, no loader, no driver); empty when it shows some.
+std::string vulkanUnavailable();
 /// Fills the memory budget (used / total) of the adapter from VK_EXT_memory_budget; false when not available.
 bool vulkanMemoryBudget(int vulkanIndex, std::uint64_t& deviceUsed, std::uint64_t& deviceBudget, std::uint64_t& sharedUsed);
 
@@ -190,6 +255,7 @@ void* vulkanPhysicalDevice(int vulkanIndex);
 // --- JSON for the interface ------------------------------------------------------------------------------------------
 
 Json toJson(const Inventory& inventory);
+Json toJson(const Catalogue& catalogue);
 Json toJson(const Sample& sample);
 Json toJson(const MemoryBench& bench);
 Json toJson(const DiskBench& bench);
