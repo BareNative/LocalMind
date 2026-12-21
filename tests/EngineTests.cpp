@@ -111,6 +111,9 @@ const Scenario misalignedCheckpoint{"A checkpoint whose tensors are at odd addre
             const auto             first = lm::engine::load(aligned.info()), second = lm::engine::load(shifted.info());
             const auto             one = ask(*first, "When is the library open?"), other = ask(*second, "When is the library open?");
             expect(one.ids == other.ids && one.stats.expertReads == other.stats.expertReads, "the same generation");
+            expect(first->stats().alignmentCopyBytes == 0 && second->stats().alignmentCopyBytes > 0, "only the shifted file costs copies, and they are counted");
+            expect(first->stats().convertedBytes > 0 && first->stats().convertedBytes == second->stats().convertedBytes, "the FP8 matrices rebuilt at load are counted");
+            expect(lm::engine::toJson(second->stats())["alignmentCopyBytes"].asInt() == static_cast<std::int64_t>(second->stats().alignmentCopyBytes), "and they are in the statistics of the API");
         });
     });
 }};

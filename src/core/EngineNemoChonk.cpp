@@ -461,6 +461,8 @@ namespace {
         bool                                              integerExperts = false;
         std::vector<std::unique_ptr<MappedFile>>          files;
         mutable layout::AlignedViews                      views;   // of the tensors a file places at odd addresses
+        std::uint64_t                                     convertedBytes = 0;   // of the matrices matrix() rebuilt
+        double                                            conversionSeconds = 0;
         std::vector<std::vector<std::uint16_t>>           owned;    // FP8-rounded matrices in BF16
         std::vector<std::vector<std::uint8_t>>            owned8;   // ... or on one byte per weight: codes then exponents
         bool                                              packedTrunk = true;
@@ -514,6 +516,7 @@ namespace {
         Stats                                   withMemory(Stats stats) const {
             const scratch::Usage held = temporaries.usage();
             stats.scratchPeakBytes = held.peakBytes, stats.scratchPaddingBytes = held.paddingBytes, stats.scratchReservedBytes = held.reservedBytes;
+            stats.alignmentCopyBytes = views.copiedBytes(), stats.convertedBytes = convertedBytes, stats.conversionSeconds = conversionSeconds;
             return stats;
         }
         std::vector<std::int32_t>               fed;               // the tokens the state has seen
@@ -590,11 +593,13 @@ namespace {
         if (scaleTensor.dtype != model::DType::f32 || scaleTensor.shape.size() != 2 || scaleTensor.shape[0] != rows || scaleTensor.shape[1] * 32 != columns)
             throw std::runtime_error("unexpected FP8 scales for " + prefix);
         const auto* scales = reinterpret_cast<const float*>(view(scaleTensor, 4));
+        const double since = util::seconds();   // the conversion alone: the views above are counted as copies
         if (packedTrunk) {
             owned8.emplace_back(rows * columns + rows * (columns / 32));
             std::uint8_t *codes = owned8.back().data(), *exponents = codes + rows * columns;
             // The scales of this family are E8M0 (params.json, use_ue8m0_for_qscales): powers of two, one byte each.
             if (!kernels::packFp8(stored, scales, rows, columns, codes, exponents)) throw std::runtime_error("an FP8 scale of " + prefix + " is not a power of two");
+            convertedBytes += owned8.back().size(), conversionSeconds += util::seconds() - since;
             return {nullptr, rows, columns, true, {}, codes, exponents};
         }
         owned.emplace_back(rows * columns);
@@ -609,6 +614,7 @@ namespace {
                     }
                 }
         });
+        convertedBytes += owned.back().size() * sizeof(std::uint16_t), conversionSeconds += util::seconds() - since;
         return {effective, rows, columns, true, {}, nullptr, nullptr};
     }
     std::vector<float> NemoChonk::floats(const std::string& name) const {
@@ -2918,6 +2924,9 @@ Json toJson(const Stats& s) {
         .set("scratchPeakBytes", s.scratchPeakBytes)
         .set("scratchPaddingBytes", s.scratchPaddingBytes)
         .set("scratchReservedBytes", s.scratchReservedBytes)
+        .set("alignmentCopyBytes", s.alignmentCopyBytes)
+        .set("convertedBytes", s.convertedBytes)
+        .set("conversionSeconds", s.conversionSeconds)
         .set("stopReason", s.stopReason);
 }
 

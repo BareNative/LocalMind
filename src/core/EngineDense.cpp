@@ -136,7 +136,7 @@ namespace {
         void          setPromptChunk(std::size_t tokens) override { promptChunk = tokens; }
         Stats         generate(const std::vector<ChatMessage>& messages, const SamplingOptions& options, const std::function<bool(const TokenEvent&)>& onToken) override;
         const Tokenizer& tokenizer() const override { return *tokens; }
-        Stats            stats() const override { return counters; }
+        Stats            stats() const override { return withCopies(counters); }
         std::uint64_t    contextWindow() const override { return g.maxPositions; }
         Json             description() const override {
             return Json::object()
@@ -197,6 +197,11 @@ namespace {
         std::size_t                     promptChunk = settings::defaultPromptChunk;
         std::vector<std::vector<float>> logits;
         Stats                           counters;
+        /// Dense weights are read as stored: only the views of tensors at odd addresses cost a copy.
+        Stats                           withCopies(Stats stats) const {
+            stats.alignmentCopyBytes = views.copiedBytes();
+            return stats;
+        }
         std::vector<std::vector<std::uint32_t>> noExperts;
         timeline::Probe                         probe;
     };
@@ -562,7 +567,7 @@ namespace {
         counters.promptSeconds = util::seconds() - start;
         if (done < prompt.size()) {   // cancelled while the prompt was read
             counters.stopReason = "cancelled";
-            return counters;
+            return withCopies(counters);
         }
 
         std::mt19937_64 random(seedOf(options));
@@ -576,7 +581,7 @@ namespace {
             }
         }
         reply.close();
-        return counters;
+        return withCopies(counters);
     }
 
 }   // namespace
