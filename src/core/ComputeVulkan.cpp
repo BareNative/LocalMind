@@ -20,7 +20,6 @@ module;
 #include <initializer_list>
 #include <memory>
 #include <optional>
-#include <set>
 #include <span>
 #include <stdexcept>
 #include <string>
@@ -619,6 +618,10 @@ namespace {
 
         execution::Ticket submit(const Program& program) override {
             if (program.empty()) return {};
+            // Results held for their wait() are bounded: a caller that does not want some says so with cancel().
+            const bool gives = std::ranges::any_of(program.steps(), [](const Program::Step& step) { return step.kind == Program::Kind::download && step.count != 0; });
+            if (gives && unclaimed.size() + (current && !current->to.empty() ? 1 : 0) >= mostUnwaited)
+                throw std::runtime_error("too many programs with downloads are waiting to be waited for");
             auto run     = std::make_shared<ProgramRun>();
             run->program = &program;
             return dispatchTicket(programQueue, std::move(run));
@@ -634,7 +637,6 @@ namespace {
         void wait(const execution::Ticket& ticket) override {
             if (ticket.value == 0) return;
             if (const auto over = tickets.wait(ticket); !over) throw std::runtime_error(over.error().what);
-            if (dropped.contains(ticket.value)) throw std::runtime_error("the results of this program were not waited for in time and are gone");
             deliver(ticket);
         }
 
@@ -878,14 +880,14 @@ namespace {
                 }
             }
             catch (const std::exception& error) {
+                current->to.clear();   // nothing to give: it holds no place among the results waited for
                 tickets.finished(current->ticket, std::unexpected(execution::Error{execution::Fault::executionFailed, error.what()}));
                 return;
             }
             tickets.finished(current->ticket);
         }
 
-        /// Ends the current program and keeps what it gave back, before the buffers it used are used again. A result nobody
-        /// takes is dropped once `mostUnclaimed` others have followed it.
+        /// Ends the current program and keeps what it gave back, before the buffers it used are used again.
         void keep() {
             if (!current) return;
             if (!current->over) {
@@ -895,10 +897,6 @@ namespace {
             if (!current->to.empty()) {
                 current->kept.assign(downloadData, downloadData + current->received);
                 unclaimed.push_back(std::move(*current));
-                if (unclaimed.size() > mostUnclaimed) {
-                    dropped.insert(unclaimed.front().ticket.value);
-                    unclaimed.pop_front();
-                }
             }
             current.reset();
         }
@@ -1158,7 +1156,7 @@ namespace {
             std::size_t                                  received = 0;
             bool                                         over     = false;
         };
-        static constexpr std::size_t mostUnclaimed = 4;
+        static constexpr std::size_t mostUnwaited = 4;   // programs whose downloads are held
         /// Floats of the working memory (space 0) or of a store (space 1 + its number) that a step reads or writes.
         struct Range {
             std::uint32_t space = 0;
@@ -1855,8 +1853,7 @@ namespace {
         execution::Ticket                expertTicket;                     // of the outputs collectExperts() will give
         std::optional<execution::Ticket> expertsRunning;                   // until its fence has been seen
         std::optional<Run>               current;                          // the last program, until its buffers are needed again
-        std::deque<Run>                  unclaimed;                        // programs over that nobody has waited for yet
-        std::set<std::uint64_t>          dropped;                          // values of the program tickets whose results were dropped
+        std::deque<Run>                  unclaimed;                        // programs over that nobody has waited for yet, at most mostUnwaited
         execution::Scheduler             tickets{*this, 0, 2, UINT64_MAX};
         bool                             hasIntegerDot = false, integerExperts = false;
         VkShaderModule                   integerShader = VK_NULL_HANDLE, integerQuantShader = VK_NULL_HANDLE;

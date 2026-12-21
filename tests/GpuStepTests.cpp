@@ -28,6 +28,7 @@
 #include "Support.hpp"
 
 import lm.compute;
+import lm.execution;
 import lm.hw;
 import lm.kernels;
 
@@ -604,19 +605,25 @@ void tickets(lm::compute::Device& device) {
     expect(gotCancelled == std::vector<float>(4, -1), "a cancelled ticket writes nothing");
     expect(cancelled || device.complete(c), "waiting for it fails unless it was over before it was cancelled");
 
-    // Left unwaited too long: the results are dropped, and waiting says so rather than leave the old values in place.
-    std::vector<float> late(4, -1);
-    const auto         forgotten = device.submit(program(second, late, 0));
-    std::vector<std::vector<float>> others(6, std::vector<float>(4));
-    for (auto& into : others) (void)device.submit(program(second, into, 16));
-    bool gone = false;
+    // Results are held for their wait(), four programs of them at most.
+    std::vector<std::vector<float>>    into(5, std::vector<float>(4, -1));
+    std::vector<lm::execution::Ticket> held;
+    for (std::size_t i = 0; i < 4; ++i) held.push_back(device.submit(program(second, into[i], 16)));
+    bool full = false;
     try {
-        device.wait(forgotten);
+        (void)device.submit(program(second, into[4], 16));
     }
     catch (const std::runtime_error&) {
-        gone = true;
+        full = true;
     }
-    expect(gone && late == std::vector<float>(4, -1), "a dropped result is an error");
+    device.cancel(held[0]);
+    device.wait(device.submit(program(second, into[4], 16)));
+    expect(full && into[4] == std::vector<float>({5, 6, 7, 8}), "a fifth is refused until one of them is given up");
+    for (std::size_t i = 1; i < 4; ++i) {
+        device.wait(held[i]);
+        expect(into[i] == std::vector<float>({5, 6, 7, 8}), "each held result is still there");
+    }
+    expect(into[0] == std::vector<float>(4, -1), "the cancelled one was never written");
 
     lm::compute::Program faulty;
     faulty.copy(0, 2, 4);
