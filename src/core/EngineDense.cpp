@@ -40,6 +40,7 @@ import lm.hw;
 import lm.io;
 import lm.json;
 import lm.kernels;
+import lm.layout;
 import lm.model;
 import lm.timeline;
 import lm.tokenizer;
@@ -135,7 +136,7 @@ namespace {
         void          setPromptChunk(std::size_t tokens) override { promptChunk = tokens; }
         Stats         generate(const std::vector<ChatMessage>& messages, const SamplingOptions& options, const std::function<bool(const TokenEvent&)>& onToken) override;
         const Tokenizer& tokenizer() const override { return *tokens; }
-        Stats            stats() const override { return counters; }
+        Stats            stats() const override { return withCopies(counters); }
         std::uint64_t    contextWindow() const override { return g.maxPositions; }
         Json             description() const override {
             return Json::object()
@@ -179,6 +180,7 @@ namespace {
         std::map<std::string, const model::Tensor*> byName;
         std::vector<model::Tensor>                  tensors;
         std::vector<std::unique_ptr<io::MappedFile>> files;
+        mutable layout::AlignedViews                 views;   // of the BF16 matrices a file places at odd addresses
         std::unique_ptr<Tokenizer>                  tokens;
         std::unique_ptr<compute::Device>            device;
         std::size_t                                 layersOnDevice      = 0;
@@ -195,14 +197,20 @@ namespace {
         std::size_t                     promptChunk = settings::defaultPromptChunk;
         std::vector<std::vector<float>> logits;
         Stats                           counters;
+        /// Dense weights are read as stored: only the views of tensors at odd addresses cost a copy.
+        Stats                           withCopies(Stats stats) const {
+            stats.alignmentCopyBytes = views.copiedBytes();
+            return stats;
+        }
         std::vector<std::vector<std::uint32_t>> noExperts;
         timeline::Probe                         probe;
     };
 
     const std::uint8_t* Dense::bytesOf(const model::Tensor& t) const {
         const auto& file = *files.at(t.shard);
-        if (t.offset + t.size > file.bytes) throw std::runtime_error("truncated weight file: " + t.name);
-        return file.data + t.offset;
+        const auto whole = layout::slice({file.data, file.bytes}, t.offset, t.size);
+        if (!whole) throw std::runtime_error("truncated weight file: " + t.name);
+        return whole->data();
     }
 
     std::vector<float> Dense::gains(const std::string& name, std::size_t count) const {
@@ -235,7 +243,8 @@ namespace {
         for (const auto d : t.shape) n *= d;
         if (n != std::uint64_t{rows} * columns || t.size != m.bytes() || (m.storage != Storage::bf16 && columns % kernels::quantBlockWeights(quantFormat(m.storage)) != 0))
             throw std::runtime_error("unexpected shape of " + name);
-        m.data = bytesOf(t);
+        // BF16 is read as 16-bit words; the blocks of a GGUF file byte by byte.
+        m.data = views.view({bytesOf(t), static_cast<std::size_t>(t.size)}, m.storage == Storage::bf16 ? 2 : 1);
         return m;
     }
 
@@ -317,7 +326,7 @@ namespace {
     }
 
     void Dense::placeOnDevice(const LoadOptions& options, const std::function<void(double, const std::string&)>& progress) {
-        device               = compute::open(options.gpu);
+        device               = compute::open(options.gpu, 0, options.flushHostMemory ? compute::HostMemory::flushed : compute::HostMemory::asFound);
         std::uint64_t budget = options.vramBudgetBytes;
         if (budget == 0) {
             // A driver that gives no budget leaves it unknown: what a bounded reservation obtains stands in.
@@ -558,7 +567,7 @@ namespace {
         counters.promptSeconds = util::seconds() - start;
         if (done < prompt.size()) {   // cancelled while the prompt was read
             counters.stopReason = "cancelled";
-            return counters;
+            return withCopies(counters);
         }
 
         std::mt19937_64 random(seedOf(options));
@@ -572,7 +581,7 @@ namespace {
             }
         }
         reply.close();
-        return counters;
+        return withCopies(counters);
     }
 
 }   // namespace
