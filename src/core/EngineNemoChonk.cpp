@@ -60,6 +60,7 @@ import lm.experts;
 import lm.io;
 import lm.json;
 import lm.kernels;
+import lm.layout;
 import lm.hw;
 import lm.model;
 import lm.tokenizer;
@@ -232,6 +233,8 @@ namespace {
         const model::Tensor& tensor(const std::string& name) const;
         bool                 has(const std::string& name) const { return byName.contains(name); }
         const std::uint8_t*  bytes(const std::string& name) const;
+        /// The mapped bytes of a tensor, checked to be all in its file, on an address a multiple of `alignment` (else a copy).
+        const std::uint8_t*  view(const model::Tensor& t, std::size_t alignment) const;
         const std::uint16_t* vector16(const std::string& name, std::size_t count) const;
         Matrix               matrix(const std::string& prefix);
         std::vector<float>   floats(const std::string& name) const;
@@ -456,6 +459,7 @@ namespace {
         bool                                              quantize = true;
         bool                                              integerExperts = false;
         std::vector<std::unique_ptr<MappedFile>>          files;
+        mutable layout::AlignedViews                      views;   // of the tensors a file places at odd addresses
         std::vector<std::vector<std::uint16_t>>           owned;    // FP8-rounded matrices in BF16
         std::vector<std::vector<std::uint8_t>>            owned8;   // ... or on one byte per weight: codes then exponents
         bool                                              packedTrunk = true;
@@ -551,19 +555,22 @@ namespace {
         if (found == byName.end()) throw std::runtime_error("tensor missing from the checkpoint: " + name);
         return *found->second;
     }
-    const std::uint8_t* NemoChonk::bytes(const std::string& name) const {
-        const auto& t = tensor(name);
-        return files[t.shard]->data + t.offset;
+    const std::uint8_t* NemoChonk::view(const model::Tensor& t, std::size_t alignment) const {
+        const auto& file  = *files.at(t.shard);
+        const auto  whole = layout::slice({file.data, file.bytes}, t.offset, t.size);
+        if (!whole) throw std::runtime_error("truncated weight file: " + t.name);
+        return views.view(*whole, alignment);
     }
+    const std::uint8_t* NemoChonk::bytes(const std::string& name) const { return view(tensor(name), 1); }
     const std::uint16_t* NemoChonk::vector16(const std::string& name, std::size_t count) const {
         const auto& t = tensor(name);
         if (t.dtype != model::DType::bf16 || t.size != count * 2) throw std::runtime_error("unexpected shape or type for " + name);
-        return reinterpret_cast<const std::uint16_t*>(files[t.shard]->data + t.offset);
+        return reinterpret_cast<const std::uint16_t*>(view(t, 2));
     }
     Matrix NemoChonk::matrix(const std::string& prefix) {
         const auto& t = tensor(prefix + ".weight");
         if (t.dtype != model::DType::bf16 || t.shape.size() != 2) throw std::runtime_error("expected a BF16 matrix: " + prefix);
-        const auto*       stored = reinterpret_cast<const std::uint16_t*>(files[t.shard]->data + t.offset);
+        const auto*       stored = reinterpret_cast<const std::uint16_t*>(view(t, 2));
         const std::size_t rows = t.shape[0], columns = t.shape[1];
         if (!has(prefix + ".qscale_weight")) return {stored, rows, columns, false, {}, nullptr, nullptr};
 
@@ -573,7 +580,7 @@ namespace {
         const auto& scaleTensor = tensor(prefix + ".qscale_weight");
         if (scaleTensor.dtype != model::DType::f32 || scaleTensor.shape.size() != 2 || scaleTensor.shape[0] != rows || scaleTensor.shape[1] * 32 != columns)
             throw std::runtime_error("unexpected FP8 scales for " + prefix);
-        const auto* scales = reinterpret_cast<const float*>(files[scaleTensor.shard]->data + scaleTensor.offset);
+        const auto* scales = reinterpret_cast<const float*>(view(scaleTensor, 4));
         if (packedTrunk) {
             owned8.emplace_back(rows * columns + rows * (columns / 32));
             std::uint8_t *codes = owned8.back().data(), *exponents = codes + rows * columns;
@@ -598,7 +605,7 @@ namespace {
     std::vector<float> NemoChonk::floats(const std::string& name) const {
         const auto&        t = tensor(name);
         std::vector<float> out;
-        const auto*        p = files[t.shard]->data + t.offset;
+        const auto*        p = view(t, 1);
         if (t.dtype == model::DType::bf16) {
             out.resize(t.size / 2);
             for (std::size_t i = 0; i < out.size(); ++i) {
@@ -658,7 +665,8 @@ namespace {
         }
         const auto& bias = tensor(ffn + ".router_biases");
         if (bias.dtype != model::DType::f32) throw std::runtime_error("router biases are expected in FP32");
-        b.routerBias = reinterpret_cast<const float*>(files[bias.shard]->data + bias.offset);
+        if (bias.size != g.experts * sizeof(float)) throw std::runtime_error("one router bias per expert is expected in " + ffn);
+        b.routerBias = reinterpret_cast<const float*>(view(bias, 4));
         b.experts.resize(g.experts);
         bool contiguous = true;
         for (std::size_t e = 0; e < g.experts; ++e) {
@@ -666,6 +674,10 @@ namespace {
             const auto& w1    = tensor(expert + ".w1.weight");
             if (w1.dtype != model::DType::u8 || w1.shape.size() != 2 || w1.shape[0] != g.expertHidden || w1.shape[1] * 2 != g.latent)
                 throw std::runtime_error("unexpected MXFP4 expert shape in " + expert);
+            // The kernels read two matrices and their scales of these sizes, whatever the file says.
+            const std::uint64_t codes = g.expertHidden * g.latent / 2, scales = g.expertHidden * g.latent / 32;
+            for (const auto& [part, size] : {std::pair{".w1.weight", codes}, std::pair{".w1.weight_scale", scales}, std::pair{".w2.weight", codes}, std::pair{".w2.weight_scale", scales}})
+                if (tensor(expert + part).size != size) throw std::runtime_error("unexpected size of " + expert + part);
             b.experts[e] = {bytes(expert + ".w1.weight"), bytes(expert + ".w1.weight_scale"), bytes(expert + ".w2.weight"), bytes(expert + ".w2.weight_scale")};
             // The store reads an expert in one piece: its four tensors must follow each other in one shard.
             const Expert laid = expertAt(b.experts[e].w1);
@@ -2735,7 +2747,7 @@ namespace {
             vision::Tower tower(config, [this](const std::string& name, const std::vector<std::uint64_t>& shape) {
                 const auto& t = tensor(name);
                 if (t.dtype != model::DType::bf16 || t.shape != shape) throw std::runtime_error("unexpected shape or type for " + name);
-                return reinterpret_cast<const std::uint16_t*>(files[t.shard]->data + t.offset);
+                return reinterpret_cast<const std::uint16_t*>(view(t, 2));
             });
             gallery.emplace(std::move(tower), *tokens->tiling(), static_cast<std::int32_t>(g.vocabulary), device ? vision::acceleratorOf(*device) : vision::Accelerator{});
         }

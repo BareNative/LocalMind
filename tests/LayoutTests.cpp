@@ -3,7 +3,7 @@
 // Created: 2026-12-21
 //
 // LocalMind — tests
-// Role: Scenarios of the checked sizes, file windows and matrix layouts: offsets around an alignment, overflow, truncation and sentinels.
+// Role: Scenarios of the checked sizes, file windows, matrix layouts and aligned views: offsets around an alignment, overflow, truncation and sentinels.
 // Thread: main thread | Alloc: heap
 // LLM: The offsets 0, 1, 4, A-1 and A are the cases issue #197 names; keep them
 
@@ -13,6 +13,8 @@
 #include <limits>
 #include <numeric>
 #include <span>
+#include <stdexcept>
+#include <string>
 #include <vector>
 
 #include <webfront/testing/bdd/Core.hpp>
@@ -20,6 +22,7 @@
 #include "Support.hpp"
 
 import lm.layout;
+import lm.model;
 
 using namespace webfront::bdd;
 namespace layout = lm::layout;
@@ -163,6 +166,61 @@ const Scenario repackKeepsSentinels{"Repacking rows writes their padding and not
             expect(!layout::repack(std::span(shared).first(rows * row), from, shared, to), "buffers that share memory");
             expect(std::all_of(shared.begin(), shared.end(), sentinel), "and it is left as it was");
             expect(std::all_of(destination.begin(), destination.end(), sentinel), "a refused copy writes nothing");
+        });
+    });
+}};
+
+const Scenario alignedViews{"A typed view of bytes at any offset reads them, copied only when the address does not suit", [] {
+    given("sixteen bytes viewed for 32-bit values at the offsets 0, 1, 4, A-1 and A of a buffer aligned on 8", [] {
+        then("an address that suits is given as it is, another is copied once and counted", [] {
+            alignas(8) std::uint8_t buffer[64];
+            std::iota(std::begin(buffer), std::end(buffer), std::uint8_t{0});
+            layout::AlignedViews views;
+            std::uint64_t        copied = 0;
+            for (const std::size_t offset : {0, 1, 4, 3}) {
+                const auto* given = views.view({buffer + offset, 16}, 4);
+                expect(reinterpret_cast<std::uintptr_t>(given) % 4 == 0 && std::equal(given, given + 16, buffer + offset), "the same bytes on a multiple of four");
+                if (offset % 4 == 0) expect(given == buffer + offset, "no copy of a view that suits");
+                else copied += 16;
+                expect(views.copiedBytes() == copied, "the copies are counted");
+            }
+            const auto* first = views.view({buffer + 1, 16}, 4);
+            views.view({buffer + 5, 16}, 8);
+            expect(std::equal(first, first + 16, buffer + 1), "an earlier copy stays");
+            bool refused = false;
+            try {
+                views.view({buffer, 16}, 64);
+            }
+            catch (const std::runtime_error&) {
+                refused = true;
+            }
+            expect(refused, "no copy promises more than it can give");
+        });
+    });
+}};
+
+const Scenario tensorRanges{"A safetensors header whose ranges contradict its shapes is refused", [] {
+    given("headers with reversed, negative or short data_offsets and a shape too large for any file", [] {
+        then("each is refused, a consistent one and an unknown type are read", [] {
+            const auto parse = [](const std::string& entry) {
+                const std::string             json = "{\"t\":" + entry + "}";
+                std::string                   data(8, '\0');
+                data[0] = static_cast<char>(json.size());
+                std::vector<lm::model::Tensor> tensors;
+                try {
+                    return lm::model::parseSafetensorsHeader(data + json, 0, tensors) != 0 && tensors.size() == 1;
+                }
+                catch (const std::runtime_error&) {
+                    return false;
+                }
+            };
+            expect(parse(R"({"dtype":"F32","shape":[2,3],"data_offsets":[0,24]})"), "a consistent tensor");
+            expect(parse(R"({"dtype":"U64","shape":[2],"data_offsets":[0,16]})"), "a type without a name here");
+            expect(!parse(R"({"dtype":"F32","shape":[2,3],"data_offsets":[24,0]})"), "reversed offsets");
+            expect(!parse(R"({"dtype":"F32","shape":[2,3],"data_offsets":[-4,20]})"), "a negative offset");
+            expect(!parse(R"({"dtype":"F32","shape":[2,3],"data_offsets":[0,23]})"), "data one byte short");
+            expect(!parse(R"({"dtype":"F32","shape":[-2,3],"data_offsets":[0,24]})"), "a negative dimension");
+            expect(!parse(R"({"dtype":"BF16","shape":[4294967296,4294967296],"data_offsets":[0,2]})"), "a shape whose size wraps around");
         });
     });
 }};

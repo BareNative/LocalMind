@@ -24,6 +24,7 @@ module;
 #include <unistd.h>
 #endif
 export module lm.io;
+import lm.layout;
 
 export namespace lm::io {
 
@@ -41,9 +42,11 @@ struct AlignedFree {
 };
 using AlignedBuffer = std::unique_ptr<std::uint8_t, AlignedFree>;
 
-/// `bytes` rounded up to a multiple of `alignment` (a power of two), or nothing when memory is short.
+/// `bytes` rounded up to a multiple of `alignment` (a power of two), or nothing when memory is short or the size does not fit.
 inline AlignedBuffer allocateAligned(std::size_t bytes, std::size_t alignment = directAlignment) {
-    bytes = (bytes + alignment - 1) / alignment * alignment;
+    const auto rounded = layout::alignUp(bytes, alignment);
+    if (!rounded || !layout::narrow<std::size_t>(*rounded)) return {};
+    bytes = static_cast<std::size_t>(*rounded);
 #if defined(_WIN32)
     void* p = _aligned_malloc(bytes, alignment);
 #else
@@ -97,6 +100,7 @@ public:
     /// read, short at the end of the file, or -1.
     std::int64_t read(std::uint8_t* destination, std::size_t size, std::uint64_t offset) const {
 #if defined(_WIN32)
+        if (!layout::narrow<DWORD>(size)) return -1;
         OVERLAPPED overlapped{};
         overlapped.Offset     = static_cast<DWORD>(offset);
         overlapped.OffsetHigh = static_cast<DWORD>(offset >> 32);

@@ -3,18 +3,22 @@
 // Created: 2026-12-21
 //
 // LocalMind — core
-// Role: Checked sizes, byte slices, file windows and matrix layouts (BF16, FP8, MXFP4, GGUF blocks): what a view of weights asks of the memory that holds it.
-// Thread: any (values and pure functions) | Alloc: none
+// Role: Checked sizes, byte slices, file windows, matrix layouts (BF16, FP8, MXFP4, GGUF blocks) and aligned views: what a view of weights asks of the memory that holds it.
+// Thread: any (values and pure functions; an AlignedViews has one owner) | Alloc: heap (the copies of AlignedViews)
 // LLM: No result may wrap around: a size that does not fit is reported, never truncated. A layout describes the bytes of the checkpoint, it does not change them (docs/adr/0042)
 
 module;
 #include <algorithm>
 #include <cstddef>
 #include <cstdint>
+#include <deque>
 #include <functional>
 #include <limits>
 #include <optional>
 #include <span>
+#include <stdexcept>
+#include <string>
+#include <vector>
 export module lm.layout;
 
 export namespace lm::layout {
@@ -246,5 +250,28 @@ inline bool repack(std::span<const std::uint8_t> source, const Plane& from, std:
     }
     return true;
 }
+
+// --- Views of arbitrary bytes -------------------------------------------------------------------------------------------
+
+/// The views a consumer reads through typed pointers: bytes at an address that suits it are given as they are, others
+/// are copied once, and the copy is kept as long as this object. Not for concurrent use.
+class AlignedViews {
+public:
+    /// `alignment` is a power of two, at most that of std::uint64_t.
+    const std::uint8_t* view(std::span<const std::uint8_t> bytes, std::size_t alignment) {
+        if (alignment > alignof(std::uint64_t)) throw std::runtime_error("no kept copy is aligned on " + std::to_string(alignment) + " bytes");
+        if (alignment <= 1 || reinterpret_cast<std::uintptr_t>(bytes.data()) % alignment == 0) return bytes.data();
+        auto& copy = copies.emplace_back((bytes.size() + sizeof(std::uint64_t) - 1) / sizeof(std::uint64_t));
+        std::copy_n(bytes.data(), bytes.size(), reinterpret_cast<std::uint8_t*>(copy.data()));
+        total += copy.size() * sizeof(std::uint64_t);
+        return reinterpret_cast<const std::uint8_t*>(copy.data());
+    }
+    /// What the copies take, their padding included.
+    std::uint64_t copiedBytes() const { return total; }
+
+private:
+    std::deque<std::vector<std::uint64_t>> copies;
+    std::uint64_t                          total = 0;
+};
 
 }   // namespace lm::layout
