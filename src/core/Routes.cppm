@@ -138,11 +138,12 @@ namespace {
         for (const auto v : values) out.push(v == expertcache::noKey ? Json(-1) : Json(v));
         return out;
     }
-    std::vector<std::uint32_t> numbers(const Json& array, std::uint64_t below) {
+    /// Values below `below`; -1, nobody, only where the format allows an empty slot.
+    std::vector<std::uint32_t> numbers(const Json& array, std::uint64_t below, bool mayBeAbsent = false) {
         std::vector<std::uint32_t> out;
         for (const auto& v : array.items()) {
             const auto n = v.asInt(-2);
-            if (n == -1 && below > 0) out.push_back(expertcache::noKey);
+            if (n == -1 && mayBeAbsent) out.push_back(expertcache::noKey);
             else if (n < 0 || static_cast<std::uint64_t>(n) >= below) throw std::runtime_error("a recorded value is out of range");
             else out.push_back(static_cast<std::uint32_t>(n));
         }
@@ -239,10 +240,10 @@ namespace {
             if (slots > keyCount) throw std::runtime_error("the recorded cache is larger than the model");
             if (slots > 0) {
                 device.configure(layers, experts, slots);
-                device.restore(numbers(recorded["owners"], keyCount), static_cast<std::size_t>(recorded["used"].asInt()), static_cast<std::uint64_t>(recorded["drawn"].asInt()));
+                device.restore(numbers(recorded["owners"], keyCount, true), static_cast<std::size_t>(recorded["used"].asInt()), static_cast<std::uint64_t>(recorded["drawn"].asInt()));
             }
             const auto& arena = header["arena"];
-            residents         = numbers(arena["experts"], keyCount);
+            residents         = numbers(arena["experts"], keyCount, true);
             if (residents.size() != static_cast<std::size_t>(arena["slots"].asInt())) throw std::runtime_error("the recorded arena has another size");
             arenaUsed = static_cast<std::size_t>(arena["used"].asInt());
             if (arenaUsed > residents.size()) throw std::runtime_error("the recorded arena has used more slots than it has");
@@ -323,6 +324,7 @@ namespace {
         std::uint64_t worth(std::uint32_t key) const { return (prior.empty() ? 0 : prior[key]) + std::uint64_t{usage[key]}; }
 
         void request(const std::vector<std::uint32_t>& asked, const Json& recorded, Outcome& out, const auto& differ) {
+            if (residents.empty()) throw std::runtime_error("a recorded request to an arena the recording does not have");
             ++out.arenaRequests;
             std::vector<unsigned>    pinned(residents.size(), 0);
             std::vector<std::size_t> missing;

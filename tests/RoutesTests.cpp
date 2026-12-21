@@ -129,7 +129,13 @@ const Scenario fixture{"A recording made with a device cache replays without a G
             const auto other = routes::replay(changed);
             expect(other.differences > 0 && !other.mismatches.items().empty(), "another allowance gives other decisions, with their lines");
 
-            for (const std::string broken : {std::string{}, std::string{"{\"format\":\"other\"}\n"}, text.substr(0, text.find('\n') + 1) + "{\"e\":\"use\",\"l\":99,\"x\":[0,1]}\n"}) {
+            const auto header = text.substr(0, text.find('\n') + 1);
+            auto       bare   = lm::Json::parse(header.substr(0, header.size() - 1));
+            bare.set("arena", lm::Json::object().set("slots", 0).set("used", 0).set("drawn", 0).set("experts", lm::Json::array()));
+            // Nobody where an expert is expected, a layer the model has not, a request to an arena there is not.
+            for (const std::string& broken : {std::string{}, std::string{"{\"format\":\"other\"}\n"}, header + "{\"e\":\"use\",\"l\":99,\"x\":[0,1]}\n",
+                                              header + "{\"e\":\"use\",\"l\":0,\"x\":[-1,1]}\n", header + "{\"e\":\"arena\",\"k\":[-1],\"r\":[]}\n",
+                                              header + "{\"e\":\"put\",\"k\":[-1]}\n", bare.dump() + "\n{\"e\":\"arena\",\"k\":[0],\"r\":[]}\n"}) {
                 bool refused = false;
                 try {
                     (void)routes::replay(broken);
