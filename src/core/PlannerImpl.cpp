@@ -80,70 +80,115 @@ namespace {
     }
 }   // namespace
 
+namespace {
+    /// The machine computing on the adapter `index` of the inventory, or on the processor alone when negative.
+    Machine machineOn(int index, const hw::Accelerator* accelerator, const hw::Inventory& inventory, const hw::Sample& now, const Json& memoryBench, const Json& gpuBench,
+                      const Json& diskBench, const Json& expertBench) {
+        Machine m;
+        m.name     = inventory.hostName.empty() ? "this machine" : inventory.hostName;
+        m.cores    = inventory.cpu.physicalCores;
+        m.unified  = inventory.memory.unified;
+        m.ramBytes = now.memoryAvailableBytes > 0 ? now.memoryAvailableBytes : inventory.memory.availableBytes;
+
+        bool integrated = false;
+        if (index >= 0) {
+            const auto& g = inventory.gpus[static_cast<std::size_t>(index)];
+            m.hasGpu      = true;
+            m.gpuName     = g.name;
+            m.accelerator = accelerator->id;
+            m.vulkanIndex = g.vulkanIndex;
+            // Where the adapter computes from is the business of the catalogue: an integrated one computes out of the system
+            // memory unless the firmware has set a pool aside for it, and a discrete card never does, whatever an integrated
+            // adapter beside it made the inventory say of the machine.
+            integrated = g.kind == hw::GpuKind::integrated;
+            m.unified  = accelerator->domain == "host" || (inventory.memory.unified && g.kind == hw::GpuKind::other);
+            std::uint64_t used  = 0;
+            bool          known = true;   // without a sample of the card there is nothing to go by: its whole memory
+            if (static_cast<std::size_t>(index) < now.gpus.size()) {
+                used  = now.gpus[static_cast<std::size_t>(index)].vramUsedBytes;
+                known = now.gpus[static_cast<std::size_t>(index)].vramUsedKnown;
+            }
+            m.vramKnown = m.unified || known;
+            m.vramBytes = m.unified ? m.ramBytes : (g.vramTotalBytes > used ? g.vramTotalBytes - used : 0);
+            // The driver may offer less than what is not taken.
+            if (!m.unified && static_cast<std::size_t>(index) < now.gpus.size()) m.vramBytes = std::min(m.vramBytes, now.gpus[static_cast<std::size_t>(index)].vramBudgetLeftBytes);
+            // What is free of the card is unknown: no more is counted than the engine will try to reserve.
+            if (!m.vramKnown) m.vramBytes = std::min(m.vramBytes, hw::unknownBudgetBound);
+            // A link measured on another adapter, or on one a previous version did not name, says nothing of this one.
+            if (gpuBench["accelerator"].asString() == accelerator->id && gpuBench["name"].asString() == g.name) m.pcieGBps = gpuBench["uploadGBps"].asNumber();
+            const bool measuredLink = m.pcieGBps > 0;
+            if (!measuredLink) m.pcieGBps = m.unified ? 0 : g.linkTheoreticalGBps * 0.7;
+            // Bytes of weights the GPU kernels read per second. Not measured yet: a discrete card reads its own memory
+            // at hundreds of GB/s, of which decode kernels reach a part; a unified machine shares the CPU's bandwidth.
+            m.gpuGBps = m.unified ? 0 : 150.0;   // 160 GB/s measured on a Radeon AI PRO R9700 with the Vulkan engine
+            m.measured = m.unified || measuredLink;
+        }
+        else
+            m.measured = true;
+        m.ramGBps = memoryBench["copyGBpsAllThreads"].asNumber() * 2.0;   // a read-only stream moves twice what a copy does
+        if (m.ramGBps <= 0) m.ramGBps = 30.0;
+        if (m.hasGpu && (m.unified || integrated)) m.gpuGBps = m.ramGBps * 1.5;   // a carve-out sits in the same memory chips
+        // Not measured: half a gigabyte per second and per core, about what the scalar kernels reach.
+        m.expertGBps = expertBench["GBps"].asNumber();
+        if (m.expertGBps <= 0) m.expertGBps = std::min(m.ramGBps, 0.5 * std::max(1U, m.cores));
+        m.ssdGBps = std::max(diskBench["parallelGBps"].asNumber(), diskBench["sequentialGBps"].asNumber());
+        // A download goes to the volume of the hub cache; when the inventory does not say which it is, the roomiest volume.
+        const auto cacheDisk = std::find_if(inventory.disks.begin(), inventory.disks.end(), [](const hw::Disk& d) { return d.holdsModelCache; });
+        if (cacheDisk != inventory.disks.end()) m.ssdFreeBytes = std::max<std::uint64_t>(cacheDisk->freeBytes, 1);   // a full volume is known: zero would mean unknown
+        else for (const auto& d : inventory.disks) m.ssdFreeBytes = std::max(m.ssdFreeBytes, d.freeBytes);
+        if (m.ssdGBps <= 0) {
+            m.ssdGBps = 1.5;
+            for (const auto& d : inventory.disks)
+                if (d.transport == "nvme" && d.linkSpeedGTs > 0) m.ssdGBps = std::max(m.ssdGBps, d.linkSpeedGTs * d.linkWidth / 8.0 * 0.6);
+        }
+        m.measured = m.measured && memoryBench.isObject() && diskBench.isObject() && expertBench.isObject();
+        return m;
+    }
+}   // namespace
+
+std::vector<Machine> candidates(const hw::Inventory& inventory, const hw::Sample& now, const Json& memoryBench, const Json& gpuBench, const Json& diskBench,
+                                const Json& expertBench) {
+    const auto catalogue = hw::catalogue(inventory);
+    struct Adapter {
+        const hw::Accelerator* accelerator;
+        int                    index;
+        std::uint64_t          memory;
+    };
+    std::vector<Adapter> adapters;
+    for (const auto& a : catalogue.accelerators) {
+        if (!a.unavailable.empty()) continue;
+        for (std::size_t i = 0; i < inventory.gpus.size(); ++i) {
+            const auto& g = inventory.gpus[i];
+            if (g.vulkanIndex < 0 || g.vulkanIndex != a.vulkanIndex() || g.kind == hw::GpuKind::software) continue;
+            adapters.push_back({&a, static_cast<int>(i), g.kind == hw::GpuKind::integrated ? std::max(g.vramTotalBytes, g.sharedTotalBytes) : g.vramTotalBytes});
+            break;
+        }
+    }
+    std::stable_sort(adapters.begin(), adapters.end(), [](const Adapter& x, const Adapter& y) { return x.memory > y.memory; });
+    std::vector<Machine> out;
+    for (const auto& a : adapters) out.push_back(machineOn(a.index, a.accelerator, inventory, now, memoryBench, gpuBench, diskBench, expertBench));
+    auto processor = machineOn(-1, nullptr, inventory, now, memoryBench, gpuBench, diskBench, expertBench);
+    // Beside an adapter, the processor alone is a plan of its own: its memory is not shared with a device it does not use.
+    if (!out.empty()) processor.unified = false;
+    out.push_back(std::move(processor));
+    return out;
+}
+
 Machine describe(const hw::Inventory& inventory, const hw::Sample& now, const Json& memoryBench, const Json& gpuBench, const Json& diskBench,
                  const Json& expertBench) {
-    Machine m;
-    m.name    = inventory.hostName.empty() ? "this machine" : inventory.hostName;
-    m.cores   = inventory.cpu.physicalCores;
-    m.unified = inventory.memory.unified;
-    m.ramBytes = now.memoryAvailableBytes > 0 ? now.memoryAvailableBytes : inventory.memory.availableBytes;
+    return candidates(inventory, now, memoryBench, gpuBench, diskBench, expertBench).front();
+}
 
-    // The adapter with the most memory computes; a software rasteriser never does.
-    int best = -1;
-    for (std::size_t i = 0; i < inventory.gpus.size(); ++i) {
-        const auto& g = inventory.gpus[i];
-        if (g.kind == hw::GpuKind::software || g.vulkanIndex < 0) continue;
-        const auto memory = [](const hw::Gpu& x) { return x.kind == hw::GpuKind::integrated ? std::max(x.vramTotalBytes, x.sharedTotalBytes) : x.vramTotalBytes; };
-        if (best < 0 || memory(g) > memory(inventory.gpus[static_cast<std::size_t>(best)])) best = static_cast<int>(i);
-    }
-    bool integrated = false;
-    if (best >= 0) {
-        const auto& g = inventory.gpus[static_cast<std::size_t>(best)];
-        m.hasGpu      = true;
-        m.gpuName     = g.name;
-        // An integrated adapter computes out of the system memory, as it always did here, except when the firmware has set
-        // a pool aside for it: a Strix Halo with 96 GiB reserved, as Windows sees it, has a device-local heap larger than
-        // all the memory the system counts, so that heap cannot be part of it. Any other heap (small next to what the
-        // adapter may map, or no larger than the system memory, as the single heap of many integrated adapters) is shared.
-        integrated   = g.kind == hw::GpuKind::integrated;
-        const bool carveOut = integrated && g.vramTotalBytes > inventory.memory.totalBytes && g.sharedTotalBytes <= g.vramTotalBytes * 2;
-        if (integrated && !carveOut) m.unified = true;
-        std::uint64_t used  = 0;
-        bool          known = true;   // without a sample of the card there is nothing to go by: its whole memory
-        if (static_cast<std::size_t>(best) < now.gpus.size()) {
-            used  = now.gpus[static_cast<std::size_t>(best)].vramUsedBytes;
-            known = now.gpus[static_cast<std::size_t>(best)].vramUsedKnown;
-        }
-        m.vramKnown = m.unified || known;
-        m.vramBytes = m.unified ? m.ramBytes : (g.vramTotalBytes > used ? g.vramTotalBytes - used : 0);
-        // The driver may offer less than what is not taken.
-        if (!m.unified && static_cast<std::size_t>(best) < now.gpus.size()) m.vramBytes = std::min(m.vramBytes, now.gpus[static_cast<std::size_t>(best)].vramBudgetLeftBytes);
-        // What is free of the card is unknown: no more is counted than the engine will try to reserve.
-        if (!m.vramKnown) m.vramBytes = std::min(m.vramBytes, hw::unknownBudgetBound);
-        m.pcieGBps  = gpuBench["uploadGBps"].asNumber();
-        if (m.pcieGBps <= 0) m.pcieGBps = m.unified ? 0 : g.linkTheoreticalGBps * 0.7;
-        // Bytes of weights the GPU kernels read per second. Not measured yet: a discrete card reads its own memory
-        // at hundreds of GB/s, of which decode kernels reach a part; a unified machine shares the CPU's bandwidth.
-        m.gpuGBps = m.unified ? 0 : 150.0;   // 160 GB/s measured on a Radeon AI PRO R9700 with the Vulkan engine
-    }
-    m.ramGBps = memoryBench["copyGBpsAllThreads"].asNumber() * 2.0;   // a read-only stream moves twice what a copy does
-    if (m.ramGBps <= 0) m.ramGBps = 30.0;
-    if (m.hasGpu && (m.unified || integrated)) m.gpuGBps = m.ramGBps * 1.5;   // a carve-out sits in the same memory chips
-    // Not measured: half a gigabyte per second and per core, about what the scalar kernels reach.
-    m.expertGBps = expertBench["GBps"].asNumber();
-    if (m.expertGBps <= 0) m.expertGBps = std::min(m.ramGBps, 0.5 * std::max(1U, m.cores));
-    m.ssdGBps = std::max(diskBench["parallelGBps"].asNumber(), diskBench["sequentialGBps"].asNumber());
-    // A download goes to the volume of the hub cache; when the inventory does not say which it is, the roomiest volume.
-    const auto cacheDisk = std::find_if(inventory.disks.begin(), inventory.disks.end(), [](const hw::Disk& d) { return d.holdsModelCache; });
-    if (cacheDisk != inventory.disks.end()) m.ssdFreeBytes = std::max<std::uint64_t>(cacheDisk->freeBytes, 1);   // a full volume is known: zero would mean unknown
-    else for (const auto& d : inventory.disks) m.ssdFreeBytes = std::max(m.ssdFreeBytes, d.freeBytes);
-    if (m.ssdGBps <= 0) {
-        m.ssdGBps = 1.5;
-        for (const auto& d : inventory.disks)
-            if (d.transport == "nvme" && d.linkSpeedGTs > 0) m.ssdGBps = std::max(m.ssdGBps, d.linkSpeedGTs * d.linkWidth / 8.0 * 0.6);
-    }
-    m.measured = memoryBench.isObject() && (gpuBench.isObject() || !m.hasGpu || m.unified) && diskBench.isObject() && expertBench.isObject();
-    return m;
+Choice choose(const model::ModelInfo& model, const std::vector<Machine>& candidates, const Request& request) {
+    Choice choice;
+    for (const auto& machine : candidates) choice.plans.push_back(place(model, machine, request));
+    const auto first = [&](auto&& wanted) {
+        const auto found = std::find_if(choice.plans.begin(), choice.plans.end(), wanted);
+        if (found != choice.plans.end()) choice.selected = static_cast<std::size_t>(found - choice.plans.begin());
+        return found != choice.plans.end();
+    };
+    if (!first([](const Plan& p) { return p.fits && p.bytesPerTokenVram > 0; })) first([](const Plan& p) { return p.fits; });
+    return choice;
 }
 
 void apply(const settings::Values& values, Request& request) {
@@ -434,6 +479,8 @@ Json toJson(const Machine& m) {
     return Json::object()
         .set("name", m.name)
         .set("gpuName", m.gpuName)
+        .set("accelerator", m.accelerator)
+        .set("vulkanIndex", m.vulkanIndex)
         .set("hasGpu", m.hasGpu)
         .set("unified", m.unified)
         .set("vramKnown", m.vramKnown)

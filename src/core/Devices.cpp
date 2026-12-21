@@ -134,8 +134,8 @@ Catalogue catalogue(std::span<const View> views, const Memory& memory, std::stri
         a.name             = told.name;
         a.kind             = told.kind;
         a.partition        = smallest(group, &Identity::partition);
-        if (a.kind == GpuKind::software) a.unavailable = "software rasteriser: the processor computes faster by itself";
-        else if (a.vulkanIndex() < 0) a.unavailable = vulkanUnavailable.empty() ? "no Vulkan driver shows this adapter" : std::string(vulkanUnavailable);
+        if (a.kind == GpuKind::software) a.unavailable = "rastériseur logiciel : le processeur calcule plus vite seul";
+        else if (a.vulkanIndex() < 0) a.unavailable = vulkanUnavailable.empty() ? "aucun pilote Vulkan ne montre cet adaptateur" : std::string(vulkanUnavailable);
         out.accelerators.push_back(std::move(a));
     }
 

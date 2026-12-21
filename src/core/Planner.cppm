@@ -23,6 +23,8 @@ export namespace lm::plan {
 struct Machine {
     std::string   name;
     std::string   gpuName;
+    std::string   accelerator;              // its identity in the catalogue (lm.hw), empty on the processor alone
+    int           vulkanIndex = -1;         // how this session reaches it
     bool          hasGpu  = false;
     bool          unified = false;          // one memory pool for the CPU and the GPU
     bool          vramKnown = true;         // false: nothing told how much of the device memory is free
@@ -82,7 +84,12 @@ struct Plan {
 /// Puts the chosen settings (lm.settings) into what the planner is asked. What was not chosen is left as it is.
 void apply(const settings::Values& values, Request& request);
 
-/// The machine LocalMind runs on. Benchmarks are optional (null JSON when a probe was not run).
+/// The ways LocalMind can compute on the machine it runs on: one for each accelerator that can compute, the one with the
+/// most memory first, then the processor alone. A card two APIs show is one of them. The figures of the GPU probe only
+/// apply to the accelerator they were measured on.
+std::vector<Machine> candidates(const hw::Inventory& inventory, const hw::Sample& now, const Json& memoryBench, const Json& gpuBench, const Json& diskBench,
+                                const Json& expertBench);
+/// The first of the candidates: the machine as it is described when no model says otherwise.
 Machine describe(const hw::Inventory& inventory, const hw::Sample& now, const Json& memoryBench, const Json& gpuBench, const Json& diskBench,
                  const Json& expertBench);
 
@@ -90,6 +97,15 @@ Machine describe(const hw::Inventory& inventory, const hw::Sample& now, const Js
 std::vector<Machine> presets();
 
 Plan place(const model::ModelInfo& model, const Machine& machine, const Request& request = {});
+
+/// Which candidate computes a model, and what each would do with it.
+struct Choice {
+    std::size_t       selected = 0;
+    std::vector<Plan> plans;   // one per candidate, in their order
+};
+/// Keeps the adapter with the most memory, as long as the model fits and it holds some of what every token reads; else
+/// the next one that does; else the first candidate the model fits on. `candidates` must not be empty.
+Choice choose(const model::ModelInfo& model, const std::vector<Machine>& candidates, const Request& request = {});
 
 Json toJson(const Machine& machine);
 Json toJson(const Plan& plan);
