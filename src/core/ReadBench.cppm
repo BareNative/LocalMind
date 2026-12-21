@@ -32,6 +32,7 @@ import lm.bench;
 import lm.experts;
 import lm.io;
 import lm.json;
+import lm.kernels;
 import lm.reads;
 import lm.routes;
 import lm.util;
@@ -297,16 +298,20 @@ namespace {
         }
         out.set("direct", store.direct()).set("passes", std::move(passes));
         if (!options.verify) return;
+        // One more pass, asked as the measured ones are, pauses and load included, with every expert it gives compared:
+        // comparing inside the measured passes would change what they measure.
         store.clear();
         bool       equal = true;
-        const auto all   = distinct(workload);
-        for (std::size_t first = 0; first < all.size(); first += store.capacity()) {
-            const std::vector<std::uint32_t> group(all.begin() + static_cast<std::ptrdiff_t>(first), all.begin() + static_cast<std::ptrdiff_t>(std::min(all.size(), first + store.capacity())));
-            const auto                       batch = store.request(group, {});
-            for (std::size_t i = 0; i < group.size(); ++i) {
-                const std::uint8_t* given  = batch.wait(i);
-                const auto          wanted = reference(workload, group[i]);
-                equal = equal && given != nullptr && std::memcmp(given, wanted.data(), wanted.size()) == 0;
+        const Load load(options.loadThreads);
+        for (const auto& burst : workload.bursts) {
+            if (workload.fresh) store.clear();
+            rest(burst.gapSeconds);
+            const auto batch = store.request(burst.experts, {});
+            std::vector<const std::uint8_t*> given;
+            for (std::size_t i = 0; i < burst.experts.size(); ++i) given.push_back(batch.wait(i));   // all in flight before any is compared
+            for (std::size_t i = 0; i < burst.experts.size(); ++i) {
+                const auto wanted = reference(workload, burst.experts[i]);
+                equal = equal && given[i] != nullptr && std::memcmp(given[i], wanted.data(), wanted.size()) == 0;
             }
         }
         out.set("bytesEqual", equal);
@@ -317,7 +322,7 @@ namespace {
     }
 
     /// The mapped files: the page cache is the only store, and an expert that is in it costs no read. The bytes are copied
-    /// out by as many threads as the arena has readers, which faults in the pages as the kernels would.
+    /// out by the threads of the kernels, which faults in the pages as computing from them would.
     void mappedRoute(const Workload& workload, const Options& options, Json& out) {
         std::uint64_t largest = 0;
         for (const auto& e : workload.extents) largest = std::max(largest, e.bytes);
@@ -327,24 +332,22 @@ namespace {
             const bool dropped = pass == 0 && dropAll(workload);   // before mapping: mapped pages stay
             std::vector<std::unique_ptr<io::MappedFile>> files;
             for (const auto& path : workload.paths) files.push_back(std::make_unique<io::MappedFile>(path));
-            std::vector<std::vector<std::uint8_t>> copies(readers, std::vector<std::uint8_t>(static_cast<std::size_t>(largest)));
+            std::size_t widest = 1;
+            for (const auto& burst : workload.bursts) widest = std::max(widest, burst.experts.size());
+            std::vector<std::vector<std::uint8_t>> copies(widest, std::vector<std::uint8_t>(static_cast<std::size_t>(largest)));
             std::vector<double>                    waits;
             std::uint64_t                          useful = 0;
             const Load                             load(options.loadThreads);
             const double                           cpu = util::processCpuSeconds(), start = util::seconds();
             for (const auto& burst : workload.bursts) {
                 rest(burst.gapSeconds);
-                const double             asked = util::seconds();
-                std::atomic<std::size_t> next{0};
-                std::vector<std::jthread> workers;
-                for (std::size_t t = 0; t < std::min<std::size_t>(readers, burst.experts.size()); ++t)
-                    workers.emplace_back([&, t] {
-                        for (std::size_t i = next++; i < burst.experts.size(); i = next++) {
-                            const auto& at = workload.extents[burst.experts[i]];
-                            copyOut(at, *files[at.shard], copies[t]);
-                        }
-                    });
-                workers.clear();   // joins them
+                const double asked = util::seconds();
+                kernels::parallelFor(burst.experts.size(), 1, [&](std::size_t begin, std::size_t end) {
+                    for (std::size_t i = begin; i < end; ++i) {
+                        const auto& at = workload.extents[burst.experts[i]];
+                        copyOut(at, *files[at.shard], copies[i]);
+                    }
+                });
                 waits.push_back(util::seconds() - asked);
                 for (const auto e : burst.experts) useful += workload.extents[e].bytes;
             }
