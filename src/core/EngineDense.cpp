@@ -326,7 +326,7 @@ namespace {
     }
 
     void Dense::placeOnDevice(const LoadOptions& options, const std::function<void(double, const std::string&)>& progress) {
-        device               = compute::open(options.gpu);
+        device               = compute::open(options.gpu, 0, options.flushHostMemory ? compute::HostMemory::flushed : compute::HostMemory::asFound);
         std::uint64_t budget = options.vramBudgetBytes;
         if (budget == 0) {
             // A driver that gives no budget leaves it unknown: what a bounded reservation obtains stands in.

@@ -260,10 +260,15 @@ public:
     virtual std::string   name() const           = 0;
 };
 
+/// How the mapped memory shared with the device is kept in step: by the memory itself where it is coherent, or by an explicit
+/// flush and invalidate of whole atoms, which memory that is not coherent needs. `flushed` does them even on coherent memory, so
+/// that the path is tested on adapters that only offer that.
+enum class HostMemory { asFound, flushed };
+
 /// Opens the adapter of that Vulkan index (see lm.hw); throws std::runtime_error with the reason when it cannot.
 /// `bindingRange`, when not zero, lowers the bytes one binding of the weights or of the working memory may take below what the
 /// adapter reports, for the tests of adapters that bind little.
-std::unique_ptr<Device> open(int vulkanIndex, std::uint64_t bindingRange = 0);
+std::unique_ptr<Device> open(int vulkanIndex, std::uint64_t bindingRange = 0, HostMemory hostMemory = HostMemory::asFound);
 /// True when LocalMind was built with the GPU engine.
 bool available();
 

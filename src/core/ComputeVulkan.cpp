@@ -16,6 +16,7 @@ module;
 #include <cstring>
 #include <initializer_list>
 #include <memory>
+#include <optional>
 #include <span>
 #include <stdexcept>
 #include <string>
@@ -36,7 +37,7 @@ namespace lm::compute {
 bool available() {
     return false;
 }
-std::unique_ptr<Device> open(int, std::uint64_t) {
+std::unique_ptr<Device> open(int, std::uint64_t, HostMemory) {
     throw std::runtime_error("LocalMind was built without the GPU engine (Vulkan SDK or glslc missing)");
 }
 
@@ -141,12 +142,13 @@ namespace {
 
     class VulkanDevice final : public Device {
     public:
-        VulkanDevice(int vulkanIndex, std::uint64_t bindingRange) {
+        VulkanDevice(int vulkanIndex, std::uint64_t bindingRange, HostMemory hostMemory) : flushAlways(hostMemory == HostMemory::flushed) {
             physical = static_cast<VkPhysicalDevice>(hw::vulkanPhysicalDevice(vulkanIndex));
             if (physical == VK_NULL_HANDLE) throw std::runtime_error("no such Vulkan adapter");
             VkPhysicalDeviceProperties properties{};
             vkGetPhysicalDeviceProperties(physical, &properties);
             deviceName = properties.deviceName;
+            atom       = std::max<VkDeviceSize>(properties.limits.nonCoherentAtomSize, 1);
             maxRange   = properties.limits.maxStorageBufferRange;
             if (bindingRange != 0) maxRange = std::min<VkDeviceSize>(maxRange, bindingRange);
             offsetAlignment = std::max<VkDeviceSize>(properties.limits.minStorageBufferOffsetAlignment, 1);
@@ -362,12 +364,12 @@ namespace {
             // Inputs and outputs live in host memory the device maps: no copy command around a product. The output
             // side must be cached memory, or reading the results back from the CPU would crawl.
             const VkMemoryPropertyFlags visible = VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT;
-            inputs  = makeBuffer(ioFloats * sizeof(float), VK_BUFFER_USAGE_STORAGE_BUFFER_BIT, visible | VK_MEMORY_PROPERTY_HOST_CACHED_BIT, visible);
-            outputs = makeBuffer(ioFloats * sizeof(float), VK_BUFFER_USAGE_STORAGE_BUFFER_BIT, visible | VK_MEMORY_PROPERTY_HOST_CACHED_BIT, visible);
+            inputs  = makeBuffer(ioFloats * sizeof(float), VK_BUFFER_USAGE_STORAGE_BUFFER_BIT, visible | VK_MEMORY_PROPERTY_HOST_CACHED_BIT, VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT);
+            outputs = makeBuffer(ioFloats * sizeof(float), VK_BUFFER_USAGE_STORAGE_BUFFER_BIT, visible | VK_MEMORY_PROPERTY_HOST_CACHED_BIT, VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT);
             // The experts have buffers of their own: products run between their submission and the collection of their outputs.
-            expertInputs  = makeBuffer(expertIoFloats * sizeof(float), VK_BUFFER_USAGE_TRANSFER_SRC_BIT, visible, visible);
-            expertOutputs = makeBuffer(maxBatch * expertIoFloats * sizeof(float), VK_BUFFER_USAGE_TRANSFER_DST_BIT, visible | VK_MEMORY_PROPERTY_HOST_CACHED_BIT, visible);
-            staging = makeBuffer(stagingBytes, VK_BUFFER_USAGE_TRANSFER_SRC_BIT, visible, visible);
+            expertInputs  = makeBuffer(expertIoFloats * sizeof(float), VK_BUFFER_USAGE_TRANSFER_SRC_BIT, visible, VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT);
+            expertOutputs = makeBuffer(maxBatch * expertIoFloats * sizeof(float), VK_BUFFER_USAGE_TRANSFER_DST_BIT, visible | VK_MEMORY_PROPERTY_HOST_CACHED_BIT, VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT);
+            staging = makeBuffer(stagingBytes, VK_BUFFER_USAGE_TRANSFER_SRC_BIT, visible, VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT);
             activations = makeBuffer(VkDeviceSize{maxActivations} * activationEntries * sizeof(float), VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT,
                                      VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT);
             void* mapped = nullptr;
@@ -501,7 +503,9 @@ namespace {
                     at += m.rows;
                 }
             }
+            written(inputs, 0, inputUsed * sizeof(float));
             submitAndWait();
+            toRead(outputs, 0, outputUsed * sizeof(float));
             for (std::size_t i = 0; i < operations.size(); ++i)
                 std::memcpy(operations[i].y, outputData + outputOffsets[i], matrices[operations[i].matrix.value].wholeRows * sizeof(float));
         }
@@ -519,6 +523,8 @@ namespace {
                 const std::size_t part = std::min(fit, count - at);
                 std::memcpy(encoderSent + encoderWeightBytes, x + at * columns, part * columns * sizeof(float));
                 if (at == 0) std::memcpy(encoderSent, weights, weightBytes);
+                if (at == 0) written(encoderUpload, 0, weightBytes);
+                written(encoderUpload, encoderWeightBytes, part * columns * sizeof(float));
                 begin();
                 if (at == 0) copyRegion(encoderUpload.buffer, 0, encoder.buffer, 0, weightBytes);
                 copyRegion(encoderUpload.buffer, encoderWeightBytes, encoder.buffer, encoderWeightBytes, part * columns * sizeof(float));
@@ -528,6 +534,7 @@ namespace {
                 barrier();
                 copyRegion(encoder.buffer, encoderWeightBytes + encoderIoBytes, encoderDownload.buffer, 0, part * rows * sizeof(float));
                 submitAndWait();
+                toRead(encoderDownload, 0, part * rows * sizeof(float));
                 std::memcpy(y + at * rows, encoderReceived, part * rows * sizeof(float));
             }
         }
@@ -545,6 +552,7 @@ namespace {
                 const float* const from[3] = {q, k, v};
                 for (std::size_t m = 0; m < 3; ++m)
                     for (std::size_t n = 0; n < count; ++n) std::memcpy(sent + (m * count + n) * headDim, from[m] + n * width + at, headDim * sizeof(float));
+                written(encoderUpload, encoderWeightBytes, 3 * head);
                 for (std::size_t first = 0; first < count; first += queries) {
                     const std::size_t part = std::min(queries, count - first);
                     begin();
@@ -557,6 +565,7 @@ namespace {
                     if (first + part == count) copyRegion(encoder.buffer, encoderWeightBytes + encoderIoBytes, encoderDownload.buffer, 0, head);
                     submitAndWait();
                 }
+                toRead(encoderDownload, 0, head);
                 for (std::size_t n = 0; n < count; ++n) std::memcpy(out + n * width + at, received + n * headDim, headDim * sizeof(float));
             }
         }
@@ -631,14 +640,9 @@ namespace {
                 vkResetCommandBuffer(command, 0);
                 throw;
             }
-            if (received != 0) {
-                VkMemoryBarrier b{};
-                b.sType         = VK_STRUCTURE_TYPE_MEMORY_BARRIER;
-                b.srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
-                b.dstAccessMask = VK_ACCESS_HOST_READ_BIT;
-                vkCmdPipelineBarrier(command, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_HOST_BIT, 0, 1, &b, 0, nullptr, 0, nullptr);
-            }
+            written(hostUpload, 0, sent * sizeof(float));
             submitAndWait();
+            toRead(hostDownload, 0, received * sizeof(float));
             if (marked.size() > 1) {
                 std::vector<std::uint64_t> ticks(marked.size());
                 check(vkGetQueryPoolResults(device, queryPool, 0, static_cast<std::uint32_t>(ticks.size()), ticks.size() * sizeof(std::uint64_t), ticks.data(), sizeof(std::uint64_t),
@@ -761,6 +765,7 @@ namespace {
                     VkBufferCopy region{i * slotBytes, VkDeviceSize{u.slot % slotsPerArena} * slotBytes, slotBytes};
                     vkCmdCopyBuffer(command, staging.buffer, expertArenas.at(u.slot / slotsPerArena).buffer.buffer, 1, &region);
                 }
+                written(staging, 0, count * slotBytes);
                 submitAndWait();
             }
         }
@@ -772,6 +777,7 @@ namespace {
             pendingExperts = static_cast<std::uint32_t>(slots.size());
             if (pendingExperts == 0) return;
             std::memcpy(expertInputData, latentInput, latent * sizeof(float));
+            written(expertInputs, 0, latent * sizeof(float));
             const std::uint32_t rawBase = latent, quantBase = rawBase + maxBatch * hidden, outBase = quantBase + maxBatch * hidden;
             VkCommandBufferBeginInfo info{};
             info.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO;
@@ -794,6 +800,7 @@ namespace {
             barrier();
             VkBufferCopy out{VkDeviceSize{outBase} * sizeof(float), 0, VkDeviceSize{pendingExperts} * latent * sizeof(float)};
             vkCmdCopyBuffer(expertCommand, scratch.buffer, expertOutputs.buffer, 1, &out);
+            toHost(expertCommand);
             check(vkEndCommandBuffer(expertCommand), "vkEndCommandBuffer");
             VkSubmitInfo submit{};
             submit.sType              = VK_STRUCTURE_TYPE_SUBMIT_INFO;
@@ -872,6 +879,7 @@ namespace {
         void collectExperts(float* out) override {
             if (pendingExperts == 0) return;
             check(vkWaitForFences(device, 1, &expertFence, VK_TRUE, UINT64_MAX), "vkWaitForFences");
+            toRead(expertOutputs, 0, std::size_t{pendingExperts} * latent * sizeof(float));
             std::memcpy(out, expertOutputData, std::size_t{pendingExperts} * latent * sizeof(float));
             pendingExperts = 0;
         }
@@ -883,6 +891,8 @@ namespace {
         struct Buffer {
             VkBuffer       buffer = VK_NULL_HANDLE;
             VkDeviceMemory memory = VK_NULL_HANDLE;
+            VkDeviceSize   allocated = 0;
+            bool           coherent  = true;   // the host and the device see each other without a flush
         };
         struct Arena {
             Buffer          buffer;
@@ -972,8 +982,8 @@ namespace {
             if (encoderWeightBytes % offsetAlignment != 0 || sent % offsetAlignment != 0) throw std::runtime_error("the adapter binds offsets the encoder cannot give");
             encoder         = makeBuffer(sent + encoderIoBytes, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_SRC_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT,
                                          VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT);
-            encoderUpload   = makeBuffer(sent, VK_BUFFER_USAGE_TRANSFER_SRC_BIT, visible, visible);
-            encoderDownload = makeBuffer(encoderIoBytes, VK_BUFFER_USAGE_TRANSFER_DST_BIT, visible | VK_MEMORY_PROPERTY_HOST_CACHED_BIT, visible);
+            encoderUpload   = makeBuffer(sent, VK_BUFFER_USAGE_TRANSFER_SRC_BIT, visible, VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT);
+            encoderDownload = makeBuffer(encoderIoBytes, VK_BUFFER_USAGE_TRANSFER_DST_BIT, visible | VK_MEMORY_PROPERTY_HOST_CACHED_BIT, VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT);
             void* mapped    = nullptr;
             check(vkMapMemory(device, encoderUpload.memory, 0, VK_WHOLE_SIZE, 0, &mapped), "vkMapMemory");
             encoderSent = static_cast<std::uint8_t*>(mapped);
@@ -1373,6 +1383,7 @@ namespace {
             for (std::uint32_t i = 0; i < activationEntries; ++i) values[i] = std::bit_cast<float>(i << 16);
             kernels::clampedRelu2(values.data(), values.size(), scale);
             std::memcpy(stagingData, values.data(), values.size() * sizeof(float));
+            written(staging, 0, values.size() * sizeof(float));
             begin();
             const VkBufferCopy region{0, VkDeviceSize{index} * activationEntries * sizeof(float), values.size() * sizeof(float)};
             vkCmdCopyBuffer(command, staging.buffer, activations.buffer, 1, &region);
@@ -1388,7 +1399,7 @@ namespace {
             data = nullptr;
             size = 0;
             const std::size_t floats = std::bit_ceil(std::max<std::size_t>(wanted, 1U << 16));
-            buffer                   = makeBuffer(floats * sizeof(float), usage, properties, VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT);
+            buffer                   = makeBuffer(floats * sizeof(float), usage, properties, VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT);
             void* mapped             = nullptr;
             check(vkMapMemory(device, buffer.memory, 0, VK_WHOLE_SIZE, 0, &mapped), "vkMapMemory");
             data = static_cast<float*>(mapped);
@@ -1481,6 +1492,7 @@ namespace {
                 for (std::size_t done = 0; done < part.bytes;) {
                     const std::size_t chunk = std::min<std::size_t>(stagingBytes, part.bytes - done);
                     std::memcpy(stagingData, part.data + done, chunk);
+                    written(staging, 0, chunk);
                     begin();
                     VkBufferCopy region{0, at, chunk};
                     vkCmdCopyBuffer(command, staging.buffer, arena.buffer.buffer, 1, &region);
@@ -1522,8 +1534,40 @@ namespace {
                 throw std::runtime_error("device memory exhausted");
             }
             check(vkBindBufferMemory(device, out.buffer, out.memory, 0), "vkBindBufferMemory");
+            out.allocated = requirements.size;
+            out.coherent  = !flushAlways && (memory.memoryTypes[type].propertyFlags & VK_MEMORY_PROPERTY_HOST_COHERENT_BIT) != 0;
             return out;
         }
+        /// What the shaders and copies wrote is made visible to reads of the host, which the fence alone does not do.
+        static void toHost(VkCommandBuffer into) {
+            VkMemoryBarrier b{};
+            b.sType         = VK_STRUCTURE_TYPE_MEMORY_BARRIER;
+            b.srcAccessMask = VK_ACCESS_SHADER_WRITE_BIT | VK_ACCESS_TRANSFER_WRITE_BIT;
+            b.dstAccessMask = VK_ACCESS_HOST_READ_BIT;
+            vkCmdPipelineBarrier(into, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_HOST_BIT, 0, 1, &b, 0, nullptr, 0, nullptr);
+        }
+
+        /// The mapped range of whole atoms around `bytes` bytes at `offset`; nothing to do on coherent memory.
+        std::optional<VkMappedMemoryRange> mappedRange(const Buffer& b, VkDeviceSize offset, VkDeviceSize bytes) const {
+            if (b.coherent || bytes == 0) return std::nullopt;
+            const auto atoms = layout::atomRange(offset, bytes, atom, b.allocated);
+            if (!atoms) throw std::runtime_error("a transfer beyond its host buffer");
+            VkMappedMemoryRange range{};
+            range.sType  = VK_STRUCTURE_TYPE_MAPPED_MEMORY_RANGE;
+            range.memory = b.memory;
+            range.offset = atoms->offset;
+            range.size   = atoms->length;
+            return range;
+        }
+        /// After the host wrote and before the submission that reads.
+        void written(const Buffer& b, VkDeviceSize offset, VkDeviceSize bytes) {
+            if (const auto range = mappedRange(b, offset, bytes)) check(vkFlushMappedMemoryRanges(device, 1, &*range), "vkFlushMappedMemoryRanges");
+        }
+        /// After the fence of the submission that wrote and before the host reads.
+        void toRead(const Buffer& b, VkDeviceSize offset, VkDeviceSize bytes) {
+            if (const auto range = mappedRange(b, offset, bytes)) check(vkInvalidateMappedMemoryRanges(device, 1, &*range), "vkInvalidateMappedMemoryRanges");
+        }
+
         void destroy(Buffer& b) {
             if (b.buffer != VK_NULL_HANDLE) vkDestroyBuffer(device, b.buffer, nullptr);
             if (b.memory != VK_NULL_HANDLE) vkFreeMemory(device, b.memory, nullptr);
@@ -1536,6 +1580,7 @@ namespace {
             check(vkBeginCommandBuffer(command, &info), "vkBeginCommandBuffer");
         }
         void submitAndWait() {
+            toHost(command);
             check(vkEndCommandBuffer(command), "vkEndCommandBuffer");
             VkSubmitInfo submit{};
             submit.sType              = VK_STRUCTURE_TYPE_SUBMIT_INFO;
@@ -1547,6 +1592,8 @@ namespace {
         }
 
         VkPhysicalDevice                 physical = VK_NULL_HANDLE;
+        VkDeviceSize                     atom        = 1;       // of non-coherent mapped memory
+        bool                             flushAlways = false;   // HostMemory::flushed
         VkPhysicalDeviceMemoryProperties memory{};
         VkDevice                         device = VK_NULL_HANDLE;
         VkQueue                          queue  = VK_NULL_HANDLE;
@@ -1612,8 +1659,8 @@ namespace {
 bool available() {
     return true;
 }
-std::unique_ptr<Device> open(int vulkanIndex, std::uint64_t bindingRange) {
-    return std::make_unique<VulkanDevice>(vulkanIndex, bindingRange);
+std::unique_ptr<Device> open(int vulkanIndex, std::uint64_t bindingRange, HostMemory hostMemory) {
+    return std::make_unique<VulkanDevice>(vulkanIndex, bindingRange, hostMemory);
 }
 
 #endif

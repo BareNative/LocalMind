@@ -296,6 +296,13 @@ const Scenario tinyOnGpu{"The GPU engine against the CPU on a synthetic checkpoi
 
                     const double differenceAll  = difference(reference, feed(*all, ids, false).first);
                     const double differenceSome = difference(reference, feed(*some, ids, false).first);
+
+                    // The same adapter with its mapped memory flushed and invalidated by hand, as memory that is not coherent asks.
+                    lm::engine::LoadOptions byHand;
+                    byHand.gpu             = gpu.vulkanIndex;
+                    byHand.flushHostMemory = true;
+                    const auto flushed     = lm::engine::load(info, byHand);
+                    expect(difference(reference, feed(*flushed, ids, false).first) == differenceAll, "flushing and invalidating changes no logit");
                     std::printf("GPU engine on %s: logits differ from the CPU's by %.2e (every expert cached), %.2e (%.0f of %.0f)\n", gpu.name.c_str(), differenceAll, differenceSome, cached, slots);
                     expect(differenceAll < 1e-3 && differenceSome < 1e-3, "the logits are those of the CPU engine");
 

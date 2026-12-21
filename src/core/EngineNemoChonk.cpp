@@ -1036,7 +1036,7 @@ namespace {
         if (options.gpu >= 0) {
             // The trunk and the head go to the device memory, in the order the layers run; what does not fit the
             // budget stays on the CPU. The routed experts are computed by the CPU in this version.
-            device               = compute::open(options.gpu);
+            device               = compute::open(options.gpu, 0, options.flushHostMemory ? compute::HostMemory::flushed : compute::HostMemory::asFound);
             std::uint64_t budget = options.vramBudgetBytes;
             if (budget == 0) {
                 // A driver that gives no budget leaves it unknown: what a bounded reservation obtains stands in.
