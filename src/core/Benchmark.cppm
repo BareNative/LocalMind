@@ -419,6 +419,7 @@ namespace {
         std::vector<Run>    runs;
         std::uint64_t       peak = 0, spans = 0;
         Json                criticalPath;   // of the last traced run
+        std::uint64_t       imposed = 0, unrecorded = 0, sameExperts = 0;   // lookups of the measured runs, with fixed routes
         bool                stable = true;
     };
 
@@ -464,7 +465,7 @@ Json compare(const settings::Values& first, const settings::Values& second, cons
 
     // One run of an arm on the engine at hand. With fixed routes, the first run of all records them.
     bool       haveRoutes = false;
-    const auto run        = [&](std::size_t a, Run& out) {
+    const auto run        = [&](std::size_t a, Run& out, bool counted) {
         Arm& arm = arms[a];
         configure(arm);
         const bool recording = protocol.fixedRoutes && !haveRoutes, traced = protocol.traceSecond && a == 1;
@@ -475,8 +476,14 @@ Json compare(const settings::Values& first, const settings::Values& second, cons
                 current.engine->setRouteRecorder(after ? nullptr : &recorder);
                 if (after) followed[p] = std::make_unique<routes::FixedRoutes>(recorder.text());
             }
-            else
+            else {
                 current.engine->setFixedRoutes(after ? nullptr : followed[p].get());
+                if (!after) followed[p]->resetAgreement();
+                else if (counted) {
+                    const auto& agreement = followed[p]->agreement();
+                    arm.imposed += agreement.lookups, arm.unrecorded += agreement.unknown, arm.sameExperts += agreement.sameExperts;
+                }
+            }
         });
         if (traced) {
             current.engine->setTimeline(nullptr);
@@ -514,7 +521,7 @@ Json compare(const settings::Values& first, const settings::Values& second, cons
             stage = std::string("warm-up of ") + (a == 0 ? "A" : "B");
             tell();
             Run ignored;
-            run(a, ignored);
+            run(a, ignored, false);
         }
     }
     for (unsigned pair = 0; pair < protocol.pairs && !cancelled(); ++pair) {
@@ -527,10 +534,10 @@ Json compare(const settings::Values& first, const settings::Values& second, cons
             if (!shared && loaded != a) {   // a new load: one run to warm it, not measured
                 loadArm(a);
                 Run ignored;
-                if (!run(a, ignored)) break;
+                if (!run(a, ignored, false)) break;
             }
             Watch watch;
-            if (!run(a, results[a])) break;
+            if (!run(a, results[a], true)) break;
             arms[a].peak = std::max(arms[a].peak, watch.stop());
         }
         if (stopped) break;
@@ -588,9 +595,14 @@ Json compare(const settings::Values& first, const settings::Values& second, cons
             out.set("speculation", Json::object()
                                        .set("acceptedDraftRate", static_cast<double>(accepted) / static_cast<double>(drafted))
                                        .set("draftSecondsPerToken", answered > 0 ? draftSeconds / static_cast<double>(answered) : 0));
+        if (protocol.fixedRoutes)
+            out.set("routes", Json::object().set("imposed", arm.imposed).set("sameAsItsRouter", arm.sameExperts).set("unrecorded", arm.unrecorded));
         if (protocol.traceSecond) out.set("spansRecorded", arm.spans).set("criticalPath", arm.criticalPath);
         described.push(std::move(out));
     }
+
+    // Where the recording has no route an arm followed its own router: the two did not necessarily do the same work.
+    const bool incomplete = protocol.fixedRoutes && arms[0].unrecorded + arms[1].unrecorded > 0;
 
     Json names = Json::array();
     for (const auto& prompt : level.prompts) names.push(prompt.name);
@@ -613,7 +625,8 @@ Json compare(const settings::Values& first, const settings::Values& second, cons
         .set("cancelled", stopped)
         .set("arms", std::move(described))
         .set("comparison", std::move(comparison))
-        .set("verdict", paired::verdict(primary, guards))
+        .set("incompleteRoutes", incomplete)
+        .set("verdict", incomplete ? std::string("inconclusive") : paired::verdict(primary, guards))
         .set("divergences", measured > 0 ? divergences(level, arms[0].runs.front().outputs, arms[1].runs.front().outputs) : Json::array());
 }
 

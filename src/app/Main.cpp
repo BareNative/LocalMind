@@ -10,6 +10,7 @@
 #include "Bindings.hpp"
 
 #include <atomic>
+#include <charconv>
 #include <algorithm>
 #include <chrono>
 #include <condition_variable>
@@ -187,7 +188,14 @@ int main(int argc, char** argv) {
             }
         }
         else if (a == "--trace-overhead") measuring.traceOverhead = true;
-        else if (a == "--pairs") measuring.pairs = static_cast<unsigned>(std::stoul(next()));
+        else if (a == "--pairs") {
+            const auto text           = next();
+            const auto [end, problem] = std::from_chars(text.data(), text.data() + text.size(), measuring.pairs);
+            if (problem != std::errc{} || end != text.data() + text.size() || measuring.pairs < 1 || measuring.pairs > 1000) {
+                std::fputs("localmind: --pairs: a number of pairs from 1 to 1000\n", stderr);
+                return 2;
+            }
+        }
         else if (a == "--with-image") measuring.withImage = true;
         else if (a == "--fixed-routes") measuring.fixedRoutes = true;
         else if (a == "--no-reference") measuring.reference = false;
