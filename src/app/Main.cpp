@@ -91,6 +91,7 @@ void usage() {
               "      [--cpu | --gpu <vulkan index>] [the settings below]\n"
               "\n"
               "  --replay-routes <file>         play a recording of routes against the cache policy (no model needed)\n"
+              "  --host-import [MiB]            what each GPU does of imported host memory, against the staged upload\n"
               "  --schedule-routes <file>       what coalescing, ordering and prefetch would have done on a recording\n"
               "\n"
               "  --read-capability <file|directory|owner/name>  what the files and their volume offer to expert reads\n"
@@ -195,6 +196,12 @@ int main(int argc, char** argv) {
         }
         else if (a == "--no-keep-awake") reading.keepAwake = false;
         else if (a == "--no-verify") reading.verify = false;
+        else if (a == "--host-import") {
+            const auto mib    = i + 1 < arguments.size() && !arguments[i + 1].starts_with('-') ? std::stoull(std::string{next()}) : 256ULL;
+            const auto result = lm::api::hostImport(mib);
+            std::puts(result.c_str());
+            return result.find("\"error\":") == std::string::npos ? 0 : 1;
+        }
         else if (a == "--schedule-routes") {   // needs no model: nothing is started
             const auto result = lm::api::scheduleRoutes(next());
             std::puts(result.c_str());

@@ -76,3 +76,10 @@ voisins, la lecture par position et l'anticipation de la couche suivante, par l'
 experts choisis (`follow`). Une prédiction n'utilise que ce que la course avait vu ; une lecture anticipée est `late` quand
 moins de 0,7 ms séparent sa demande de son usage. Aucun modèle n'est chargé. `--read-benchmark --by-position` demande les
 experts d'une rafale dans l'ordre des fichiers. Les résultats sont dans l'[ADR 0050](../adr/0050-lectures-a-la-demande.md).
+
+## Donner la mémoire de l'hôte à la carte
+
+`--host-import [Mio]` dit, pour chaque adaptateur Vulkan, s'il a `VK_EXT_external_memory_host` et quel alignement il exige,
+vérifie qu'une région importée est copiée telle qu'elle est, compare le temps de copie à celui par tampon intermédiaire, et
+donne le coût d'une soumission de 4 Kio avec et sans la région. Aucun modèle n'est chargé. Les résultats sont dans
+l'[ADR 0051](../adr/0051-ne-pas-importer-l-arene-dans-vulkan.md).

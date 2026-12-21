@@ -189,6 +189,7 @@ if(LOCALMIND_BUILD_TESTS)
         tests/ReadCapsTests.cpp
         tests/ReadRouteTests.cpp
         tests/ReadScheduleTests.cpp
+        tests/HostImportTests.cpp
         tests/PairedTests.cpp
         tests/ToolTests.cpp
         tests/EngineTests.cpp

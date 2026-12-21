@@ -1332,6 +1332,17 @@ std::string scheduleRoutes(const std::string& file) {
     }
 }
 
+std::string hostImport(unsigned long long arenaMib) {
+    Json adapters = Json::array();
+    for (const auto& gpu : hw::enumerateVulkan()) {
+        Json one = hw::toJson(hw::probeHostImport(gpu.vulkanIndex, arenaMib << 20));
+        one.set("name", gpu.name);
+        adapters.push(std::move(one));
+    }
+    if (adapters.size() == 0) return Json::object().set("error", hw::vulkanUnavailable()).dump();
+    return Json::object().set("adapters", std::move(adapters)).dump();
+}
+
 std::string run(const RunOptions& options, const std::function<void(const std::string&, bool)>& out, const std::function<void(double, const std::string&)>& progress) {
     if (!services) return R"({"error":"services not started"})";
     try {
