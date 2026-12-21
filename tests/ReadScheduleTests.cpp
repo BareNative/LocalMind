@@ -63,6 +63,12 @@ const Scenario scheduleAnalysis{"The analysis of a recording counts what coalesc
         const auto after = lm::readsched::analyse(skipped, {{2}, 0.0007})["prefetch"].items().at(1);
         expect(after["used"].asInt() == 2, "a layer that asked the arena nothing uses nothing");
         expect(after["unused"].asInt() == after["issued"].asInt() - 2 && after["unusedBytes"].asInt() == 100 * after["unused"].asInt(), "each prediction is counted once");
+        // Layer 0 asks the arena nothing: the prefetch of layer 1 is still made before what layer 1 chose is known.
+        std::string unseen = header;
+        unseen += "\n" R"({"e":"lookup","p":0,"l":0,"x":[1,0],"h":[],"t":0.000})";
+        unseen += "\n" R"({"e":"lookup","p":0,"l":1,"x":[2,3],"h":[],"t":0.001})";
+        unseen += "\n" R"({"e":"arena","k":[6,7],"r":[[0,6,-1],[1,7,-1]],"t":0.002})" "\n";
+        for (const auto& trial : lm::readsched::analyse(unseen, {{2}, 0.0007})["prefetch"].items()) expect(trial["issued"].asInt() == 0, "nothing had been seen of layer 1");
         bool refused = false;
         try {
             lm::readsched::analyse("{}\n");

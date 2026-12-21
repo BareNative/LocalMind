@@ -144,6 +144,8 @@ Json analyse(std::string_view recording, const Options& options) {
             if (kind == "lookup") {
                 const auto l = event["l"].asInt(-1), p = event["p"].asInt(-1);
                 if (l < 0 || static_cast<std::size_t>(l) >= layers) throw std::runtime_error("a recorded layer is out of range");
+                // Before anything is learnt from this layer: what was fetched ahead of it could not know its experts.
+                if (due.open && due.layer != static_cast<std::size_t>(l)) leave(due.at, {});
                 std::vector<std::uint32_t> order;
                 for (const auto& x : event["x"].items()) {
                     const auto e = x.asInt(-1);
@@ -156,7 +158,6 @@ Json analyse(std::string_view recording, const Options& options) {
                     if (const auto before = routed[static_cast<std::size_t>(l - 1)].find(p); before != routed[static_cast<std::size_t>(l - 1)].end())
                         for (const auto a : before->second)
                             for (const auto b : order) ++follows[(static_cast<std::size_t>(l - 1) * experts + a) * experts + b];
-                if (due.open && due.layer != static_cast<std::size_t>(l)) leave(due.at, {});
                 due.layer = static_cast<std::size_t>(l), due.open = true, due.at = event["t"].asNumber();
                 due.route.insert(due.route.end(), order.begin(), order.end());
                 routed[static_cast<std::size_t>(l)][p] = std::move(order);

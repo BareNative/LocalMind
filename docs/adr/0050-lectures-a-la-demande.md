@@ -31,15 +31,14 @@ Une course de Mistral 5 Nano (160 jetons, arène de 8 Gio, cache de la carte de 
 
 | Prédiction | Profondeur | Lectures anticipées à bon escient | dont à temps (part de toutes les lectures) | Octets utiles | Octets inutiles |
 |---|---:|---:|---:|---:|---:|
-| Usage | 1 | 162 | 7 (0,7 %) | 0,54 Go | 10,1 Go |
-| Usage | 8 | 319 | 14 (1,5 %) | 1,07 Go | 20,9 Go |
-| Ce qui a suivi | 1 | 293 | 10 (1,0 %) | 0,98 Go | 5,2 Go |
-| Ce qui a suivi | 8 | 316 | 11 (1,1 %) | 1,06 Go | 7,8 Go |
+| Usage | 1 | 14 | 6 (0,6 %) | 0,05 Go | 10,3 Go |
+| Usage | 8 | 28 | 13 (1,3 %) | 0,09 Go | 20,9 Go |
+| Ce qui a suivi | 1 | 18 | 9 (0,9 %) | 0,06 Go | 5,6 Go |
+| Ce qui a suivi | 8 | 23 | 10 (1,0 %) | 0,08 Go | 7,8 Go |
 
-La prédiction voit jusqu'à un tiers des lectures, mais presque toujours trop tard : quand une couche est entièrement servie
-par la carte, l'hôte arrive à la suivante en quelques microsecondes, au plus 0,2 ms, moins qu'une lecture (0,7 ms). La course
-lit 3,2 Go : anticiper lirait de 2,6 à 7 fois plus au total pour éviter au plus une lecture sur soixante-dix. Une lecture
-tardive raccourcirait encore l'attente de son avance, inférieure à 0,7 ms ; le compte ne chiffre pas ce gain. Il n'a pas
+La prédiction voit moins de 3 % des lectures, et la moitié trop tard : quand une couche est entièrement servie par la carte,
+l'hôte arrive à la suivante en quelques microsecondes, au plus 0,2 ms, moins qu'une lecture (0,7 ms). La course lit 3,2 Go :
+anticiper lirait de 2,7 à 7,5 fois plus au total pour éviter au plus une lecture sur soixante-dix. Le compte n'a pas
 d'« annulé » : l'horizon est d'une couche, une lecture non utilisée est inutile.
 
 ## Alternatives écartées
