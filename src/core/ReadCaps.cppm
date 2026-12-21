@@ -9,6 +9,7 @@
 
 module;
 #include <algorithm>
+#include <atomic>
 #include <cstddef>
 #include <cstdint>
 #include <filesystem>
@@ -66,7 +67,8 @@ struct Latency {
     bool          direct = false;
 };
 /// Reads at random aligned places of a file, `samples` times by each of `depth` readers, for each size and depth that the
-/// file is long enough for. Each combination starts from a drive that has just served the previous one.
+/// file is long enough for. Each combination starts from a drive that has just served the previous one. A combination
+/// one of whose reads failed is left out: its figures would be those of another depth.
 std::vector<Latency> latencies(const std::string& path, const std::vector<std::uint64_t>& sizes, const std::vector<unsigned>& depths, unsigned samples);
 
 Json toJson(const File& file);
@@ -176,7 +178,8 @@ File probe(const std::string& path) {
     const auto           block = io::allocateAligned(io::directAlignment);
     if (!file.valid() || !block) out.refusal = "cannot open the file";
     else if (!file.direct) out.refusal = "the file system takes no direct read";
-    else if (size > 0 && file.read(block.get(), io::directAlignment, 0) <= 0) out.refusal = "a direct read was refused";
+    else if (size == 0) out.refusal = "the file is empty: nothing to read";
+    else if (file.read(block.get(), io::directAlignment, 0) <= 0) out.refusal = "a direct read was refused";
     else out.direct = true;
     return out;
 }
@@ -194,29 +197,36 @@ std::vector<Latency> latencies(const std::string& path, const std::vector<std::u
             if (depth == 0) continue;
             std::vector<std::vector<double>> taken(depth);
             std::vector<std::uint64_t>       read(depth, 0);
-            std::vector<std::thread>         readers;
+            std::atomic<bool>                incomplete{false};
+            std::vector<std::jthread>        readers;
             const double                     start = util::seconds();
             for (unsigned r = 0; r < depth; ++r)
                 readers.emplace_back([&, r] {
                     const io::DirectFile file(path, direct);
                     const auto           memory = io::allocateAligned(static_cast<std::size_t>(size));
-                    if (!file.valid() || !memory) return;
+                    if (!file.valid() || !memory) {
+                        incomplete = true;
+                        return;
+                    }
                     std::mt19937_64 random(977 + r);
                     for (unsigned s = 0; s < samples; ++s) {
                         const std::uint64_t at    = random() % ((bytes - size) / io::directAlignment + 1) * io::directAlignment;
                         const double        asked = util::seconds();
                         const auto          n     = file.read(memory.get(), static_cast<std::size_t>(size), at);
-                        if (n <= 0) return;
+                        if (n < static_cast<std::int64_t>(size)) {
+                            incomplete = true;
+                            return;
+                        }
                         taken[r].push_back(util::seconds() - asked);
                         read[r] += static_cast<std::uint64_t>(n);
                     }
                 });
-            for (auto& t : readers) t.join();
+            readers.clear();   // joins them
             const double        seconds = util::seconds() - start;
             std::vector<double> all;
             std::uint64_t       total = 0;
             for (unsigned r = 0; r < depth; ++r) all.insert(all.end(), taken[r].begin(), taken[r].end()), total += read[r];
-            if (all.empty()) continue;
+            if (incomplete || all.empty()) continue;
             out.push_back({size, depth, 1000 * bench::percentile(all, 0.5), 1000 * bench::percentile(all, 0.95), seconds > 0 ? static_cast<double>(total) / seconds / 1.0e9 : 0, direct});
         }
     }

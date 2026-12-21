@@ -51,6 +51,9 @@ const Scenario fileCapability{"A weight file is described with what reading it c
         const auto times = readcaps::latencies(path.string(), {4096, 1 << 20}, {1, 2}, 4);
         expect(times.size() == 2 && times[0].size == 4096 && times[0].depth == 1 && times[1].depth == 2, "each depth of the size that fits");
         expect(times[0].p95Ms >= times[0].p50Ms && times[0].GBps > 0, "with their spread");
+        std::ofstream(path, std::ios::binary | std::ios::trunc).close();
+        const auto empty = readcaps::probe(path.string());
+        expect(!empty.direct && !empty.refusal.empty(), "nothing was read of an empty file");
         std::error_code ignored;
         std::filesystem::remove(path, ignored);
         const auto gone = readcaps::probe(path.string());
