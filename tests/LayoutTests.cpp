@@ -338,4 +338,33 @@ const Scenario packedCosts{"Cost and break-even of packed layouts against compac
     });
 }};
 
+const Scenario uploadRoutes{"Every route from a host arena to the device gives the bytes of the arena", [] {
+    given("every Vulkan adapter of the machine", [] {});
+    then("each route either transfers them exactly or says why it cannot", [] {
+        const bool softwareGpu = std::getenv("LOCALMIND_TEST_SOFTWARE_GPU") != nullptr;
+        const bool timing      = std::getenv("LOCALMIND_TEST_TIMING") != nullptr;
+        int        tested      = 0;
+        for (const auto& gpu : lm::hw::enumerateVulkan()) {
+            if (gpu.kind == lm::hw::GpuKind::software && !softwareGpu) continue;
+            // The size of an expert of Mistral 5 Nano and of a large part of a weight upload, when timed.
+            for (const std::uint64_t bytes : timing ? std::vector<std::uint64_t>{3456 << 10, std::uint64_t{64} << 20} : std::vector<std::uint64_t>{(1 << 20) + 4}) {
+                const auto routes = lm::hw::measureUploadRoutes(gpu.vulkanIndex, bytes, timing ? 64 : 3);
+                expect(routes.size() == 3 && routes[0].available, "the path of the engine is measured");
+                for (const auto& route : routes) {
+                    expect(route.available ? route.exact && route.p50Seconds > 0 : !route.reason.empty(), "exact bytes, or a reason");
+                    if (!timing) continue;
+                    constexpr const char* names[] = {"staging, pageable", "staging, locked", "imported pages"};
+                    if (route.available)
+                        std::printf("| %s | %llu KiB | %s | p50 %.3f ms | p95 %.3f ms | %.2f GB/s | setup %.2f ms |\n", gpu.name.c_str(), static_cast<unsigned long long>(bytes >> 10), names[static_cast<int>(route.route)],
+                                    1000 * route.p50Seconds, 1000 * route.p95Seconds, static_cast<double>(bytes) / route.p50Seconds / 1e9, 1000 * route.setupSeconds);
+                    else std::printf("| %s | %s | %s |\n", gpu.name.c_str(), names[static_cast<int>(route.route)], route.reason.c_str());
+                }
+            }
+            ++tested;
+        }
+        if (softwareGpu) expect(tested > 0, "a Vulkan adapter is found for the software job");
+        else if (tested == 0) skip("no hardware GPU");
+    });
+}};
+
 }   // namespace

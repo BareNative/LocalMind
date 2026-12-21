@@ -80,6 +80,7 @@ target_sources(localmind_core
         src/core/KernelsGguf.cpp
         src/core/HardwareBench.cpp
         src/core/Gpu.cpp
+        src/core/UploadRoutes.cpp
         src/core/HubClient.cpp
         src/core/ImagePng.cpp
         src/core/ImageJpeg.cpp
