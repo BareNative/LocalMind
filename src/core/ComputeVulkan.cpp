@@ -643,6 +643,10 @@ namespace {
         void cancel(const execution::Ticket& ticket) override {
             if (ticket.value == 0) return;
             tickets.cancel(ticket);
+            if (ticket == expertTicket) {   // collectExperts() then gives nothing
+                pendingExperts = 0;
+                expertTicket   = {};
+            }
             if (current && current->ticket == ticket) current->to.clear();
             std::erase_if(unclaimed, [&](const Run& run) { return run.ticket == ticket; });
         }
