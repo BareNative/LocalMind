@@ -112,6 +112,22 @@ const Scenario cancelled{"A cancelled request leaves nothing to the next one", [
     });
 }};
 
+const Scenario cancelledLate{"A request cancelled while it keeps part of its proposal publishes none of it", [] {
+    given("a partly accepted proposal being restored", [] {
+        then("the owners go back once more, to the published position", [] {
+            Pair p;
+            const auto request = *p.state.open();
+            const auto a       = on(p.a);
+            expect(p.state.propose(request, 4, {a}).has_value() && p.state.accept(request, 2).has_value(), "two of four kept");
+            end(a, p.a);
+            expect(pending(p.state.settle()) && p.left.asked == std::vector<std::uint64_t>{2}, "restoring to two");
+            p.state.cancel(request);
+            expect(p.state.wait().has_value(), "driven to the end");
+            expect(p.state.position() == 0 && p.left.asked == std::vector<std::uint64_t>{2, 0} && p.right.asked == std::vector<std::uint64_t>{2, 0}, "nothing of the proposal is left");
+        });
+    });
+}};
+
 const Scenario failed{"Work that fails restores the state, a restoration that fails breaks it", [] {
     given("a device lost under a proposal", [] {
         then("the other owner is restored and the lost one cannot be: the state is broken until rebuilt", [] {

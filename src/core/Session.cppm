@@ -217,7 +217,7 @@ void State::cancel(const Request& request) {
         target = published;
         phase  = Phase::deciding;
     }
-    // Restoring: the restoration goes on; the request ends with it.
+    // Restoring: the restoration goes on, and settle() then goes back to the published position.
 }
 
 void State::close(const Request& request) {
@@ -285,6 +285,11 @@ execution::Result<execution::Status> State::settle() {
     }
     failure = std::move(ofProposal);
     if (*state == execution::Status::pending) return execution::Status::pending;
+    // Cancelled while keeping part of its proposal: that part goes too.
+    if (abandoned && target != published) {
+        target = published;
+        return restore(target);
+    }
     published = target;
     phase     = abandoned || last || failure ? Phase::idle : Phase::open;
     if (failure) {
