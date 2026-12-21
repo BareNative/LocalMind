@@ -352,6 +352,13 @@ namespace {
         return out;
     }
 
+    /// The memory domain of an accelerator of the catalogue.
+    std::string domainOf(const Services& s, const std::string& accelerator) {
+        const auto        catalogue = hw::catalogue(s.inventory);
+        const auto* const found     = hw::byId(catalogue, accelerator);
+        return found != nullptr ? found->domain : accelerator;
+    }
+
     Json runBenchmarks(Services& s) {
         const auto progress = [&](double base, double span) {
             return [&s, base, span](double fraction, const std::string& stage) {
@@ -361,12 +368,6 @@ namespace {
             };
         };
         const auto memory = hw::toJson(hw::benchMemory(s.inventory, progress(0.0, 0.25)));
-        Json       gpu;
-        const auto machine = s.machine();
-        if (machine.vulkanIndex >= 0) {
-            gpu = hw::toJson(hw::benchGpuTransfer(machine.vulkanIndex, progress(0.25, 0.25)));
-            gpu.set("accelerator", machine.accelerator).set("name", machine.gpuName);   // what the figures are those of
-        }
         // The storage that matters is the one holding the models: read a weight file when there is one.
         std::string target = s.hub->modelsDirectory();
         for (const auto& local : s.hub->localModels())
@@ -381,6 +382,17 @@ namespace {
                     break;
                 }
             }
+        Json       gpu;
+        const auto machine = s.machine();
+        if (machine.vulkanIndex >= 0) {
+            auto transfers = hw::benchGpuTransfer(machine.vulkanIndex, progress(0.25, 0.25), hw::backgroundLoads(s.inventory, target));
+            for (auto& link : transfers.links) {   // the probe knows the adapter by its queue, the catalogue by its domain
+                if (link.from.empty()) link.from = domainOf(s, machine.accelerator);
+                if (link.to.empty()) link.to = domainOf(s, machine.accelerator);
+            }
+            gpu = hw::toJson(transfers);
+            gpu.set("accelerator", machine.accelerator).set("name", machine.gpuName);   // what the figures are those of
+        }
         const auto disk    = hw::toJson(hw::benchDisk(target, std::uint64_t{4} << 30, progress(0.5, 0.4)));
         const auto experts = hw::toJson(hw::benchExperts(progress(0.9, 0.1)));
         {

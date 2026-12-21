@@ -255,4 +255,35 @@ DiskBench benchDisk(const std::string& path, std::uint64_t bytes, const Progress
     return bench;
 }
 
+std::vector<BackgroundLoad> backgroundLoads(const Inventory& inventory, const std::string& file) {
+    std::vector<BackgroundLoad> loads;
+    // All the cores but the one that submits the transfers, each streaming through more than the caches hold.
+    const unsigned threads = std::max(1U, inventory.cpu.physicalCores > 1 ? inventory.cpu.physicalCores - 1 : 1);
+    loads.push_back({LinkLoad::compute, [threads](const std::atomic<bool>& stop) {
+        std::vector<std::thread> workers;
+        for (unsigned t = 0; t < threads; ++t)
+            workers.emplace_back([&stop] {
+                const std::size_t half   = 32 << 20;
+                auto              buffer = allocate(2 * half);
+                if (!buffer) return;
+                std::memset(buffer.get(), 1, 2 * half);
+                while (!stop) std::memcpy(buffer.get() + half, buffer.get(), half);
+            });
+        for (auto& w : workers) w.join();
+    }});
+    std::error_code     ec;
+    const std::uint64_t size = fs::is_regular_file(file, ec) ? fs::file_size(file, ec) : 0;
+    if (!ec && size >= (std::uint64_t{64} << 20))
+        loads.push_back({LinkLoad::storage, [file, size](const std::atomic<bool>& stop) {
+            const std::size_t    block = 3 << 20;
+            const io::DirectFile input(file);
+            auto                 buffer = allocate(block);
+            if (!input.valid() || !buffer) return;
+            std::mt19937_64 random(7);
+            while (!stop)
+                if (input.read(buffer.get(), block, (random() % (size / block)) * block) < 0) return;
+        }});
+    return loads;
+}
+
 }   // namespace lm::hw
