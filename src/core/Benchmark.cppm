@@ -418,6 +418,7 @@ namespace {
         Json                inUse, description, cold;
         std::vector<Run>    runs;
         std::uint64_t       peak = 0, spans = 0;
+        Json                criticalPath;   // of the last traced run
         bool                stable = true;
     };
 
@@ -477,7 +478,11 @@ Json compare(const settings::Values& first, const settings::Values& second, cons
             else
                 current.engine->setFixedRoutes(after ? nullptr : followed[p].get());
         });
-        if (traced) current.engine->setTimeline(nullptr), arm.spans += spans.spans().size();
+        if (traced) {
+            current.engine->setTimeline(nullptr);
+            arm.spans += spans.spans().size();
+            arm.criticalPath = timeline::summarise(spans);
+        }
         haveRoutes = haveRoutes || (recording && finished);
         stopped    = stopped || !finished;
         return finished;
@@ -583,7 +588,7 @@ Json compare(const settings::Values& first, const settings::Values& second, cons
             out.set("speculation", Json::object()
                                        .set("acceptedDraftRate", static_cast<double>(accepted) / static_cast<double>(drafted))
                                        .set("draftSecondsPerToken", answered > 0 ? draftSeconds / static_cast<double>(answered) : 0));
-        if (protocol.traceSecond) out.set("spansRecorded", arm.spans);
+        if (protocol.traceSecond) out.set("spansRecorded", arm.spans).set("criticalPath", arm.criticalPath);
         described.push(std::move(out));
     }
 

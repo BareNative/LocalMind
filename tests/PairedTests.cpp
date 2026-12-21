@@ -100,6 +100,7 @@ const Scenario comparing{"A comparison measures two configurations in alternatin
             expect(arms.size() == 2 && arms[0]["runs"].items().size() == 3 && arms[0]["cold"]["loadSeconds"].asNumber() > 0 && arms[0]["cold"]["droppedFromPageCache"].asBool(),
                    "the runs of each arm and its cold start");
             expect(arms[0]["spansRecorded"].asInt() == 0 && arms[1]["spansRecorded"].asInt() > 0, "the spans of the second arm alone");
+            expect(arms[1]["criticalPath"]["exposedSeconds"]["total"].isNumber() && !arms[1]["criticalPath"]["segments"].items().empty(), "and where its last run waited");
             expect(arms[0]["stable"].asBool() && arms[1]["stable"].asBool() && result["divergences"].items().empty(), "the same tokens, the same routes");
             expect(result["comparison"]["tokenGapP50Seconds"]["pairs"].asInt() == 3 && result["comparison"]["tokenGapP50Seconds"]["ratio"].asNumber() > 0, "a ratio per metric");
             expect(result["protocol"]["primary"].asString() == "tokenGapP50Seconds" && result["verdict"].asString() == "inconclusive", "three pairs decide nothing");
