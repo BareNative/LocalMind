@@ -5,7 +5,7 @@
 // LocalMind — tests
 // Role: A device that runs nothing: a driver of lm.execution whose work ends when a scenario or a wait says so, and its scheduler.
 // Thread: main thread | Alloc: heap
-// LLM: Include after the webfront headers; the including file imports lm.execution and lm.segment
+// LLM: The including file includes the standard headers below before its first import (GCC cannot take them after one)
 
 #pragma once
 #include <algorithm>
