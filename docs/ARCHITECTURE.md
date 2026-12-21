@@ -15,10 +15,12 @@ src/core/            le cœur, en modules C++23 (aucun en-tête propre ; les en-
   Vision.cppm          lm.vision     tour vision de Mistral 5 : encodeur Pixtral, fusion de patchs, adaptateur (référence CPU ; produits et attention sur GPU)
   Hardware.cppm        lm.hw         inventaire, télémétrie, sondes de débit
     HardwareProbe.cpp                  procfs/sysfs (Linux), API système (Windows, macOS)
+    Devices.cpp                        catalogue des accélérateurs et des domaines mémoire (ADR 0044)
+    Links.cpp                          liens orientés entre domaines mémoire (ADR 0047)
     HardwareBench.cpp                  débits mémoire et SSD
     Gpu.cpp                            Vulkan : adaptateurs, budget mémoire, débit hôte <-> GPU
   DirectIo.cppm        lm.io         lectures qui contournent le cache de pages, mémoire alignée
-  Reads.cppm           lm.reads      voie de lecture de l'arène : contrat soumission/complétion, réserve de fils en lectures directes (ADR 0044)
+  Reads.cppm           lm.reads      voie de lecture de l'arène : contrat soumission/complétion, réserve de fils en lectures directes (ADR 0048)
   ExpertStore.cppm     lm.experts    arène RAM des experts routés, remplie par une voie de lecture (ADR 0013), SSD tenu éveillé sous Linux (ADR 0027)
   ReadBench.cppm       lm.readbench  rejoue les lectures d'experts par chaque voie et compare les octets (--read-benchmark)
   Profile.cppm         lm.profile    profil d'usage des experts, gardé d'une session à l'autre (ADR 0014)

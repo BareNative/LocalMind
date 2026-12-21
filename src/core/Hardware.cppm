@@ -3,7 +3,7 @@
 // Created: 2026-12-18
 //
 // LocalMind — core
-// Role: Hardware inventory, live telemetry and throughput probes (RAM, VRAM, PCIe, SSD).
+// Role: Hardware inventory, identities of the accelerators, live telemetry and throughput probes (RAM, VRAM, PCIe, SSD).
 // Thread: any (values; sampling keeps its state in HardwareProbe.cpp) | Alloc: heap
 // LLM: The planner places weights from what this module measures, not from datasheets (docs/adr/0003)
 
@@ -11,9 +11,12 @@
 // from what the hardware advertises: a PCIe 4.0 x16 slot wired x4, a QLC drive or single-channel memory change the
 // plan more than the name of the GPU does.
 module;
+#include <atomic>
 #include <cstdint>
 #include <functional>
+#include <span>
 #include <string>
+#include <string_view>
 #include <vector>
 export module lm.hw;
 import lm.json;
@@ -58,11 +61,63 @@ struct Gpu {
     unsigned      linkWidth = 0, linkMaxWidth = 0;
     double        linkTheoreticalGBps = 0;   // after 128b/130b (or 8b/10b) encoding
     std::string   pciAddress;
+    std::string   rootPort;                // PCI address of the root port it hangs from; empty when unknown
+    int           numaNode = -1;           // of the memory and processors nearest to it; -1 when unknown
     std::string   sysfsPath;               // Linux: /sys/class/drm/cardN/device
     int           vulkanIndex = -1;        // index among the Vulkan physical devices, -1 when Vulkan does not see it
+    std::string   uuid, luid;              // as Vulkan gives them (Identity)
+    std::uint32_t nodeMask = 0;
     bool          fp16 = false, int8 = false, int16 = false;
     std::uint64_t maxAllocationBytes = 0;
     std::uint64_t maxBufferBytes     = 0;
+};
+
+/// What names an adapter, as one API tells it. Empty or zero: that API does not tell.
+struct Identity {
+    std::string   uuid;         // 32 hexadecimal digits, chosen by the driver
+    std::string   luid;         // Windows: the locally unique identifier of the adapter, 16 hexadecimal digits
+    std::uint32_t nodeMask = 0;   // the nodes of that LUID the adapter is made of
+    std::string   pciAddress;   // domain:bus:device.function
+    std::string   partition;    // a slice of a card with its own compute and memory; empty: the whole function
+    std::uint32_t vendorId = 0, deviceId = 0;
+};
+
+/// An adapter as one API shows it. A card seen by two drivers, or by the system and by Vulkan, gives two views.
+struct View {
+    std::string   api;          // "vulkan" or "system" (the kernel's list)
+    int           index = -1;   // index in that API, which holds for this session only; -1: none
+    std::string   name, driver;
+    GpuKind       kind = GpuKind::other;
+    Identity      identity;
+    std::uint64_t localBytes = 0, sharedBytes = 0;   // device-local memory, and host memory the adapter may map
+};
+
+/// A piece of physical hardware that may compute, whatever the number of APIs that show it.
+struct Accelerator {
+    std::string              id;                // the same from one session to the next when `persistent`
+    bool                     persistent = false;
+    std::string              name;
+    GpuKind                  kind = GpuKind::other;
+    std::string              partition;
+    std::vector<View>        views;
+    std::string              domain;            // the id of the memory it computes out of
+    std::vector<std::string> mayBe;             // accelerators that may be this same hardware: never used together with it
+    std::string              unavailable;       // why it cannot compute; empty: it can
+
+    /// The Vulkan index that reaches it in this session, or -1.
+    int vulkanIndex() const;
+};
+
+/// A memory that accelerators allocate from. Two views of one memory never add up.
+struct MemoryDomain {
+    std::string   id;               // "host" for the system memory, else the id of the accelerator that owns it
+    std::uint64_t totalBytes = 0;   // 0: unknown
+    bool          host = false;
+};
+
+struct Catalogue {
+    std::vector<Accelerator>  accelerators;
+    std::vector<MemoryDomain> domains;
 };
 
 struct Disk {
@@ -87,12 +142,17 @@ struct Inventory {
     Memory            memory;
     std::vector<Gpu>  gpus;
     std::vector<Disk> disks;
+    /// Every adapter as each API shows it, unmerged; empty in an inventory made by hand, whose `gpus` stand for them.
+    std::vector<View> views;
+    std::string       vulkanUnavailable;   // why Vulkan shows no adapter; empty when it does
 };
 
 struct GpuSample {
     double        busyPercent = -1;   // -1: not available
     std::uint64_t vramUsedBytes = 0, vramTotalBytes = 0;
     std::uint64_t sharedUsedBytes = 0;
+    bool          vramUsedKnown = false;   // something told how much of the device memory is taken: 0 is not "unknown"
+    std::uint64_t vramBudgetLeftBytes = UINT64_MAX;   // what the budget of the driver still offers, where it was asked
     double        temperatureC = -1;
     double        powerWatts   = -1;
     double        fanPercent   = -1;
@@ -117,6 +177,14 @@ struct Sample {
     std::vector<GpuSample>  gpus;
     std::vector<DiskSample> disks;
 };
+
+/// Sorts the views of the adapters into pieces of hardware. Two views are one piece only when an identifier says so;
+/// when nothing tells them apart either, both are kept and marked as possibly the same (`mayBe`).
+Catalogue catalogue(std::span<const View> views, const Memory& memory, std::string_view vulkanUnavailable = {});
+Catalogue catalogue(const Inventory& inventory);
+/// The accelerator a saved Vulkan index (the setting "device") stands for in this session, or null.
+const Accelerator* byVulkanIndex(const Catalogue& catalogue, int vulkanIndex);
+const Accelerator* byId(const Catalogue& catalogue, std::string_view id);
 
 /// Static description of the machine. Cheap enough to call at start-up (tens of milliseconds).
 Inventory probe();
@@ -160,11 +228,58 @@ struct ExpertBench {
     unsigned threads = 0;
 };
 
+// --- Links between memory domains, implemented in Links.cpp -------------------------------------------------------
+
+/// What runs beside a measured transfer: nothing, the threads of the processor moving memory as computing experts does,
+/// reads from the model storage, or transfers the other way.
+enum class LinkLoad { idle, compute, storage, reverse };
+const char* name(LinkLoad load);
+
+struct LinkPoint {
+    std::uint64_t bytes = 0;
+    double        p50Us = 0, p95Us = 0;   // microseconds from the submission to the end of the transfer
+};
+/// The percentiles of the times measured for one size.
+LinkPoint linkPoint(std::uint64_t bytes, std::vector<double> microseconds);
+
+/// One direction between two memory domains of the catalogue ("host", or the one of an accelerator).
+struct DirectedLink {
+    std::string            from, to;
+    LinkLoad               load = LinkLoad::idle;
+    std::vector<LinkPoint> points;             // by increasing size
+    bool                   verified = false;   // a data pattern sent this way was read back as it was
+};
+
+struct Route {
+    bool        known    = false;
+    bool        verified = false;
+    std::string via;                 // "host" when the data is staged there, empty for a direct link
+    double      p50Us = 0, p95Us = 0;   // of a relayed route, the sums of the two legs
+};
+/// How `bytes` go from a domain to another under a load: the measured link, else through the host when both legs are
+/// measured, else unknown.
+Route route(const std::vector<DirectedLink>& links, std::string_view from, std::string_view to, std::uint64_t bytes, LinkLoad load = LinkLoad::idle);
+
+/// Whether two adapters hang from the same root port, and so share what goes to the host; false when either is unknown.
+bool shareRootPort(const Gpu& a, const Gpu& b);
+
+/// The form results are saved in, shared with the measurements of expert delivery (#174).
+Json toJson(const std::vector<DirectedLink>& links);
+
 struct GpuBench {
-    int         vulkanIndex = -1;
-    double      uploadGBps = 0;     // host -> device: what a missed expert costs on the PCIe link
-    double      downloadGBps = 0;
-    std::string error;
+    int                       vulkanIndex = -1;
+    double                    uploadGBps = 0;     // host -> device: what a missed expert costs on the PCIe link
+    double                    downloadGBps = 0;
+    std::vector<DirectedLink> links;              // from and to are "host" and "" (the adapter): the caller names its domain
+    std::string               error;
+};
+
+/// A load to measure the links beside: `run` works until `stop` is set, sets `ready` once all of it is at work, and says
+/// whether it then did so all that time. Nothing is measured before it is ready, and what was measured beside a load that
+/// gave up is not kept.
+struct BackgroundLoad {
+    LinkLoad                                           load = LinkLoad::compute;
+    std::function<bool(const std::atomic<bool>& stop, std::atomic<bool>& ready)> run;
 };
 
 using Progress = std::function<void(double fraction, const std::string& stage)>;
@@ -173,12 +288,18 @@ MemoryBench benchMemory(const Inventory& inventory, const Progress& progress = {
 ExpertBench benchExperts(const Progress& progress = {});
 /// Reads `bytes` of the file at `path` (a model shard, typically); creates a scratch file there when it is a directory.
 DiskBench   benchDisk(const std::string& path, std::uint64_t bytes = std::uint64_t{2} << 30, const Progress& progress = {});
-GpuBench    benchGpuTransfer(int vulkanIndex, const Progress& progress = {});
+/// The transfers both ways, by size, idle, against reverse traffic where the adapter has a second queue, and beside each
+/// load given.
+GpuBench    benchGpuTransfer(int vulkanIndex, const Progress& progress = {}, const std::vector<BackgroundLoad>& beside = {});
+/// The loads of this machine: the processor's threads at work, and reads of `file` when there is one.
+std::vector<BackgroundLoad> backgroundLoads(const Inventory& inventory, const std::string& file);
 
 // --- GPU enumeration (Vulkan), implemented in Gpu.cpp ---------------------------------------------------------------
 
 /// Adapters as Vulkan sees them; empty when LocalMind is built without Vulkan or no loader is installed.
 std::vector<Gpu> enumerateVulkan();
+/// Why Vulkan shows no adapter (not built in, no loader, no driver); empty when it shows some.
+std::string vulkanUnavailable();
 /// Fills the memory budget (used / total) of the adapter from VK_EXT_memory_budget; false when not available.
 bool vulkanMemoryBudget(int vulkanIndex, std::uint64_t& deviceUsed, std::uint64_t& deviceBudget, std::uint64_t& sharedUsed);
 
@@ -187,9 +308,31 @@ bool vulkanMemoryBudget(int vulkanIndex, std::uint64_t& deviceUsed, std::uint64_
 void* vulkanInstance();
 void* vulkanPhysicalDevice(int vulkanIndex);
 
+// --- Device memory: what may be taken now -------------------------------------------------------------------------
+
+/// What is taken of a device whose driver gives no budget: never more than this, and only what an allocation confirms.
+inline constexpr std::uint64_t unknownBudgetBound = std::uint64_t{8} << 30;
+
+struct Reservation {
+    std::uint64_t bytes    = 0;
+    unsigned      attempts = 0;
+};
+/// Takes up to `wanted` bytes in pieces of at most `chunk`: `grow(n)` keeps n more bytes, or refuses. A refused piece is
+/// halved, never below `smallest`, so the number of attempts is bounded.
+Reservation reserveUpTo(std::uint64_t wanted, std::uint64_t chunk, std::uint64_t smallest, const std::function<bool(std::uint64_t)>& grow);
+
+struct DeviceBudget {
+    std::uint64_t bytes    = 0;
+    bool          measured = false;   // the driver told; otherwise what a reservation obtained, within unknownBudgetBound
+};
+/// The device-local memory of the adapter that may be allocated now. Without VK_EXT_memory_budget the figure is unknown:
+/// memory is allocated up to `bound` to find out, and given back.
+DeviceBudget deviceBudget(int vulkanIndex, std::uint64_t bound = unknownBudgetBound);
+
 // --- JSON for the interface ------------------------------------------------------------------------------------------
 
 Json toJson(const Inventory& inventory);
+Json toJson(const Catalogue& catalogue);
 Json toJson(const Sample& sample);
 Json toJson(const MemoryBench& bench);
 Json toJson(const DiskBench& bench);

@@ -18,6 +18,7 @@
 #include <exception>
 #include <filesystem>
 #include <fstream>
+#include <map>
 #include <memory>
 #include <mutex>
 #include <optional>
@@ -31,6 +32,7 @@ import lm.bench;
 import lm.timeline;
 import lm.engine;
 import lm.hub;
+import lm.compute;
 import lm.hw;
 import lm.image;
 import lm.json;
@@ -60,6 +62,7 @@ namespace {
         std::mutex                    mutex;   // guards everything below
         hw::Sample                    lastSample;
         Json                          memoryBench, gpuBench, diskBench, expertBench;
+        std::map<int, std::uint64_t>  reserved;   // by Vulkan index, of the adapters whose budget nothing tells; set at start
         std::string                   benchStage;
         double                        benchFraction = -1;   // < 0: no probe running
         std::function<void(const std::string&)> sink, generationSink;
@@ -115,17 +118,30 @@ namespace {
 
         std::filesystem::path benchFile() const { return util::dataDirectory() / "benchmarks.json"; }
 
-        /// Vulkan index of the adapter the planner computes on, or -1.
-        int defaultGpu() {
-            const auto chosen = machine();
-            for (const auto& g : inventory.gpus)
-                if (chosen.hasGpu && g.vulkanIndex >= 0 && g.name == chosen.gpuName) return g.vulkanIndex;
-            return -1;
-        }
+        /// Vulkan index of the adapter the planner computes on when no model says otherwise, or -1.
+        int defaultGpu() { return machine().vulkanIndex; }
 
-        plan::Machine machine() {
+        /// The ways to compute on this machine (lm.plan), the default one first.
+        std::vector<plan::Machine> machines() {
             const std::scoped_lock lock(mutex);
-            return plan::describe(inventory, lastSample, memoryBench, gpuBench, diskBench, expertBench);
+            auto                   found = plan::candidates(inventory, lastSample, memoryBench, gpuBench, diskBench, expertBench);
+            // A card whose free memory nothing tells counts for what a reservation obtained at start.
+            for (auto& m : found)
+                if (const auto known = reserved.find(m.vulkanIndex); !m.vramKnown && known != reserved.end()) m.vramBytes = std::min(m.vramBytes, known->second);
+            return found;
+        }
+        plan::Machine machine() { return machines().front(); }
+
+        /// The machine computing on the adapter of that Vulkan index of this session, or on the processor alone when
+        /// negative. An index that no candidate has (a rasteriser named by hand) is planned as the default one.
+        plan::Machine machineOn(int gpu) {
+            const auto found = machines();
+            if (gpu < 0) return found.back();
+            const auto        catalogue = hw::catalogue(inventory);
+            const auto* const named     = hw::byVulkanIndex(catalogue, gpu);
+            for (const auto& m : found)
+                if (named != nullptr && m.accelerator == named->id) return m;
+            return found.front();
         }
     };
 
@@ -208,9 +224,13 @@ namespace {
 
     /// The plan for the way the engine will compute: on the adapter `gpu`, or on the CPU alone when negative.
     plan::Plan planFor(Services& s, const model::ModelInfo& info, const plan::Request& request, int gpu) {
-        auto machine = s.machine();
-        if (gpu < 0) machine.hasGpu = false, machine.unified = false;
-        return plan::place(info, machine, profiled(info, request));
+        return plan::place(info, s.machineOn(gpu), profiled(info, request));
+    }
+
+    /// The Vulkan index of the adapter the planner computes this model on, or -1.
+    int gpuFor(Services& s, const model::ModelInfo& info, const plan::Request& request) {
+        const auto machines = s.machines();
+        return machines[plan::choose(info, machines, profiled(info, request)).selected].vulkanIndex;
     }
 
     /// The memory of the expert arena: none while every routed expert fits in memory, else what the plan leaves for them.
@@ -222,8 +242,9 @@ namespace {
     /// What the engine may take of a unified memory: what the plan found available, less what stays on the host (the
     /// embedding table and the expert arena). The result never exceeds a limit the caller gave the plan. 0, no cap, on the CPU alone and on an adapter with a memory of its own.
     std::uint64_t deviceLimit(Services& s, const model::ModelInfo& info, const plan::Plan& placement, int gpu, std::uint64_t arenaBytes) {
-        if (gpu < 0 || !s.machine().unified) return 0;
-        const std::uint64_t host = info.weights.embeddingBytes + arenaBytes;
+        if (gpu < 0 || !s.machineOn(gpu).unified) return 0;
+        // And what the plan charges to the pool that the engine does not count against its own budget.
+        const std::uint64_t host = info.weights.embeddingBytes + arenaBytes + compute::transferBytes;
         const std::uint64_t pool = placement.ramBudget > host ? placement.ramBudget - host : 1;   // 1: nothing fits, which 0 would not say
         return std::min(pool, std::max<std::uint64_t>(placement.vramBudget, 1));   // vramBudget holds the caller's limit
     }
@@ -233,14 +254,16 @@ namespace {
         return gib > 0 ? static_cast<std::uint64_t>(std::min(gib, 1.0e6) * static_cast<double>(std::uint64_t{1} << 30)) : 0;
     }
 
-    /// What a model is loaded with: the choices, then what the planner says of the machine for the rest. `gpu` is the adapter
-    /// used when no setting names one.
-    engine::LoadOptions loadOptions(Services& s, const model::ModelInfo& info, const settings::Values& values, plan::Request request, int gpu) {
+    /// What a model is loaded with: the choices, then what the planner says of the machine for the rest, the adapter
+    /// included when no setting names one.
+    engine::LoadOptions loadOptions(Services& s, const model::ModelInfo& info, const settings::Values& values, plan::Request request) {
         engine::LoadOptions options;
-        options.gpu = gpu;
-        engine::apply(values, options);
         plan::apply(values, request);
+        options.gpu = gpuFor(s, info, request);
+        engine::apply(values, options);
         const auto placement = planFor(s, info, request, options.gpu);
+        // An adapter nobody named and that has no room at all is not opened.
+        if (placement.deviceUnusable && !values.has("device")) options.gpu = -1;
         if (const auto v = values.get("mtp"); !v.isString() || v.str() == "auto") options.drafter = placement.drafter;
         if (const auto saved = profile::load(profilePath(info.repository))) options.expertProfile = saved->weight;
         if (!values.has("expertRamGiB")) options.expertArenaBytes = arenaOf(placement, info);
@@ -295,12 +318,29 @@ namespace {
     }
 
     Json describeModel(Services& s, const model::ModelInfo& info, const plan::Request& request, bool withPresets) {
-        const auto machine  = s.machine();
+        const auto machines = s.machines();
         const auto measured = profiled(info, request);
-        Json       out      = Json::object();
+        const auto choice   = plan::choose(info, machines, measured);
+        auto       chosen   = choice.plans[choice.selected];
+        // What cannot compute is said, rather than left out without a word.
+        for (const auto& a : hw::catalogue(s.inventory).accelerators)
+            if (!a.unavailable.empty()) chosen.notes.push_back(a.name + " n'est pas utilisé : " + a.unavailable + ".");
+        Json out = Json::object();
         out.set("info", model::toJson(info));
-        out.set("machine", plan::toJson(machine));
-        out.set("plan", plan::toJson(plan::place(info, machine, measured)));
+        out.set("machine", plan::toJson(machines[choice.selected]));
+        out.set("plan", plan::toJson(chosen));
+        Json considered = Json::array();
+        for (std::size_t i = 0; i < machines.size(); ++i)
+            considered.push(Json::object()
+                                .set("accelerator", machines[i].accelerator)
+                                .set("name", machines[i].hasGpu ? machines[i].gpuName : std::string("CPU"))
+                                .set("vulkanIndex", machines[i].vulkanIndex)
+                                .set("fits", choice.plans[i].fits)
+                                .set("tokensPerSecond", choice.plans[i].tokensPerSecond)
+                                .set("vramBytes", choice.plans[i].vramBytes)
+                                .set("ramBytes", choice.plans[i].ramBytes)
+                                .set("selected", i == choice.selected));
+        out.set("candidates", std::move(considered));
         if (withPresets) {
             Json presets = Json::array();
             for (const auto& preset : plan::presets()) {
@@ -313,6 +353,13 @@ namespace {
         return out;
     }
 
+    /// The memory domain of an accelerator of the catalogue.
+    std::string domainOf(const Services& s, const std::string& accelerator) {
+        const auto        catalogue = hw::catalogue(s.inventory);
+        const auto* const found     = hw::byId(catalogue, accelerator);
+        return found != nullptr ? found->domain : accelerator;
+    }
+
     Json runBenchmarks(Services& s) {
         const auto progress = [&](double base, double span) {
             return [&s, base, span](double fraction, const std::string& stage) {
@@ -322,13 +369,6 @@ namespace {
             };
         };
         const auto memory = hw::toJson(hw::benchMemory(s.inventory, progress(0.0, 0.25)));
-        Json       gpu;
-        const auto machine = s.machine();
-        for (const auto& g : s.inventory.gpus)
-            if (g.vulkanIndex >= 0 && g.name == machine.gpuName) {
-                gpu = hw::toJson(hw::benchGpuTransfer(g.vulkanIndex, progress(0.25, 0.25)));
-                break;
-            }
         // The storage that matters is the one holding the models: read a weight file when there is one.
         std::string target = s.hub->modelsDirectory();
         for (const auto& local : s.hub->localModels())
@@ -343,6 +383,30 @@ namespace {
                     break;
                 }
             }
+        // Every card is measured, the chosen one first: a route between two cards is made of the links of both. The
+        // throughputs are those of the chosen one.
+        Json                         gpu;
+        std::vector<hw::DirectedLink> links;
+        const auto                   machines = s.machines();
+        const auto                   loads    = hw::backgroundLoads(s.inventory, target);
+        const auto                   cards    = static_cast<double>(std::ranges::count_if(machines, [](const plan::Machine& m) { return m.vulkanIndex >= 0; }));
+        double                       done     = 0;
+        for (const auto& machine : machines) {
+            if (machine.vulkanIndex < 0) continue;
+            auto       transfers = hw::benchGpuTransfer(machine.vulkanIndex, progress(0.25 + 0.25 * done++ / cards, 0.25 / cards), loads);
+            const auto domain    = domainOf(s, machine.accelerator);
+            // An adapter on the memory of the processor has no link: its copies stay there.
+            if (domain != "host")
+                for (auto& link : transfers.links) {   // the probe knows the adapter by its queue, the catalogue by its domain
+                    if (link.from.empty()) link.from = domain;
+                    if (link.to.empty()) link.to = domain;
+                    links.push_back(std::move(link));
+                }
+            if (gpu.isObject()) continue;
+            gpu = hw::toJson(transfers);
+            gpu.set("accelerator", machine.accelerator).set("name", machine.gpuName);   // what the figures are those of
+        }
+        if (gpu.isObject()) gpu.set("links", hw::toJson(links));
         const auto disk    = hw::toJson(hw::benchDisk(target, std::uint64_t{4} << 30, progress(0.5, 0.4)));
         const auto experts = hw::toJson(hw::benchExperts(progress(0.9, 0.1)));
         {
@@ -410,14 +474,20 @@ namespace {
         Json       warnings           = Json::array();
         if (local) {
             plan::Request request;
-            const auto    options = loadOptions(s, info, next, request, s.defaultGpu());
+            const auto    options = loadOptions(s, info, next, request);
             if (!loaded) inUse = engine::inUse(options), chosen = next, measuredInUse = measured;
             plan::apply(next, request);
             const auto placement = planFor(s, info, request, options.gpu);
             memory.set("fits", placement.fits).set("vramBytes", placement.vramBytes).set("ramBytes", placement.ramBytes).set("tokensPerSecond", placement.tokensPerSecond);
             if (!placement.fits)
                 for (const auto& note : placement.notes) warnings.push(note);
-            const double gib = static_cast<double>(std::uint64_t{1} << 30);
+            const double gib       = static_cast<double>(std::uint64_t{1} << 30);
+            const auto   catalogue = hw::catalogue(s.inventory);
+            if (const auto device = next.get("device"); device.isNumber() && device.asInt() >= 0) {
+                const auto* named = hw::byVulkanIndex(catalogue, static_cast<int>(device.asInt()));
+                if (named == nullptr) warnings.push("Aucun adaptateur Vulkan n'a l'indice " + std::to_string(device.asInt()) + " dans cette session.");
+                else if (!named->unavailable.empty()) warnings.push(named->name + " : " + named->unavailable + ".");
+            }
             for (const auto& g : s.inventory.gpus)
                 if (g.vulkanIndex == options.gpu && g.vramTotalBytes > 0 && next.get("vramGiB").asNumber(0) * gib > static_cast<double>(g.vramTotalBytes))
                     warnings.push("La mémoire de GPU demandée dépasse celle de " + g.name + ".");
@@ -726,7 +796,7 @@ namespace {
             s.engineStage    = "starting";
         }
         try {
-            const auto options = loadOptions(s, info, values, request, s.defaultGpu());
+            const auto options = loadOptions(s, info, values, request);
             auto       engine  = engine::load(info, options, [&](double fraction, const std::string& stage) {
                 const std::scoped_lock lock(s.mutex);
                 s.engineFraction = fraction;
@@ -762,8 +832,9 @@ namespace {
         plan::Request request;
         plan::apply(values, request);
         const auto device    = values.get("device");
-        const auto machine   = s.machine();
-        const auto placement = planFor(s, *info, request, device.isString() ? -1 : device.isNumber() ? static_cast<int>(device.asInt()) : s.defaultGpu());
+        const int  gpu       = device.isString() ? -1 : device.isNumber() ? static_cast<int>(device.asInt()) : gpuFor(s, *info, request);
+        const auto machine   = s.machineOn(gpu);
+        const auto placement = planFor(s, *info, request, gpu);
         const auto bytes     = static_cast<double>(placement.vramBytes + placement.ramBytes);
         return bench::expectedSeconds(level, 1, placement.tokensPerSecond, bytes / (std::max(machine.ssdGBps, 0.5) * 1.0e9));
     }
@@ -879,7 +950,7 @@ namespace {
 
         const bench::Loader load = [&](const settings::Values& values) {
             if (mock) return bench::Loaded{engine::loadMock(s.mockTokenizer), Json::object()};
-            const auto options = loadOptions(s, info, values, {}, s.defaultGpu());
+            const auto options = loadOptions(s, info, values, {});
             return bench::Loaded{engine::load(info, options), engine::inUse(options)};
         };
         const auto stop   = [&] { return s.stopBenchmark.load() || s.shuttingDown.load() || (cancelled && cancelled()); };
@@ -1233,7 +1304,7 @@ std::string run(const RunOptions& options, const std::function<void(const std::s
         settings::Values values;
         for (const auto& assignment : options.settings) values.parse(assignment);
         const auto effective = withMeasured(*services, info, askedOf(info.repository, values)).first;
-        const auto load      = loadOptions(*services, info, effective, {}, services->defaultGpu());
+        const auto load      = loadOptions(*services, info, effective, {});
         const auto model = engine::load(info, load, progress);
         // One prompt is all this run has: the caches are filled before it rather than beside it.
         if (progress) progress(1.0, "filling the expert caches from the profile");
@@ -1544,6 +1615,8 @@ void start(const Options& options) {
         s.promptTokenizer   = std::make_shared<const Tokenizer>(s.engine->tokenizer());
         s.promptWindow      = s.engine->contextWindow();
     }
+    for (const auto& m : s.machines())
+        if (!m.vramKnown && m.vulkanIndex >= 0) s.reserved[m.vulkanIndex] = hw::deviceBudget(m.vulkanIndex).bytes;
     if (const auto saved = util::readFile(s.benchFile())) {
         try {
             const Json all = Json::parse(*saved);
