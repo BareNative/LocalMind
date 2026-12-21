@@ -162,15 +162,16 @@ namespace {
             while (::write(wake.fd, &one, sizeof one) < 0 && errno == EINTR) {}
         }
 
+        /// The next free entry, zeroed; the kernel does not see it before publish().
         io_uring_sqe& next() {
-            const std::uint32_t tail  = *sqTail;
-            const std::uint32_t index = tail & sqMask;
+            const std::uint32_t index = *sqTail & sqMask;
             auto&               entry = static_cast<io_uring_sqe*>(entries.at)[index];
             std::memset(&entry, 0, sizeof entry);
             sqArray[index] = index;
-            stored(sqTail, tail + 1);
             return entry;
         }
+        /// Hands the entry next() gave to the kernel, whole: a submission thread reads the tail at any time.
+        void publish() { stored(sqTail, *sqTail + 1); }
 
         void prepareRead(unsigned flight) {
             const Flight& f     = flights[flight];
@@ -188,6 +189,7 @@ namespace {
                 entry.opcode    = IORING_OP_READ_FIXED;
                 entry.buf_index = std::prev(found)->second;
             }
+            publish();
         }
 
         /// The request the ring could not serve, through the page cache as the pool does.
@@ -245,7 +247,8 @@ namespace {
                     entry.addr      = reinterpret_cast<std::uint64_t>(&counter);
                     entry.len       = sizeof counter;
                     entry.user_data = counterRead;
-                    armed           = true;
+                    publish();
+                    armed = true;
                 }
                 unsigned flags = IORING_ENTER_GETEVENTS;
                 if (options.sqPoll && (loaded(sqFlags) & IORING_SQ_NEED_WAKEUP) != 0) flags |= IORING_ENTER_SQ_WAKEUP;
