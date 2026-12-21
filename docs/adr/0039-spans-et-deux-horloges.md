@@ -35,6 +35,8 @@ de l'hôte.
 
 - Les passes de la carte sans horodatage (produits isolés, programmes d'un mélangeur seul) ne donnent que l'attente côté
   hôte : leur temps de calcul sur la carte reste inconnu, et les rapports le disent.
-- Sur le chemin sans fil auxiliaire, les attentes du stockage des experts calculés par le fil du moteur sont prises par les
-  fils de calcul : elles apparaissent sous « worker », pas comme exposées.
+- Sur le chemin sans fil auxiliaire, le moteur attend la répartition des experts entre les fils de calcul. Avec l'arène, les
+  lectures ne s'y distinguent pas du calcul : toute la répartition est exposée, sous « worker ». Sans arène, elle compte comme
+  du travail du moteur.
+- Le temps avec des lectures en vol est un cumul : un span sans début, comme ceux de la carte.
 - Un backend natif (ADR 0037) devra donner ses files et ses domaines avec les mêmes noms, ou les ajouter à la liste.

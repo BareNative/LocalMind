@@ -2150,8 +2150,10 @@ namespace {
             submitCached(static_cast<std::size_t>(b.moeIndex), r.order, r.latent.data(), r.cached, r.missing);
         if (r.missing.empty()) return;
         // Touches nothing that the mixer or its products use: the store, the weights and `r`.
-        const auto compute = [this, &b, &r, fromStore, at = probe.here(), by = ahead ? timeline::Queue::helper : timeline::Queue::engine] {
-            const auto span   = probe.aside(at, timeline::Kind::work, by);
+        // Without the helper the engine waits for this fan-out, and with the arena its reads cannot be told apart from its
+        // computing: the whole of it is then exposed, under `worker`.
+        const auto compute = [this, &b, &r, fromStore, at = probe.here(), ahead] {
+            const auto span   = !ahead && fromStore ? probe.wait(timeline::Queue::worker) : probe.aside(at, timeline::Kind::work, ahead ? timeline::Queue::helper : timeline::Queue::engine);
             const auto within = timeline::Context{span.id() != 0 ? span.id() : at.parent, at.segment, at.layer, at.position};
             if (fromStore) {
                 std::vector<std::uint32_t> keys;
@@ -2241,7 +2243,8 @@ namespace {
                 held = store->request(keys, heat());
             }
             std::atomic<bool> lost{false};
-            const auto        span   = probe.aside(probe.here(), timeline::Kind::work, timeline::Queue::engine);
+            // The engine waits for this fan-out: with the arena, its reads included (see beginExperts()).
+            const auto        span   = store ? probe.wait(timeline::Queue::worker) : probe.aside(probe.here(), timeline::Kind::work, timeline::Queue::engine);
             const auto        here   = probe.here();
             const auto        within = timeline::Context{span.id() != 0 ? span.id() : here.parent, here.segment, here.layer, here.position};
             kernels::parallelFor(some, 1, [&](std::size_t begin, std::size_t end) {

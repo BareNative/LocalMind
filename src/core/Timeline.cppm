@@ -31,14 +31,15 @@ enum class Kind : std::uint8_t { work, wait, transfer };
 /// Who does the work of a span, or whom a wait or a transfer is for. `engine` is the thread that generates.
 enum class Queue : std::uint8_t { engine, helper, worker, deviceCompute, deviceExperts, storage };
 enum class Domain : std::uint8_t { none, ram, vram, storage };
-/// `device` durations come from the clock of the device and have no start on the host's.
-enum class Clock : std::uint8_t { host, device };
+/// `device` durations come from the clock of the device; `total` ones are the host's, but the sum of a time spread over many
+/// moments (that with reads in flight). Neither is one interval: they have no start.
+enum class Clock : std::uint8_t { host, device, total };
 
 inline constexpr std::array segmentNames{"token", "chunk", "draft", "vision", "linearAttention", "sparseAttention", "routedExperts", "sharedExpert", "residual", "head", "state"};
 inline constexpr std::array kindNames{"work", "wait", "transfer"};
 inline constexpr std::array queueNames{"engine", "helper", "worker", "deviceCompute", "deviceExperts", "storage"};
 inline constexpr std::array domainNames{"none", "ram", "vram", "storage"};
-inline constexpr std::array clockNames{"host", "device"};
+inline constexpr std::array clockNames{"host", "device", "total"};
 
 inline const char* name(Segment value) { return segmentNames[static_cast<std::size_t>(value)]; }
 inline const char* name(Kind value) { return kindNames[static_cast<std::size_t>(value)]; }
@@ -200,11 +201,11 @@ public:
     /// Work of another thread, or its wait for `queue`, under `at`.
     Scope aside(const Context& at, Kind kind, Queue queue) const { return open(at, kind, queue, false, 0, Domain::none, Domain::none); }
 
-    /// Bytes read from the storage while reads were in flight for `seconds`, which end now.
+    /// Bytes read from the storage since the last such span, and the time during which reads were in flight for them.
     void read(std::uint64_t bytes, double seconds) const {
         if (timeline == nullptr || bytes == 0) return;
-        timeline->add({.parent = context.parent, .segment = context.segment, .kind = Kind::transfer, .queue = Queue::storage, .from = Domain::storage, .to = Domain::ram, .layer = context.layer,
-                       .position = context.position, .bytes = bytes, .start = timeline->time() - seconds, .seconds = seconds});
+        timeline->add({.parent = context.parent, .segment = context.segment, .kind = Kind::transfer, .queue = Queue::storage, .from = Domain::storage, .to = Domain::ram, .clock = Clock::total, .layer = context.layer,
+                       .position = context.position, .bytes = bytes, .seconds = seconds});
     }
     /// What the clock of the device says it spent on a part of the model, under the wait `under`.
     void device(std::uint32_t under, Segment segment, double seconds) const {
@@ -226,7 +227,7 @@ private:
 
 /// The totals of a timeline, what was measured by the host and by the device kept apart:
 ///   {"spans", "dropped",
-///    "exposedSeconds": {"total", "deviceCompute", "deviceExperts", "storage", "helper", "transfer"}: what the thread of the engine
+///    "exposedSeconds": {"total", "deviceCompute", "deviceExperts", "storage", "helper", "worker", "transfer"}: what the thread of the engine
 ///        waited for or was blocked copying - the part of the generation that something else than its own computing took;
 ///    "segments": [{segment, kind, queue, clock, exposed, count, seconds, bytes}]}
 /// The seconds of the threads other than the engine's overlap with it and with each other, and a span contains those of its
@@ -266,7 +267,7 @@ Json summarise(const Timeline& timeline) {
         segments.push(Json::object().set("segment", name(segment)).set("kind", name(kind)).set("queue", name(queue)).set("clock", name(clock)).set("exposed", blocked).set("count", t.count).set("seconds", t.seconds).set("bytes", t.bytes));
     }
     Json out = Json::object().set("total", exposed);
-    for (const Queue queue : {Queue::deviceCompute, Queue::deviceExperts, Queue::storage, Queue::helper}) out.set(name(queue), waited[static_cast<std::size_t>(queue)]);
+    for (const Queue queue : {Queue::deviceCompute, Queue::deviceExperts, Queue::storage, Queue::helper, Queue::worker}) out.set(name(queue), waited[static_cast<std::size_t>(queue)]);
     out.set("transfer", copied);
     return Json::object().set("spans", static_cast<std::uint64_t>(spans.size())).set("dropped", timeline.dropped()).set("exposedSeconds", std::move(out)).set("segments", std::move(segments));
 }

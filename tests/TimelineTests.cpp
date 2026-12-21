@@ -73,7 +73,7 @@ bool wellFormed(const std::vector<timeline::Span>& spans) {
     for (std::size_t i = 0; i < spans.size(); ++i) {
         const auto& s = spans[i];
         if (s.id != i + 1 || s.parent >= s.id || s.seconds < 0) return false;
-        if (s.clock == timeline::Clock::device && (s.start != 0 || s.exposed)) return false;
+        if (s.clock != timeline::Clock::host && (s.start != 0 || s.exposed)) return false;
         if (s.exposed && s.kind == timeline::Kind::work) return false;
     }
     return true;
@@ -141,6 +141,11 @@ const Scenario engineSpans{"A traced generation records its segments and waits, 
                     for (const auto segment : {timeline::Segment::token, timeline::Segment::linearAttention, timeline::Segment::sparseAttention, timeline::Segment::routedExperts,
                                                timeline::Segment::sharedExpert, timeline::Segment::head})
                         expect(any(list, [&](const auto& s) { return s.segment == segment; }), "every part of the model has its spans");
+                    expect(!any(list, [](const auto& s) { return s.queue == timeline::Queue::storage && s.kind == timeline::Kind::transfer && s.clock != timeline::Clock::total; }),
+                           "the time of the reads is a total, not an interval");
+                    // A chunk of a prompt computes its experts on the thread of the engine, which waits for them.
+                    expect(any(list, [](const auto& s) { return s.queue == timeline::Queue::worker && s.kind == timeline::Kind::wait && s.exposed; }) == (arena != 0 && chunk > 1),
+                           "with the arena, the fan-out the engine waits for is exposed");
                     expect(chunk == 1 || any(list, [](const auto& s) { return s.segment == timeline::Segment::chunk; }), "the chunks of the prompt are spans of their own");
                     expect(any(list, [](const auto& s) { return s.kind == timeline::Kind::wait && s.queue == timeline::Queue::helper && s.exposed; }), "the join with the experts started before the mixer");
                     const bool reads = any(list, [](const auto& s) { return s.queue == timeline::Queue::storage && s.from == timeline::Domain::storage && s.bytes > 0; });
