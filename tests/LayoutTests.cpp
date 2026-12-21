@@ -3,15 +3,20 @@
 // Created: 2026-12-21
 //
 // LocalMind — tests
-// Role: Scenarios of the checked sizes, file windows, matrix layouts and aligned views: offsets around an alignment, overflow, truncation and sentinels.
+// Role: Scenarios of the checked sizes, file windows, matrix layouts and aligned views: offsets around an alignment, overflow, truncation and sentinels; on request, what packed layouts cost.
 // Thread: main thread | Alloc: heap
 // LLM: The offsets 0, 1, 4, A-1 and A are the cases issue #197 names; keep them
 
 #include <algorithm>
+#include <chrono>
 #include <cstddef>
 #include <cstdint>
+#include <cstdio>
+#include <cstdlib>
 #include <limits>
+#include <memory>
 #include <numeric>
+#include <random>
 #include <span>
 #include <stdexcept>
 #include <string>
@@ -21,6 +26,9 @@
 
 #include "Support.hpp"
 
+import lm.compute;
+import lm.hw;
+import lm.kernels;
 import lm.layout;
 import lm.model;
 
@@ -237,6 +245,95 @@ const Scenario atomRanges{"Ranges of memory that is not coherent cover whole ato
             const auto last = layout::atomRange(990, 10, a, capacity);
             expect(last->offset == 960 && last->length == 40, "cut at the end of the allocation");
             expect(!layout::atomRange(990, 11, a, capacity) && !layout::atomRange(0, 0, a, capacity) && !layout::atomRange(0, 1, 0, capacity) && !layout::atomRange(largest, 2, a, largest), "bytes that are not there");
+        });
+    });
+}};
+
+// The best of several passes, in milliseconds: a disturbance can only slow one down.
+template <class Pass>
+double fastest(const Pass& pass) {
+    double best = 1e12;
+    for (int i = 0; i < 12; ++i) {
+        const auto start = std::chrono::steady_clock::now();
+        pass();
+        best = std::min(best, std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - start).count());
+    }
+    return best;
+}
+
+/// One line of the report: what a form costs to make, what one product with it takes, and from how many products it pays.
+void report(const char* form, std::size_t bytes, std::size_t baseline, double made, double product, double compactProduct) {
+    std::printf("| %s | %.2f | %+.1f %% | %.2f | %.3f |", form, static_cast<double>(bytes) / (1 << 20), 100.0 * (static_cast<double>(bytes) / static_cast<double>(baseline) - 1.0), made, product);
+    if (made <= 0) std::printf(" - |\n");
+    else if (product < compactProduct) std::printf(" %.0f |\n", made / (compactProduct - product) + 1);
+    else std::printf(" never |\n");
+}
+
+// Measures, it does not judge: nothing here can fail a build. The figures are in docs/inference/dispositions.md.
+const Scenario packedCosts{"Cost and break-even of packed layouts against compact BF16", [] {
+    const bool asked = std::getenv("LOCALMIND_TEST_TIMING") != nullptr;
+    given("a BF16 matrix of 4096 x 4096, its FP8 form, rows on wider pitches and a misaligned copy", [&] {
+        then("bytes, the time to make each form and the time of a product are printed", [&] {
+            if (!asked) skip("LOCALMIND_TEST_TIMING is not set");
+            constexpr std::size_t      rows = 4096, columns = 4096, weights = rows * columns;
+            std::mt19937               random(61);
+            std::vector<std::uint16_t> compact(weights);
+            for (auto& w : compact) w = static_cast<std::uint16_t>(0x3C00 + random() % 0x100);   // between 2^-7 and 2^-6
+            const std::vector<float>  scales(weights / 32, 1.0F / 16), x(columns, 0.5F);
+            std::vector<float>        y(rows);
+            std::vector<std::uint8_t> codes(weights), exponents(weights / 32);
+            const std::size_t         baseline = weights * 2;
+            const std::span           bytes(reinterpret_cast<const std::uint8_t*>(compact.data()), baseline);
+
+            const double plain  = fastest([&] { lm::kernels::matvecBf16(compact.data(), rows, columns, x.data(), y.data()); });
+            const double pack   = fastest([&] { expect(lm::kernels::packFp8(compact.data(), scales.data(), rows, columns, codes.data(), exponents.data()), "packed"); });
+            const double packed = fastest([&] { lm::kernels::matvecFp8(codes.data(), exponents.data(), rows, columns, x.data(), y.data()); });
+            std::printf("| CPU | MiB | against compact | made in ms | product in ms | pays from |\n|---|---|---|---|---|---|\n");
+            report("compact BF16, mapped", baseline, baseline, 0, plain, plain);
+            report("FP8", weights + weights / 32, baseline, pack, packed, plain);
+
+            // A pitch changes what is stored, not what the CPU kernels read: they take compact rows.
+            for (const std::size_t pitch : {std::size_t{64}, std::size_t{4096}}) {
+                const auto                from = layout::layoutOf(layout::Format::bf16, rows, columns), to = layout::layoutOf(layout::Format::bf16, rows, columns + 8, pitch);
+                const auto                wide = layout::Plane{0, rows, columns * 2, to->data.stride};
+                std::vector<std::uint8_t> repacked(static_cast<std::size_t>(rows * wide.stride));
+                const double              copy = fastest([&] { expect(layout::repack(bytes, from->data, repacked, wide), "repacked"); });
+                std::printf("repacked to a pitch of %llu bytes: %+.1f %% bytes, %.2f ms\n", static_cast<unsigned long long>(wide.stride), 100.0 * (static_cast<double>(repacked.size()) / static_cast<double>(baseline) - 1.0), copy);
+            }
+
+            std::vector<std::uint8_t> shifted(baseline + 1);
+            std::copy(bytes.begin(), bytes.end(), shifted.begin() + 1);
+            const double copied = fastest([&] {
+                lm::layout::AlignedViews views;
+                expect(views.view(std::span<const std::uint8_t>(shifted).subspan(1), 2) != nullptr, "copied");
+            });
+            std::printf("private aligned copy of a misaligned tensor: +100 %% bytes, %.2f ms, once\n", copied);
+
+            if (lm::compute::available())
+                for (const auto& gpu : lm::hw::enumerateVulkan()) {
+                    if (gpu.kind == lm::hw::GpuKind::software) continue;
+                    const auto device = lm::compute::open(gpu.vulkanIndex);
+                    // Every upload takes fresh memory of the adapter: three of each.
+                    double                upload = 1e12, uploadFp8 = 1e12;
+                    lm::compute::MatrixId id, idFp8;
+                    for (int i = 0; i < 3; ++i) {
+                        auto start = std::chrono::steady_clock::now();
+                        id         = device->addMatrix(compact.data(), rows, columns);
+                        upload     = std::min(upload, std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - start).count());
+                        start      = std::chrono::steady_clock::now();
+                        idFp8      = device->addMatrixFp8(codes.data(), exponents.data(), rows, columns);
+                        uploadFp8  = std::min(uploadFp8, std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - start).count());
+                    }
+                    const auto product = [&](lm::compute::MatrixId m) {
+                        const lm::compute::Operation one[1] = {{m, x.data(), y.data()}};
+                        return fastest([&] { device->run(one); });
+                    };
+                    const double onBf16 = product(id), onFp8 = product(idFp8);
+                    std::printf("| %s | MiB | against compact | made in ms | product in ms | pays from |\n|---|---|---|---|---|---|\n", gpu.name.c_str());
+                    report("compact BF16 through staging", baseline, baseline, 0, onBf16, onBf16);
+                    report("FP8 (packing and upload)", weights + weights / 32, baseline, pack + uploadFp8 - upload, onFp8, onBf16);
+                    std::printf("upload through the staging buffer: BF16 %.2f ms, FP8 %.2f ms\n", upload, uploadFp8);
+                }
         });
     });
 }};
