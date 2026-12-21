@@ -153,15 +153,14 @@ struct Outcome {
     Json          toJson() const;
 };
 
-/// What the arena of a recorded run was asked, for a benchmark that reads the same experts in the same order.
+/// What the arena of a recorded run read, for a benchmark that reads the same experts in the same order. These are the
+/// reads the run made, whatever its arena held and gave up: no policy is replayed to find them.
 struct ArenaWorkload {
     struct Request {
-        std::vector<std::uint32_t> keys;             // as asked, those the arena held included
-        double                     seconds = 0;      // since the start of the recording
-        bool                       restarted = false;   // the arena was emptied before it
+        std::vector<std::uint32_t> keys;          // the experts read for one request, never empty
+        double                     seconds = 0;   // since the start of the recording
     };
     std::vector<Start::Extent> extents;   // [key]
-    std::vector<std::uint64_t> worth;     // [key]: the counts and the prior of the start, for the choice of a victim
     std::size_t                slots = 0;
     std::vector<Request>       requests;
 };
@@ -489,7 +488,6 @@ const std::vector<std::uint32_t>* FixedRoutes::take(std::uint64_t position, std:
 
 ArenaWorkload arenaRequests(std::string_view text) {
     ArenaWorkload out;
-    bool          restarted = false;
     read(
         text,
         [&](const Json& header) {
@@ -502,22 +500,18 @@ ArenaWorkload arenaRequests(std::string_view text) {
                 out.extents.push_back({static_cast<std::uint32_t>(v[0].asInt()), static_cast<std::uint64_t>(v[1].asInt()), static_cast<std::uint64_t>(v[2].asInt())});
             }
             if (out.slots == 0 || keys == 0 || out.extents.size() != keys) throw std::runtime_error("the recording was made without an arena: it has no expert reads to replay");
-            out.worth.assign(out.extents.size(), 0);
-            for (const char* field : {"usage", "prior"}) {
-                const auto counts = numbers(header[field], UINT32_MAX);
-                if (counts.size() == out.worth.size())
-                    for (std::size_t k = 0; k < counts.size(); ++k) out.worth[k] += counts[k];
-            }
         },
         [&](const Json& event, std::uint64_t) {
-            const auto kind = event["e"].asString();
-            if (kind == "restart") restarted = true;
-            else if (kind == "arena") {
-                out.requests.push_back({numbers(event["k"], out.extents.size()), event["t"].asNumber(), restarted});
-                restarted = false;
+            if (event["e"].asString() != "arena") return;
+            ArenaWorkload::Request request{{}, event["t"].asNumber()};
+            for (const auto& read : event["r"].items()) {
+                const auto key = read.items().size() == 3 ? read.items()[1].asInt(-1) : -1;
+                if (key < 0 || static_cast<std::uint64_t>(key) >= out.extents.size()) throw std::runtime_error("a recorded read is out of range");
+                request.keys.push_back(static_cast<std::uint32_t>(key));
             }
+            if (!request.keys.empty()) out.requests.push_back(std::move(request));
         });
-    if (out.requests.empty()) throw std::runtime_error("the recording asks the arena nothing");
+    if (out.requests.empty()) throw std::runtime_error("the recording read nothing into its arena");
     return out;
 }
 

@@ -91,16 +91,16 @@ const Scenario readBenchRoutes{"The read benchmark replays one workload through 
 }};
 
 const Scenario readBenchRecording{"The read benchmark replays the arena requests of a recording", [] {
-    given("a recording with an arena of two slots, two requests and a restart", [] {});
-    then("the bursts are the requests, the pauses those of the recording, and a recording without an arena is refused", [] {
+    given("a recording with an arena of two slots: a request half held, one held whole, and one that reads two experts", [] {});
+    then("the bursts are the reads of the run, apart as they were, and a recording without an arena is refused", [] {
         const Weights     file(4 * 6000);
         const std::string header = R"({"format":"localmind.routes","version":1,"model":{"layers":1,"experts":4,"expertsPerToken":2,"expertBytes":6000},)"
                                    R"("cache":{"slots":0,"used":0,"drawn":0,"owners":[]},"arena":{"slots":2,"used":0,"drawn":0,"experts":[-1,-1]},)"
                                    R"("usage":[0,0,0,0],"prior":[],"extents":[[0,0,6000],[0,6000,6000],[0,12000,6000],[0,18000,6000]]})";
-        const std::string events = "\n" R"({"e":"arena","k":[0,1],"r":[],"t":1.0})" "\n" R"({"e":"restart","forget":true,"t":1.02})" "\n" R"({"e":"arena","k":[2,3],"r":[],"t":1.05})" "\n";
+        const std::string events = "\n" R"({"e":"arena","k":[0,1],"r":[[0,1,-1]],"t":1.0})" "\n" R"({"e":"arena","k":[0,1],"r":[],"t":1.02})" "\n" R"({"e":"arena","k":[2,3],"r":[[1,2,0],[0,3,1]],"t":1.05})" "\n";
         const auto        workload = readbench::recorded(header + events, {file.path.string()});
-        expect(workload.bursts.size() == 2 && workload.arenaSlots == 2, "one burst per request");
-        expect(workload.bursts[1].restart && !workload.bursts[0].restart, "the restart is kept");
+        expect(workload.bursts.size() == 2 && workload.fresh, "one burst per request that read, each read again");
+        expect(workload.bursts[0].experts == std::vector<std::uint32_t>{1} && workload.bursts[1].experts == std::vector<std::uint32_t>{2, 3}, "of what the run read, not of what it held");
         expect(workload.bursts[1].gapSeconds > 0.049 && workload.bursts[1].gapSeconds < 0.051, "with the pause of the recording");
         expect(readbench::recorded(header + events, {file.path.string()}, 0.0).bursts[1].gapSeconds == 0, "or the one asked for");
         readbench::Options options;

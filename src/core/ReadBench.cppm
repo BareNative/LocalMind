@@ -42,16 +42,15 @@ export namespace lm::readbench {
 struct Burst {
     std::vector<std::uint32_t> experts;   // distinct
     double                     gapSeconds = 0;
-    bool                       restart    = false;   // the arena is emptied first
 };
 
 struct Workload {
     std::string                  source;   // "synthetic" or "recorded"
     std::vector<std::string>     paths;
     std::vector<experts::Extent> extents;
-    std::vector<std::uint64_t>   worth;   // [expert], for the choice of a victim; empty: all alike
     std::vector<Burst>           bursts;
     std::size_t                  arenaSlots = 0;
+    bool                         fresh      = false;   // the arena is emptied before each burst: every expert asked is read
 };
 
 struct Synthetic {
@@ -63,8 +62,8 @@ struct Synthetic {
 
 /// Experts laid end to end in the given files, asked a few at a time at random: what a layer of the engine misses.
 Workload synthetic(const std::vector<std::string>& paths, const Synthetic& shape);
-/// The requests of a recording (lm.routes) against the weight files of its model, in shard order. The pauses are those of
-/// the recording, at most `longestGap`; a negative `gapSeconds` keeps them, another value replaces them all.
+/// The reads of a recording (lm.routes) against the weight files of its model, in shard order, each request read again
+/// whole. The pauses are those of the recording, at most `longestGap`; a negative `gapSeconds` keeps them, another value replaces them all.
 Workload recorded(std::string_view recording, const std::vector<std::string>& shards, double gapSeconds = -1, double longestGap = 0.1);
 
 /// A way of reading experts: a route of the arena, or the mapped files, which have no arena.
@@ -236,8 +235,7 @@ namespace {
         store.observe([&](std::span<const std::uint32_t>, std::span<const experts::Read> read) {
             for (const auto& r : read) useful += workload.extents[r.expert].bytes;
         });
-        const auto heat = [&](std::uint32_t expert) -> std::uint64_t { return workload.worth.empty() ? 0 : workload.worth[expert]; };
-        Json       passes = Json::array();
+        Json passes = Json::array();
         for (unsigned pass = 0; pass < std::max(1U, options.passes); ++pass) {
             store.clear();
             const bool dropped = pass == 0 && dropAll(workload);
@@ -254,10 +252,10 @@ namespace {
             const Load          load(options.loadThreads);
             const double        cpu = util::processCpuSeconds(), start = util::seconds();
             for (const auto& burst : workload.bursts) {
-                if (burst.restart) store.clear();
+                if (workload.fresh) store.clear();
                 rest(burst.gapSeconds);
                 const double asked = util::seconds();
-                const auto   batch = store.request(burst.experts, heat);
+                const auto   batch = store.request(burst.experts, {});
                 for (std::size_t i = 0; i < burst.experts.size(); ++i)
                     if (batch.wait(i) == nullptr) ++unread;
                 waits.push_back(util::seconds() - asked);
@@ -304,7 +302,7 @@ namespace {
         const auto all   = distinct(workload);
         for (std::size_t first = 0; first < all.size(); first += store.capacity()) {
             const std::vector<std::uint32_t> group(all.begin() + static_cast<std::ptrdiff_t>(first), all.begin() + static_cast<std::ptrdiff_t>(std::min(all.size(), first + store.capacity())));
-            const auto                       batch = store.request(group, heat);
+            const auto                       batch = store.request(group, {});
             for (std::size_t i = 0; i < group.size(); ++i) {
                 const std::uint8_t* given  = batch.wait(i);
                 const auto          wanted = reference(workload, group[i]);
@@ -376,7 +374,7 @@ Workload synthetic(const std::vector<std::string>& paths, const Synthetic& shape
     if (out.extents.size() < shape.most) throw std::runtime_error("the files are too small for this many experts at once");
     std::mt19937 random(shape.seed);
     for (std::size_t b = 0; b < shape.bursts; ++b) {
-        Burst      burst{{}, shape.gapSeconds, false};
+        Burst      burst{{}, shape.gapSeconds};
         const auto wanted = shape.fewest + random() % (shape.most - shape.fewest + 1);
         while (burst.experts.size() < wanted) {
             const auto e = static_cast<std::uint32_t>(random() % out.extents.size());
@@ -390,14 +388,13 @@ Workload synthetic(const std::vector<std::string>& paths, const Synthetic& shape
 Workload recorded(std::string_view recording, const std::vector<std::string>& shards, double gapSeconds, double longestGap) {
     const auto read = lm::routes::arenaRequests(recording);
     Workload   out;
-    out.source     = "recorded";
-    out.paths      = shards;
-    out.arenaSlots = read.slots;
-    out.worth      = read.worth;
+    out.source = "recorded";
+    out.paths  = shards;
+    out.fresh  = true;   // arenaSlots stays 0: the largest request decides, nothing is kept from one to the next
     for (const auto& e : read.extents) out.extents.push_back({e.shard, e.offset, e.bytes});
     double last = read.requests.front().seconds;
     for (const auto& request : read.requests) {
-        Burst burst{{}, gapSeconds >= 0 ? gapSeconds : std::clamp(request.seconds - last, 0.0, longestGap), request.restarted};
+        Burst burst{{}, gapSeconds >= 0 ? gapSeconds : std::clamp(request.seconds - last, 0.0, longestGap)};
         for (const auto key : request.keys)
             if (std::ranges::find(burst.experts, key) == burst.experts.end()) burst.experts.push_back(key);
         last = request.seconds;

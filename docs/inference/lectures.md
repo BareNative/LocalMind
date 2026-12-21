@@ -21,7 +21,8 @@ localmind --read-benchmark <modèle> --route direct --load 12 --gap-ms 0     # u
 | `buffered` | le même pool à travers le cache de pages |
 | `mapped` | les fichiers projetés, sans arène : un expert déjà en cache ne coûte pas de lecture |
 
-Sous `--from-routes`, les pauses sont celles de l'enregistrement, bornées à 100 ms ; elles comprennent le temps que la
+Sous `--from-routes`, chaque demande relit ce que la course avait lu pour elle, arène vidée entre deux demandes : ce sont
+les lectures de la course, sans rejouer sa politique d'arène. Les pauses sont celles de l'enregistrement, bornées à 100 ms ; elles comprennent le temps que la
 course a passé à attendre ses propres lectures. `--gap-ms` les remplace.
 
 ### Ce qui est rapporté, par voie et par passe
