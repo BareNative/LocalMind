@@ -73,7 +73,7 @@ const Scenario matrixLayouts{"Matrix layouts give the planes of each format", []
     given("matrices of 3 rows and 512 columns, compact and padded to 128 bytes", [] {
         then("data and scale planes have the sizes of the checkpoint, and padding is counted", [] {
             using layout::Format;
-            const auto size = [](Format f, std::uint64_t alignment) { return layout::sizeOf(*layout::layoutOf(f, 3, 512, alignment)); };
+            const auto size = [](Format f, std::uint64_t alignment) { return *layout::sizeOf(*layout::layoutOf(f, 3, 512, alignment)); };
             expect(size(Format::bf16, 1) == 3 * 1024, "BF16");
             expect(size(Format::fp8, 1) == 3 * (512 + 16), "FP8 and its exponents");
             expect(size(Format::mxfp4, 1) == 3 * (256 + 16), "MXFP4 and its exponents");
@@ -84,6 +84,8 @@ const Scenario matrixLayouts{"Matrix layouts give the planes of each format", []
             expect(planes.scales.offset == 3 * 256 && planes.scales.stride == 128, "the scales follow the codes");
             expect(!layout::layoutOf(Format::fp8, 3, 48) && !layout::layoutOf(Format::q6_k, 3, 128), "a partial block");
             expect(!layout::layoutOf(Format::bf16, 0, 8) && !layout::layoutOf(Format::bf16, 8, 8, 0), "nothing to lay out");
+            expect(layout::sizeOf({Format::bf16, 2, 8, {64, 2, 16, 16}, {}}) == 96, "the offset of the data counts");
+            expect(!layout::sizeOf({Format::bf16, 2, 8, {0, largest, 16, 16}, {}}) && !layout::sizeOf({Format::fp8, 1, 32, {0, 1, 32, 32}, {largest - 8, 1, 1, 16}}), "a size that does not fit");
             expect(!layout::layoutOf(Format::bf16, largest / 4, 8) && !layout::layoutOf(Format::bf16, 1, largest), "a matrix too large for a size");
         });
     });
@@ -112,8 +114,8 @@ const Scenario viewChecks{"A view is refused when its address, pitch or last tra
             expect(layout::check(rows, largest - 16, largest, 1, 1) == Fault::overflow, "a base plus the last byte");
 
             auto matrix = *layout::layoutOf(layout::Format::mxfp4, 4, 64);
-            expect(layout::check(matrix, 0, layout::sizeOf(matrix), 1, 1) == Fault::none, "a compact matrix fits its own size");
-            expect(layout::check(matrix, 0, layout::sizeOf(matrix) - 1, 1, 1) == Fault::outOfBounds, "truncated data");
+            expect(layout::check(matrix, 0, *layout::sizeOf(matrix), 1, 1) == Fault::none, "a compact matrix fits its own size");
+            expect(layout::check(matrix, 0, *layout::sizeOf(matrix) - 1, 1, 1) == Fault::outOfBounds, "truncated data");
             matrix.scales.offset += 1;
             expect(layout::check(matrix, 0, 4096, 4, 4) == Fault::misaligned, "unaligned scales");
             matrix.scales.offset = 8;
@@ -153,6 +155,9 @@ const Scenario repackKeepsSentinels{"Repacking rows writes their padding and not
             expect(!layout::repack(std::span(source).first(source.size() - 1), from, inside, to), "a truncated source");
             expect(!layout::repack(source, from, inside.first(exact.size() - 1), to), "a destination too short");
             expect(!layout::repack(source, {0, rows - 1, row, row}, inside, to), "planes of different shapes");
+            std::vector<std::uint8_t> shared(rows * pitch, 0xA5);
+            expect(!layout::repack(std::span(shared).first(rows * row), from, shared, to), "buffers that share memory");
+            expect(std::all_of(shared.begin(), shared.end(), sentinel), "and it is left as it was");
             expect(std::all_of(destination.begin(), destination.end(), sentinel), "a refused copy writes nothing");
         });
     });

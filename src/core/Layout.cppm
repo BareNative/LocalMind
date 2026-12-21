@@ -11,6 +11,7 @@ module;
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
+#include <functional>
 #include <limits>
 #include <optional>
 #include <span>
@@ -171,9 +172,18 @@ inline constexpr std::optional<Matrix> layoutOf(Format format, std::uint64_t row
     return m;
 }
 
-/// Bytes the layout takes, its padding between rows included.
-inline constexpr std::uint64_t sizeOf(const Matrix& m) {
-    return m.scales.present() ? m.scales.offset + m.scales.rows * m.scales.stride : m.data.rows * m.data.stride;
+/// Bytes an allocation must hold for the layout, from where its offsets count: the end of its last plane, the padding of the
+/// last row included. Nothing when it does not fit.
+inline constexpr std::optional<std::uint64_t> sizeOf(const Matrix& m) {
+    const auto end = [](const Plane& plane) -> std::optional<std::uint64_t> {
+        const auto rows = multiply(plane.rows, plane.stride);
+        return rows ? add(plane.offset, *rows) : std::nullopt;
+    };
+    const auto data = end(m.data);
+    if (!data || !m.scales.present()) return data;
+    const auto scales = end(m.scales);
+    if (!scales) return std::nullopt;
+    return *scales > *data ? *scales : *data;
 }
 
 /// Whether a plane can be read at `base` (the address, or the offset in a binding, its offsets count from) within
@@ -190,7 +200,8 @@ inline constexpr Fault check(const Plane& plane, std::uint64_t base, std::uint64
     return *end <= capacity ? Fault::none : Fault::outOfBounds;
 }
 
-/// The same for a whole matrix: both planes, which must not share bytes.
+/// The same for a whole matrix: both planes, which must not share useful bytes. A read transaction may run past a row into
+/// the other plane: it is allocated, initialised memory that the kernel masks, and the checkpoint packs them that closely.
 inline constexpr Fault check(const Matrix& m, std::uint64_t base, std::uint64_t capacity, std::uint64_t alignment, std::uint64_t width) {
     const Block block = blockOf(m.format);
     if (m.rows == 0 || m.columns == 0) return Fault::empty;
@@ -211,10 +222,13 @@ inline constexpr Fault check(const Matrix& m, std::uint64_t base, std::uint64_t 
 
 /// Copies the useful bytes of the rows of one plane into another layout of them and clears the padding of the destination, so
 /// that a transaction that reads past a row reads zeros (code and scale zero are the value zero in every format above).
-/// False, with nothing written, when either plane does not fit its buffer or the two do not describe the same rows.
+/// False, with nothing written, when either plane does not fit its buffer, the two do not describe the same rows, or the
+/// buffers share memory.
 inline bool repack(std::span<const std::uint8_t> source, const Plane& from, std::span<std::uint8_t> destination, const Plane& to) {
     if (from.rows != to.rows || from.rowBytes != to.rowBytes) return false;
     if (check(from, 0, source.size(), 1, 1) != Fault::none || check(to, 0, destination.size(), 1, 1) != Fault::none) return false;
+    const std::less<const std::uint8_t*> before;   // a total order, whatever the two pointers come from
+    if (before(source.data(), destination.data() + destination.size()) && before(destination.data(), source.data() + source.size())) return false;
     for (std::uint64_t r = 0; r < from.rows; ++r) {
         std::uint8_t* out = destination.data() + to.offset + r * to.stride;
         std::memcpy(out, source.data() + from.offset + r * from.stride, static_cast<std::size_t>(from.rowBytes));
