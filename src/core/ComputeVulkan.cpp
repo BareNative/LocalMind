@@ -632,9 +632,13 @@ namespace {
             if (queryPool != VK_NULL_HANDLE) vkCmdResetQueryPool(command, queryPool, 0, maxMarks);
             Recording recording;
             recording.stops = program.stops();
+            const Geometry shapes = geometry();
             std::size_t sent = 0, received = 0;
             try {
-                for (const auto& step : program.steps()) record(step, recording, sent, received);
+                for (const auto& step : program.steps()) {
+                    recording.declared = footprint(step, shapes, recording.stops);
+                    record(step, recording, sent, received);
+                }
             }
             catch (...) {   // a refused step: the command buffer must not stay in the recording state
                 vkResetCommandBuffer(command, 0);
@@ -884,6 +888,20 @@ namespace {
             pendingExperts = 0;
         }
 
+        Geometry geometry() const override {
+            Geometry out;
+            out.matrix = [this](MatrixId id) {
+                const Matrix& head = matrices.at(id.value);
+                return Geometry::Matrix{head.wholeRows, head.columns, head.kind >= 2};
+            };
+            out.stores.reserve(stores.size());
+            for (const Store& s : stores) out.stores.push_back(s.floats);
+            out.workFloats = workFloats;
+            out.latent     = latent;
+            out.hidden     = hidden;
+            return out;
+        }
+
         std::uint64_t allocatedBytes() const override { return total; }
         std::string   name() const override { return deviceName; }
 
@@ -942,7 +960,16 @@ namespace {
             VkPipeline         pipeline = VK_NULL_HANDLE;
             std::uint32_t      arena    = UINT32_MAX;
             bool               stops    = false;
+            Footprint          declared{};   // of the step being recorded
         };
+        /// Whether `range` lies in one of the places a footprint declares, in its space.
+        static bool declares(std::span<const Place> places, const Range& range) {
+            if (range.begin == range.end) return true;
+            return std::any_of(places.begin(), places.end(), [&](const Place& p) {
+                const std::uint32_t space = p.space == Place::Space::work ? 0 : 1 + p.store.value;
+                return p.space != Place::Space::host && space == range.space && p.begin <= range.begin && range.end <= p.end;
+            });
+        }
         /// A part of the weights of a matrix, as the device keeps it: the parts follow each other.
         struct Part {
             const std::uint8_t* data;
@@ -1056,10 +1083,12 @@ namespace {
             bool needed = recording.stops && overlap(recording.written, {0, 0, 1});
             for (const auto& r : reads) {
                 check_(r);
+                if (!declares(recording.declared.read(), r) && !declares(recording.declared.written(), r)) throw std::runtime_error("a step of the program reads what it does not declare");
                 needed = needed || overlap(recording.written, r);
             }
             for (const auto& r : writes) {
                 check_(r);
+                if (!declares(recording.declared.written(), r)) throw std::runtime_error("a step of the program writes what it does not declare");
                 needed = needed || overlap(recording.written, r) || overlap(recording.read, r);
             }
             if (needed) {
@@ -1286,7 +1315,7 @@ namespace {
                 if (k == 0 || k > n || n > 1024) throw std::runtime_error("a router chooses between one and all of its experts, at most 1024");
                 const auto logits = in(at[0], n), table = in(at[1], n), chosen = in(at[2], 3 * std::uint64_t{k});
                 apart(chosen, {logits, table});
-                order(recording, {logits, table}, {chosen, in(0, 1)});
+                order(recording, {logits, table}, {chosen, in(0, step.gdp.valueDim != 0 ? 1 : 0)});
                 dispatch(recording, routeStep.pipeline, m.arena, {n, k, m.wordOffset, at[0], at[1], at[2], step.gdp.keyDim, bits(step.epsilon), step.gdp.valueDim}, 1);
                 if (step.gdp.valueDim != 0) {   // every step after this one reads the flag, whatever else it reads
                     barrier();

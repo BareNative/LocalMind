@@ -92,6 +92,7 @@ target_sources(localmind_core
         src/core/EngineDense.cpp
         src/core/EngineMock.cpp
         src/core/Sampling.cpp
+        src/core/ComputeProgram.cpp
         src/core/ComputeVulkan.cpp)
 target_compile_features(localmind_core PUBLIC cxx_std_23)
 target_link_libraries(localmind_core PUBLIC Threads::Threads)
@@ -175,6 +176,7 @@ if(LOCALMIND_BUILD_TESTS)
         tests/LayoutTests.cpp
         tests/ScratchTests.cpp
         tests/SegmentTests.cpp
+        tests/FootprintTests.cpp
         tests/SettingsTests.cpp
         tests/BenchmarkTests.cpp
         tests/OptimiseTests.cpp

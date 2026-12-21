@@ -1,0 +1,106 @@
+// SPDX-License-Identifier: EUPL-1.2
+// Author: Ambroise Leclerc
+// Created: 2026-12-21
+//
+// LocalMind — tests
+// Role: Scenarios of what the steps of a program read and write, and of the order a program imposes as a segment.
+// Thread: main thread | Alloc: heap
+// LLM: Pure, no device: the Vulkan backend checks its own accesses against the same footprints (the GPU scenarios run that check)
+
+#include <algorithm>
+#include <cstdint>
+#include <vector>
+
+#include <webfront/testing/bdd/Core.hpp>
+
+#include "Support.hpp"
+
+import lm.compute;
+import lm.segment;
+
+using namespace webfront::bdd;
+namespace compute = lm::compute;
+namespace segment = lm::segment;
+
+namespace {
+
+compute::Geometry geometry() {
+    compute::Geometry g;
+    g.matrix     = [](compute::MatrixId) { return compute::Geometry::Matrix{16, 8, false}; };
+    g.stores     = {64};
+    g.workFloats = 4096;
+    g.latent     = 32;
+    g.hidden     = 64;
+    return g;
+}
+
+using Edges = std::vector<std::uint32_t>;
+
+const Scenario chained{"A program orders its steps by the floats they share", [] {
+    given("two products of one upload, a sum of their results and a download", [] {
+        std::vector<float> in(8), out(16);
+        compute::Program   program;
+        program.upload(in.data(), 100, 8);         // 0
+        program.matvec({0}, 100, 200);             // 1
+        program.matvec({1}, 100, 300);             // 2
+        program.add(200, 300, 16);                 // 3
+        program.download(300, out.data(), 16);     // 4
+        then("the two products are free of each other and the sum waits for both", [&] {
+            const auto s     = compute::segmentOf(program, geometry(), 0);
+            const auto order = segment::order(s);
+            if (!order) return expect(false, "the program is accepted");
+            expect(order->before[1] == Edges{0} && order->before[2] == Edges{0}, "each product waits for the upload alone");
+            expect(order->before[3] == Edges{1, 2}, "the sum waits for both products");
+            expect(order->before[4] == Edges{3}, "the download waits for the sum");
+        });
+    });
+}};
+
+const Scenario state{"The session bytes a program writes are those below the scratch and in its stores", [] {
+    given("a program that updates the state, saves it and computes in the scratch", [] {
+        compute::Program program;
+        program.roundBf16(10, 20);                // state
+        program.copy(10, 1000, 20);               // scratch
+        program.save(10, {0}, 4, 20);             // store
+        program.copy(510, 2000, 4);               // across nothing: scratch only written
+        program.zero(508, 8);                     // over the boundary at 512
+        then("the rollback ranges are the state ones, in bytes", [&] {
+            const auto s = compute::segmentOf(program, geometry(), 512);
+            expect(segment::order(s).has_value(), "the program is accepted");
+            const std::vector<segment::Range> expected{{0, 40, 120}, {0, 2032, 2048}, {2, 16, 96}};
+            expect(segment::stateWrites(s) == expected, "state, then the store");
+        });
+    });
+}};
+
+const Scenario stopping{"Every computing step of a stopping program waits for who sets its flag", [] {
+    given("a router that may halt, then a rounding and a copy of unrelated floats", [] {
+        compute::Program program;
+        program.stopAtFlag();
+        program.route({0}, 100, 16, 2, false, 1.0F, 200, 300, 1);   // 0: may write the flag
+        program.roundBf16(400, 4);                                  // 1
+        program.copy(500, 600, 4);                                  // 2
+        then("the rounding reads the flag, the copy does not", [&] {
+            const auto order = segment::order(compute::segmentOf(program, geometry(), 0));
+            if (!order) return expect(false, "the program is accepted");
+            expect(order->before[1] == Edges{0}, "the rounding follows the router");
+            expect(order->before[2].empty(), "a transfer happens whatever the flag says");
+        });
+    });
+}};
+
+const Scenario refused{"A program that leaves the working memory or writes over its input is refused as a segment", [] {
+    given("two faulty programs", [] {
+        then("both are refused before any device sees them", [] {
+            compute::Program beyond, overlapping;
+            beyond.zero(4090, 16);
+            overlapping.copy(0, 4, 8);
+            const auto first = segment::order(compute::segmentOf(beyond, geometry(), 0));
+            expect(!first && first.error().fault == segment::Fault::outOfBounds, "past the working memory");
+            const auto second = segment::order(compute::segmentOf(overlapping, geometry(), 0));
+            expect(!second && second.error().fault == segment::Fault::overlap, "a copy over its source");
+        });
+    });
+}};
+
+}   // namespace

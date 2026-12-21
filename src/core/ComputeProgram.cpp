@@ -1,0 +1,246 @@
+// SPDX-License-Identifier: EUPL-1.2
+// Author: Ambroise Leclerc
+// Created: 2026-12-21
+//
+// LocalMind — core
+// Role: What each step of a program reads and writes, and the program as a segment (lm.segment).
+// Thread: any (pure functions) | Alloc: heap (none per step in footprint())
+// LLM: Must declare all a shader touches, as ComputeVulkan.cpp records it: that file refuses an access beyond the footprint, so change both together (tests/FootprintTests.cpp)
+
+module;
+#include <algorithm>
+#include <cstddef>
+#include <cstdint>
+#include <string>
+#include <utility>
+#include <vector>
+module lm.compute;
+import lm.segment;
+
+namespace lm::compute {
+
+namespace {
+
+    const char* nameOf(Program::Kind kind) {
+        static constexpr const char* names[] = {"upload", "download", "zero", "copy", "save", "restore", "matvec", "roundBf16", "fakeQuantFp8", "gdpConvolve", "gdpRecur", "gdpGate",
+                                                "mixStreams", "writeStreams", "rmsNorm", "clampedRelu2", "add", "fp8Rows", "layerNorm", "indexerScores", "topK", "sparseAttend",
+                                                "route", "routedProducts", "mixExperts", "mark"};
+        const auto index = static_cast<std::size_t>(kind);
+        return index < std::size(names) ? names[index] : "step";
+    }
+
+    /// Whether a step runs shaders, which a stopping program makes read its flag.
+    bool computes(Program::Kind kind) {
+        using Kind = Program::Kind;
+        return kind != Kind::upload && kind != Kind::download && kind != Kind::zero && kind != Kind::copy && kind != Kind::save && kind != Kind::restore && kind != Kind::mark;
+    }
+
+}   // namespace
+
+Footprint footprint(const Program::Step& step, const Geometry& geometry, bool stopping) {
+    using Kind  = Program::Kind;
+    using Space = Place::Space;
+    Footprint  out;
+    const auto* at = step.at;
+    const std::uint64_t n = step.count;
+
+    const auto work = [](std::uint64_t begin, std::uint64_t count) { return Place{Space::work, {}, nullptr, begin, begin + count}; };
+    const auto put  = [](std::array<Place, Footprint::most>& list, std::size_t& size, const Place& place) {
+        if (place.begin != place.end) list.at(size++) = place;
+    };
+    const auto read  = [&](const Place& place) { put(out.reads, out.readCount, place); };
+    const auto write = [&](const Place& place) { put(out.writes, out.writeCount, place); };
+    const auto update = [&](const Place& place) {   // read, then written over
+        read(place);
+        write(place);
+        out.inPlace = true;
+    };
+    const auto rewrite = [&](std::uint64_t from, std::uint64_t to, std::uint64_t count) {   // may be in place
+        if (from == to) update(work(from, count));
+        else {
+            read(work(from, count));
+            write(work(to, count));
+        }
+    };
+
+    switch (step.kind) {
+    case Kind::upload:
+        read({Space::host, {}, step.from, 0, n});
+        write(work(at[0], n));
+        break;
+    case Kind::download:
+        read(work(at[0], n));
+        write({Space::host, {}, step.to, 0, n});
+        break;
+    case Kind::zero: write(work(at[0], n)); break;
+    case Kind::copy:
+        read(work(at[0], n));
+        write(work(at[1], n));
+        break;
+    case Kind::save:
+        read(work(at[0], n));
+        write({Space::store, step.store, nullptr, at[1], std::uint64_t{at[1]} + n});
+        break;
+    case Kind::restore:
+        read({Space::store, step.store, nullptr, at[0], std::uint64_t{at[0]} + n});
+        write(work(at[1], n));
+        break;
+    case Kind::matvec: {
+        const auto m = geometry.matrix(step.matrix);
+        read(work(at[0], m.columns));
+        write(work(at[1], m.rows));
+        break;
+    }
+    case Kind::roundBf16:
+    case Kind::clampedRelu2: update(work(at[0], n)); break;
+    case Kind::fakeQuantFp8: rewrite(at[0], at[1], n); break;
+    case Kind::mixStreams:
+        read(work(at[0], 3 * n));
+        write(work(at[1], n));
+        break;
+    case Kind::writeStreams:
+        read(work(at[0], n));
+        update(work(at[1], 3 * n));
+        break;
+    case Kind::rmsNorm:
+        rewrite(at[0], at[1], n);
+        write(work(at[2], (n + 63) / 64));
+        break;
+    case Kind::layerNorm:
+        rewrite(at[0], at[1], n);
+        write(work(at[2], 2 * ((n + 63) / 64)));
+        break;
+    case Kind::add:
+        read(work(at[0], n));
+        update(work(at[1], n));
+        break;
+    case Kind::fp8Rows: {
+        const std::uint64_t block = at[3];
+        read(work(at[0], n * block));
+        write(work(at[1], n * (block / 4)));
+        write(work(at[2], n));
+        break;
+    }
+    case Kind::indexerScores: {
+        const std::uint64_t heads = at[5], width = at[6];
+        read(work(at[0], n * (width / 4)));
+        read(work(at[1], n));
+        read(work(at[2], heads * width));
+        read(work(at[3], heads));
+        write(work(at[4], n));
+        break;
+    }
+    case Kind::topK:
+        read(work(at[0], n));
+        write(work(at[1], Program::topKScratch(step.count)));
+        write(work(at[2], at[3]));
+        break;
+    case Kind::sparseAttend: {
+        const std::uint64_t heads = step.gdp.heads, width = step.gdp.valueDim, rows = step.gdp.updates;
+        read(work(at[0], heads * width));
+        read(work(at[1], rows * (width / 4)));
+        read(work(at[2], rows * 2));
+        read(work(at[3], rows * (width / 4)));
+        read(work(at[4], rows * 2));
+        if (at[5] != Program::everyPosition) read(work(at[5], n));
+        write(work(at[6], heads * (n + 1)));
+        write(work(at[7], heads * width));
+        break;
+    }
+    case Kind::route:
+        read(work(at[0], n));
+        read(work(at[1], n));
+        write(work(at[2], 3 * std::uint64_t{step.gdp.heads}));
+        if (step.gdp.valueDim != 0) {   // the flag of the program, which a stopping one also reads
+            write(work(0, 1));
+            out.inPlace = stopping;
+        }
+        break;
+    case Kind::routedProducts:
+        read(work(at[0], 3 * n));
+        read(work(at[1], geometry.latent));
+        write(work(at[2], n * geometry.hidden));
+        write(work(at[3], n * geometry.latent));
+        write(work(at[4], Program::routedScratch(step.count)));
+        break;
+    case Kind::mixExperts: {
+        const std::uint64_t k = at[3];
+        read(work(at[0] + 2 * k, k));
+        read(work(at[1], k * n));
+        write(work(at[2], n));
+        break;
+    }
+    case Kind::gdpConvolve:
+        read(work(at[0], n));
+        update(work(at[1], 3 * n));
+        write(work(at[2], n));
+        break;
+    case Kind::gdpRecur: {
+        const auto&         z     = step.gdp;
+        const std::uint64_t heads = z.heads, keys = heads * z.keyDim, values = heads * z.valueDim;
+        update(work(at[0], values * z.keyDim));
+        read(work(at[1], keys));
+        read(work(at[2], keys * z.updates));
+        read(work(at[3], values * z.updates));
+        read(work(at[4], heads * (1 + std::uint64_t{z.updates})));
+        write(work(at[5], values));
+        break;
+    }
+    case Kind::gdpGate: {
+        const std::uint64_t width = std::uint64_t{step.gdp.heads} * step.gdp.valueDim;
+        read(work(at[0], width));
+        read(work(at[1], width));
+        write(work(at[2], width));
+        break;
+    }
+    case Kind::mark: break;
+    }
+    if (stopping && computes(step.kind)) read(work(0, 1));
+    return out;
+}
+
+segment::Segment segmentOf(const Program& program, const Geometry& geometry, std::uint64_t sessionFloats) {
+    constexpr std::uint64_t bytes   = sizeof(float);
+    const std::uint64_t     session = std::min(sessionFloats, geometry.workFloats);
+    segment::Segment        out;
+    out.buffers = {{"session state", session * bytes, segment::Lifetime::session}, {"scratch", (geometry.workFloats - session) * bytes, segment::Lifetime::scratch}};
+    for (std::size_t s = 0; s < geometry.stores.size(); ++s) out.buffers.push_back({"store " + std::to_string(s), geometry.stores[s] * bytes, segment::Lifetime::session});
+    std::vector<std::pair<const float*, segment::BufferId>> hosts;
+    const auto hostOf = [&](const float* pointer, std::uint64_t floats) {
+        for (const auto& [known, id] : hosts)
+            if (known == pointer) {
+                out.buffers[id].size = std::max(out.buffers[id].size, floats * bytes);
+                return id;
+            }
+        const auto id = static_cast<segment::BufferId>(out.buffers.size());
+        out.buffers.push_back({"host " + std::to_string(hosts.size()), floats * bytes, segment::Lifetime::host});
+        hosts.emplace_back(pointer, id);
+        return id;
+    };
+    const auto add = [&](std::vector<segment::Range>& list, const Place& place) {
+        switch (place.space) {
+        case Place::Space::host: list.push_back({hostOf(place.host, place.end), place.begin * bytes, place.end * bytes}); return;
+        case Place::Space::store: list.push_back({static_cast<segment::BufferId>(2 + place.store.value), place.begin * bytes, place.end * bytes}); return;
+        case Place::Space::work:   // the two halves of the working memory are two buffers
+            if (place.begin < session) list.push_back({0, place.begin * bytes, std::min(place.end, session) * bytes});
+            if (place.end > session) list.push_back({1, (std::max(place.begin, session) - session) * bytes, (place.end - session) * bytes});
+            return;
+        }
+    };
+    out.nodes.reserve(program.steps().size());
+    for (const auto& step : program.steps()) {
+        const Footprint touched = footprint(step, geometry, program.stops());
+        segment::Node   node;
+        node.operation = nameOf(step.kind);
+        node.inPlace   = touched.inPlace;
+        for (const Place& place : touched.read()) add(node.reads, place);
+        for (const Place& place : touched.written()) add(node.writes, place);
+        if (step.kind == Program::Kind::roundBf16) node.arithmetic.rounding = segment::Rounding::bf16;
+        if (step.kind == Program::Kind::fakeQuantFp8 || step.kind == Program::Kind::fp8Rows) node.arithmetic.rounding = segment::Rounding::fp8;
+        if (step.kind == Program::Kind::matvec) node.arithmetic.sumsMayReorder = geometry.matrix(step.matrix).sumsMayReorder;
+        out.nodes.push_back(std::move(node));
+    }
+    return out;
+}
+
+}   // namespace lm::compute
