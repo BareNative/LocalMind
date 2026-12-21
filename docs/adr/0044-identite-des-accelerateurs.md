@@ -1,4 +1,4 @@
-# 0040. Identifier les accélérateurs sans réunir ce qui est incertain
+# 0044. Identifier les accélérateurs sans réunir ce qui est incertain
 
 - **Statut** : proposée
 - **Date** : 2026-12-21

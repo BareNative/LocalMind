@@ -5,7 +5,7 @@
 // LocalMind — core
 // Role: Catalogue of the accelerators: the views the APIs give of the adapters, sorted into pieces of hardware and memory domains.
 // Thread: any (pure functions) | Alloc: heap
-// LLM: Never merge two views that no identifier shows to be one, and never add the memory of two views (docs/adr/0040)
+// LLM: Never merge two views that no identifier shows to be one, and never add the memory of two views (docs/adr/0044)
 
 module;
 #include <algorithm>
