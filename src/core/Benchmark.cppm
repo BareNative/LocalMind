@@ -3,12 +3,13 @@
 // Created: 2026-12-20
 //
 // LocalMind — core
-// Role: Measures configurations of settings on this machine with a fixed set of prompts: speeds, load time, memory, cache and drafter figures, and the divergence from a reference.
+// Role: Measures configurations of settings on this machine with a fixed set of prompts: speeds, load time, memory, cache and drafter figures, the divergence from a reference, and paired comparisons.
 // Thread: the caller's, one measurement at a time, plus one sampling the memory of the process | Alloc: heap
 // LLM: Figures of two configurations compare only when each run starts from the same state (restartCaches, greedy, same prompts): keep it so
 
 module;
 #include <algorithm>
+#include <array>
 #include <atomic>
 #include <chrono>
 #include <cmath>
@@ -19,12 +20,17 @@ module;
 #include <memory>
 #include <stdexcept>
 #include <string>
+#include <string_view>
 #include <thread>
 #include <utility>
 #include <vector>
 export module lm.bench;
 import lm.engine;
+import lm.image;
 import lm.json;
+import lm.paired;
+import lm.routes;
+import lm.timeline;
 import lm.settings;
 import lm.tokenizer;
 import lm.util;
@@ -32,7 +38,8 @@ import lm.util;
 export namespace lm::bench {
 
 struct Prompt {
-    std::string name, text;
+    std::string                           name, text;
+    std::shared_ptr<const image::Picture> picture = {};
 };
 
 struct Level {
@@ -58,6 +65,7 @@ using Loader = std::function<Loaded(const settings::Values&)>;
 struct Hooks {
     std::function<void(double fraction, const std::string& stage)> progress;
     std::function<bool()>                                          cancelled;
+    std::function<bool()>                                          evict;   // drops the model from the page cache; false: could not
 };
 
 /// The speeds of the first measured run of a configuration: true drops it without the other runs, clearly beaten as it is.
@@ -144,6 +152,19 @@ private:
 /// on. Returns {level, promptSet, tokens, runs, cancelled, configurations: [...]}.
 Json measure(const std::vector<settings::Values>& configurations, const Level& level, const Loader& load, const Hooks& hooks = {});
 
+/// The paired comparison of two configurations (docs/inference/mesures.md).
+struct Protocol {
+    unsigned pairs = static_cast<unsigned>(paired::minimumPairs), warmups = 3;
+    bool     traceSecond = false;   // record the spans of the second arm: what the instrumentation costs
+    bool     withImage   = false;   // add a prompt that shows a picture
+    bool     fixedRoutes = false;   // both arms follow the experts the first one chose (lm.routes)
+};
+
+/// Cold starts of both arms, their warm-ups, then `protocol.pairs` pairs run A B, B A, and so on. Returns the runs, the ratios
+/// of each metric with their intervals, and the verdict; `cancelled` true when it was stopped. Throws when an arm cannot
+/// load or lacks what the protocol asks.
+Json compare(const settings::Values& first, const settings::Values& second, const Protocol& protocol, Level level, const Loader& load, const Hooks& hooks = {});
+
 }   // namespace lm::bench
 
 namespace lm::bench {
@@ -181,6 +202,7 @@ namespace {
     struct Run {
         double        promptTokens = 0, promptSeconds = 0, generatedTokens = 0, generationSeconds = 0;
         std::uint64_t hits = 0, misses = 0, drafted = 0, accepted = 0, storageBytes = 0;
+        double        draftSeconds = 0;
         Outputs       outputs;
         // What a caller sees, from the clock at each token it is given.
         std::vector<double> firstToken, gaps;   // per prompt; between two tokens of one answer
@@ -188,16 +210,22 @@ namespace {
         std::uint64_t       answered      = 0;  // tokens given to the caller
     };
 
-    /// Every prompt, each as a conversation of its own, from the same state of the caches.
-    bool readPrompts(engine::Engine& engine, const Level& level, const engine::SamplingOptions& sampling, const std::function<bool()>& cancelled, const std::function<void()>& step, Run& out) {
+    /// Every prompt, each as a conversation of its own, from the same state of the caches. `around(p, false)` is called
+    /// before prompt p and `around(p, true)` after it.
+    bool readPrompts(engine::Engine& engine, const Level& level, const engine::SamplingOptions& sampling, const std::function<bool()>& cancelled, const std::function<void()>& step, Run& out,
+                     const std::function<void(std::size_t, bool)>& around = {}) {
         engine.restartCaches();
-        for (const auto& prompt : level.prompts) {
+        for (std::size_t p = 0; p < level.prompts.size(); ++p) {
+            const auto& prompt = level.prompts[p];
             if (cancelled && cancelled()) return false;
             engine.reset();
             auto& ids = out.outputs.emplace_back();
             const double asked = util::seconds();
             double       last  = asked;
-            const auto   stats = engine.generate({{"user", prompt.text}}, sampling, [&](const engine::TokenEvent& event) {
+            ChatMessage message{"user", prompt.text};
+            if (prompt.picture) message.parts = {{prompt.text, {}}, {{}, prompt.picture}};
+            if (around) around(p, false);
+            const auto stats = engine.generate({message}, sampling, [&](const engine::TokenEvent& event) {
                 const double now = util::seconds();
                 if (ids.empty()) out.firstToken.push_back(now - asked);
                 else out.gaps.push_back(now - last);
@@ -205,6 +233,7 @@ namespace {
                 ids.push_back(event.id);
                 return true;
             });
+            if (around) around(p, true);
             if (stats.stopReason == "cancelled") return false;
             // A response of no token still took its time: left out, the others would look faster.
             out.answerSeconds += (ids.empty() ? util::seconds() : last) - asked;
@@ -218,6 +247,7 @@ namespace {
             out.misses += stats.expertMisses;
             out.drafted += stats.draftedTokens;
             out.accepted += stats.acceptedTokens;
+            out.draftSeconds += stats.draftSeconds;
             step();
         }
         return true;
@@ -354,6 +384,232 @@ Json measure(const std::vector<settings::Values>& configurations, const Level& l
         results.push(std::move(result));
     }
     return session.report(std::move(results));
+}
+
+namespace {
+
+    /// A picture with some detail, the same on every machine.
+    std::shared_ptr<const image::Picture> gradient(std::uint32_t side) {
+        auto picture = std::make_shared<image::Picture>();
+        picture->width = picture->height = side;
+        for (std::uint32_t y = 0; y < side; ++y)
+            for (std::uint32_t x = 0; x < side; ++x)
+                for (const std::uint32_t value : {x * 255 / side, y * 255 / side, ((x / 32 + y / 32) % 2) * 255}) picture->rgb.push_back(static_cast<std::uint8_t>(value));
+        return picture;
+    }
+
+    /// The figures of one run that are compared, and whether a higher one is better.
+    struct Metric {
+        const char* name;
+        bool        higher;
+        double (*of)(const Run&);
+    };
+    constexpr std::array<Metric, 6> metrics{{
+        {"firstTokenSeconds", false, [](const Run& r) { return percentile(r.firstToken, 0.5); }},
+        {"tokenGapP50Seconds", false, [](const Run& r) { return percentile(r.gaps, 0.5); }},
+        {"tokenGapP95Seconds", false, [](const Run& r) { return percentile(r.gaps, 0.95); }},
+        {"secondsPerToken", false, [](const Run& r) { return r.answered > 0 ? r.answerSeconds / static_cast<double>(r.answered) : 0; }},
+        {"promptTokensPerSecond", true, [](const Run& r) { return r.promptSeconds > 0 ? r.promptTokens / r.promptSeconds : 0; }},
+        {"usefulTokensPerSecond", true, [](const Run& r) { return r.answerSeconds > 0 ? static_cast<double>(r.answered) / r.answerSeconds : 0; }},
+    }};
+
+    struct Arm {
+        settings::Values    values;
+        Json                inUse, description, cold;
+        std::vector<Run>    runs;
+        std::uint64_t       peak = 0, spans = 0;
+        bool                stable = true;
+    };
+
+}   // namespace
+
+Json compare(const settings::Values& first, const settings::Values& second, const Protocol& protocol, Level level, const Loader& load, const Hooks& hooks) {
+    if (protocol.pairs == 0) throw std::invalid_argument("a comparison needs at least one pair of runs");
+    if (protocol.withImage) level.prompts.push_back({"image", "Describe this picture.", gradient(224)});
+    std::array<Arm, 2> arms{Arm{.values = first}, Arm{.values = second}};
+    const bool         shared = sameLoad(first, second);
+    Loaded             current;
+    std::size_t        loaded = arms.size();   // the arm `current` was loaded for
+    timeline::Timeline spans;
+    std::vector<std::unique_ptr<routes::FixedRoutes>> followed(level.prompts.size());
+    routes::Recorder   recorder;
+
+    const std::size_t each  = (2 * (protocol.warmups + protocol.pairs + 1)) * level.prompts.size();
+    std::size_t       done  = 0;
+    std::string       stage;
+    const auto        tell  = [&] {
+        if (hooks.progress) hooks.progress(std::min(1.0, static_cast<double>(done) / static_cast<double>(each)), stage);
+    };
+    const auto step      = [&] { ++done, tell(); };
+    bool       stopped   = false;
+    const auto cancelled = [&] { return stopped = stopped || (hooks.cancelled && hooks.cancelled()); };
+    const auto sampling  = [&](const Arm& arm) {
+        engine::SamplingOptions out;
+        out.temperature = 0;
+        out.maxTokens   = level.tokens;
+        out.cancelled   = hooks.cancelled;
+        engine::apply(arm.values, out);
+        return out;
+    };
+    const auto configure = [&](const Arm& arm) {
+        current.engine->setThreads(static_cast<unsigned>(arm.values.get("threads").asInt(0)));
+        current.engine->setPromptChunk(static_cast<std::size_t>(arm.values.get("promptChunk").asInt(static_cast<std::int64_t>(settings::defaultPromptChunk))));
+    };
+    const auto loadArm = [&](std::size_t a) {
+        current.engine.reset();   // the memory of the other is given back before this one is taken
+        current = load(arms[a].values);
+        loaded  = a;
+    };
+
+    // One run of an arm on the engine at hand. With fixed routes, the first run of all records them.
+    bool       haveRoutes = false;
+    const auto run        = [&](std::size_t a, Run& out) {
+        Arm& arm = arms[a];
+        configure(arm);
+        const bool recording = protocol.fixedRoutes && !haveRoutes, traced = protocol.traceSecond && a == 1;
+        if (traced) spans.clear(), current.engine->setTimeline(&spans);
+        const bool finished = readPrompts(*current.engine, level, sampling(arm), hooks.cancelled, step, out, [&](std::size_t p, bool after) {
+            if (!protocol.fixedRoutes) return;
+            if (recording) {
+                current.engine->setRouteRecorder(after ? nullptr : &recorder);
+                if (after) followed[p] = std::make_unique<routes::FixedRoutes>(recorder.text());
+            }
+            else
+                current.engine->setFixedRoutes(after ? nullptr : followed[p].get());
+        });
+        if (traced) current.engine->setTimeline(nullptr), arm.spans += spans.spans().size();
+        haveRoutes = haveRoutes || (recording && finished);
+        stopped    = stopped || !finished;
+        return finished;
+    };
+
+    // Cold starts, measured apart: the model out of the page cache, the load, then the first token of the first prompt.
+    for (std::size_t a = 0; a < arms.size() && !cancelled(); ++a) {
+        Arm& arm = arms[a];
+        stage    = std::string("cold start of ") + (a == 0 ? "A" : "B");
+        tell();
+        current.engine.reset();
+        const bool   evicted = hooks.evict && hooks.evict();
+        const double start   = util::seconds();
+        loadArm(a);
+        const double loadSeconds = util::seconds() - start;
+        configure(arm);
+        Level one = level;
+        one.prompts.resize(1);
+        Run cold;
+        if (!readPrompts(*current.engine, one, sampling(arm), hooks.cancelled, step, cold)) stopped = true;
+        arm.cold        = Json::object().set("loadSeconds", loadSeconds).set("firstTokenSeconds", percentile(cold.firstToken, 0.5)).set("droppedFromPageCache", evicted);
+        arm.inUse       = current.inUse;
+        arm.description = current.engine->description();
+    }
+    // Warm-ups of both arms; with one engine for the two, once it is loaded they share what it warms.
+    for (std::size_t a = 0; a < arms.size() && !cancelled(); ++a) {
+        if (!shared && loaded != a) loadArm(a);
+        for (unsigned w = 0; w < protocol.warmups && !stopped; ++w) {
+            stage = std::string("warm-up of ") + (a == 0 ? "A" : "B");
+            tell();
+            Run ignored;
+            run(a, ignored);
+        }
+    }
+    for (unsigned pair = 0; pair < protocol.pairs && !cancelled(); ++pair) {
+        const std::size_t lead = paired::secondArmFirst(pair) ? 1 : 0;
+        Run               results[2];
+        for (const std::size_t a : {lead, 1 - lead}) {
+            if (cancelled()) break;
+            stage = "pair " + std::to_string(pair + 1) + "/" + std::to_string(protocol.pairs) + ", " + (a == 0 ? "A" : "B");
+            tell();
+            if (!shared && loaded != a) {   // a new load: one run to warm it, not measured
+                loadArm(a);
+                Run ignored;
+                if (!run(a, ignored)) break;
+            }
+            Watch watch;
+            if (!run(a, results[a])) break;
+            arms[a].peak = std::max(arms[a].peak, watch.stop());
+        }
+        if (stopped) break;
+        for (std::size_t a = 0; a < arms.size(); ++a) {
+            if (!arms[a].runs.empty()) arms[a].stable = arms[a].stable && arms[a].runs.front().outputs == results[a].outputs;
+            arms[a].runs.push_back(std::move(results[a]));
+        }
+    }
+
+    const bool drafting = arms[0].description["drafter"].asBool(false) || arms[1].description["drafter"].asBool(false);
+    // Declared before any run: with a drafter the tokens come in bursts, and the gap between two says nothing.
+    const std::string primaryName = drafting ? "secondsPerToken" : "tokenGapP50Seconds";
+    Json              comparison  = Json::object();
+    paired::Estimate  primary;
+    std::vector<paired::Estimate> guards;
+    for (const auto& metric : metrics) {
+        std::vector<double> a, b;
+        for (const auto& r : arms[0].runs) a.push_back(metric.of(r));
+        for (const auto& r : arms[1].runs) b.push_back(metric.of(r));
+        const auto e = paired::estimate(a, b);
+        if (primaryName == metric.name) primary = e;
+        else if (std::string_view(metric.name) == "firstTokenSeconds" || (!drafting && std::string_view(metric.name) == "tokenGapP95Seconds")) guards.push_back(e);
+        comparison.set(metric.name, Json::object()
+                                        .set("a", percentile(a, 0.5))
+                                        .set("b", percentile(b, 0.5))
+                                        .set("ratio", e.pairs > 0 ? Json(e.ratio) : Json())
+                                        .set("low", e.pairs > 0 ? Json(e.low) : Json())
+                                        .set("high", e.pairs > 0 ? Json(e.high) : Json())
+                                        .set("pairs", static_cast<std::uint64_t>(e.pairs))
+                                        .set("higherIsBetter", metric.higher));
+    }
+
+    Json described = Json::array();
+    for (auto& arm : arms) {
+        std::uint64_t drafted = 0, accepted = 0, answered = 0, storage = 0;
+        double        draftSeconds = 0;
+        Json          runs         = Json::array();
+        for (const auto& r : arm.runs) {
+            Json one = Json::object();
+            for (const auto& metric : metrics) one.set(metric.name, metric.of(r));
+            runs.push(std::move(one));
+            drafted += r.drafted, accepted += r.accepted, answered += r.answered, storage += r.storageBytes, draftSeconds += r.draftSeconds;
+        }
+        Json out = Json::object()
+                       .set("settings", arm.values.toJson())
+                       .set("inUse", arm.inUse)
+                       .set("engine", arm.description)
+                       .set("cold", arm.cold)
+                       .set("stable", arm.stable)
+                       .set("peakRamBytes", arm.peak)
+                       .set("vramBytes", arm.description["vramBytes"])
+                       .set("storageReadBytesPerRun", arm.runs.empty() ? 0 : storage / arm.runs.size())
+                       .set("runs", std::move(runs));
+        if (drafted > 0)
+            out.set("speculation", Json::object()
+                                       .set("acceptedDraftRate", static_cast<double>(accepted) / static_cast<double>(drafted))
+                                       .set("draftSecondsPerToken", answered > 0 ? draftSeconds / static_cast<double>(answered) : 0));
+        if (protocol.traceSecond) out.set("spansRecorded", arm.spans);
+        described.push(std::move(out));
+    }
+
+    Json names = Json::array();
+    for (const auto& prompt : level.prompts) names.push(prompt.name);
+    const std::size_t measured = arms[0].runs.size();
+    return Json::object()
+        .set("protocol", Json::object()
+                             .set("pairs", protocol.pairs)
+                             .set("warmups", protocol.warmups)
+                             .set("primary", primaryName)
+                             .set("adoptBelow", paired::adoptBelow)
+                             .set("rejectAbove", paired::rejectAbove)
+                             .set("image", protocol.withImage)
+                             .set("fixedRoutes", protocol.fixedRoutes)
+                             .set("tracedSecond", protocol.traceSecond))
+        .set("level", level.name)
+        .set("promptSet", promptSet)
+        .set("prompts", std::move(names))
+        .set("tokens", level.tokens)
+        .set("measuredPairs", static_cast<std::uint64_t>(measured))
+        .set("cancelled", stopped)
+        .set("arms", std::move(described))
+        .set("comparison", std::move(comparison))
+        .set("verdict", paired::verdict(primary, guards))
+        .set("divergences", measured > 0 ? divergences(level, arms[0].runs.front().outputs, arms[1].runs.front().outputs) : Json::array());
 }
 
 Level level(const std::string& name) {

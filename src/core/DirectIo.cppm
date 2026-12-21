@@ -126,6 +126,21 @@ private:
 #endif
 };
 
+/// Asks the system to drop the pages of a file from its cache, so that a next load reads the storage again. False where
+/// there is no such request (Windows, macOS) or it fails; pages a process still maps stay.
+bool dropCached(const std::string& path) {
+#if defined(__linux__)
+    const int fd = ::open(path.c_str(), O_RDONLY);
+    if (fd < 0) return false;
+    const bool dropped = posix_fadvise(fd, 0, 0, POSIX_FADV_DONTNEED) == 0;
+    ::close(fd);
+    return dropped;
+#else
+    (void)path;
+    return false;
+#endif
+}
+
 /// A weight file mapped read-only. Pages come from the page cache: the system memory is the RAM tier, the
 /// file the SSD tier, with no copy between the two.
 class MappedFile {

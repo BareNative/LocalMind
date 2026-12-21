@@ -95,6 +95,9 @@ void usage() {
               "      [--level quick|thorough] [the settings below]\n"
               "      [--no-reference]           do not measure the CPU reference the outputs are compared with\n"
               "      [--optimise]               search the fastest settings, keeping those given; later loads apply them\n"
+              "      [--against <id>=<value>]   compare those settings with the same so changed, in paired runs (repeatable)\n"
+              "      [--trace-overhead]         compare them with themselves traced: what the instrumentation costs\n"
+              "      [--pairs n] [--with-image] [--fixed-routes]   of a comparison (docs/inference/mesures.md)\n"
               "  --benchmark-results <owner/name>   print the results kept for a model, and why any is out of date\n"
               "\n"
               "  --probe                        print the hardware inventory as JSON and exit\n"
@@ -176,6 +179,17 @@ int main(int argc, char** argv) {
             oneShot          = "benchmarkResults";
             oneShotArguments = "{\"repository\":\"" + next() + "\"}";
         }
+        else if (a == "--against") {
+            measuring.against.push_back(next());
+            if (const auto problem = lm::api::checkSetting(measuring.against.back()); !problem.empty()) {
+                std::fprintf(stderr, "localmind: --against: %s\n", problem.c_str());
+                return 2;
+            }
+        }
+        else if (a == "--trace-overhead") measuring.traceOverhead = true;
+        else if (a == "--pairs") measuring.pairs = static_cast<unsigned>(std::stoul(next()));
+        else if (a == "--with-image") measuring.withImage = true;
+        else if (a == "--fixed-routes") measuring.fixedRoutes = true;
         else if (a == "--no-reference") measuring.reference = false;
         else if (a == "--optimise") measuring.optimise = true;
         else if (a == "--cpu") run.settings.push_back("device=cpu");
