@@ -68,8 +68,9 @@ namespace {
         std::string lock() {
 #if defined(_WIN32)
             // A process locks no more than its minimum working set: that is raised first.
-            SIZE_T low = 0, high = 0;
-            if (!GetProcessWorkingSetSize(GetCurrentProcess(), &low, &high) || !SetProcessWorkingSetSize(GetCurrentProcess(), low + size + (1U << 20), std::max(high, low + size + (2U << 20))))
+            // Both limits are put back by unlock(), which every path out goes through.
+            if (!GetProcessWorkingSetSize(GetCurrentProcess(), &low, &high) ||
+                !(raised = SetProcessWorkingSetSize(GetCurrentProcess(), low + size + (1U << 20), std::max<SIZE_T>(high, low + size + (2U << 20))) != 0))
                 return "the working set could not be raised (" + std::to_string(GetLastError()) + ")";
             if (!VirtualLock(data, size)) return "VirtualLock failed (" + std::to_string(GetLastError()) + ")";
 #else
@@ -79,11 +80,12 @@ namespace {
             return {};
         }
         void unlock() {
-            if (!locked) return;
 #if defined(_WIN32)
-            VirtualUnlock(data, size);
+            if (locked) VirtualUnlock(data, size);
+            if (raised) SetProcessWorkingSetSize(GetCurrentProcess(), low, high);
+            raised = false;
 #else
-            munlock(data, size);
+            if (locked) munlock(data, size);
 #endif
             locked = false;
         }
@@ -93,6 +95,10 @@ namespace {
 
     private:
         bool locked = false;
+#if defined(_WIN32)
+        SIZE_T low = 0, high = 0;   // the working-set limits before the lock
+        bool   raised = false;
+#endif
     };
 
     struct Probe {
@@ -318,8 +324,9 @@ std::vector<UploadTiming> measureUploadRoutes(int vulkanIndex, std::uint64_t byt
         const auto    start = std::chrono::steady_clock::now();
         if (pointerProperties == nullptr || pointerProperties(probe.device, VK_EXTERNAL_MEMORY_HANDLE_TYPE_HOST_ALLOCATION_BIT_EXT, arena.data, &types) != VK_SUCCESS || types.memoryTypeBits == 0)
             out[2].reason = "the driver does not import these pages";
-        else if (!probe.make(arena.size, 0, 0, imported, arena.data, types.memoryTypeBits))
-            out[2].reason = "the import of the arena was refused";
+        // Coherent only: the arena is written by the processor and never mapped, so nothing would flush it.
+        else if (!probe.make(arena.size, VK_MEMORY_PROPERTY_HOST_COHERENT_BIT, 0, imported, arena.data, types.memoryTypeBits))
+            out[2].reason = "the import of the arena was refused, or offers no coherent memory";
         else {
             out[2].setupSeconds = since(start);
             time(out[2], [&](std::size_t s) { return probe.copy(imported.buffer, s * slot, local.buffer, 0, bytes); });
