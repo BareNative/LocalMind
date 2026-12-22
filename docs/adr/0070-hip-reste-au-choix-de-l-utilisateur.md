@@ -1,4 +1,4 @@
-# 0067. HIP reste au choix de l'utilisateur, et Vulkan le défaut sur les cartes AMD
+# 0070. HIP reste au choix de l'utilisateur, et Vulkan le défaut sur les cartes AMD
 
 - **Statut** : proposée
 - **Date** : 2026-12-22

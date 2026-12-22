@@ -1,6 +1,6 @@
 # Cartes AMD par HIP
 
-[Architecture](README.md) · [Protocole de mesure](mesures.md) · [ADR 0060](../adr/0060-ouvrir-le-runtime-hip-a-l-execution.md), [ADR 0067](../adr/0067-hip-reste-au-choix-de-l-utilisateur.md)
+[Architecture](README.md) · [Protocole de mesure](mesures.md) · [ADR 0060](../adr/0060-ouvrir-le-runtime-hip-a-l-execution.md), [ADR 0070](../adr/0070-hip-reste-au-choix-de-l-utilisateur.md)
 
 `localmind --hip` dit ce que montre le runtime de la machine. `--device-api hip` demande au moteur de s'en servir ; quand HIP
 ne peut pas, Vulkan calcule et la raison est donnée.
