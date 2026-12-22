@@ -80,8 +80,8 @@ const Scenario readRoutes{"Every read route gives the arena the bytes of the fil
                 }
             }
             catch (const std::runtime_error& e) {
-                // A kernel or a container may refuse io_uring; every other route listed for a system must run on it.
-                expect(route.name.starts_with("uring"), "only io_uring may be refused");
+                // A kernel or a container may refuse io_uring, and Windows 10 has no I/O ring; every other route listed for a system must run.
+                expect(route.name.starts_with("uring") || route.name == "ioring", "only io_uring and, before Windows 11, the I/O ring may be refused");
                 std::cout << route.name << " is not available here: " << e.what() << '\n';
             }
         }

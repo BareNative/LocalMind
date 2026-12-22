@@ -505,6 +505,7 @@ std::vector<Route> routes() {
     out.push_back({"uring-sqpoll", reads::uring({.sqPoll = true}), false});
 #elif defined(_WIN32)
     out.push_back({"iocp", reads::completionPorts(), false});
+    out.push_back({"ioring", reads::ioRing(), false});
 #elif defined(__APPLE__)
     out.push_back({"dispatch", reads::dispatchChannels(), false});
     out.push_back({"rdadvise", reads::advised(readers), false});
