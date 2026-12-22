@@ -143,6 +143,35 @@ struct RunOptions {
 /// Replays the cache decisions of a recording of routes against the policy of this build: the counts and the differences as
 /// JSON ({"error": ...} on failure). Needs no model and no start().
 std::string replayRoutes(const std::string& file);
+/// Command-line read benchmark (lm.readbench): replays expert reads through each read route.
+struct ReadBenchmarkOptions {
+    std::string              target;       // a weight file, a model directory or a local repository
+    std::string              recording;    // routes to replay (--record-routes); empty: a synthetic pattern
+    std::vector<std::string> routes;       // names; empty: all of them
+    double                   gapSeconds = -1;   // pause before each burst; negative: those of the recording, else 10 ms
+    unsigned                 bursts = 256, passes = 2, loadThreads = 0;
+    bool                     keepAwake = true, verify = true;
+    bool                     byPosition = false;   // the experts of a burst are asked in the order they lie in the files
+};
+/// The figures of each route as JSON ({"error": ...} on failure). A repository needs start(); a path does not.
+std::string readBenchmark(const ReadBenchmarkOptions& options);
+
+/// What an arena of experts left alone under memory pressure costs to use again, pageable and locked (lm.readbench), as
+/// JSON; same targets and failures as readBenchmark.
+std::string arenaPaging(const std::string& target, unsigned long long arenaMib = 1024, unsigned long long pressureMib = 1024);
+
+/// What each weight file of the target and its volume offer to expert reads (lm.readcaps), with the read times by size
+/// and number in flight on the largest one; same targets and failures as readBenchmark.
+std::string readCapability(const std::string& target);
+
+/// What other ways of scheduling expert reads could have done on a recording of routes (lm.readsched), as JSON
+/// ({"error": ...} on failure). Needs no model and no start().
+std::string scheduleRoutes(const std::string& file);
+
+/// What each Vulkan adapter does of host memory given to it (VK_EXT_external_memory_host), compared with the staged upload,
+/// as JSON ({"error": ...} without an adapter). Needs no model and no start().
+std::string hostImport(unsigned long long arenaMib = 256);
+
 /// Returns the statistics of the run as JSON ({"error": ...} on failure). `out(text, reasoning)` gets each piece.
 std::string run(const RunOptions& options, const std::function<void(const std::string& text, bool reasoning)>& out,
                 const std::function<void(double fraction, const std::string& stage)>& progress = {});

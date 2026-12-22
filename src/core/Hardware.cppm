@@ -345,6 +345,29 @@ struct DeviceBudget {
 /// memory is allocated up to `bound` to find out, and given back.
 DeviceBudget deviceBudget(int vulkanIndex, std::uint64_t bound = unknownBudgetBound);
 
+// --- Host memory given to the device (VK_EXT_external_memory_host), implemented in Gpu.cpp --------------------------
+
+struct HostImportPoint {
+    std::uint64_t bytes = 0;
+    double        stagedMs = 0, importedMs = 0;   // medians: the copy into the staging buffer and the transfer, the transfer alone
+};
+struct HostImport {
+    int           vulkanIndex = -1;
+    bool          extension   = false;
+    std::uint64_t alignment   = 0;       // minImportedHostPointerAlignment: the address and the size of what is imported
+    bool          imported    = false;
+    bool          verified    = false;   // what the host wrote after the import is what the device copies
+    std::uint64_t arenaBytes  = 0;
+    double        importMs    = 0;       // of the whole region, paid once
+    double        submissionMsBefore = 0, submissionMsImported = 0;   // of a 4 KiB staged copy, without and with the region
+    std::vector<HostImportPoint> points;
+    std::string                  error;
+};
+/// Imports a region of `arenaBytes` of host memory into the adapter, as an expert arena would be, and compares the copy to
+/// device memory from it with the copy through a staging buffer. The import borrows the memory: the region outlives the
+/// buffer and the device memory made of it.
+HostImport probeHostImport(int vulkanIndex, std::uint64_t arenaBytes = std::uint64_t{256} << 20);
+
 // --- JSON for the interface ------------------------------------------------------------------------------------------
 
 Json toJson(const Inventory& inventory);
@@ -354,5 +377,6 @@ Json toJson(const MemoryBench& bench);
 Json toJson(const DiskBench& bench);
 Json toJson(const ExpertBench& bench);
 Json toJson(const GpuBench& bench);
+Json toJson(const HostImport& probe);
 
 }   // namespace lm::hw

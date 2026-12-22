@@ -19,6 +19,7 @@ module;
 #include <sstream>
 #include <string>
 #include <string_view>
+#include <thread>
 #include <vector>
 #if defined(_WIN32)
 #define LM_POPEN _popen
@@ -34,7 +35,9 @@ module;
 #include <psapi.h>
 #elif defined(__APPLE__)
 #include <mach/mach.h>
+#include <sys/resource.h>
 #else
+#include <sys/resource.h>
 #include <unistd.h>
 #endif
 export module lm.util;
@@ -156,6 +159,43 @@ inline std::filesystem::path hubCacheDirectory() {
     if (const auto home = env("HF_HOME"); !home.empty()) return std::filesystem::path(home) / "hub";
     if (const auto xdg = env("XDG_CACHE_HOME"); !xdg.empty()) return std::filesystem::path(xdg) / "huggingface" / "hub";
     return homeDirectory() / ".cache" / "huggingface" / "hub";
+}
+
+/// Sleeps for `seconds`, as close to it as the system can. Windows wakes a sleeper on its timer tick, about 15.6 ms apart,
+/// so a waitable timer of high resolution is asked there (Windows 10 1803).
+inline void sleepFor(double seconds) {
+    if (seconds <= 0) return;
+#if defined(_WIN32)
+    struct Timer {
+        HANDLE handle = CreateWaitableTimerExW(nullptr, nullptr, CREATE_WAITABLE_TIMER_HIGH_RESOLUTION, TIMER_ALL_ACCESS);
+        ~Timer() {
+            if (handle != nullptr) CloseHandle(handle);
+        }
+    };
+    const Timer timer;   // one per call: MSVC does not link a thread_local with a destructor in a module
+    LARGE_INTEGER                   due{};
+    due.QuadPart = -static_cast<LONGLONG>(seconds * 1.0e7);   // in 100 ns, from now
+    if (timer.handle != nullptr && SetWaitableTimer(timer.handle, &due, 0, nullptr, nullptr, FALSE) != 0) {
+        WaitForSingleObject(timer.handle, INFINITE);
+        return;
+    }
+#endif
+    std::this_thread::sleep_for(std::chrono::duration<double>(seconds));
+}
+
+/// Processor time the whole process has used, in seconds; 0 where it cannot be told.
+inline double processCpuSeconds() {
+#if defined(_WIN32)
+    FILETIME created, exited, kernel, user;
+    if (!GetProcessTimes(GetCurrentProcess(), &created, &exited, &kernel, &user)) return 0;
+    const auto of = [](const FILETIME& t) { return static_cast<double>((static_cast<std::uint64_t>(t.dwHighDateTime) << 32) | t.dwLowDateTime) * 1.0e-7; };
+    return of(kernel) + of(user);
+#else
+    rusage used{};
+    if (getrusage(RUSAGE_SELF, &used) != 0) return 0;
+    const auto of = [](const timeval& t) { return static_cast<double>(t.tv_sec) + static_cast<double>(t.tv_usec) * 1.0e-6; };
+    return of(used.ru_utime) + of(used.ru_stime);
+#endif
 }
 
 /// Memory of this process that is in physical memory now, mapped files included; 0 when the system does not say.
