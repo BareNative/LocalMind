@@ -31,7 +31,7 @@ pas forcément les allocations du pilote de la carte.
 ## Déroulement
 
 1. **Démarrage à froid** de chaque configuration, à part : les fichiers du modèle sont retirés du cache de pages
-   (`droppedFromPageCache` ; Linux et macOS, et c'est une demande que le système peut ne pas suivre), le modèle est chargé,
+   (`droppedFromPageCache` ; Linux, macOS et Windows, et c'est une demande que le système peut ne pas suivre), le modèle est chargé,
    puis le premier prompt est lu : `loadSeconds`, `firstTokenSeconds`.
 2. **Trois courses de chauffe** par configuration, non mesurées.
 3. **Dix paires** au moins (`--pairs`), dans l'ordre A B, B A, A B… : une dérive de la machine pèse sur les deux. Quand les

@@ -136,14 +136,10 @@ const Scenario comparing{"A comparison measures two configurations in alternatin
 
 const Scenario evicting{"A file can be asked out of the page cache where the system has such a request", [] {
     given("a file and a path that does not exist", [] {
-        then("Linux and macOS drop the one and not the other", [] {
+        then("the one is dropped and the other is not", [] {
             const auto path = std::filesystem::temp_directory_path() / ("localmind-evict-" + std::to_string(std::random_device{}()));
             std::ofstream(path) << "abc";
-#if defined(__linux__) || defined(__APPLE__)
             expect(lm::io::dropCached(path.string()), "asked");
-#else
-            expect(!lm::io::dropCached(path.string()), "no such request here");
-#endif
             expect(!lm::io::dropCached(path.string() + ".missing"), "no file");
             std::filesystem::remove(path);
         });

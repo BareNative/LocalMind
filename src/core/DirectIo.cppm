@@ -11,6 +11,7 @@ module;
 #include <cstddef>
 #include <cstdint>
 #include <cstdlib>
+#include <filesystem>
 #include <memory>
 #include <stdexcept>
 #include <string>
@@ -159,10 +160,19 @@ private:
 };
 
 /// Asks the system to drop the pages of a file from its cache, so that a next load reads the storage again: posix_fadvise
-/// on Linux, msync(MS_INVALIDATE) over a mapping of the file on macOS. False where there is no such request (Windows) or it
-/// fails; pages a process still maps may stay.
+/// on Linux, msync(MS_INVALIDATE) over a mapping of the file on macOS, and an unbuffered open of the file on Windows, which
+/// the cache manager answers by giving up what it cached of it (observed, not documented: docs/inference/lectures-bilan.md).
+/// False when it fails; pages a process still maps may stay.
 bool dropCached(const std::string& path) {
-#if defined(__linux__)
+#if defined(_WIN32)
+    // The path is UTF-8, which the A functions read so only in a program whose manifest says it.
+    const std::u8string name(path.begin(), path.end());
+    const HANDLE        file = CreateFileW(std::filesystem::path(name).c_str(), GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, nullptr,
+                                           OPEN_EXISTING, FILE_FLAG_NO_BUFFERING, nullptr);
+    if (file == INVALID_HANDLE_VALUE) return false;
+    CloseHandle(file);
+    return true;
+#elif defined(__linux__)
     const int fd = ::open(path.c_str(), O_RDONLY);
     if (fd < 0) return false;
     const bool dropped = posix_fadvise(fd, 0, 0, POSIX_FADV_DONTNEED) == 0;
@@ -181,9 +191,6 @@ bool dropCached(const std::string& path) {
     }
     ::close(fd);
     return dropped;
-#else
-    (void)path;
-    return false;
 #endif
 }
 
