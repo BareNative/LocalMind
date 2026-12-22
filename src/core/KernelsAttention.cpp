@@ -5,7 +5,7 @@
 // LocalMind — core
 // Role: The sparse attention on the CPU over tiles of cached rows: the scores and the selection of the indexer, and the attention of every head from one reading of the cache.
 // Thread: worker-safe; the public functions use the pool of lm.kernels | Alloc: heap (the scores and the decoded rows of one call)
-// LLM: Every result has the bits of the plain kernels of Kernels.cppm (indexerScoresPlain, attendHead), which stay the reference: the order of each sum is that of dotApart() (docs/adr/0071)
+// LLM: Every result has the bits of the plain kernels of Kernels.cppm (indexerScoresPlain, attendHead), which stay the reference: the order of each sum is that of dotApart() (docs/adr/0071). CMakeLists.txt compiles this unit with -ffp-contract=off: GCC fuses a product and a sum even across statements
 
 module;
 #include <algorithm>
@@ -110,6 +110,32 @@ namespace {
     }
 
 }   // namespace
+
+float dotApart(const float* a, const float* b, std::size_t count) {
+#if defined(LM_AVX2)
+    std::size_t i     = count / 16 * 16;
+    float       total = i == 0 ? 0.0F : dot(a, b, i);
+#else
+    std::size_t i     = 0;
+    float       total = 0;
+#endif
+    for (; i < count; ++i) {
+        const float product = a[i] * b[i];
+        total += product;
+    }
+    return total;
+}
+
+void indexerScoresPlain(const float* queries, const float* weights, std::size_t heads, const QuantizedRows& keys, float* scores) {
+    const std::size_t  width = keys.width();
+    std::vector<float> key(width);
+    for (std::size_t j = 0; j < keys.rows(); ++j) {
+        keys.decode(j, key.data());
+        float score = 0;
+        for (std::size_t h = 0; h < heads; ++h) score += weights[h] * std::max(0.0F, dotApart(queries + h * width, key.data(), width));
+        scores[j] = score;
+    }
+}
 
 void indexerScores(const float* queries, const float* weights, std::size_t heads, const QuantizedRows& keys, float* scores) {
     const std::size_t width = keys.width();

@@ -91,6 +91,7 @@ void fakeQuantFp8(float* x, std::size_t count, std::size_t block);
 float dot(const float* a, const float* b, std::size_t count);
 /// dot() for the sparse attention: what does not go through the registers of AVX2 rounds each product before it adds it, where dot()
 /// leaves the compiler to fuse the two or not. Several of these can be computed side by side with the same bits (docs/adr/0071).
+/// It is in KernelsAttention.cpp, which is compiled without fusion.
 float dotApart(const float* a, const float* b, std::size_t count);
 /// The product of one BF16 row with x, on the calling thread: for callers that already run on the workers.
 float dotBf16(const std::uint16_t* weights, const float* x, std::size_t count);
@@ -678,21 +679,6 @@ float dot(const float* a, const float* b, std::size_t count) {
 #endif
 }
 
-float dotApart(const float* a, const float* b, std::size_t count) {
-#if defined(LM_AVX2)
-    std::size_t i     = count / 16 * 16;
-    float       total = i == 0 ? 0.0F : dot(a, b, i);
-#else
-    std::size_t i     = 0;
-    float       total = 0;
-#endif
-    for (; i < count; ++i) {
-        const float product = a[i] * b[i];
-        total += product;
-    }
-    return total;
-}
-
 float dotBf16(const std::uint16_t* weights, const float* x, std::size_t count) {
     return dotWeights(RowBf16{weights}, x, count);
 }
@@ -1136,17 +1122,6 @@ void QuantizedRows::decode(std::size_t j, float* out) const {
 
 void QuantizedRows::gather(const std::uint32_t* which, std::size_t number, float* out) const {
     for (std::size_t n = 0; n < number; ++n) decode(which[n], out + n * rowWidth);
-}
-
-void indexerScoresPlain(const float* queries, const float* weights, std::size_t heads, const QuantizedRows& keys, float* scores) {
-    const std::size_t  width = keys.width();
-    std::vector<float> key(width);
-    for (std::size_t j = 0; j < keys.rows(); ++j) {
-        keys.decode(j, key.data());
-        float score = 0;
-        for (std::size_t h = 0; h < heads; ++h) score += weights[h] * std::max(0.0F, dotApart(queries + h * width, key.data(), width));
-        scores[j] = score;
-    }
 }
 
 }   // namespace lm::kernels

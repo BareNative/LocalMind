@@ -19,8 +19,10 @@ c'est une seule chaîne d'additions, que seuls plusieurs produits menés ensembl
 - Les lignes du cache sont lues **par tuiles de seize**, décodées une fois, et appliquées à quatre têtes à la fois. L'indexeur et
   l'attention partagent ce noyau ; le décodage se fait dans les fils qui calculent.
 - Chaque somme garde l'ordre de `dot`, mais l'attention creuse a son propre produit, `dotApart` : hors des registres AVX2, il
-  arrondit la multiplication avant l'addition, chacune dans son instruction. `dot` laisse ce choix au compilateur, qui ne fait pas
-  toujours le même ; la vision, le mélangeur et le moteur dense s'en servent et ne changent pas.
+  arrondit la multiplication avant l'addition. Écrire les deux dans deux instructions suffit à Clang, pas à GCC, qui les fusionne
+  quand même : la définition et les tuiles sont donc dans une seule unité, `KernelsAttention.cpp`, compilée avec
+  `-ffp-contract=off`. `dot` laisse ce choix au compilateur ; la vision, le mélangeur et le moteur dense s'en servent et ne
+  changent pas.
 - Le décodage E4M3 est écrit sans table, donc vectorisé par le compilateur.
 - `indexerScoresPlain` et `attendHead` restent la définition. Un scénario compare les deux bit pour bit, en FP8 et en BF16,
   jusqu'à des échelles dont les produits sont sous-normaux.
