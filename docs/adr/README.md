@@ -75,3 +75,4 @@ qui suit les choix existants n'en demande pas.
 | [0058](0058-garder-les-tampons-par-lot-et-le-pool-exclusif.md) | Garder les tampons par lot d'experts et un pool de threads exclusif | proposée |
 | [0059](0059-rien-adopter-du-simd-portable-des-accesseurs-et-des-senders.md) | N'adopter ni le SIMD portable, ni les accesseurs de C++26, ni les senders | proposée |
 | [0065](0065-repli-du-job-macos-sur-un-runner-local.md) | Donner le job macOS à un Mac local quand GitHub n'a pas de runner | proposée |
+| [0066](0066-tenir-le-mac-eveille-tant-que-des-jobs-sont-a-servir.md) | Tenir le Mac éveillé tant que des jobs macOS sont à servir | proposée |
