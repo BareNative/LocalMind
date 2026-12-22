@@ -84,8 +84,16 @@ const Scenario readRoutes{"Every read route gives the arena the bytes of the fil
             expect(store->traffic().failed == 0, "without a failed read");
             ++ran;
             for (int round = 0; round < 4; ++round) {
-                lm::experts::Store closing({file.path.string()}, file.extents, Weights::count * 28'672, 8, 1, route.open);
-                closing.request(all, {});
+                std::unique_ptr<lm::experts::Store> closing;
+                try {   // io_uring may be refused again, while the kernel still counts the memory of the store before
+                    closing = std::make_unique<lm::experts::Store>(std::vector<std::string>{file.path.string()}, file.extents, Weights::count * 28'672, 8, 1, route.open);
+                }
+                catch (const std::runtime_error& e) {
+                    expect(route.name.starts_with("uring"), "only io_uring may be refused when a store is opened again");
+                    std::cout << route.name << " could not be opened again: " << e.what() << '\n';
+                    break;
+                }
+                closing->request(all, {});
             }
         }
         expect(ran >= 2, "the reference routes at least");
