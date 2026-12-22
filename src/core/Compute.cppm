@@ -227,6 +227,11 @@ struct Geometry {
 /// `stopping`: of a program that stops at its flag, whose computing steps all read float 0.
 Footprint footprint(const Program::Step& step, const Geometry& geometry, bool stopping);
 
+/// Throws std::runtime_error with the reason when a step cannot run: sizes it does not take, a place outside its buffer, an output over
+/// what it reads (but for a step that works in place) or over another of its outputs. For a backend that starts the steps as it goes
+/// through them, and so has to refuse a program before its first one.
+void verify(const Program::Step& step, const Geometry& geometry, bool stopping);
+
 /// The program as a segment, one node per step: the working memory below `sessionFloats` and the stores are the state of the
 /// session, the rest is scratch, and each pointer of an upload or a download is a buffer of the host.
 segment::Segment segmentOf(const Program& program, const Geometry& geometry, std::uint64_t sessionFloats);
