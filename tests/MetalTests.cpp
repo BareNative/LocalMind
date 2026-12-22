@@ -197,4 +197,34 @@ const Scenario metalEncoder{"Metal products and attention of the vision encoder 
     });
 }};
 
+const Scenario encoderSpeed{"Speed of the vision operations through each API that drives a device", [] {
+    given("LOCALMIND_TEST_TIMING and every adapter", [&] {
+        then("the matrices and the attention of a block, over 1 024 patches", [&] {
+            if (std::getenv("LOCALMIND_TEST_TIMING") == nullptr) return skip("give LOCALMIND_TEST_TIMING=1 to measure");
+            constexpr std::size_t patches = 1024, width = 2048, hidden = 3 * width, head = 128;
+            std::vector<std::uint16_t> weights(hidden * width);
+            std::mt19937               random(3);
+            for (auto& w : weights) w = static_cast<std::uint16_t>((random() & 0x8000U) | (0x3B00U + random() % 0x80U));
+            std::vector<float> x(patches * width, 0.01F), wide(patches * hidden), out(patches * width);
+            for (const auto& gpu : adapters()) {
+                const auto device = gpu.open();
+                const auto timed  = [&](const char* what, auto&& call) {
+                    std::vector<double> took;
+                    call();
+                    for (const auto began = std::chrono::steady_clock::now(); took.size() < 5 || std::chrono::steady_clock::now() - began < std::chrono::milliseconds(1500);) {
+                        const auto start = std::chrono::steady_clock::now();
+                        call();
+                        took.push_back(std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - start).count());
+                    }
+                    std::ranges::sort(took);
+                    std::printf("| %s | %s | p50 %.1f ms | p95 %.1f ms |\n", device->name().c_str(), what, took[took.size() / 2], took[took.size() * 95 / 100]);
+                };
+                timed("6144 x 2048 by 1024 patches", [&] { device->matmul(weights.data(), hidden, width, x.data(), patches, wide.data()); });
+                timed("2048 x 6144 by 1024 patches", [&] { device->matmul(weights.data(), width, hidden, wide.data(), patches, out.data()); });
+                timed("attention over 1024 patches, 16 heads", [&] { device->attend(wide.data(), wide.data() + patches * width, wide.data() + 2 * patches * width, patches, width, head, out.data()); });
+            }
+        });
+    });
+}};
+
 }   // namespace

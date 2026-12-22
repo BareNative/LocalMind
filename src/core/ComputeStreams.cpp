@@ -187,8 +187,9 @@ namespace {
                 }
                 std::memcpy(encoderUpload.as(encoderWeightBytes), x + at * columns, part * columns * sizeof(float));
                 context->copy(main, encoder.as(encoderWeightBytes), encoderUpload.as(encoderWeightBytes), part * columns * sizeof(float));
-                launch(main, "encoderMatmul", groups(rows, 32), groups(part, 32), encoder.as<const void>(), encoder.as<const void>(encoderWeightBytes), encoder.as<void>(encoderWeightBytes + encoderIoBytes),
-                       narrow(rows), narrow(columns), narrow(part));
+                const bool tiles = context->traits().manyVectors;   // the kernel of a prompt serves here too
+                launch(main, tiles ? "matmatBf16" : "encoderMatmul", groups(rows, tiles ? streams::Traits::tileRows : 32), groups(part, tiles ? streams::Traits::tileVectors : 32), encoder.as<const void>(),
+                       encoder.as<const void>(encoderWeightBytes), encoder.as<void>(encoderWeightBytes + encoderIoBytes), narrow(rows), narrow(columns), narrow(part));
                 context->copy(main, encoderDownload.as(), encoder.as(encoderWeightBytes + encoderIoBytes), part * rows * sizeof(float));
                 finishImmediate();
                 std::memcpy(y + at * rows, encoderDownload.as(), part * rows * sizeof(float));

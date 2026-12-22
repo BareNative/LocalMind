@@ -3,43 +3,9 @@
 // Created: 2026-12-22
 //
 // LocalMind — Metal kernels
-// Role: The two operations of the vision encoder: a matrix by many vectors, and full attention over one head.
+// Role: The full attention of the vision encoder over one head. Its matrices are computed by matmatBf16 (products.metal).
 // Thread: GPU invocations, 64 per threadgroup | Alloc: none
-// LLM: The arithmetic of encoder_matmul.comp and encoder_attend.comp; the order of the sums is free (Device::matmul)
-
-struct EncoderMatmul {
-    device const uint2*  w;
-    device const float4* x;
-    device float*        y;
-    uint                 rows, columns, vectors;
-};
-// Four rows by four vectors per invocation, 32 by 32 per threadgroup.
-KERNEL(encoderMatmul, EncoderMatmul) {
-    const uint row = (group.x * 8u + me % 8u) * 4u, vector_ = (group.y * 8u + me / 8u) * 4u;
-    if (row >= a.rows || vector_ >= a.vectors) return;
-    const uint quads = a.columns / 4u;
-    // Past the last row or vector the same one is read again, and not written.
-    ulong r[4], v[4];
-    for (uint k = 0u; k < 4u; ++k) {
-        r[k] = ulong(min(row + k, a.rows - 1u)) * quads;
-        v[k] = ulong(min(vector_ + k, a.vectors - 1u)) * quads;
-    }
-    float4 sums[4] = {float4(0.0f), float4(0.0f), float4(0.0f), float4(0.0f)};   // of a vector, by row
-    for (uint i = 0u; i < quads; ++i) {
-        float4x4 weights;   // a row of the matrix in each row
-        for (uint k = 0u; k < 4u; ++k) {
-            const uint2  pair = a.w[r[k] + i];
-            const float4 four = as_type<float4>(uint4(pair.x << 16, pair.x & 0xFFFF0000u, pair.y << 16, pair.y & 0xFFFF0000u));
-            for (uint c = 0u; c < 4u; ++c) weights[c][k] = four[c];
-        }
-        for (uint j = 0u; j < 4u; ++j) {
-            const float4 four = a.x[v[j] + i];
-            sums[j]           = fma(weights[3], float4(four.w), fma(weights[2], float4(four.z), fma(weights[1], float4(four.y), fma(weights[0], float4(four.x), sums[j]))));
-        }
-    }
-    for (uint j = 0u; j < min(4u, a.vectors - vector_); ++j)
-        for (uint k = 0u; k < min(4u, a.rows - row); ++k) a.y[ulong(vector_ + j) * a.rows + row + k] = sums[j][k];
-}
+// LLM: The arithmetic of encoder_attend.comp; the order of the sums is free (Device::attend)
 
 struct EncoderAttend {
     device const float4* x;
