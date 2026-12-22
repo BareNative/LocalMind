@@ -26,6 +26,7 @@
 #include "Support.hpp"
 
 import lm.experts;
+import lm.io;
 import lm.reads;
 
 using namespace webfront::bdd;
@@ -306,6 +307,63 @@ const Scenario arenaDrainsOnClose{"Closing the arena waits for the reads in flig
             store.request(all, {});
         }
         expect(true, "closed eight times with reads queued and in flight");
+    });
+}};
+
+const Scenario arenaExtents{"The expert arena reads experts at any offset and refuses those the file does not hold", [] {
+    given("experts at the offsets 0, 1, 4, A-1 and A of a file, A being what a direct read is aligned on", [] {
+        then("each gives its bytes, and a range past the end, empty or wrapping is refused when the store opens", [] {
+            constexpr std::size_t a = 4096, bytes = 6000;
+            const PatternFile     file(a + bytes);
+            for (const std::size_t offset : {std::size_t{0}, std::size_t{1}, std::size_t{4}, a - 1, a}) {
+                lm::experts::Store store({file.path.string()}, {{0, offset, bytes}}, 1 << 20, 1, 1);
+                const auto         batch = store.request(std::vector<std::uint32_t>{0}, {});
+                const auto*        given = batch.wait(0);
+                expect(given != nullptr && std::equal(given, given + bytes, file.content.begin() + static_cast<std::ptrdiff_t>(offset)), "the bytes of the file");
+            }
+            const auto refused = [&](std::uint64_t offset, std::uint64_t length) {
+                try {
+                    lm::experts::Store store({file.path.string()}, {{0, offset, length}}, 1 << 20, 1, 1);
+                    return false;
+                }
+                catch (const std::runtime_error&) {
+                    return true;
+                }
+            };
+            expect(refused(a + 1, bytes), "one byte past the end");
+            expect(refused(0, 0), "an empty expert");
+            expect(refused(UINT64_MAX - 16, 32), "a range that wraps around");
+        });
+    });
+}};
+
+
+// A system read may give fewer bytes than it was asked: the direct reader goes on until it has them or the file ends.
+const Scenario shortReads{"A read that comes back short is finished", [] {
+    given("a source that serves a few bytes at a time", [] {
+        constexpr std::size_t block = lm::io::directAlignment;
+        // What each successive read gives, and where each one was asked.
+        const auto gather = [](std::vector<std::int64_t> gives, std::size_t size, bool direct, std::vector<std::size_t>& asked) {
+            std::size_t next = 0;
+            return lm::io::readAll(size, direct, [&](std::size_t done, std::size_t) -> std::int64_t {
+                asked.push_back(done);
+                return next < gives.size() ? gives[next++] : 0;
+            });
+        };
+        then("aligned parts are added up, and an unaligned one ends a direct read only", [gather] {
+            std::vector<std::size_t> asked;
+            const auto one = static_cast<std::int64_t>(block);
+            expect(gather({one, one, one}, 3 * block, true, asked) == 3 * one && asked == std::vector<std::size_t>{0, block, 2 * block}, "three parts make the whole");
+            asked.clear();
+            expect(gather({one, 100, one}, 3 * block, true, asked) == one + 100 && asked.size() == 2, "a direct read does not resume after the end of the file");
+            asked.clear();
+            expect(gather({100, one}, block + 100, false, asked) == one + 100 && asked == std::vector<std::size_t>{0, 100}, "a cached read goes on from any byte");
+        });
+        then("the end of the file and a failure are told apart", [gather] {
+            std::vector<std::size_t> asked;
+            expect(gather({static_cast<std::int64_t>(block), 0}, 2 * block, true, asked) == static_cast<std::int64_t>(block), "what arrived before the end is given");
+            expect(gather({static_cast<std::int64_t>(block), -1}, 2 * block, true, asked) == -1, "a failed part fails the read");
+        });
     });
 }};
 

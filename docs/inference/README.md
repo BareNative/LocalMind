@@ -9,6 +9,7 @@
 | Comment choisir entre les API natives et Vulkan ? | [Moteurs, publications et couverture des API](etat-de-l-art.md) |
 | Quels objets traversent la frontière C++ ? | [Contrats, migration de Program et évolutions du C++](api.md) |
 | Où aligner, où copier, comment répartir ? | [Mémoire et exécution multi-GPU](placement.md) |
+| Que coûte une autre disposition que celle du checkpoint ? | [Surcoût mémoire et réutilisation nécessaire](dispositions.md) |
 | Dans quel ordre investir et quand renoncer ? | [Expériences, tests et déploiement](evolution.md) |
 | Que rejouer pour comparer des caches ? | [Enregistrement des routes](routes.md) |
 | Comment comparer deux configurations, et qu'a-t-on mesuré ? | [Protocole apparié](mesures.md), [rapports](rapports.md) |

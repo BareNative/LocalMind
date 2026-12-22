@@ -60,6 +60,9 @@ struct LoadOptions {
     /// With a device: chain the steps of a sublayer there, in one submission, the recurrent state staying in its memory
     /// (docs/adr/0018). Off: only the products run on the device, the steps between them on the host - the reference.
     bool devicePrograms = true;
+    /// With a device: flush and invalidate the mapped memory shared with it even where it is coherent (compute::HostMemory),
+    /// so that the path memory that is not coherent needs runs on any adapter. What is computed does not change.
+    bool flushHostMemory = false;
     /// Routed experts the device may cache. 0: the CPU computes them all, so what is computed no longer depends on what was read
     /// before - for comparisons that need the same bits from two readings (docs/adr/0010).
     std::size_t deviceExperts = static_cast<std::size_t>(-1);
@@ -124,6 +127,13 @@ struct Stats {
     std::uint64_t draftedTokens = 0, acceptedTokens = 0;
     double        draftSeconds = 0;
     std::string   stopReason;               // eos, length, cancelled
+    // Temporary buffers of the session (lm.scratch): the most held at once since the load, what alignment added to it, and
+    // what stays allocated.
+    std::uint64_t scratchPeakBytes = 0, scratchPaddingBytes = 0, scratchReservedBytes = 0;
+    // What reading the checkpoint in another form costs, since the load: the copies of the tensors a file places at odd
+    // addresses (lm.layout, padding included), and the matrices rebuilt from the stored weights (FP8 rounding), with their time.
+    std::uint64_t alignmentCopyBytes = 0, convertedBytes = 0;
+    double        conversionSeconds = 0;
 };
 
 struct TokenEvent {
