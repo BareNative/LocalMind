@@ -204,6 +204,18 @@ void mixOutputs(const float* weights, const float* outputs, std::size_t k, std::
 
 /// relu(scale * tanh(x / scale))^2, rounded to BF16: the activation of every feed-forward of Mistral 5.
 void clampedRelu2(float* x, std::size_t count, float scale);
+/// The same activation read from a table: clampedRelu2() of every non-negative BF16 value, made by that very function (as the
+/// devices do, docs/adr/0067). The model gives it nothing but BF16 values, and every negative one gives zero.
+class ActivationTable {
+public:
+    ActivationTable() = default;
+    explicit ActivationTable(float scale);
+    /// Rounds each value to BF16, then replaces it by its activation: the bits of roundBf16() followed by clampedRelu2().
+    void apply(float* x, std::size_t count) const;
+
+private:
+    std::vector<std::uint16_t> entries;   // BF16, by the upper half of the float: 64 KiB, of which a model touches a few
+};
 
 /// The FP8 E4M3 code of a value (sign, four exponent bits with bias 7, three mantissa bits), rounded to nearest.
 std::uint8_t encodeE4M3(float value);
@@ -806,6 +818,21 @@ void clampedRelu2(float* x, std::size_t count, float scale) {
     for (std::size_t i = 0; i < count; ++i) {
         const float clamped = std::max(0.0F, scale * std::tanh(x[i] * inverse));
         x[i]                = roundBf16(clamped * clamped);
+    }
+}
+
+ActivationTable::ActivationTable(float scale) : entries(std::size_t{1} << 15) {
+    std::vector<float> values(entries.size());
+    for (std::size_t i = 0; i < values.size(); ++i) values[i] = bf16ToFloat(static_cast<std::uint16_t>(i));
+    clampedRelu2(values.data(), values.size(), scale);
+    for (std::size_t i = 0; i < values.size(); ++i) entries[i] = static_cast<std::uint16_t>(std::bit_cast<std::uint32_t>(values[i]) >> 16);
+}
+
+void ActivationTable::apply(float* x, std::size_t count) const {
+    const std::uint16_t* const table = entries.data();
+    for (std::size_t i = 0; i < count; ++i) {
+        const std::uint32_t half = std::bit_cast<std::uint32_t>(roundBf16(x[i])) >> 16;
+        x[i]                     = bf16ToFloat(table[x[i] > 0.0F ? half : 0]);   // zero, as entry 0, for a negative value or a NaN
     }
 }
 

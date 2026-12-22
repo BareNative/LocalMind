@@ -256,6 +256,34 @@ const Scenario integerProducts{"W4A8 integer products", [] {
     });
 }};
 
+// The activation read from its table against the function that makes the table, over every value the model can give it.
+const Scenario activationByTable{"The activation read from a table", [] {
+    given("every BF16 value, and values between them", [&] {
+        then("the table gives the bits of the activation it was made from", [&] {
+            using namespace lm::kernels;
+            for (const float scale : {16.0F, 10.0F}) {
+                const ActivationTable table(scale);
+                std::vector<float>    computed(65536), read(65536);
+                for (std::uint32_t i = 0; i < 65536; ++i) computed[i] = read[i] = bf16ToFloat(static_cast<std::uint16_t>(i));
+                clampedRelu2(computed.data(), computed.size(), scale);
+                table.apply(read.data(), read.size());
+                expect(std::memcmp(computed.data(), read.data(), read.size() * sizeof(float)) == 0, "for every BF16 value, infinities and NaN included");
+
+                // What a product gives before its rounding: any float, ties and the overflow to infinity among them.
+                std::mt19937 random(29);
+                for (std::size_t i = 0; i < read.size(); ++i) {
+                    const std::uint32_t low = i % 4 == 0 ? 0x8000U : i % 4 == 1 ? 0x7FFFU : i % 4 == 2 ? 0xFFFFU : static_cast<std::uint32_t>(random() & 0xFFFFU);
+                    read[i]                 = std::bit_cast<float>((static_cast<std::uint32_t>(i) << 16) | low);
+                    computed[i]             = roundBf16(read[i]);
+                }
+                clampedRelu2(computed.data(), computed.size(), scale);
+                table.apply(read.data(), read.size());
+                expect(std::memcmp(computed.data(), read.data(), read.size() * sizeof(float)) == 0, "for any other float, as if it had been rounded first");
+            }
+        });
+    });
+}};
+
 // Times one expert with each arithmetic on one thread. It checks nothing a build could fail: only run when asked.
 const Scenario integerSpeed{"Speed of the expert products", [] {
     const bool asked = std::getenv("LOCALMIND_TEST_TIMING") != nullptr;
@@ -285,10 +313,20 @@ const Scenario integerSpeed{"Speed of the expert products", [] {
                 }
                 return fastest * 1e6;
             };
-            const auto activation = [&] {
+            const ActivationTable table(16.0F);
+            const auto            activation = [&] { table.apply(mid.data(), hidden); };
+            std::vector<float>    products(hidden);   // what the first product gives
+            matvecMxfp4(w1.data(), s1.data(), hidden, latent, in.data(), products.data());
+            const double computed = best([&] {
+                mid = products;
                 for (auto& v : mid) v = roundBf16(v);
                 clampedRelu2(mid.data(), hidden, 16.0F);
-            };
+            });
+            const double read = best([&] {
+                mid = products;
+                activation();
+            });
+            std::printf("activation of an expert: computed %.1f us, read from its table %.1f us\n", computed, read);
             const double inFloats = best([&] {
                 std::vector<float> rounded = in;
                 fakeQuantFp8(rounded.data(), latent, 32);
