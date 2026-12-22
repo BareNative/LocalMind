@@ -251,6 +251,9 @@ public:
     virtual const std::vector<std::vector<std::uint32_t>>& expertUsage() const = 0;
 };
 
+/// The same once the engine is loaded: what it fell back to is what it runs with.
+Json inUse(const LoadOptions& options, const Engine& engine);
+
 /// A seed for the draws of a generation: the one asked for, or the clock.
 std::uint64_t seedOf(const SamplingOptions& options);
 

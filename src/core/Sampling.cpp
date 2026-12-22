@@ -81,6 +81,12 @@ Json inUse(const LoadOptions& options) {
         .set("integerExperts", options.integerExperts);
 }
 
+Json inUse(const LoadOptions& options, const Engine& engine) {
+    LoadOptions actual = options;
+    if (const auto api = engine.description()["backend"].asString(); api == "vulkan" || api == "hip") actual.deviceApi = api == "hip" ? compute::Api::hip : compute::Api::vulkan;
+    return inUse(actual);
+}
+
 double Distribution::probability(std::int32_t token) const {
     for (const auto& [weight, candidate] : candidates)
         if (candidate == token) return weight / total;

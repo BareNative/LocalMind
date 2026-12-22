@@ -229,6 +229,7 @@ const Scenario apiFallback{"An engine asked for HIP where it cannot run computes
             std::printf("HIP asked for on %s: %s\n", gpu.name.c_str(), onHip ? "used" : reason.c_str());
             expect(onHip == reason.empty() && (onHip || told["backend"].asString() == "vulkan"), "HIP, or Vulkan with a reason");
             expect(vulkan->description()["deviceFallback"].asString().empty(), "nothing to say of an engine asked for Vulkan");
+            expect(lm::engine::inUse(options, *asked)["deviceApi"].asString() == told["backend"].asString(), "the settings in use are what it runs with");
             const auto ids = asked->tokenizer().encode("A library opens at nine.");
             const auto one = feed(*vulkan, ids), other = feed(*asked, ids);
             expect(onHip ? difference(one, other) < 1e-3 : one == other, "the logits of Vulkan");

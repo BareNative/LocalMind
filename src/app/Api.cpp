@@ -803,7 +803,8 @@ namespace {
                 s.engineFraction = fraction;
                 s.engineStage    = stage;
             });
-            install(s, std::move(engine), info.repository, values, request, engine::inUse(options));
+            auto running = engine::inUse(options, *engine);
+            install(s, std::move(engine), info.repository, values, request, std::move(running));
             const std::scoped_lock lock(s.mutex);
             s.engineAsked    = explicitly;
             s.engineLoaded   = values;
@@ -953,7 +954,9 @@ namespace {
         const bench::Loader load = [&](const settings::Values& values) {
             if (mock) return bench::Loaded{engine::loadMock(s.mockTokenizer), Json::object()};
             const auto options = loadOptions(s, info, values, {});
-            return bench::Loaded{engine::load(info, options), engine::inUse(options)};
+            auto       loaded  = engine::load(info, options);
+            auto       running = engine::inUse(options, *loaded);
+            return bench::Loaded{std::move(loaded), std::move(running)};
         };
         const auto stop   = [&] { return s.stopBenchmark.load() || s.shuttingDown.load() || (cancelled && cancelled()); };
         Json       result;
