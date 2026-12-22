@@ -13,6 +13,7 @@ module;
 #include <cstdint>
 #include <cstdio>
 #include <expected>
+#include <functional>
 #include <iterator>
 #include <span>
 #include <string>
@@ -95,6 +96,12 @@ namespace {
         return out != nullptr;
     }
 
+    /// The names of hsa_amd_link_info_type_t, which the runtime gives as a number.
+    std::string linkName(std::uint32_t type) {
+        constexpr std::array names{"HyperTransport", "QPI", "PCIe", "InfiniBand", "xGMI"};
+        return type < names.size() ? names[type] : "type " + std::to_string(type);
+    }
+
     std::string placeOf(const hipDeviceProp_t& p) {
         char text[32];
         std::snprintf(text, sizeof text, "%04x:%02x:%02x.0", static_cast<unsigned>(p.pciDomainID), static_cast<unsigned>(p.pciBusID), static_cast<unsigned>(p.pciDeviceID));
@@ -159,6 +166,22 @@ Runtime openRuntime(const std::string& library) {
         else if (device.sharedMemoryBytes < std::uint64_t{target->rowsPerGroup} * 64 * sizeof(float)) device.unsupported = "sa mémoire partagée est trop petite pour les noyaux";
         out.devices.push_back(std::move(device));
     }
+    // A runtime without these two still computes: it only has nothing to say of the pairs.
+    decltype(&hipDeviceCanAccessPeer)       canAccess = nullptr;
+    decltype(&hipExtGetLinkTypeAndHopCount) getLink   = nullptr;
+    (void)resolve(handle, "hipDeviceCanAccessPeer", canAccess);
+    (void)resolve(handle, "hipExtGetLinkTypeAndHopCount", getLink);
+    out.peers = peersOf(out.devices, [&](int from, int to) {
+        Peer          peer;
+        std::uint32_t type = 0, hops = 0;
+        if (getLink != nullptr && getLink(from, to, &type, &hops) == hipSuccess) peer.link = linkName(type), peer.hops = hops;
+        int can = 0;
+        if (canAccess == nullptr) peer.unavailable = "le runtime HIP n'a pas hipDeviceCanAccessPeer";
+        else if (const auto result = canAccess(&can, from, to); result != hipSuccess) peer.unavailable = std::string("hipDeviceCanAccessPeer : ") + getError(result);
+        else if (can == 0) peer.unavailable = "le runtime HIP refuse l'accès direct dans ce sens";
+        peer.direct = peer.unavailable.empty();
+        return peer;
+    });
     return out;
 }
 
@@ -168,6 +191,18 @@ const Runtime& runtime() {
 }
 
 #endif
+
+std::vector<Peer> peersOf(std::span<const DeviceInfo> devices, const std::function<Peer(int from, int to)>& probe) {
+    std::vector<Peer> out;
+    for (const auto& from : devices)
+        for (const auto& to : devices) {
+            if (from.index == to.index || !from.unsupported.empty() || !to.unsupported.empty()) continue;
+            Peer peer = probe(from.index, to.index);
+            peer.from = from.index, peer.to = to.index;
+            out.push_back(std::move(peer));
+        }
+    return out;
+}
 
 std::vector<hw::View> views(const Runtime& runtime) {
     std::vector<hw::View> out;
@@ -204,11 +239,14 @@ Json report(const Runtime& runtime, const hw::Inventory& inventory) {
                                      .set("integerDot", target->integerDot));
         devices.push(std::move(device));
     }
+    Json peers = Json::array();
+    for (const auto& p : runtime.peers)
+        peers.push(Json::object().set("from", p.from).set("to", p.to).set("direct", p.direct).set("link", p.link).set("hops", p.hops).set("unavailable", p.unavailable));
     auto       all  = inventory.views;
     const auto seen = views(runtime);
     all.insert(all.end(), seen.begin(), seen.end());
     Json out = Json::object();
-    out.set("built", built()).set("unavailable", runtime.unavailable).set("version", runtime.version).set("devices", std::move(devices));
+    out.set("built", built()).set("unavailable", runtime.unavailable).set("version", runtime.version).set("devices", std::move(devices)).set("peers", std::move(peers));
     out.set("catalogue", hw::toJson(hw::catalogue(all, inventory.memory, inventory.vulkanUnavailable)));
     return out;
 }

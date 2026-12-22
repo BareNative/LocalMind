@@ -10,6 +10,7 @@
 module;
 #include <cstdint>
 #include <expected>
+#include <functional>
 #include <memory>
 #include <span>
 #include <stdexcept>
@@ -46,10 +47,20 @@ struct DeviceInfo {
     std::string   unsupported;      // why LocalMind does not compute on it; empty: it can
 };
 
+/// What the runtime says of one card reaching the memory of another. The other way round is another Peer: the two may differ.
+struct Peer {
+    int         from = -1, to = -1;   // indices of the runtime: `from` reads and writes the memory of `to`
+    bool        direct = false;       // without a copy through the host
+    std::string link;                 // "PCIe", "xGMI"...; empty when the runtime does not say
+    unsigned    hops = 0;             // 0: not said
+    std::string unavailable;          // why it is not direct, in French; empty when it is
+};
+
 struct Runtime {
     std::string             unavailable;   // why there is no runtime, in French; empty when there is one
     std::string             version;       // major.minor.patch
     std::vector<DeviceInfo> devices;
+    std::vector<Peer>       peers;         // each ordered pair of devices LocalMind can compute on
 };
 
 /// True when LocalMind was built with the HIP headers.
@@ -58,6 +69,9 @@ bool built();
 const Runtime& runtime();
 /// The same with the runtime of a given file, opened again at each call: for the tests of what a machine may lack.
 Runtime openRuntime(const std::string& library);
+
+/// Asks `probe` of each ordered pair of the devices LocalMind can compute on; it fills all but the indices.
+std::vector<Peer> peersOf(std::span<const DeviceInfo> devices, const std::function<Peer(int from, int to)>& probe);
 
 /// The devices as the catalogue of lm.hw takes them, so that a card also seen by Vulkan stays one accelerator.
 std::vector<hw::View> views(const Runtime& runtime);
@@ -120,7 +134,7 @@ std::expected<std::string, std::string> compile(std::string_view instructionSet)
 /// Opens a device of runtime(). Throws std::runtime_error with the reason when it cannot.
 std::unique_ptr<Context> openContext(int index);
 
-/// {built, unavailable, version, devices, accelerators}: what `--hip` prints.
+/// {built, unavailable, version, devices, peers, catalogue}: what `--hip` prints.
 Json report(const Runtime& runtime, const hw::Inventory& inventory);
 
 }   // namespace lm::hip

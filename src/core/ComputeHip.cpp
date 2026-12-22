@@ -411,7 +411,7 @@ namespace {
             Run                     run;
             bool                    out = false;
         };
-        static constexpr std::size_t programsAhead = 1;   // programs on the stream at once
+        static constexpr std::size_t programsAhead = 1;   // programs on the stream at once: the engine waits for each before it writes the next
         static constexpr std::size_t mostUnwaited  = 4;   // programs whose downloads are held
         struct ExpertRun final : execution::Executable {
             std::span<const std::uint32_t> slots;
