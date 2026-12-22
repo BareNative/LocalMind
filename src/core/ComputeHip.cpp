@@ -3,22 +3,27 @@
 // Created: 2026-12-22
 //
 // LocalMind — core
-// Role: HIP compute device (AMD): weights in device memory, matrix products and the operations of the vision encoder.
+// Role: HIP compute device (AMD): weights in device memory, matrix products, routed experts and the operations of the vision encoder.
 // Thread: single (the engine serialises its calls) | Alloc: heap-init (arenas at load)
 // LLM: The kernels are in hip/*.hip and follow the shaders of shaders/*.comp, order of sums included; no type of the HIP SDK comes here (lm.hip hides it), so this unit builds everywhere
 
 module;
 #include <algorithm>
 #include <array>
+#include <bit>
+#include <chrono>
 #include <cmath>
 #include <cstdint>
 #include <cstring>
+#include <expected>
 #include <functional>
 #include <memory>
 #include <optional>
 #include <span>
 #include <stdexcept>
+#include <stop_token>
 #include <string>
+#include <thread>
 #include <utility>
 #include <vector>
 module lm.compute;
@@ -26,6 +31,7 @@ import lm.execution;
 import lm.hip;
 import lm.kernels;
 import lm.layout;
+import lm.segment;
 import lm.timeline;
 import lm.util;
 
@@ -67,7 +73,7 @@ namespace {
         bool          host  = false;
     };
 
-    class HipDevice final : public Device {
+    class HipDevice final : public Device, private execution::Driver {
     public:
         explicit HipDevice(std::unique_ptr<hip::Context> opened) : context(std::move(opened)) {
             rowsPerGroup = context->target().rowsPerGroup;
@@ -76,13 +82,17 @@ namespace {
             staging      = hostMemory(stagingBytes);
             inputs       = deviceMemory(std::uint64_t{ioFloats} * sizeof(float));
             results      = hostMemory(std::uint64_t{ioFloats} * sizeof(float));
+            activations  = deviceMemory(std::uint64_t{maxActivations} * activationEntries * sizeof(float));
         }
         ~HipDevice() override {
             try {
+                tickets.drain();
                 finishMain();
             }
             catch (const std::exception&) {   // a lost device: what follows only gives back what the runtime still holds
             }
+            context->dropEvent(expertOver);
+            context->closeStream(expertStream);
             context->dropEvent(mainOver);
             context->closeStream(main);
         }
@@ -203,20 +213,115 @@ namespace {
 
         // --- Programs and experts ----------------------------------------------------------------------------------------
 
+        bool complete(const execution::Ticket& ticket) override {
+            if (ticket.value == 0) return true;
+            const auto state = tickets.poll(ticket);
+            if (!state) throw std::runtime_error(state.error().what);
+            return *state == execution::Status::complete;
+        }
+        void wait(const execution::Ticket& ticket) override {
+            if (ticket.value == 0) return;
+            if (const auto over = tickets.wait(ticket); !over) throw std::runtime_error(over.error().what);
+        }
+        void cancel(const execution::Ticket& ticket) override {
+            if (ticket.value == 0) return;
+            tickets.cancel(ticket);
+            if (ticket == expertTicket) {   // collectExperts() then gives nothing
+                pendingExperts = 0;
+                expertTicket   = {};
+            }
+        }
+
         void                                 reserveWorkingMemory(std::size_t) override { absent(); }
         StoreId                              addStore(std::size_t) override { absent(); }
         void                                 run(const Program&) override { absent(); }
         execution::Ticket                    submit(const Program&) override { absent(); }
-        bool                                 complete(const execution::Ticket&) override { absent(); }
-        void                                 wait(const execution::Ticket&) override { absent(); }
-        void                                 cancel(const execution::Ticket&) override { absent(); }
         std::array<double, Program::parts>   partSeconds() const override { return {}; }
-        void                                 configureExperts(std::size_t, std::size_t, float, bool, std::uint32_t, bool) override { absent(); }
-        bool                                 integerDotProduct() const override { return false; }
-        std::uint32_t                        expertSlots() const override { return 0; }
-        void                                 storeExperts(std::span<const ExpertUpload>) override { absent(); }
-        execution::Ticket                    submitExperts(std::span<const std::uint32_t>, const float*) override { absent(); }
-        void                                 collectExperts(float*) override { absent(); }
+
+        bool          integerDotProduct() const override { return context->target().integerDot; }
+        std::uint32_t expertSlots() const override { return slotCount; }
+
+        void configureExperts(std::size_t latentSize, std::size_t hiddenSize, float clamp, bool quantizeActivation, std::uint32_t slots, bool integer) override {
+            if (!expertArenas.empty()) throw std::runtime_error("the expert cache is already configured");
+            if (integer && !integerDotProduct()) throw std::runtime_error("the adapter has no packed integer dot products");
+            // Of what a slot takes, computed wide: a geometry whose words do not fit the staging buffer is refused.
+            if (latentSize == 0 || hiddenSize == 0 || latentSize % 32 != 0 || hiddenSize % 32 != 0 || latentSize > ioFloats / maxBatch || hiddenSize > stagingBytes / latentSize)
+                throw std::runtime_error("unsupported expert geometry");
+            const auto latentWide = static_cast<std::uint32_t>(latentSize), hiddenWide = static_cast<std::uint32_t>(hiddenSize);
+            const std::uint32_t codes = hiddenWide * latentWide / 8, scales = codes / 16;   // words of one matrix: 4 bits per weight, a byte per 32
+            const std::uint64_t slotBytes = 2 * std::uint64_t{codes + scales} * 4;
+            if (slotBytes > stagingBytes) throw std::runtime_error("an expert is larger than the transfer buffer");
+            integerExperts = integer, quantize = quantizeActivation;
+            latent = latentWide, hidden = hiddenWide, codeWords = codes, scaleWords = scales;
+            first        = {0, codes, hidden, latent / 32};
+            second       = {codes + scales, 2 * codes + scales, latent, hidden / 32};
+            expertTable  = activationTable(clamp);
+            expertInputs = hostMemory(latent * sizeof(float) + maxBatch * sizeof(std::uint32_t));
+            expertOutputs = hostMemory(std::uint64_t{maxBatch} * latent * sizeof(float));
+            // The input and the slots, as the host sends them; then per expert its hidden activation, raw and quantised, and its output; then
+            // the int8 latent and its scales (the hidden ones take the place of the FP8 ones).
+            scratch      = deviceMemory((2 * std::uint64_t{latent} + maxBatch + maxBatch * (2 * std::uint64_t{hidden} + latent)) * sizeof(float));
+            arenaTable   = deviceMemory(Program::maxExpertArenas * sizeof(void*));
+            expertStream = context->openStream();
+            expertOver   = context->makeEvent();
+            slotsPerArena = static_cast<std::uint32_t>(arenaBytes / slotBytes);
+            while (slotCount < slots && expertArenas.size() < Program::maxExpertArenas) {
+                const std::uint32_t wanted = std::min(slotsPerArena, slots - slotCount);
+                Memory              arena  = Memory::onDevice(*context, wanted * slotBytes);
+                if (!arena) break;   // the device memory is full: the cache is as large as it could get
+                expertArenas.push_back(std::move(arena));
+                slotCount += wanted;
+                total += wanted * slotBytes;
+            }
+            begin();
+            for (std::size_t a = 0; a < expertArenas.size(); ++a) staging.as<const void*>()[a] = expertArenas[a].as();
+            if (!expertArenas.empty()) context->copy(main, arenaTable.as(), staging.as(), expertArenas.size() * sizeof(void*));
+            finishImmediate();
+        }
+
+        void storeExperts(std::span<const ExpertUpload> uploads) override {
+            const std::size_t matrixCodes = std::size_t{codeWords} * 4, matrixScales = std::size_t{scaleWords} * 4, slotBytes = 2 * (matrixCodes + matrixScales);
+            if (uploads.empty()) return;
+            if (std::ranges::any_of(uploads, [this](const ExpertUpload& u) { return u.slot >= slotCount; })) throw std::runtime_error("no such expert slot");
+            const std::size_t perBatch = stagingBytes / slotBytes;
+            for (std::size_t done_ = 0; done_ < uploads.size(); done_ += perBatch) {
+                const std::size_t count = std::min(perBatch, uploads.size() - done_);
+                begin();
+                for (std::size_t i = 0; i < count; ++i) {
+                    const ExpertUpload& u  = uploads[done_ + i];
+                    std::uint8_t* const to = staging.as(i * slotBytes);
+                    std::memcpy(to, u.w1, matrixCodes);
+                    std::memcpy(to + matrixCodes, u.scale1, matrixScales);
+                    std::memcpy(to + matrixCodes + matrixScales, u.w2, matrixCodes);
+                    std::memcpy(to + 2 * matrixCodes + matrixScales, u.scale2, matrixScales);
+                    context->copy(main, expertArenas[u.slot / slotsPerArena].as(u.slot % slotsPerArena * std::uint64_t{slotBytes}), to, slotBytes);
+                }
+                finishImmediate();
+            }
+        }
+
+        execution::Ticket submitExperts(std::span<const std::uint32_t> slots, const float* latentInput) override {
+            if (slots.size() > maxBatch) throw std::runtime_error("too many experts in one submission");
+            pendingExperts = 0;   // of a submission nobody collected: its outputs are not wanted
+            expertTicket   = {};
+            if (slots.empty()) return {};
+            if (std::ranges::any_of(slots, [this](std::uint32_t slot) { return slot >= slotCount; })) throw std::runtime_error("no such expert slot");
+            auto run       = std::make_shared<ExpertRun>();
+            run->slots     = slots;
+            run->latent    = latentInput;
+            expertTicket   = dispatchTicket(expertQueue, std::move(run));
+            pendingExperts = static_cast<std::uint32_t>(slots.size());
+            return expertTicket;
+        }
+
+        void collectExperts(float* out) override {
+            if (pendingExperts == 0) return;
+            if (const auto over = tickets.wait(expertTicket); !over) throw std::runtime_error(over.error().what);
+            const double began = util::seconds();
+            std::memcpy(out, expertOutputs.as(), std::size_t{pendingExperts} * latent * sizeof(float));
+            done.readback += util::seconds() - began;
+            pendingExperts = 0;
+        }
 
         timeline::DeviceActivity activity() override {
             idleSince = 0;
@@ -228,6 +333,8 @@ namespace {
                 const Matrix& m = matrices.at(id.value);
                 return Geometry::Matrix{m.rows, m.columns, m.kind == Kind::q8 || m.kind == Kind::q6 || m.kind == Kind::q4};
             };
+            out.latent = latent;
+            out.hidden = hidden;
             return out;
         }
         std::uint64_t allocatedBytes() const override { return total; }
@@ -248,6 +355,22 @@ namespace {
             const void* data;
             std::size_t bytes;
         };
+        struct ExpertRun final : execution::Executable {
+            std::span<const std::uint32_t> slots;
+            const float*                   latent = nullptr;
+        };
+        static constexpr execution::QueueId programQueue = 0, expertQueue = 1;
+        /// The structures of hip/experts.hip, passed by value.
+        struct Slots {
+            const void*   arenas;
+            std::uint32_t count, perArena, slotWords;
+        };
+        struct ExpertMatrix {
+            std::uint32_t codes = 0, scales = 0, rows = 0, groups = 0;
+        };
+        static constexpr std::uint32_t maxBatch          = 16;        // experts of one submission
+        static constexpr std::uint32_t activationEntries = 1U << 15;  // every positive BF16 value
+        static constexpr std::uint32_t maxActivations    = 4;         // clamps of the activation
         static constexpr std::uint64_t arenaBytes = std::uint64_t{1} << 30;
         // The buffer of the encoder: its weights, its inputs then its outputs.
         static constexpr std::size_t encoderWeightBytes = std::size_t{64} << 20;
@@ -342,40 +465,186 @@ namespace {
             case Kind::data: throw std::runtime_error("constants are not a matrix");
             }
         }
+        Slots allSlots() const { return {arenaTable.as(), slotCount, slotsPerArena, 2 * (codeWords + scaleWords)}; }
+
+        /// The table of the activation clamped at `scale`; made by the CPU kernel the first time it is asked for, so that the device gives its
+        /// bits whatever the precision of its tanh. The first call for a scale waits for the device.
+        const float* activationTable(float scale) {
+            const auto known = std::ranges::find(activationScales, scale);
+            const auto index = static_cast<std::uint64_t>(known - activationScales.begin());
+            float* const table = activations.as<float>(index * activationEntries * sizeof(float));
+            if (known != activationScales.end()) return table;
+            if (index == maxActivations) throw std::runtime_error("too many clamps of the activation on one device");
+            begin();
+            float* const values = staging.as<float>();
+            for (std::uint32_t i = 0; i < activationEntries; ++i) values[i] = std::bit_cast<float>(i << 16);
+            kernels::clampedRelu2(values, activationEntries, scale);
+            context->copy(main, table, values, activationEntries * sizeof(float));
+            finishImmediate();
+            activationScales.push_back(scale);
+            return table;
+        }
+
+        void copyWords(hip::Stream stream, void* to, const void* from, std::size_t words) {
+            launch(stream, "copyWords", groups(words, 64), 1, from, to, narrow(words));
+        }
         void transfer(float* to, const float* from, std::uint64_t floats) {
             if (floats == 0) return;
             if (floats > smallTransfer) context->copy(main, to, from, floats * sizeof(float));
-            else launch(main, "copyWords", groups(floats, 64), 1, static_cast<const void*>(from), static_cast<void*>(to), narrow(floats));
+            else copyWords(main, to, from, floats);
+        }
+
+        // --- The driver of the tickets (lm.execution) ----------------------------------------------------------------------
+
+        std::shared_ptr<execution::Allocation> allocate(std::uint64_t) override { return nullptr; }   // the arenas are the device's own
+        execution::Result<std::shared_ptr<execution::Executable>> prepare(segment::Segment, segment::Order) override {
+            return std::unexpected(execution::Error{execution::Fault::unsupported, "a program is recorded when it is submitted"});
+        }
+        execution::Result<void> launch(const execution::Ticket& ticket, const execution::Executable& executable, const execution::Bindings&) override {
+            try {
+                const auto& run = static_cast<const ExpertRun&>(executable);
+                startExperts(ticket, run.slots, run.latent);
+            }
+            catch (const std::exception& error) {
+                lostWhen(error);
+                return std::unexpected(execution::Error{execution::Fault::executionFailed, error.what()});
+            }
+            return {};
+        }
+        void report() override {
+            try {
+                if (expertsRunning && context->over(expertOver)) finishExperts();
+            }
+            catch (const std::exception& error) {
+                lostWhen(error);
+                throw;
+            }
+        }
+        void block(const execution::Ticket& ticket, std::stop_token stop) override {
+            if (!(expertsRunning && *expertsRunning == ticket)) return;
+            if (waitFor(expertOver, done.expertWait, stop)) finishExperts();
+        }
+        /// A lost device ends every ticket; the call that saw it still throws.
+        void lostWhen(const std::exception& error) {
+            if (const auto* failure = dynamic_cast<const hip::Failure*>(&error); failure != nullptr && failure->lost) tickets.lost(failure->what());
+        }
+        /// Waits for an event, the time it takes being added to `spent`; false when the stop came first.
+        bool waitFor(hip::Event event, double& spent, const std::stop_token& stop = {}) {
+            const double began = util::seconds();
+            bool         ended = true;
+            try {
+                if (!stop.stop_possible()) context->wait(event);
+                else   // the runtime waits without a limit: polled, so that a stop is heard
+                    while (!context->over(event)) {
+                        if (stop.stop_requested()) {
+                            ended = false;
+                            break;
+                        }
+                        std::this_thread::sleep_for(std::chrono::microseconds(50));
+                    }
+            }
+            catch (const std::exception& error) {
+                spent += util::seconds() - began;
+                lostWhen(error);
+                throw;
+            }
+            spent += util::seconds() - began;
+            return ended;
+        }
+        execution::Ticket dispatchTicket(execution::QueueId on, std::shared_ptr<execution::Executable> executable) {
+            tickets.adopt(*executable);
+            const auto ticket = tickets.submit(on, std::move(executable), {});
+            if (!ticket) throw std::runtime_error(ticket.error().what);
+            return *ticket;
+        }
+
+        void sent(bool& out) {
+            if (!mainBusy && !expertsOut && idleSince > 0) done.idle += util::seconds() - idleSince;
+            out = true;
+        }
+        /// The host has seen the end of what was on one of the two streams.
+        void ended(bool& out) {
+            out = false;
+            if (!mainBusy && !expertsOut) idleSince = util::seconds();
+        }
+
+        // --- Experts -------------------------------------------------------------------------------------------------------
+
+        void startExperts(const execution::Ticket& ticket, std::span<const std::uint32_t> slots, const float* latentInput) {
+            if (expertsRunning) {   // one input and one scratch: the submission before must be over
+                waitFor(expertOver, done.expertWait);
+                finishExperts();
+            }
+            const double began = util::seconds();
+            const auto   count = static_cast<std::uint32_t>(slots.size());
+            std::memcpy(expertInputs.as(), latentInput, latent * sizeof(float));
+            std::memcpy(expertInputs.as(latent * sizeof(float)), slots.data(), slots.size_bytes());
+            copyWords(expertStream, scratch.as(), expertInputs.as(), latent + count);
+            const float* const input  = scratch.as<float>();
+            const void* const  chosen = input + latent;
+            float* const       raw = scratch.as<float>() + latent + maxBatch, *const rounded = raw + std::size_t{maxBatch} * hidden, *const out = rounded + std::size_t{maxBatch} * hidden;
+            const void* const  running = nullptr;   // never stopped
+            const float* const none    = nullptr;
+            const auto         across  = [this](std::uint32_t rows) { return groups(rows, rowsPerGroup); };
+            const std::uint32_t blocks = count * (hidden / 32);
+            if (integerExperts) {
+                float* const latentValues = out + std::size_t{maxBatch} * latent, *const latentScales = latentValues + latent / 4;
+                float* const hiddenScales = rounded + std::size_t{maxBatch} * hidden / 4;
+                launch(expertStream, "quantizeInt8", groups(latent / 32, 64), 1, input, latentValues, latentScales, latent / 32);
+                launch(expertStream, "expertProductInt8", across(hidden), count, allSlots(), first, chosen, latentValues, latentScales, std::uint32_t{0}, raw, expertTable);
+                launch(expertStream, "quantizeInt8", groups(blocks, 64), 1, raw, rounded, hiddenScales, blocks);
+                launch(expertStream, "expertProductInt8", across(latent), count, allSlots(), second, chosen, rounded, hiddenScales, hidden / 32, out, none);
+            }
+            else {
+                launch(expertStream, "expertProduct", across(hidden), count, running, allSlots(), first, chosen, input, std::uint32_t{0}, raw, expertTable);
+                if (quantize) launch(expertStream, "fakeQuantFp8", groups(blocks, 64), 1, running, raw, raw, blocks, std::uint32_t{32});
+                launch(expertStream, "expertProduct", across(latent), count, running, allSlots(), second, chosen, raw, hidden, out, none);
+            }
+            copyWords(expertStream, expertOutputs.as(), out, std::size_t{count} * latent);
+            context->record(expertStream, expertOver);
+            sent(expertsOut);
+            done.recording += util::seconds() - began;
+            ++done.expertBatches;
+            expertsRunning = ticket;
+        }
+        void finishExperts() {
+            if (!expertsRunning) return;
+            const auto ticket = *expertsRunning;
+            expertsRunning.reset();
+            ended(expertsOut);
+            tickets.finished(ticket);
         }
 
         // --- Submissions waited for at once -----------------------------------------------------------------------------
 
         void begin() {
+            if (mainOpen) {   // a refused call left work on the stream: it may still read the staging buffer
+                context->record(main, mainOver);
+                sent(mainBusy);
+            }
             finishMain();
+            mainOpen       = true;
             recordingSince = util::seconds();
         }
         void finishImmediate() {
             context->record(main, mainOver);
-            mainBusy = true;
-            const double sent = util::seconds();
-            done.recording += sent - recordingSince;
-            if (idleSince > 0) done.idle += sent - idleSince;
+            sent(mainBusy);
+            mainOpen = false;
+            done.recording += util::seconds() - recordingSince;
             ++done.immediate;
             finishMain();
-            done.immediateWait += util::seconds() - sent;
         }
         void finishMain() {
             if (!mainBusy) return;
-            context->wait(mainOver);
-            mainBusy  = false;
-            idleSince = util::seconds();
+            waitFor(mainOver, done.immediateWait);
+            ended(mainBusy);
         }
 
         std::unique_ptr<hip::Context>                    context;
         std::vector<std::pair<const char*, hip::Kernel>> kernels;
         hip::Stream                                      main     = nullptr;
         hip::Event                                       mainOver = nullptr;
-        bool                                             mainBusy = false;
+        bool                                             mainBusy = false, mainOpen = false;   // sent and not seen over; being given work
         std::uint32_t                                    rowsPerGroup = 64;
         Memory                                           staging, inputs, results;
         Memory                                           encoder, encoderUpload, encoderDownload;
@@ -384,6 +653,19 @@ namespace {
         std::uint64_t                                    total = 0;
         timeline::DeviceActivity                         done;
         double                                           recordingSince = 0, idleSince = 0;
+        // Experts
+        hip::Stream                                      expertStream = nullptr;
+        hip::Event                                       expertOver   = nullptr;
+        Memory                                           activations, expertInputs, expertOutputs, scratch, arenaTable;
+        std::vector<float>                               activationScales;
+        std::vector<Memory>                              expertArenas;
+        const float*                                     expertTable = nullptr;
+        ExpertMatrix                                     first, second;
+        std::uint32_t                                    latent = 0, hidden = 0, codeWords = 0, scaleWords = 0, slotCount = 0, slotsPerArena = 1, pendingExperts = 0;
+        bool                                             integerExperts = false, quantize = false, expertsOut = false;
+        execution::Ticket                                expertTicket;      // of the outputs collectExperts() will give
+        std::optional<execution::Ticket>                 expertsRunning;    // until its event has been seen
+        execution::Scheduler                             tickets{*this, 0, 2, UINT64_MAX};
     };
 
 }   // namespace

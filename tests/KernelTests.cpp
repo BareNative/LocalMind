@@ -468,75 +468,8 @@ const Scenario vulkanProducts{"Vulkan products against the CPU", [] {
                         denseProducts(*device);
                         blockProducts(*device);
 
-                        // Experts: two MXFP4 matrices with the activation and its FP8 rounding in between.
-                        const std::size_t latent = 768, hidden = 4096;
-                        device->configureExperts(latent, hidden, 16.0F, true, 5);
-                        expect(device->expertSlots() == 5, "expert slots allocated");
-                        std::vector<std::vector<std::uint8_t>> w1(2), s1(2), w2(2), s2(2);
-                        for (int e = 0; e < 2; ++e) {
-                            w1[e].resize(hidden * latent / 2), s1[e].resize(hidden * latent / 32), w2[e].resize(latent * hidden / 2), s2[e].resize(latent * hidden / 32);
-                            for (auto* codes : {&w1[e], &w2[e]})
-                                for (auto& c : *codes) c = static_cast<std::uint8_t>(random());
-                            for (auto& sc : s1[e]) sc = static_cast<std::uint8_t>(118 + random() % 6);
-                            for (auto& sc : s2[e]) sc = static_cast<std::uint8_t>(116 + random() % 6);
-                        }
-                        const lm::compute::Device::ExpertUpload uploads[] = {{4, w1[0].data(), s1[0].data(), w2[0].data(), s2[0].data()}, {1, w1[1].data(), s1[1].data(), w2[1].data(), s2[1].data()}};
-                        device->storeExperts(uploads);
-                        std::vector<float> input(latent), fromGpu(2 * latent), expected(latent), mid(hidden);
-                        for (auto& v : input) v = static_cast<float>(static_cast<int>(random() % 2001) - 1000) / 300.0F;
-                        lm::kernels::fakeQuantFp8(input.data(), latent, 32);
-                        const std::uint32_t slots[] = {1, 4};
-                        const auto unwanted = device->submitExperts(slots, input.data());
-                        device->cancel(unwanted);
-                        std::vector<float> untouched(2 * latent, -1.0F);
-                        device->collectExperts(untouched.data());
-                        expect(untouched == std::vector<float>(2 * latent, -1.0F), "a cancelled submission of experts gives nothing");
-                        device->submitExperts(slots, input.data());
-                        device->collectExperts(fromGpu.data());
-                        double worstExpert = 0, scale = 0;
-                        for (int k = 0; k < 2; ++k) {
-                            const int e = k == 0 ? 1 : 0;
-                            lm::kernels::matvecMxfp4(w1[e].data(), s1[e].data(), hidden, latent, input.data(), mid.data());
-                            for (auto& v : mid) v = lm::kernels::roundBf16(v);
-                            lm::kernels::clampedRelu2(mid.data(), hidden, 16.0F);
-                            lm::kernels::fakeQuantFp8(mid.data(), hidden, 32);
-                            lm::kernels::matvecMxfp4(w2[e].data(), s2[e].data(), latent, hidden, mid.data(), expected.data());
-                            for (std::size_t i = 0; i < latent; ++i) {
-                                worstExpert = std::max(worstExpert, static_cast<double>(std::fabs(expected[i] - fromGpu[k * latent + i])));
-                                scale       = std::max(scale, static_cast<double>(std::fabs(expected[i])));
-                            }
-                        }
-                        expect(scale > 0 && worstExpert / scale < 2e-2, "GPU experts match the CPU");
-                        std::printf("GPU experts: largest difference %.2e for outputs up to %.2e\n", worstExpert, scale);
-
-                        // The same experts with int8 activations, on a device of their own: the cache is configured once.
                         if (softwareGpu) expect(device->integerDotProduct(), "the adapter has packed integer dot products");
-                        if (device->integerDotProduct()) {
-                            const auto integer = lm::compute::open(gpu.vulkanIndex);
-                            integer->configureExperts(latent, hidden, 16.0F, true, 5, true);
-                            integer->storeExperts(uploads);
-                            integer->submitExperts(slots, input.data());
-                            integer->collectExperts(fromGpu.data());
-                            std::vector<std::int8_t> values(latent), mid8(hidden);
-                            std::vector<float>       scales(latent / 32), midScales(hidden / 32);
-                            double worstInteger = 0, largest = 0;
-                            for (int k = 0; k < 2; ++k) {
-                                const int e = k == 0 ? 1 : 0;
-                                lm::kernels::quantizeInt8(input.data(), latent, values.data(), scales.data());
-                                lm::kernels::matvecW4A8(w1[e].data(), s1[e].data(), hidden, latent, values.data(), scales.data(), mid.data());
-                                for (auto& v : mid) v = lm::kernels::roundBf16(v);
-                                lm::kernels::clampedRelu2(mid.data(), hidden, 16.0F);
-                                lm::kernels::quantizeInt8(mid.data(), hidden, mid8.data(), midScales.data());
-                                lm::kernels::matvecW4A8(w2[e].data(), s2[e].data(), latent, hidden, mid8.data(), midScales.data(), expected.data());
-                                for (std::size_t i = 0; i < latent; ++i) {
-                                    worstInteger = std::max(worstInteger, static_cast<double>(std::fabs(expected[i] - fromGpu[k * latent + i])));
-                                    largest      = std::max(largest, static_cast<double>(std::fabs(expected[i])));
-                                }
-                            }
-                            // As close as the float experts: the device quantises to the very integers of the CPU.
-                            expect(largest > 0 && worstInteger / largest < 1e-4, "GPU integer experts match the CPU");
-                            std::printf("GPU integer experts: largest difference %.2e for outputs up to %.2e\n", worstInteger, largest);
-                        }
+                        routedExperts([&] { return lm::compute::open(gpu.vulkanIndex); });
                         if (gpu.kind == lm::hw::GpuKind::software) ++softwareTested;
                     }
                     catch (const std::exception& e) {
