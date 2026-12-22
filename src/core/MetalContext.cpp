@@ -248,6 +248,7 @@ namespace {
             return lanes.emplace_back(std::move(lane)).get();
         }
         void closeStream(streams::Stream stream) override {
+            if (stream == nullptr) return;
             const Pool pool;
             if (Lane& last = lane(stream); last.buffer) {   // what it was given is done, though nobody recorded its end
                 endEncoder(last);

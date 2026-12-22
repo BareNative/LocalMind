@@ -62,7 +62,7 @@ public:
 
     /// Work given to one stream runs in order; that of two streams runs in any order, but for follow().
     virtual Stream openStream() = 0;
-    virtual void   closeStream(Stream stream) = 0;
+    virtual void   closeStream(Stream stream) = 0;   // null: nothing
     virtual void   copy(Stream stream, void* to, const void* from, std::uint64_t bytes) = 0;   // host or device, not waited for
     virtual void   zero(Stream stream, void* at, std::uint64_t bytes) = 0;
     /// What the stream is given next starts after the event.

@@ -135,6 +135,7 @@ const Scenario metalStreams{"Metal streams run in order, wait for one another an
                 context->wait(events[1]);
                 expect(std::equal(from, from + words, back), "what a closed stream had been given is done, and followed");
                 for (const auto event : events) context->dropEvent(event);
+                context->closeStream(nullptr);   // of a device that never opened it
                 context->closeStream(second);
                 context->closeStream(first);
                 for (void* memory : {static_cast<void*>(one), static_cast<void*>(two)}) context->release(memory);
