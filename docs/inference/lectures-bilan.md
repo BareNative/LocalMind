@@ -238,9 +238,9 @@ Une voie non adoptée n'est pas activée dans le moteur.
 | `io_uring`, `IOPOLL` | non prise en charge ici | `nvme.poll_queues=0` |
 | Ports de complétion (Windows) | différée | une machine Windows ; la voie `iocp` est dans le banc |
 | `IoRing` (Windows 11) | différée | les mêmes mesures d'`iocp` d'abord |
-| `dispatch_io`, `F_RDADVISE` (macOS) | écartée | [ADR 0052](../adr/0052-garder-les-lectures-directes-sous-macos.md) ; les voies restent dans le banc |
+| `dispatch_io`, `F_RDADVISE` (macOS) | écartée | [ADR 0061](../adr/0061-garder-les-lectures-directes-sous-macos.md) ; les voies restent dans le banc |
 | DirectStorage, Metal IO, MLX | différée | un moteur D3D12 ou Metal qui consomme le résultat ; la dépendance se discute d'abord |
-| Coût des pauses sous macOS | mesuré ; entretien écarté | [ADR 0052](../adr/0052-garder-les-lectures-directes-sous-macos.md) |
+| Coût des pauses sous macOS | mesuré ; entretien écarté | [ADR 0061](../adr/0061-garder-les-lectures-directes-sous-macos.md) |
 | Coût des pauses sous Windows | différée | une machine Windows ; `--gap-ms` le mesure |
 
 ### Chemins vers la carte et plusieurs cartes
