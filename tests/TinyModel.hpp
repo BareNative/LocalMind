@@ -45,6 +45,8 @@ struct Shape {
     /// A vision tower of one layer, and a tokeniser that cuts images into patches of 2 pixels merged two by two, 16 pixels at
     /// most. The vocabulary must then be `visionVocabulary`.
     bool        vision = false;
+    /// Bytes the data of the tensors is moved off a multiple of 8 in the file.
+    std::size_t misalignment = 0;
 };
 
 class Checkpoint {
@@ -290,7 +292,7 @@ private:
         if (s.vision) tower();
 
         std::string json = "{" + header + "}";
-        json.append((8 - json.size() % 8) % 8, ' ');
+        json.append((8 - json.size() % 8) % 8 + s.misalignment, ' ');
         const std::uint64_t length = json.size();
         std::string         file(8, '\0');
         std::memcpy(file.data(), &length, 8);

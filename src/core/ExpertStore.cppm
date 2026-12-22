@@ -15,19 +15,23 @@ module;
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
+#include <filesystem>
 #include <functional>
 #include <memory>
 #include <mutex>
 #include <random>
+#include <optional>
 #include <span>
 #include <stdexcept>
 #include <string>
+#include <system_error>
 #include <thread>
 #include <utility>
 #include <vector>
 export module lm.experts;
 import lm.expertcache;
 import lm.io;
+import lm.layout;
 import lm.reads;
 
 export namespace lm::experts {
@@ -91,12 +95,21 @@ public:
     Store(std::vector<std::string> shardPaths, std::vector<Extent> experts, std::uint64_t arenaBytes, unsigned readers, std::size_t atLeast,
           const reads::Factory& open = {}, bool keepDriveAwake = true)
         : paths(std::move(shardPaths)), extents(std::move(experts)) {
+        std::vector<std::uint64_t> sizes;
+        for (const auto& path : paths) {
+            std::error_code failed;
+            const auto      size = std::filesystem::file_size(std::filesystem::path(std::u8string(path.begin(), path.end())), failed);
+            if (failed || !io::DirectFile(path).valid()) throw std::runtime_error("cannot open " + path);
+            sizes.push_back(size);
+        }
         for (const auto& e : extents) {
             if (e.shard >= paths.size()) throw std::runtime_error("an expert is in no weight file");
-            slotBytes = std::max<std::size_t>(slotBytes, static_cast<std::size_t>(span(e)));
+            const auto window = windowOf(e);
+            const auto end    = layout::add(e.offset, e.bytes);
+            if (e.bytes == 0 || !window || !layout::narrow<std::size_t>(window->length)) throw std::runtime_error("an expert has no readable range");
+            if (*end > sizes[e.shard]) throw std::runtime_error("truncated weight file: " + paths[e.shard]);
+            slotBytes = std::max<std::size_t>(slotBytes, static_cast<std::size_t>(window->length));
         }
-        for (const auto& path : paths)
-            if (!io::DirectFile(path).valid()) throw std::runtime_error("cannot open " + path);
         const auto fitting = slotBytes > 0 ? static_cast<std::size_t>(arenaBytes / slotBytes) : 0;
         slots.resize(std::min(std::max({fitting, atLeast, std::size_t{1}}), std::max<std::size_t>(extents.size(), 1)));
         resident.assign(extents.size(), none);
@@ -247,9 +260,8 @@ private:
     static constexpr std::size_t   none     = SIZE_MAX;
     static constexpr std::uint32_t noExpert = UINT32_MAX;
 
-    static std::uint64_t first(const Extent& e) { return e.offset / io::directAlignment * io::directAlignment; }
-    /// Bytes of the aligned range that covers an expert.
-    static std::uint64_t span(const Extent& e) { return (e.offset + e.bytes + io::directAlignment - 1) / io::directAlignment * io::directAlignment - first(e); }
+    /// The aligned range of the file that covers an expert; every extent of an open store has one (checked when it opens).
+    static std::optional<layout::Window> windowOf(const Extent& e) { return layout::window(e.offset, e.bytes, io::directAlignment); }
     static double elapsed(std::chrono::steady_clock::time_point since) { return std::chrono::duration<double>(std::chrono::steady_clock::now() - since).count(); }
 
     /// The whole arena is allocated and written once before the first read: the page faults of a buffer met for the first
@@ -281,7 +293,7 @@ private:
         Slot&            slot = slots.at(index);
         done.wait(lock, [&] { return slot.state != State::reading; });
         if (slot.state != State::ready) return nullptr;
-        return slot.memory.get() + (extents[slot.expert].offset - first(extents[slot.expert]));
+        return slot.memory.get() + windowOf(extents[slot.expert])->prefix;
     }
 
     void release(const std::vector<std::size_t>& held) {
@@ -308,8 +320,9 @@ private:
         slot.ticket          = (++submitted << 32) | index;
         if (inFlight++ == 0) busySince = std::chrono::steady_clock::now();
         try {
-            route->submit({slot.ticket, extent.shard, first(extent), static_cast<std::size_t>(span(extent)),
-                           static_cast<std::size_t>(extent.offset - first(extent) + extent.bytes), slot.memory.get()});
+            const auto window = *windowOf(extent);
+            route->submit({slot.ticket, extent.shard, window.offset, static_cast<std::size_t>(window.length),
+                           static_cast<std::size_t>(window.needed), slot.memory.get()});
         }
         catch (...) {   // the batch gets a failed expert, like after a read error
             settle(index, -1, false);
@@ -319,10 +332,9 @@ private:
 
     /// The end of the read of a slot. `mutex` held.
     void settle(std::size_t index, std::int64_t bytes, bool cached) {
-        Slot&         slot   = slots[index];
-        const Extent& extent = extents[slot.expert];
-        const bool    whole  = bytes >= static_cast<std::int64_t>(extent.offset - first(extent) + extent.bytes);
-        slot.state           = whole ? State::ready : State::failed;
+        Slot&      slot  = slots[index];
+        const bool whole = bytes >= 0 && windowOf(extents[slot.expert])->covered(static_cast<std::uint64_t>(bytes));
+        slot.state       = whole ? State::ready : State::failed;
         buffered             = buffered || cached;
         if (bytes > 0) {
             ++totals.reads;
@@ -371,7 +383,7 @@ private:
                 auto& file = files[extent.shard];
                 if (!file) file = std::make_unique<io::DirectFile>(paths[extent.shard]);
                 const auto since = std::chrono::steady_clock::now();
-                const bool read  = file->valid() && file->direct && file->read(block.get(), io::directAlignment, first(extent)) > 0;
+                const bool read  = file->valid() && file->direct && file->read(block.get(), io::directAlignment, windowOf(extent)->offset) > 0;
                 fastest          = std::min(fastest, elapsed(since));
                 lock.lock();
                 if (!read || (++tried == trial && fastest > std::chrono::duration<double>(period).count())) return;
