@@ -86,3 +86,4 @@ qui suit les choix existants n'en demande pas.
 | [0065](0065-repli-du-job-macos-sur-un-runner-local.md) | Donner le job macOS à un Mac local quand GitHub n'a pas de runner | proposée |
 | [0066](0066-tenir-le-mac-eveille-tant-que-des-jobs-sont-a-servir.md) | Tenir le Mac éveillé tant que des jobs macOS sont à servir | proposée |
 | [0067](0067-activation-du-processeur-par-table.md) | Lire aussi sur le processeur l'activation dans une table | proposée |
+| [0068](0068-decoder-une-fois-les-lignes-du-tronc.md) | Décoder une fois les lignes du tronc pour plusieurs vecteurs, sans fusion hors d'AVX2 | proposée |
