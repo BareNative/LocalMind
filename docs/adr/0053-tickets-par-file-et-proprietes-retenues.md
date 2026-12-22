@@ -27,5 +27,9 @@ touchait jusqu'à la destruction du contexte et change l'époque.
 
 ## Conséquences
 
+Le périphérique Vulkan est le premier pilote : `Device::submit()` rend un ticket, `run()` est `wait(submit())`, et les
+experts ont leur propre file. Il n'a qu'un tampon de commandes par file : lancer un travail attend le précédent. Les
+résultats d'un programme ne sont écrits chez l'appelant que par `wait()`. Quatre programmes au plus gardent des résultats non attendus ; le suivant est refusé.
+
 Un backend fournit un pilote : allouer, préparer, lancer, signaler la fin, attendre. L'ordonnanceur n'a qu'un fil. Il faudra
 le revoir si les soumissions viennent de plusieurs fils.
