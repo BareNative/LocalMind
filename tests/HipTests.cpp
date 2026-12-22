@@ -14,7 +14,6 @@
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
-#include <map>
 #include <memory>
 #include <random>
 #include <stdexcept>
@@ -127,7 +126,7 @@ void onEveryDevice(void (*check)(lm::compute::Device&)) {
     if (!runtime.unavailable.empty()) return skip(runtime.unavailable);
     int tested = 0;
     for (const auto& d : runtime.devices) {
-        if (!d.unsupported.empty() || !refusalOf(d.index).empty()) continue;
+        if (!d.unsupported.empty() || withoutCompiler(d)) continue;
         const auto device = lm::compute::openHip(d.index);
         std::printf("HIP kernels on %s\n", device->name().c_str());
         check(*device);
@@ -172,7 +171,7 @@ const Scenario hipExperts{"HIP experts against the CPU", [] {
             if (!runtime.unavailable.empty()) return skip(runtime.unavailable);
             int tested = 0;
             for (const auto& d : runtime.devices) {
-                if (!d.unsupported.empty() || !refusalOf(d.index).empty()) continue;
+                if (!d.unsupported.empty() || withoutCompiler(d)) continue;
                 routedExperts([&] { return lm::compute::openHip(d.index); });
                 ++tested;
             }

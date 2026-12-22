@@ -15,7 +15,6 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
-#include <map>
 #include <memory>
 #include <numeric>
 #include <random>
@@ -58,7 +57,7 @@ void onEveryAdapter(void (*check)(lm::compute::Device&), std::uint64_t bindingRa
         }
     if (bindingRange == 0)
         for (const auto& hip : lm::hip::runtime().devices) {
-            if (!hip.unsupported.empty() || !refusalOf(hip.index).empty()) continue;
+            if (!hip.unsupported.empty() || withoutCompiler(hip)) continue;
             const auto device = lm::compute::openHip(hip.index);
             std::printf("GPU steps on %s\n", device->name().c_str());
             check(*device);
