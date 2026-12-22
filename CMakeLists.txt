@@ -50,6 +50,8 @@ target_sources(localmind_core
         src/core/ExpertCache.cppm
         src/core/Routes.cppm
         src/core/Paired.cppm
+        src/core/Layout.cppm
+        src/core/Scratch.cppm
         src/core/DirectIo.cppm
         src/core/Reads.cppm
         src/core/ExpertStore.cppm
@@ -80,6 +82,7 @@ target_sources(localmind_core
         src/core/KernelsGguf.cpp
         src/core/HardwareBench.cpp
         src/core/Gpu.cpp
+        src/core/UploadRoutes.cpp
         src/core/HubClient.cpp
         src/core/ImagePng.cpp
         src/core/ImageJpeg.cpp
@@ -170,6 +173,8 @@ if(LOCALMIND_BUILD_TESTS)
         tests/Main.cpp
         tests/CoreTests.cpp
         tests/DeviceTests.cpp
+        tests/LayoutTests.cpp
+        tests/ScratchTests.cpp
         tests/SettingsTests.cpp
         tests/BenchmarkTests.cpp
         tests/OptimiseTests.cpp

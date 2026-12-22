@@ -16,6 +16,7 @@ module;
 #include <cstring>
 #include <initializer_list>
 #include <memory>
+#include <optional>
 #include <span>
 #include <stdexcept>
 #include <string>
@@ -27,6 +28,7 @@ module;
 module lm.compute;
 import lm.hw;
 import lm.kernels;
+import lm.layout;
 
 namespace lm::compute {
 
@@ -35,7 +37,7 @@ namespace lm::compute {
 bool available() {
     return false;
 }
-std::unique_ptr<Device> open(int) {
+std::unique_ptr<Device> open(int, std::uint64_t, HostMemory) {
     throw std::runtime_error("LocalMind was built without the GPU engine (Vulkan SDK or glslc missing)");
 }
 
@@ -140,13 +142,16 @@ namespace {
 
     class VulkanDevice final : public Device {
     public:
-        explicit VulkanDevice(int vulkanIndex) {
+        VulkanDevice(int vulkanIndex, std::uint64_t bindingRange, HostMemory hostMemory) : flushAlways(hostMemory == HostMemory::flushed) {
             physical = static_cast<VkPhysicalDevice>(hw::vulkanPhysicalDevice(vulkanIndex));
             if (physical == VK_NULL_HANDLE) throw std::runtime_error("no such Vulkan adapter");
             VkPhysicalDeviceProperties properties{};
             vkGetPhysicalDeviceProperties(physical, &properties);
             deviceName = properties.deviceName;
+            atom       = std::max<VkDeviceSize>(properties.limits.nonCoherentAtomSize, 1);
             maxRange   = properties.limits.maxStorageBufferRange;
+            if (bindingRange != 0) maxRange = std::min<VkDeviceSize>(maxRange, bindingRange);
+            offsetAlignment = std::max<VkDeviceSize>(properties.limits.minStorageBufferOffsetAlignment, 1);
             maxGroups  = properties.limits.maxComputeWorkGroupCount[0];
             maxGroupsDown = properties.limits.maxComputeWorkGroupCount[1];
             vkGetPhysicalDeviceMemoryProperties(physical, &memory);
@@ -359,12 +364,12 @@ namespace {
             // Inputs and outputs live in host memory the device maps: no copy command around a product. The output
             // side must be cached memory, or reading the results back from the CPU would crawl.
             const VkMemoryPropertyFlags visible = VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT;
-            inputs  = makeBuffer(ioFloats * sizeof(float), VK_BUFFER_USAGE_STORAGE_BUFFER_BIT, visible | VK_MEMORY_PROPERTY_HOST_CACHED_BIT, visible);
-            outputs = makeBuffer(ioFloats * sizeof(float), VK_BUFFER_USAGE_STORAGE_BUFFER_BIT, visible | VK_MEMORY_PROPERTY_HOST_CACHED_BIT, visible);
+            inputs  = makeBuffer(ioFloats * sizeof(float), VK_BUFFER_USAGE_STORAGE_BUFFER_BIT, visible | VK_MEMORY_PROPERTY_HOST_CACHED_BIT, VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT);
+            outputs = makeBuffer(ioFloats * sizeof(float), VK_BUFFER_USAGE_STORAGE_BUFFER_BIT, visible | VK_MEMORY_PROPERTY_HOST_CACHED_BIT, VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT);
             // The experts have buffers of their own: products run between their submission and the collection of their outputs.
-            expertInputs  = makeBuffer(expertIoFloats * sizeof(float), VK_BUFFER_USAGE_TRANSFER_SRC_BIT, visible, visible);
-            expertOutputs = makeBuffer(maxBatch * expertIoFloats * sizeof(float), VK_BUFFER_USAGE_TRANSFER_DST_BIT, visible | VK_MEMORY_PROPERTY_HOST_CACHED_BIT, visible);
-            staging = makeBuffer(stagingBytes, VK_BUFFER_USAGE_TRANSFER_SRC_BIT, visible, visible);
+            expertInputs  = makeBuffer(expertIoFloats * sizeof(float), VK_BUFFER_USAGE_TRANSFER_SRC_BIT, visible, VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT);
+            expertOutputs = makeBuffer(maxBatch * expertIoFloats * sizeof(float), VK_BUFFER_USAGE_TRANSFER_DST_BIT, visible | VK_MEMORY_PROPERTY_HOST_CACHED_BIT, VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT);
+            staging = makeBuffer(stagingBytes, VK_BUFFER_USAGE_TRANSFER_SRC_BIT, visible, VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT);
             activations = makeBuffer(VkDeviceSize{maxActivations} * activationEntries * sizeof(float), VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT,
                                      VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT);
             void* mapped = nullptr;
@@ -428,19 +433,27 @@ namespace {
 
         MatrixId addMatrix(const std::uint16_t* weights, std::size_t rows, std::size_t columns) override {
             if (columns % 8 != 0) throw std::runtime_error("matrix width must be a multiple of 8");
-            const std::size_t bytes = rows * columns * 2;
-            return place({{reinterpret_cast<const std::uint8_t*>(weights), bytes}}, rows, columns, std::uint8_t{0});
+            matrixBytes(layout::Format::bf16, rows, columns);
+            return placeRows(rows, columns, std::uint8_t{0}, columns * 2, [&](std::size_t first, std::size_t count) {
+                return std::vector<Part>{{reinterpret_cast<const std::uint8_t*>(weights + first * columns), count * columns * 2}};
+            });
         }
 
         MatrixId addMatrixFp8(const std::uint8_t* codes, const std::uint8_t* exponents, std::size_t rows, std::size_t columns) override {
             if (columns % 32 != 0) throw std::runtime_error("the width of an FP8 matrix must be a multiple of 32");
-            return place({{codes, rows * columns}, {exponents, rows * (columns / 32)}}, rows, columns, std::uint8_t{1});
+            matrixBytes(layout::Format::fp8, rows, columns);
+            return placeRows(rows, columns, std::uint8_t{1}, columns + columns / 32, [&](std::size_t first, std::size_t count) {
+                return std::vector<Part>{{codes + first * columns, count * columns}, {exponents + first * (columns / 32), count * (columns / 32)}};
+            });
         }
 
         MatrixId addMatrixBlocks(BlockFormat format, const std::uint8_t* blocks, std::size_t rows, std::size_t columns) override {
-            const std::size_t weights = format == BlockFormat::q8_0 ? 32 : 256, bytes = format == BlockFormat::q8_0 ? 34 : format == BlockFormat::q6_k ? 210 : 144;
-            if (rows == 0 || columns == 0 || columns % weights != 0) throw std::runtime_error("the width of a matrix of blocks must be a whole number of blocks");
-            return place({{blocks, rows * (columns / weights) * bytes}}, rows, columns, static_cast<std::uint8_t>(2 + static_cast<int>(format)));
+            const layout::Format layoutFormat = format == BlockFormat::q8_0 ? layout::Format::q8_0 : format == BlockFormat::q6_k ? layout::Format::q6_k : layout::Format::q4_k;
+            if (rows == 0 || columns == 0 || columns % layout::blockOf(layoutFormat).weights != 0) throw std::runtime_error("the width of a matrix of blocks must be a whole number of blocks");
+            const std::size_t rowBytes = matrixBytes(layoutFormat, rows, columns) / rows;
+            return placeRows(rows, columns, static_cast<std::uint8_t>(2 + static_cast<int>(format)), rowBytes, [&](std::size_t first, std::size_t count) {
+                return std::vector<Part>{{blocks + first * rowBytes, count * rowBytes}};
+            });
         }
 
         void run(std::span<const Operation> operations) override {
@@ -455,43 +468,50 @@ namespace {
             for (std::size_t i = 0; i < operations.size(); ++i) {
                 const Matrix& m     = matrices.at(operations[i].matrix.value);
                 const auto    known = std::find_if(placed.begin(), placed.end(), [&](const Placed& p) { return p.x == operations[i].x; });
+                for (const Matrix& segment : segmentsOf(operations[i].matrix))
+                    if ((std::uint64_t{segment.rows} + 63) / 64 > maxGroups) throw std::runtime_error("a matrix is larger than the device dispatches at once");
                 if (known != placed.end()) inputOffsets[i] = known->offset;
                 else {
-                    if (inputUsed + m.columns > ioFloats) throw std::runtime_error("too many inputs in one submission");
+                    if (std::uint64_t{inputUsed} + m.columns > ioFloats) throw std::runtime_error("too many inputs in one submission");
                     std::memcpy(inputData + inputUsed, operations[i].x, m.columns * sizeof(float));
                     placed.push_back({operations[i].x, inputUsed});
                     inputOffsets[i] = inputUsed;
                     inputUsed += m.columns;
                 }
-                if (outputUsed + m.rows > ioFloats) throw std::runtime_error("too many outputs in one submission");
+                if (std::uint64_t{outputUsed} + m.wholeRows > ioFloats) throw std::runtime_error("too many outputs in one submission");
                 outputOffsets[i] = outputUsed;
-                outputUsed += m.rows;
+                outputUsed += m.wholeRows;
             }
             begin();
             std::uint32_t bound   = UINT32_MAX;
             VkPipeline    running = VK_NULL_HANDLE;
             for (std::size_t i = 0; i < operations.size(); ++i) {
-                const Matrix&    m      = matrices[operations[i].matrix.value];
-                const VkPipeline wanted = pipelineOf(m);
-                if (wanted != running) {
-                    vkCmdBindPipeline(command, VK_PIPELINE_BIND_POINT_COMPUTE, wanted);
-                    running = wanted;
+                std::uint32_t at = outputOffsets[i];
+                for (const Matrix& m : segmentsOf(operations[i].matrix)) {
+                    const VkPipeline wanted = pipelineOf(m);
+                    if (wanted != running) {
+                        vkCmdBindPipeline(command, VK_PIPELINE_BIND_POINT_COMPUTE, wanted);
+                        running = wanted;
+                    }
+                    if (m.arena != bound) {
+                        vkCmdBindDescriptorSets(command, VK_PIPELINE_BIND_POINT_COMPUTE, pipelineLayout, 0, 1, &arenas[m.arena].set, 0, nullptr);
+                        bound = m.arena;
+                    }
+                    const Push push{m.rows, m.columns, m.wordOffset, inputOffsets[i], at};
+                    vkCmdPushConstants(command, pipelineLayout, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof push, &push);
+                    vkCmdDispatch(command, (m.rows + 63) / 64, 1, 1);
+                    at += m.rows;
                 }
-                if (m.arena != bound) {
-                    vkCmdBindDescriptorSets(command, VK_PIPELINE_BIND_POINT_COMPUTE, pipelineLayout, 0, 1, &arenas[m.arena].set, 0, nullptr);
-                    bound = m.arena;
-                }
-                const Push push{m.rows, m.columns, m.wordOffset, inputOffsets[i], outputOffsets[i]};
-                vkCmdPushConstants(command, pipelineLayout, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof push, &push);
-                vkCmdDispatch(command, (m.rows + 63) / 64, 1, 1);
             }
+            written(inputs, 0, inputUsed * sizeof(float));
             submitAndWait();
+            toRead(outputs, 0, outputUsed * sizeof(float));
             for (std::size_t i = 0; i < operations.size(); ++i)
-                std::memcpy(operations[i].y, outputData + outputOffsets[i], matrices[operations[i].matrix.value].rows * sizeof(float));
+                std::memcpy(operations[i].y, outputData + outputOffsets[i], matrices[operations[i].matrix.value].wholeRows * sizeof(float));
         }
 
         void matmul(const std::uint16_t* weights, std::size_t rows, std::size_t columns, const float* x, std::size_t count, float* y) override {
-            const std::size_t weightBytes = rows * columns * 2;
+            const std::size_t weightBytes = static_cast<std::size_t>(layout::multiply(rows, layout::multiply(columns, 2).value_or(UINT64_MAX)).value_or(UINT64_MAX));
             if (rows == 0 || columns == 0 || columns % 4 != 0 || weightBytes > encoderWeightBytes || rows * sizeof(float) > encoderIoBytes || columns * sizeof(float) > encoderIoBytes || (rows + 31) / 32 > maxGroups)
                 throw std::runtime_error("unsupported matrix of the encoder");
             reserveEncoder();
@@ -503,6 +523,8 @@ namespace {
                 const std::size_t part = std::min(fit, count - at);
                 std::memcpy(encoderSent + encoderWeightBytes, x + at * columns, part * columns * sizeof(float));
                 if (at == 0) std::memcpy(encoderSent, weights, weightBytes);
+                if (at == 0) written(encoderUpload, 0, weightBytes);
+                written(encoderUpload, encoderWeightBytes, part * columns * sizeof(float));
                 begin();
                 if (at == 0) copyRegion(encoderUpload.buffer, 0, encoder.buffer, 0, weightBytes);
                 copyRegion(encoderUpload.buffer, encoderWeightBytes, encoder.buffer, encoderWeightBytes, part * columns * sizeof(float));
@@ -512,6 +534,7 @@ namespace {
                 barrier();
                 copyRegion(encoder.buffer, encoderWeightBytes + encoderIoBytes, encoderDownload.buffer, 0, part * rows * sizeof(float));
                 submitAndWait();
+                toRead(encoderDownload, 0, part * rows * sizeof(float));
                 std::memcpy(y + at * rows, encoderReceived, part * rows * sizeof(float));
             }
         }
@@ -529,6 +552,7 @@ namespace {
                 const float* const from[3] = {q, k, v};
                 for (std::size_t m = 0; m < 3; ++m)
                     for (std::size_t n = 0; n < count; ++n) std::memcpy(sent + (m * count + n) * headDim, from[m] + n * width + at, headDim * sizeof(float));
+                written(encoderUpload, encoderWeightBytes, 3 * head);
                 for (std::size_t first = 0; first < count; first += queries) {
                     const std::size_t part = std::min(queries, count - first);
                     begin();
@@ -541,6 +565,7 @@ namespace {
                     if (first + part == count) copyRegion(encoder.buffer, encoderWeightBytes + encoderIoBytes, encoderDownload.buffer, 0, head);
                     submitAndWait();
                 }
+                toRead(encoderDownload, 0, head);
                 for (std::size_t n = 0; n < count; ++n) std::memcpy(out + n * width + at, received + n * headDim, headDim * sizeof(float));
             }
         }
@@ -554,13 +579,16 @@ namespace {
         }
 
         MatrixId addData(const void* data, std::size_t bytes) override {
-            return place({{static_cast<const std::uint8_t*>(data), bytes}}, 1, bytes, std::uint8_t{0});
+            // Read by the shaders at any index: never split.
+            const Part whole{static_cast<const std::uint8_t*>(data), bytes};
+            return place(std::span(&whole, 1), 1, bytes, std::uint8_t{0});
         }
 
         void reserveWorkingMemory(std::size_t floats) override {
             if (work.buffer != VK_NULL_HANDLE) throw std::runtime_error("the working memory is already allocated");
+            // Within the range of a binding, every address of a program is a 32-bit index the shaders can hold.
+            if (floats == 0 || floats > maxRange / sizeof(float)) throw std::runtime_error("unsupported size of working memory");
             const VkDeviceSize bytes = VkDeviceSize{floats} * sizeof(float);
-            if (floats == 0 || bytes > maxRange) throw std::runtime_error("unsupported size of working memory");
             work = makeBuffer(bytes, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_SRC_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT | VK_BUFFER_USAGE_INDIRECT_BUFFER_BIT,
                               VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT);
             workFloats = floats;
@@ -612,14 +640,9 @@ namespace {
                 vkResetCommandBuffer(command, 0);
                 throw;
             }
-            if (received != 0) {
-                VkMemoryBarrier b{};
-                b.sType         = VK_STRUCTURE_TYPE_MEMORY_BARRIER;
-                b.srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
-                b.dstAccessMask = VK_ACCESS_HOST_READ_BIT;
-                vkCmdPipelineBarrier(command, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_HOST_BIT, 0, 1, &b, 0, nullptr, 0, nullptr);
-            }
+            written(hostUpload, 0, sent * sizeof(float));
             submitAndWait();
+            toRead(hostDownload, 0, received * sizeof(float));
             if (marked.size() > 1) {
                 std::vector<std::uint64_t> ticks(marked.size());
                 check(vkGetQueryPoolResults(device, queryPool, 0, static_cast<std::uint32_t>(ticks.size()), ticks.size() * sizeof(std::uint64_t), ticks.data(), sizeof(std::uint64_t),
@@ -645,17 +668,22 @@ namespace {
             hidden      = static_cast<std::uint32_t>(hiddenSize);
             activationAt = activationTable(clamp);
             quantize    = quantizeActivation;
+            // Of what a slot and the scratch take, computed wide: a geometry whose words do not fit a shader is refused.
+            if (latentSize > expertIoFloats || hiddenSize == 0 || hiddenSize > maxRange / std::max<std::size_t>(latentSize, 1)) throw std::runtime_error("unsupported expert geometry");
             codeWords   = hidden * latent / 8;    // one matrix: 4 bits per weight
             scaleWords1 = hidden * (latent / 32) / 4;
             scaleWords2 = latent * (hidden / 32) / 4;
             slotWords   = 2 * codeWords + scaleWords1 + scaleWords2;
             const VkDeviceSize slotBytes = VkDeviceSize{slotWords} * 4;
             slotsPerArena                = static_cast<std::uint32_t>(std::min<VkDeviceSize>(arenaBytes, maxRange) / slotBytes);
-            if (latent > expertIoFloats) throw std::runtime_error("unsupported expert geometry");
+            // An expert goes to the device through the staging buffer, whole.
+            if (slotBytes > stagingBytes) throw std::runtime_error("an expert is larger than the transfer buffer");
             if (slotsPerArena == 0 || latent % 32 != 0 || hidden % 32 != 0) throw std::runtime_error("unsupported expert geometry");
             // Scratch: the latent input, then per expert its hidden activation (raw and quantised) and its output, then the
             // int8 latent and its scales (the integer path; its hidden ones take the place of the FP8 ones).
-            scratch = makeBuffer(VkDeviceSize{2 * latent + maxBatch * (2 * hidden + latent)} * sizeof(float),
+            const VkDeviceSize scratchBytes = (2 * VkDeviceSize{latent} + maxBatch * (2 * VkDeviceSize{hidden} + latent)) * sizeof(float);
+            if (scratchBytes > maxRange) throw std::runtime_error("the activations of the experts are larger than the device binds");
+            scratch = makeBuffer(scratchBytes,
                                  VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_SRC_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT,
                                  VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT);
             while (slotCount < slots && arenas.size() + expertArenas.size() < 2 * maxArenas - 1 && expertArenas.size() < Program::maxExpertArenas) {
@@ -737,6 +765,7 @@ namespace {
                     VkBufferCopy region{i * slotBytes, VkDeviceSize{u.slot % slotsPerArena} * slotBytes, slotBytes};
                     vkCmdCopyBuffer(command, staging.buffer, expertArenas.at(u.slot / slotsPerArena).buffer.buffer, 1, &region);
                 }
+                written(staging, 0, count * slotBytes);
                 submitAndWait();
             }
         }
@@ -748,6 +777,7 @@ namespace {
             pendingExperts = static_cast<std::uint32_t>(slots.size());
             if (pendingExperts == 0) return;
             std::memcpy(expertInputData, latentInput, latent * sizeof(float));
+            written(expertInputs, 0, latent * sizeof(float));
             const std::uint32_t rawBase = latent, quantBase = rawBase + maxBatch * hidden, outBase = quantBase + maxBatch * hidden;
             VkCommandBufferBeginInfo info{};
             info.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO;
@@ -770,6 +800,7 @@ namespace {
             barrier();
             VkBufferCopy out{VkDeviceSize{outBase} * sizeof(float), 0, VkDeviceSize{pendingExperts} * latent * sizeof(float)};
             vkCmdCopyBuffer(expertCommand, scratch.buffer, expertOutputs.buffer, 1, &out);
+            toHost(expertCommand);
             check(vkEndCommandBuffer(expertCommand), "vkEndCommandBuffer");
             VkSubmitInfo submit{};
             submit.sType              = VK_STRUCTURE_TYPE_SUBMIT_INFO;
@@ -848,6 +879,7 @@ namespace {
         void collectExperts(float* out) override {
             if (pendingExperts == 0) return;
             check(vkWaitForFences(device, 1, &expertFence, VK_TRUE, UINT64_MAX), "vkWaitForFences");
+            toRead(expertOutputs, 0, std::size_t{pendingExperts} * latent * sizeof(float));
             std::memcpy(out, expertOutputData, std::size_t{pendingExperts} * latent * sizeof(float));
             pendingExperts = 0;
         }
@@ -859,6 +891,8 @@ namespace {
         struct Buffer {
             VkBuffer       buffer = VK_NULL_HANDLE;
             VkDeviceMemory memory = VK_NULL_HANDLE;
+            VkDeviceSize   allocated = 0;
+            bool           coherent  = true;   // the host and the device see each other without a flush
         };
         struct Arena {
             Buffer          buffer;
@@ -866,10 +900,25 @@ namespace {
             VkDescriptorSet set  = VK_NULL_HANDLE;
             VkDescriptorSet programSet = VK_NULL_HANDLE;   // of an arena of matrices: its weights and the working memory
         };
+        /// A matrix, or a run of its rows: one that no binding holds whole is kept as consecutive entries, each in the
+        /// layout of the checkpoint, and `wholeRows` of the first one says how many rows they make together.
         struct Matrix {
             std::uint32_t arena, wordOffset, rows, columns;
             std::uint8_t  kind;   // 0: BF16, 1: FP8, 2 + BlockFormat: blocks of a GGUF file
+            std::uint32_t wholeRows;
         };
+        std::span<const Matrix> segmentsOf(MatrixId id) const {
+            const Matrix& head = matrices.at(id.value);
+            std::size_t   end  = id.value;
+            for (std::uint32_t rows = 0; rows < head.wholeRows; ++end) rows += matrices.at(end).rows;
+            return std::span(matrices).subspan(id.value, end - id.value);
+        }
+        /// The constants of a step, which its shader reads at any index: in one binding.
+        const Matrix& constants(MatrixId id) const {
+            const Matrix& m = matrices.at(id.value);
+            if (m.rows != m.wholeRows) throw std::runtime_error("the constants of a step are in several bindings");
+            return m;
+        }
         VkPipeline pipelineOf(const Matrix& m) const { return m.kind == 0 ? pipeline : m.kind == 1 ? fp8Pipeline : blockPipeline[m.kind - 2]; }
         struct StepShader {
             VkShaderModule module   = VK_NULL_HANDLE;
@@ -884,7 +933,8 @@ namespace {
         };
         /// Floats of the working memory (space 0) or of a store (space 1 + its number) that a step reads or writes.
         struct Range {
-            std::uint32_t space = 0, begin = 0, end = 0;
+            std::uint32_t space = 0;
+            std::uint64_t begin = 0, end = 0;   // wide: the addresses and counts of a step add and multiply beyond 32 bits
         };
         /// What has been accessed since the last barrier, and the pipeline and set bound.
         struct Recording {
@@ -928,10 +978,12 @@ namespace {
             constexpr std::size_t       sent    = encoderWeightBytes + encoderIoBytes;
             const VkMemoryPropertyFlags visible = VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT;
             if (maxRange < encoderWeightBytes) throw std::runtime_error("the adapter binds buffers too small for the encoder");
+            // The three regions are bound at their offsets in one buffer.
+            if (encoderWeightBytes % offsetAlignment != 0 || sent % offsetAlignment != 0) throw std::runtime_error("the adapter binds offsets the encoder cannot give");
             encoder         = makeBuffer(sent + encoderIoBytes, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_SRC_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT,
                                          VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT);
-            encoderUpload   = makeBuffer(sent, VK_BUFFER_USAGE_TRANSFER_SRC_BIT, visible, visible);
-            encoderDownload = makeBuffer(encoderIoBytes, VK_BUFFER_USAGE_TRANSFER_DST_BIT, visible | VK_MEMORY_PROPERTY_HOST_CACHED_BIT, visible);
+            encoderUpload   = makeBuffer(sent, VK_BUFFER_USAGE_TRANSFER_SRC_BIT, visible, VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT);
+            encoderDownload = makeBuffer(encoderIoBytes, VK_BUFFER_USAGE_TRANSFER_DST_BIT, visible | VK_MEMORY_PROPERTY_HOST_CACHED_BIT, VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT);
             void* mapped    = nullptr;
             check(vkMapMemory(device, encoderUpload.memory, 0, VK_WHOLE_SIZE, 0, &mapped), "vkMapMemory");
             encoderSent = static_cast<std::uint8_t*>(mapped);
@@ -1051,7 +1103,7 @@ namespace {
             const auto*        at = step.at;
             const auto         bits = [](float value) { return std::bit_cast<std::uint32_t>(value); };
             const auto         n  = step.count;
-            const auto         in = [](Address begin, std::uint32_t count) { return Range{0, begin, begin + count}; };
+            const auto         in = [](std::uint64_t begin, std::uint64_t count) { return Range{0, begin, begin + count}; };
             const std::uint32_t any = recording.arena < expertArenaBase ? recording.arena : noConstants;   // any set of the trunk does for them
             switch (step.kind) {
             case Kind::upload: {
@@ -1091,7 +1143,7 @@ namespace {
                 const bool          saving = step.kind == Kind::save;
                 const std::uint32_t space  = 1 + step.store.value;
                 const Address       inWork = saving ? at[0] : at[1], inStore = saving ? at[1] : at[0];
-                const Range         there{space, inStore, inStore + n};
+                const Range         there{space, inStore, std::uint64_t{inStore} + n};
                 if (saving) order(recording, {in(inWork, n)}, {there});
                 else order(recording, {there}, {in(inWork, n)});
                 const VkBuffer     store = stores.at(step.store.value).buffer.buffer;
@@ -1100,10 +1152,14 @@ namespace {
                 return;
             }
             case Kind::matvec: {
-                const Matrix& m = matrices.at(step.matrix.value);
-                apart(in(at[1], m.rows), {in(at[0], m.columns)});
-                order(recording, {in(at[0], m.columns)}, {in(at[1], m.rows)});
-                dispatch(recording, pipelineOf(m), m.arena, {m.rows, m.columns, m.wordOffset, at[0], at[1]}, m.rows);
+                const Matrix& head = matrices.at(step.matrix.value);
+                apart(in(at[1], head.wholeRows), {in(at[0], head.columns)});
+                order(recording, {in(at[0], head.columns)}, {in(at[1], head.wholeRows)});
+                Address out = at[1];
+                for (const Matrix& m : segmentsOf(step.matrix)) {
+                    dispatch(recording, pipelineOf(m), m.arena, {m.rows, m.columns, m.wordOffset, at[0], out}, m.rows);
+                    out += m.rows;
+                }
                 return;
             }
             case Kind::roundBf16:
@@ -1121,14 +1177,14 @@ namespace {
                 return;
             }
             case Kind::mixStreams: {
-                const auto streams = in(at[0], n * 3);
+                const auto streams = in(at[0], std::uint64_t{n} * 3);
                 apart(in(at[1], n), {streams});
                 order(recording, {streams}, {in(at[1], n)});
                 dispatch(recording, mixStep.pipeline, any, {n, at[0], at[1], bits(step.factors[0]), bits(step.factors[1]), bits(step.factors[2])}, n);
                 return;
             }
             case Kind::writeStreams: {
-                const auto streams = in(at[1], n * 3);
+                const auto streams = in(at[1], std::uint64_t{n} * 3);
                 apart(streams, {in(at[0], n)});
                 order(recording, {in(at[0], n), streams}, {streams});
                 const float* f = step.factors;
@@ -1136,7 +1192,7 @@ namespace {
                 return;
             }
             case Kind::rmsNorm: {
-                const Matrix&       m      = matrices.at(step.matrix.value);
+                const Matrix&       m      = constants(step.matrix);
                 const std::uint32_t blocks = (n + 63) / 64;
                 const auto          partials = in(at[2], blocks);
                 apart(partials, {in(at[0], n), in(at[1], n)});
@@ -1159,7 +1215,7 @@ namespace {
             case Kind::fp8Rows: {
                 const std::uint32_t block = at[3];
                 if (block == 0 || block % 4 != 0) throw std::runtime_error("an FP8 cache goes by blocks of a multiple of 4 values");
-                const auto from = in(at[0], n * block), codes = in(at[1], n * (block / 4)), scales = in(at[2], n);
+                const auto from = in(at[0], std::uint64_t{n} * block), codes = in(at[1], std::uint64_t{n} * (block / 4)), scales = in(at[2], n);
                 apart(codes, {from});
                 apart(scales, {from, codes});
                 order(recording, {from}, {codes, scales});
@@ -1167,20 +1223,20 @@ namespace {
                 return;
             }
             case Kind::layerNorm: {
-                const Matrix&       m        = matrices.at(step.matrix.value);
+                const Matrix&       m        = constants(step.matrix);
                 const std::uint32_t blocks   = (n + 63) / 64;
-                const auto          partials = in(at[2], 2 * blocks);
+                const auto          partials = in(at[2], 2 * std::uint64_t{blocks});
                 apart(partials, {in(at[0], n), in(at[1], n)});
                 if (at[0] != at[1]) apart(in(at[1], n), {in(at[0], n)});
                 for (std::uint32_t pass = 0; pass < 3; ++pass) {
-                    order(recording, {in(at[0], n), partials}, {pass < 2 ? in(at[2] + pass * blocks, blocks) : in(at[1], n)});
+                    order(recording, {in(at[0], n), partials}, {pass < 2 ? in(std::uint64_t{at[2]} + pass * blocks, blocks) : in(at[1], n)});
                     dispatch(recording, layerStep.pipeline, m.arena, {pass, n, m.wordOffset, n, at[0], at[1], at[2], bits(step.epsilon)}, pass < 2 ? blocks : n);
                 }
                 return;
             }
             case Kind::indexerScores: {
                 const std::uint32_t heads = at[5], width = at[6];
-                const auto          codes = in(at[0], n * (width / 4)), scales = in(at[1], n), queries = in(at[2], heads * width), weights = in(at[3], heads), out = in(at[4], n);
+                const auto          codes = in(at[0], std::uint64_t{n} * (width / 4)), scales = in(at[1], n), queries = in(at[2], std::uint64_t{heads} * width), weights = in(at[3], heads), out = in(at[4], n);
                 apart(out, {codes, scales, queries, weights});
                 order(recording, {codes, scales, queries, weights}, {out});
                 dispatch(recording, scoreStep.pipeline, any, {n, heads, width, at[0], at[1], at[2], at[3], at[4], bits(step.epsilon)}, n);
@@ -1210,10 +1266,10 @@ namespace {
                 const std::uint32_t heads = step.gdp.heads, width = step.gdp.valueDim;
                 if (n == 0 || width == 0 || width % 8 != 0) throw std::runtime_error("sparse attention needs positions, and keys of a multiple of 8 values");
                 const bool all     = at[5] == Program::everyPosition;
-                const auto queries = in(at[0], heads * width), scratch = in(at[6], heads * (n + 1)), out = in(at[7], heads * width);
+                const auto queries = in(at[0], std::uint64_t{heads} * width), scratch = in(at[6], std::uint64_t{heads} * (std::uint64_t{n} + 1)), out = in(at[7], std::uint64_t{heads} * width);
                 const std::uint32_t rows = step.gdp.updates;   // of the cache: where the selected positions lie
                 if (all ? n != rows : n > rows) throw std::runtime_error("sparse attention over more positions than the cache holds");
-                const Range keyCodes = in(at[1], rows * (width / 4)), keyScales = in(at[2], rows * 2), valueCodes = in(at[3], rows * (width / 4)), valueScales = in(at[4], rows * 2),
+                const Range keyCodes = in(at[1], std::uint64_t{rows} * (width / 4)), keyScales = in(at[2], std::uint64_t{rows} * 2), valueCodes = in(at[3], std::uint64_t{rows} * (width / 4)), valueScales = in(at[4], std::uint64_t{rows} * 2),
                             chosen = in(all ? 0 : at[5], all ? 0 : n);
                 for (const Range& written : {scratch, out}) apart(written, {queries, keyCodes, keyScales, valueCodes, valueScales, chosen});
                 apart(out, {scratch});
@@ -1225,10 +1281,10 @@ namespace {
                 return;
             }
             case Kind::route: {
-                const Matrix&       m      = matrices.at(step.matrix.value);
+                const Matrix&       m      = constants(step.matrix);
                 const std::uint32_t k      = step.gdp.heads;
                 if (k == 0 || k > n || n > 1024) throw std::runtime_error("a router chooses between one and all of its experts, at most 1024");
-                const auto logits = in(at[0], n), table = in(at[1], n), chosen = in(at[2], 3 * k);
+                const auto logits = in(at[0], n), table = in(at[1], n), chosen = in(at[2], 3 * std::uint64_t{k});
                 apart(chosen, {logits, table});
                 order(recording, {logits, table}, {chosen, in(0, 1)});
                 dispatch(recording, routeStep.pipeline, m.arena, {n, k, m.wordOffset, at[0], at[1], at[2], step.gdp.keyDim, bits(step.epsilon), step.gdp.valueDim}, 1);
@@ -1242,7 +1298,7 @@ namespace {
             case Kind::routedProducts: {
                 if (expertArenas.empty() || integerExperts) throw std::runtime_error("a program computes float experts of a configured cache");
                 const auto arenaCount = static_cast<std::uint32_t>(expertArenas.size());
-                const auto chosen = in(at[0], 3 * n), input = in(at[1], latent), activations = in(at[2], n * hidden), outputs = in(at[3], n * latent),
+                const auto chosen = in(at[0], 3 * std::uint64_t{n}), input = in(at[1], latent), activations = in(at[2], std::uint64_t{n} * hidden), outputs = in(at[3], std::uint64_t{n} * latent),
                            scratch_ = in(at[4], Program::routedScratch(n));
                 for (const Range& written : {activations, outputs, scratch_}) apart(written, {chosen, input});
                 apart(outputs, {activations, scratch_});
@@ -1269,7 +1325,7 @@ namespace {
             }
             case Kind::mixExperts: {
                 const std::uint32_t k       = at[3];
-                const auto          weights = in(at[0] + 2 * k, k), outputs = in(at[1], k * n), mixed = in(at[2], n);
+                const auto          weights = in(at[0] + 2 * std::uint64_t{k}, k), outputs = in(at[1], std::uint64_t{k} * n), mixed = in(at[2], n);
                 apart(mixed, {weights, outputs});
                 order(recording, {weights, outputs}, {mixed});
                 dispatch(recording, mixExpertsStep.pipeline, any, {n, k, at[0] + 2 * k, at[1], at[2]}, n);
@@ -1282,33 +1338,35 @@ namespace {
                 marked.push_back(n);
                 return;
             case Kind::gdpConvolve: {
-                const Matrix& m = matrices.at(step.matrix.value);
-                apart(in(at[2], n), {in(at[0], n), in(at[1], n * 3)});
-                apart(in(at[1], n * 3), {in(at[0], n)});
-                order(recording, {in(at[0], n), in(at[1], n * 3)}, {in(at[1], n * 3), in(at[2], n)});
+                const Matrix& m = constants(step.matrix);
+                const Range state = in(at[1], std::uint64_t{n} * 3);
+                apart(in(at[2], n), {in(at[0], n), state});
+                apart(state, {in(at[0], n)});
+                order(recording, {in(at[0], n), state}, {state, in(at[2], n)});
                 dispatch(recording, convolveStep.pipeline, m.arena, {n, m.wordOffset, at[0], at[1], at[2]}, n);
                 return;
             }
             case Kind::gdpRecur: {
-                const Matrix&   m = matrices.at(step.matrix.value);
+                const Matrix&   m = constants(step.matrix);
                 const GdpSizes& z = step.gdp;
                 if (z.keyDim > 256) throw std::runtime_error("keys wider than the recurrence shader holds");
-                const Address decay = at[4], beta = at[4] + z.heads;
-                const auto    memory = in(at[0], z.heads * z.valueDim * z.keyDim);
-                for (const auto& written : {memory, in(at[5], z.heads * z.valueDim)})
-                    apart(written, {in(at[1], z.heads * z.keyDim), in(at[2], z.heads * z.updates * z.keyDim), in(at[3], z.heads * z.updates * z.valueDim), in(decay, z.heads * (1 + z.updates))});
-                apart(in(at[5], z.heads * z.valueDim), {memory});
-                order(recording, {memory, in(at[1], z.heads * z.keyDim), in(at[2], z.heads * z.updates * z.keyDim), in(at[3], z.heads * z.updates * z.valueDim), in(decay, z.heads * (1 + z.updates))},
-                      {memory, in(at[5], z.heads * z.valueDim)});
+                const Address       decay = at[4], beta = at[4] + z.heads;
+                const std::uint64_t heads = z.heads, keys = heads * z.keyDim, values = heads * z.valueDim;
+                const Range         memory = in(at[0], values * z.keyDim), query = in(at[1], keys), written = in(at[2], keys * z.updates), taken = in(at[3], values * z.updates),
+                                    logits = in(decay, heads * (1 + std::uint64_t{z.updates})), read = in(at[5], values);
+                apart(memory, {query, written, taken, logits});
+                apart(read, {query, written, taken, logits});
+                apart(read, {memory});
+                order(recording, {memory, query, written, taken, logits}, {memory, read});
                 dispatch(recording, recurStep.pipeline, m.arena, {z.heads, z.keyDim, z.valueDim, z.updates, m.wordOffset, at[0], at[1], at[2], at[3], decay, beta, at[5]}, z.heads * z.valueDim);
                 return;
             }
             case Kind::gdpGate: {
-                const Matrix&       m     = matrices.at(step.matrix.value);
-                const std::uint32_t width = step.gdp.heads * step.gdp.valueDim;
+                const Matrix&       m     = constants(step.matrix);
+                const std::uint64_t width = std::uint64_t{step.gdp.heads} * step.gdp.valueDim;
                 apart(in(at[2], width), {in(at[0], width), in(at[1], width)});   // every value reads its whole head
                 order(recording, {in(at[0], width), in(at[1], width)}, {in(at[2], width)});
-                dispatch(recording, gateStep.pipeline, m.arena, {step.gdp.heads, step.gdp.valueDim, m.wordOffset, at[0], at[1], at[2], std::bit_cast<std::uint32_t>(step.epsilon)}, width);
+                dispatch(recording, gateStep.pipeline, m.arena, {step.gdp.heads, step.gdp.valueDim, m.wordOffset, at[0], at[1], at[2], std::bit_cast<std::uint32_t>(step.epsilon)}, static_cast<std::uint32_t>(width));   // within the working memory
                 return;
             }
             }
@@ -1325,6 +1383,7 @@ namespace {
             for (std::uint32_t i = 0; i < activationEntries; ++i) values[i] = std::bit_cast<float>(i << 16);
             kernels::clampedRelu2(values.data(), values.size(), scale);
             std::memcpy(stagingData, values.data(), values.size() * sizeof(float));
+            written(staging, 0, values.size() * sizeof(float));
             begin();
             const VkBufferCopy region{0, VkDeviceSize{index} * activationEntries * sizeof(float), values.size() * sizeof(float)};
             vkCmdCopyBuffer(command, staging.buffer, activations.buffer, 1, &region);
@@ -1340,7 +1399,7 @@ namespace {
             data = nullptr;
             size = 0;
             const std::size_t floats = std::bit_ceil(std::max<std::size_t>(wanted, 1U << 16));
-            buffer                   = makeBuffer(floats * sizeof(float), usage, properties, VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT);
+            buffer                   = makeBuffer(floats * sizeof(float), usage, properties, VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT);
             void* mapped             = nullptr;
             check(vkMapMemory(device, buffer.memory, 0, VK_WHOLE_SIZE, 0, &mapped), "vkMapMemory");
             data = static_cast<float*>(mapped);
@@ -1368,8 +1427,31 @@ namespace {
             vkUpdateDescriptorSets(device, 4, writes, 0, nullptr);
         }
 
+        /// Bytes of a matrix in the layout of the checkpoint; refused when its shape does not hold or its size does not fit.
+        static std::size_t matrixBytes(layout::Format format, std::size_t rows, std::size_t columns) {
+            const auto matrix = layout::layoutOf(format, rows, columns);
+            const auto bytes  = matrix ? layout::sizeOf(*matrix) : std::nullopt;
+            if (!bytes || !layout::narrow<std::uint32_t>(rows) || !layout::narrow<std::uint32_t>(columns) || !layout::narrow<std::size_t>(*bytes))
+                throw std::runtime_error("unsupported shape of a matrix");
+            return static_cast<std::size_t>(*bytes);
+        }
+
+        /// place() for a matrix of `rows` rows of `rowBytes` bytes, in as many runs of rows as bindings ask; `partsOf` gives
+        /// the parts of a run.
+        template <class Parts>
+        MatrixId placeRows(std::size_t rows, std::size_t columns, std::uint8_t kind, std::size_t rowBytes, const Parts& partsOf) {
+            const VkDeviceSize binding = maxRange / 4 * 4;
+            if (rows * VkDeviceSize{rowBytes} <= binding) return place(partsOf(0, rows), rows, columns, kind);
+            const auto perRun = static_cast<std::size_t>(binding / rowBytes);
+            if (perRun == 0) throw std::runtime_error("a row of the matrix is larger than the device accepts in one buffer");
+            const auto head = static_cast<std::uint32_t>(matrices.size());
+            for (std::size_t first = 0; first < rows; first += perRun) place(partsOf(first, std::min(perRun, rows - first)), std::min(perRun, rows - first), columns, kind);
+            matrices[head].wholeRows = static_cast<std::uint32_t>(rows);
+            return {head};
+        }
+
         /// Copies the parts of a matrix, one after the other, to the end of the last arena.
-        MatrixId place(std::initializer_list<Part> parts, std::size_t rows, std::size_t columns, std::uint8_t kind) {
+        MatrixId place(std::span<const Part> parts, std::size_t rows, std::size_t columns, std::uint8_t kind) {
             VkDeviceSize bytes = 0;
             for (const auto& part : parts) bytes += part.bytes;
             // The shaders read 32-bit words: a matrix that fills its own arena must not end in the middle of one.
@@ -1379,7 +1461,8 @@ namespace {
             if (arenas.empty() || arenas.back().used + bytes > arenas.back().size) {
                 if (arenas.size() >= maxArenas) throw std::runtime_error("too many device memory arenas");
                 Arena arena;
-                arena.size   = std::max<VkDeviceSize>(words, arenaBytes);
+                // Bound whole: never larger than what a binding takes.
+                arena.size   = std::max<VkDeviceSize>(words, std::min<VkDeviceSize>(arenaBytes, maxRange / 4 * 4));
                 arena.buffer = makeBuffer(arena.size, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT,
                                           VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT);
                 VkDescriptorSetAllocateInfo setInfo{};
@@ -1409,6 +1492,7 @@ namespace {
                 for (std::size_t done = 0; done < part.bytes;) {
                     const std::size_t chunk = std::min<std::size_t>(stagingBytes, part.bytes - done);
                     std::memcpy(stagingData, part.data + done, chunk);
+                    written(staging, 0, chunk);
                     begin();
                     VkBufferCopy region{0, at, chunk};
                     vkCmdCopyBuffer(command, staging.buffer, arena.buffer.buffer, 1, &region);
@@ -1418,7 +1502,7 @@ namespace {
                 }
             arena.used += (bytes + 15) / 16 * 16;
             total += bytes;
-            matrices.push_back({static_cast<std::uint32_t>(arenas.size() - 1), static_cast<std::uint32_t>(offset / 4), static_cast<std::uint32_t>(rows), static_cast<std::uint32_t>(columns), kind});
+            matrices.push_back({static_cast<std::uint32_t>(arenas.size() - 1), static_cast<std::uint32_t>(offset / 4), static_cast<std::uint32_t>(rows), static_cast<std::uint32_t>(columns), kind, static_cast<std::uint32_t>(rows)});
             return {static_cast<std::uint32_t>(matrices.size() - 1)};
         }
 
@@ -1450,8 +1534,40 @@ namespace {
                 throw std::runtime_error("device memory exhausted");
             }
             check(vkBindBufferMemory(device, out.buffer, out.memory, 0), "vkBindBufferMemory");
+            out.allocated = requirements.size;
+            out.coherent  = !flushAlways && (memory.memoryTypes[type].propertyFlags & VK_MEMORY_PROPERTY_HOST_COHERENT_BIT) != 0;
             return out;
         }
+        /// What the shaders and copies wrote is made visible to reads of the host, which the fence alone does not do.
+        static void toHost(VkCommandBuffer into) {
+            VkMemoryBarrier b{};
+            b.sType         = VK_STRUCTURE_TYPE_MEMORY_BARRIER;
+            b.srcAccessMask = VK_ACCESS_SHADER_WRITE_BIT | VK_ACCESS_TRANSFER_WRITE_BIT;
+            b.dstAccessMask = VK_ACCESS_HOST_READ_BIT;
+            vkCmdPipelineBarrier(into, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_HOST_BIT, 0, 1, &b, 0, nullptr, 0, nullptr);
+        }
+
+        /// The mapped range of whole atoms around `bytes` bytes at `offset`; nothing to do on coherent memory.
+        std::optional<VkMappedMemoryRange> mappedRange(const Buffer& b, VkDeviceSize offset, VkDeviceSize bytes) const {
+            if (b.coherent || bytes == 0) return std::nullopt;
+            const auto atoms = layout::atomRange(offset, bytes, atom, b.allocated);
+            if (!atoms) throw std::runtime_error("a transfer beyond its host buffer");
+            VkMappedMemoryRange range{};
+            range.sType  = VK_STRUCTURE_TYPE_MAPPED_MEMORY_RANGE;
+            range.memory = b.memory;
+            range.offset = atoms->offset;
+            range.size   = atoms->length;
+            return range;
+        }
+        /// After the host wrote and before the submission that reads.
+        void written(const Buffer& b, VkDeviceSize offset, VkDeviceSize bytes) {
+            if (const auto range = mappedRange(b, offset, bytes)) check(vkFlushMappedMemoryRanges(device, 1, &*range), "vkFlushMappedMemoryRanges");
+        }
+        /// After the fence of the submission that wrote and before the host reads.
+        void toRead(const Buffer& b, VkDeviceSize offset, VkDeviceSize bytes) {
+            if (const auto range = mappedRange(b, offset, bytes)) check(vkInvalidateMappedMemoryRanges(device, 1, &*range), "vkInvalidateMappedMemoryRanges");
+        }
+
         void destroy(Buffer& b) {
             if (b.buffer != VK_NULL_HANDLE) vkDestroyBuffer(device, b.buffer, nullptr);
             if (b.memory != VK_NULL_HANDLE) vkFreeMemory(device, b.memory, nullptr);
@@ -1464,6 +1580,7 @@ namespace {
             check(vkBeginCommandBuffer(command, &info), "vkBeginCommandBuffer");
         }
         void submitAndWait() {
+            toHost(command);
             check(vkEndCommandBuffer(command), "vkEndCommandBuffer");
             VkSubmitInfo submit{};
             submit.sType              = VK_STRUCTURE_TYPE_SUBMIT_INFO;
@@ -1475,6 +1592,8 @@ namespace {
         }
 
         VkPhysicalDevice                 physical = VK_NULL_HANDLE;
+        VkDeviceSize                     atom        = 1;       // of non-coherent mapped memory
+        bool                             flushAlways = false;   // HostMemory::flushed
         VkPhysicalDeviceMemoryProperties memory{};
         VkDevice                         device = VK_NULL_HANDLE;
         VkQueue                          queue  = VK_NULL_HANDLE;
@@ -1530,7 +1649,7 @@ namespace {
         Buffer                           encoder, encoderUpload, encoderDownload;
         std::uint8_t *                   encoderSent = nullptr, *encoderReceived = nullptr;
         VkDescriptorSet                  encoderSet = VK_NULL_HANDLE;
-        VkDeviceSize                     maxRange = 0;
+        VkDeviceSize                     maxRange = 0, offsetAlignment = 1;
         std::uint32_t                    maxGroups = 0, maxGroupsDown = 0;
         std::string                      deviceName;
     };
@@ -1540,8 +1659,8 @@ namespace {
 bool available() {
     return true;
 }
-std::unique_ptr<Device> open(int vulkanIndex) {
-    return std::make_unique<VulkanDevice>(vulkanIndex);
+std::unique_ptr<Device> open(int vulkanIndex, std::uint64_t bindingRange, HostMemory hostMemory) {
+    return std::make_unique<VulkanDevice>(vulkanIndex, bindingRange, hostMemory);
 }
 
 #endif
