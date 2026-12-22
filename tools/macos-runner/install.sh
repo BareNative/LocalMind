@@ -7,7 +7,7 @@
 set -euo pipefail
 
 label="dev.localmind.macos-runner"
-target="$HOME/Library/Application Support/LocalMind-runner"   # a copy: a checkout of another branch does not change what runs
+target="$HOME/.localmind-runner"   # no space: the runner does not quote the path of its hook. A copy: another branch checked out does not change what runs
 plist="$HOME/Library/LaunchAgents/$label.plist"
 source="$(cd "$(dirname "$0")" && pwd)"
 

@@ -66,20 +66,20 @@ cancel() {
     return 1
 }
 
-# Gives a job back to the hosted runners: it is started again without the variable. A job that is running or over is left alone.
+# Gives back to the hosted runners a job that was not served to its end: it is started again without the variable.
 give_back() {
     local id status conclusion label runner age
     withdraw "$1"
     read -r id status conclusion label runner age <<<"$(macos_job "$1")"
     [ -n "${id:-}" ] || return 1
-    if [ "$status" != completed ] && [ "$runner" = - ]; then
-        case "$label" in "$prefix"*) cancel "$1" || return 1; conclusion=cancelled ;; *) return 0 ;; esac
+    if [ "$status" != completed ]; then
+        case "$label" in "$prefix"*) ;; *) return 0 ;; esac   # it already waits for a hosted runner, or has one
+        cancel "$1" || return 1
         read -r id status conclusion label runner age <<<"$(macos_job "$1")"
     fi
-    if [ "$conclusion" = cancelled ] && [ "$runner" = - ] && current "$1"; then
-        gh api -X POST "$api/jobs/$id/rerun" >/dev/null || return 1
-        log "run $1: given back to the hosted runners"
-    fi
+    [ "$conclusion" != success ] && current "$1" || return 0
+    gh api -X POST "$api/jobs/$id/rerun" >/dev/null || return 1
+    log "run $1: given back to the hosted runners"
 }
 
 runner_pid=""
@@ -194,10 +194,11 @@ HOOK
     runner_pid=""
     for i in 1 2 3 4 5 6; do
         read -r id status conclusion now_label taken age <<<"$(macos_job "$run")"
-        [ "$status" = completed ] && break
+        # Served to its end, whatever the result: nothing is left for finish() to repair.
+        [ "$status" = completed ] && { log "run $run: $conclusion"; rm -f "$state"; return 0; }
         sleep 5
     done
-    log "run $run: $conclusion"
+    log "run $run: the runner stopped before the end of the job"
 }
 
 # What an instance that was killed left behind.

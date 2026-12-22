@@ -74,7 +74,7 @@ acceptée : écrivez-en une qui la remplace. Voir [docs/adr/README.md](docs/adr/
 - **Aucune attribution à un outil d'IA** nulle part : ni dans les commits (`Co-Authored-By`), ni dans les titres et descriptions de pull requests, ni dans les commentaires. Le contrôle « No AI Attribution » de la CI le refuse.
 - Une pull request n'est fusionnée que quand toutes les vérifications de la CI sont vertes : construction et tests sur Linux (GCC 16), Windows (MSVC) et macOS (Clang), client OpenAI contre l'API, absence d'attribution.
 - Quand GitHub ne donne aucun runner au job macOS d'une pull request pendant trois minutes, le Mac où son auteur a lancé
-  `tools/macos-runner/install.sh` le prend, pour ses seules pull requests (ADR 0065). Son journal est dans `~/Library/Application Support/LocalMind-runner/serve.log`.
+  `tools/macos-runner/install.sh` le prend, pour ses seules pull requests (ADR 0065). Son journal est dans `~/.localmind-runner/serve.log`.
 - Ne poussez jamais directement sur `develop` ou `main`, et ne réécrivez pas l'historique d'une branche déjà fusionnée.
 
 ## Ne pas faire
