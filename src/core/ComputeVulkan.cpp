@@ -8,6 +8,9 @@
 // LLM: Shaders are in shaders/*.comp and compiled to SPIR-V by cmake/Shaders.cmake; a submission of run(operations) holds at most 2^20 floats of inputs and outputs; run(Program) records the barriers its steps need from the ranges they read and write
 
 module;
+#include <stop_token>
+#include <expected>
+#include <deque>
 #include <algorithm>
 #include <array>
 #include <bit>
@@ -26,6 +29,10 @@ module;
 #include <vulkan/vulkan.h>
 #endif
 module lm.compute;
+import lm.execution;
+import lm.segment;
+import lm.timeline;
+import lm.util;
 import lm.hw;
 import lm.kernels;
 import lm.layout;
@@ -140,7 +147,7 @@ namespace {
         if (result != VK_SUCCESS) throw std::runtime_error(std::string("Vulkan: ") + what + " failed (" + std::to_string(result) + ")");
     }
 
-    class VulkanDevice final : public Device {
+    class VulkanDevice final : public Device, private execution::Driver {
     public:
         VulkanDevice(int vulkanIndex, std::uint64_t bindingRange, HostMemory hostMemory) : flushAlways(hostMemory == HostMemory::flushed) {
             physical = static_cast<VkPhysicalDevice>(hw::vulkanPhysicalDevice(vulkanIndex));
@@ -387,6 +394,7 @@ namespace {
 
         ~VulkanDevice() override {
             if (device == VK_NULL_HANDLE) return;
+            tickets.drain();   // what nobody waited for is never delivered
             vkDeviceWaitIdle(device);
             for (auto& arena : arenas) destroy(arena.buffer);
             releaseEncoder();
@@ -608,54 +616,46 @@ namespace {
 
         std::array<double, Program::parts> partSeconds() const override { return seconds; }
 
-        void run(const Program& program) override {
-            if (program.empty()) return;
-            if (work.buffer == VK_NULL_HANDLE) throw std::runtime_error("the working memory is not allocated");
-            std::size_t uploaded = 0, downloaded = 0;
-            for (const auto& step : program.steps()) {
-                if (step.kind == Program::Kind::upload) uploaded += step.count;
-                if (step.kind == Program::Kind::download) downloaded += step.count;
+        void run(const Program& program) override { wait(submit(program)); }
+
+        execution::Ticket submit(const Program& program) override {
+            if (program.empty()) return {};
+            // Results held for their wait() are bounded: a caller that does not want some says so with cancel().
+            const bool gives = std::ranges::any_of(program.steps(), [](const Program::Step& step) { return step.kind == Program::Kind::download && step.count != 0; });
+            if (gives && unclaimed.size() + (current && !current->to.empty() ? 1 : 0) >= mostUnwaited)
+                throw std::runtime_error("too many programs with downloads are waiting to be waited for");
+            auto run     = std::make_shared<ProgramRun>();
+            run->program = &program;
+            return dispatchTicket(programQueue, std::move(run));
+        }
+
+        bool complete(const execution::Ticket& ticket) override {
+            if (ticket.value == 0) return true;
+            const auto state = tickets.poll(ticket);
+            if (!state) throw std::runtime_error(state.error().what);
+            return *state == execution::Status::complete;
+        }
+
+        void wait(const execution::Ticket& ticket) override {
+            if (ticket.value == 0) return;
+            if (const auto over = tickets.wait(ticket); !over) throw std::runtime_error(over.error().what);
+            deliver(ticket);
+        }
+
+        void cancel(const execution::Ticket& ticket) override {
+            if (ticket.value == 0) return;
+            tickets.cancel(ticket);
+            if (ticket == expertTicket) {   // collectExperts() then gives nothing
+                pendingExperts = 0;
+                expertTicket   = {};
             }
-            // Before any recording: a new table of the activation is a submission of its own.
-            for (const auto& step : program.steps())
-                if (step.kind == Program::Kind::clampedRelu2) activationTable(step.epsilon);
-            // Before any recording: growing a transfer buffer destroys the previous one.
-            grow(hostUpload, uploadData, uploadFloats, uploaded, VK_BUFFER_USAGE_TRANSFER_SRC_BIT, VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT);
-            grow(hostDownload, downloadData, downloadFloats, downloaded, VK_BUFFER_USAGE_TRANSFER_DST_BIT,
-                 VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT | VK_MEMORY_PROPERTY_HOST_CACHED_BIT);
-            begin();
-            // What earlier programs wrote in the working memory and the stores: the fence their run waited on made it available,
-            // not yet visible to the steps of this one.
-            barrier();
-            seconds = {};
-            marked.clear();
-            if (queryPool != VK_NULL_HANDLE) vkCmdResetQueryPool(command, queryPool, 0, maxMarks);
-            Recording recording;
-            recording.stops = program.stops();
-            std::size_t sent = 0, received = 0;
-            try {
-                for (const auto& step : program.steps()) record(step, recording, sent, received);
-            }
-            catch (...) {   // a refused step: the command buffer must not stay in the recording state
-                vkResetCommandBuffer(command, 0);
-                throw;
-            }
-            written(hostUpload, 0, sent * sizeof(float));
-            submitAndWait();
-            toRead(hostDownload, 0, received * sizeof(float));
-            if (marked.size() > 1) {
-                std::vector<std::uint64_t> ticks(marked.size());
-                check(vkGetQueryPoolResults(device, queryPool, 0, static_cast<std::uint32_t>(ticks.size()), ticks.size() * sizeof(std::uint64_t), ticks.data(), sizeof(std::uint64_t),
-                                            VK_QUERY_RESULT_64_BIT | VK_QUERY_RESULT_WAIT_BIT),
-                      "vkGetQueryPoolResults");
-                for (std::size_t i = 0; i + 1 < ticks.size(); ++i) seconds[marked[i]] += static_cast<double>((ticks[i + 1] - ticks[i]) & tickMask) * tickSeconds;
-            }
-            received = 0;
-            for (const auto& step : program.steps())
-                if (step.kind == Program::Kind::download) {
-                    std::memcpy(step.to, downloadData + received, std::size_t{step.count} * sizeof(float));
-                    received += step.count;
-                }
+            if (current && current->ticket == ticket) current->to.clear();
+            std::erase_if(unclaimed, [&](const Run& run) { return run.ticket == ticket; });
+        }
+
+        timeline::DeviceActivity activity() override {
+            idleSince = 0;
+            return done;
         }
 
         bool integerDotProduct() const override { return hasIntegerDot; }
@@ -770,12 +770,27 @@ namespace {
             }
         }
 
-        void submitExperts(std::span<const std::uint32_t> slots, const float* latentInput) override {
+        execution::Ticket submitExperts(std::span<const std::uint32_t> slots, const float* latentInput) override {
             if (slots.size() > maxBatch) throw std::runtime_error("too many experts in one submission");
-            // A submission nobody collected (an error came in between) must be over before its command buffer is reused.
-            if (pendingExperts != 0) check(vkWaitForFences(device, 1, &expertFence, VK_TRUE, UINT64_MAX), "vkWaitForFences");
+            pendingExperts = 0;   // of a submission nobody collected: its outputs are not wanted
+            expertTicket   = {};
+            if (slots.empty()) return {};
+            auto run    = std::make_shared<ExpertRun>();
+            run->slots  = slots;
+            run->latent = latentInput;
+            expertTicket   = dispatchTicket(expertQueue, std::move(run));
             pendingExperts = static_cast<std::uint32_t>(slots.size());
-            if (pendingExperts == 0) return;
+            return expertTicket;
+        }
+
+        void startExperts(const execution::Ticket& ticket, std::span<const std::uint32_t> slots, const float* latentInput) {
+            // The submission before must be over before its command buffer is reused.
+            if (expertsRunning) {
+                waitFor(expertFence, done.expertWait);
+                finishExperts();
+            }
+            const double began = util::seconds();
+            const auto count = static_cast<std::uint32_t>(slots.size());
             std::memcpy(expertInputData, latentInput, latent * sizeof(float));
             written(expertInputs, 0, latent * sizeof(float));
             const std::uint32_t rawBase = latent, quantBase = rawBase + maxBatch * hidden, outBase = quantBase + maxBatch * hidden;
@@ -795,19 +810,234 @@ namespace {
             vkCmdCopyBuffer(expertCommand, expertInputs.buffer, scratch.buffer, 1, &in);
             barrier();
             const auto bind = [&](std::uint32_t slot) { vkCmdBindDescriptorSets(expertCommand, VK_PIPELINE_BIND_POINT_COMPUTE, expertPipelineLayout, 0, 1, &expertArenas.at(slot / slotsPerArena).set, 0, nullptr); };
+            pendingExperts = count;
             if (integerExperts) recordIntegerExperts(slots, rawBase, quantBase, outBase, barrier, bind);
             else recordFloatExperts(slots, rawBase, quantBase, outBase, barrier, bind);
             barrier();
             VkBufferCopy out{VkDeviceSize{outBase} * sizeof(float), 0, VkDeviceSize{pendingExperts} * latent * sizeof(float)};
             vkCmdCopyBuffer(expertCommand, scratch.buffer, expertOutputs.buffer, 1, &out);
             toHost(expertCommand);
-            check(vkEndCommandBuffer(expertCommand), "vkEndCommandBuffer");
+            send(expertCommand, expertFence);
+            done.recording += util::seconds() - began;
+            ++done.expertBatches;
+            expertsRunning = ticket;
+        }
+
+        void finishExperts() {
+            if (!expertsRunning) return;
+            const auto ticket = *expertsRunning;
+            expertsRunning.reset();
+            ended(expertsOut);
+            tickets.finished(ticket);
+        }
+
+        /// Records a program and hands it to the queue; finishProgram() is what follows its fence.
+        void start(const execution::Ticket& ticket, const Program& program) {
+            keep();   // one command buffer and one buffer of downloads: the program before is over and its results are safe
+            const double began = util::seconds();
+            if (work.buffer == VK_NULL_HANDLE) throw std::runtime_error("the working memory is not allocated");
+            std::size_t uploaded = 0, downloaded = 0;
+            for (const auto& step : program.steps()) {
+                if (step.kind == Program::Kind::upload) uploaded += step.count;
+                if (step.kind == Program::Kind::download) downloaded += step.count;
+            }
+            // Before any recording: a new table of the activation is a submission of its own.
+            for (const auto& step : program.steps())
+                if (step.kind == Program::Kind::clampedRelu2) activationTable(step.epsilon);
+            // Before any recording: growing a transfer buffer destroys the previous one.
+            grow(hostUpload, uploadData, uploadFloats, uploaded, VK_BUFFER_USAGE_TRANSFER_SRC_BIT, VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT);
+            grow(hostDownload, downloadData, downloadFloats, downloaded, VK_BUFFER_USAGE_TRANSFER_DST_BIT,
+                 VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT | VK_MEMORY_PROPERTY_HOST_CACHED_BIT);
+            begin();
+            // What earlier programs wrote in the working memory and the stores: the fence their run waited on made it available,
+            // not yet visible to the steps of this one.
+            barrier();
+            seconds = {};
+            marked.clear();
+            if (queryPool != VK_NULL_HANDLE) vkCmdResetQueryPool(command, queryPool, 0, maxMarks);
+            Recording recording;
+            recording.stops = program.stops();
+            const Geometry shapes = geometry();
+            std::size_t sent = 0, received = 0;
+            try {
+                for (const auto& step : program.steps()) {
+                    recording.declared = footprint(step, shapes, recording.stops);
+                    record(step, recording, sent, received);
+                }
+            }
+            catch (...) {   // a refused step: the command buffer must not stay in the recording state
+                vkResetCommandBuffer(command, 0);
+                throw;
+            }
+            written(hostUpload, 0, sent * sizeof(float));
+            send(command, fence);
+            done.recording += util::seconds() - began;
+            ++done.programs;
+            Run run;
+            run.ticket = ticket;
+            run.marked = marked;
+            for (const auto& step : program.steps())
+                if (step.kind == Program::Kind::download && step.count != 0) run.to.emplace_back(step.to, step.count);
+            run.received = received;
+            current      = std::move(run);
+        }
+
+        /// The fence of the current program has been waited for: its figures are read and its ticket is over.
+        void finishProgram() {
+            if (!current || current->over) return;
+            current->over = true;
+            ended(programOut);
+            try {
+                toRead(hostDownload, 0, current->received * sizeof(float));
+                const auto& marks = current->marked;
+                if (marks.size() > 1) {
+                    std::vector<std::uint64_t> ticks(marks.size());
+                    check(vkGetQueryPoolResults(device, queryPool, 0, static_cast<std::uint32_t>(ticks.size()), ticks.size() * sizeof(std::uint64_t), ticks.data(), sizeof(std::uint64_t),
+                                                VK_QUERY_RESULT_64_BIT | VK_QUERY_RESULT_WAIT_BIT),
+                          "vkGetQueryPoolResults");
+                    for (std::size_t i = 0; i + 1 < ticks.size(); ++i) seconds[marks[i]] += static_cast<double>((ticks[i + 1] - ticks[i]) & tickMask) * tickSeconds;
+                }
+            }
+            catch (const std::exception& error) {
+                current->to.clear();   // nothing to give: it holds no place among the results waited for
+                tickets.finished(current->ticket, std::unexpected(execution::Error{execution::Fault::executionFailed, error.what()}));
+                return;
+            }
+            tickets.finished(current->ticket);
+        }
+
+        /// Ends the current program and keeps what it gave back, before the buffers it used are used again.
+        void keep() {
+            if (!current) return;
+            if (!current->over) {
+                waitFor(fence, done.programWait);
+                finishProgram();
+            }
+            if (!current->to.empty()) {
+                const double began = util::seconds();
+                current->kept.assign(downloadData, downloadData + current->received);
+                done.readback += util::seconds() - began;
+                unclaimed.push_back(std::move(*current));
+            }
+            current.reset();
+        }
+
+        /// Writes the downloads of a ticket where its program asked.
+        void deliver(const execution::Ticket& ticket) {
+            const auto copy = [this](const Run& run, const float* from) {
+                const double began = util::seconds();
+                for (const auto& [to, count] : run.to) {
+                    std::memcpy(to, from, std::size_t{count} * sizeof(float));
+                    from += count;
+                }
+                done.readback += util::seconds() - began;
+            };
+            if (current && current->ticket == ticket) {
+                copy(*current, downloadData);
+                current->to.clear();
+                return;
+            }
+            for (auto it = unclaimed.begin(); it != unclaimed.end(); ++it)
+                if (it->ticket == ticket) {
+                    copy(*it, it->kept.data());
+                    unclaimed.erase(it);
+                    return;
+                }
+        }
+
+        // --- The driver of the tickets (lm.execution) ----------------------------------------------------------------------
+
+        std::shared_ptr<execution::Allocation> allocate(std::uint64_t) override { return nullptr; }   // the arenas are the device's own
+        execution::Result<std::shared_ptr<execution::Executable>> prepare(segment::Segment, segment::Order) override {
+            return std::unexpected(execution::Error{execution::Fault::unsupported, "a program is recorded when it is submitted"});
+        }
+
+        execution::Result<void> launch(const execution::Ticket& ticket, const execution::Executable& executable, const execution::Bindings&) override {
+            try {
+                if (ticket.queue == programQueue) start(ticket, *static_cast<const ProgramRun&>(executable).program);
+                else {
+                    const auto& run = static_cast<const ExpertRun&>(executable);
+                    startExperts(ticket, run.slots, run.latent);
+                }
+            }
+            catch (const std::exception& error) {
+                return std::unexpected(execution::Error{execution::Fault::executionFailed, error.what()});
+            }
+            return {};
+        }
+
+        void report() override {
+            if (current && !current->over && signalled(fence)) finishProgram();
+            if (expertsRunning && signalled(expertFence)) finishExperts();
+        }
+
+        void block(const execution::Ticket& ticket, std::stop_token stop) override {
+            const bool experts = ticket.queue == expertQueue;
+            if (experts ? !(expertsRunning && *expertsRunning == ticket) : !(current && !current->over && current->ticket == ticket)) return;
+            const VkFence wanted = experts ? expertFence : fence;
+            // In slices, so that a stop is heard.
+            const std::uint64_t slice = stop.stop_possible() ? 10'000'000 : UINT64_MAX;
+            const double        began = util::seconds();
+            const auto          count = [&] { (experts ? done.expertWait : done.programWait) += util::seconds() - began; };
+            for (;;) {
+                const VkResult result = vkWaitForFences(device, 1, &wanted, VK_TRUE, slice);
+                if (result == VK_TIMEOUT) {
+                    if (stop.stop_requested()) return count();
+                    continue;
+                }
+                lostWhen(result);
+                check(result, "vkWaitForFences");
+                break;
+            }
+            count();
+            if (experts) finishExperts();
+            else finishProgram();
+        }
+
+        /// A lost device ends every ticket; the call that saw it still throws.
+        void lostWhen(VkResult result) {
+            if (result == VK_ERROR_DEVICE_LOST) tickets.lost("Vulkan: the device was lost");
+        }
+        bool signalled(VkFence wanted) {
+            const VkResult result = vkGetFenceStatus(device, wanted);
+            if (result == VK_NOT_READY) return false;
+            lostWhen(result);
+            return result == VK_SUCCESS;
+        }
+        /// Waits for a fence, the time it takes being added to `spent`.
+        void waitFor(VkFence wanted, double& spent) {
+            const double   began  = util::seconds();
+            const VkResult result = vkWaitForFences(device, 1, &wanted, VK_TRUE, UINT64_MAX);
+            spent += util::seconds() - began;
+            lostWhen(result);
+            check(result, "vkWaitForFences");
+        }
+        void send(VkCommandBuffer what, VkFence over) {
+            if (what == command) toHost(what);
+            check(vkEndCommandBuffer(what), "vkEndCommandBuffer");
             VkSubmitInfo submit{};
             submit.sType              = VK_STRUCTURE_TYPE_SUBMIT_INFO;
             submit.commandBufferCount = 1;
-            submit.pCommandBuffers    = &expertCommand;
-            check(vkResetFences(device, 1, &expertFence), "vkResetFences");
-            check(vkQueueSubmit(queue, 1, &submit, expertFence), "vkQueueSubmit");
+            submit.pCommandBuffers    = &what;
+            check(vkResetFences(device, 1, &over), "vkResetFences");
+            const VkResult result = vkQueueSubmit(queue, 1, &submit, over);
+            lostWhen(result);
+            check(result, "vkQueueSubmit");
+            if (!programOut && !expertsOut && idleSince > 0) done.idle += util::seconds() - idleSince;
+            (what == command ? programOut : expertsOut) = true;
+        }
+
+        /// The host has seen the end of what was on one of the two command buffers.
+        void ended(bool& out) {
+            out = false;
+            if (!programOut && !expertsOut) idleSince = util::seconds();
+        }
+
+        execution::Ticket dispatchTicket(execution::QueueId on, std::shared_ptr<execution::Executable> executable) {
+            tickets.adopt(*executable);
+            const auto ticket = tickets.submit(on, std::move(executable), {});
+            if (!ticket) throw std::runtime_error(ticket.error().what);
+            return *ticket;
         }
 
         /// W1, the activation, its FP8 rounding and W2, in floats.
@@ -878,10 +1108,26 @@ namespace {
 
         void collectExperts(float* out) override {
             if (pendingExperts == 0) return;
-            check(vkWaitForFences(device, 1, &expertFence, VK_TRUE, UINT64_MAX), "vkWaitForFences");
+            if (const auto over = tickets.wait(expertTicket); !over) throw std::runtime_error(over.error().what);
             toRead(expertOutputs, 0, std::size_t{pendingExperts} * latent * sizeof(float));
+            const double began = util::seconds();
             std::memcpy(out, expertOutputData, std::size_t{pendingExperts} * latent * sizeof(float));
+            done.readback += util::seconds() - began;
             pendingExperts = 0;
+        }
+
+        Geometry geometry() const override {
+            Geometry out;
+            out.matrix = [this](MatrixId id) {
+                const Matrix& head = matrices.at(id.value);
+                return Geometry::Matrix{head.wholeRows, head.columns, head.kind >= 2};
+            };
+            out.stores.reserve(stores.size());
+            for (const Store& s : stores) out.stores.push_back(s.floats);
+            out.workFloats = workFloats;
+            out.latent     = latent;
+            out.hidden     = hidden;
+            return out;
         }
 
         std::uint64_t allocatedBytes() const override { return total; }
@@ -931,6 +1177,25 @@ namespace {
         struct StepPush {
             std::uint32_t values[12];
         };
+        /// What a ticket of each queue runs. The pointers are read while submit() launches it, which it does at once.
+        struct ProgramRun final : execution::Executable {
+            const Program* program = nullptr;
+        };
+        struct ExpertRun final : execution::Executable {
+            std::span<const std::uint32_t> slots;
+            const float*                   latent = nullptr;
+        };
+        static constexpr execution::QueueId programQueue = 0, expertQueue = 1;
+        /// A program on the queue or just over: where its downloads go, and they themselves once their buffer is needed.
+        struct Run {
+            execution::Ticket                            ticket;
+            std::vector<std::pair<float*, std::uint32_t>> to;
+            std::vector<std::uint32_t>                   marked;
+            std::vector<float>                           kept;
+            std::size_t                                  received = 0;
+            bool                                         over     = false;
+        };
+        static constexpr std::size_t mostUnwaited = 4;   // programs whose downloads are held
         /// Floats of the working memory (space 0) or of a store (space 1 + its number) that a step reads or writes.
         struct Range {
             std::uint32_t space = 0;
@@ -942,7 +1207,16 @@ namespace {
             VkPipeline         pipeline = VK_NULL_HANDLE;
             std::uint32_t      arena    = UINT32_MAX;
             bool               stops    = false;
+            Footprint          declared{};   // of the step being recorded
         };
+        /// Whether `range` lies in one of the places a footprint declares, in its space.
+        static bool declares(std::span<const Place> places, const Range& range) {
+            if (range.begin == range.end) return true;
+            return std::any_of(places.begin(), places.end(), [&](const Place& p) {
+                const std::uint32_t space = p.space == Place::Space::work ? 0 : 1 + p.store.value;
+                return p.space != Place::Space::host && space == range.space && p.begin <= range.begin && range.end <= p.end;
+            });
+        }
         /// A part of the weights of a matrix, as the device keeps it: the parts follow each other.
         struct Part {
             const std::uint8_t* data;
@@ -1056,10 +1330,12 @@ namespace {
             bool needed = recording.stops && overlap(recording.written, {0, 0, 1});
             for (const auto& r : reads) {
                 check_(r);
+                if (!declares(recording.declared.read(), r) && !declares(recording.declared.written(), r)) throw std::runtime_error("a step of the program reads what it does not declare");
                 needed = needed || overlap(recording.written, r);
             }
             for (const auto& r : writes) {
                 check_(r);
+                if (!declares(recording.declared.written(), r)) throw std::runtime_error("a step of the program writes what it does not declare");
                 needed = needed || overlap(recording.written, r) || overlap(recording.read, r);
             }
             if (needed) {
@@ -1286,7 +1562,7 @@ namespace {
                 if (k == 0 || k > n || n > 1024) throw std::runtime_error("a router chooses between one and all of its experts, at most 1024");
                 const auto logits = in(at[0], n), table = in(at[1], n), chosen = in(at[2], 3 * std::uint64_t{k});
                 apart(chosen, {logits, table});
-                order(recording, {logits, table}, {chosen, in(0, 1)});
+                order(recording, {logits, table}, {chosen, in(0, step.gdp.valueDim != 0 ? 1 : 0)});
                 dispatch(recording, routeStep.pipeline, m.arena, {n, k, m.wordOffset, at[0], at[1], at[2], step.gdp.keyDim, bits(step.epsilon), step.gdp.valueDim}, 1);
                 if (step.gdp.valueDim != 0) {   // every step after this one reads the flag, whatever else it reads
                     barrier();
@@ -1574,21 +1850,19 @@ namespace {
             b = {};
         }
         void begin() {
+            keep();
+            recordingSince = util::seconds();
             VkCommandBufferBeginInfo info{};
             info.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO;
             info.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
             check(vkBeginCommandBuffer(command, &info), "vkBeginCommandBuffer");
         }
         void submitAndWait() {
-            toHost(command);
-            check(vkEndCommandBuffer(command), "vkEndCommandBuffer");
-            VkSubmitInfo submit{};
-            submit.sType              = VK_STRUCTURE_TYPE_SUBMIT_INFO;
-            submit.commandBufferCount = 1;
-            submit.pCommandBuffers    = &command;
-            check(vkResetFences(device, 1, &fence), "vkResetFences");
-            check(vkQueueSubmit(queue, 1, &submit, fence), "vkQueueSubmit");
-            check(vkWaitForFences(device, 1, &fence, VK_TRUE, UINT64_MAX), "vkWaitForFences");
+            send(command, fence);
+            done.recording += util::seconds() - recordingSince;
+            ++done.immediate;
+            waitFor(fence, done.immediateWait);
+            ended(programOut);
         }
 
         VkPhysicalDevice                 physical = VK_NULL_HANDLE;
@@ -1618,7 +1892,16 @@ namespace {
         Buffer                           scratch;
         std::vector<Arena>               expertArenas;
         std::uint32_t                    latent = 0, hidden = 0, codeWords = 0, scaleWords1 = 0, scaleWords2 = 0, slotWords = 0, slotsPerArena = 0, slotCount = 0;
+        timeline::DeviceActivity         done;
+        double                           recordingSince = 0;               // when begin() was last called
+        double                           idleSince = 0;                    // when the queue was last seen empty
+        bool                             programOut = false, expertsOut = false;
         std::uint32_t                    pendingExperts = 0;
+        execution::Ticket                expertTicket;                     // of the outputs collectExperts() will give
+        std::optional<execution::Ticket> expertsRunning;                   // until its fence has been seen
+        std::optional<Run>               current;                          // the last program, until its buffers are needed again
+        std::deque<Run>                  unclaimed;                        // programs over that nobody has waited for yet, at most mostUnwaited
+        execution::Scheduler             tickets{*this, 0, 2, UINT64_MAX};
         bool                             hasIntegerDot = false, integerExperts = false;
         VkShaderModule                   integerShader = VK_NULL_HANDLE, integerQuantShader = VK_NULL_HANDLE;
         VkPipeline                       integerMatvec = VK_NULL_HANDLE, integerQuant = VK_NULL_HANDLE;
