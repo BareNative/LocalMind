@@ -85,3 +85,4 @@ qui suit les choix existants n'en demande pas.
 | [0064](0064-garder-l-arene-paginable-sous-windows.md) | Garder l'arène paginable sous Windows, le refus de verrouiller étant sans coût | proposée |
 | [0065](0065-repli-du-job-macos-sur-un-runner-local.md) | Donner le job macOS à un Mac local quand GitHub n'a pas de runner | proposée |
 | [0066](0066-tenir-le-mac-eveille-tant-que-des-jobs-sont-a-servir.md) | Tenir le Mac éveillé tant que des jobs macOS sont à servir | proposée |
+| [0067](0067-hip-reste-au-choix-de-l-utilisateur.md) | HIP reste au choix de l'utilisateur, et Vulkan le défaut sur les cartes AMD | proposée |
