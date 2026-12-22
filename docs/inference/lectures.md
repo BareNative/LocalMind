@@ -43,6 +43,7 @@ matériel.
 | `droppedFromPageCache` | la passe est partie d'un cache de pages vidé des fichiers (première passe) |
 | `waitMs` | du `request` à la dernière attente d'une rafale : ce que le moteur subirait |
 | `serviceMs` | d'une demande à sa complétion, attente dans la file comprise |
+| `restMs` | la pause réellement prise avant chaque rafale |
 | `usefulBytes`, `physicalBytes` | poids des experts lus ; octets réellement lus, alignement compris |
 | `usefulGBps`, `busySeconds` | débit utile pendant qu'une lecture au moins est en vol |
 | `queueDepth` | lectures en vol à chaque demande |
