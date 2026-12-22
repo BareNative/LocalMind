@@ -1352,11 +1352,13 @@ std::string run(const RunOptions& options, const std::function<void(const std::s
         for (const auto& assignment : options.settings) values.parse(assignment);
         const auto effective = withMeasured(*services, info, askedOf(info.repository, values)).first;
         const auto load      = loadOptions(*services, info, effective, {});
-        const auto model = engine::load(info, load, progress);
+        const auto loading   = util::seconds();
+        const auto model     = engine::load(info, load, progress);
         // One prompt is all this run has: the caches are filled before it rather than beside it.
         if (progress) progress(1.0, "filling the expert caches from the profile");
         while (model->warm(64)) {
         }
+        const double             loadSeconds = util::seconds() - loading;
         std::vector<ChatMessage> messages;
         if (!options.system.empty()) messages.push_back({"system", options.system});
         messages.push_back({"user", options.prompt});
@@ -1380,13 +1382,16 @@ std::string run(const RunOptions& options, const std::function<void(const std::s
         }
         routes::Recorder recorder;
         if (!options.recordRoutes.empty()) model->setRouteRecorder(&recorder);
-        const auto stats = model->generate(messages, sampling, [&](const engine::TokenEvent& event) {
+        bench::CallerMeter caller;
+        const auto         stats = model->generate(messages, sampling, [&](const engine::TokenEvent& event) {
+            caller.token();
             if (out) out(event.text, event.reasoning);
             return true;
         });
+        const Json waited = caller.report();   // before anything that is not the generation
         model->setRouteRecorder(nullptr);
         profile::record(profilePath(info.repository), model->expertUsage());
-        Json result = engine::toJson(stats).set("engine", model->description());
+        Json result = engine::toJson(stats).set("engine", model->description()).set("loadSeconds", loadSeconds).set("caller", waited);
         if (followed) result.set("fixedRoutes", followed->agreement().toJson());
         if (!options.recordRoutes.empty()) {
             std::ofstream file(std::filesystem::path(std::u8string(options.recordRoutes.begin(), options.recordRoutes.end())), std::ios::binary | std::ios::trunc);

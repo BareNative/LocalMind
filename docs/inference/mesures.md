@@ -11,6 +11,23 @@ localmind --benchmark <modèle> [réglages de A] --against <id>=<valeur>   # B :
 localmind --benchmark <modèle> [réglages] --trace-overhead                # B : A tracée
 ```
 
+## Une course seule
+
+`--run` rapporte, avec les compteurs du moteur, ce que l'appelant a attendu. Il ne compare rien et ne remplace pas le
+protocole ci-dessous.
+
+| Champ | Contenu |
+|---|---|
+| `loadSeconds` | chargement du modèle et remplissage des caches d'experts, à part de la génération |
+| `caller.firstTokenSeconds` | de la demande au premier jeton, lecture du prompt comprise |
+| `caller.tokenGapSeconds` | nombre, p50, p95, p99 et maximum des écarts entre deux jetons |
+| `caller.cpuSeconds` | temps processeur du programme pendant la génération |
+| `caller.peakRamBytes` | plus grand ensemble résident pendant la génération, échantillonné toutes les 100 ms |
+
+Une figure que la course ne permet pas d'avoir (aucun jeton, un seul) est `null`. Avec le drafter, les jetons arrivent par
+rafales : les écarts à l'intérieur d'une rafale sont presque nuls. Sur une mémoire unifiée, l'ensemble résident ne compte
+pas forcément les allocations du pilote de la carte.
+
 ## Déroulement
 
 1. **Démarrage à froid** de chaque configuration, à part : les fichiers du modèle sont retirés du cache de pages
