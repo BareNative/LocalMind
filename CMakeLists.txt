@@ -79,6 +79,7 @@ target_sources(localmind_core
         src/core/Optimise.cppm
         src/core/ReadBench.cppm
         src/core/ReadCaps.cppm
+        src/core/ReadSchedule.cppm
         src/core/Tools.cppm
     PRIVATE
         src/core/HardwareProbe.cpp
@@ -200,6 +201,7 @@ if(LOCALMIND_BUILD_TESTS)
         tests/ReadBenchTests.cpp
         tests/ReadCapsTests.cpp
         tests/ReadRouteTests.cpp
+        tests/ReadScheduleTests.cpp
         tests/PairedTests.cpp
         tests/ToolTests.cpp
         tests/EngineTests.cpp

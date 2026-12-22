@@ -70,6 +70,9 @@ Workload synthetic(const std::vector<std::string>& paths, const Synthetic& shape
 /// whole. The pauses are those of the recording, at most `longestGap`; a negative `gapSeconds` keeps them, another value replaces them all.
 Workload recorded(std::string_view recording, const std::vector<std::string>& shards, double gapSeconds = -1, double longestGap = 0.1);
 
+/// Asks the experts of each burst in the order they lie in the files.
+void byPosition(Workload& workload);
+
 /// A way of reading experts: a route of the arena, or the mapped files, which have no arena.
 struct Route {
     std::string    name;
@@ -417,6 +420,14 @@ Workload recorded(std::string_view recording, const std::vector<std::string>& sh
         out.bursts.push_back(std::move(burst));
     }
     return out;
+}
+
+void byPosition(Workload& workload) {
+    for (auto& burst : workload.bursts)
+        std::ranges::sort(burst.experts, [&](std::uint32_t a, std::uint32_t b) {
+            const auto &x = workload.extents.at(a), &y = workload.extents.at(b);
+            return x.shard != y.shard ? x.shard < y.shard : x.offset < y.offset;
+        });
 }
 
 std::vector<Route> routes() {

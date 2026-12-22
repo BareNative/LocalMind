@@ -151,6 +151,7 @@ struct ReadBenchmarkOptions {
     double                   gapSeconds = -1;   // pause before each burst; negative: those of the recording, else 10 ms
     unsigned                 bursts = 256, passes = 2, loadThreads = 0;
     bool                     keepAwake = true, verify = true;
+    bool                     byPosition = false;   // the experts of a burst are asked in the order they lie in the files
 };
 /// The figures of each route as JSON ({"error": ...} on failure). A repository needs start(); a path does not.
 std::string readBenchmark(const ReadBenchmarkOptions& options);
@@ -158,6 +159,10 @@ std::string readBenchmark(const ReadBenchmarkOptions& options);
 /// What each weight file of the target and its volume offer to expert reads (lm.readcaps), with the read times by size
 /// and number in flight on the largest one; same targets and failures as readBenchmark.
 std::string readCapability(const std::string& target);
+
+/// What other ways of scheduling expert reads could have done on a recording of routes (lm.readsched), as JSON
+/// ({"error": ...} on failure). Needs no model and no start().
+std::string scheduleRoutes(const std::string& file);
 
 /// Returns the statistics of the run as JSON ({"error": ...} on failure). `out(text, reasoning)` gets each piece.
 std::string run(const RunOptions& options, const std::function<void(const std::string& text, bool reasoning)>& out,

@@ -11,6 +11,7 @@ module;
 #include <algorithm>
 #include <cstddef>
 #include <cstdint>
+#include <functional>
 #include <map>
 #include <mutex>
 #include <span>
@@ -166,6 +167,9 @@ struct ArenaWorkload {
 };
 /// Throws std::runtime_error for a text that is no recording of this version, or one made without an arena.
 ArenaWorkload arenaRequests(std::string_view text);
+
+/// The lines of a recording of this version, for a reader of its own: the first one, then each event in order.
+void forEachEvent(std::string_view text, const std::function<void(const Json&)>& header, const std::function<void(const Json&)>& event);
 
 /// Plays the events of a recording against the cache policy of this build and compares each decision with the recorded one.
 /// Throws std::runtime_error for a text that is no recording of this version.
@@ -513,6 +517,10 @@ ArenaWorkload arenaRequests(std::string_view text) {
         });
     if (out.requests.empty()) throw std::runtime_error("the recording read nothing into its arena");
     return out;
+}
+
+void forEachEvent(std::string_view text, const std::function<void(const Json&)>& header, const std::function<void(const Json&)>& event) {
+    read(text, header, [&](const Json& line, std::uint64_t) { event(line); });
 }
 
 Outcome replay(std::string_view text) {
