@@ -284,6 +284,95 @@ const Scenario activationByTable{"The activation read from a table", [] {
     });
 }};
 
+// The trunk products over several vectors against the same products one vector at a time, for every way the vectors are grouped.
+const Scenario trunkTogether{"The trunk products over several vectors", [] {
+    given("BF16 and FP8 matrices, and from one to forty vectors", [&] {
+        then("each vector gets the bits it gets alone", [&] {
+            using namespace lm::kernels;
+            std::mt19937                    random(31);
+            std::normal_distribution<float> normal(0.0F, 1.0F);
+            constexpr std::size_t           rows = 9, most = 40;
+            for (const std::size_t columns : {std::size_t{160}, std::size_t{173}, std::size_t{5}}) {   // 173 and 5: the ends no vector register fills
+                const auto                 context = webfront::bdd::info(std::to_string(columns) + " columns");
+                std::vector<std::uint16_t> halves(rows * columns);
+                std::vector<float>         x(most * columns);
+                for (auto& w : halves) w = static_cast<std::uint16_t>(std::bit_cast<std::uint32_t>(normal(random)) >> 16);
+                for (auto& v : x) v = normal(random);
+                const bool                whole = columns % 32 == 0;   // FP8 rows are blocks of 32
+                std::vector<std::uint8_t> codes(rows * columns), exponents(rows * columns / 32);
+                for (auto& c : codes) {
+                    c = static_cast<std::uint8_t>(random());
+                    if ((c & 0x7F) == 0x7F) c = 0;
+                }
+                for (auto& e : exponents) e = static_cast<std::uint8_t>(110 + random() % 20);
+                std::vector<float> together(most * rows), alone(rows);
+                bool               sameBf16 = true, sameFp8 = true;
+                for (std::size_t count = 1; count <= most; ++count) {
+                    matmulBf16(halves.data(), rows, columns, x.data(), count, together.data());
+                    for (std::size_t t = 0; t < count; ++t) {
+                        matvecBf16(halves.data(), rows, columns, x.data() + t * columns, alone.data());
+                        sameBf16 = sameBf16 && std::memcmp(alone.data(), together.data() + t * rows, rows * sizeof(float)) == 0;
+                    }
+                    if (!whole) continue;
+                    matmulFp8(codes.data(), exponents.data(), rows, columns, x.data(), count, together.data());
+                    for (std::size_t t = 0; t < count; ++t) {
+                        matvecFp8(codes.data(), exponents.data(), rows, columns, x.data() + t * columns, alone.data());
+                        sameFp8 = sameFp8 && std::memcmp(alone.data(), together.data() + t * rows, rows * sizeof(float)) == 0;
+                    }
+                }
+                expect(sameBf16, "matmulBf16 gives every vector the result of matvecBf16, bit for bit");
+                expect(sameFp8, "matmulFp8 gives every vector the result of matvecFp8, bit for bit");
+            }
+        });
+    });
+}};
+
+// Times the trunk products over the vectors of a chunk, one at a time and together. It checks the bits; the times are only printed.
+const Scenario trunkSpeed{"Speed of the trunk products over several vectors", [] {
+    const bool asked = std::getenv("LOCALMIND_TEST_TIMING") != nullptr;
+    given("matrices of the width of the trunk of Mistral 5 Nano", [&] {
+        then("the time each vector takes is printed", [&] {
+            if (!asked) skip("LOCALMIND_TEST_TIMING is not set");
+            using namespace lm::kernels;
+            constexpr std::size_t           rows = 512, columns = 3072, most = 32;
+            std::mt19937                    random(37);
+            std::normal_distribution<float> normal(0.0F, 1.0F);
+            std::vector<std::uint16_t>      halves(rows * columns);
+            std::vector<std::uint8_t>       codes(rows * columns), exponents(rows * columns / 32, 120);
+            std::vector<float>              x(most * columns), alone(most * rows), together(most * rows);
+            for (auto& w : halves) w = static_cast<std::uint16_t>(std::bit_cast<std::uint32_t>(normal(random)) >> 16);
+            for (auto& c : codes) c = static_cast<std::uint8_t>(random() % 0x7F);
+            for (auto& v : x) v = normal(random);
+            const auto best = [](const auto& pass) {
+                double fastest = 1e9;
+                for (int i = 0; i < 15; ++i) {
+                    const auto start = std::chrono::steady_clock::now();
+                    pass();
+                    fastest = std::min(fastest, std::chrono::duration<double>(std::chrono::steady_clock::now() - start).count());
+                }
+                return fastest * 1e6;
+            };
+            setThreads(1);
+            for (const std::size_t count : {std::size_t{2}, std::size_t{3}, std::size_t{4}, std::size_t{8}, std::size_t{16}, std::size_t{32}}) {
+                const double n        = static_cast<double>(count);
+                const double bf16Each = best([&] {
+                    for (std::size_t t = 0; t < count; ++t) matvecBf16(halves.data(), rows, columns, x.data() + t * columns, alone.data() + t * rows);
+                });
+                const double bf16All = best([&] { matmulBf16(halves.data(), rows, columns, x.data(), count, together.data()); });
+                expect(std::memcmp(alone.data(), together.data(), count * rows * sizeof(float)) == 0, "the BF16 products agree");
+                const double fp8Each = best([&] {
+                    for (std::size_t t = 0; t < count; ++t) matvecFp8(codes.data(), exponents.data(), rows, columns, x.data() + t * columns, alone.data() + t * rows);
+                });
+                const double fp8All = best([&] { matmulFp8(codes.data(), exponents.data(), rows, columns, x.data(), count, together.data()); });
+                expect(std::memcmp(alone.data(), together.data(), count * rows * sizeof(float)) == 0, "the FP8 products agree");
+                std::printf("trunk products, %2zu vectors, us per vector: BF16 %.0f alone, %.0f together (x%.2f); FP8 %.0f alone, %.0f together (x%.2f)\n", count,
+                            bf16Each / n, bf16All / n, bf16Each / bf16All, fp8Each / n, fp8All / n, fp8Each / fp8All);
+            }
+            setThreads(0);
+        });
+    });
+}};
+
 // Times one expert with each arithmetic on one thread. It checks nothing a build could fail: only run when asked.
 const Scenario integerSpeed{"Speed of the expert products", [] {
     const bool asked = std::getenv("LOCALMIND_TEST_TIMING") != nullptr;
