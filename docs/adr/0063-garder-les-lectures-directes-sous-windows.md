@@ -1,4 +1,4 @@
-# 0054. Garder sous Windows le pool de lectures directes, sans entretien du SSD
+# 0063. Garder sous Windows le pool de lectures directes, sans entretien du SSD
 
 - **Statut** : proposée
 - **Date** : 2026-12-22
