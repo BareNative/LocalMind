@@ -248,6 +248,11 @@ namespace {
             return lanes.emplace_back(std::move(lane)).get();
         }
         void closeStream(streams::Stream stream) override {
+            const Pool pool;
+            if (Lane& last = lane(stream); last.buffer) {   // what it was given is done, though nobody recorded its end
+                endEncoder(last);
+                commit(last);
+            }
             std::erase_if(lanes, [&](const auto& lane) { return lane.get() == stream; });
         }
 
@@ -291,13 +296,7 @@ namespace {
             moment.over   = Object::kept(buffer);
             moment.signal = Object::kept(on.signal.get());
             moment.value  = on.sent;
-            if (residencyChanged) {
-                send<void>(resident.get(), "commit");
-                residencyChanged = false;
-            }
-            send<void>(buffer, "commit");
-            on.buffer = Object();
-            timesRead = false;
+            commit(on);
         }
         bool over(streams::Event event) override {
             const Moment& moment = *static_cast<const Moment*>(event);
@@ -397,6 +396,16 @@ namespace {
         };
 
         static Lane& lane(streams::Stream stream) { return *static_cast<Lane*>(stream); }
+
+        void commit(Lane& on) {
+            if (residencyChanged) {
+                send<void>(resident.get(), "commit");
+                residencyChanged = false;
+            }
+            send<void>(on.buffer.get(), "commit");
+            on.buffer = Object();
+            timesRead = false;
+        }
 
         Buffer make(std::uint64_t bytes, unsigned long options) {
             if (bytes == 0 || bytes > about.largestBufferBytes) return {};

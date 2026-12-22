@@ -9,11 +9,14 @@
 
 #include <algorithm>
 #include <array>
+#include <atomic>
+#include <chrono>
 #include <cstdint>
 #include <cstdio>
 #include <memory>
 #include <stdexcept>
 #include <string>
+#include <thread>
 #include <type_traits>
 #include <vector>
 
@@ -120,7 +123,12 @@ const Scenario metalStreams{"Metal streams run in order, wait for one another an
                 const auto third = context->openStream();   // an event outlives the stream that recorded it
                 context->copy(third, two, from, bytes);
                 context->record(third, events[0]);
+                context->zero(third, back, bytes);   // after the end it recorded: done all the same
                 context->closeStream(third);
+                const auto until = std::chrono::steady_clock::now() + std::chrono::seconds(5);
+                const auto wiped = [&] { return std::atomic_ref(back[words - 1]).load() == 0; };
+                while (!wiped() && std::chrono::steady_clock::now() < until) std::this_thread::yield();
+                expect(wiped(), "work whose end nobody recorded is not lost with its stream");
                 context->follow(first, events[0]);
                 context->copy(first, back, two, bytes);
                 context->record(first, events[1]);
