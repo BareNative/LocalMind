@@ -3,7 +3,7 @@
 // Created: 2026-12-18
 //
 // LocalMind — core
-// Role: GPU adapters through Vulkan: enumeration, memory budget and host-to-device probe, on Windows, Linux and macOS (MoltenVK).
+// Role: GPU adapters through Vulkan: enumeration, memory budget, host-to-device and host-import probes, on Windows, Linux and macOS (MoltenVK).
 // Thread: thread-safe (one Vulkan instance created once, mutex on the capability cache) | Alloc: heap
 // LLM: The only place that creates the Vulkan instance; on macOS the loader is pointed at the MoltenVK of the executable folder
 
@@ -15,6 +15,7 @@ module;
 #include <cstdio>
 #include <cstring>
 #include <mutex>
+#include <new>
 #include <string>
 #include <thread>
 #include <vector>
@@ -27,6 +28,7 @@ module;
 #endif
 #endif
 module lm.hw;
+import lm.json;
 import lm.util;
 
 namespace lm::hw {
@@ -56,6 +58,12 @@ void* vulkanInstance() {
 }
 void* vulkanPhysicalDevice(int) {
     return nullptr;
+}
+HostImport probeHostImport(int vulkanIndex, std::uint64_t) {
+    HostImport probe;
+    probe.vulkanIndex = vulkanIndex;
+    probe.error       = "LocalMind was built without Vulkan";
+    return probe;
 }
 
 #else
@@ -614,6 +622,278 @@ GpuBench benchGpuTransfer(int vulkanIndex, const Progress& progress, const std::
     return bench;
 }
 
+namespace {
+
+    /// The Vulkan objects of one host import probe, given back in the order their uses require.
+    struct ImportProbe {
+        struct Buffer {
+            VkBuffer       buffer = VK_NULL_HANDLE;
+            VkDeviceMemory memory = VK_NULL_HANDLE;
+        };
+        struct HostRegion {   // what is imported: it must outlive the memory made of it, so it is freed last
+            void*       at        = nullptr;
+            std::size_t alignment = 0;
+            ~HostRegion() {
+                if (at) ::operator delete(at, std::align_val_t{alignment});
+            }
+        } region;
+        VkDevice      device = VK_NULL_HANDLE;
+        Buffer        imported, staging, local;
+        VkCommandPool pool  = VK_NULL_HANDLE;
+        VkFence       fence = VK_NULL_HANDLE;
+
+        ~ImportProbe() {
+            if (device == VK_NULL_HANDLE) return;
+            vkDeviceWaitIdle(device);
+            if (fence != VK_NULL_HANDLE) vkDestroyFence(device, fence, nullptr);
+            if (pool != VK_NULL_HANDLE) vkDestroyCommandPool(device, pool, nullptr);
+            for (const Buffer* b : {&imported, &staging, &local}) {
+                if (b->buffer != VK_NULL_HANDLE) vkDestroyBuffer(device, b->buffer, nullptr);
+                if (b->memory != VK_NULL_HANDLE) vkFreeMemory(device, b->memory, nullptr);
+            }
+            vkDestroyDevice(device, nullptr);
+        }
+    };
+
+}   // namespace
+
+HostImport probeHostImport(int vulkanIndex, std::uint64_t arenaBytes) {
+    HostImport probe;
+    probe.vulkanIndex = vulkanIndex;
+    const auto failed = [&](const char* why) {
+        probe.error = why;
+        return probe;
+    };
+    auto& vk = instance();
+    if (!vk.error.empty()) return failed(vk.error.c_str());
+    if (vulkanIndex < 0 || static_cast<std::size_t>(vulkanIndex) >= vk.devices.size()) return failed("no such Vulkan adapter");
+    const VkPhysicalDevice physical = vk.devices[static_cast<std::size_t>(vulkanIndex)];
+    probe.extension                 = hasExtension(physical, VK_EXT_EXTERNAL_MEMORY_HOST_EXTENSION_NAME);
+    if (!probe.extension) return probe;
+    VkPhysicalDeviceExternalMemoryHostPropertiesEXT host{};
+    host.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_EXTERNAL_MEMORY_HOST_PROPERTIES_EXT;
+    VkPhysicalDeviceProperties2 properties{};
+    properties.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2;
+    properties.pNext = &host;
+    vkGetPhysicalDeviceProperties2(physical, &properties);
+    probe.alignment = host.minImportedHostPointerAlignment;
+    if (probe.alignment == 0) return failed("the driver reports no alignment");
+
+    std::uint32_t familyCount = 0;
+    vkGetPhysicalDeviceQueueFamilyProperties(physical, &familyCount, nullptr);
+    std::vector<VkQueueFamilyProperties> families(familyCount);
+    vkGetPhysicalDeviceQueueFamilyProperties(physical, &familyCount, families.data());
+    std::uint32_t family = 0;
+    while (family < familyCount && !(families[family].queueFlags & VK_QUEUE_COMPUTE_BIT)) ++family;
+    if (family == familyCount) return failed("the adapter has no compute queue");
+
+    ImportProbe             own;
+    const float             priority = 1.0F;
+    VkDeviceQueueCreateInfo queueInfo{};
+    queueInfo.sType            = VK_STRUCTURE_TYPE_DEVICE_QUEUE_CREATE_INFO;
+    queueInfo.queueFamilyIndex = family;
+    queueInfo.queueCount       = 1;
+    queueInfo.pQueuePriorities = &priority;
+    std::vector<const char*> extensions{VK_EXT_EXTERNAL_MEMORY_HOST_EXTENSION_NAME};
+    if (hasExtension(physical, "VK_KHR_portability_subset")) extensions.push_back("VK_KHR_portability_subset");
+    VkDeviceCreateInfo deviceInfo{};
+    deviceInfo.sType                   = VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO;
+    deviceInfo.queueCreateInfoCount    = 1;
+    deviceInfo.pQueueCreateInfos       = &queueInfo;
+    deviceInfo.enabledExtensionCount   = static_cast<std::uint32_t>(extensions.size());
+    deviceInfo.ppEnabledExtensionNames = extensions.data();
+    if (vkCreateDevice(physical, &deviceInfo, nullptr, &own.device) != VK_SUCCESS) {
+        own.device = VK_NULL_HANDLE;
+        return failed("vkCreateDevice failed");
+    }
+    VkQueue queue = VK_NULL_HANDLE;
+    vkGetDeviceQueue(own.device, family, 0, &queue);
+    const auto pointerProperties = reinterpret_cast<PFN_vkGetMemoryHostPointerPropertiesEXT>(vkGetDeviceProcAddr(own.device, "vkGetMemoryHostPointerPropertiesEXT"));
+    if (!pointerProperties) return failed("the driver lacks vkGetMemoryHostPointerPropertiesEXT");
+
+    const std::uint64_t alignment = std::max<std::uint64_t>(probe.alignment, 4096);
+    const std::uint64_t size      = (std::max<std::uint64_t>(arenaBytes, alignment) + alignment - 1) / alignment * alignment;
+    own.region.alignment          = static_cast<std::size_t>(alignment);
+    own.region.at                 = ::operator new(static_cast<std::size_t>(size), std::align_val_t{own.region.alignment}, std::nothrow);
+    if (!own.region.at) return failed("no memory for the region to import");
+    probe.arenaBytes = size;
+    auto* const bytes = static_cast<std::uint8_t*>(own.region.at);
+    std::memset(bytes, 0, static_cast<std::size_t>(size));   // every page exists before it is imported
+
+    VkPhysicalDeviceMemoryProperties memory{};
+    vkGetPhysicalDeviceMemoryProperties(physical, &memory);
+    constexpr auto     handle = VK_EXTERNAL_MEMORY_HANDLE_TYPE_HOST_ALLOCATION_BIT_EXT;
+    const auto         usage  = VK_BUFFER_USAGE_TRANSFER_SRC_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT;
+    VkBufferCreateInfo bufferInfo{};
+    bufferInfo.sType       = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO;
+    bufferInfo.size        = size;
+    bufferInfo.usage       = usage;
+    bufferInfo.sharingMode = VK_SHARING_MODE_EXCLUSIVE;
+
+    const std::uint64_t window = std::min<std::uint64_t>(size, std::uint64_t{64} << 20);
+    const auto          make   = [&](VkMemoryPropertyFlags wanted, VkMemoryPropertyFlags avoided, ImportProbe::Buffer& out) {
+        bufferInfo.pNext = nullptr;
+        bufferInfo.size  = window;
+        if (vkCreateBuffer(own.device, &bufferInfo, nullptr, &out.buffer) != VK_SUCCESS) return false;
+        VkMemoryRequirements needed{};
+        vkGetBufferMemoryRequirements(own.device, out.buffer, &needed);
+        std::uint32_t type = findMemoryType(memory, needed.memoryTypeBits, wanted, avoided);
+        if (type == UINT32_MAX) type = findMemoryType(memory, needed.memoryTypeBits, wanted);
+        if (type == UINT32_MAX) return false;
+        VkMemoryAllocateInfo plain{};
+        plain.sType           = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO;
+        plain.allocationSize  = needed.size;
+        plain.memoryTypeIndex = type;
+        return vkAllocateMemory(own.device, &plain, nullptr, &out.memory) == VK_SUCCESS && vkBindBufferMemory(own.device, out.buffer, out.memory, 0) == VK_SUCCESS;
+    };
+    void* mapped = nullptr;
+    if (!make(VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT, own.staging) ||
+        !make(VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT, VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT, own.local) || vkMapMemory(own.device, own.staging.memory, 0, window, 0, &mapped) != VK_SUCCESS)
+        return failed("cannot allocate the buffers to compare with");
+    auto* const staged = static_cast<std::uint8_t*>(mapped);
+    std::memset(staged, 0, static_cast<std::size_t>(window));
+
+    VkCommandPoolCreateInfo poolInfo{};
+    poolInfo.sType            = VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO;
+    poolInfo.queueFamilyIndex = family;
+    poolInfo.flags            = VK_COMMAND_POOL_CREATE_RESET_COMMAND_BUFFER_BIT;
+    VkFenceCreateInfo fenceInfo{};
+    fenceInfo.sType = VK_STRUCTURE_TYPE_FENCE_CREATE_INFO;
+    if (vkCreateCommandPool(own.device, &poolInfo, nullptr, &own.pool) != VK_SUCCESS || vkCreateFence(own.device, &fenceInfo, nullptr, &own.fence) != VK_SUCCESS)
+        return failed("cannot create the command pool");
+    VkCommandBufferAllocateInfo commandInfo{};
+    commandInfo.sType              = VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO;
+    commandInfo.commandPool        = own.pool;
+    commandInfo.level              = VK_COMMAND_BUFFER_LEVEL_PRIMARY;
+    commandInfo.commandBufferCount = 1;
+    VkCommandBuffer command        = VK_NULL_HANDLE;
+    if (vkAllocateCommandBuffers(own.device, &commandInfo, &command) != VK_SUCCESS) return failed("cannot allocate a command buffer");
+
+    // Milliseconds of one copy, from submission to end; negative when it could not be submitted.
+    const auto copy = [&](VkBuffer source, std::uint64_t from, VkBuffer destination, std::uint64_t to, std::uint64_t count) {
+        VkCommandBufferBeginInfo begin{};
+        begin.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO;
+        begin.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
+        vkBeginCommandBuffer(command, &begin);
+        // What the host wrote and what an earlier copy wrote are both read by this one.
+        VkMemoryBarrier barrier{};
+        barrier.sType         = VK_STRUCTURE_TYPE_MEMORY_BARRIER;
+        barrier.srcAccessMask = VK_ACCESS_HOST_WRITE_BIT | VK_ACCESS_TRANSFER_WRITE_BIT;
+        barrier.dstAccessMask = VK_ACCESS_TRANSFER_READ_BIT | VK_ACCESS_TRANSFER_WRITE_BIT;
+        vkCmdPipelineBarrier(command, VK_PIPELINE_STAGE_HOST_BIT | VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT, 0, 1, &barrier, 0, nullptr, 0, nullptr);
+        const VkBufferCopy region{from, to, count};
+        vkCmdCopyBuffer(command, source, destination, 1, &region);
+        barrier.srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
+        barrier.dstAccessMask = VK_ACCESS_HOST_READ_BIT;
+        vkCmdPipelineBarrier(command, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_HOST_BIT, 0, 1, &barrier, 0, nullptr, 0, nullptr);
+        vkEndCommandBuffer(command);
+        VkSubmitInfo submit{};
+        submit.sType              = VK_STRUCTURE_TYPE_SUBMIT_INFO;
+        submit.commandBufferCount = 1;
+        submit.pCommandBuffers    = &command;
+        vkResetFences(own.device, 1, &own.fence);
+        const double start = util::seconds();
+        if (vkQueueSubmit(queue, 1, &submit, own.fence) != VK_SUCCESS || vkWaitForFences(own.device, 1, &own.fence, VK_TRUE, UINT64_MAX) != VK_SUCCESS) return -1.0;
+        return (util::seconds() - start) * 1000.0;
+    };
+
+    // Median milliseconds of a small staged copy: what a submission costs, apart from the bytes it moves.
+    const auto submission = [&] {
+        std::vector<double> times;
+        for (int round = 0; round < 32; ++round)
+            if (const double taken = copy(own.staging.buffer, 0, own.local.buffer, 0, 4096); taken >= 0) times.push_back(taken);
+        std::ranges::sort(times);
+        return times.empty() ? 0.0 : times[times.size() / 2];
+    };
+    probe.submissionMsBefore = submission();
+
+    VkMemoryHostPointerPropertiesEXT pointer{};
+    pointer.sType = VK_STRUCTURE_TYPE_MEMORY_HOST_POINTER_PROPERTIES_EXT;
+    if (pointerProperties(own.device, handle, own.region.at, &pointer) != VK_SUCCESS) return failed("the driver refuses the host pointer");
+    VkExternalMemoryBufferCreateInfo external{};
+    external.sType       = VK_STRUCTURE_TYPE_EXTERNAL_MEMORY_BUFFER_CREATE_INFO;
+    external.handleTypes = handle;
+    bufferInfo.pNext     = &external;
+    bufferInfo.size      = size;
+    const double importStart = util::seconds();
+    if (vkCreateBuffer(own.device, &bufferInfo, nullptr, &own.imported.buffer) != VK_SUCCESS) return failed("cannot create the imported buffer");
+    VkMemoryRequirements requirements{};
+    vkGetBufferMemoryRequirements(own.device, own.imported.buffer, &requirements);
+    // A type that is not coherent would need flushes of the host's writes, which an arena filled by reads would not make.
+    const std::uint32_t importType = findMemoryType(memory, requirements.memoryTypeBits & pointer.memoryTypeBits, VK_MEMORY_PROPERTY_HOST_COHERENT_BIT);
+    if (importType == UINT32_MAX || requirements.size > size) return failed("no coherent memory type takes the host pointer");
+    VkImportMemoryHostPointerInfoEXT import{};
+    import.sType        = VK_STRUCTURE_TYPE_IMPORT_MEMORY_HOST_POINTER_INFO_EXT;
+    import.handleType   = handle;
+    import.pHostPointer = own.region.at;
+    VkMemoryAllocateInfo allocation{};
+    allocation.sType           = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO;
+    allocation.pNext           = &import;
+    allocation.allocationSize  = size;
+    allocation.memoryTypeIndex = importType;
+    if (vkAllocateMemory(own.device, &allocation, nullptr, &own.imported.memory) != VK_SUCCESS) return failed("the import is refused");
+    if (vkBindBufferMemory(own.device, own.imported.buffer, own.imported.memory, 0) != VK_SUCCESS) return failed("cannot bind the imported memory");
+    probe.importMs = (util::seconds() - importStart) * 1000.0;
+    probe.imported             = true;
+    probe.submissionMsImported = submission();
+
+    // Written after the import, twice: the device copies what the region holds now, not what it held when imported.
+    probe.verified = true;
+    for (const std::uint32_t seed : {1U, 77U}) {
+        for (std::uint64_t at = 0; at + 4 <= size; at += 4) {
+            const std::uint32_t word = static_cast<std::uint32_t>(at / 4) * 2654435761U + seed;
+            std::memcpy(bytes + at, &word, 4);
+        }
+        for (std::uint64_t at = 0; probe.verified && at < size; at += window) {
+            const std::uint64_t count = std::min(window, size - at);
+            std::memset(staged, 0, static_cast<std::size_t>(count));
+            probe.verified = copy(own.imported.buffer, at, own.local.buffer, 0, count) >= 0 && copy(own.local.buffer, 0, own.staging.buffer, 0, count) >= 0 &&
+                             std::memcmp(staged, bytes + at, static_cast<std::size_t>(count)) == 0;
+        }
+    }
+
+    // An expert of Mistral 5 Nano, ten of them (one token at one layer), and a slab.
+    for (const std::uint64_t count : {std::uint64_t{3456} << 10, std::uint64_t{34560} << 10, std::uint64_t{64} << 20}) {
+        if (count > window) continue;
+        std::vector<double> through, direct;
+        std::uint64_t       at = 0;
+        for (int round = 0; round < 16; ++round) {
+            // Another part of the region each time, so that the host copy does not come out of the processor's cache.
+            at = at + 2 * count <= size ? at + count : 0;
+            const double start = util::seconds();
+            std::memcpy(staged, bytes + at, static_cast<std::size_t>(count));
+            const double copied = (util::seconds() - start) * 1000.0;
+            const double sent   = copy(own.staging.buffer, 0, own.local.buffer, 0, count);
+            const double taken  = copy(own.imported.buffer, at, own.local.buffer, 0, count);
+            if (sent >= 0) through.push_back(copied + sent);
+            if (taken >= 0) direct.push_back(taken);
+        }
+        if (through.empty() || direct.empty()) continue;
+        std::ranges::sort(through), std::ranges::sort(direct);
+        probe.points.push_back({count, through[through.size() / 2], direct[direct.size() / 2]});
+    }
+    vkUnmapMemory(own.device, own.staging.memory);
+    return probe;
+}
+
 #endif   // LOCALMIND_VULKAN
+
+Json toJson(const HostImport& probe) {
+    Json points = Json::array();
+    for (const auto& point : probe.points)
+        points.push(Json::object().set("bytes", point.bytes).set("stagedMs", point.stagedMs).set("importedMs", point.importedMs));
+    Json out = Json::object()
+                   .set("vulkanIndex", probe.vulkanIndex)
+                   .set("externalMemoryHost", probe.extension)
+                   .set("alignment", probe.alignment)
+                   .set("imported", probe.imported)
+                   .set("verified", probe.verified)
+                   .set("bytes", probe.arenaBytes)
+                   .set("importMs", probe.importMs)
+                   .set("submissionMs", Json::object().set("before", probe.submissionMsBefore).set("imported", probe.submissionMsImported))
+                   .set("points", std::move(points));
+    if (!probe.error.empty()) out.set("error", probe.error);
+    return out;
+}
 
 }   // namespace lm::hw

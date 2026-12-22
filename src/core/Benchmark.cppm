@@ -18,6 +18,7 @@ module;
 #include <exception>
 #include <functional>
 #include <memory>
+#include <optional>
 #include <stdexcept>
 #include <string>
 #include <string_view>
@@ -94,6 +95,68 @@ double percentile(std::vector<double> values, double q) {
     return values[below] + (at - static_cast<double>(below)) * (values[above] - values[below]);
 }
 
+/// Greatest resident memory seen while it lives, sampled ten times a second and once at each end.
+class MemoryWatch {
+public:
+    MemoryWatch() {
+        sample();
+        thread = std::thread([this] {
+            while (!done) {
+                sample();
+                std::this_thread::sleep_for(std::chrono::milliseconds(100));
+            }
+        });
+    }
+    ~MemoryWatch() { stop(); }
+    MemoryWatch(const MemoryWatch&)            = delete;
+    MemoryWatch& operator=(const MemoryWatch&) = delete;
+    std::uint64_t stop() {
+        done = true;
+        if (thread.joinable()) thread.join();
+        sample();
+        return peak;
+    }
+
+private:
+    void sample() { peak = std::max<std::uint64_t>(peak, util::residentBytes()); }
+    std::atomic<std::uint64_t> peak{0};
+    std::atomic<bool>          done{false};
+    std::thread                thread;
+};
+
+/// What the caller of one generation waited for, and what the process used meanwhile. Made just before the generation,
+/// told each token, asked once it is over. Times are those of util::seconds().
+class CallerMeter {
+public:
+    explicit CallerMeter(double now = util::seconds()) : start(now), last(now), cpu(util::processCpuSeconds()) {}
+    void token(double now = util::seconds()) {
+        if (first) gaps.push_back(now - last);
+        else first = now - start;
+        last = now;
+    }
+    /// {firstTokenSeconds, tokenGapSeconds: {count, p50, p95, p99, max}, cpuSeconds, peakRamBytes}. A figure that could not
+    /// be had is null: no token, a single one, or a system that does not say.
+    Json report() {
+        const double        used = util::processCpuSeconds() - cpu;
+        const std::uint64_t peak = memory.stop();
+        Json                between;
+        if (!gaps.empty())
+            between = Json::object().set("count", static_cast<std::uint64_t>(gaps.size())).set("p50", percentile(gaps, 0.5))
+                          .set("p95", percentile(gaps, 0.95)).set("p99", percentile(gaps, 0.99)).set("max", std::ranges::max(gaps));
+        return Json::object()
+            .set("firstTokenSeconds", first ? Json(*first) : Json())
+            .set("tokenGapSeconds", between)
+            .set("cpuSeconds", used > 0 ? Json(used) : Json())
+            .set("peakRamBytes", peak > 0 ? Json(peak) : Json());
+    }
+
+private:
+    double                start, last, cpu;
+    std::optional<double> first;
+    std::vector<double>   gaps;
+    MemoryWatch           memory;
+};
+
 /// Where `outputs` leaves `reference`: [{prompt, token}], the first difference of each prompt that has one.
 Json divergences(const Level& level, const Outputs& reference, const Outputs& outputs) {
     Json out = Json::array();
@@ -169,35 +232,6 @@ Json compare(const settings::Values& first, const settings::Values& second, cons
 
 namespace lm::bench {
 namespace {
-
-    /// Greatest resident memory seen while it lives, sampled ten times a second and once at each end.
-    class Watch {
-    public:
-        Watch() {
-            sample();
-            thread = std::thread([this] {
-                while (!done) {
-                    sample();
-                    std::this_thread::sleep_for(std::chrono::milliseconds(100));
-                }
-            });
-        }
-        ~Watch() { stop(); }
-        Watch(const Watch&)            = delete;
-        Watch& operator=(const Watch&) = delete;
-        std::uint64_t stop() {
-            done = true;
-            if (thread.joinable()) thread.join();
-            sample();
-            return peak;
-        }
-
-    private:
-        void sample() { peak = std::max<std::uint64_t>(peak, util::residentBytes()); }
-        std::atomic<std::uint64_t> peak{0};
-        std::atomic<bool>          done{false};
-        std::thread                thread;
-    };
 
     struct Run {
         double        promptTokens = 0, promptSeconds = 0, generatedTokens = 0, generationSeconds = 0;
@@ -279,7 +313,7 @@ Json Session::measure(const settings::Values& values, const Hopeless& hopeless) 
         if (!reused) {
             tell("loading the model");
             current.engine.reset();   // the memory of the last one is given back before the next is taken
-            Watch        loading;
+            MemoryWatch        loading;
             const double start = util::seconds();
             current            = load(values);
             loadSeconds        = util::seconds() - start;
@@ -296,7 +330,7 @@ Json Session::measure(const settings::Values& values, const Hopeless& hopeless) 
         sampling.cancelled   = hooks.cancelled;
         engine::apply(values, sampling);
 
-        Watch               watch;
+        MemoryWatch               watch;
         std::vector<double> promptRates, generationRates;
         std::vector<double> firstTokens, medianGaps, tailGaps, usefulRates;
         Run                 total;
@@ -539,7 +573,7 @@ Json compare(const settings::Values& first, const settings::Values& second, cons
             }
             stage = "pair " + std::to_string(pair + 1) + "/" + std::to_string(protocol.pairs) + ", " + (a == 0 ? "A" : "B");
             tell();
-            Watch                         watch;
+            MemoryWatch                   watch;
             const timeline::DeviceActivity before = current.engine->deviceActivity();
             const double                  began  = util::seconds();
             if (!run(a, results[a], true)) break;
