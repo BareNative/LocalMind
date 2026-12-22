@@ -192,7 +192,7 @@ jobs:
         run: |
           build/localmind --metal | tee metal.json
           python3 -c "import json; r = json.load(open('metal.json')); assert r['built'] and (r['devices'] or r['unavailable'])"
-          build/localmind_tests --exact "Metal products against the CPU"
+          build/localmind_tests --exact "Metal products against the CPU" || test $? -eq 4   # 4: skipped, no device it takes
 
       # The experiments of docs/adr/0059 (portable SIMD, C++26 accessors, senders): none is part of the product. They are built
       # here to have the figures of an x86 processor beside those of ARM, and fail when a variant gives other bits.
