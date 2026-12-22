@@ -230,6 +230,19 @@ const Scenario integerProducts{"W4A8 integer products", [] {
                 }
                 expect(defined, "the integer product is the one of its definition, bit for bit");
                 expect(identical, "matmulW4A8 gives every activation the result of matvecW4A8, bit for bit");
+                {   // weights, scales, activations and their scales one element past the start of their buffers
+                    const auto shifted = [](const auto& from) {
+                        auto to = from;
+                        to.insert(to.begin(), {});
+                        return to;
+                    };
+                    const auto         c = shifted(codes), s = shifted(scales);
+                    const auto         v  = shifted(values);
+                    const auto         vs = shifted(xScales);
+                    std::vector<float> off(count * rows);
+                    matmulW4A8(c.data() + 1, s.data() + 1, rows, columns, v.data() + 1, vs.data() + 1, count, off.data());
+                    expect(std::memcmp(off.data(), together.data(), off.size() * sizeof(float)) == 0, "unaligned buffers give the same bits");
+                }
                 expect(largest > 0 && worst / largest < 2e-2, "and stays close to the float product of the same activation");
             }
             setIntegerPath(paths.back());
@@ -798,6 +811,13 @@ const Scenario quantProducts{"Products with quantised weights are the products o
                 expect(std::memcmp(fast.data(), plain.data(), fast.size() * sizeof(float)) == 0, "the bits of the plain C++ path");
                 for (std::size_t t = 0; t < count; ++t) matvecQuant(format, matrix.data(), rows, columns, x.data() + t * columns, single.data() + t * rows);
                 expect(std::memcmp(single.data(), fast.data(), fast.size() * sizeof(float)) == 0, "one vector at a time gives the bits of a batch");
+                // The blocks of a GGUF file start wherever its header ends: no path may count on their alignment.
+                std::vector<std::uint8_t> shiftedMatrix(matrix.size() + 1);
+                std::vector<float>        shiftedX(x.size() + 1);
+                std::copy(matrix.begin(), matrix.end(), shiftedMatrix.begin() + 1);
+                std::copy(x.begin(), x.end(), shiftedX.begin() + 1);
+                matmulQuant(format, shiftedMatrix.data() + 1, rows, columns, shiftedX.data() + 1, count, single.data());
+                expect(std::memcmp(single.data(), fast.data(), fast.size() * sizeof(float)) == 0, "unaligned weights and activations give the same bits");
             }
         }
         setQuantPath(quantPaths().back());
