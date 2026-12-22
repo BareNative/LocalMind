@@ -238,4 +238,28 @@ const Scenario keptResults{"Benchmark results are kept, and those that no longer
     });
 }};
 
+const Scenario callerMeter{"A run reports what its caller waited for: the first token, then the gaps between tokens", [] {
+    given("a meter told of tokens at known times", [] {
+        then("the first delay is apart from the gaps, whose percentiles are given", [] {
+            lm::bench::CallerMeter meter{10.0};
+            for (const double at : {12.0, 12.1, 12.3, 12.6, 13.6}) meter.token(at);
+            const Json report = meter.report();
+            const Json gaps   = report["tokenGapSeconds"];
+            const auto near   = [](const Json& value, double expected) { return std::abs(value.asNumber() - expected) < 1e-9; };
+            expect(near(report["firstTokenSeconds"], 2.0), "the delay to the first token");
+            expect(gaps["count"].asInt() == 4, "one gap between each pair of tokens");
+            expect(near(gaps["p50"], 0.25) && near(gaps["max"], 1.0), "the median and the greatest gap");
+            expect(near(gaps["p95"], 0.895) && near(gaps["p99"], 0.979), "the tail, between the two greatest");
+        });
+        then("what could not be measured is null rather than zero", [] {
+            lm::bench::CallerMeter none{0.0};
+            const Json             empty = none.report();
+            expect(empty["firstTokenSeconds"].isNull() && empty["tokenGapSeconds"].isNull(), "no token, no figure");
+            lm::bench::CallerMeter one{0.0};
+            one.token(1.0);
+            expect(one.report()["tokenGapSeconds"].isNull(), "one token has no gap");
+        });
+    });
+}};
+
 }   // namespace
