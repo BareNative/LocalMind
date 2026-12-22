@@ -1,12 +1,12 @@
-# 0055. Garder l'arène paginable sous Windows, le refus de verrouiller étant sans coût
+# 0064. Garder l'arène paginable sous Windows, le refus de verrouiller étant sans coût
 
 - **Statut** : proposée
 - **Date** : 2026-12-22
-- **Tickets et PR liés** : #174, #279 ; complète l'ADR 0053
+- **Tickets et PR liés** : #174, #279 ; complète l'ADR 0062
 
 ## Contexte
 
-L'[ADR 0053](0053-ne-pas-verrouiller-l-arene-des-experts.md) garde l'arène des experts paginable, faute de connaître ce que
+L'[ADR 0062](0062-ne-pas-verrouiller-l-arene-des-experts.md) garde l'arène des experts paginable, faute de connaître ce que
 coûte le repli quand le système refuse de la verrouiller, et ce que verrouiller retire aux autres programmes. Sous Windows,
 `VirtualLock` est borné par la taille de travail minimale du processus, que le processus peut relever lui-même.
 
