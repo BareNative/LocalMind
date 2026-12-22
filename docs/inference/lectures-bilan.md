@@ -259,6 +259,10 @@ i7-8700 (6 cœurs, 12 fils), 16 Go de RAM, RTX 4060 Ti 16 Go (pilote 617.42), NV
 porte aussi le système, le fichier d'échange (géré par le système) et le modèle ; Windows 11 (10.0.22631), MSVC 19.52.
 Poste sur secteur, veille empêchée pendant les campagnes, antivirus du système actif, sans exclusion du dossier du modèle
 (la créer demande les droits d'administrateur, que les mesures n'ont pas).
+Mémoire libre avant les courses : 9,4 à 13,4 Gio ; fichier d'échange occupé : 0,7 à 3,2 Go. La campagne des voies, arrêtée
+une fois par manque de mémoire pendant le motif long en `mapped`, a repris à la course interrompue.
+Ces mesures précèdent la fusion dans la pile des changements de `develop` sur le suivi des soumissions Vulkan (#261 à #272) :
+les courses de génération n'ont pas été refaites après.
 
 ### Première passe et cache de pages
 
@@ -443,6 +447,50 @@ expert, en 0,02 à 0,5 ms : le repli sur l'arène paginable ne coûte rien et la
 douze courses. Relever la taille de travail minimale promet au processus cette mémoire contre les autres programmes ; l'effet
 sur eux n'est pas mesuré ([ADR 0064](../adr/0064-garder-l-arene-paginable-sous-windows.md)).
 
+### Courses avec changements de sujet, prompt par morceaux et vérification spéculative
+
+Trois courses enregistrées (`--run --effort low`, température 0, `--record-routes`), chacune une seule fois.
+
+| Course | Prompt, tokens | Tokens générés | Demandes à l'arène | Lectures du SSD | tokens/s | Premier token, s |
+|---|---:|---:|---:|---:|---:|---:|
+| Trois sujets sans rapport | 60 | 120 | 3 615 | 6 887 | 3,29 | 14 |
+| Texte à lire par morceaux de 32 (`--prompt-chunk 32`) | 320 | 30 | 2 542 | 10 798 | 3,55 | 61 |
+| Explication d'un SSD, drafter (`--mtp on --draft-tokens 2`) | 36 | 100 | 2 464 | 4 113 | 3,52 | 8 |
+
+Le drafter propose 63 tokens et en fait accepter 36.
+
+**Anticipation, regroupement, ordre** (`--schedule-routes`) : le regroupement des extents voisins supprime 3,6, 7,3 et 2,6 %
+des demandes ; l'ordre par position change 1 401, 370 et 1 021 demandes. L'anticipation de la couche suivante par ce qui a
+suivi les experts choisis, à profondeur 1, lit 3 267, 1 053 et 1 753 experts dont 8, 21 et 8 % servent, et évite 3,7, 2,0 et
+3,3 % des lectures ; à profondeur 8 elle en évite 12,5, 10,5 et 9,6 %, avec 3 à 14 % d'experts qui servent. Par l'usage, la
+course du prompt par morceaux va plus loin (7,3 % à profondeur 1, 42 % à profondeur 8, 25 à 35 % d'experts qui servent) ; les
+deux autres restent sous 11 %. Au plus 15 lectures anticipées arriveraient trop tard. L'évitement est un majorant.
+
+**Rejeu dans le banc**, 600 premières demandes à l'arène de chaque course (188, 72 et 261 d'entre elles lisent : 9,3, 12,3 et
+5,9 Go), pauses d'origine bornées à 100 ms, première passe, médiane de trois répétitions :
+
+| Course | Voie | Durée, s | Attente p50 / p95, ms | Processeur, s |
+|---|---|---:|---:|---:|
+| Sujets | `direct` | 14,2 | 7,2 / 139 | 0,0 |
+| Sujets | `buffered` | 13,7 | 7,0 / 117 | 0,5 |
+| Sujets | `iocp` | 13,9 | 4,9 / 136 | 0,1 |
+| Morceaux | `direct` | 15,5 | 103 / 180 | 0,0 |
+| Morceaux | `buffered` | 13,9 | 90 / 152 | 0,5 |
+| Morceaux | `iocp` | 15,2 | 104 / 184 | 0,2 |
+| Drafter | `direct` | 12,1 | 7,1 / 92 | 0,0 |
+| Drafter | `buffered` | 12,2 | 7,3 / 93 | 0,4 |
+| Drafter | `iocp` | 11,7 | 5,1 / 96 | 0,0 |
+
+À la seconde passe, `buffered` retombe à 1,2 ms en médiane sur les sujets et le drafter, 20 ms sur les morceaux, et finit en
+8,5 à 9,0 s ; les deux autres voies redonnent leurs chiffres. Les rafales du prompt par morceaux sont plus grandes (en
+moyenne 51 experts par demande qui lit), et `iocp` n'y gagne rien sur le pool : cela ne change pas
+l'[ADR 0063](../adr/0063-garder-les-lectures-directes-sous-windows.md).
+
+**Routes imposées en direct** : la course du drafter rejouée avec `--follow-routes` sur son propre enregistrement donne
+2,4 tokens/s contre 3,5, avec 4 201 lectures contre 4 113 et 29 tokens acceptés contre 36, une seule course chacune : la
+cause de l'écart n'a pas été cherchée. Le routeur aurait choisi la même liste d'experts dans 1 257 des 4 956 consultations,
+et le même ordre dans 1 137 ; 28 consultations portent sur des positions que l'enregistrement n'a pas.
+
 ## Statut de chaque piste
 
 *Adoptée* : dans le moteur ou le banc. *Écartée* : mesurée ici, sans gain. *Différée* : non mesurée, avec ce qui manque.
@@ -458,7 +506,7 @@ Une voie non adoptée n'est pas activée dans le moteur.
 | Identité du checkpoint, priorité et échéance dans une demande | différée | le contrat d'exécution de l'ADR 0037 |
 | Regroupement, ordre par position, anticipation | écartée | [ADR 0050](../adr/0050-lectures-a-la-demande.md) |
 | Ordre par échéance | sans objet | le moteur attend une demande avant la suivante |
-| Changements de sujet, vérification spéculative, rejeu à routes fixes en direct | mesurés sous macOS | [courses enregistrées](#courses-avec-changements-de-sujet-prompt-par-morceaux-et-vérification-spéculative) ; Linux et Windows : une course de chaque sorte à enregistrer |
+| Changements de sujet, vérification spéculative, rejeu à routes fixes en direct | mesurés sous macOS et Windows | [courses sous macOS](#courses-avec-changements-de-sujet-prompt-par-morceaux-et-vérification-spéculative), [sous Windows](#courses-avec-changements-de-sujet-prompt-par-morceaux-et-vérification-spéculative-1) ; Linux : une course de chaque sorte à enregistrer |
 | Alignements de décalage, longueur et adresse | mesurés | `--read-capability` ; la fenêtre de 4096 octets suffit sur ce volume |
 | Arène paginable ou verrouillée | mesurée, non adoptée | [ADR 0062](../adr/0062-ne-pas-verrouiller-l-arene-des-experts.md) (macOS), [ADR 0064](../adr/0064-garder-l-arene-paginable-sous-windows.md) (Windows, 125 % de la mémoire libre non mesuré) |
 | Arène partagée, NUMA, double tampon, formats compacts | différée | une machine à plusieurs nœuds pour NUMA ; des variantes d'arène à comparer |
