@@ -140,13 +140,27 @@ private:
 #endif
 };
 
-/// Asks the system to drop the pages of a file from its cache, so that a next load reads the storage again. False where
-/// there is no such request (Windows, macOS) or it fails; pages a process still maps stay.
+/// Asks the system to drop the pages of a file from its cache, so that a next load reads the storage again: posix_fadvise
+/// on Linux, msync(MS_INVALIDATE) over a mapping of the file on macOS. False where there is no such request (Windows) or it
+/// fails; pages a process still maps may stay.
 bool dropCached(const std::string& path) {
 #if defined(__linux__)
     const int fd = ::open(path.c_str(), O_RDONLY);
     if (fd < 0) return false;
     const bool dropped = posix_fadvise(fd, 0, 0, POSIX_FADV_DONTNEED) == 0;
+    ::close(fd);
+    return dropped;
+#elif defined(__APPLE__)
+    const int fd = ::open(path.c_str(), O_RDONLY);
+    if (fd < 0) return false;
+    struct stat st {};
+    bool        dropped = fstat(fd, &st) == 0;
+    if (dropped && st.st_size > 0) {
+        const auto size = static_cast<std::size_t>(st.st_size);
+        void*      base = mmap(nullptr, size, PROT_READ, MAP_SHARED, fd, 0);
+        dropped         = base != MAP_FAILED && msync(base, size, MS_INVALIDATE) == 0;
+        if (base != MAP_FAILED) munmap(base, size);
+    }
     ::close(fd);
     return dropped;
 #else

@@ -38,7 +38,7 @@ vol). Aucune n'a été mesurée sur du vrai matériel : le moteur ne les utilise
 
 | Champ | Contenu |
 |---|---|
-| `droppedFromPageCache` | la passe est partie d'un cache de pages vidé des fichiers (première passe, Linux seulement) |
+| `droppedFromPageCache` | la passe est partie d'un cache de pages vidé des fichiers (première passe, Linux et macOS) |
 | `waitMs` | du `request` à la dernière attente d'une rafale : ce que le moteur subirait |
 | `serviceMs` | d'une demande à sa complétion, attente dans la file comprise |
 | `usefulBytes`, `physicalBytes` | poids des experts lus ; octets réellement lus, alignement compris |
