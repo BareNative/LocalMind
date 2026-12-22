@@ -1,4 +1,4 @@
-# 0053. Ne pas verrouiller l'arène des experts pour l'instant
+# 0062. Ne pas verrouiller l'arène des experts pour l'instant
 
 - **Statut** : proposée
 - **Date** : 2026-12-21
