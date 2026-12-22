@@ -68,7 +68,7 @@ struct GdpSizes {
 /// (Device::reserveWorkingMemory). The pointers given to upload() and download() must stay valid until run() returns.
 class Program {
 public:
-    enum class Kind { upload, download, zero, copy, save, restore, matvec, roundBf16, fakeQuantFp8, gdpConvolve, gdpRecur, gdpGate, mixStreams, writeStreams, rmsNorm, clampedRelu2, add, fp8Rows, layerNorm, indexerScores, topK, sparseAttend, route, routedProducts, mixExperts, mark };
+    enum class Kind { upload, download, zero, copy, save, restore, matvec, roundBf16, fakeQuantFp8, gdpConvolve, gdpRecur, gdpGate, mixStreams, writeStreams, rmsNorm, clampedRelu2, add, fp8Rows, layerNorm, indexerScores, topK, sparseAttend, route, routedProducts, mixExperts, mark, matmat };
     struct Step {
         Kind          kind{};
         MatrixId      matrix{};   // of a product, or the constants of a step
@@ -91,6 +91,11 @@ public:
     void restore(StoreId store, std::uint32_t offset, Address to, std::uint32_t count) { add({.kind = Kind::restore, .store = store, .at = {offset, to}, .count = count}); }
     /// y = W x, both in the working memory.
     void matvec(MatrixId matrix, Address x, Address y) { add({.kind = Kind::matvec, .matrix = matrix, .at = {x, y}}); }
+    /// The product of `tokens` inputs from x, `inputStride` floats apart (0: columns), into as many outputs from y, `stride` floats
+    /// apart (0: rows): what as many matvec steps give, the weights read once for all of them where the device can.
+    void matmat(MatrixId matrix, Address x, Address y, std::uint32_t tokens, std::uint32_t stride = 0, std::uint32_t inputStride = 0) {
+        add({.kind = Kind::matmat, .matrix = matrix, .at = {x, y, stride, inputStride}, .count = tokens});
+    }
     /// lm::kernels::roundBf16 on each value, in place.
     void roundBf16(Address at, std::uint32_t count) { add({.kind = Kind::roundBf16, .at = {at}, .count = count}); }
     /// lm::kernels::fakeQuantFp8 by blocks of `block` values: `count` is a multiple of it.

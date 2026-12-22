@@ -300,6 +300,8 @@ namespace {
         /// experts at `routed` if any, its own working rows at `scratch` (feedForwardRow() floats) and partial sums at `partials`.
         void        appendFeedForward(compute::Program& program, const Block& b, compute::Address stream, compute::Address mixed, std::optional<compute::Address> routed,
                                       compute::Address scratch, compute::Address partials) const;
+        void        appendFeedForwards(compute::Program& program, const Block& b, std::uint32_t n, compute::Address streamsAt, compute::Address mixedAt,
+                                       std::optional<compute::Address> routedAt, compute::Address rowsAt, std::uint32_t row, compute::Address partials) const;
         std::size_t feedForwardRow(const Block& b) const { return 4 * g.dim + 2 * b.w1.rows; }
         /// linear() in a program: the input rounded for a scaled matrix (at `rounded`), the product rounded to BF16.
         void        appendLinear(compute::Program& program, const Matrix& m, compute::Address x, compute::Address rounded, compute::Address y) const;
@@ -1545,6 +1547,34 @@ namespace {
         program.writeStreams(out, b.ffn.write, b.ffn.retention, stream, dim);
     }
 
+    /// appendFeedForward for the `n` tokens of a piece, one after the other from each address (`row` floats of scratch each): the
+    /// steps of a token alone go token by token, the two products take all the tokens at once.
+    void NemoChonk::appendFeedForwards(compute::Program& program, const Block& b, std::uint32_t n, compute::Address streamsAt, compute::Address mixedAt,
+                                       std::optional<compute::Address> routedAt, compute::Address rowsAt, std::uint32_t row, compute::Address partials) const {
+        const auto dim = static_cast<std::uint32_t>(g.dim), hidden = static_cast<std::uint32_t>(b.w1.rows), width = static_cast<std::uint32_t>(streams * g.dim);
+        if (n == 1) return appendFeedForward(program, b, streamsAt, mixedAt, routedAt, rowsAt, partials);
+        // The n rows of scratch, laid out step after step rather than token after token, so that the products read and write
+        // whole runs: n reads, n normed, n quant, n out (dim each), then n inner and n quantInner (hidden each).
+        (void)row;
+        const compute::Address normed = rowsAt + n * dim, quant = normed + n * dim, out = quant + n * dim, inner = out + n * dim, quantInner = inner + n * hidden;
+        const bool             scaled1 = b.w1.scaled && quantize, scaled2 = b.w2.scaled && quantize;
+        for (std::uint32_t t = 0; t < n; ++t) {
+            const compute::Address stream = streamsAt + t * width, read = rowsAt + t * dim;
+            program.writeStreams(mixedAt + t * dim, b.attention.write, b.attention.retention, stream, dim);
+            program.mixStreams(stream, b.ffn.read, read, dim);
+            program.rmsNorm(b.ffnGain, read, normed + t * dim, partials, dim, g.normEpsilon);
+        }
+        if (scaled1) program.fakeQuantFp8(normed, quant, n * dim);
+        program.matmat(b.w1.onDevice, scaled1 ? quant : normed, inner, n);
+        program.roundBf16(inner, n * hidden);
+        program.clampedRelu2(inner, n * hidden, g.clampScale);
+        if (scaled2) program.fakeQuantFp8(inner, quantInner, n * hidden);
+        program.matmat(b.w2.onDevice, scaled2 ? quantInner : inner, out, n);
+        program.roundBf16(out, n * dim);
+        if (routedAt) program.add(*routedAt, out, n * dim);
+        for (std::uint32_t t = 0; t < n; ++t) program.writeStreams(out + t * dim, b.ffn.write, b.ffn.retention, streamsAt + t * width, dim);
+    }
+
     void NemoChonk::feedForwardSublayerOnDevice(Block& b, std::size_t count, float* streamsOf, const float* mixed, const float* routed) {
         const auto u = [](std::size_t v) { return static_cast<std::uint32_t>(v); };
         const auto dim = u(g.dim), width = u(streams * g.dim), row = u(feedForwardRow(b));
@@ -1562,8 +1592,7 @@ namespace {
             program.upload(streamsOf + first * width, streamsAt, n * width);
             program.upload(mixed + first * g.dim, mixedAt, n * dim);
             if (routed != nullptr) program.upload(routed + first * g.dim, routedAt, n * dim);
-            for (std::uint32_t t = 0; t < n; ++t)
-                appendFeedForward(program, b, streamsAt + t * width, mixedAt + t * dim, routed != nullptr ? std::optional(routedAt + t * dim) : std::nullopt, rowsAt + t * row, partialsAt);
+            appendFeedForwards(program, b, n, streamsAt, mixedAt, routed != nullptr ? std::optional(routedAt) : std::nullopt, rowsAt, row, partialsAt);
             program.download(streamsAt, streamsOf + first * width, n * width);
             submit(program);
         }
@@ -1638,13 +1667,12 @@ namespace {
             program.fakeQuantFp8(xAt, quantizedAt, n * dim);
             input = quantizedAt;
         }
-        for (std::uint32_t t = 0; t < n; ++t) {
-            program.matvec(b.wq.onDevice, input + t * dim, queryAt + t * queryDim);
-            program.matvec(b.wk.onDevice, input + t * dim, keyAt + t * d);
-            program.matvec(b.wv.onDevice, input + t * dim, valueAt + t * d);
-            program.matvec(b.indexKey.onDevice, xAt + t * dim, indexKeyAt + t * indexDim);
-            program.matvec(b.indexHeadWeights.onDevice, xAt + t * dim, headAt + t * indexHeads);
-        }
+        // The tokens of the piece together: each matrix is read once for all of them where the device has tiles.
+        program.matmat(b.wq.onDevice, input, queryAt, n);
+        program.matmat(b.wk.onDevice, input, keyAt, n);
+        program.matmat(b.wv.onDevice, input, valueAt, n);
+        program.matmat(b.indexKey.onDevice, xAt, indexKeyAt, n);
+        program.matmat(b.indexHeadWeights.onDevice, xAt, headAt, n);
         program.roundBf16(queryAt, n * queryDim);
         program.roundBf16(keyAt, n * d);
         program.roundBf16(valueAt, n * d);
@@ -1685,7 +1713,7 @@ namespace {
             program.fakeQuantFp8(attendedAt, roundedAt, n * queryDim);
             woIn = roundedAt;
         }
-        for (std::uint32_t t = 0; t < n; ++t) program.matvec(b.wo.onDevice, woIn + t * queryDim, outAt + t * dim);
+        program.matmat(b.wo.onDevice, woIn, outAt, n);
         program.roundBf16(outAt, n * dim);
         for (std::size_t c = 0; c < 3; ++c) {
             const Column& column = columns[c];
@@ -1760,15 +1788,13 @@ namespace {
                    convAt = take(all), readAt = take(outDim);
         const compute::Address convState = b.stateAt + u(memorySize());
 
-        for (std::uint32_t t = 0; t < n; ++t) {
-            const compute::Address input = xAt + t * dim, mixed = mixedAt + t * all, decays = logitsAt + t * logits;
-            program.matvec(b.wq.onDevice, input, mixed);
-            program.matvec(b.wk.onDevice, input, mixed + qDim);
-            program.matvec(b.wv.onDevice, input, mixed + qDim + kDim);
-            program.matvec(b.woGate.onDevice, input, gateAt + t * outDim);
-            program.matvec(b.wDecay.onDevice, input, decays);
-            program.matvec(b.wBeta.onDevice, input, decays + u(g.heads));
-        }
+        // The tokens of the piece together, q, k and v of a token side by side.
+        program.matmat(b.wq.onDevice, xAt, mixedAt, n, all);
+        program.matmat(b.wk.onDevice, xAt, mixedAt + qDim, n, all);
+        program.matmat(b.wv.onDevice, xAt, mixedAt + qDim + kDim, n, all);
+        program.matmat(b.woGate.onDevice, xAt, gateAt, n);
+        program.matmat(b.wDecay.onDevice, xAt, logitsAt, n, logits);
+        program.matmat(b.wBeta.onDevice, xAt, logitsAt + u(g.heads), n, logits);
         program.roundBf16(mixedAt, n * all);
         program.roundBf16(gateAt, n * outDim);
         program.roundBf16(logitsAt, n * logits);
@@ -1786,7 +1812,7 @@ namespace {
             program.fakeQuantFp8(gatedAt, quantAt, n * outDim);
             woIn = quantAt;
         }
-        for (std::uint32_t t = 0; t < n; ++t) program.matvec(b.wo.onDevice, woIn + t * outDim, outAt + t * dim);
+        program.matmat(b.wo.onDevice, woIn, outAt, n);
         program.roundBf16(outAt, n * dim);
     }
 

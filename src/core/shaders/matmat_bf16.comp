@@ -1,0 +1,89 @@
+// SPDX-License-Identifier: EUPL-1.2
+// Author: UnusMundusWave
+// Created: 2026-12-23
+//
+// LocalMind — shaders
+// Role: Y = W X for the tokens of a chunk at once, W a BF16 matrix: each tile of weights is read once for 32 tokens, on cooperative matrices.
+// Thread: GPU invocations (256 per workgroup, 64 rows x 32 tokens) | Alloc: 24 KiB of shared memory
+// LLM: The weights reach FP16 multiplied by 2^shift, so that they stay in its normal range; the sums are in FP32 and divided back. Only the order of the sums differs from matvec_bf16.comp
+
+#version 450
+#extension GL_KHR_cooperative_matrix : require
+#extension GL_KHR_memory_scope_semantics : require
+#extension GL_EXT_shader_explicit_arithmetic_types_float16 : require
+#extension GL_KHR_shader_subgroup_basic : require
+layout(local_size_x = 256) in;
+layout(constant_id = 0) const uint HALTABLE = 0u;   // of a program that stops at its flag
+layout(std430, set = 0, binding = 0) readonly buffer Weights { uint w[]; };
+layout(std430, set = 0, binding = 1) readonly buffer Input { float x[]; };
+layout(std430, set = 0, binding = 2) writeonly buffer Output { float y[]; };
+layout(push_constant) uniform Parameters {
+    uint rows;           // of this segment of the matrix
+    uint columns;        // a multiple of 64
+    uint weightOffset;   // in words, of the first row of the segment
+    uint inputOffset;    // of token 0; token t at t * inputStride
+    uint outputOffset;   // of row 0 of the segment for token 0; token t at t * outputStride
+    uint tokens;
+    uint outputStride;   // the rows of the whole matrix
+    int  shift;
+    uint inputStride;
+} p;
+
+const uint TR = 64u, TT = 32u, TK = 64u;
+shared float16_t ws[TR * TK];   // [row][k]
+shared float16_t xh[TT * TK];   // [token][k]: the input in FP16
+shared float16_t xl[TT * TK];   // and what FP16 left of it, so that the two hold about 22 bits of the float
+shared float     ys[TR * TT];   // [row][token]
+
+
+void main() {
+    if (HALTABLE != 0u && floatBitsToUint(x[0]) != 0u) return;
+    const uint me = gl_LocalInvocationIndex, sg = gl_SubgroupID, row0 = gl_WorkGroupID.x * TR, tok0 = gl_WorkGroupID.y * TT;
+    coopmat<float, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator> acc0 = coopmat<float, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator>(0.0);
+    coopmat<float, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator> acc1 = coopmat<float, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator>(0.0);
+    for (uint k0 = 0u; k0 < p.columns; k0 += TK) {
+        const uint words = p.columns / 2u;
+        for (uint i = me; i < TR * (TK / 2u); i += 256u) {   // the weights of the tile: 64 rows x 32 words, a row read by 32 neighbours
+            const uint r = i / (TK / 2u), c = i % (TK / 2u), row = row0 + r;
+            const uint pair = row < p.rows ? w[p.weightOffset + row * words + k0 / 2u + c] : 0u;
+            ws[r * TK + 2u * c]      = float16_t(ldexp(uintBitsToFloat(pair << 16), p.shift));
+            ws[r * TK + 2u * c + 1u] = float16_t(ldexp(uintBitsToFloat(pair & 0xFFFF0000u), p.shift));
+        }
+
+    barrier();
+    for (uint i = me; i < TT * TK; i += 256u) {   // the inputs of the tile: 32 tokens x 64 columns
+        const uint t = i / TK, tok = tok0 + t;
+        const float     v  = tok < p.tokens ? x[p.inputOffset + tok * p.inputStride + k0 + i % TK] : 0.0;
+        const float16_t hi = float16_t(v);
+        xh[i] = hi;
+        xl[i] = float16_t(v - float(hi));
+    }
+    barrier();
+    if (sg < TR / 16u) {   // one subgroup per 16 rows; with subgroups of 32 lanes the other four only load
+        for (uint kk = 0u; kk < TK; kk += 16u) {
+            coopmat<float16_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseA> a;
+            coopMatLoad(a, ws, sg * 16u * TK + kk, TK, gl_CooperativeMatrixLayoutRowMajor);
+            coopmat<float16_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseB> b0, b1;
+            coopMatLoad(b0, xl, kk, TK, gl_CooperativeMatrixLayoutColumnMajor);
+            coopMatLoad(b1, xl, 16u * TK + kk, TK, gl_CooperativeMatrixLayoutColumnMajor);
+            acc0 = coopMatMulAdd(a, b0, acc0);
+            acc1 = coopMatMulAdd(a, b1, acc1);
+            coopMatLoad(b0, xh, kk, TK, gl_CooperativeMatrixLayoutColumnMajor);
+            coopMatLoad(b1, xh, 16u * TK + kk, TK, gl_CooperativeMatrixLayoutColumnMajor);
+            acc0 = coopMatMulAdd(a, b0, acc0);
+            acc1 = coopMatMulAdd(a, b1, acc1);
+        }
+    }
+    barrier();   // the tiles are read before the next ones are written over them
+    }
+    if (sg < TR / 16u) {
+        coopMatStore(acc0, ys, sg * 16u * TT, TT, gl_CooperativeMatrixLayoutRowMajor);
+        coopMatStore(acc1, ys, sg * 16u * TT + 16u, TT, gl_CooperativeMatrixLayoutRowMajor);
+    }
+    barrier();
+    for (uint i = me; i < TR * TT; i += 256u) {   // what lies in the matrix and in the chunk, a row of tokens at a time
+        const uint t = i / TR, r = i % TR, row = row0 + r, tok = tok0 + t;
+        if (row < p.rows && tok < p.tokens) y[p.outputOffset + tok * p.outputStride + row] = ldexp(ys[r * TT + t], -p.shift);
+    }
+}
+

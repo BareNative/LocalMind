@@ -752,6 +752,44 @@ void splitMatrices(lm::compute::Device& device) {
     }
 }
 
+/// The products of several tokens in one step (matmat), on tiles where the adapter has cooperative matrices: those of the CPU for
+/// each token, edges of the tiles and strides between the tokens included, for inputs of full floats.
+void productsOfSeveralTokens(lm::compute::Device& device) {
+    using namespace lm::kernels;
+    constexpr std::uint32_t rows = 200, columns = 192, inputStride = columns + 8, outputStride = rows + 5, most = 40;
+    std::mt19937 random(61);
+    const auto   weights = halves(random, std::size_t{rows} * columns, 0.5F);
+    std::vector<std::uint8_t> codes(std::size_t{rows} * columns), exponents(std::size_t{rows} * columns / 32);
+    for (auto& c : codes) c = static_cast<std::uint8_t>(random());
+    for (auto& c : codes) if ((c & 0x78) == 0x78) c &= 0xF0;   // no NaN of E4M3
+    for (auto& e : exponents) e = static_cast<std::uint8_t>(random() % 7 == 0 ? 0 : 118 + random() % 10);   // and blocks of zeros
+    const lm::compute::MatrixId ids[2] = {device.addMatrix(weights.data(), rows, columns), device.addMatrixFp8(codes.data(), exponents.data(), rows, columns)};
+    auto x = drawn(random, std::size_t{inputStride} * most, 2.0F);
+    const std::uint32_t xAt = 0, yAt = inputStride * most;
+    device.reserveWorkingMemory(yAt + outputStride * most);
+    for (const std::uint32_t n : {1U, 2U, 7U, 33U, most})
+        for (int k = 0; k < 2; ++k)
+            for (const bool strided : {false, true}) {
+                const std::uint32_t in = strided ? inputStride : columns, out = strided ? outputStride : rows;
+                std::vector<float>  expected(std::size_t{out} * n, 0.0F), given(std::size_t{out} * n, 0.0F);
+                for (std::uint32_t t = 0; t < n; ++t) {
+                    if (k == 0) matvecBf16(weights.data(), rows, columns, x.data() + t * in, expected.data() + t * out);
+                    else matvecFp8(codes.data(), exponents.data(), rows, columns, x.data() + t * in, expected.data() + t * out);
+                }
+                lm::compute::Program program;
+                program.upload(x.data(), xAt, in * n);
+                program.zero(yAt, out * n);
+                program.matmat(ids[k], xAt, yAt, n, strided ? out : 0, strided ? in : 0);
+                program.download(yAt, given.data(), out * n);
+                device.run(program);
+                bool between = true;   // what lies between the outputs of two tokens is left alone
+                for (std::uint32_t t = 0; t < n; ++t)
+                    for (std::uint32_t r = rows; r < out; ++r) between = between && given[std::size_t{t} * out + r] == 0.0F;
+                expect(difference(expected.data(), given.data(), expected.size()) < 1e-5, k == 0 ? "the products of BF16 rows for every token" : "the products of FP8 rows for every token");
+                expect(between, "nothing written between the outputs of two tokens");
+            }
+}
+
 /// What an adapter that binds one mebibyte must refuse, and what it must still compute.
 void littleBinding(lm::compute::Device& device) {
     using namespace lm::kernels;
@@ -801,6 +839,12 @@ void littleBinding(lm::compute::Device& device) {
 }   // namespace
 
 namespace {
+
+const Scenario gpuSeveralTokens{"The products of several tokens in one GPU step are those of the CPU for each token", [] {
+    given("every Vulkan adapter, BF16 and FP8 matrices whose rows end inside a tile, and up to 40 tokens", [] {
+        then("each token gets the product of the CPU kernel, with or without strides between the tokens", [&] { onEveryAdapter(productsOfSeveralTokens); });
+    });
+}};
 
 const Scenario bindingLimits{"A GPU device refuses what a binding or a 32-bit address cannot hold", [] {
     given("adapters limited to bindings of one mebibyte", [] {

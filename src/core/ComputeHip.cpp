@@ -669,7 +669,7 @@ namespace {
             std::size_t    uploaded = 0, downloaded = 0;
             for (const auto& step : program.steps()) {
                 verify(step, shapes, program.stops());
-                if (step.kind == Kind::matvec && matrices.at(step.matrix.value).kind == MatrixKind::data) throw std::runtime_error("constants are not a matrix");
+                if ((step.kind == Kind::matvec || step.kind == Kind::matmat) && matrices.at(step.matrix.value).kind == MatrixKind::data) throw std::runtime_error("constants are not a matrix");
                 if (step.kind == Kind::routedProducts && (expertArenas.empty() || integerExperts || step.count > maxBatch)) throw std::runtime_error("a program computes float experts of a configured cache");
                 if (step.kind == Kind::upload) uploaded += step.count;
                 if (step.kind == Kind::download) downloaded += step.count;
@@ -792,6 +792,12 @@ namespace {
             case Kind::save: copyWords(main, stores.at(step.store.value).memory.as<float>(std::uint64_t{at[1]} * sizeof(float)), in(at[0]), n); return;
             case Kind::restore: copyWords(main, in(at[1]), stores.at(step.store.value).memory.as<float>(std::uint64_t{at[0]} * sizeof(float)), n); return;
             case Kind::matvec: product(main, matrices.at(step.matrix.value), flag, in(at[0]), in(at[1])); return;
+            case Kind::matmat: {   // the products of the tokens one after the other: the kernels of HIP have no tiles yet
+                const Matrix& m = matrices.at(step.matrix.value);
+                const std::uint64_t stride = at[2] != 0 ? at[2] : m.rows, inputStride = at[3] != 0 ? at[3] : m.columns;
+                for (std::uint32_t t = 0; t < n; ++t) product(main, m, flag, in(at[0] + t * inputStride), in(at[1] + t * stride));
+                return;
+            }
             case Kind::roundBf16: each("roundValues", n, in(at[0]), n); return;
             case Kind::fakeQuantFp8: each("fakeQuantFp8", n / at[2], in(at[0]), in(at[1]), n / at[2], at[2]); return;
             case Kind::clampedRelu2: each("clampedRelu2", n, in(at[0]), n, activationTable(step.epsilon)); return;

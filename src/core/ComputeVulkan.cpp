@@ -16,6 +16,7 @@ module;
 #include <bit>
 #include <cmath>
 #include <cstdint>
+#include <cstdlib>
 #include <cstring>
 #include <initializer_list>
 #include <memory>
@@ -57,6 +58,12 @@ namespace {
     };
     const std::uint32_t matvecFp8Code[] = {
 #include "matvec_fp8.spv.inc"
+    };
+    const std::uint32_t matmatBf16Code[] = {
+#include "matmat_bf16.spv.inc"
+    };
+    const std::uint32_t matmatFp8Code[] = {
+#include "matmat_fp8.spv.inc"
     };
     const std::uint32_t matvecQ8Code[] = {
 #include "matvec_q8_0.spv.inc"
@@ -186,10 +193,11 @@ namespace {
             vkEnumerateDeviceExtensionProperties(physical, nullptr, &extensionCount, nullptr);
             std::vector<VkExtensionProperties> available(extensionCount);
             vkEnumerateDeviceExtensionProperties(physical, nullptr, &extensionCount, available.data());
-            bool hasDotExtension = false;
+            bool hasDotExtension = false, hasCoopExtension = false;
             for (const auto& e : available) {
                 if (std::strcmp(e.extensionName, "VK_KHR_portability_subset") == 0) extensions.push_back("VK_KHR_portability_subset");
                 if (std::strcmp(e.extensionName, VK_KHR_SHADER_INTEGER_DOT_PRODUCT_EXTENSION_NAME) == 0) hasDotExtension = true;
+                if (std::strcmp(e.extensionName, VK_KHR_COOPERATIVE_MATRIX_EXTENSION_NAME) == 0) hasCoopExtension = true;
             }
             VkPhysicalDeviceShaderIntegerDotProductFeaturesKHR dotFeatures{};
             dotFeatures.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_INTEGER_DOT_PRODUCT_FEATURES_KHR;
@@ -201,9 +209,51 @@ namespace {
                 hasIntegerDot = dotFeatures.shaderIntegerDotProduct == VK_TRUE;
                 if (hasIntegerDot) extensions.push_back(VK_KHR_SHADER_INTEGER_DOT_PRODUCT_EXTENSION_NAME);
             }
+            // The products of a chunk on cooperative matrices: FP16 tiles of 16 x 16 x 16 summed in FP32, by subgroups of 32 or 64
+            // lanes, with 24 KiB of shared memory (matmat_*.comp). Without them a chunk is a product per token.
+            VkPhysicalDeviceCooperativeMatrixFeaturesKHR coopFeatures{};
+            coopFeatures.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_COOPERATIVE_MATRIX_FEATURES_KHR;
+            VkPhysicalDeviceVulkan12Features vulkan12{};
+            vulkan12.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_2_FEATURES;
+            if (hasCoopExtension && properties.apiVersion >= VK_API_VERSION_1_2 && properties.limits.maxComputeSharedMemorySize >= 24 * 1024) {
+                VkPhysicalDeviceSubgroupProperties subgroups{};
+                subgroups.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SUBGROUP_PROPERTIES;
+                VkPhysicalDeviceProperties2 more{};
+                more.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2;
+                more.pNext = &subgroups;
+                vkGetPhysicalDeviceProperties2(physical, &more);
+                coopFeatures.pNext = &vulkan12;
+                VkPhysicalDeviceFeatures2 features{};
+                features.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2;
+                features.pNext = &coopFeatures;
+                vkGetPhysicalDeviceFeatures2(physical, &features);
+                bool tile = false;
+                if (const auto list = reinterpret_cast<PFN_vkGetPhysicalDeviceCooperativeMatrixPropertiesKHR>(vkGetInstanceProcAddr(static_cast<VkInstance>(hw::vulkanInstance()), "vkGetPhysicalDeviceCooperativeMatrixPropertiesKHR"))) {
+                    std::uint32_t count = 0;
+                    list(physical, &count, nullptr);
+                    std::vector<VkCooperativeMatrixPropertiesKHR> shapes(count, VkCooperativeMatrixPropertiesKHR{VK_STRUCTURE_TYPE_COOPERATIVE_MATRIX_PROPERTIES_KHR});
+                    list(physical, &count, shapes.data());
+                    for (const auto& s : shapes)
+                        tile = tile || (s.MSize == 16 && s.NSize == 16 && s.KSize == 16 && s.AType == VK_COMPONENT_TYPE_FLOAT16_KHR && s.BType == VK_COMPONENT_TYPE_FLOAT16_KHR &&
+                                        s.CType == VK_COMPONENT_TYPE_FLOAT32_KHR && s.ResultType == VK_COMPONENT_TYPE_FLOAT32_KHR && s.scope == VK_SCOPE_SUBGROUP_KHR);
+                }
+                hasTiles = tile && coopFeatures.cooperativeMatrix && vulkan12.shaderFloat16 && vulkan12.vulkanMemoryModel && (subgroups.subgroupSize == 32 || subgroups.subgroupSize == 64) &&
+                           (subgroups.supportedStages & VK_SHADER_STAGE_COMPUTE_BIT) && (subgroups.supportedOperations & VK_SUBGROUP_FEATURE_BASIC_BIT);
+                if (const char* off = std::getenv("LOCALMIND_NO_TILES"); off != nullptr && *off != 0 && *off != '0') hasTiles = false;
+            }
+            if (hasTiles) {
+                extensions.push_back(VK_KHR_COOPERATIVE_MATRIX_EXTENSION_NAME);
+                coopFeatures = {VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_COOPERATIVE_MATRIX_FEATURES_KHR};
+                coopFeatures.cooperativeMatrix = VK_TRUE;
+                vulkan12                       = {VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_2_FEATURES};
+                vulkan12.shaderFloat16         = VK_TRUE;
+                vulkan12.vulkanMemoryModel     = VK_TRUE;
+                vulkan12.pNext                 = &coopFeatures;
+                coopFeatures.pNext             = hasIntegerDot ? &dotFeatures : nullptr;
+            }
             VkDeviceCreateInfo deviceInfo{};
             deviceInfo.sType                   = VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO;
-            deviceInfo.pNext                   = hasIntegerDot ? &dotFeatures : nullptr;
+            deviceInfo.pNext                   = hasTiles ? static_cast<const void*>(&vulkan12) : hasIntegerDot ? &dotFeatures : nullptr;
             deviceInfo.queueCreateInfoCount    = 1;
             deviceInfo.pQueueCreateInfos       = &queueInfo;
             deviceInfo.enabledExtensionCount   = static_cast<std::uint32_t>(extensions.size());
@@ -293,6 +343,18 @@ namespace {
             };
             variant(shader, pipeline);
             variant(fp8Shader, fp8Pipeline);
+            if (hasTiles) {
+                const std::uint32_t* const tileCode[2]  = {matmatBf16Code, matmatFp8Code};
+                const std::size_t          tileBytes[2] = {sizeof matmatBf16Code, sizeof matmatFp8Code};
+                for (std::size_t f = 0; f < 2; ++f) {
+                    moduleInfo.codeSize = tileBytes[f];
+                    moduleInfo.pCode    = tileCode[f];
+                    check(vkCreateShaderModule(device, &moduleInfo, nullptr, &tileShader[f]), "vkCreateShaderModule");
+                    pipelineInfo.stage.module = tileShader[f];
+                    check(vkCreateComputePipelines(device, VK_NULL_HANDLE, 1, &pipelineInfo, nullptr, &tilePipeline[f]), "vkCreateComputePipelines");
+                    variant(tileShader[f], tilePipeline[f]);
+                }
+            }
             // The products with the blocks of a GGUF file: one pipeline per format, in the order of BlockFormat.
             const std::uint32_t* const blockCode[3]  = {matvecQ8Code, matvecQ6Code, matvecQ4Code};
             const std::size_t          blockBytes[3] = {sizeof matvecQ8Code, sizeof matvecQ6Code, sizeof matvecQ4Code};
@@ -432,6 +494,10 @@ namespace {
                 if (blockPipeline[f] != VK_NULL_HANDLE) vkDestroyPipeline(device, blockPipeline[f], nullptr);
                 if (blockShader[f] != VK_NULL_HANDLE) vkDestroyShaderModule(device, blockShader[f], nullptr);
             }
+            for (std::size_t f = 0; f < 2; ++f) {
+                if (tilePipeline[f] != VK_NULL_HANDLE) vkDestroyPipeline(device, tilePipeline[f], nullptr);
+                if (tileShader[f] != VK_NULL_HANDLE) vkDestroyShaderModule(device, tileShader[f], nullptr);
+            }
             if (pipelineLayout != VK_NULL_HANDLE) vkDestroyPipelineLayout(device, pipelineLayout, nullptr);
             if (setLayout != VK_NULL_HANDLE) vkDestroyDescriptorSetLayout(device, setLayout, nullptr);
             if (fence != VK_NULL_HANDLE) vkDestroyFence(device, fence, nullptr);
@@ -442,17 +508,29 @@ namespace {
         MatrixId addMatrix(const std::uint16_t* weights, std::size_t rows, std::size_t columns) override {
             if (columns % 8 != 0) throw std::runtime_error("matrix width must be a multiple of 8");
             matrixBytes(layout::Format::bf16, rows, columns);
-            return placeRows(rows, columns, std::uint8_t{0}, columns * 2, [&](std::size_t first, std::size_t count) {
+            const MatrixId id = placeRows(rows, columns, std::uint8_t{0}, columns * 2, [&](std::size_t first, std::size_t count) {
                 return std::vector<Part>{{reinterpret_cast<const std::uint8_t*>(weights + first * columns), count * columns * 2}};
             });
+            if (hasTiles) {   // |w| < 2^(e - 126) for the largest exponent field e: times 2^shift, below 2^15
+                unsigned largest = 0;
+                for (std::size_t i = 0; i < rows * columns; ++i) largest = std::max(largest, (weights[i] >> 7) & 0xFFU);
+                setShift(id, largest == 0 ? 0 : 141 - static_cast<int>(largest));
+            }
+            return id;
         }
 
         MatrixId addMatrixFp8(const std::uint8_t* codes, const std::uint8_t* exponents, std::size_t rows, std::size_t columns) override {
             if (columns % 32 != 0) throw std::runtime_error("the width of an FP8 matrix must be a multiple of 32");
             matrixBytes(layout::Format::fp8, rows, columns);
-            return placeRows(rows, columns, std::uint8_t{1}, columns + columns / 32, [&](std::size_t first, std::size_t count) {
+            const MatrixId id = placeRows(rows, columns, std::uint8_t{1}, columns + columns / 32, [&](std::size_t first, std::size_t count) {
                 return std::vector<Part>{{codes + first * columns, count * columns}, {exponents + first * (columns / 32), count * (columns / 32)}};
             });
+            if (hasTiles) {   // codes below 2^9 times 2^(e - 127) for the largest exponent byte e: times 2^shift, below 2^15
+                unsigned largest = 0;
+                for (std::size_t i = 0; i < rows * (columns / 32); ++i) largest = std::max<unsigned>(largest, exponents[i]);
+                setShift(id, largest == 0 ? 0 : 133 - static_cast<int>(largest));
+            }
+            return id;
         }
 
         MatrixId addMatrixBlocks(BlockFormat format, const std::uint8_t* blocks, std::size_t rows, std::size_t columns) override {
@@ -1152,7 +1230,14 @@ namespace {
             std::uint32_t arena, wordOffset, rows, columns;
             std::uint8_t  kind;   // 0: BF16, 1: FP8, 2 + BlockFormat: blocks of a GGUF file
             std::uint32_t wholeRows;
+            std::int32_t  shift = 0;   // the power of two that brings the weights into the range of FP16 in matmat_*.comp
         };
+        void setShift(MatrixId id, int shift) {
+            for (std::size_t i = id.value, rows = 0; rows < matrices.at(id.value).wholeRows; ++i) {
+                matrices.at(i).shift = std::clamp(shift, -100, 100);
+                rows += matrices.at(i).rows;
+            }
+        }
         std::span<const Matrix> segmentsOf(MatrixId id) const {
             const Matrix& head = matrices.at(id.value);
             std::size_t   end  = id.value;
@@ -1434,6 +1519,26 @@ namespace {
                 Address out = at[1];
                 for (const Matrix& m : segmentsOf(step.matrix)) {
                     dispatch(recording, pipelineOf(m), m.arena, {m.rows, m.columns, m.wordOffset, at[0], out}, m.rows);
+                    out += m.rows;
+                }
+                return;
+            }
+            case Kind::matmat: {
+                const Matrix& head = matrices.at(step.matrix.value);
+                const std::uint32_t stride = at[2] != 0 ? at[2] : head.wholeRows, inputStride = at[3] != 0 ? at[3] : head.columns;
+                const std::uint64_t read = n == 0 ? 0 : std::uint64_t{inputStride} * (n - 1) + head.columns, written = n == 0 ? 0 : std::uint64_t{stride} * (n - 1) + head.wholeRows;
+                apart(in(at[1], written), {in(at[0], read)});
+                order(recording, {in(at[0], read)}, {in(at[1], written)});
+                if (n == 0) return;
+                Address out = at[1];
+                for (const Matrix& m : segmentsOf(step.matrix)) {
+                    if (hasTiles && m.kind <= 1 && m.columns % 64 == 0 && n > 1) {
+                        if ((std::uint64_t{m.rows} + 63) / 64 > maxGroups) throw std::runtime_error("a step of the program is larger than the device dispatches at once");
+                        bind(recording, tilePipeline[m.kind], m.arena, {m.rows, m.columns, m.wordOffset, at[0], out, n, stride, static_cast<std::uint32_t>(m.shift), inputStride});
+                        vkCmdDispatch(command, (m.rows + 63) / 64, (n + 31) / 32, 1);
+                    }
+                    else   // a product per token
+                        for (std::uint32_t t = 0; t < n; ++t) dispatch(recording, pipelineOf(m), m.arena, {m.rows, m.columns, m.wordOffset, at[0] + t * inputStride, out + t * stride}, m.rows);
                     out += m.rows;
                 }
                 return;
@@ -1881,6 +1986,8 @@ namespace {
         VkShaderModule                   fp8Shader      = VK_NULL_HANDLE;
         VkPipeline                       fp8Pipeline    = VK_NULL_HANDLE;
         VkShaderModule                   blockShader[3]   = {VK_NULL_HANDLE, VK_NULL_HANDLE, VK_NULL_HANDLE};
+        VkShaderModule                   tileShader[2]    = {VK_NULL_HANDLE, VK_NULL_HANDLE};   // matmat_bf16, matmat_fp8
+        VkPipeline                       tilePipeline[2]  = {VK_NULL_HANDLE, VK_NULL_HANDLE};
         VkPipeline                       blockPipeline[3] = {VK_NULL_HANDLE, VK_NULL_HANDLE, VK_NULL_HANDLE};
         VkDescriptorPool                 descriptorPool = VK_NULL_HANDLE;
         VkCommandBuffer                  expertCommand = VK_NULL_HANDLE;
@@ -1902,7 +2009,7 @@ namespace {
         std::optional<Run>               current;                          // the last program, until its buffers are needed again
         std::deque<Run>                  unclaimed;                        // programs over that nobody has waited for yet, at most mostUnwaited
         execution::Scheduler             tickets{*this, 0, 2, UINT64_MAX};
-        bool                             hasIntegerDot = false, integerExperts = false;
+        bool                             hasIntegerDot = false, integerExperts = false, hasTiles = false;
         VkShaderModule                   integerShader = VK_NULL_HANDLE, integerQuantShader = VK_NULL_HANDLE;
         VkPipeline                       integerMatvec = VK_NULL_HANDLE, integerQuant = VK_NULL_HANDLE;
         std::uint32_t                    activationAt = 0;   // of the experts, in the tables

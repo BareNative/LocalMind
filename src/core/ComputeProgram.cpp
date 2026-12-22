@@ -24,7 +24,7 @@ namespace {
     const char* nameOf(Program::Kind kind) {
         static constexpr const char* names[] = {"upload", "download", "zero", "copy", "save", "restore", "matvec", "roundBf16", "fakeQuantFp8", "gdpConvolve", "gdpRecur", "gdpGate",
                                                 "mixStreams", "writeStreams", "rmsNorm", "clampedRelu2", "add", "fp8Rows", "layerNorm", "indexerScores", "topK", "sparseAttend",
-                                                "route", "routedProducts", "mixExperts", "mark"};
+                                                "route", "routedProducts", "mixExperts", "mark", "matmat"};
         const auto index = static_cast<std::size_t>(kind);
         return index < std::size(names) ? names[index] : "step";
     }
@@ -89,6 +89,13 @@ Footprint footprint(const Program::Step& step, const Geometry& geometry, bool st
         const auto m = geometry.matrix(step.matrix);
         read(work(at[0], m.columns));
         write(work(at[1], m.rows));
+        break;
+    }
+    case Kind::matmat: {   // the outputs of the tokens, `stride` apart, and what lies between them
+        const auto m = geometry.matrix(step.matrix);
+        const std::uint64_t stride = at[2] != 0 ? at[2] : m.rows, inputStride = at[3] != 0 ? at[3] : m.columns;
+        read(work(at[0], n == 0 ? 0 : inputStride * (n - 1) + m.columns));
+        write(work(at[1], n == 0 ? 0 : stride * (n - 1) + m.rows));
         break;
     }
     case Kind::roundBf16:
@@ -219,6 +226,10 @@ void verify(const Program::Step& step, const Geometry& geometry, bool stopping) 
     case Kind::route: need(step.gdp.heads != 0 && step.gdp.heads <= n && n <= 1024, "a router chooses between one and all of its experts, at most 1024"); break;
     case Kind::gdpRecur: need(step.gdp.keyDim <= 256, "keys wider than the recurrence holds"); break;
     case Kind::mark: need(n < Program::parts, "a program marks too many parts"); break;
+    case Kind::matmat:
+        need(at[2] == 0 || at[2] >= geometry.matrix(step.matrix).rows, "the outputs of a product of several tokens overlap");
+        need(at[3] == 0 || at[3] >= geometry.matrix(step.matrix).columns, "the inputs of a product of several tokens overlap");
+        break;
     default: break;
     }
 
@@ -303,6 +314,7 @@ segment::Segment segmentOf(const Program& program, const Geometry& geometry, std
         if (step.kind == Program::Kind::roundBf16) node.arithmetic.rounding = segment::Rounding::bf16;
         if (step.kind == Program::Kind::fakeQuantFp8 || step.kind == Program::Kind::fp8Rows) node.arithmetic.rounding = segment::Rounding::fp8;
         if (step.kind == Program::Kind::matvec) node.arithmetic.sumsMayReorder = geometry.matrix(step.matrix).sumsMayReorder;
+        if (step.kind == Program::Kind::matmat) node.arithmetic.sumsMayReorder = true;   // tiles of 16 columns where the device has them
         out.nodes.push_back(std::move(node));
     }
     return out;
