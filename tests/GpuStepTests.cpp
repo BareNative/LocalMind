@@ -793,6 +793,8 @@ void rowsOfWorkgroups(int vulkanIndex) {
         device->run(std::span(&one, 1));
         expect(difference(expectedTall.data(), givenTall.data(), many) < 1e-4, "and that of a very tall matrix");
     }
+    const std::uint32_t chosen = opened(0)->rowsPerGroup();
+    expect(chosen == 1 || chosen == 64, "without a choice, one of the counts that were measured");
     bool refused = false;
     try {
         opened(lm::compute::maxRowsPerGroup + 1);

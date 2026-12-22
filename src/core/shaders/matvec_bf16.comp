@@ -13,7 +13,7 @@
 // of an integrated adapter, and each cache line is fetched several times.
 // With 64 rows each invocation reads a range of the columns: few workgroups run at once, held back by the 16 KiB each
 // takes. With fewer rows many more run, and those ranges would be as many distant lines: the invocations take the columns in turn
-// instead, so that they read neighbouring words together.
+// instead, so that they read neighbouring words together (docs/inference/lignes.md).
 #version 450
 layout(local_size_x = 64) in;
 layout(constant_id = 2) const uint ROWS = 64u;   // of the matrix, that a workgroup computes: at most 64

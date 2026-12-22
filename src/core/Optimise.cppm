@@ -107,6 +107,7 @@ Json search(bench::Session& session, const settings::Context& context, const set
             const bool onCpu = best["inUse"]["device"].asString() == "cpu";
             if (setting.needsGpu && setting.type != settings::Type::device && onCpu) break;
             if (setting.id == "draftTokens" && best["inUse"]["mtp"].asString() == "off") break;   // no drafter is loaded
+            if (id == "rowsPerGroup" && best["inUse"]["deviceApi"].asString() == "hip") break;   // HIP has its own count
             // A thread count of 0 already is the physical cores; the prompt reads with those of the rest.
             if (id == "threads" && current.asInt() == 0 && candidate.asInt() == static_cast<std::int64_t>(context.cores)) continue;
             if (id == "promptThreads") {

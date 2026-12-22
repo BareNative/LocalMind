@@ -7,6 +7,7 @@
 // Thread: main thread | Alloc: heap
 // LLM: The engine here computes nothing: its speeds are exact, so that each rule of the search can be checked alone
 
+#include <algorithm>
 #include <cstddef>
 #include <cstdint>
 #include <functional>
@@ -107,6 +108,20 @@ const Scenario searching{"The automatic choice keeps the values that are clearly
             bool           always = true;
             for (const auto& c : others.items()) always = always && c["settings"]["promptChunk"].asInt() == 8;
             expect(always && !kept["values"].contains("promptChunk") && kept["values"]["mtp"].asString() == "on", "a setting given to the search is held");
+
+            // HIP does not take the rows of a workgroup: two values of it would be the same thing measured twice.
+            const auto triedRows = [](const Json& list) {
+                return std::ranges::any_of(list.items(), [](const Json& c) { return c["settings"].contains("rowsPerGroup"); });
+            };
+            const bench::Loader onHip = [&](const settings::Values& values) {
+                auto loaded = load(values);
+                loaded.inUse.set("deviceApi", "hip");
+                return loaded;
+            };
+            bench::Session hip({"tiny", {{"one", "?"}}, 8, 0, 2}, onHip);
+            Json           withHip = Json::array();
+            (void)optimise::search(hip, context, {}, withHip);
+            expect(triedRows(measured) && !triedRows(withHip), "the rows of a workgroup are tried with Vulkan alone");
 
             expect(!choice.isNull(), "something was chosen");
             expect(choice["values"]["mtp"].asString() == "on" && choice["values"]["promptChunk"].asInt() == 128, "what is clearly faster");
