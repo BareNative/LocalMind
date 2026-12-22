@@ -26,6 +26,7 @@ export namespace lm::settings {
 
 /// The defaults the engine and the sampler start from: declared here so that the list and the code cannot disagree.
 inline constexpr std::size_t   defaultPromptChunk   = 32;
+inline constexpr std::size_t   maxPromptChunk       = 512;
 inline constexpr std::uint32_t defaultDraftTokens   = 3;
 inline constexpr std::uint64_t defaultContextTokens = 32768;
 
@@ -97,7 +98,7 @@ const std::vector<Setting>& all() {
                      .type = Type::integer, .results = Results::tolerance, .part = Part::ram, .fallback = static_cast<double>(defaultContextTokens), .minimum = 1024, .maximum = 1048576, .unit = "tokens",
                      .flag = "context", .flagHelp = "tokens of context the placement plans for"});
         s.push_back({.id = "promptChunk", .label = "Lot de lecture du prompt", .description = "Tokens du prompt traités ensemble, couche par couche. 1 : un par un.",
-                     .type = Type::integer, .part = Part::cpu, .fallback = static_cast<double>(defaultPromptChunk), .minimum = 1, .maximum = 512, .unit = "tokens", .reload = false,
+                     .type = Type::integer, .part = Part::cpu, .fallback = static_cast<double>(defaultPromptChunk), .minimum = 1, .maximum = static_cast<double>(maxPromptChunk), .unit = "tokens", .reload = false,
                      .flag = "prompt-chunk", .flagHelp = "tokens of the prompt processed together (1: one by one)",
                      .use = Use::prompt, .tries = {8, 128}});
         s.push_back({.id = "mtp", .label = "Prédiction multi-tokens", .description = "Une petite tête propose les tokens suivants, que le modèle vérifie en une passe. auto : selon le placement.",
