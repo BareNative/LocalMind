@@ -18,8 +18,9 @@ c'est une seule chaîne d'additions, que seuls plusieurs produits menés ensembl
 
 - Les lignes du cache sont lues **par tuiles de seize**, décodées une fois, et appliquées à quatre têtes à la fois. L'indexeur et
   l'attention partagent ce noyau ; le décodage se fait dans les fils qui calculent.
-- Chaque somme garde l'ordre de `dot`. Hors des registres AVX2, `dot` arrondit la multiplication avant l'addition, chacune dans son
-  instruction, pour que ce ne soit plus au compilateur de choisir.
+- Chaque somme garde l'ordre de `dot`, mais l'attention creuse a son propre produit, `dotApart` : hors des registres AVX2, il
+  arrondit la multiplication avant l'addition, chacune dans son instruction. `dot` laisse ce choix au compilateur, qui ne fait pas
+  toujours le même ; la vision, le mélangeur et le moteur dense s'en servent et ne changent pas.
 - Le décodage E4M3 est écrit sans table, donc vectorisé par le compilateur.
 - `indexerScoresPlain` et `attendHead` restent la définition. Un scénario compare les deux bit pour bit, en FP8 et en BF16,
   jusqu'à des échelles dont les produits sont sous-normaux.
@@ -41,8 +42,10 @@ Les trois premières viennent du fork de référence (#311).
 
 ## Conséquences
 
-Aucune sortie ne change : les mêmes bits que `develop` ont été obtenus sur le M2 pour des caches de 2 048, 8 192 et 32 768
-positions. L'attention calculée sur la carte n'est pas concernée.
+Mistral 5 Nano ne change pas : aux largeurs de son attention (128 et 256), `dotApart` a rendu les bits de `dot` sur le M2 et, sous
+Rosetta, par le chemin AVX2, et l'attention entière ceux de `develop` à 2 048, 8 192 et 32 768 positions. À d'autres
+largeurs, les derniers bits peuvent différer là où le compilateur fusionnait. L'attention calculée sur la carte n'est
+pas concernée.
 
 ## Mesures
 

@@ -5,7 +5,7 @@
 // LocalMind — core
 // Role: The sparse attention on the CPU over tiles of cached rows: the scores and the selection of the indexer, and the attention of every head from one reading of the cache.
 // Thread: worker-safe; the public functions use the pool of lm.kernels | Alloc: heap (the scores and the decoded rows of one call)
-// LLM: Every result has the bits of the plain kernels of Kernels.cppm (indexerScoresPlain, attendHead), which stay the reference: the order of each sum is that of dot() (docs/adr/0071)
+// LLM: Every result has the bits of the plain kernels of Kernels.cppm (indexerScoresPlain, attendHead), which stay the reference: the order of each sum is that of dotApart() (docs/adr/0071)
 
 module;
 #include <algorithm>
@@ -14,7 +14,7 @@ module;
 #include <cstddef>
 #include <numeric>
 #include <vector>
-// As in Kernels.cppm: the order of dot() is chosen by the same macro.
+// As in Kernels.cppm: the order of dotApart() is chosen by the same macro.
 #if defined(__AVX2__) && (defined(__FMA__) || defined(_MSC_VER))
 #include <immintrin.h>
 #define LM_AVX2 1
@@ -52,7 +52,7 @@ namespace {
         std::vector<float> laid;
     };
 
-    /// out[r * stride + h] = dot(query h, row r) for one group of heads and N rows: the sums of dot(), in its order, side by side.
+    /// out[r * stride + h] = dotApart(query h, row r) for one group of heads and N rows: the sums of dotApart(), in its order, side by side.
     template <std::size_t N>
     void dotRows(const float* group, const float* rows, std::size_t width, float* out, std::size_t stride) {
 #if defined(LM_AVX2)

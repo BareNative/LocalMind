@@ -88,8 +88,10 @@ void fakeQuantFp8(float* x, std::size_t count, std::size_t block);
 
 // --- Vector operations ---------------------------------------------------------------------------------------------
 
-/// Outside the vector registers of AVX2 a product is rounded before it is added, as in the trunk products (docs/adr/0068).
 float dot(const float* a, const float* b, std::size_t count);
+/// dot() for the sparse attention: what does not go through the registers of AVX2 rounds each product before it adds it, where dot()
+/// leaves the compiler to fuse the two or not. Several of these can be computed side by side with the same bits (docs/adr/0071).
+float dotApart(const float* a, const float* b, std::size_t count);
 /// The product of one BF16 row with x, on the calling thread: for callers that already run on the workers.
 float dotBf16(const std::uint16_t* weights, const float* x, std::size_t count);
 /// y += factor * bf16(row), on the calling thread.
@@ -667,19 +669,28 @@ float dot(const float* a, const float* b, std::size_t count) {
     __m128 low  = _mm_add_ps(_mm256_castps256_ps128(acc), _mm256_extractf128_ps(acc, 1));
     low         = _mm_add_ps(low, _mm_movehl_ps(low, low));
     float total = _mm_cvtss_f32(_mm_add_ss(low, _mm_shuffle_ps(low, low, 1)));
+    for (; i < count; ++i) total += a[i] * b[i];
+    return total;
+#else
+    float total = 0;
+    for (std::size_t i = 0; i < count; ++i) total += a[i] * b[i];
+    return total;
+#endif
+}
+
+float dotApart(const float* a, const float* b, std::size_t count) {
+#if defined(LM_AVX2)
+    std::size_t i     = count / 16 * 16;
+    float       total = i == 0 ? 0.0F : dot(a, b, i);
+#else
+    std::size_t i     = 0;
+    float       total = 0;
+#endif
     for (; i < count; ++i) {
         const float product = a[i] * b[i];
         total += product;
     }
     return total;
-#else
-    float total = 0;
-    for (std::size_t i = 0; i < count; ++i) {
-        const float product = a[i] * b[i];
-        total += product;
-    }
-    return total;
-#endif
 }
 
 float dotBf16(const std::uint16_t* weights, const float* x, std::size_t count) {
@@ -897,7 +908,7 @@ void layerNorm(const float* in, const std::uint16_t* gain, const std::uint16_t* 
 void attendHead(const float* query, const float* keys, const float* values, std::size_t count, std::size_t width, float* out) {
     const float        scale = 1.0F / std::sqrt(static_cast<float>(width));
     std::vector<float> weight(count);
-    for (std::size_t n = 0; n < count; ++n) weight[n] = dot(query, keys + n * width, width) * scale;
+    for (std::size_t n = 0; n < count; ++n) weight[n] = dotApart(query, keys + n * width, width) * scale;
     attendWeighted(weight.data(), values, count, width, out);
 }
 
@@ -1133,7 +1144,7 @@ void indexerScoresPlain(const float* queries, const float* weights, std::size_t 
     for (std::size_t j = 0; j < keys.rows(); ++j) {
         keys.decode(j, key.data());
         float score = 0;
-        for (std::size_t h = 0; h < heads; ++h) score += weights[h] * std::max(0.0F, dot(queries + h * width, key.data(), width));
+        for (std::size_t h = 0; h < heads; ++h) score += weights[h] * std::max(0.0F, dotApart(queries + h * width, key.data(), width));
         scores[j] = score;
     }
 }
