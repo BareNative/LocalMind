@@ -48,6 +48,7 @@ namespace {
     public:
         Memory() = default;
         static Memory onDevice(streams::Context& context, std::uint64_t bytes) { return {context, context.allocate(bytes), bytes, false}; }
+        static Memory shared(streams::Context& context, std::uint64_t bytes) { return {context, context.allocateShared(bytes), bytes, false}; }
         static Memory onHost(streams::Context& context, std::uint64_t bytes) { return {context, context.allocateHost(bytes), bytes, true}; }
         Memory(Memory&& other) noexcept { *this = std::move(other); }
         Memory& operator=(Memory&& other) noexcept {
@@ -79,7 +80,8 @@ namespace {
 
     class StreamDevice final : public Device, private execution::Driver {
     public:
-        explicit StreamDevice(std::unique_ptr<streams::Context> opened) : context(std::move(opened)) {
+        /// `share`: experts in memory the processor writes in place, where the device has some.
+        explicit StreamDevice(std::unique_ptr<streams::Context> opened, bool share = false) : context(std::move(opened)), shareExperts(share && context->traits().sharedMemory) {
             rowsPerGroup = context->traits().rowsPerGroup;
             main         = context->openStream();
             mainOver     = context->makeEvent();
@@ -305,7 +307,7 @@ namespace {
             slotsPerArena = static_cast<std::uint32_t>(arenaBytes / slotBytes);
             while (slotCount < slots && expertArenas.size() < Program::maxExpertArenas) {
                 const std::uint32_t wanted = std::min(slotsPerArena, slots - slotCount);
-                Memory              arena  = Memory::onDevice(*context, wanted * slotBytes);
+                Memory              arena  = shareExperts ? Memory::shared(*context, wanted * slotBytes) : Memory::onDevice(*context, wanted * slotBytes);
                 if (!arena) break;   // the device memory is full: the cache is as large as it could get
                 expertArenas.push_back(std::move(arena));
                 slotCount += wanted;
@@ -318,9 +320,14 @@ namespace {
         }
 
         void storeExperts(std::span<const ExpertUpload> uploads) override {
-            const std::size_t matrixCodes = std::size_t{codeWords} * 4, matrixScales = std::size_t{scaleWords} * 4, slotBytes = 2 * (matrixCodes + matrixScales);
+            const std::size_t slotBytes = slotSize();
             if (uploads.empty()) return;
             if (std::ranges::any_of(uploads, [this](const ExpertUpload& u) { return u.slot >= slotCount; })) throw std::runtime_error("no such expert slot");
+            if (shareExperts) {
+                settle();
+                for (const ExpertUpload& u : uploads) pack(expertDestination(u.slot).data(), u);
+                return;
+            }
             const std::size_t perBatch = stagingBytes / slotBytes;
             for (std::size_t done_ = 0; done_ < uploads.size(); done_ += perBatch) {
                 const std::size_t count = std::min(perBatch, uploads.size() - done_);
@@ -328,14 +335,17 @@ namespace {
                 for (std::size_t i = 0; i < count; ++i) {
                     const ExpertUpload& u  = uploads[done_ + i];
                     std::uint8_t* const to = staging.as(i * slotBytes);
-                    std::memcpy(to, u.w1, matrixCodes);
-                    std::memcpy(to + matrixCodes, u.scale1, matrixScales);
-                    std::memcpy(to + matrixCodes + matrixScales, u.w2, matrixCodes);
-                    std::memcpy(to + 2 * matrixCodes + matrixScales, u.scale2, matrixScales);
+                    pack(to, u);
                     context->copy(main, expertArenas[u.slot / slotsPerArena].as(u.slot % slotsPerArena * std::uint64_t{slotBytes}), to, slotBytes);
                 }
                 finishImmediate();
             }
+        }
+
+        std::span<std::uint8_t> expertDestination(std::uint32_t slot) override {
+            if (slot >= slotCount) throw std::runtime_error("no such expert slot");
+            if (!shareExperts) return {};
+            return {static_cast<std::uint8_t*>(context->hostView(expertArenas[slot / slotsPerArena].as(slot % slotsPerArena * std::uint64_t{slotSize()}))), slotSize()};
         }
 
         execution::Ticket submitExperts(std::span<const std::uint32_t> slots, const float* latentInput) override {
@@ -467,6 +477,26 @@ namespace {
             return *out;
         }
         static std::uint32_t groups(std::size_t items, std::size_t perGroup) { return narrow((items + perGroup - 1) / perGroup); }
+
+        std::size_t slotSize() const { return 2 * (std::size_t{codeWords} + scaleWords) * 4; }
+        void        pack(std::uint8_t* to, const ExpertUpload& u) const {
+            const std::size_t codes = std::size_t{codeWords} * 4, scales = std::size_t{scaleWords} * 4;
+            std::memcpy(to, u.w1, codes);
+            std::memcpy(to + codes, u.scale1, scales);
+            std::memcpy(to + codes + scales, u.w2, codes);
+            std::memcpy(to + 2 * codes + scales, u.scale2, scales);
+        }
+        /// Before the processor writes in place: a copy on the main stream comes after what the stream was given, a write does not.
+        void settle() {
+            begin();
+            mainOpen = false;
+            for (std::size_t i = 0; i < programSlots.size(); ++i) {
+                ProgramSlot& slot = programSlots[(nextSlot + i) % programSlots.size()];
+                if (!slot.out) continue;
+                waitFor(slot.over, done.programWait);
+                finishProgram(slot);
+            }
+        }
 
         Memory deviceMemory(std::uint64_t bytes) {
             Memory out = Memory::onDevice(*context, bytes);
@@ -965,6 +995,7 @@ namespace {
         std::vector<Memory>                              expertArenas;
         const float*                                     expertTable = nullptr;
         ExpertMatrix                                     first, second;
+        bool                                             shareExperts = false;
         std::uint32_t                                    latent = 0, hidden = 0, codeWords = 0, scaleWords = 0, slotCount = 0, slotsPerArena = 1, pendingExperts = 0;
         bool                                             integerExperts = false, quantize = false, expertsOut = false;
         execution::Ticket                                expertTicket;      // of the outputs collectExperts() will give
@@ -986,8 +1017,8 @@ std::unique_ptr<Device> openHip(int hipIndex) {
     return std::make_unique<StreamDevice>(hip::openContext(hipIndex));
 }
 
-std::unique_ptr<Device> openMetal(int metalIndex) {
-    return std::make_unique<StreamDevice>(metal::openContext(metalIndex));
+std::unique_ptr<Device> openMetal(int metalIndex, bool shareExperts) {
+    return std::make_unique<StreamDevice>(metal::openContext(metalIndex), shareExperts);
 }
 
 std::string_view nameOf(Api api) {
