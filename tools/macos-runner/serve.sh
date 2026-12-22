@@ -219,7 +219,7 @@ HOOK
     for i in 1 2 3 4 5 6; do
         read -r id status conclusion now_label taken age <<<"$(macos_job "$run")"
         # Served to its end, whatever the result: nothing is left for finish() to repair.
-        [ "$status" = completed ] && { log "run $run: $conclusion"; withdraw "$run" && rm -f "$state"; return 0; }
+        [ "$status" = completed ] && { log "run $run: $conclusion"; withdraw "$run" && rm -f "$state"; served=1; return 0; }
         sleep 5
     done
     log "run $run: the runner stopped before the end of the job"
@@ -271,7 +271,7 @@ look() {
         [ "$(others_running "$run")" = 0 ] || continue   # cancelling would lose what the other systems are doing
         echo "$run $status $conclusion" >"$here/chosen"
         break
-    done < <(sort "$here/runs")
+    done < <(sort -r "$here/runs")   # the latest first: it is the one its author is working on
     return $waiting
 }
 
@@ -287,10 +287,12 @@ while true; do
     read -r run status conclusion <"$here/chosen" || run=""
     [ -n "$run" ] || on_mains || break   # on battery, waiting is left to the next start by launchd
     [ -n "$awake" ] || { caffeinate -is -w $$ & awake=$!; }   # until this script ends, whatever the way
+    served=""
     if [ -n "$run" ]; then
         serve "$run" "$status $conclusion"
         finish   # nothing to do when the job was served to its end
         [ -f "$state" ] && exit 1
+        [ -n "$served" ] && continue   # another may be ready; after a failure, the pause keeps from insisting
     fi
     sleep 60 &
     wait $!   # not in the foreground, where a signal would wait for its end
