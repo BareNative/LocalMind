@@ -95,6 +95,7 @@ target_sources(localmind_core
         src/core/Devices.cpp
         src/core/Links.cpp
         src/core/KernelsW4A8.cpp
+        src/core/KernelsAttention.cpp
         src/core/KernelsGguf.cpp
         src/core/HardwareBench.cpp
         src/core/Gpu.cpp

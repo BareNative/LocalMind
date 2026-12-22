@@ -89,3 +89,4 @@ qui suit les choix existants n'en demande pas.
 | [0068](0068-decoder-une-fois-les-lignes-du-tronc.md) | Décoder une fois les lignes du tronc pour plusieurs vecteurs, sans fusion hors d'AVX2 | proposée |
 | [0069](0069-poids-w4a8-non-signes-sur-x86.md) | Donner aux produits W4A8 de x86 des poids non signés | proposée |
 | [0070](0070-hip-reste-au-choix-de-l-utilisateur.md) | HIP reste au choix de l'utilisateur, et Vulkan le défaut sur les cartes AMD | proposée |
+| [0071](0071-attention-creuse-par-tuiles.md) | Calculer l'attention creuse du processeur par tuiles du cache, toutes les têtes ensemble | proposée |

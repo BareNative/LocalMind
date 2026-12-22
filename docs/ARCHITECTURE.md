@@ -51,6 +51,7 @@ src/core/            le cœur, en modules C++23 (aucun en-tête propre ; les en-
   Tokenizer.cppm       lm.tokenizer  Tekken et SentencePiece, formats de conversation v3 à v15
   Kernels.cppm         lm.kernels    formats BF16 / FP8 E4M3 / MXFP4 et produits associés (AVX2)
     KernelsGguf.cpp                    produits des poids GGUF Q8_0, Q6_K, Q4_K : blocs décodés en flottants, seize voies (ADR 0030)
+    KernelsAttention.cpp               attention creuse : scores et sélection de l'indexeur, têtes calculées ensemble par tuiles du cache (ADR 0071)
   OpenAi.cppm          lm.openai     protocole OpenAI : requête, réponse, flux de chunks, raisonnement séparé
   Trace.cppm           lm.trace      suivi d'une génération : phases, chiffres, appels d'outils, historique des requêtes (événements pour l'interface)
   Tools.cppm           lm.tools      outils intégrés (date, lecture d'un dossier) et appels en attente d'approbation (ADR 0012)

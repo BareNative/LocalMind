@@ -383,6 +383,34 @@ const Scenario tinySpeculationOnGpu{"A device that holds only some experts judge
     });
 }};
 
+// Times the sparse attention of the engine, on the CPU, where #311 asks for it: the sizes of its attention are those of Mistral 5 Nano,
+// everything else is tiny. It takes minutes: only run when asked.
+const Scenario longAttention{"Time of the sparse attention of the engine as the context grows", [] {
+    const bool asked = std::getenv("LOCALMIND_TEST_TIMING") != nullptr;
+    given("a synthetic checkpoint with the attention sizes of Mistral 5 Nano", [&] {
+        then("the time per token and layer is printed at 2 048, 8 192 and 32 768 positions", [&] {
+            if (!asked) skip("LOCALMIND_TEST_TIMING is not set");
+            tiny::Shape shape;
+            shape.queryHeads = 16, shape.headDim = 256, shape.topK = 2048, shape.indexHeads = 4, shape.indexDim = 128;
+            shape.pattern = "*E", shape.maxPositions = 40000;
+            const tiny::Checkpoint checkpoint(shape);
+            const auto             engine = loadAsAsked(checkpoint.info(), {});
+            std::mt19937           random(47);
+            const auto             token = [&] { return static_cast<std::int32_t>(16 + random() % 256); };
+            for (const std::size_t positions : {std::size_t{2048}, std::size_t{8192}, std::size_t{32768}}) {
+                while (engine->position() < positions) (void)engine->forward(token(), false);
+                constexpr int tokens = 64;
+                const auto    before = engine->stats();
+                for (int i = 0; i < tokens; ++i) (void)engine->forward(token(), false);
+                const auto after = engine->stats();
+                std::printf("sparse attention of the engine after %zu positions: %.0f us per token and layer\n", positions, (after.sparseAttentionSeconds - before.sparseAttentionSeconds) / tokens * 1e6);
+                std::fflush(stdout);
+                expect(after.indexerRuns - before.indexerRuns == tokens && after.selectionFaults == 0, "every token selected topK distinct cached positions");
+            }
+        });
+    });
+}};
+
 const Scenario tinyRollBack{"Tokens read together can be taken back", [] {
     given("a synthetic checkpoint and a sequence longer than the positions the indexer keeps", [&] {
         then("the logits and the state after a partly taken back pass are, bit for bit, those of the token-by-token path", [&] {
