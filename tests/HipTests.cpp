@@ -162,6 +162,22 @@ const Scenario hipProducts{"HIP products against the CPU", [] {
     });
 }};
 
+const Scenario hipExperts{"HIP experts against the CPU", [] {
+    given("every HIP device of the machine", [&] {
+        then("experts on floats and on int8 activations give the results of the CPU, and a cancelled submission gives nothing", [&] {
+            const auto& runtime = lm::hip::runtime();
+            if (!runtime.unavailable.empty()) return skip(runtime.unavailable);
+            int tested = 0;
+            for (const auto& d : runtime.devices) {
+                if (!d.unsupported.empty()) continue;
+                routedExperts([&] { return lm::compute::openHip(d.index); });
+                ++tested;
+            }
+            if (tested == 0) skip("no HIP device of a family LocalMind has kernels for");
+        });
+    });
+}};
+
 const Scenario hipEncoder{"HIP products and attention of the vision encoder against the CPU", [] {
     given("every HIP device of the machine", [&] {
         then("matrices with many vectors and full attention give the results of the CPU", [&] { onEveryDevice(encoderOperations); });

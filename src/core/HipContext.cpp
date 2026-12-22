@@ -104,7 +104,9 @@ namespace {
             if (const auto result = rtc.hiprtcCreateProgram(&program, source, "localmind.hip", 0, nullptr, nullptr); result != HIPRTC_SUCCESS)
                 return std::unexpected(std::string("hiprtc: ") + rtc.hiprtcGetErrorString(result));
             const std::string options[] = {"--offload-arch=" + instructionSet, "-O3", "-std=c++17", "-ffp-contract=off", "-DWAVEFRONT=" + std::to_string(target->wavefront),
-                                           "-DROWS=" + std::to_string(target->rowsPerGroup) + "u"};
+                                           "-DROWS=" + std::to_string(target->rowsPerGroup) + "u",
+                                           // GFX11 and later take signed and unsigned bytes in one instruction; those before have the signed one.
+                                           std::string("-DMIXED_SIGN_DOT=") + (instructionSet.starts_with("gfx11") || instructionSet.starts_with("gfx12") ? "1" : "0")};
             std::vector<const char*> given;
             for (const auto& option : options) given.push_back(option.c_str());
             const auto  result = rtc.hiprtcCompileProgram(program, static_cast<int>(given.size()), given.data());
