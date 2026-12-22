@@ -89,6 +89,34 @@ const Scenario readRoutes{"Every read route gives the arena the bytes of the fil
     });
 }};
 
+const Scenario longQueues{"A route takes more experts at once than its queues hold", [] {
+    given("two thousand small experts asked in one request", [] {});
+    then("every route completes them all, none waiting for a place the arena keeps it from taking", [] {
+        constexpr std::size_t            count = 2000, bytes = 512;
+        const Weights                    file;
+        std::vector<lm::experts::Extent> extents;
+        std::vector<std::uint32_t>       all;
+        for (std::uint32_t e = 0; e < count; ++e) extents.push_back({0, Weights::head + e * bytes, bytes}), all.push_back(e);
+        for (const auto& route : lm::readbench::routes()) {
+            if (route.mapped) continue;
+            try {
+                lm::experts::Store store({file.path.string()}, extents, count * 8192, 8, 1, route.open);
+                const auto         batch = store.request(all, {});
+                bool               same  = true;
+                for (std::size_t e = 0; e < count; ++e) {
+                    const auto given = batch.wait(e);
+                    same             = same && given != nullptr && std::equal(given, given + bytes, file.content.begin() + static_cast<std::ptrdiff_t>(Weights::head + e * bytes));
+                }
+                expect(same, "the bytes of the file");
+            }
+            catch (const std::runtime_error& e) {
+                expect(route.name.starts_with("uring") || route.name == "ioring", "only io_uring and the I/O ring may be refused");
+                std::cout << route.name << " is not available here: " << e.what() << '\n';
+            }
+        }
+    });
+}};
+
 const Scenario brokenRing{"A ring that stops answering still completes every read it took", [] {
     given("an io_uring route whose system call fails at once, or after a few reads", [] {});
     then("every expert still arrives, further requests fail, and the arena closes", [] {

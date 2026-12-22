@@ -8,9 +8,9 @@
 // LLM: A destructor returns only once the system writes no destination any more. None of these routes carries a measurement on real hardware: nothing but the benchmark uses them
 
 module;
-#include <condition_variable>
 #include <cstddef>
 #include <cstdint>
+#include <deque>
 #include <filesystem>
 #include <memory>
 #include <mutex>
@@ -221,23 +221,29 @@ namespace {
         Ring(const Ring&)            = delete;
         Ring& operator=(const Ring&) = delete;
 
+        /// Never waits: the arena calls it under its lock, which the callback of a completion takes too. What the queues do
+        /// not hold yet waits its turn here, and the thread of the ring queues it.
         void submit(const Request& request) override {
-            auto             operation = std::make_unique<Request>(request);
-            std::unique_lock lock(mutex);
-            // No more reads in flight than the queues hold, so that no completion is dropped.
-            room.wait(lock, [&] { return pending.size() < entries; });
-            Request* asked = operation.get();
-            pending.insert(asked);
-            operation.release();
-            const HRESULT built = calls.read(ring, IoRingHandleRefFromHandle(files[request.shard]), IoRingBufferRefFromPointer(request.destination),
-                                                      static_cast<UINT32>(request.length), request.offset, reinterpret_cast<UINT_PTR>(asked), IOSQE_FLAGS_NONE);
-            if (FAILED(built)) refused.push_back(asked);
-            else unsubmitted = FAILED(calls.submit(ring, 0, 0, nullptr));   // the thread of the ring asks again
-            if (FAILED(built) || unsubmitted) SetEvent(event);
+            auto                   operation = std::make_unique<Request>(request);
+            const std::scoped_lock lock(mutex);
+            if (pending.size() < entries && waiting.empty()) queue(std::move(operation));
+            else waiting.push_back(std::move(operation));
         }
 
     private:
         static constexpr UINT32 entries = 1024;
+
+        /// Puts one read in the submission queue. `mutex` held.
+        void queue(std::unique_ptr<Request> operation) {
+            Request* asked = operation.get();
+            pending.insert(asked);
+            operation.release();
+            const HRESULT built = calls.read(ring, IoRingHandleRefFromHandle(files[asked->shard]), IoRingBufferRefFromPointer(asked->destination),
+                                             static_cast<UINT32>(asked->length), asked->offset, reinterpret_cast<UINT_PTR>(asked), IOSQE_FLAGS_NONE);
+            if (FAILED(built)) refused.push_back(asked);
+            else unsubmitted = FAILED(calls.submit(ring, 0, 0, nullptr));   // the thread of the ring asks again
+            if (FAILED(built) || unsubmitted) SetEvent(event);
+        }
 
         void run() {
             while (true) {
@@ -269,6 +275,11 @@ namespace {
             {
                 const std::scoped_lock lock(mutex);
                 closing = stopping;
+                pending.erase(asked);
+                while (!closing && !waiting.empty() && pending.size() < entries) {
+                    queue(std::move(waiting.front()));
+                    waiting.pop_front();
+                }
             }
             if (!closing) {   // otherwise nobody waits any more
                 if (ok && bytes >= request->needed) done({request->ticket, static_cast<std::int64_t>(bytes), false});
@@ -277,11 +288,6 @@ namespace {
                     done({request->ticket, file.valid() ? file.read(request->destination, request->length, request->offset) : -1, true});
                 }
             }
-            {
-                const std::scoped_lock lock(mutex);
-                pending.erase(asked);
-            }
-            room.notify_one();
         }
 
         void close() {
@@ -300,8 +306,8 @@ namespace {
         HANDLE                   event = nullptr;
         std::vector<HANDLE>      files;
         std::mutex               mutex;   // guards the submission queue and what follows
-        std::condition_variable  room;
-        std::set<Request*>       pending;
+        std::set<Request*>       pending;   // in the ring
+        std::deque<std::unique_ptr<Request>> waiting;   // not queued yet
         std::vector<Request*>    refused;
         bool                     unsubmitted = false, stopping = false;
         std::thread              thread;
