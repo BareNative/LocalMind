@@ -3,7 +3,7 @@
 // Created: 2026-12-19
 //
 // LocalMind — core
-// Role: Reads that bypass the page cache (O_DIRECT, F_NOCACHE, FILE_FLAG_NO_BUFFERING), the aligned memory they need, and mapped files.
+// Role: Reads that bypass the page cache (O_DIRECT, F_NOCACHE, FILE_FLAG_NO_BUFFERING), the aligned memory they need, keeping memory out of the swap, and mapped files.
 // Thread: one DirectFile per reading thread (a synchronous Windows handle serialises its reads) | Alloc: heap
 // LLM: Offset, length and destination of a read are multiples of directAlignment; past an unaligned end nothing more is asked (readAll)
 
@@ -55,6 +55,24 @@ inline AlignedBuffer allocateAligned(std::size_t bytes, std::size_t alignment = 
     return AlignedBuffer(static_cast<std::uint8_t*>(p));
 }
 
+/// Asks the system to keep these bytes in physical memory (mlock, VirtualLock): the pages they touch, until
+/// unlockMemory. False when it refuses, as past the lockable limit of the process.
+bool lockMemory(const void* bytes, std::size_t size) {
+#if defined(_WIN32)
+    return VirtualLock(const_cast<void*>(bytes), size) != 0;
+#else
+    return mlock(bytes, size) == 0;
+#endif
+}
+
+void unlockMemory(const void* bytes, std::size_t size) {
+#if defined(_WIN32)
+    VirtualUnlock(const_cast<void*>(bytes), size);
+#else
+    munlock(bytes, size);
+#endif
+}
+
 /// Gathers `size` bytes with as many reads as it takes, for a system read may give only a part of them. `some(done, left)`
 /// makes one read `done` bytes further and gives what it got, 0 at the end of the file, -1 on failure. A direct read goes on
 /// from aligned counts only: an unaligned one is the end of the file.
@@ -69,6 +87,36 @@ std::int64_t readAll(std::size_t size, bool direct, Some some) {
     }
     return static_cast<std::int64_t>(total);
 }
+
+/// Room for this process to lock `bytes` more than it may by default, given back when the object goes. Windows bounds
+/// VirtualLock by the minimum working set of the process, which the process may raise itself. Not granted when the system
+/// refuses, or has no such bound to raise (Linux and macOS, where the limit is the administrator's).
+class LockRoom {
+public:
+    explicit LockRoom(std::size_t bytes) {
+#if defined(_WIN32)
+        DWORD flags = 0;
+        if (!GetProcessWorkingSetSizeEx(GetCurrentProcess(), &minimum, &maximum, &flags)) return;
+        held = SetProcessWorkingSetSize(GetCurrentProcess(), minimum + bytes, maximum + bytes) != 0;
+#else
+        (void)bytes;
+#endif
+    }
+    ~LockRoom() {
+#if defined(_WIN32)
+        if (held) SetProcessWorkingSetSize(GetCurrentProcess(), minimum, maximum);
+#endif
+    }
+    LockRoom(const LockRoom&)            = delete;
+    LockRoom& operator=(const LockRoom&) = delete;
+    bool granted() const { return held; }
+
+private:
+    bool held = false;
+#if defined(_WIN32)
+    SIZE_T minimum = 0, maximum = 0;
+#endif
+};
 
 /// File opened for reads that bypass the page cache when the platform and the file system allow it; `direct` says whether
 /// they do.
@@ -140,18 +188,35 @@ private:
 #endif
 };
 
-/// Asks the system to drop the pages of a file from its cache, so that a next load reads the storage again. False where
-/// there is no such request (Windows, macOS) or it fails; pages a process still maps stay.
+/// Asks the system to drop the pages of a file from its cache, so that a next load reads the storage again: posix_fadvise
+/// on Linux, msync(MS_INVALIDATE) over a mapping of the file on macOS, and an unbuffered open of the file on Windows, which
+/// the cache manager answers by giving up what it cached of it (observed, not documented: docs/inference/lectures-bilan.md).
+/// False when it fails; pages a process still maps may stay.
 bool dropCached(const std::string& path) {
-#if defined(__linux__)
+#if defined(_WIN32)
+    const HANDLE file = CreateFileA(path.c_str(), GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, nullptr, OPEN_EXISTING, FILE_FLAG_NO_BUFFERING, nullptr);
+    if (file == INVALID_HANDLE_VALUE) return false;
+    CloseHandle(file);
+    return true;
+#elif defined(__linux__)
     const int fd = ::open(path.c_str(), O_RDONLY);
     if (fd < 0) return false;
     const bool dropped = posix_fadvise(fd, 0, 0, POSIX_FADV_DONTNEED) == 0;
     ::close(fd);
     return dropped;
-#else
-    (void)path;
-    return false;
+#elif defined(__APPLE__)
+    const int fd = ::open(path.c_str(), O_RDONLY);
+    if (fd < 0) return false;
+    struct stat st {};
+    bool        dropped = fstat(fd, &st) == 0;
+    if (dropped && st.st_size > 0) {
+        const auto size = static_cast<std::size_t>(st.st_size);
+        void*      base = mmap(nullptr, size, PROT_READ, MAP_SHARED, fd, 0);
+        dropped         = base != MAP_FAILED && msync(base, size, MS_INVALIDATE) == 0;
+        if (base != MAP_FAILED) munmap(base, size);
+    }
+    ::close(fd);
+    return dropped;
 #endif
 }
 

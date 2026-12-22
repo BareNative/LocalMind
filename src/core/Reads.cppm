@@ -1,0 +1,142 @@
+// SPDX-License-Identifier: EUPL-1.2
+// Author: Ambroise Leclerc
+// Created: 2026-12-21
+//
+// LocalMind — core
+// Role: The reader of the expert arena, apart from the arena: the contract of a read route (submit, complete) and the portable one, a pool of threads doing direct reads.
+// Thread: submit() from the owner of the arena, under its lock; completions on the threads of the route, never from inside submit() | Alloc: heap
+// LLM: A route never writes a destination after its completion, and none at all once it is destroyed; the bytes of every route are those of the file (ADR 0048)
+
+module;
+#include <condition_variable>
+#include <cstddef>
+#include <cstdint>
+#include <deque>
+#include <functional>
+#include <memory>
+#include <mutex>
+#include <span>
+#include <string>
+#include <thread>
+#include <utility>
+#include <vector>
+export module lm.reads;
+import lm.io;
+
+export namespace lm::reads {
+
+/// One read of an aligned range of a weight file into aligned memory.
+struct Request {
+    std::uint64_t ticket      = 0;         // given back by the completion
+    std::uint32_t shard       = 0;         // rank of the file among those the route was opened on
+    std::uint64_t offset      = 0;         // multiple of io::directAlignment
+    std::size_t   length      = 0;         // multiple of io::directAlignment
+    std::size_t   needed      = 0;         // bytes that must arrive; a read may stop short at the end of the file
+    std::uint8_t* destination = nullptr;   // `length` bytes, aligned
+};
+
+/// The end of a read: the destination is visible to the thread that receives it and is not written any more.
+struct Completion {
+    std::uint64_t ticket = 0;
+    std::int64_t  bytes  = -1;      // read, -1 when the read failed
+    bool          cached = false;   // the bytes went through the page cache
+};
+
+using Done = std::function<void(const Completion&)>;
+
+/// A read route. Every request submitted gets exactly one completion, unless the route is destroyed first: it then returns
+/// only when no destination is being written any more, and may drop what it had not started.
+class Backend {
+public:
+    virtual ~Backend() = default;
+    /// Told once, before the first request, the buffers of `bytes` each that the requests will read into: a route may
+    /// register them with the system. It may throw: the route cannot be used.
+    virtual void reserve(std::span<std::uint8_t* const> /*destinations*/, std::size_t /*bytes*/) {}
+    /// Takes a request; the completion comes later, from another thread. It may throw: the request is then not taken.
+    virtual void submit(const Request& request) = 0;
+};
+
+/// Opens a route on the weight files of a model.
+using Factory = std::function<std::unique_ptr<Backend>(const std::vector<std::string>& paths, Done done)>;
+
+/// The reference route (ADR 0013): threads that read one request at a time, directly unless `bypass` is false, and through
+/// the page cache where the file system refuses a direct read.
+class Pool final : public Backend {
+public:
+    Pool(std::vector<std::string> shardPaths, Done told, unsigned readers, bool bypass = true) : paths(std::move(shardPaths)), done(std::move(told)), direct(bypass) {
+        try {
+            for (unsigned r = 0; r < (readers > 0 ? readers : 1U); ++r) threads.emplace_back([this] { readLoop(); });
+        }
+        catch (...) {
+            stop();
+            throw;
+        }
+    }
+    ~Pool() override { stop(); }
+    Pool(const Pool&)            = delete;
+    Pool& operator=(const Pool&) = delete;
+
+    void submit(const Request& request) override {
+        {
+            const std::scoped_lock lock(mutex);
+            queue.push_back(request);
+        }
+        work.notify_one();
+    }
+
+private:
+    void stop() {
+        {
+            const std::scoped_lock lock(mutex);
+            stopping = true;
+        }
+        work.notify_all();
+        for (auto& t : threads) t.join();
+        threads.clear();
+    }
+
+    /// One reader, with its own handles of the weight files.
+    void readLoop() {
+        std::vector<std::unique_ptr<io::DirectFile>> files(paths.size()), cached(paths.size());
+        while (true) {
+            Request request;
+            {
+                std::unique_lock lock(mutex);
+                work.wait(lock, [&] { return stopping || !queue.empty(); });
+                if (stopping) return;
+                request = queue.front();
+                queue.pop_front();
+            }
+            const auto needed = static_cast<std::int64_t>(request.needed);
+            auto&      file   = files[request.shard];
+            if (!file) file = std::make_unique<io::DirectFile>(paths[request.shard], direct);
+            std::int64_t n            = file->valid() ? file->read(request.destination, request.length, request.offset) : -1;
+            bool         throughCache = !file->direct;
+            if (n < needed) {   // some file systems accept the flag and refuse the read
+                auto& fallback = cached[request.shard];
+                if (!fallback) fallback = std::make_unique<io::DirectFile>(paths[request.shard], false);
+                n            = fallback->valid() ? fallback->read(request.destination, request.length, request.offset) : -1;
+                throughCache = true;
+            }
+            done({request.ticket, n, throughCache});
+        }
+    }
+
+    std::vector<std::string> paths;
+    Done                     done;
+    bool                     direct;
+    std::mutex               mutex;   // guards the queue and stopping
+    std::condition_variable  work;
+    std::deque<Request>      queue;
+    bool                     stopping = false;
+    std::vector<std::thread> threads;
+};
+
+/// The reference route with `readers` threads.
+Factory pool(unsigned readers, bool bypass = true) {
+    return [readers, bypass](const std::vector<std::string>& paths, Done done) -> std::unique_ptr<Backend> {
+        return std::make_unique<Pool>(paths, std::move(done), readers, bypass);
+    };
+}
+
+}   // namespace lm::reads
