@@ -459,6 +459,7 @@ namespace {
         std::vector<std::uint32_t> allowance;   // replacements each token of the chunk may still make in the expert cache
 
         Geometry                                          g;
+        kernels::ActivationTable                          activation;   // of g.clampScale
         bool                                              quantize = true;
         bool                                              integerExperts = false;
         std::vector<std::unique_ptr<MappedFile>>          files;
@@ -968,6 +969,7 @@ namespace {
         g.routedScale        = static_cast<float>(p["moe"]["routed_scale"].asNumber(1.0));
         g.biasOnScores       = p["moe"]["router_bias_space"].asString("score") == "score";
         g.clampScale         = static_cast<float>(p["squared_relu_tanh_clamp_scale"].asNumber(16.0));
+        activation           = kernels::ActivationTable(g.clampScale);
         g.maxForget          = static_cast<float>(p["residual"]["wide_residual"]["retention"]["max_forget"].asNumber(0.1));
         if (static_cast<std::size_t>(p["residual"]["wide_residual"]["num_residuals"].asInt()) != streams) throw std::runtime_error("this engine expects three residual streams");
         if (g.convWidth != 4 || p["n_kv_heads"].asInt() != 1) throw std::runtime_error("unsupported attention geometry");
@@ -1356,7 +1358,7 @@ namespace {
         scratch::Arena::Frame frame(temporaries);
         const auto            hidden = frame.floats(count * w1.rows);
         linearChunk(w1, count, in, hidden.data());
-        for (std::size_t t = 0; t < count; ++t) kernels::clampedRelu2(hidden.data() + t * w1.rows, w1.rows, g.clampScale);
+        activation.apply(hidden.data(), count * w1.rows);
         linearChunk(w2, count, hidden.data(), out);
     }
 
@@ -1372,7 +1374,7 @@ namespace {
         scratch::Arena::Frame frame(temporaries);
         const auto            hidden = frame.floats(w1.rows);
         linear(w1, in, hidden.data());
-        kernels::clampedRelu2(hidden.data(), hidden.size(), g.clampScale);
+        activation.apply(hidden.data(), hidden.size());
         linear(w2, hidden.data(), out);
     }
 
@@ -1983,8 +1985,7 @@ namespace {
         }
         else
             kernels::matvecMxfp4(expert.w1, expert.s1, g.expertHidden, g.latent, latent, hidden);
-        for (std::size_t i = 0; i < g.expertHidden; ++i) hidden[i] = roundBf16(hidden[i]);
-        kernels::clampedRelu2(hidden, g.expertHidden, g.clampScale);
+        activation.apply(hidden, g.expertHidden);
         if (integerExperts) {
             quantizeFor(hidden, g.expertHidden);
             kernels::matvecW4A8(expert.w2, expert.s2, g.latent, g.expertHidden, values.data(), scales.data(), out);
@@ -2358,8 +2359,7 @@ namespace {
                         kernels::matmulMxfp4(expert.w1, expert.s1, g.expertHidden, g.latent, latents.data(), n, hidden.data());
                     for (std::size_t i = 0; i < n; ++i) {
                         float* h = hidden.data() + i * g.expertHidden;
-                        for (std::size_t e = 0; e < g.expertHidden; ++e) h[e] = roundBf16(h[e]);
-                        kernels::clampedRelu2(h, g.expertHidden, g.clampScale);
+                        activation.apply(h, g.expertHidden);
                         if (quantize && !integerExperts) kernels::fakeQuantFp8(h, g.expertHidden, 32);
                     }
                     if (integerExperts) {
