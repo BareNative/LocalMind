@@ -282,6 +282,37 @@ demande », comme sous Linux et macOS.
 maximum ; le minimum est aussi le plafond annoncé de ce que `VirtualLock` accepte (`lockedMemoryLimit`), loin d'une arène de
 1 Gio : la verrouiller demande de le relever.
 
+### Pauses
+
+Voie `direct`, motif synthétique (256 demandes de deux ou trois experts), sur les fichiers du modèle, médiane de trois
+répétitions entremêlées, première passe. Temps de service d'une lecture, sans lectures d'entretien : le moteur n'en fait pas
+sous Windows.
+
+| Pause, ms | 0 | 5 | 10 | 20 | 30 | 50 | 100 | 1000 |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|
+| p50, ms | 6,3 | 7,8 | 7,1 | 7,0 | 7,4 | 7,3 | 7,8 | 7,7 |
+| p99, ms | 10,6 | 12,2 | 11,6 | 11,6 | 11,6 | 12,0 | 12,1 | 12,3 |
+
+Après une pause, la médiane monte de 0,7 à 1,5 ms par rapport à des rafales collées, sans croître avec la durée de la pause.
+
+Le banc ne prenait pas les pauses demandées sous ce système : une attente de 1 ms en durait environ 8, au rythme de
+l'horloge de Windows. Il dort désormais sur un minuteur de haute résolution et rapporte `restMs`, la pause réellement prise
+(5,3 ms pour 5 demandées, 10,3 pour 10).
+
+Les lectures d'entretien de l'[ADR 0027](../adr/0027-garder-le-ssd-eveille.md) ont été essayées sous Windows, par une
+modification non conservée qui les active avec le même minuteur (une variable de condition n'y tient pas une période de
+2 ms). Attente médiane d'une demande, en ms, trois répétitions alternées :
+
+| Pause | 5 ms | 10 ms | 30 ms | 100 ms |
+|---|---:|---:|---:|---:|
+| Avec lectures d'entretien | 7,9 | 8,2 | 8,4 | 8,5 |
+| Sans | 8,1 | 7,8 | 8,2 | 8,3 |
+
+Elles ne reprennent rien et ne sont pas adoptées. La cause du surcoût après une pause n'a pas été cherchée.
+
+Dans une course enregistrée de 200 tokens, 67 des 5 400 intervalles entre deux demandes à l'arène (1,2 %) atteignent 50 ms
+(médiane : 9 ms). Ces intervalles comprennent la lecture précédente.
+
 ## Statut de chaque piste
 
 *Adoptée* : dans le moteur ou le banc. *Écartée* : mesurée ici, sans gain. *Différée* : non mesurée, avec ce qui manque.
@@ -316,7 +347,7 @@ Une voie non adoptée n'est pas activée dans le moteur.
 | `dispatch_io`, `F_RDADVISE` (macOS) | écartée | [ADR 0052](../adr/0052-garder-les-lectures-directes-sous-macos.md) ; les voies restent dans le banc |
 | DirectStorage, Metal IO, MLX | différée | un moteur D3D12 ou Metal qui consomme le résultat ; la dépendance se discute d'abord |
 | Coût des pauses sous macOS | mesuré ; entretien écarté | [ADR 0052](../adr/0052-garder-les-lectures-directes-sous-macos.md) |
-| Coût des pauses sous Windows | différée | une machine Windows ; `--gap-ms` le mesure |
+| Coût des pauses sous Windows | mesuré ; entretien écarté | [pauses](#pauses-1) |
 
 ### Chemins vers la carte et plusieurs cartes
 
