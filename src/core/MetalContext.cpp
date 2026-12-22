@@ -387,6 +387,7 @@ namespace {
             Object        queue, signal, buffer, encoder;
             bool          blitting = false;
             std::uint64_t sent     = 0;
+            std::uint64_t known    = 0;             // allocations there were when the pass started
             unsigned long stamped  = doNotSample;   // the time the next pass takes when it starts
         };
         struct Moment {
@@ -415,6 +416,7 @@ namespace {
             Buffer out{Object(send(device.get(), "newBufferWithLength:options:", static_cast<unsigned long>(bytes), options)), bytes};
             if (out.object) {
                 send<void>(resident.get(), "addAllocation:", out.object.get());
+                ++allocations;
                 residencyChanged = true;
             }
             return out;
@@ -458,7 +460,7 @@ namespace {
         }
         /// The pass of the dispatches: each starts once the one before is over and sees what it wrote.
         id dispatches(Lane& on) {
-            if (on.encoder && !on.blitting) return on.encoder.get();
+            if (on.encoder && !on.blitting && on.known == allocations) return on.encoder.get();   // a pass is told its buffers when it starts
             endEncoder(on);
             const id pass = send(classOf("MTLComputePassDescriptor"), "computePassDescriptor");
             sample(on, pass, "setStartOfEncoderSampleIndex:", "setEndOfEncoderSampleIndex:");
@@ -475,6 +477,7 @@ namespace {
             if (encoder == nullptr) throw streams::Failure("Metal: no pass", false);
             on.encoder  = Object::kept(encoder);
             on.blitting = blitting;
+            on.known    = allocations;
             // The kernels reach memory by addresses Metal does not see: this is what orders the pass after those that wrote it.
             allBuffers.clear();
             for (const Buffers* among : {&onDevice, &onHost})
@@ -518,6 +521,7 @@ namespace {
 
         DeviceInfo                         about;
         Object                             device, library, resident, clock;
+        std::uint64_t                      allocations = 0;
         bool                               residencyChanged = false, timesRead = false;
         unsigned long                      samples = 0;
         std::vector<std::uint64_t>         times;

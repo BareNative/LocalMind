@@ -134,6 +134,15 @@ const Scenario metalStreams{"Metal streams run in order, wait for one another an
                 context->record(first, events[1]);
                 context->wait(events[1]);
                 expect(std::equal(from, from + words, back), "what a closed stream had been given is done, and followed");
+                launch(*context, first, copy, words / 64, static_cast<const void*>(from), static_cast<void*>(two), words);
+                auto* const late = static_cast<std::uint32_t*>(context->allocate(bytes));   // while the stream holds a pass
+                launch(*context, first, copy, words / 64, static_cast<const void*>(two), static_cast<void*>(late), words);
+                context->zero(first, two, bytes);
+                launch(*context, first, copy, words / 64, static_cast<const void*>(late), static_cast<void*>(back), words);
+                context->record(first, events[2]);
+                context->wait(events[2]);
+                expect(std::equal(from, from + words, back), "memory allocated between two launches is used by the second");
+                context->release(late);
                 for (const auto event : events) context->dropEvent(event);
                 context->closeStream(nullptr);   // of a device that never opened it
                 context->closeStream(second);
