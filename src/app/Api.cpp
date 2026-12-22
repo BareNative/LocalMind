@@ -42,6 +42,7 @@ import lm.optimise;
 import lm.plan;
 import lm.profile;
 import lm.routes;
+import lm.readbench;
 import lm.io;
 import lm.records;
 import lm.settings;
@@ -1253,6 +1254,42 @@ namespace {
 std::string replayRoutes(const std::string& file) {
     try {
         return routes::replay(recordingText(file)).toJson().dump();
+    }
+    catch (const std::exception& e) {
+        return Json::object().set("error", e.what()).dump();
+    }
+}
+
+std::string readBenchmark(const ReadBenchmarkOptions& options) {
+    try {
+        namespace fs = std::filesystem;
+        const fs::path target(std::u8string(options.target.begin(), options.target.end()));
+        std::vector<std::string> shards;
+        std::error_code          ignored;
+        if (fs::is_regular_file(target, ignored)) shards.push_back(options.target);
+        else {
+            model::ModelInfo info;
+            if (fs::is_directory(target, ignored)) info = model::inspectDirectory(options.target);
+            else if (!services || !services->hub->findLocal(options.target, info)) throw std::runtime_error(options.target + " is no file, no directory and no model of this machine");
+            shards = info.shards;
+        }
+        if (shards.empty()) throw std::runtime_error("no weight file in " + options.target);
+        readbench::Workload workload;
+        if (options.recording.empty()) {
+            readbench::Synthetic shape;
+            shape.bursts = options.bursts;
+            if (options.gapSeconds >= 0) shape.gapSeconds = options.gapSeconds;
+            workload = readbench::synthetic(shards, shape);
+        }
+        else
+            workload = readbench::recorded(recordingText(options.recording), shards, options.gapSeconds);
+        readbench::Options how;
+        how.only        = options.routes;
+        how.passes      = options.passes;
+        how.loadThreads = options.loadThreads;
+        how.keepAwake   = options.keepAwake;
+        how.verify      = options.verify;
+        return readbench::run(workload, how).dump();
     }
     catch (const std::exception& e) {
         return Json::object().set("error", e.what()).dump();

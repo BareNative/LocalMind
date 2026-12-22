@@ -13,6 +13,7 @@
 | Dans quel ordre investir et quand renoncer ? | [Expériences, tests et déploiement](evolution.md) |
 | Que rejouer pour comparer des caches ? | [Enregistrement des routes](routes.md) |
 | Comment comparer deux configurations, et qu'a-t-on mesuré ? | [Protocole apparié](mesures.md), [rapports](rapports.md) |
+| Comment lire les experts plus vite, et comment le mesurer ? | [Lectures des experts](lectures.md) |
 
 ## Où le temps peut partir aujourd’hui
 

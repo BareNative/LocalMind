@@ -92,6 +92,11 @@ void usage() {
               "\n"
               "  --replay-routes <file>         play a recording of routes against the cache policy (no model needed)\n"
               "\n"
+              "  --read-benchmark <file|directory|owner/name>   replay expert reads through each read route and print the figures\n"
+              "      [--from-routes <file>]     the requests of a recording of routes (default: a synthetic pattern)\n"
+              "      [--route <name>]           direct, buffered or mapped (repeatable; default: all)\n"
+              "      [--bursts n] [--gap-ms n] [--passes n] [--load threads] [--no-keep-awake] [--no-verify]\n"
+              "\n"
               "  --benchmark <owner/name>       measure a local model and print the figures as JSON (Ctrl+C: stop)\n"
               "      [--level quick|thorough] [the settings below]\n"
               "      [--no-reference]           do not measure the CPU reference the outputs are compared with\n"
@@ -127,6 +132,7 @@ int main(int argc, char** argv) {
     lm::api::Options                    options;
     lm::api::RunOptions                 run;
     lm::api::BenchmarkOptions           measuring;
+    lm::api::ReadBenchmarkOptions       reading;
     const auto                          flags = lm::api::settingFlags();
     for (std::size_t i = 0; i < arguments.size(); ++i) {
         const auto& a    = arguments[i];
@@ -160,6 +166,31 @@ int main(int argc, char** argv) {
             std::puts(result.c_str());
             return result.find("\"error\":") == std::string::npos && result.find("\"differences\":0,") != std::string::npos ? 0 : 1;
         }
+        else if (a == "--read-benchmark") reading.target = next();
+        else if (a == "--from-routes") reading.recording = next();
+        else if (a == "--route") reading.routes.push_back(next());
+        else if (a == "--bursts" || a == "--passes" || a == "--load") {
+            const auto text           = next();
+            unsigned   value          = 0;
+            const auto [end, problem] = std::from_chars(text.data(), text.data() + text.size(), value);
+            if (problem != std::errc{} || end != text.data() + text.size() || value > 1'000'000 || (value == 0 && a != "--load")) {
+                std::fprintf(stderr, "localmind: %.*s: a number\n", static_cast<int>(a.size()), a.data());
+                return 2;
+            }
+            (a == "--bursts" ? reading.bursts : a == "--passes" ? reading.passes : reading.loadThreads) = value;
+        }
+        else if (a == "--gap-ms") {
+            const auto text           = next();
+            unsigned   value          = 0;
+            const auto [end, problem] = std::from_chars(text.data(), text.data() + text.size(), value);
+            if (problem != std::errc{} || end != text.data() + text.size() || value > 60'000) {
+                std::fputs("localmind: --gap-ms: milliseconds, up to 60000\n", stderr);
+                return 2;
+            }
+            reading.gapSeconds = value / 1000.0;
+        }
+        else if (a == "--no-keep-awake") reading.keepAwake = false;
+        else if (a == "--no-verify") reading.verify = false;
         else if (a == "--effort") run.reasoningEffort = next();
         else if (a == "--max-tokens") run.maxTokens = static_cast<unsigned>(std::stoul(next()));
         else if (a == "--temperature") run.temperature = std::stof(next());
@@ -225,7 +256,7 @@ int main(int argc, char** argv) {
         }
     }
 
-    const bool serving = run.repository.empty() && oneShot.empty() && measuring.repository.empty();
+    const bool serving = run.repository.empty() && oneShot.empty() && measuring.repository.empty() && reading.target.empty();
 #if defined(__linux__)
     // No display server (SSH session, container): the window cannot exist, the browser interface can.
     if (serving && !headless && std::getenv("DISPLAY") == nullptr && std::getenv("WAYLAND_DISPLAY") == nullptr) {
@@ -271,6 +302,12 @@ int main(int argc, char** argv) {
         std::fprintf(stderr, "\n%s\n", stats.c_str());
         lm::api::stop();
         return stats.find("\"error\"") == std::string::npos ? 0 : 1;
+    }
+    if (!reading.target.empty()) {
+        const auto result = lm::api::readBenchmark(reading);
+        std::puts(result.c_str());
+        lm::api::stop();
+        return result.find("\"error\":") == std::string::npos && result.find("\"bytesEqual\":false") == std::string::npos ? 0 : 1;
     }
     if (!measuring.repository.empty()) {
         measuring.settings = run.settings;
