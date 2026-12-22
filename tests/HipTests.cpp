@@ -16,6 +16,7 @@
 #include <cstring>
 #include <memory>
 #include <random>
+#include <span>
 #include <stdexcept>
 #include <string>
 #include <utility>
@@ -75,6 +76,28 @@ const Scenario hipMissing{"Without a HIP runtime LocalMind says why and has no H
             expect(!lm::hip::built() || (missing.unavailable != other.unavailable && missing.unavailable.find("no-such-runtime") != std::string::npos), "each for its own reason");
             const auto told = lm::hip::report(missing, {});
             expect(told["unavailable"].str() == missing.unavailable && told["devices"].items().empty(), "the report tells it");
+        });
+    });
+}};
+
+const Scenario hipPeers{"Each direction between two HIP cards has its own answer", [] {
+    given("two cards of which only the first reaches the other, and one LocalMind has no kernels for", [&] {
+        then("each ordered pair of the two is asked once, and the report gives both answers", [&] {
+            lm::hip::Runtime runtime;
+            runtime.devices                = {device(0, "0000:65:00.0", 1), device(1, "0000:03:00.0", 1), device(2, "0000:83:00.0", 1)};
+            runtime.devices[2].unsupported = "no kernels";
+            runtime.peers                  = lm::hip::peersOf(runtime.devices, [](int from, int) {
+                lm::hip::Peer peer;
+                peer.direct = from == 0, peer.link = "PCIe", peer.hops = 2;
+                if (!peer.direct) peer.unavailable = "refused";
+                return peer;
+            });
+            expect(runtime.peers.size() == 2, "the third card is in no pair");
+            expect(runtime.peers[0].from == 0 && runtime.peers[0].to == 1 && runtime.peers[0].direct, "from the first to the second");
+            expect(runtime.peers[1].from == 1 && runtime.peers[1].to == 0 && !runtime.peers[1].direct, "and not back");
+            const auto told = lm::hip::report(runtime, {});
+            expect(told["peers"].items().size() == 2 && told["peers"].items()[1]["unavailable"].str() == "refused" && told["peers"].items()[0]["link"].str() == "PCIe", "the report tells both");
+            expect(lm::hip::peersOf(std::span(runtime.devices).first(1), [](int, int) { return lm::hip::Peer{}; }).empty(), "one card has no pair");
         });
     });
 }};

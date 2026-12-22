@@ -12,6 +12,7 @@
 | Que coûte une autre disposition que celle du checkpoint ? | [Surcoût mémoire et réutilisation nécessaire](dispositions.md) |
 | Dans quel ordre investir et quand renoncer ? | [Expériences, tests et déploiement](evolution.md) |
 | Que rejouer pour comparer des caches ? | [Enregistrement des routes](routes.md) |
+| Que fait le backend des cartes AMD ? | [HIP](hip.md) |
 | Comment comparer deux configurations, et qu'a-t-on mesuré ? | [Protocole apparié](mesures.md), [rapports](rapports.md) |
 
 ## Où le temps peut partir aujourd’hui
