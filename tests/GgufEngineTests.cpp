@@ -259,7 +259,8 @@ const Scenario ggufRepositories{"A repository of GGUF files is named with its qu
         std::filesystem::copy(checkpoint.directory / "gguf", target, std::filesystem::copy_options::recursive);
         std::filesystem::copy_file(checkpoint.directory / "bf16" / "params.json", target / "params.json");
         lm::hub::Hub hub(models.string());
-        const auto   local = hub.localModels();
+        auto         local = hub.localModels();
+        std::erase_if(local, [](const ModelInfo& m) { return !m.repository.starts_with("some-one/"); });   // the Hugging Face cache of the machine is listed too
         expect(local.size() == 1 && local.front().repository == "some-one/Mistral-Tiny-GGUF:Q4_K_M", "the directory is listed under the name that downloads it");
         expect(local.front().complete && local.front().architecture.engineSupported, "complete, and the engine runs it");
         lm::model::ModelInfo found;
