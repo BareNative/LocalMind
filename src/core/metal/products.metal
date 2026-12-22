@@ -8,7 +8,7 @@
 // LLM: matvecBf16 and matvecFp8 must give the same bits on the same weights: change the two together, with their order of sums (that of hip/products.hip)
 
 // A threadgroup computes ROWS rows one after the other; its invocations take the columns in turn, a pair each. The last step adds the
-// partial sums in the order of the invocations.
+// partial sums in the order of the invocations. ROWS is defined by MetalContext.cpp, before this text, from the traits it gives the device.
 
 struct Matvec {
     device const uint*  flag;
