@@ -49,9 +49,10 @@ offer() {   # offer <run> <label>
     [ "$stale" = true ] && gh api -X DELETE "$api/variables/$variable" >/dev/null 2>&1
     gh api -X POST "$api/variables" -f name="$variable" -f value="{\"$1\":\"$2\"}" >/dev/null 2>&1
 }
-withdraw() {   # withdraw <run>: only what was offered for it
-    [ "$(gh api "$api/variables/$variable" --jq ".value | fromjson | has(\"$1\")" 2>/dev/null)" = true ] || return 0
-    gh api -X DELETE "$api/variables/$variable" >/dev/null 2>&1
+withdraw() {   # withdraw <run>: only what was offered for it; fails when it may still stand
+    local value
+    value="$(gh api "$api/variables?per_page=30" --jq "[.variables[] | select(.name == \"$variable\") | .value][0] // \"\"")" || return 1
+    case "$value" in *"\"$1\""*) gh api -X DELETE "$api/variables/$variable" >/dev/null || return 1 ;; esac
 }
 
 # Cancels a run and waits until it is over.
@@ -69,7 +70,7 @@ cancel() {
 # Gives back to the hosted runners a job that was not served to its end: it is started again without the variable.
 give_back() {
     local id status conclusion label runner age
-    withdraw "$1"
+    withdraw "$1" || return 1
     read -r id status conclusion label runner age <<<"$(macos_job "$1")"
     [ -n "${id:-}" ] || return 1
     if [ "$status" != completed ]; then
@@ -195,7 +196,7 @@ HOOK
     for i in 1 2 3 4 5 6; do
         read -r id status conclusion now_label taken age <<<"$(macos_job "$run")"
         # Served to its end, whatever the result: nothing is left for finish() to repair.
-        [ "$status" = completed ] && { log "run $run: $conclusion"; rm -f "$state"; return 0; }
+        [ "$status" = completed ] && { log "run $run: $conclusion"; withdraw "$run" && rm -f "$state"; return 0; }
         sleep 5
     done
     log "run $run: the runner stopped before the end of the job"
