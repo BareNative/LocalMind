@@ -11,11 +11,22 @@ target="$HOME/.localmind-runner"   # no space: the runner does not quote the pat
 plist="$HOME/Library/LaunchAgents/$label.plist"
 source="$(cd "$(dirname "$0")" && pwd)"
 
+# bootout returns before the watcher is gone: it may first give back the job it was serving.
+stop() {
+    launchctl bootout "gui/$(id -u)/$label" 2>/dev/null || true
+    for _ in $(seq 1 95); do
+        launchctl print "gui/$(id -u)/$label" >/dev/null 2>&1 || return 0
+        sleep 2
+    done
+    echo "the watcher does not stop"
+    exit 1
+}
+
 if [ "${1:-}" = --uninstall ] && [ -f "$plist" ]; then
     repo="$(plutil -extract EnvironmentVariables.LOCALMIND_RUNNER_REPO raw "$plist")"
     owner="$(plutil -extract EnvironmentVariables.LOCALMIND_RUNNER_OWNER raw "$plist")"
     # A job it was serving stops here, and one that had not started goes back to the hosted runners.
-    launchctl bootout "gui/$(id -u)/$label" 2>/dev/null || true
+    stop
     for _ in $(seq 1 60); do
         LOCALMIND_RUNNER_REPO="$repo" LOCALMIND_RUNNER_OWNER="$owner" "$target/serve.sh" --clean || true
         [ -f "$target/state" ] || [ -f "$target/lock" ] || break
@@ -30,7 +41,7 @@ elif [ "${1:-}" = --uninstall ]; then
     echo "not installed"
     exit 0
 fi
-launchctl bootout "gui/$(id -u)/$label" 2>/dev/null || true
+stop
 
 [ "$(uname -sm)" = "Darwin arm64" ] || { echo "the macOS job needs an Apple Silicon Mac"; exit 1; }
 gh="$(command -v gh)" || { echo "gh is needed: brew install gh"; exit 1; }
