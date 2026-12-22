@@ -133,6 +133,7 @@ namespace {
         }
         std::uint64_t position() const override { return fed.size(); }
         void          setTimeline(timeline::Timeline* to) override { probe.attach(to); }
+        timeline::DeviceActivity deviceActivity() override { return device ? device->activity() : timeline::DeviceActivity{}; }
         void          setPromptChunk(std::size_t tokens) override { promptChunk = tokens; }
         Stats         generate(const std::vector<ChatMessage>& messages, const SamplingOptions& options, const std::function<bool(const TokenEvent&)>& onToken) override;
         const Tokenizer& tokenizer() const override { return *tokens; }
