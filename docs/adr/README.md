@@ -76,12 +76,6 @@ qui suit les choix existants n'en demande pas.
 | [0055](0055-attendre-la-copie-des-experts-vers-le-cache.md) | Attendre la copie des experts vers le cache, faute de gain mesuré à la recouvrir | proposée |
 | [0056](0056-garder-les-allocations-et-le-niveau-c23-du-chemin-processeur.md) | Garder les allocations par lot d'experts et le niveau C++23 sur le chemin processeur | proposée |
 | [0061](0061-garder-les-lectures-directes-sous-macos.md) | Garder sous macOS les lectures directes, sans entretien du SSD | proposée |
-| [0061](0061-garder-les-lectures-directes-sous-macos.md) | Garder sous macOS les lectures directes, sans entretien du SSD | proposée |
-| [0061](0061-garder-les-lectures-directes-sous-macos.md) | Garder sous macOS les lectures directes, sans entretien du SSD | proposée |
-| [0061](0061-garder-les-lectures-directes-sous-macos.md) | Garder sous macOS les lectures directes, sans entretien du SSD | proposée |
 | [0062](0062-ne-pas-verrouiller-l-arene-des-experts.md) | Ne pas verrouiller l'arène des experts pour l'instant | proposée |
-| [0062](0062-ne-pas-verrouiller-l-arene-des-experts.md) | Ne pas verrouiller l'arène des experts pour l'instant | proposée |
-| [0062](0062-ne-pas-verrouiller-l-arene-des-experts.md) | Ne pas verrouiller l'arène des experts pour l'instant | proposée |
-| [0063](0063-garder-les-lectures-directes-sous-windows.md) | Garder sous Windows le pool de lectures directes, sans entretien du SSD | proposée |
 | [0063](0063-garder-les-lectures-directes-sous-windows.md) | Garder sous Windows le pool de lectures directes, sans entretien du SSD | proposée |
 | [0064](0064-garder-l-arene-paginable-sous-windows.md) | Garder l'arène paginable sous Windows, le refus de verrouiller étant sans coût | proposée |
