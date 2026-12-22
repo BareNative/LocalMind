@@ -13,6 +13,8 @@
 | Dans quel ordre investir et quand renoncer ? | [Expériences, tests et déploiement](evolution.md) |
 | Que rejouer pour comparer des caches ? | [Enregistrement des routes](routes.md) |
 | Comment comparer deux configurations, et qu'a-t-on mesuré ? | [Protocole apparié](mesures.md), [rapports](rapports.md) |
+| Comment lire les experts plus vite, et comment le mesurer ? | [Lectures des experts](lectures.md) |
+| Qu'a-t-on mesuré des lectures, et qu'a-t-on écarté ? | [Références et pistes](lectures-bilan.md) |
 | Que reprendre de l'implémentation de référence ? | [Ce que le fork vLLM de Mistral 5 apporte au moteur](fork-vllm.md) |
 
 ## Où le temps peut partir aujourd’hui

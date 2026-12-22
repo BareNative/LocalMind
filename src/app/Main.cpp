@@ -91,6 +91,16 @@ void usage() {
               "      [--cpu | --gpu <vulkan index>] [the settings below]\n"
               "\n"
               "  --replay-routes <file>         play a recording of routes against the cache policy (no model needed)\n"
+              "  --host-import [MiB]            what each GPU does of imported host memory, against the staged upload\n"
+              "  --schedule-routes <file>       what coalescing, ordering and prefetch would have done on a recording\n"
+              "\n"
+              "  --read-capability <file|directory|owner/name>  what the files and their volume offer to expert reads\n"
+              "  --arena-paging <file|directory|owner/name>     what an expert arena costs after memory pressure, pageable or locked\n"
+              "      [--arena-mib n] [--pressure-mib n]\n"
+              "  --read-benchmark <file|directory|owner/name>   replay expert reads through each read route and print the figures\n"
+              "      [--from-routes <file>]     the requests of a recording of routes (default: a synthetic pattern)\n"
+              "      [--route <name>]           direct, buffered, mapped; uring[-fixed|-sqpoll], iocp, ioring, dispatch, rdadvise by system\n"
+              "      [--bursts n] [--gap-ms n] [--passes n] [--load threads] [--by-position] [--no-keep-awake] [--no-verify]\n"
               "\n"
               "  --benchmark <owner/name>       measure a local model and print the figures as JSON (Ctrl+C: stop)\n"
               "      [--level quick|thorough] [the settings below]\n"
@@ -127,6 +137,9 @@ int main(int argc, char** argv) {
     lm::api::Options                    options;
     lm::api::RunOptions                 run;
     lm::api::BenchmarkOptions           measuring;
+    lm::api::ReadBenchmarkOptions       reading;
+    std::string                         capability, paging;
+    unsigned long long                  arenaMib = 1024, pressureMib = 1024;
     const auto                          flags = lm::api::settingFlags();
     for (std::size_t i = 0; i < arguments.size(); ++i) {
         const auto& a    = arguments[i];
@@ -160,6 +173,54 @@ int main(int argc, char** argv) {
             std::puts(result.c_str());
             return result.find("\"error\":") == std::string::npos && result.find("\"differences\":0,") != std::string::npos ? 0 : 1;
         }
+        else if (a == "--read-benchmark") reading.target = next();
+        else if (a == "--read-capability") capability = next();
+        else if (a == "--arena-paging") paging = next();
+        else if (a == "--arena-mib" || a == "--pressure-mib") {
+            const auto text           = next();
+            auto&      value          = a == "--arena-mib" ? arenaMib : pressureMib;
+            const auto [end, problem] = std::from_chars(text.data(), text.data() + text.size(), value);
+            if (problem != std::errc{} || end != text.data() + text.size() || value == 0 || value > 1'000'000) {
+                std::fprintf(stderr, "localmind: %.*s: MiB\n", static_cast<int>(a.size()), a.data());
+                return 2;
+            }
+        }
+        else if (a == "--from-routes") reading.recording = next();
+        else if (a == "--route") reading.routes.push_back(next());
+        else if (a == "--bursts" || a == "--passes" || a == "--load") {
+            const auto text           = next();
+            unsigned   value          = 0;
+            const auto [end, problem] = std::from_chars(text.data(), text.data() + text.size(), value);
+            if (problem != std::errc{} || end != text.data() + text.size() || value > 1'000'000 || (value == 0 && a != "--load")) {
+                std::fprintf(stderr, "localmind: %.*s: a number\n", static_cast<int>(a.size()), a.data());
+                return 2;
+            }
+            (a == "--bursts" ? reading.bursts : a == "--passes" ? reading.passes : reading.loadThreads) = value;
+        }
+        else if (a == "--gap-ms") {
+            const auto text           = next();
+            unsigned   value          = 0;
+            const auto [end, problem] = std::from_chars(text.data(), text.data() + text.size(), value);
+            if (problem != std::errc{} || end != text.data() + text.size() || value > 60'000) {
+                std::fputs("localmind: --gap-ms: milliseconds, up to 60000\n", stderr);
+                return 2;
+            }
+            reading.gapSeconds = value / 1000.0;
+        }
+        else if (a == "--no-keep-awake") reading.keepAwake = false;
+        else if (a == "--no-verify") reading.verify = false;
+        else if (a == "--host-import") {
+            const auto mib    = i + 1 < arguments.size() && !arguments[i + 1].starts_with('-') ? std::stoull(std::string{next()}) : 256ULL;
+            const auto result = lm::api::hostImport(mib);
+            std::puts(result.c_str());
+            return result.find("\"error\":") == std::string::npos ? 0 : 1;
+        }
+        else if (a == "--schedule-routes") {   // needs no model: nothing is started
+            const auto result = lm::api::scheduleRoutes(next());
+            std::puts(result.c_str());
+            return result.find("\"error\":") == std::string::npos ? 0 : 1;
+        }
+        else if (a == "--by-position") reading.byPosition = true;
         else if (a == "--effort") run.reasoningEffort = next();
         else if (a == "--max-tokens") run.maxTokens = static_cast<unsigned>(std::stoul(next()));
         else if (a == "--temperature") run.temperature = std::stof(next());
@@ -225,7 +286,7 @@ int main(int argc, char** argv) {
         }
     }
 
-    const bool serving = run.repository.empty() && oneShot.empty() && measuring.repository.empty();
+    const bool serving = run.repository.empty() && oneShot.empty() && measuring.repository.empty() && reading.target.empty() && capability.empty() && paging.empty();
 #if defined(__linux__)
     // No display server (SSH session, container): the window cannot exist, the browser interface can.
     if (serving && !headless && std::getenv("DISPLAY") == nullptr && std::getenv("WAYLAND_DISPLAY") == nullptr) {
@@ -271,6 +332,24 @@ int main(int argc, char** argv) {
         std::fprintf(stderr, "\n%s\n", stats.c_str());
         lm::api::stop();
         return stats.find("\"error\"") == std::string::npos ? 0 : 1;
+    }
+    if (!capability.empty()) {
+        const auto result = lm::api::readCapability(capability);
+        std::puts(result.c_str());
+        lm::api::stop();
+        return result.find("\"error\":") == std::string::npos ? 0 : 1;
+    }
+    if (!paging.empty()) {
+        const auto result = lm::api::arenaPaging(paging, arenaMib, pressureMib);
+        std::puts(result.c_str());
+        lm::api::stop();
+        return result.find("\"error\":") == std::string::npos && result.find("\"unchanged\":false") == std::string::npos ? 0 : 1;
+    }
+    if (!reading.target.empty()) {
+        const auto result = lm::api::readBenchmark(reading);
+        std::puts(result.c_str());
+        lm::api::stop();
+        return result.find("\"error\":") == std::string::npos && result.find("\"bytesEqual\":false") == std::string::npos ? 0 : 1;
     }
     if (!measuring.repository.empty()) {
         measuring.settings = run.settings;

@@ -42,6 +42,9 @@ import lm.optimise;
 import lm.plan;
 import lm.profile;
 import lm.routes;
+import lm.readbench;
+import lm.readcaps;
+import lm.readsched;
 import lm.io;
 import lm.records;
 import lm.settings;
@@ -1259,6 +1262,108 @@ std::string replayRoutes(const std::string& file) {
     }
 }
 
+namespace {
+    /// The weight files a command about reads is given: a file, a model directory, or a model of this machine.
+    std::vector<std::string> weightFiles(const std::string& name) {
+        namespace fs = std::filesystem;
+        const fs::path  target(std::u8string(name.begin(), name.end()));
+        std::error_code ignored;
+        if (fs::is_regular_file(target, ignored)) return {name};
+        model::ModelInfo info;
+        if (fs::is_directory(target, ignored)) info = model::inspectDirectory(name);
+        else if (!services || !services->hub->findLocal(name, info)) throw std::runtime_error(name + " is no file, no directory and no model of this machine");
+        if (info.shards.empty()) throw std::runtime_error("no weight file in " + name);
+        return info.shards;
+    }
+}   // namespace
+
+std::string readCapability(const std::string& target) {
+    try {
+        const auto shards = weightFiles(target);
+        Json       files  = Json::array();
+        std::string largest;
+        std::uint64_t most = 0;
+        for (const auto& path : shards) {
+            const auto file = readcaps::probe(path);
+            if (file.bytes >= most) most = file.bytes, largest = path;
+            files.push(readcaps::toJson(file));
+        }
+        Json times = Json::array();
+        for (const auto& l : readcaps::latencies(largest, {4096, 65536, 1 << 20, 3342336}, {1, 2, 4, 8}, 64)) times.push(readcaps::toJson(l));
+        // Where the bytes may go: the memories of this machine and the adapters that allocate from them, each listed once.
+        Json out = Json::object().set("files", std::move(files)).set("latencies", std::move(times)).set("hardware", hw::toJson(hw::catalogue(hw::probe())));
+        if (const auto limit = readcaps::lockLimit()) {
+            out.set("lockedMemoryLimit", limit->unlimited ? Json("unlimited") : Json(limit->bytes));
+            if (limit->upperBound) out.set("lockedMemoryLimitIsUpperBound", true);
+        }
+        if (const auto set = readcaps::workingSet()) out.set("workingSet", Json::object().set("minimumBytes", set->minimum).set("maximumBytes", set->maximum));
+        return out.dump();
+    }
+    catch (const std::exception& e) {
+        return Json::object().set("error", e.what()).dump();
+    }
+}
+
+std::string readBenchmark(const ReadBenchmarkOptions& options) {
+    try {
+        const auto shards = weightFiles(options.target);
+        readbench::Workload workload;
+        if (options.recording.empty()) {
+            readbench::Synthetic shape;
+            shape.bursts = options.bursts;
+            if (options.gapSeconds >= 0) shape.gapSeconds = options.gapSeconds;
+            workload = readbench::synthetic(shards, shape);
+        }
+        else
+            workload = readbench::recorded(recordingText(options.recording), shards, options.gapSeconds);
+        if (options.byPosition) readbench::byPosition(workload);
+        readbench::Options how;
+        how.only        = options.routes;
+        how.passes      = options.passes;
+        how.loadThreads = options.loadThreads;
+        how.keepAwake   = options.keepAwake;
+        how.verify      = options.verify;
+        return readbench::run(workload, how).dump();
+    }
+    catch (const std::exception& e) {
+        return Json::object().set("error", e.what()).dump();
+    }
+}
+
+std::string arenaPaging(const std::string& target, unsigned long long arenaMib, unsigned long long pressureMib) {
+    try {
+        readbench::Synthetic shape;
+        shape.bursts = 1;
+        readbench::Paging how;
+        how.arenaBytes    = arenaMib << 20;
+        how.pressureBytes = pressureMib << 20;
+        return readbench::arenaPaging(readbench::synthetic(weightFiles(target), shape), how).dump();
+    }
+    catch (const std::exception& e) {
+        return Json::object().set("error", e.what()).dump();
+    }
+}
+
+std::string scheduleRoutes(const std::string& file) {
+    try {
+        return readsched::analyse(recordingText(file)).dump();
+    }
+    catch (const std::exception& e) {
+        return Json::object().set("error", e.what()).dump();
+    }
+}
+
+std::string hostImport(unsigned long long arenaMib) {
+    Json adapters = Json::array();
+    for (const auto& gpu : hw::enumerateVulkan()) {
+        Json one = hw::toJson(hw::probeHostImport(gpu.vulkanIndex, arenaMib << 20));
+        one.set("name", gpu.name);
+        adapters.push(std::move(one));
+    }
+    if (adapters.size() == 0) return Json::object().set("error", hw::vulkanUnavailable()).dump();
+    return Json::object().set("adapters", std::move(adapters)).dump();
+}
+
 std::string run(const RunOptions& options, const std::function<void(const std::string&, bool)>& out, const std::function<void(double, const std::string&)>& progress) {
     if (!services) return R"({"error":"services not started"})";
     try {
@@ -1268,11 +1373,13 @@ std::string run(const RunOptions& options, const std::function<void(const std::s
         for (const auto& assignment : options.settings) values.parse(assignment);
         const auto effective = withMeasured(*services, info, askedOf(info.repository, values)).first;
         const auto load      = loadOptions(*services, info, effective, {});
-        const auto model = engine::load(info, load, progress);
+        const auto loading   = util::seconds();
+        const auto model     = engine::load(info, load, progress);
         // One prompt is all this run has: the caches are filled before it rather than beside it.
         if (progress) progress(1.0, "filling the expert caches from the profile");
         while (model->warm(64)) {
         }
+        const double             loadSeconds = util::seconds() - loading;
         std::vector<ChatMessage> messages;
         if (!options.system.empty()) messages.push_back({"system", options.system});
         messages.push_back({"user", options.prompt});
@@ -1296,13 +1403,16 @@ std::string run(const RunOptions& options, const std::function<void(const std::s
         }
         routes::Recorder recorder;
         if (!options.recordRoutes.empty()) model->setRouteRecorder(&recorder);
-        const auto stats = model->generate(messages, sampling, [&](const engine::TokenEvent& event) {
+        bench::CallerMeter caller;
+        const auto         stats = model->generate(messages, sampling, [&](const engine::TokenEvent& event) {
+            caller.token();
             if (out) out(event.text, event.reasoning);
             return true;
         });
+        const Json waited = caller.report();   // before anything that is not the generation
         model->setRouteRecorder(nullptr);
         profile::record(profilePath(info.repository), model->expertUsage());
-        Json result = engine::toJson(stats).set("engine", model->description());
+        Json result = engine::toJson(stats).set("engine", model->description()).set("loadSeconds", loadSeconds).set("caller", waited);
         if (followed) result.set("fixedRoutes", followed->agreement().toJson());
         if (!options.recordRoutes.empty()) {
             std::ofstream file(std::filesystem::path(std::u8string(options.recordRoutes.begin(), options.recordRoutes.end())), std::ios::binary | std::ios::trunc);

@@ -66,8 +66,21 @@ qui suit les choix existants n'en demande pas.
 | [0045](0045-budget-inconnu-et-reservation.md) | Garder un budget inconnu comme tel, et le vérifier par une réservation bornée | proposée |
 | [0046](0046-candidats-du-planificateur.md) | Évaluer chaque accélérateur avant d'en choisir un | proposée |
 | [0047](0047-liens-orientes.md) | Mesurer des liens orientés, par taille et sous charge | proposée |
+| [0048](0048-voie-de-lecture-separee-de-l-arene.md) | Séparer la voie de lecture de l'arène des experts | proposée |
+| [0049](0049-io-uring-mesure-et-ecarte.md) | Garder le pool de fils : `io_uring` mesuré et non adopté | proposée |
+| [0050](0050-lectures-a-la-demande.md) | Lire les experts à la demande, sans regroupement, tri ni anticipation | proposée |
+| [0051](0051-ne-pas-importer-l-arene-dans-vulkan.md) | Ne pas importer l'arène des experts dans Vulkan | proposée |
 | [0052](0052-decrire-les-segments-par-les-plages-lues-et-ecrites.md) | Décrire un segment par les plages que ses nœuds lisent et écrivent | proposée |
 | [0053](0053-tickets-par-file-et-proprietes-retenues.md) | Suivre le travail asynchrone par des tickets par file, et retenir ce qu'il touche jusqu'à sa fin | proposée |
 | [0054](0054-publier-l-etat-quand-chaque-proprietaire-a-fini.md) | Publier l'état d'une session quand chaque propriétaire a fini, et garder les emplacements lus | proposée |
 | [0055](0055-attendre-la-copie-des-experts-vers-le-cache.md) | Attendre la copie des experts vers le cache, faute de gain mesuré à la recouvrir | proposée |
 | [0056](0056-garder-les-allocations-et-le-niveau-c23-du-chemin-processeur.md) | Garder les allocations par lot d'experts et le niveau C++23 sur le chemin processeur | proposée |
+| [0057](0057-produit-mxfp4-neon-dans-l-ordre-d-avx2.md) | Calculer le produit MXFP4 en NEON dans l'ordre d'addition d'AVX2 | proposée |
+| [0058](0058-garder-les-tampons-par-lot-et-le-pool-exclusif.md) | Garder les tampons par lot d'experts et un pool de threads exclusif | proposée |
+| [0059](0059-rien-adopter-du-simd-portable-des-accesseurs-et-des-senders.md) | N'adopter ni le SIMD portable, ni les accesseurs de C++26, ni les senders | proposée |
+| [0061](0061-garder-les-lectures-directes-sous-macos.md) | Garder sous macOS les lectures directes, sans entretien du SSD | proposée |
+| [0062](0062-ne-pas-verrouiller-l-arene-des-experts.md) | Ne pas verrouiller l'arène des experts pour l'instant | proposée |
+| [0063](0063-garder-les-lectures-directes-sous-windows.md) | Garder sous Windows le pool de lectures directes, sans entretien du SSD | proposée |
+| [0064](0064-garder-l-arene-paginable-sous-windows.md) | Garder l'arène paginable sous Windows, le refus de verrouiller étant sans coût | proposée |
+| [0065](0065-repli-du-job-macos-sur-un-runner-local.md) | Donner le job macOS à un Mac local quand GitHub n'a pas de runner | proposée |
+| [0066](0066-tenir-le-mac-eveille-tant-que-des-jobs-sont-a-servir.md) | Tenir le Mac éveillé tant que des jobs macOS sont à servir | proposée |

@@ -11,6 +11,7 @@ module;
 #include <algorithm>
 #include <cstddef>
 #include <cstdint>
+#include <functional>
 #include <map>
 #include <mutex>
 #include <span>
@@ -152,6 +153,23 @@ struct Outcome {
     Json          mismatches = Json::array();
     Json          toJson() const;
 };
+
+/// What the arena of a recorded run read, for a benchmark that reads the same experts in the same order. These are the
+/// reads the run made, whatever its arena held and gave up: no policy is replayed to find them.
+struct ArenaWorkload {
+    struct Request {
+        std::vector<std::uint32_t> keys;          // the experts read for one request, never empty
+        double                     seconds = 0;   // since the start of the recording
+    };
+    std::vector<Start::Extent> extents;   // [key]
+    std::size_t                slots = 0;
+    std::vector<Request>       requests;
+};
+/// Throws std::runtime_error for a text that is no recording of this version, or one made without an arena.
+ArenaWorkload arenaRequests(std::string_view text);
+
+/// The lines of a recording of this version, for a reader of its own: the first one, then each event in order.
+void forEachEvent(std::string_view text, const std::function<void(const Json&)>& header, const std::function<void(const Json&)>& event);
 
 /// Plays the events of a recording against the cache policy of this build and compares each decision with the recorded one.
 /// Throws std::runtime_error for a text that is no recording of this version.
@@ -470,6 +488,39 @@ const std::vector<std::uint32_t>* FixedRoutes::take(std::uint64_t position, std:
     counts.sameExperts += both == order.size() ? 1 : 0;
     counts.sameOrder += std::equal(order.begin(), order.end(), own.begin(), own.end()) ? 1 : 0;
     return &order;
+}
+
+ArenaWorkload arenaRequests(std::string_view text) {
+    ArenaWorkload out;
+    read(
+        text,
+        [&](const Json& header) {
+            const auto& model = header["model"];
+            const auto  keys  = static_cast<std::uint64_t>(model["layers"].asInt()) * static_cast<std::uint64_t>(model["experts"].asInt());
+            out.slots         = static_cast<std::size_t>(header["arena"]["slots"].asInt());
+            for (const auto& e : header["extents"].items()) {
+                const auto& v = e.items();
+                if (v.size() != 3 || v[0].asInt(-1) < 0 || v[1].asInt(-1) < 0 || v[2].asInt(-1) <= 0) throw std::runtime_error("a recorded extent is out of range");
+                out.extents.push_back({static_cast<std::uint32_t>(v[0].asInt()), static_cast<std::uint64_t>(v[1].asInt()), static_cast<std::uint64_t>(v[2].asInt())});
+            }
+            if (out.slots == 0 || keys == 0 || out.extents.size() != keys) throw std::runtime_error("the recording was made without an arena: it has no expert reads to replay");
+        },
+        [&](const Json& event, std::uint64_t) {
+            if (event["e"].asString() != "arena") return;
+            ArenaWorkload::Request request{{}, event["t"].asNumber()};
+            for (const auto& read : event["r"].items()) {
+                const auto key = read.items().size() == 3 ? read.items()[1].asInt(-1) : -1;
+                if (key < 0 || static_cast<std::uint64_t>(key) >= out.extents.size()) throw std::runtime_error("a recorded read is out of range");
+                request.keys.push_back(static_cast<std::uint32_t>(key));
+            }
+            if (!request.keys.empty()) out.requests.push_back(std::move(request));
+        });
+    if (out.requests.empty()) throw std::runtime_error("the recording read nothing into its arena");
+    return out;
+}
+
+void forEachEvent(std::string_view text, const std::function<void(const Json&)>& header, const std::function<void(const Json&)>& event) {
+    read(text, header, [&](const Json& line, std::uint64_t) { event(line); });
 }
 
 Outcome replay(std::string_view text) {
