@@ -20,6 +20,7 @@
 #include <fstream>
 #include <iterator>
 #include <limits>
+#include <memory>
 #include <random>
 #include <stdexcept>
 #include <string>
@@ -36,6 +37,7 @@
 import lm.compute;
 import lm.engine;
 import lm.expertcache;
+import lm.hip;
 import lm.hw;
 import lm.json;
 import lm.model;
@@ -43,6 +45,9 @@ import lm.routes;
 import lm.tokenizer;
 
 using namespace webfront::bdd;
+
+#include "Adapters.hpp"
+#include "EngineOnAdapter.hpp"
 namespace routes = lm::routes;
 
 namespace {
@@ -158,7 +163,7 @@ const Scenario arenaRecording{"What the engine records with an arena replays ide
             lm::engine::LoadOptions options;
             options.expertArenaBytes = 1;
             for (int key = 0; key < 16; ++key) options.expertProfile.push_back(static_cast<float>(key % 7));
-            const auto engine = lm::engine::load(checkpoint.info(), options);
+            const auto engine = loadAsAsked(checkpoint.info(), options);
             engine->restartCaches();
             const auto plain = converse(*engine);
             const auto text  = record(*engine);
@@ -194,18 +199,19 @@ const Scenario deviceRecording{"What the engine records on a device replays iden
             if (lm::compute::available()) {
                 const tiny::Checkpoint checkpoint;
                 const auto             info = checkpoint.info();
-                for (const auto& gpu : lm::hw::enumerateVulkan()) {
+                for (const auto& gpu : adapters()) {
                     if (gpu.kind == lm::hw::GpuKind::software && !softwareGpu) continue;
                     for (const bool drafter : {false, true}) {
                         lm::engine::LoadOptions options;
                         options.gpu              = gpu.vulkanIndex;
+                        options.deviceApi        = gpu.api;
                         options.deviceExperts    = 5;
                         options.expertArenaBytes = 1;
                         options.drafter          = drafter;
                         // With a profile the caches are filled before anything is asked: the recording holds those experts too.
                         if (drafter)
                             for (int key = 0; key < 16; ++key) options.expertProfile.push_back(static_cast<float>(key % 7));
-                        const auto text          = record(*lm::engine::load(info, options));
+                        const auto text          = record(*loadAsAsked(info, options));
                         const auto outcome       = routes::replay(text);
                         std::printf("routes on %s: %s\n", gpu.name.c_str(), outcome.toJson().dump().c_str());
                         expect(outcome.differences == 0 && outcome.hits > 0 && outcome.uploads > 0 && outcome.arenaReads > 0, "both caches, decision for decision");
@@ -215,7 +221,8 @@ const Scenario deviceRecording{"What the engine records on a device replays iden
                     {
                         lm::engine::LoadOptions options;
                         options.gpu        = gpu.vulkanIndex;
-                        const auto outcome = routes::replay(record(*lm::engine::load(info, options)));
+                        options.deviceApi  = gpu.api;
+                        const auto outcome = routes::replay(record(*loadAsAsked(info, options)));
                         expect(outcome.differences == 0 && outcome.misses == 0 && outcome.hits > 0, "a device that holds every expert only hits, whole tokens included");
                     }
                     ++tested;
@@ -244,7 +251,7 @@ const Scenario following{"A run that follows recorded routes computes them, and 
     given("the routes recorded on the processor", [] {
         then("the same run gives the same tokens, and other routes give their own experts to the recording", [] {
             const tiny::Checkpoint checkpoint;
-            const auto             engine = lm::engine::load(checkpoint.info(), {});
+            const auto             engine = loadAsAsked(checkpoint.info(), {});
             routes::Recorder       recorder;
             engine->setRouteRecorder(&recorder);
             const auto plain = converse(*engine);
@@ -312,7 +319,7 @@ const Scenario withoutExperts{"An engine without routed experts refuses to recor
     given("a dense checkpoint", [] {
         then("both are refused, and withdrawing them is not", [] {
             const tiny::DenseCheckpoint checkpoint;
-            const auto        engine = lm::engine::load(lm::model::inspectDirectory((checkpoint.directory / "bf16").string(), "test/tiny-dense"));
+            const auto        engine = loadAsAsked(lm::model::inspectDirectory((checkpoint.directory / "bf16").string(), "test/tiny-dense"));
             routes::Recorder  recorder;
             routes::FixedRoutes fixed("{\"format\":\"localmind.routes\",\"version\":1,\"model\":{\"layers\":1,\"experts\":2,\"expertsPerToken\":1}}\n");
             const auto          refused = [](const auto& call) {
@@ -341,17 +348,18 @@ const Scenario followingOnDevice{"A device follows routes recorded on the proces
                 const tiny::Checkpoint checkpoint;
                 const auto             info = checkpoint.info();
                 routes::Recorder       recorder;
-                const auto             reference = lm::engine::load(info, {});
+                const auto             reference = loadAsAsked(info, {});
                 reference->setRouteRecorder(&recorder);
                 (void)converse(*reference);
                 const auto wanted = recorder.text();
-                for (const auto& gpu : lm::hw::enumerateVulkan()) {
+                for (const auto& gpu : adapters()) {
                     if (gpu.kind == lm::hw::GpuKind::software && !softwareGpu) continue;
                     for (const std::size_t slots : {std::size_t{5}, static_cast<std::size_t>(-1)}) {
                         lm::engine::LoadOptions options;
                         options.gpu           = gpu.vulkanIndex;
+                        options.deviceApi     = gpu.api;
                         options.deviceExperts = slots;
-                        const auto          engine = lm::engine::load(info, options);
+                        const auto          engine = loadAsAsked(info, options);
                         routes::FixedRoutes fixed(wanted);
                         routes::Recorder    followed;
                         engine->setFixedRoutes(&fixed);

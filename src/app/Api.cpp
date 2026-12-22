@@ -436,6 +436,7 @@ namespace {
     settings::Context contextOf(Services& s, const model::ModelInfo* info) {
         settings::Context context;
         for (const auto& g : s.inventory.gpus) context.gpu = context.gpu || g.vulkanIndex >= 0;
+        context.hip     = hip::built();
         context.adapter = s.defaultGpu();
         context.cores   = s.inventory.cpu.physicalCores;
         context.threads = s.inventory.cpu.logicalCores;
@@ -805,7 +806,8 @@ namespace {
                 s.engineFraction = fraction;
                 s.engineStage    = stage;
             });
-            install(s, std::move(engine), info.repository, values, request, engine::inUse(options));
+            auto running = engine::inUse(options, *engine);
+            install(s, std::move(engine), info.repository, values, request, std::move(running));
             const std::scoped_lock lock(s.mutex);
             s.engineAsked    = explicitly;
             s.engineLoaded   = values;
@@ -869,6 +871,7 @@ namespace {
             if (!optimising && (configurations.empty() || configurations.front().toJson().dump() != values.toJson().dump())) configurations.push_back(values);
         settings::Context context;
         for (const auto& g : s.inventory.gpus) context.gpu = context.gpu || g.vulkanIndex >= 0;
+        context.hip     = hip::built();
         context.adapter = s.defaultGpu();
         context.cores   = s.inventory.cpu.physicalCores;
         context.threads = s.inventory.cpu.logicalCores;
@@ -954,7 +957,9 @@ namespace {
         const bench::Loader load = [&](const settings::Values& values) {
             if (mock) return bench::Loaded{engine::loadMock(s.mockTokenizer), Json::object()};
             const auto options = loadOptions(s, info, values, {});
-            return bench::Loaded{engine::load(info, options), engine::inUse(options)};
+            auto       loaded  = engine::load(info, options);
+            auto       running = engine::inUse(options, *loaded);
+            return bench::Loaded{std::move(loaded), std::move(running)};
         };
         const auto stop   = [&] { return s.stopBenchmark.load() || s.shuttingDown.load() || (cancelled && cancelled()); };
         Json       result;

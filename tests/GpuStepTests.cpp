@@ -21,6 +21,7 @@
 #include <span>
 #include <stdexcept>
 #include <string>
+#include <utility>
 #include <vector>
 
 #include <webfront/testing/bdd/Core.hpp>
@@ -34,6 +35,8 @@ import lm.hw;
 import lm.kernels;
 
 using namespace webfront::bdd;
+
+#include "Adapters.hpp"
 
 namespace {
 
@@ -54,7 +57,7 @@ void onEveryAdapter(void (*check)(lm::compute::Device&), std::uint64_t bindingRa
         }
     if (bindingRange == 0)
         for (const auto& hip : lm::hip::runtime().devices) {
-            if (!hip.unsupported.empty()) continue;
+            if (!hip.unsupported.empty() || withoutCompiler(hip)) continue;
             const auto device = lm::compute::openHip(hip.index);
             std::printf("GPU steps on %s\n", device->name().c_str());
             check(*device);

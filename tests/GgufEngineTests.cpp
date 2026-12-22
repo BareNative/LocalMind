@@ -8,24 +8,25 @@
 // LLM: tests/TinyDense.hpp writes the files; the engine that reads the BF16 checkpoint is the reference (docs/adr/0004, 0030)
 
 #include <algorithm>
-#include <chrono>
-#include <thread>
 #include <bit>
-#include <cstring>
-#include <filesystem>
-#include <random>
-#include <system_error>
+#include <chrono>
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
+#include <cstring>
+#include <filesystem>
 #include <fstream>
 #include <functional>
-#include <stdexcept>
 #include <memory>
+#include <random>
 #include <span>
+#include <stdexcept>
 #include <string>
+#include <system_error>
+#include <thread>
+#include <utility>
 #include <vector>
 
 #include <webfront/testing/bdd/Core.hpp>
@@ -34,7 +35,9 @@
 #include "Support.hpp"
 #include "TinyDense.hpp"
 
+import lm.compute;
 import lm.engine;
+import lm.hip;
 import lm.hub;
 import lm.hw;
 import lm.json;
@@ -42,6 +45,9 @@ import lm.model;
 import lm.util;
 
 using namespace webfront::bdd;
+
+#include "Adapters.hpp"
+#include "EngineOnAdapter.hpp"
 
 namespace {
 
@@ -69,7 +75,7 @@ std::vector<std::int32_t> greedy(lm::engine::Engine& engine, std::uint32_t count
 
 bool refused(const lm::model::ModelInfo& info) {
     try {
-        lm::engine::load(info);
+        loadAsAsked(info);
     }
     catch (const std::runtime_error&) {
         return true;
@@ -110,8 +116,8 @@ const Scenario ggufEngine{"The dense engine computes with the weights of a GGUF 
                 shape.window           = window;
                 shape.windowInMetadata = std::string(window) == "4";   // a number: from the metadata, with no params.json beside the file
                 const tiny::DenseCheckpoint checkpoint(shape);
-                const auto                  reference = lm::engine::load(checkpoint.bf16());
-                const auto                  quantised = lm::engine::load(checkpoint.gguf());
+                const auto                  reference = loadAsAsked(checkpoint.bf16());
+                const auto                  quantised = loadAsAsked(checkpoint.gguf());
                 const auto                  expected  = logitsOf(*reference);
                 const auto                  got       = logitsOf(*quantised);
                 float largest = 0, worst = 0;
@@ -132,9 +138,9 @@ const Scenario ggufChunks{"The dense engine reads a GGUF file in chunks and take
     given("a GGUF file", [] {});
     then("chunks give what reading one token at a time gives, and so does a conversation taken up again", [] {
         const tiny::DenseCheckpoint checkpoint;
-        const auto                  one = lm::engine::load(checkpoint.gguf());
+        const auto                  one = loadAsAsked(checkpoint.gguf());
         const auto                  expected = logitsOf(*one);
-        const auto                  chunked  = lm::engine::load(checkpoint.gguf());
+        const auto                  chunked  = loadAsAsked(checkpoint.gguf());
         const std::size_t           half     = tokens.size() / 2;
         const auto                  first    = chunked->forwardMany(std::span(tokens).first(half));
         for (std::size_t i = 0; i < half; ++i) expect(first[i] == expected[i], "a token of the first chunk");
@@ -143,7 +149,7 @@ const Scenario ggufChunks{"The dense engine reads a GGUF file in chunks and take
         chunked->forwardMany(guessed);
         chunked->rollBack(guessed.size() - 1);
         expect(*chunked->forward(tokens.back(), true) == expected.back(), "a token after a chunk partly taken back");
-        const auto again = lm::engine::load(checkpoint.gguf());
+        const auto again = loadAsAsked(checkpoint.gguf());
         expect(greedy(*again) == greedy(*again), "a second turn gives the answer of a full reading");
     });
 }};
@@ -183,7 +189,7 @@ const Scenario ggufRefusals{"A GGUF file the engine would compute wrongly is not
 const Scenario ggufOnDevice{"A GGUF model on the device computes what the CPU computes with the same blocks", [] {
     const bool softwareGpu = std::getenv("LOCALMIND_TEST_SOFTWARE_GPU") != nullptr;
     bool       any         = false;
-    for (const auto& gpu : lm::hw::enumerateVulkan()) any = any || gpu.kind != lm::hw::GpuKind::software || softwareGpu;
+    for (const auto& gpu : adapters()) any = any || gpu.kind != lm::hw::GpuKind::software || softwareGpu;
     if (!any) skip("no Vulkan device (LOCALMIND_TEST_SOFTWARE_GPU=1 runs it on a software one)");
     given("a GGUF file of Q4_K, Q6_K and Q8_0 matrices, all of its layers on the device, then all but one", [] {});
     then("the logits are close to those of the CPU and the greedy text is the same", [] {
@@ -193,21 +199,22 @@ const Scenario ggufOnDevice{"A GGUF model on the device computes what the CPU co
             shape.tied = tied;
             const tiny::DenseCheckpoint checkpoint(shape);
             const auto                  info     = checkpoint.gguf();
-            const auto                  cpu      = lm::engine::load(info);
+            const auto                  cpu      = loadAsAsked(info);
             const auto                  expected = logitsOf(*cpu);
             const auto                  text     = greedy(*cpu);
             std::size_t                 devices  = 0;
-            for (const auto& gpu : lm::hw::enumerateVulkan()) {
+            for (const auto& gpu : adapters()) {
                 if (gpu.kind == lm::hw::GpuKind::software && !softwareGpu) continue;
                 lm::engine::LoadOptions onGpu;
                 onGpu.gpu              = gpu.vulkanIndex;
-                const auto all         = lm::engine::load(info, onGpu);
+                onGpu.deviceApi        = gpu.api;
+                const auto all         = loadAsAsked(info, onGpu);
                 const auto description = all->description();
                 expect(description["layersOnDevice"].asInt() == 3, "every layer is on the device");
                 // The device holds the blocks as they are in the file: far fewer bytes than the same weights in BF16.
-                expect(description["matrixBytes"].asNumber() < 0.75 * static_cast<double>(lm::engine::load(checkpoint.bf16(), onGpu)->description()["matrixBytes"].asNumber()), "the device holds the blocks");
+                expect(description["matrixBytes"].asNumber() < 0.75 * static_cast<double>(loadAsAsked(checkpoint.bf16(), onGpu)->description()["matrixBytes"].asNumber()), "the device holds the blocks");
                 onGpu.vramBudgetBytes = static_cast<std::uint64_t>(description["matrixBytes"].asNumber()) - 1;
-                const auto some       = lm::engine::load(info, onGpu);
+                const auto some       = loadAsAsked(info, onGpu);
                 expect(some->description()["layersOnDevice"].asInt() == 2, "one layer stays on the CPU when the budget lacks a byte");
                 float largest = 0, worst = 0;
                 for (auto* engine : {all.get(), some.get()}) {
@@ -285,7 +292,7 @@ const Scenario ggufRealModel{"A real GGUF model answers on the CPU and on the de
             }
             expect(hub.findLocal(wanted, info) && info.complete, "the download is complete");
         }
-        const auto cpu = lm::engine::load(info);
+        const auto cpu = loadAsAsked(info);
         lm::engine::SamplingOptions options;
         options.temperature = 0;
         options.maxTokens   = 40;
@@ -301,11 +308,12 @@ const Scenario ggufRealModel{"A real GGUF model answers on the CPU and on the de
         const auto onCpu = ask(*cpu);
         std::printf("CPU: %s\n", onCpu.c_str());
         expect(onCpu.find("Paris") != std::string::npos, "the CPU names Paris");
-        for (const auto& gpu : lm::hw::enumerateVulkan()) {
+        for (const auto& gpu : adapters()) {
             if (gpu.kind == lm::hw::GpuKind::software) continue;
             lm::engine::LoadOptions onDevice;
             onDevice.gpu       = gpu.vulkanIndex;
-            const auto device  = lm::engine::load(info, onDevice);
+            onDevice.deviceApi = gpu.api;
+            const auto device  = loadAsAsked(info, onDevice);
             const auto onGpu   = ask(*device);
             std::printf("%s (%lld layers on the device): %s\n", gpu.name.c_str(), static_cast<long long>(device->description()["layersOnDevice"].asInt()), onGpu.c_str());
             expect(onGpu.find("Paris") != std::string::npos, "the device names Paris");

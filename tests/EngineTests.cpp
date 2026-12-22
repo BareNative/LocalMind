@@ -20,10 +20,11 @@
 #include <fstream>
 #include <iterator>
 #include <limits>
+#include <memory>
 #include <random>
 #include <stdexcept>
-#include <system_error>
 #include <string>
+#include <system_error>
 #include <utility>
 #include <vector>
 
@@ -34,10 +35,14 @@
 
 import lm.compute;
 import lm.engine;
+import lm.hip;
 import lm.hw;
 import lm.tokenizer;
 
 using namespace webfront::bdd;
+
+#include "Adapters.hpp"
+#include "EngineOnAdapter.hpp"
 
 namespace {
 
@@ -65,7 +70,7 @@ const Scenario tinyCheckpoint{"The engine on a synthetic checkpoint", [] {
             const tiny::Checkpoint checkpoint;
             const auto             info = checkpoint.info();
             expect(info.complete && info.architecture.engineSupported, "the synthetic checkpoint is read as a complete NemoChonk model");
-            const auto engine = lm::engine::load(info);
+            const auto engine = loadAsAsked(info);
 
             engine->setPromptChunk(1);
             const auto reference = ask(*engine, "When is the library open?");
@@ -108,7 +113,7 @@ const Scenario misalignedCheckpoint{"A checkpoint whose tensors are at odd addre
             tiny::Shape            shape;
             shape.misalignment = 1;
             const tiny::Checkpoint shifted(shape);
-            const auto             first = lm::engine::load(aligned.info()), second = lm::engine::load(shifted.info());
+            const auto             first = loadAsAsked(aligned.info()), second = loadAsAsked(shifted.info());
             const auto             one = ask(*first, "When is the library open?"), other = ask(*second, "When is the library open?");
             expect(one.ids == other.ids && one.stats.expertReads == other.stats.expertReads, "the same generation");
             expect(first->stats().alignmentCopyBytes == 0 && second->stats().alignmentCopyBytes > 0, "only the shifted file costs copies, and they are counted");
@@ -122,7 +127,7 @@ const Scenario temporaryBuffers{"The temporaries of a session are reserved once 
     given("a synthetic checkpoint and two generations of one conversation from the same state", [] {
         then("the second reserves nothing more and gives the same tokens", [] {
             const tiny::Checkpoint checkpoint;
-            const auto             engine = lm::engine::load(checkpoint.info());
+            const auto             engine = loadAsAsked(checkpoint.info());
             const auto             first  = ask(*engine, "When is the library open?");
             const auto             held   = engine->stats();
             expect(held.scratchPeakBytes > 0 && held.scratchPaddingBytes < held.scratchPeakBytes && held.scratchReservedBytes >= held.scratchPeakBytes, "the figures of the arena");
@@ -140,7 +145,7 @@ const Scenario tinyWarmUp{"The expert caches are filled from the profile before 
         then("warm() brings the experts in a few at a time, what is computed stays the same, and the arena serves them without reading again", [&] {
             const tiny::Checkpoint checkpoint;
             const auto             info    = checkpoint.info();
-            const auto             earlier = lm::engine::load(info);
+            const auto             earlier = loadAsAsked(info);
             expect(!earlier->warm(4), "without a profile there is nothing to bring in");
             const auto reference = ask(*earlier, "When is the library open?");
             std::vector<float> profile;
@@ -150,7 +155,7 @@ const Scenario tinyWarmUp{"The expert caches are filled from the profile before 
             lm::engine::LoadOptions options;
             options.expertProfile    = profile;
             options.expertArenaBytes = std::uint64_t{1} << 24;   // room for every expert of the tiny model
-            const auto engine        = lm::engine::load(info, options);
+            const auto engine        = loadAsAsked(info, options);
             std::size_t calls = 1;
             while (engine->warm(3)) ++calls;
             expect(calls > 1 && !engine->warm(3), "the experts come in several calls, then there are none left");
@@ -159,7 +164,7 @@ const Scenario tinyWarmUp{"The expert caches are filled from the profile before 
             expect(again.stats.ssdReads == 0 && again.stats.expertBytesRam > 0, "every expert this session needs was already in the arena");
 
             options.expertArenaBytes = 0;
-            const auto mapped        = lm::engine::load(info, options);
+            const auto mapped        = loadAsAsked(info, options);
             while (mapped->warm(3)) {
             }
             expect(ask(*mapped, "When is the library open?").ids == reference.ids, "with mapped files, whose pages are brought in, too");
@@ -169,14 +174,14 @@ const Scenario tinyWarmUp{"The expert caches are filled from the profile before 
             shape.scattered = true;
             const tiny::Checkpoint scattered(shape);
             options.expertArenaBytes = 1;
-            const auto apart         = lm::engine::load(scattered.info(), options);
+            const auto apart         = loadAsAsked(scattered.info(), options);
             expect(apart->description()["expertArenaSlots"].asInt() == 0, "no arena for scattered experts");
             while (apart->warm(3)) {
             }
             expect(ask(*apart, "When is the library open?").ids == reference.ids, "the same weights in another layout give the same generation");
 
             options.expertProfile.resize(3);
-            expect(!lm::engine::load(info, options)->warm(3), "the profile of another model is ignored");
+            expect(!loadAsAsked(info, options)->warm(3), "the profile of another model is ignored");
         });
     });
 }};
@@ -190,9 +195,9 @@ const Scenario tinyPrefetch{"Starting the experts before the mixer computes the 
                 lm::engine::LoadOptions options;
                 options.expertArenaBytes = arena;
                 options.prefetch         = false;
-                const auto after         = lm::engine::load(info, options);
+                const auto after         = loadAsAsked(info, options);
                 options.prefetch         = true;
-                const auto beside        = lm::engine::load(info, options);
+                const auto beside        = loadAsAsked(info, options);
                 const auto reference     = ask(*after, "When is the library open?");
                 const auto ahead         = ask(*beside, "When is the library open?");
                 expect(ahead.ids == reference.ids, "the same generation");
@@ -207,12 +212,12 @@ const Scenario tinyDrafter{"The drafter proposes three tokens after each positio
         then("it proposes three tokens at every position, without changing what the trunk computes, however the prompt was read", [&] {
             const tiny::Checkpoint checkpoint;
             const auto             info  = checkpoint.info();
-            const auto             plain = lm::engine::load(info);
+            const auto             plain = loadAsAsked(info);
             expect(plain->draft(1).empty() && !plain->description()["drafter"].asBool(true), "without asking for it there is no drafter");
 
             lm::engine::LoadOptions options;
             options.drafter    = true;
-            const auto engine  = lm::engine::load(info, options);
+            const auto engine  = loadAsAsked(info, options);
             expect(engine->description()["drafter"].asBool(false), "the drafter is loaded");
             expect(engine->draft(1).empty(), "nothing is proposed before a token was fed");
 
@@ -267,30 +272,32 @@ const Scenario tinyOnGpu{"The GPU engine against the CPU on a synthetic checkpoi
             if (lm::compute::available()) {
                 const tiny::Checkpoint checkpoint;
                 const auto             info      = checkpoint.info();
-                const auto             cpu       = lm::engine::load(info);
+                const auto             cpu       = loadAsAsked(info);
                 const auto             ids       = cpu->tokenizer().encode("A library opens at nine and closes at five.");
                 const auto             reference = feed(*cpu, ids, false).first;
-                for (const auto& gpu : lm::hw::enumerateVulkan()) {
+                for (const auto& gpu : adapters()) {
                     if (gpu.kind == lm::hw::GpuKind::software && !softwareGpu) continue;
                     lm::engine::LoadOptions options;
                     options.gpu            = gpu.vulkanIndex;
-                    const auto all         = lm::engine::load(info, options);
+                    options.deviceApi      = gpu.api;
+                    const auto all         = loadAsAsked(info, options);
                     const auto description = all->description();
                     const auto slots       = description["expertSlots"].asNumber();
-                    expect(description["backend"].asString() == "vulkan" && description["matricesOnDevice"].asNumber() > 0, "the trunk is on the adapter");
+                    expect(description["backend"].asString() == (gpu.api == lm::compute::Api::hip ? "hip" : "vulkan") && description["matricesOnDevice"].asNumber() > 0, "the trunk is on the adapter");
                     expect(slots > 0 && slots == description["expertsTotal"].asNumber(), "every expert is cached");
 
                     // A budget that the trunk and a few experts fill: the CPU computes the experts the cache does not hold.
                     const double expertBytes = static_cast<double>(checkpoint.s.hidden * checkpoint.s.latent) * 17 / 16;
                     options.vramBudgetBytes  = static_cast<std::uint64_t>(description["vramBytes"].asNumber() - (slots - 5) * expertBytes);
-                    const auto some          = lm::engine::load(info, options);
+                    const auto some          = loadAsAsked(info, options);
                     const auto cached        = some->description()["expertSlots"].asNumber();
                     expect(cached > 0 && cached < slots, "only some experts have a place on the adapter");
 
                     lm::engine::LoadOptions capped;
                     capped.gpu               = gpu.vulkanIndex;
+                    capped.deviceApi         = gpu.api;
                     capped.vramLimitBytes    = 1;
-                    const auto none          = lm::engine::load(info, capped);
+                    const auto none          = loadAsAsked(info, capped);
                     expect(none->description()["matricesOnDevice"].asNumber() == 0 && none->description()["expertSlots"].asNumber() == 0, "a cap under the size of anything leaves the model on the host");
                     expect(difference(reference, feed(*none, ids, false).first) < 1e-3, "and it computes what the CPU engine does");
 
@@ -300,8 +307,9 @@ const Scenario tinyOnGpu{"The GPU engine against the CPU on a synthetic checkpoi
                     // The same adapter with its mapped memory flushed and invalidated by hand, as memory that is not coherent asks.
                     lm::engine::LoadOptions byHand;
                     byHand.gpu             = gpu.vulkanIndex;
+                    byHand.deviceApi       = gpu.api;
                     byHand.flushHostMemory = true;
-                    const auto flushed     = lm::engine::load(info, byHand);
+                    const auto flushed     = loadAsAsked(info, byHand);
                     expect(difference(reference, feed(*flushed, ids, false).first) == differenceAll, "flushing and invalidating changes no logit");
                     std::printf("GPU engine on %s: logits differ from the CPU's by %.2e (every expert cached), %.2e (%.0f of %.0f)\n", gpu.name.c_str(), differenceAll, differenceSome, cached, slots);
                     expect(differenceAll < 1e-3 && differenceSome < 1e-3, "the logits are those of the CPU engine");
@@ -331,7 +339,7 @@ const Scenario tinySpeculationOnGpu{"A device that holds only some experts judge
                 const auto             info = checkpoint.info();
                 lm::engine::LoadOptions plain;
                 plain.drafter       = true;
-                const auto cpu      = lm::engine::load(info, plain);
+                const auto cpu      = loadAsAsked(info, plain);
                 const auto together = cpu->tokenizer().encode(" Shut");
                 std::vector<std::vector<float>> oneByOne;
                 for (const auto id : together) oneByOne.push_back(*cpu->forward(id, true));
@@ -345,15 +353,16 @@ const Scenario tinySpeculationOnGpu{"A device that holds only some experts judge
                     engine.generate({{"user", "When is the library open?"}}, options, [](const lm::engine::TokenEvent&) { return true; });
                     return most;
                 };
-                for (const auto& gpu : lm::hw::enumerateVulkan()) {
+                for (const auto& gpu : adapters()) {
                     if (gpu.kind == lm::hw::GpuKind::software && !softwareGpu) continue;
                     lm::engine::LoadOptions options = plain;
                     options.gpu            = gpu.vulkanIndex;
-                    const auto all         = lm::engine::load(info, options);
+                    options.deviceApi      = gpu.api;
+                    const auto all         = loadAsAsked(info, options);
                     const auto description = all->description();
                     const double expertBytes = static_cast<double>(checkpoint.s.hidden * checkpoint.s.latent) * 17 / 16;
                     options.vramBudgetBytes  = static_cast<std::uint64_t>(description["vramBytes"].asNumber() - (description["expertSlots"].asNumber() - 5) * expertBytes);
-                    const auto some          = lm::engine::load(info, options);
+                    const auto some          = loadAsAsked(info, options);
                     expect(some->description()["expertSlots"].asNumber() < description["expertSlots"].asNumber(), "only some experts have a place on the adapter");
 
                     expect(proposals(*all) == 3, "three proposals where every expert is cached");
@@ -380,7 +389,7 @@ const Scenario tinyRollBack{"Tokens read together can be taken back", [] {
             const tiny::Checkpoint  checkpoint;
             lm::engine::LoadOptions options;
             options.drafter       = true;
-            const auto engine     = lm::engine::load(checkpoint.info(), options);
+            const auto engine     = loadAsAsked(checkpoint.info(), options);
             const auto prefix     = engine->tokenizer().encode("The library opens at nine.");
             const auto together   = engine->tokenizer().encode(" Shut");
             const auto afterwards = engine->tokenizer().encode("on Sunday.");
@@ -466,8 +475,8 @@ const Scenario tinySpeculation{"Greedy generation is the same with and without m
             const tiny::Checkpoint  checkpoint;
             lm::engine::LoadOptions load;
             load.drafter       = true;
-            const auto plain   = lm::engine::load(checkpoint.info());
-            const auto engine  = lm::engine::load(checkpoint.info(), load);
+            const auto plain   = loadAsAsked(checkpoint.info());
+            const auto engine  = loadAsAsked(checkpoint.info(), load);
             const std::string question = "When is the library open?";
             const auto        reference = ask(*plain, question, 24);
             expect(reference.ids.size() == 24 && reference.stats.draftedTokens == 0, "without a drafter nothing is proposed");
@@ -521,10 +530,10 @@ const Scenario engineIntegerExperts{"The integer experts give the same outputs t
             const auto              info = checkpoint.info();
             lm::engine::LoadOptions options;
             options.integerExperts = true;
-            const auto integer     = lm::engine::load(info, options);
+            const auto integer     = loadAsAsked(info, options);
             options.expertArenaBytes = 1;
-            const auto streamed      = lm::engine::load(info, options);
-            const auto reference     = lm::engine::load(info);
+            const auto streamed      = loadAsAsked(info, options);
+            const auto reference     = loadAsAsked(info);
             expect(integer->description()["integerExperts"].asBool(false) && !reference->description()["integerExperts"].asBool(true), "the description says which path computes the experts");
 
             const auto prefix = integer->tokenizer().encode("The library opens at nine and closes at five.");
@@ -567,17 +576,18 @@ const Scenario engineIntegerExperts{"The integer experts give the same outputs t
             // On an adapter with integer dot products: every expert on the device, then only a few, the rest on the CPU.
             if (!lm::compute::available()) return;
             const bool softwareGpu = std::getenv("LOCALMIND_TEST_SOFTWARE_GPU") != nullptr;
-            for (const auto& gpu : lm::hw::enumerateVulkan()) {
+            for (const auto& gpu : adapters()) {
                 if (gpu.kind == lm::hw::GpuKind::software && !softwareGpu) continue;
-                const bool              dot = lm::compute::open(gpu.vulkanIndex)->integerDotProduct();
+                const bool              dot = gpu.open()->integerDotProduct();
                 lm::engine::LoadOptions onGpu;
                 onGpu.integerExperts = true;
                 onGpu.gpu            = gpu.vulkanIndex;
-                const auto   all         = lm::engine::load(info, onGpu);
+                onGpu.deviceApi      = gpu.api;
+                const auto   all         = loadAsAsked(info, onGpu);
                 const auto   description = all->description();
                 const double expertBytes = static_cast<double>(checkpoint.s.hidden * checkpoint.s.latent) * 17 / 16;
                 onGpu.vramBudgetBytes    = static_cast<std::uint64_t>(description["vramBytes"].asNumber() - (description["expertSlots"].asNumber() - 5) * expertBytes);
-                const auto some          = lm::engine::load(info, onGpu);
+                const auto some          = loadAsAsked(info, onGpu);
                 expect(description["integerExperts"].asBool(!dot) == dot, "the integer path stays when the adapter has integer dot products, and only then");
                 if (!dot) continue;
                 for (const auto engine : {all.get(), some.get()}) {
@@ -606,10 +616,10 @@ const Scenario engineThroughTheArena{"The engine reading experts through the are
         then("the generations are the same, token by token and in chunks, and the experts come from direct reads", [&] {
             const tiny::Checkpoint checkpoint;
             const auto             info   = checkpoint.info();
-            const auto             mapped = lm::engine::load(info);
+            const auto             mapped = loadAsAsked(info);
             lm::engine::LoadOptions options;
             options.expertArenaBytes = 1;   // the smallest the engine takes: the experts of one token and one layer
-            const auto direct        = lm::engine::load(info, options);
+            const auto direct        = loadAsAsked(info, options);
             expect(direct->description()["expertArenaSlots"].asInt() == static_cast<std::int64_t>(checkpoint.s.expertsPerToken), "an arena of the experts of one token");
 
             const auto prefix = mapped->tokenizer().encode("The library opens at nine and closes at five.");
@@ -641,25 +651,26 @@ const Scenario engineThroughTheArena{"The engine reading experts through the are
             // On an adapter whose memory holds the trunk and only a few experts, the others are read through the arena and uploaded from it.
             if (!lm::compute::available()) return;
             const bool softwareGpu = std::getenv("LOCALMIND_TEST_SOFTWARE_GPU") != nullptr;
-            for (const auto& gpu : lm::hw::enumerateVulkan()) {
+            for (const auto& gpu : adapters()) {
                 if (gpu.kind == lm::hw::GpuKind::software && !softwareGpu) continue;
                 lm::engine::LoadOptions onGpu;
                 onGpu.gpu                = gpu.vulkanIndex;
-                const auto   all         = lm::engine::load(info, onGpu);
+                onGpu.deviceApi          = gpu.api;
+                const auto   all         = loadAsAsked(info, onGpu);
                 const auto   description = all->description();
                 const double expertBytes = static_cast<double>(checkpoint.s.hidden * checkpoint.s.latent) * 17 / 16;
                 const double slots       = description["expertSlots"].asNumber();
                 onGpu.vramBudgetBytes    = static_cast<std::uint64_t>(description["vramBytes"].asNumber() - (slots - 5) * expertBytes);
-                const auto some          = lm::engine::load(info, onGpu);
+                const auto some          = loadAsAsked(info, onGpu);
                 onGpu.expertArenaBytes   = 1;
-                const auto streamed      = lm::engine::load(info, onGpu);
+                const auto streamed      = loadAsAsked(info, onGpu);
                 const bool sameTokenByToken = ask(*some, 1) == ask(*streamed, 1);
                 // Of the cold cache: once it holds what these questions ask for most, a generation may upload nothing.
                 const auto cold = streamed->stats();
                 expect(sameTokenByToken && ask(*some, 7) == ask(*streamed, 7), "the generations of the adapter are the same with its experts read through the arena");
                 auto inTurn     = onGpu;
                 inTurn.prefetch = false;
-                expect(ask(*lm::engine::load(info, inTurn), 1) == ask(*streamed, 1), "and those of experts started before the mixer, whose products run meanwhile");
+                expect(ask(*loadAsAsked(info, inTurn), 1) == ask(*streamed, 1), "and those of experts started before the mixer, whose products run meanwhile");
                 const auto figures = streamed->stats();
                 expect(cold.expertUploads > 0, "experts were uploaded from the arena");
                 expect(figures.expertBytesVram > 0 && figures.expertBytesRam > 0 && figures.expertBytesSsd > 0, "each of the three tiers was read");
@@ -668,7 +679,7 @@ const Scenario engineThroughTheArena{"The engine reading experts through the are
                 onGpu.expertProfile.clear();
                 for (const auto& layer : streamed->expertUsage())
                     for (const auto count : layer) onGpu.expertProfile.push_back(static_cast<float>(count));
-                const auto warmedUp = lm::engine::load(info, onGpu);
+                const auto warmedUp = loadAsAsked(info, onGpu);
                 while (warmedUp->warm(3)) {
                 }
                 const auto before = ask(*some, 1);
@@ -689,20 +700,22 @@ const Scenario tinyPackedTrunk{"The trunk on one byte per weight computes what B
             for (std::int32_t i = 0; i < 24; ++i) ids.push_back(16 + (i * 37) % 250);
 
             // The CPU first, then every adapter the tests use.
-            std::vector<int> devices{-1};
+            std::vector<Adapter> devices{{{}, lm::compute::Api::vulkan}};
+            devices.front().vulkanIndex = -1;
             const bool       softwareGpu = std::getenv("LOCALMIND_TEST_SOFTWARE_GPU") != nullptr;
             if (lm::compute::available())
-                for (const auto& gpu : lm::hw::enumerateVulkan())
-                    if (gpu.kind != lm::hw::GpuKind::software || softwareGpu) devices.push_back(gpu.vulkanIndex);
+                for (const auto& gpu : adapters())
+                    if (gpu.kind != lm::hw::GpuKind::software || softwareGpu) devices.push_back(gpu);
 
-            for (const int gpu : devices) {
+            for (const auto& gpu : devices) {
                 lm::engine::LoadOptions options;
-                options.gpu         = gpu;
+                options.gpu         = gpu.vulkanIndex;
+                options.deviceApi   = gpu.api;
                 options.drafter     = true;
                 options.packedTrunk = false;
-                const auto halves   = lm::engine::load(info, options);
+                const auto halves   = loadAsAsked(info, options);
                 options.packedTrunk = true;
-                const auto bytes    = lm::engine::load(info, options);
+                const auto bytes    = loadAsAsked(info, options);
 
                 const auto reference = feed(*halves, ids, true);
                 const auto packed    = feed(*bytes, ids, true);
@@ -711,7 +724,7 @@ const Scenario tinyPackedTrunk{"The trunk on one byte per weight computes what B
                 bytes->reset();
                 expect(bytes->forwardMany(ids) == halves->forwardMany(ids), "in one chunk, the same logits");
 
-                if (gpu >= 0) {
+                if (gpu.vulkanIndex >= 0) {
                     const auto onHalves = halves->description(), onBytes = bytes->description();
                     expect(onBytes["matricesOnDevice"].asInt() == onHalves["matricesOnDevice"].asInt() && onBytes["matricesOnDevice"].asInt() > 0, "the same matrices are on the device");
                     expect(onBytes["matrixBytes"].asInt() < onHalves["matrixBytes"].asInt(), "and they take less of its memory");

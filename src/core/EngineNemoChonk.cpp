@@ -211,8 +211,9 @@ namespace {
         std::uint64_t             contextWindow() const override { return g.maxPositions; }
         Json                      description() const override {
             return Json::object()
-                .set("backend", device ? "vulkan" : "cpu")
+                .set("backend", !device ? "cpu" : deviceApi == compute::Api::hip ? "hip" : "vulkan")
                 .set("device", device ? device->name() : std::string("CPU"))
+                .set("deviceFallback", deviceFallback)
                 .set("vramBytes", device ? device->allocatedBytes() : 0)
                 .set("matricesOnDevice", matricesOnDevice)
                 .set("mixersOnDevice", static_cast<std::uint64_t>(mixersOnDevice))
@@ -469,6 +470,8 @@ namespace {
         bool                                              packedTrunk = true;
         std::uint64_t                                     matrixBytesOnDevice = 0;
         std::unique_ptr<compute::Device>                  device;
+        compute::Api deviceApi = compute::Api::vulkan;   // what drives it
+        std::string  deviceFallback;                       // why it is not what was asked for
         bool                                              devicePrograms = true;
         std::size_t                                       mixersOnDevice = 0, feedForwardsOnDevice = 0, attentionsOnDevice = 0, deviceStateSize = 0;
         std::size_t                                       deviceCachePositions = 0, deviceCapacity = 0;   // asked for, and reserved
@@ -1037,7 +1040,10 @@ namespace {
         if (options.gpu >= 0) {
             // The trunk and the head go to the device memory, in the order the layers run; what does not fit the
             // budget stays on the CPU. The routed experts are computed by the CPU in this version.
-            device               = compute::open(options.gpu, 0, options.flushHostMemory ? compute::HostMemory::flushed : compute::HostMemory::asFound);
+            auto opened          = compute::openWith(options.deviceApi, options.gpu, options.flushHostMemory ? compute::HostMemory::flushed : compute::HostMemory::asFound);
+            device               = std::move(opened.device);
+            deviceApi            = opened.api;
+            deviceFallback       = std::move(opened.instead);
             std::uint64_t budget = options.vramBudgetBytes;
             if (budget == 0) {
                 // A driver that gives no budget leaves it unknown: what a bounded reservation obtains stands in.

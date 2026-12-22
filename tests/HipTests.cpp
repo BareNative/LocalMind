@@ -14,6 +14,7 @@
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
+#include <memory>
 #include <random>
 #include <stdexcept>
 #include <string>
@@ -32,6 +33,7 @@ import lm.kernels;
 
 using namespace webfront::bdd;
 
+#include "Adapters.hpp"
 #include "DeviceChecks.hpp"
 
 namespace {
@@ -124,13 +126,13 @@ void onEveryDevice(void (*check)(lm::compute::Device&)) {
     if (!runtime.unavailable.empty()) return skip(runtime.unavailable);
     int tested = 0;
     for (const auto& d : runtime.devices) {
-        if (!d.unsupported.empty()) continue;
+        if (!d.unsupported.empty() || withoutCompiler(d)) continue;
         const auto device = lm::compute::openHip(d.index);
         std::printf("HIP kernels on %s\n", device->name().c_str());
         check(*device);
         ++tested;
     }
-    if (tested == 0) skip("no HIP device of a family LocalMind has kernels for");
+    if (tested == 0) skip("no HIP device LocalMind can open");
 }
 
 const Scenario hipKernels{"The HIP kernels compile for each family of cards, without such a card", [] {
@@ -169,11 +171,11 @@ const Scenario hipExperts{"HIP experts against the CPU", [] {
             if (!runtime.unavailable.empty()) return skip(runtime.unavailable);
             int tested = 0;
             for (const auto& d : runtime.devices) {
-                if (!d.unsupported.empty()) continue;
+                if (!d.unsupported.empty() || withoutCompiler(d)) continue;
                 routedExperts([&] { return lm::compute::openHip(d.index); });
                 ++tested;
             }
-            if (tested == 0) skip("no HIP device of a family LocalMind has kernels for");
+            if (tested == 0) skip("no HIP device LocalMind can open");
         });
     });
 }};
