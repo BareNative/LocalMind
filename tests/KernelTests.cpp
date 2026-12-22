@@ -352,22 +352,29 @@ const Scenario expertBuffers{"Cost of the buffers and of the dispatch of an expe
             constexpr std::size_t latent = 768, hidden = 4096, experts = 10;
             std::mt19937                    random(23);
             std::normal_distribution<float> normal(0.0F, 1.0F);
-            std::vector<std::uint8_t> w1(hidden * latent / 2), s1(hidden * latent / 32), w2(latent * hidden / 2), s2(latent * hidden / 32);
-            for (auto* codes : {&w1, &w2})
-                for (auto& c : *codes) c = static_cast<std::uint8_t>(random());
-            for (auto* scales : {&s1, &s2})
-                for (auto& e : *scales) e = static_cast<std::uint8_t>(120 + random() % 4);
+            struct Weights {
+                std::vector<std::uint8_t> w1, s1, w2, s2;
+            };
+            std::vector<Weights> weights(experts);   // each expert its own, as routed experts have
+            for (auto& w : weights) {
+                w = {std::vector<std::uint8_t>(hidden * latent / 2), std::vector<std::uint8_t>(hidden * latent / 32),
+                     std::vector<std::uint8_t>(latent * hidden / 2), std::vector<std::uint8_t>(latent * hidden / 32)};
+                for (auto* codes : {&w.w1, &w.w2})
+                    for (auto& c : *codes) c = static_cast<std::uint8_t>(random());
+                for (auto* scales : {&w.s1, &w.s2})
+                    for (auto& e : *scales) e = static_cast<std::uint8_t>(120 + random() % 4);
+            }
             std::vector<float> in(latent);
             for (auto& v : in) v = normal(random);
 
             // One expert on the integer path, as the engine computes it, in buffers it is given.
-            const auto expert = [&](std::span<float> mid, std::span<std::int8_t> values, std::span<float> scales, float* out) {
+            const auto expert = [&](const Weights& w, std::span<float> mid, std::span<std::int8_t> values, std::span<float> scales, float* out) {
                 quantizeInt8(in.data(), latent, values.data(), scales.data());
-                matvecW4A8(w1.data(), s1.data(), hidden, latent, values.data(), scales.data(), mid.data());
+                matvecW4A8(w.w1.data(), w.s1.data(), hidden, latent, values.data(), scales.data(), mid.data());
                 for (auto& v : mid) v = roundBf16(v);
                 clampedRelu2(mid.data(), hidden, 16.0F);
                 quantizeInt8(mid.data(), hidden, values.data(), scales.data());
-                matvecW4A8(w2.data(), s2.data(), latent, hidden, values.data(), scales.data(), out);
+                matvecW4A8(w.w2.data(), w.s2.data(), latent, hidden, values.data(), scales.data(), out);
             };
             const auto best = [](const auto& pass) {
                 double fastest = 1e9;
@@ -387,7 +394,7 @@ const Scenario expertBuffers{"Cost of the buffers and of the dispatch of an expe
                     for (std::size_t k = begin; k < end; ++k) {
                         std::vector<std::int8_t> values(hidden);
                         std::vector<float>       scales(hidden / 32);
-                        expert(mid, values, scales, allocated.data() + k * latent);
+                        expert(weights[k], mid, values, scales, allocated.data() + k * latent);
                     }
                 });
             });
@@ -395,7 +402,7 @@ const Scenario expertBuffers{"Cost of the buffers and of the dispatch of an expe
                 parallelFor(experts, 1, [&](std::size_t begin, std::size_t end) {
                     thread_local std::vector<float>       mid(hidden), scales(hidden / 32);
                     thread_local std::vector<std::int8_t> values(hidden);
-                    for (std::size_t k = begin; k < end; ++k) expert(mid, values, scales, kept.data() + k * latent);
+                    for (std::size_t k = begin; k < end; ++k) expert(weights[k], mid, values, scales, kept.data() + k * latent);
                 });
             });
             // One block per batch, allocated once, each expert reading its part of it through spans.
@@ -406,7 +413,7 @@ const Scenario expertBuffers{"Cost of the buffers and of the dispatch of an expe
                 parallelFor(experts, 1, [&](std::size_t begin, std::size_t end) {
                     for (std::size_t k = begin; k < end; ++k) {
                         const auto mine = std::span(floats).subspan(k * stride, stride);
-                        expert(mine.first(hidden), std::span(bytes).subspan(k * hidden, hidden), mine.subspan(hidden), viewed.data() + k * latent);
+                        expert(weights[k], mine.first(hidden), std::span(bytes).subspan(k * hidden, hidden), mine.subspan(hidden), viewed.data() + k * latent);
                     }
                 });
             });

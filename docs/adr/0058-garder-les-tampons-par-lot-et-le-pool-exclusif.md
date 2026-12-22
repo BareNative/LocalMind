@@ -20,16 +20,17 @@ Nous gardons les tampons alloués par tâche et le pool exclusif.
 Apple M2 (4 cœurs rapides et 4 économes, 16 Go), Clang de Homebrew.
 
 **Tampons.** Scénario `Cost of the buffers and of the dispatch of an expert batch` (`LOCALMIND_TEST_TIMING=1`) : les dix
-experts entiers d'un token sur 8 threads, meilleure de 40 passes, trois exécutions. Les trois variantes donnent les mêmes bits.
+experts entiers d'un token, chacun avec ses poids, sur 8 threads, meilleure de 40 passes, cinq exécutions. Les trois variantes
+donnent les mêmes bits.
 
 | Tampons | Temps du lot |
 | --- | --- |
-| Alloués par tâche et par expert (actuel) | 696 à 706 µs |
-| Gardés par thread | 694 à 702 µs |
-| Un bloc par lot, lu par des vues | 642 à 697 µs |
+| Alloués par tâche et par expert (actuel) | 745 à 751 µs |
+| Gardés par thread | 749 à 755 µs |
+| Un bloc par lot, lu par des vues | 743 à 749 µs |
 
-Les allocations seules prennent 2,5 à 3 µs par lot, soit moins de 1 % ; envoyer dix tâches vides à un pool endormi prend 19 à
-30 µs en médiane. Le minimum à 642 µs du bloc unique n'est apparu que dans une exécution sur trois.
+Les allocations seules prennent 2,7 à 3,0 µs par lot, soit moins de 0,5 % ; envoyer dix tâches vides à un pool endormi prend
+21 à 49 µs en médiane.
 
 **Contention.** Des compteurs ajoutés au pool le temps de la mesure, non gardés, sur Mistral 5 Nano (`--run --mtp off
 --expert-ram 1`, 24 tokens, la carte tenant 4 Gio en charge mixte), trois exécutions par ligne, chargement compris.
@@ -49,7 +50,7 @@ d'avant. En charge mixte, la génération va de 0,90 à 1,45 fois celle d'avant.
 
 ## Alternatives écartées
 
-- **Tampons gardés par thread ou bloc par lot** : un gain que la mesure ne distingue pas du bruit, pour une durée de vie de plus.
+- **Tampons gardés par thread ou bloc par lot** : au plus 1 % d'écart, dans un sens ou dans l'autre, pour une durée de vie de plus.
 - **Calculer sur place** : mesuré ci-dessus.
 - **Plusieurs pools ou vol de travail** : non essayés ; ils demandent de partager les cœurs entre deux régions, et rien ici ne
   dit combien en donner à chacune.
