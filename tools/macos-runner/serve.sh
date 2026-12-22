@@ -1,6 +1,7 @@
 #!/bin/bash
-# Runs on this Mac the macOS job of the CI that GitHub gives no runner to (docs/adr/0065).
-# launchd starts it every minute (install.sh); it looks once, serves at most one job, and ends.
+# Runs on this Mac the macOS job of the CI that GitHub gives no runner to (docs/adr/0065, docs/adr/0066).
+# launchd starts it every minute (install.sh). It ends at once when nothing waits; otherwise it serves the jobs one after the
+# other and keeps the Mac awake meanwhile. A job that cannot be served yet only keeps it awake on mains power.
 # Written for the bash 3.2 of macOS. Needs gh, logged in with admin rights on the repository.
 #
 # The Mac serves its owner only: the pull requests they opened, whose last push and whose every commit are theirs. Who reviews
@@ -16,7 +17,7 @@ variable="LOCALMIND_MACOS_RUNNER"               # read by runs-on in ci.yml: {"<
 prefix="localmind-macos-"
 here="$(cd "$(dirname "$0")" && pwd)"
 state="$here/state"                             # the run being served: "<run id> <job id> <runner id>"
-skipped="$here/skipped"                         # runs that are not the owner's, or whose workflow does not read the variable
+skipped="$here/skipped"                         # "<run id>/<attempt>" not to look at again: not the owner's, not abandoned, or an old workflow
 api="repos/$repo/actions"
 mkdir -p "$here"
 
@@ -27,6 +28,8 @@ trap 'rm -f "$here/lock"' EXIT
 
 log() { echo "$(date '+%Y-%m-%d %H:%M:%S') $*"; }
 
+on_mains() { grep -q "'AC Power'" <<<"$(pmset -g batt)"; }
+
 # The macOS job of the latest attempt of a run: "<id> <status> <conclusion> <label> <runner> <age in seconds>", "-" for what is empty.
 macos_job() {
     gh api "$api/runs/$1/jobs?filter=latest&per_page=100" --jq ".jobs[] | select(.name == \"$job_name\")
@@ -35,6 +38,12 @@ macos_job() {
 }
 others_running() {
     gh api "$api/runs/$1/jobs?filter=latest&per_page=100" --jq "[.jobs[] | select(.name != \"$job_name\" and .status != \"completed\")] | length"
+}
+# Whether GitHub gave up looking for a runner, which it only tells in words. Answers like the checks below.
+abandoned() {   # abandoned <job>
+    local text
+    text="$(gh api "repos/$repo/check-runs/$1/annotations" --jq '.[].message')" || return 2
+    grep -q "was not acquired by Runner" <<<"$text"
 }
 # Whether a run is still that of the head of its branch: starting an older one again would cancel the newer one.
 current() {
@@ -84,11 +93,15 @@ give_back() {
 }
 
 runner_pid=""
+display_pid=""
 finish() {
+    [ -n "$display_pid" ] && kill "$display_pid" 2>/dev/null
+    display_pid=""
     [ -f "$state" ] || return
     local run runner
     read -r run runner <"$state"
     [ -n "$runner_pid" ] && kill -- "-$runner_pid" 2>/dev/null && wait "$runner_pid" 2>/dev/null
+    runner_pid=""
     if give_back "$run"; then
         [ "$runner" != - ] && gh api -X DELETE "$api/runners/$runner" >/dev/null 2>&1   # gone by itself after its job
         rm -f "$state"
@@ -122,13 +135,13 @@ reads_variable() {   # reads_variable <pull request>
     grep -q "$variable" <<<"$text"
 }
 
-# Whether all the code a run builds is the owner's or already in develop. The run of a pull request builds the merge of its
+# Whether the pull request is open, still at this commit, and all the code a run builds is the owner's or already in develop. The run of a pull request builds the merge of its
 # head with its base, which can be another branch of a stack: both are looked at.
 is_owners() {   # is_owners <pull request> <commit>
-    local author base ref own
-    read -r author base <<<"$(gh api "repos/$repo/pulls/$1" --jq '"\(.user.login) \(.base.ref)"')"
-    [ -n "${base:-}" ] || return 2
-    [ "$author" = "$owner" ] || return 1
+    local author base open head ref own
+    read -r author base open head <<<"$(gh api "repos/$repo/pulls/$1" --jq '"\(.user.login) \(.base.ref) \(.state) \(.head.sha)"' 2>/dev/null)"
+    [ -n "${head:-}" ] || return 2
+    [ "$author" = "$owner" ] && [ "$open" = open ] && [ "$head" = "$2" ] || return 1
     for ref in "$2" "$base"; do
         # At most 250 commits are listed: with more, the count differs and the run is not taken.
         own="$(gh api "repos/$repo/compare/develop...$ref" --jq "([.commits[] | select(.author.login == \"$owner\")] | length) == .total_commits")" || return 2
@@ -136,12 +149,14 @@ is_owners() {   # is_owners <pull request> <commit>
     done
 }
 
-serve() {
+forget() { gh api "$api/runs/$1" --jq '"\(.id)/\(.run_attempt)"' >>"$skipped"; }
+
+serve() {   # serve <run> <"status conclusion" its job was chosen for>
     local run="$1" label config runner id status conclusion now_label taken age i
     label="$prefix$(uuidgen | tr '[:upper:]' '[:lower:]')"
     install_runner || return 1
     read -r id status conclusion now_label taken age <<<"$(macos_job "$run")"
-    [ "$status" = queued ] && [ "$taken" = - ] || return 0   # a hosted runner came meanwhile
+    [ "$taken" = - ] && [ "$status $conclusion" = "$2" ] || return 0   # a hosted runner came meanwhile
 
     offer "$run" "$label" || return 0   # another Mac is taking a job
     echo "$run -" >"$state"
@@ -165,12 +180,16 @@ HOOK
     # sandbox: it runs as the user, and is trusted because its code is theirs.
     mkdir -p "$here/home"
     rm -rf "$here/runner/_work/LocalMind" "$here/runner/_diag"
+    # The window the job opens is only drawn on a display that is on. The runner itself needs nothing: the Mac is already held.
+    caffeinate -u -t 5 &
+    caffeinate -d -w $$ &
+    display_pid=$!
     set -m   # a process group of its own, so that finish() can stop all of it
     (cd "$here/runner" && exec env -i HOME="$here/home" USER="$USER" LOGNAME="$USER" SHELL=/bin/bash LANG=en_US.UTF-8 TMPDIR="${TMPDIR:-/tmp}" \
         PATH=/opt/homebrew/bin:/opt/homebrew/sbin:/usr/bin:/bin:/usr/sbin:/sbin \
         ACTIONS_RUNNER_HOOK_JOB_STARTED="$here/accept.sh" \
         HOMEBREW_NO_AUTO_UPDATE=1 HOMEBREW_NO_INSTALL_UPGRADE=1 HOMEBREW_NO_INSTALL_CLEANUP=1 HOMEBREW_NO_ENV_HINTS=1 \
-        /usr/bin/caffeinate -ims ./run.sh --jitconfig "$config") >"$here/runner.log" 2>&1 &
+        ./run.sh --jitconfig "$config") >"$here/runner.log" 2>&1 &
     runner_pid=$!
     set +m
 
@@ -183,7 +202,7 @@ HOOK
         [ "$taken" = taken ] && [ "$now_label" = "$label" ] && break
         if [ "$status" = queued ] && [ "$now_label" != "$label" ] && [ "$i" -gt 6 ]; then
             log "run $run: its workflow does not ask for this runner"
-            echo "$run" >>"$skipped"
+            forget "$run"
             return 1
         fi
         kill -0 "$runner_pid" 2>/dev/null || { log "the runner stopped, see $here/runner.log"; return 1; }
@@ -191,8 +210,12 @@ HOOK
     withdraw "$run"   # read once: a later manual rerun asks for a hosted runner again
     [ "$taken" = taken ] || { log "run $run: the job never reached the runner"; return 1; }
     log "run $run: running here as job $id"
-    wait "$runner_pid"
+    while kill -0 "$runner_pid" 2>/dev/null; do
+        sleep 5
+    done
     runner_pid=""
+    [ -n "$display_pid" ] && kill "$display_pid" 2>/dev/null
+    display_pid=""
     for i in 1 2 3 4 5 6; do
         read -r id status conclusion now_label taken age <<<"$(macos_job "$run")"
         # Served to its end, whatever the result: nothing is left for finish() to repair.
@@ -210,21 +233,66 @@ if [ -f "$state" ]; then
 fi
 [ "${1:-}" = --clean ] && exit 0   # only that (install.sh --uninstall)
 
-for status in queued in_progress; do
-    gh api "$api/workflows/ci.yml/runs?status=$status&per_page=100" --jq ".workflow_runs[]
-        | select(.head_repository.full_name == \"$repo\" and .event == \"pull_request\" and .actor.login == \"$owner\" and (now - (.run_started_at | fromdate)) >= $delay)
-        | select(.pull_requests[0]) | \"\(.run_started_at) \(.id) \(.pull_requests[0].number) \(.head_sha)\"" || exit 1
-done | sort | while read -r _ run pull commit; do
-    grep -qx "$run" "$skipped" 2>/dev/null && continue
-    read -r id status conclusion label taken age <<<"$(macos_job "$run")"
-    [ "${status:-}" = queued ] && [ "$taken" = - ] && [ "$age" -ge "$delay" ] || continue
-    [ "$(others_running "$run")" = 0 ] || continue   # cancelling would lose what the other systems are doing
-    is_owners "$pull" "$commit" && reads_variable "$pull"
+# Writes in "chosen" the job to serve, and nothing when none can be now. Answers 0 when a job of the owner waits, 1 when none
+# does, 2 when GitHub did not answer. A run that failed is looked at for a day: GitHub may have given up while the Mac slept.
+look() {
+    local waiting=1 job status run attempt pull commit id conclusion label taken age
+    : >"$here/chosen"
+    for status in queued in_progress failure; do
+        gh api "$api/workflows/ci.yml/runs?status=$status&per_page=100" --jq ".workflow_runs[]
+            | select(.head_repository.full_name == \"$repo\" and .event == \"pull_request\" and .actor.login == \"$owner\")
+            | select(.status != \"completed\" or (now - (.run_started_at | fromdate)) < 86400)
+            | select(.pull_requests[0]) | \"\(.run_started_at) \(.id) \(.run_attempt) \(.pull_requests[0].number) \(.head_sha)\"" || return 2
+    done >"$here/runs"
+    while read -r _ run attempt pull commit; do
+        grep -qx "$run/$attempt" "$skipped" 2>/dev/null && continue
+        job="$(macos_job "$run")" || { waiting=0; continue; }
+        read -r id status conclusion label taken age <<<"$job"
+        [ -n "${age:-}" ] || continue
+        case "$status $conclusion $taken" in
+            "queued - -") ;;
+            "completed cancelled -")
+                abandoned "$id"
+                case $? in
+                    0) ;;
+                    1) echo "$run/$attempt" >>"$skipped"; continue ;;
+                    *) continue ;;
+                esac ;;
+            completed*) [ "$(others_running "$run")" = 0 ] && echo "$run/$attempt" >>"$skipped"; continue ;;
+            *) continue ;;
+        esac
+        is_owners "$pull" "$commit" && reads_variable "$pull"
+        case $? in
+            0) waiting=0 ;;
+            1) echo "$run/$attempt" >>"$skipped"; continue ;;
+            *) [ "$status" = queued ] && waiting=0; continue ;;   # an ended one may never get its answer: not a reason to stay awake
+        esac
+        [ "$age" -ge "$delay" ] || continue
+        [ "$(others_running "$run")" = 0 ] || continue   # cancelling would lose what the other systems are doing
+        echo "$run $status $conclusion" >"$here/chosen"
+        break
+    done < <(sort "$here/runs")
+    return $waiting
+}
+
+awake=""
+failures=0
+while true; do
+    look
     case $? in
-        0) echo "$run"; break ;;
-        1) echo "$run" >>"$skipped" ;;
+        0) failures=0 ;;
+        1) break ;;
+        *) failures=$((failures + 1)); [ "$failures" -lt 5 ] || break ;;
     esac
-done >"$here/chosen"
-run="$(head -1 "$here/chosen")"
-[ -n "$run" ] && serve "$run"
+    read -r run status conclusion <"$here/chosen" || run=""
+    [ -n "$run" ] || on_mains || break   # on battery, waiting is left to the next start by launchd
+    [ -n "$awake" ] || { caffeinate -is -w $$ & awake=$!; }   # until this script ends, whatever the way
+    if [ -n "$run" ]; then
+        serve "$run" "$status $conclusion"
+        finish   # nothing to do when the job was served to its end
+        [ -f "$state" ] && exit 1
+    fi
+    sleep 60 &
+    wait $!   # not in the foreground, where a signal would wait for its end
+done
 exit 0
