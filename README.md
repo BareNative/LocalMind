@@ -67,6 +67,7 @@ The interface is currently in French.
 | Mistral 5 Nano engine on the CPU (reference) | works: text, reasoning, FP8 emulation of the training |
 | OpenAI-compatible HTTP API (streaming, separate reasoning, function calling) | works locally; tested with OpenAI's Python client |
 | Vulkan GPU engine: trunk and head in VRAM, expert cache filled on demand, missing experts computed by the CPU | works on Radeon (RADV), on a GeForce RTX 4060 Ti (Windows) and on an Apple M2 with 16 GB (MoltenVK), without expert cache on the last; not yet tried on Intel |
+| HIP engine for AMD cards, chosen with `--device-api hip` ([measurements](docs/inference/hip.md), in French) | optional, Linux only, built with `-DLOCALMIND_HIP=ON`; tried on a Radeon AI PRO R9700 alone; goes back to Vulkan, and says why, when it cannot run |
 | Multi-token prediction (MTP): three drafted tokens judged by the trunk | works; faster on the CPU, no gain on the GPU, where it is therefore not loaded ([ADR 0010](docs/adr/0010-charger-le-drafter-la-ou-il-accelere.md), [ADR 0025](docs/adr/0025-mtp-quand-la-carte-ne-garde-qu-une-partie-des-experts.md)) |
 | SSD tier: experts that do not fit in RAM read with direct I/O into a RAM arena ([ADR 0013](docs/adr/0013-lectures-directes-des-experts.md)) | works on Linux, Windows and macOS |
 | Expert usage profile kept from one session to the next used by the planner and to fill the expert caches at load ([ADR 0014](docs/adr/0014-profil-d-usage-des-experts.md)) | works |
@@ -141,6 +142,9 @@ ctest --test-dir build
 
 WebFront is taken from `../WebFront` if it exists, and downloaded otherwise. cppmcache is used as compiler launcher if it
 is found (`-DLOCALMIND_CPPMCACHE=<path>` to point to it, `OFF` to do without).
+
+`-DLOCALMIND_HIP=ON` adds the HIP backend for AMD cards on Linux: it needs the
+HIP 7 headers (`libamdhip64-dev`) to build, and ROCm only when it is used.
 
 ### Run
 
