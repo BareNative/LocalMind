@@ -51,7 +51,7 @@ offer() {   # offer <run> <label>
 }
 withdraw() {   # withdraw <run>: only what was offered for it; fails when it may still stand
     local value
-    value="$(gh api "$api/variables?per_page=30" --jq "[.variables[] | select(.name == \"$variable\") | .value][0] // \"\"")" || return 1
+    value="$(gh api --paginate "$api/variables?per_page=30" --jq ".variables[] | select(.name == \"$variable\") | .value")" || return 1
     case "$value" in *"\"$1\""*) gh api -X DELETE "$api/variables/$variable" >/dev/null || return 1 ;; esac
 }
 
