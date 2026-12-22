@@ -9,6 +9,7 @@
 
 #include <algorithm>
 #include <array>
+#include <atomic>
 #include <chrono>
 #include <cmath>
 #include <bit>
@@ -19,8 +20,10 @@
 #include <limits>
 #include <stdexcept>
 #include <random>
+#include <span>
 #include <string>
 #include <string_view>
+#include <thread>
 #include <type_traits>
 #include <utility>
 #include <vector>
@@ -334,6 +337,113 @@ const Scenario integerSpeed{"Speed of the expert products", [] {
                     std::printf("%zu experts on %s: %s %.0f us\n", slots.size(), device->name().c_str(), integer ? "W4A8" : "float", took);
                 }
             }
+        });
+    });
+}};
+
+// The buffers an expert batch allocates, against buffers kept by each thread and against one arena block read through
+// views. It prints; it fails only if the variants disagree on the bits.
+const Scenario expertBuffers{"Cost of the buffers and of the dispatch of an expert batch", [] {
+    const bool asked = std::getenv("LOCALMIND_TEST_TIMING") != nullptr;
+    given("the ten experts of a token of Mistral 5 Nano with random weights", [&] {
+        then("each way of holding their buffers is timed and gives the same bits", [&] {
+            if (!asked) skip("LOCALMIND_TEST_TIMING is not set");
+            using namespace lm::kernels;
+            constexpr std::size_t latent = 768, hidden = 4096, experts = 10;
+            std::mt19937                    random(23);
+            std::normal_distribution<float> normal(0.0F, 1.0F);
+            struct Weights {
+                std::vector<std::uint8_t> w1, s1, w2, s2;
+            };
+            std::vector<Weights> weights(experts);   // each expert its own, as routed experts have
+            for (auto& w : weights) {
+                w = {std::vector<std::uint8_t>(hidden * latent / 2), std::vector<std::uint8_t>(hidden * latent / 32),
+                     std::vector<std::uint8_t>(latent * hidden / 2), std::vector<std::uint8_t>(latent * hidden / 32)};
+                for (auto* codes : {&w.w1, &w.w2})
+                    for (auto& c : *codes) c = static_cast<std::uint8_t>(random());
+                for (auto* scales : {&w.s1, &w.s2})
+                    for (auto& e : *scales) e = static_cast<std::uint8_t>(120 + random() % 4);
+            }
+            std::vector<float> in(latent);
+            for (auto& v : in) v = normal(random);
+
+            // One expert on the integer path, as the engine computes it, in buffers it is given.
+            const auto expert = [&](const Weights& w, std::span<float> mid, std::span<std::int8_t> values, std::span<float> scales, float* out) {
+                quantizeInt8(in.data(), latent, values.data(), scales.data());
+                matvecW4A8(w.w1.data(), w.s1.data(), hidden, latent, values.data(), scales.data(), mid.data());
+                for (auto& v : mid) v = roundBf16(v);
+                clampedRelu2(mid.data(), hidden, 16.0F);
+                quantizeInt8(mid.data(), hidden, values.data(), scales.data());
+                matvecW4A8(w.w2.data(), w.s2.data(), latent, hidden, values.data(), scales.data(), out);
+            };
+            const auto best = [](const auto& pass) {
+                double fastest = 1e9;
+                for (int i = 0; i < 40; ++i) {
+                    const auto start = std::chrono::steady_clock::now();
+                    pass();
+                    fastest = std::min(fastest, std::chrono::duration<double>(std::chrono::steady_clock::now() - start).count());
+                }
+                return fastest * 1e6;
+            };
+
+            std::vector<float> allocated(experts * latent), kept(experts * latent), viewed(experts * latent);
+            // As the engine: a `hidden` per task, the int8 form and its scales per expert.
+            const double perCall = best([&] {
+                parallelFor(experts, 1, [&](std::size_t begin, std::size_t end) {
+                    std::vector<float> mid(hidden);
+                    for (std::size_t k = begin; k < end; ++k) {
+                        std::vector<std::int8_t> values(hidden);
+                        std::vector<float>       scales(hidden / 32);
+                        expert(weights[k], mid, values, scales, allocated.data() + k * latent);
+                    }
+                });
+            });
+            const double perThread = best([&] {
+                parallelFor(experts, 1, [&](std::size_t begin, std::size_t end) {
+                    thread_local std::vector<float>       mid(hidden), scales(hidden / 32);
+                    thread_local std::vector<std::int8_t> values(hidden);
+                    for (std::size_t k = begin; k < end; ++k) expert(weights[k], mid, values, scales, kept.data() + k * latent);
+                });
+            });
+            // One block per batch, allocated once, each expert reading its part of it through spans.
+            constexpr std::size_t    stride = hidden + hidden / 32;
+            std::vector<float>       floats(experts * stride);
+            std::vector<std::int8_t> bytes(experts * hidden);
+            const double perBatch = best([&] {
+                parallelFor(experts, 1, [&](std::size_t begin, std::size_t end) {
+                    for (std::size_t k = begin; k < end; ++k) {
+                        const auto mine = std::span(floats).subspan(k * stride, stride);
+                        expert(weights[k], mine.first(hidden), std::span(bytes).subspan(k * hidden, hidden), mine.subspan(hidden), viewed.data() + k * latent);
+                    }
+                });
+            });
+            expect(allocated == kept && allocated == viewed, "the three hold the same bits");
+
+            // What the allocations cost on their own (the pointers escape, or the compiler removes them), and what sending ten
+            // empty tasks to the pool costs, the workers asleep as they are between two layers.
+            std::atomic<std::size_t> touched{0};
+            static const void* volatile escaped = nullptr;
+            const double allocations = best([&] {
+                for (std::size_t k = 0; k < experts; ++k) {
+                    std::vector<float>       mid(hidden), scales(hidden / 32);
+                    std::vector<std::int8_t> values(hidden);
+                    escaped = mid.data();
+                    escaped = scales.data();
+                    escaped = values.data();
+                }
+            });
+            std::vector<double> sent;
+            for (int i = 0; i < 41; ++i) {
+                std::this_thread::sleep_for(std::chrono::milliseconds(2));
+                const auto start = std::chrono::steady_clock::now();
+                parallelFor(experts, 1, [&](std::size_t begin, std::size_t end) { touched += end - begin; });
+                sent.push_back(std::chrono::duration<double>(std::chrono::steady_clock::now() - start).count() * 1e6);
+            }
+            std::nth_element(sent.begin(), sent.begin() + 20, sent.end());
+            std::printf("expert batch on %u threads (%s): allocated per call %.0f us, kept per thread %.0f us, one block and views %.0f us\n",
+                        threads(), integerPathName(integerPath()), perCall, perThread, perBatch);
+            std::printf("expert batch: its allocations alone %.1f us, sending ten empty tasks %.1f us (median)\n", allocations, sent[20]);
+            expect(touched > 0, "the measures ran");
         });
     });
 }};
