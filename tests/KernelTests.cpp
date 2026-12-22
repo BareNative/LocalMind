@@ -21,6 +21,7 @@
 #include <random>
 #include <string>
 #include <string_view>
+#include <type_traits>
 #include <utility>
 #include <vector>
 
@@ -233,7 +234,7 @@ const Scenario integerProducts{"W4A8 integer products", [] {
                 {   // weights, scales, activations and their scales one element past the start of their buffers
                     const auto shifted = [](const auto& from) {
                         auto to = from;
-                        to.insert(to.begin(), {});
+                        to.insert(to.begin(), typename std::remove_cvref_t<decltype(from)>::value_type{});
                         return to;
                     };
                     const auto         c = shifted(codes), s = shifted(scales);
