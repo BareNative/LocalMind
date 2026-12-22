@@ -20,10 +20,12 @@ src/core/            le cœur, en modules C++23 (aucun en-tête propre ; les en-
     HardwareBench.cpp                  débits mémoire et SSD
     Gpu.cpp                            Vulkan : adaptateurs, budget mémoire, débit hôte <-> GPU
     UploadRoutes.cpp                   mesure des voies de l'arène de l'hôte vers la carte : transit, pages verrouillées ou importées
-  Streams.cppm         lm.streams    ce que le calcul demande à une API à flux, à événements et à adresses : le contexte que HIP fournit
+  Streams.cppm         lm.streams    ce que le calcul demande à une API à flux, à événements et à adresses : le contexte que HIP et Metal fournissent
   Hip.cppm             lm.hip        cartes AMD vues par HIP, cibles pour lesquelles les noyaux sont compilés (ADR 0060)
     HipRuntime.cpp                     le runtime HIP, ouvert à l'exécution
     HipContext.cpp                     une carte : mémoire, flux, événements, noyaux de hip/*.hip compilés par hiprtc
+  Metal.cppm           lm.metal      GPU des puces Apple vus par Metal, ce que LocalMind leur demande (ADR 0072)
+    MetalContext.cpp                   un GPU : mémoire, files, événements, noyaux de metal/*.metal compilés par Metal
   Layout.cppm          lm.layout     tailles vérifiées, tranches, fenêtres de fichier et plans des matrices de poids (ADR 0042)
   Scratch.cppm         lm.scratch   tampons temporaires d'une session : arène bornée, réutilisée, avec son pic et son remplissage
   Segment.cppm         lm.segment   segments : plages lues et écrites, ordre qu'elles imposent, choix du backend (ADR 0052)
