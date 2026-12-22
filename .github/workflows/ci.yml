@@ -195,7 +195,7 @@ jobs:
           cmake --build build-experiments
           for experiment in features simd_blocks accessors senders; do
             program="build-experiments/experiment_$experiment"
-            if [ -x "$program" ] || [ -x "$program.exe" ]; then "$program"; fi
+            if [ -x "$program" ] || [ -x "$program.exe" ]; then "$program" || exit 1; fi
           done
 
       # The Vulkan products (matrices, experts) and the GPU engine on synthetic checkpoints are compared with the CPU ones on

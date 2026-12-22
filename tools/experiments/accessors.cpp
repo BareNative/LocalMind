@@ -14,6 +14,7 @@
 #include <cstdio>
 #include <cstring>
 #include <mdspan>
+#include <memory>
 #include <new>
 #include <random>
 #include <span>
@@ -26,9 +27,12 @@ int main() {
     return 0;
 #else
     constexpr std::size_t rows = 4096, columns = 760, stride = 768, alignment = 64;   // 8 floats of padding per row
-    struct alignas(alignment) Line { float values[16]; };
-    std::vector<Line>  storage(rows * stride / 16), activation((stride + 15) / 16);
-    float *const       w = storage.front().values, *const x = activation.front().values;
+    struct Free {
+        void operator()(float* p) const { ::operator delete[](p, std::align_val_t{alignment}); }
+    };
+    const auto aligned = [](std::size_t count) { return std::unique_ptr<float[], Free>(new (std::align_val_t{alignment}) float[count]); };
+    const auto storage = aligned(rows * stride), activation = aligned(stride);   // one array each: every index stays inside it
+    float *const w = storage.get(), *const x = activation.get();
     std::mt19937       random(31);
     std::normal_distribution<float> normal(0.0F, 1.0F);
     for (std::size_t i = 0; i < rows * stride; ++i) w[i] = normal(random);
