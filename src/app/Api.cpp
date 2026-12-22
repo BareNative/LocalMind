@@ -1294,6 +1294,7 @@ std::string readCapability(const std::string& target) {
         Json out = Json::object().set("files", std::move(files)).set("latencies", std::move(times)).set("hardware", hw::toJson(hw::catalogue(hw::probe())));
         if (const auto limit = readcaps::lockLimit())
             out.set("lockedMemoryLimit", limit->unlimited ? Json("unlimited") : Json(limit->bytes));
+        if (const auto set = readcaps::workingSet()) out.set("workingSet", Json::object().set("minimumBytes", set->minimum).set("maximumBytes", set->maximum));
         return out.dump();
     }
     catch (const std::exception& e) {

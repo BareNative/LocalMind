@@ -59,6 +59,9 @@ const Scenario fileCapability{"A weight file is described with what reading it c
         const bool mounted = statfs(path.string().c_str(), &volume) == 0 && std::string_view(volume.f_mntfromname).starts_with("/dev/");
         expect(file.device.empty() != mounted, "the device the volume is mounted from, when there is one");
 #endif
+#if defined(_WIN32)
+        expect(file.device.starts_with("PhysicalDrive") || file.device.empty(), "the disk under the volume, when it is a single one");
+#endif
         const auto times = readcaps::latencies(path.string(), {4096, 1 << 20}, {1, 2}, 4);
         expect(times.size() == 2 && times[0].size == 4096 && times[0].depth == 1 && times[1].depth == 2, "each depth of the size that fits");
         expect(times[0].p95Ms >= times[0].p50Ms && times[0].GBps > 0, "with their spread");
@@ -75,12 +78,15 @@ const Scenario fileCapability{"A weight file is described with what reading it c
 
 const Scenario lockedMemory{"The memory a process may lock is told where the system states it", [] {
     given("the limit of this process", [] {});
-    then("Linux and macOS state one, Windows none", [] {
+    then("each system states one, Windows from the working set of the process", [] {
         const auto limit = readcaps::lockLimit();
-#if defined(_WIN32)
-        expect(!limit, "no such limit");
-#else
+        const auto set   = readcaps::workingSet();
         expect(limit.has_value(), "a limit, which may be zero, or none at all");
+#if defined(_WIN32)
+        expect(set.has_value() && set->minimum > 0 && set->minimum <= set->maximum, "the working set");
+        expect(!limit->unlimited && limit->bytes == set->minimum, "its minimum bounds what may be locked");
+#else
+        expect(!set, "no working set to state");
 #endif
     });
 }};

@@ -62,8 +62,10 @@ la commande échoue s'ils diffèrent (ADR 0004).
 | `direct`, `refusal` | une lecture directe d'un bloc a été servie, sinon la raison | oui | oui | oui |
 | `offsetAlignment`, `memoryAlignment` | ce que le système demande aux positions et longueurs, et aux adresses | `statx` (noyau 6.1) | secteur logique | rien n'est demandé |
 | `filesystem` | le système de fichiers | oui | oui | oui |
-| `device` | le périphérique bloc, ou ce d'où le volume est monté | oui | non | oui |
-| `raid`, `rotational` | le niveau d'un volume logiciel, un disque qui tourne | oui | non | non |
+| `device` | le périphérique bloc, ce d'où le volume est monté, ou le disque sous le volume | oui | oui | oui |
+| `bus` | par où ce disque est relié (`nvme`, `sata`…) | non | oui | non |
+| `raid` | le niveau d'un volume logiciel | oui | non | non |
+| `rotational` | un disque qui tourne | oui | oui | non |
 
 Ce que le système ne dit pas est absent, jamais supposé. Un alignement demandé plus grand que les 4096 octets du moteur est
 un refus. Puis, sur le plus gros fichier : la durée et le débit de lectures à des places tirées au hasard, pour 4 Kio,
@@ -71,8 +73,9 @@ un refus. Puis, sur le plus gros fichier : la durée et le débit de lectures à
 
 La commande joint aussi `hardware`, l'inventaire de [lm.hw](../../src/core/Hardware.cppm) : les accélérateurs, chacun une
 fois quel que soit le nombre d'API qui le montrent, et les domaines mémoire dont ils allouent. `lockedMemoryLimit` est ce
-que le processus peut verrouiller, et donc enregistrer auprès du système (`RLIMIT_MEMLOCK` ; Linux et macOS, `unlimited`
-quand il n'y a pas de limite ; absent sous Windows).
+que le processus peut verrouiller, et donc enregistrer auprès du système (`RLIMIT_MEMLOCK` sous Linux et macOS, `unlimited` quand il n'y a pas de limite ; sous Windows, la taille de travail
+minimale du processus, que `VirtualLock` ne dépasse pas et qu'il peut relever lui-même). Sous Windows, `workingSet`
+donne aussi les tailles de travail minimale et maximale du processus.
 
 La fiche des fichiers est jointe au résultat du banc. Le planificateur ne la lit pas : ses domaines mémoire et ses
 accélérateurs viennent de l'inventaire de #196.
