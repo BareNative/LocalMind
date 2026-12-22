@@ -26,7 +26,8 @@ src/core/            le cœur, en modules C++23 (aucun en-tête propre ; les en-
   Execution.cppm       lm.execution tickets par file, allocations possédées, dépendances, annulation et perte de carte (ADR 0053)
   Session.cppm         lm.session   emplacements à génération et état d'une session, publié quand chaque propriétaire a fini (ADR 0054)
   DirectIo.cppm        lm.io         lectures qui contournent le cache de pages, mémoire alignée
-  ExpertStore.cppm     lm.experts    arène RAM des experts routés, remplie par des lectures directes (ADR 0013), SSD tenu éveillé sous Linux (ADR 0027)
+  Reads.cppm           lm.reads      voie de lecture de l'arène : contrat soumission/complétion, réserve de fils en lectures directes (ADR 0048)
+  ExpertStore.cppm     lm.experts    arène RAM des experts routés, remplie par une voie de lecture (ADR 0013), SSD tenu éveillé sous Linux (ADR 0027)
   Profile.cppm         lm.profile    profil d'usage des experts, gardé d'une session à l'autre (ADR 0014)
   Gguf.cppm            lm.gguf       conteneur GGUF : métadonnées et table des tenseurs, lus des premiers octets (ADR 0019)
   Timeline.cppm        lm.timeline   spans d'une génération tracée : segments, files, domaines mémoire, attentes exposées (ADR 0039)
