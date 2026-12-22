@@ -20,6 +20,7 @@ module;
 #include <utility>
 #include <vector>
 export module lm.engine;
+import lm.compute;
 import lm.json;
 import lm.model;
 import lm.routes;
@@ -36,6 +37,8 @@ struct LoadOptions {
     unsigned     threads = 0;   // 0: the physical cores
     /// Vulkan index of the adapter that holds the trunk and computes its products; -1: CPU only.
     int           gpu = -1;
+    /// What drives that adapter. HIP falls back to Vulkan when it cannot; description() then says why ("deviceFallback").
+    compute::Api  deviceApi = compute::Api::vulkan;
     /// Device memory the engine may use; 0: what the adapter reports as free, minus a margin.
     std::uint64_t vramBudgetBytes = 0;
     /// A cap on that budget, 0: none. A unified memory needs it: the heap the adapter reports there is the memory the
@@ -227,7 +230,7 @@ public:
     /// Whether generate() takes messages that show images; it throws for one otherwise.
     virtual bool             acceptsImages() const { return false; }
     virtual Stats            stats() const = 0;
-    /// Where the model runs: {backend, device, vramBytes, threads}.
+    /// Where the model runs: {backend, device, deviceFallback, vramBytes, threads}.
     virtual Json             description() const = 0;
     /// Tokens the context can hold (prompt and answer); 0 when the engine sets no limit.
     virtual std::uint64_t    contextWindow() const { return 0; }

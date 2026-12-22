@@ -37,6 +37,7 @@
 
 import lm.compute;
 import lm.engine;
+import lm.hip;
 import lm.hw;
 import lm.image;
 import lm.json;
@@ -47,6 +48,8 @@ import lm.util;
 import lm.vision;
 
 using namespace webfront::bdd;
+
+#include "Adapters.hpp"
 using lm::Json;
 
 namespace {
@@ -133,11 +136,11 @@ const Scenario visionOnDevice{"The vision tower computed with a GPU gives the em
         const lm::vision::Tower tower(tinyTower(), weightsOf(file, held));
         const bool              softwareGpu = std::getenv("LOCALMIND_TEST_SOFTWARE_GPU") != nullptr;
         int                     tested      = 0;
-        for (const auto& gpu : lm::hw::enumerateVulkan()) {
+        for (const auto& gpu : adapters()) {
             if (gpu.kind == lm::hw::GpuKind::software && !softwareGpu) continue;
             // Once as the memory is, once flushed and invalidated by hand, as memory that is not coherent asks.
             for (const auto host : {lm::compute::HostMemory::asFound, lm::compute::HostMemory::flushed}) {
-                const auto device      = lm::compute::open(gpu.vulkanIndex, 0, host);
+                const auto device      = gpu.api == lm::compute::Api::hip ? gpu.open() : lm::compute::open(gpu.vulkanIndex, 0, host);
                 auto       accelerator = lm::vision::acceleratorOf(*device);
                 // Counted, so that a silent return to the CPU does not pass for the device.
                 int        products = 0, attentions = 0;

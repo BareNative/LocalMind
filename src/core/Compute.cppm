@@ -340,6 +340,18 @@ std::unique_ptr<Device> open(int vulkanIndex, std::uint64_t bindingRange = 0, Ho
 /// Opens the device of that index of lm::hip::runtime(); throws std::runtime_error with the reason when it cannot. The host memory it
 /// shares is always coherent, and an address has 64 bits there: neither HostMemory nor a binding range applies.
 std::unique_ptr<Device> openHip(int hipIndex);
+/// The API a device is driven by.
+enum class Api { vulkan, hip };
+/// What openWith() gave: the device, the API it runs on, and why it is not the one asked for (in French; empty when it is).
+struct Opened {
+    std::unique_ptr<Device> device;
+    Api                     api = Api::vulkan;
+    std::string             instead;
+};
+/// Opens the adapter of that Vulkan index through the API asked for. HIP drives the card at the same place of the machine; when it cannot
+/// (LocalMind built without it, no runtime, a card it does not take, kernels that do not compile), Vulkan does, and `instead` says why.
+Opened openWith(Api wanted, int vulkanIndex, HostMemory hostMemory = HostMemory::asFound);
+
 /// True when LocalMind was built with the GPU engine.
 bool available();
 

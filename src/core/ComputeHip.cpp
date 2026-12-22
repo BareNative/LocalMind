@@ -29,6 +29,7 @@ module;
 module lm.compute;
 import lm.execution;
 import lm.hip;
+import lm.hw;
 import lm.kernels;
 import lm.layout;
 import lm.segment;
@@ -966,6 +967,25 @@ namespace {
 
 std::unique_ptr<Device> openHip(int hipIndex) {
     return std::make_unique<HipDevice>(hip::openContext(hipIndex));
+}
+
+Opened openWith(Api wanted, int vulkanIndex, HostMemory hostMemory) {
+    std::string instead;
+    if (wanted == Api::hip) {
+        try {
+            const auto& runtime = hip::runtime();
+            if (!runtime.unavailable.empty()) throw std::runtime_error(runtime.unavailable);
+            const auto  adapters = hw::enumerateVulkan();
+            const auto  asked    = std::ranges::find(adapters, vulkanIndex, &hw::Gpu::vulkanIndex);
+            const auto* card     = asked == adapters.end() ? nullptr : hip::at(runtime, asked->pciAddress);
+            if (card == nullptr) throw std::runtime_error("HIP ne montre pas cette carte");
+            return {openHip(card->index), Api::hip, {}};
+        }
+        catch (const std::exception& error) {
+            instead = error.what();
+        }
+    }
+    return {open(vulkanIndex, 0, hostMemory), Api::vulkan, std::move(instead)};
 }
 
 }   // namespace lm::compute

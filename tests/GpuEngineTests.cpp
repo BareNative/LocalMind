@@ -20,11 +20,13 @@
 #include <fstream>
 #include <iterator>
 #include <limits>
+#include <memory>
 #include <random>
 #include <span>
 #include <stdexcept>
-#include <system_error>
 #include <string>
+#include <system_error>
+#include <utility>
 #include <vector>
 
 #include <webfront/testing/bdd/Core.hpp>
@@ -34,10 +36,13 @@
 
 import lm.compute;
 import lm.engine;
+import lm.hip;
 import lm.hw;
 import lm.tokenizer;
 
 using namespace webfront::bdd;
+
+#include "Adapters.hpp"
 
 namespace {
 
@@ -75,18 +80,18 @@ std::vector<std::int32_t> generate(lm::engine::Engine& engine, const std::string
     return ids;
 }
 
-/// Runs `check` on every Vulkan adapter (software ones only on request) with the engine of the CPU as the reference.
-void onEveryAdapter(void (*check)(const lm::model::ModelInfo&, int)) {
+/// Runs `check` on every adapter, through each API that drives it (software ones only on request) with the engine of the CPU as the reference.
+void onEveryAdapter(void (*check)(const lm::model::ModelInfo&, const Adapter&)) {
     const bool softwareGpu    = std::getenv("LOCALMIND_TEST_SOFTWARE_GPU") != nullptr;
     int        tested         = 0;
     int        softwareTested = 0;
     if (lm::compute::available()) {
         const tiny::Checkpoint checkpoint;
         const auto             info = checkpoint.info();
-        for (const auto& gpu : lm::hw::enumerateVulkan()) {
+        for (const auto& gpu : adapters()) {
             if (gpu.kind == lm::hw::GpuKind::software && !softwareGpu) continue;
             std::printf("GPU programs on %s\n", gpu.name.c_str());
-            check(info, gpu.vulkanIndex);
+            check(info, gpu);
             ++tested;
             if (gpu.kind == lm::hw::GpuKind::software) ++softwareTested;
         }
@@ -96,10 +101,11 @@ void onEveryAdapter(void (*check)(const lm::model::ModelInfo&, int)) {
 }
 
 /// Every way the engine reads tokens, the recurrent state following on the device as it does on the host.
-void everyReading(const lm::model::ModelInfo& info, int gpu) {
+void everyReading(const lm::model::ModelInfo& info, const Adapter& gpu) {
     lm::engine::LoadOptions options;
     const auto              cpu = lm::engine::load(info, options);
-    options.gpu                 = gpu;
+    options.gpu                 = gpu.vulkanIndex;
+    options.deviceApi           = gpu.api;
     const auto device           = lm::engine::load(info, options);
     expect(device->description()["mixersOnDevice"].asNumber() == 2, "both GDP mixers of the checkpoint run on the adapter");
     expect(device->description()["feedForwardsOnDevice"].asNumber() > 0, "and its feed-forward sublayers");
@@ -198,6 +204,39 @@ void everyReading(const lm::model::ModelInfo& info, int gpu) {
 const Scenario mixersOnGpu{"The mixers on the GPU read tokens as the CPU engine does", [] {
     given("every Vulkan adapter and a NemoChonk checkpoint of random weights", [&] {
         then("with the recurrent state on the adapter, every reading gives the logits of the CPU engine", [&] { onEveryAdapter(everyReading); });
+    });
+}};
+
+/// Asked for HIP, the engine runs on it or says why it does not, and computes the same either way.
+const Scenario apiFallback{"An engine asked for HIP where it cannot run computes with Vulkan and says why", [] {
+    given("every Vulkan adapter, and the HIP runtime as this machine has it", [] {});
+    then("the engine answers as with Vulkan, on HIP or with the reason it is not", [] {
+        if (!lm::compute::available()) return skip("built without the GPU engine");
+        const bool             softwareGpu = std::getenv("LOCALMIND_TEST_SOFTWARE_GPU") != nullptr;
+        const tiny::Checkpoint checkpoint;
+        const auto             info = checkpoint.info();
+        int                    tested = 0, fellBack = 0;
+        for (const auto& gpu : lm::hw::enumerateVulkan()) {
+            if (gpu.kind == lm::hw::GpuKind::software && !softwareGpu) continue;
+            lm::engine::LoadOptions options;
+            options.gpu         = gpu.vulkanIndex;
+            const auto vulkan   = lm::engine::load(info, options);
+            options.deviceApi   = lm::compute::Api::hip;
+            const auto asked    = lm::engine::load(info, options);
+            const auto told     = asked->description();
+            const bool onHip    = told["backend"].asString() == "hip";
+            const auto reason   = told["deviceFallback"].asString();
+            std::printf("HIP asked for on %s: %s\n", gpu.name.c_str(), onHip ? "used" : reason.c_str());
+            expect(onHip == reason.empty() && (onHip || told["backend"].asString() == "vulkan"), "HIP, or Vulkan with a reason");
+            expect(vulkan->description()["deviceFallback"].asString().empty(), "nothing to say of an engine asked for Vulkan");
+            const auto ids = asked->tokenizer().encode("A library opens at nine.");
+            const auto one = feed(*vulkan, ids), other = feed(*asked, ids);
+            expect(onHip ? difference(one, other) < 1e-3 : one == other, "the logits of Vulkan");
+            ++tested;
+            fellBack += onHip ? 0 : 1;
+        }
+        if (tested == 0) return skip("no Vulkan adapter other than a software rasteriser");
+        if (softwareGpu) expect(fellBack > 0, "a software adapter is not a card of HIP");
     });
 }};
 

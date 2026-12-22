@@ -8,24 +8,25 @@
 // LLM: tests/TinyDense.hpp writes the files; the engine that reads the BF16 checkpoint is the reference (docs/adr/0004, 0030)
 
 #include <algorithm>
-#include <chrono>
-#include <thread>
 #include <bit>
-#include <cstring>
-#include <filesystem>
-#include <random>
-#include <system_error>
+#include <chrono>
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
+#include <cstring>
+#include <filesystem>
 #include <fstream>
 #include <functional>
-#include <stdexcept>
 #include <memory>
+#include <random>
 #include <span>
+#include <stdexcept>
 #include <string>
+#include <system_error>
+#include <thread>
+#include <utility>
 #include <vector>
 
 #include <webfront/testing/bdd/Core.hpp>
@@ -34,7 +35,9 @@
 #include "Support.hpp"
 #include "TinyDense.hpp"
 
+import lm.compute;
 import lm.engine;
+import lm.hip;
 import lm.hub;
 import lm.hw;
 import lm.json;
@@ -42,6 +45,8 @@ import lm.model;
 import lm.util;
 
 using namespace webfront::bdd;
+
+#include "Adapters.hpp"
 
 namespace {
 
@@ -183,7 +188,7 @@ const Scenario ggufRefusals{"A GGUF file the engine would compute wrongly is not
 const Scenario ggufOnDevice{"A GGUF model on the device computes what the CPU computes with the same blocks", [] {
     const bool softwareGpu = std::getenv("LOCALMIND_TEST_SOFTWARE_GPU") != nullptr;
     bool       any         = false;
-    for (const auto& gpu : lm::hw::enumerateVulkan()) any = any || gpu.kind != lm::hw::GpuKind::software || softwareGpu;
+    for (const auto& gpu : adapters()) any = any || gpu.kind != lm::hw::GpuKind::software || softwareGpu;
     if (!any) skip("no Vulkan device (LOCALMIND_TEST_SOFTWARE_GPU=1 runs it on a software one)");
     given("a GGUF file of Q4_K, Q6_K and Q8_0 matrices, all of its layers on the device, then all but one", [] {});
     then("the logits are close to those of the CPU and the greedy text is the same", [] {
@@ -197,10 +202,11 @@ const Scenario ggufOnDevice{"A GGUF model on the device computes what the CPU co
             const auto                  expected = logitsOf(*cpu);
             const auto                  text     = greedy(*cpu);
             std::size_t                 devices  = 0;
-            for (const auto& gpu : lm::hw::enumerateVulkan()) {
+            for (const auto& gpu : adapters()) {
                 if (gpu.kind == lm::hw::GpuKind::software && !softwareGpu) continue;
                 lm::engine::LoadOptions onGpu;
                 onGpu.gpu              = gpu.vulkanIndex;
+                onGpu.deviceApi        = gpu.api;
                 const auto all         = lm::engine::load(info, onGpu);
                 const auto description = all->description();
                 expect(description["layersOnDevice"].asInt() == 3, "every layer is on the device");
@@ -301,10 +307,11 @@ const Scenario ggufRealModel{"A real GGUF model answers on the CPU and on the de
         const auto onCpu = ask(*cpu);
         std::printf("CPU: %s\n", onCpu.c_str());
         expect(onCpu.find("Paris") != std::string::npos, "the CPU names Paris");
-        for (const auto& gpu : lm::hw::enumerateVulkan()) {
+        for (const auto& gpu : adapters()) {
             if (gpu.kind == lm::hw::GpuKind::software) continue;
             lm::engine::LoadOptions onDevice;
             onDevice.gpu       = gpu.vulkanIndex;
+            onDevice.deviceApi = gpu.api;
             const auto device  = lm::engine::load(info, onDevice);
             const auto onGpu   = ask(*device);
             std::printf("%s (%lld layers on the device): %s\n", gpu.name.c_str(), static_cast<long long>(device->description()["layersOnDevice"].asInt()), onGpu.c_str());

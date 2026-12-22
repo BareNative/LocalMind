@@ -433,6 +433,7 @@ namespace {
     settings::Context contextOf(Services& s, const model::ModelInfo* info) {
         settings::Context context;
         for (const auto& g : s.inventory.gpus) context.gpu = context.gpu || g.vulkanIndex >= 0;
+        context.hip     = hip::built();
         context.adapter = s.defaultGpu();
         context.cores   = s.inventory.cpu.physicalCores;
         context.threads = s.inventory.cpu.logicalCores;
@@ -866,6 +867,7 @@ namespace {
             if (!optimising && (configurations.empty() || configurations.front().toJson().dump() != values.toJson().dump())) configurations.push_back(values);
         settings::Context context;
         for (const auto& g : s.inventory.gpus) context.gpu = context.gpu || g.vulkanIndex >= 0;
+        context.hip     = hip::built();
         context.adapter = s.defaultGpu();
         context.cores   = s.inventory.cpu.physicalCores;
         context.threads = s.inventory.cpu.logicalCores;

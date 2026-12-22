@@ -20,10 +20,11 @@
 #include <fstream>
 #include <iterator>
 #include <limits>
+#include <memory>
 #include <random>
 #include <stdexcept>
-#include <system_error>
 #include <string>
+#include <system_error>
 #include <utility>
 #include <vector>
 
@@ -34,10 +35,13 @@
 
 import lm.compute;
 import lm.engine;
+import lm.hip;
 import lm.hw;
 import lm.tokenizer;
 
 using namespace webfront::bdd;
+
+#include "Adapters.hpp"
 
 namespace {
 
@@ -270,14 +274,15 @@ const Scenario tinyOnGpu{"The GPU engine against the CPU on a synthetic checkpoi
                 const auto             cpu       = lm::engine::load(info);
                 const auto             ids       = cpu->tokenizer().encode("A library opens at nine and closes at five.");
                 const auto             reference = feed(*cpu, ids, false).first;
-                for (const auto& gpu : lm::hw::enumerateVulkan()) {
+                for (const auto& gpu : adapters()) {
                     if (gpu.kind == lm::hw::GpuKind::software && !softwareGpu) continue;
                     lm::engine::LoadOptions options;
                     options.gpu            = gpu.vulkanIndex;
+                    options.deviceApi      = gpu.api;
                     const auto all         = lm::engine::load(info, options);
                     const auto description = all->description();
                     const auto slots       = description["expertSlots"].asNumber();
-                    expect(description["backend"].asString() == "vulkan" && description["matricesOnDevice"].asNumber() > 0, "the trunk is on the adapter");
+                    expect(description["backend"].asString() == (gpu.api == lm::compute::Api::hip ? "hip" : "vulkan") && description["matricesOnDevice"].asNumber() > 0, "the trunk is on the adapter");
                     expect(slots > 0 && slots == description["expertsTotal"].asNumber(), "every expert is cached");
 
                     // A budget that the trunk and a few experts fill: the CPU computes the experts the cache does not hold.
@@ -289,6 +294,7 @@ const Scenario tinyOnGpu{"The GPU engine against the CPU on a synthetic checkpoi
 
                     lm::engine::LoadOptions capped;
                     capped.gpu               = gpu.vulkanIndex;
+                    capped.deviceApi         = gpu.api;
                     capped.vramLimitBytes    = 1;
                     const auto none          = lm::engine::load(info, capped);
                     expect(none->description()["matricesOnDevice"].asNumber() == 0 && none->description()["expertSlots"].asNumber() == 0, "a cap under the size of anything leaves the model on the host");
@@ -300,6 +306,7 @@ const Scenario tinyOnGpu{"The GPU engine against the CPU on a synthetic checkpoi
                     // The same adapter with its mapped memory flushed and invalidated by hand, as memory that is not coherent asks.
                     lm::engine::LoadOptions byHand;
                     byHand.gpu             = gpu.vulkanIndex;
+                    byHand.deviceApi       = gpu.api;
                     byHand.flushHostMemory = true;
                     const auto flushed     = lm::engine::load(info, byHand);
                     expect(difference(reference, feed(*flushed, ids, false).first) == differenceAll, "flushing and invalidating changes no logit");
@@ -345,10 +352,11 @@ const Scenario tinySpeculationOnGpu{"A device that holds only some experts judge
                     engine.generate({{"user", "When is the library open?"}}, options, [](const lm::engine::TokenEvent&) { return true; });
                     return most;
                 };
-                for (const auto& gpu : lm::hw::enumerateVulkan()) {
+                for (const auto& gpu : adapters()) {
                     if (gpu.kind == lm::hw::GpuKind::software && !softwareGpu) continue;
                     lm::engine::LoadOptions options = plain;
                     options.gpu            = gpu.vulkanIndex;
+                    options.deviceApi      = gpu.api;
                     const auto all         = lm::engine::load(info, options);
                     const auto description = all->description();
                     const double expertBytes = static_cast<double>(checkpoint.s.hidden * checkpoint.s.latent) * 17 / 16;
@@ -567,12 +575,13 @@ const Scenario engineIntegerExperts{"The integer experts give the same outputs t
             // On an adapter with integer dot products: every expert on the device, then only a few, the rest on the CPU.
             if (!lm::compute::available()) return;
             const bool softwareGpu = std::getenv("LOCALMIND_TEST_SOFTWARE_GPU") != nullptr;
-            for (const auto& gpu : lm::hw::enumerateVulkan()) {
+            for (const auto& gpu : adapters()) {
                 if (gpu.kind == lm::hw::GpuKind::software && !softwareGpu) continue;
-                const bool              dot = lm::compute::open(gpu.vulkanIndex)->integerDotProduct();
+                const bool              dot = gpu.open()->integerDotProduct();
                 lm::engine::LoadOptions onGpu;
                 onGpu.integerExperts = true;
                 onGpu.gpu            = gpu.vulkanIndex;
+                onGpu.deviceApi      = gpu.api;
                 const auto   all         = lm::engine::load(info, onGpu);
                 const auto   description = all->description();
                 const double expertBytes = static_cast<double>(checkpoint.s.hidden * checkpoint.s.latent) * 17 / 16;
@@ -641,10 +650,11 @@ const Scenario engineThroughTheArena{"The engine reading experts through the are
             // On an adapter whose memory holds the trunk and only a few experts, the others are read through the arena and uploaded from it.
             if (!lm::compute::available()) return;
             const bool softwareGpu = std::getenv("LOCALMIND_TEST_SOFTWARE_GPU") != nullptr;
-            for (const auto& gpu : lm::hw::enumerateVulkan()) {
+            for (const auto& gpu : adapters()) {
                 if (gpu.kind == lm::hw::GpuKind::software && !softwareGpu) continue;
                 lm::engine::LoadOptions onGpu;
                 onGpu.gpu                = gpu.vulkanIndex;
+                onGpu.deviceApi          = gpu.api;
                 const auto   all         = lm::engine::load(info, onGpu);
                 const auto   description = all->description();
                 const double expertBytes = static_cast<double>(checkpoint.s.hidden * checkpoint.s.latent) * 17 / 16;
@@ -689,15 +699,17 @@ const Scenario tinyPackedTrunk{"The trunk on one byte per weight computes what B
             for (std::int32_t i = 0; i < 24; ++i) ids.push_back(16 + (i * 37) % 250);
 
             // The CPU first, then every adapter the tests use.
-            std::vector<int> devices{-1};
+            std::vector<Adapter> devices{{{}, lm::compute::Api::vulkan}};
+            devices.front().vulkanIndex = -1;
             const bool       softwareGpu = std::getenv("LOCALMIND_TEST_SOFTWARE_GPU") != nullptr;
             if (lm::compute::available())
-                for (const auto& gpu : lm::hw::enumerateVulkan())
-                    if (gpu.kind != lm::hw::GpuKind::software || softwareGpu) devices.push_back(gpu.vulkanIndex);
+                for (const auto& gpu : adapters())
+                    if (gpu.kind != lm::hw::GpuKind::software || softwareGpu) devices.push_back(gpu);
 
-            for (const int gpu : devices) {
+            for (const auto& gpu : devices) {
                 lm::engine::LoadOptions options;
-                options.gpu         = gpu;
+                options.gpu         = gpu.vulkanIndex;
+                options.deviceApi   = gpu.api;
                 options.drafter     = true;
                 options.packedTrunk = false;
                 const auto halves   = lm::engine::load(info, options);
@@ -711,7 +723,7 @@ const Scenario tinyPackedTrunk{"The trunk on one byte per weight computes what B
                 bytes->reset();
                 expect(bytes->forwardMany(ids) == halves->forwardMany(ids), "in one chunk, the same logits");
 
-                if (gpu >= 0) {
+                if (gpu.vulkanIndex >= 0) {
                     const auto onHalves = halves->description(), onBytes = bytes->description();
                     expect(onBytes["matricesOnDevice"].asInt() == onHalves["matricesOnDevice"].asInt() && onBytes["matricesOnDevice"].asInt() > 0, "the same matrices are on the device");
                     expect(onBytes["matrixBytes"].asInt() < onHalves["matrixBytes"].asInt(), "and they take less of its memory");

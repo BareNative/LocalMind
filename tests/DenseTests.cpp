@@ -15,14 +15,18 @@
 #include <cstdlib>
 #include <memory>
 #include <span>
+#include <stdexcept>
 #include <string>
+#include <utility>
 #include <vector>
 
 #include <webfront/testing/bdd/Core.hpp>
 
 #include "Support.hpp"
 
+import lm.compute;
 import lm.engine;
+import lm.hip;
 import lm.hw;
 import lm.json;
 import lm.model;
@@ -30,6 +34,8 @@ import lm.tokenizer;
 import lm.util;
 
 using namespace webfront::bdd;
+
+#include "Adapters.hpp"
 
 namespace {
 
@@ -136,7 +142,7 @@ const Scenario denseConversation{"The dense engine keeps what a prompt shares wi
 const Scenario denseOnDevice{"A dense model split between the device and the CPU computes what the CPU computes", [] {
     const bool softwareGpu = std::getenv("LOCALMIND_TEST_SOFTWARE_GPU") != nullptr;
     bool       any         = false;
-    for (const auto& gpu : lm::hw::enumerateVulkan()) any = any || gpu.kind != lm::hw::GpuKind::software || softwareGpu;
+    for (const auto& gpu : adapters()) any = any || gpu.kind != lm::hw::GpuKind::software || softwareGpu;
     if (!any) skip("no Vulkan device (LOCALMIND_TEST_SOFTWARE_GPU=1 runs it on a software one)");
     given("a dense checkpoint, all of its layers on the device, then all but one", [] {});
     then("the logits are close to those of the CPU and the greedy text is the same", [] {
@@ -165,10 +171,11 @@ const Scenario denseOnDevice{"A dense model split between the device and the CPU
         const auto expected = readAll(*cpu);
         const auto text     = greedy(*cpu);
         std::size_t devices = 0;
-        for (const auto& gpu : lm::hw::enumerateVulkan()) {
+        for (const auto& gpu : adapters()) {
             if (gpu.kind == lm::hw::GpuKind::software && !softwareGpu) continue;
             lm::engine::LoadOptions onGpu;
             onGpu.gpu              = gpu.vulkanIndex;
+            onGpu.deviceApi        = gpu.api;
             const auto all         = lm::engine::load(info, onGpu);
             const auto description = all->description();
             expect(description["layersOnDevice"].asInt() == 3, "every layer is on the device");

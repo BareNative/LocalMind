@@ -20,6 +20,7 @@
 #include <fstream>
 #include <iterator>
 #include <limits>
+#include <memory>
 #include <random>
 #include <stdexcept>
 #include <string>
@@ -36,6 +37,7 @@
 import lm.compute;
 import lm.engine;
 import lm.expertcache;
+import lm.hip;
 import lm.hw;
 import lm.json;
 import lm.model;
@@ -43,6 +45,8 @@ import lm.routes;
 import lm.tokenizer;
 
 using namespace webfront::bdd;
+
+#include "Adapters.hpp"
 namespace routes = lm::routes;
 
 namespace {
@@ -194,11 +198,12 @@ const Scenario deviceRecording{"What the engine records on a device replays iden
             if (lm::compute::available()) {
                 const tiny::Checkpoint checkpoint;
                 const auto             info = checkpoint.info();
-                for (const auto& gpu : lm::hw::enumerateVulkan()) {
+                for (const auto& gpu : adapters()) {
                     if (gpu.kind == lm::hw::GpuKind::software && !softwareGpu) continue;
                     for (const bool drafter : {false, true}) {
                         lm::engine::LoadOptions options;
                         options.gpu              = gpu.vulkanIndex;
+                        options.deviceApi        = gpu.api;
                         options.deviceExperts    = 5;
                         options.expertArenaBytes = 1;
                         options.drafter          = drafter;
@@ -215,6 +220,7 @@ const Scenario deviceRecording{"What the engine records on a device replays iden
                     {
                         lm::engine::LoadOptions options;
                         options.gpu        = gpu.vulkanIndex;
+                        options.deviceApi  = gpu.api;
                         const auto outcome = routes::replay(record(*lm::engine::load(info, options)));
                         expect(outcome.differences == 0 && outcome.misses == 0 && outcome.hits > 0, "a device that holds every expert only hits, whole tokens included");
                     }
@@ -345,11 +351,12 @@ const Scenario followingOnDevice{"A device follows routes recorded on the proces
                 reference->setRouteRecorder(&recorder);
                 (void)converse(*reference);
                 const auto wanted = recorder.text();
-                for (const auto& gpu : lm::hw::enumerateVulkan()) {
+                for (const auto& gpu : adapters()) {
                     if (gpu.kind == lm::hw::GpuKind::software && !softwareGpu) continue;
                     for (const std::size_t slots : {std::size_t{5}, static_cast<std::size_t>(-1)}) {
                         lm::engine::LoadOptions options;
                         options.gpu           = gpu.vulkanIndex;
+                        options.deviceApi     = gpu.api;
                         options.deviceExperts = slots;
                         const auto          engine = lm::engine::load(info, options);
                         routes::FixedRoutes fixed(wanted);

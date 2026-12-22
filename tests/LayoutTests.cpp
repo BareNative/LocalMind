@@ -20,6 +20,7 @@
 #include <span>
 #include <stdexcept>
 #include <string>
+#include <utility>
 #include <vector>
 
 #include <webfront/testing/bdd/Core.hpp>
@@ -27,12 +28,15 @@
 #include "Support.hpp"
 
 import lm.compute;
+import lm.hip;
 import lm.hw;
 import lm.kernels;
 import lm.layout;
 import lm.model;
 
 using namespace webfront::bdd;
+
+#include "Adapters.hpp"
 namespace layout = lm::layout;
 
 namespace {
@@ -310,9 +314,9 @@ const Scenario packedCosts{"Cost and break-even of packed layouts against compac
             std::printf("private aligned copy of a misaligned tensor: +100 %% bytes, %.2f ms, once\n", copied);
 
             if (lm::compute::available())
-                for (const auto& gpu : lm::hw::enumerateVulkan()) {
+                for (const auto& gpu : adapters()) {
                     if (gpu.kind == lm::hw::GpuKind::software) continue;
-                    const auto device = lm::compute::open(gpu.vulkanIndex);
+                    const auto device = gpu.open();
                     // Every upload takes fresh memory of the adapter: three of each.
                     double                upload = 1e12, uploadFp8 = 1e12;
                     lm::compute::MatrixId id, idFp8;

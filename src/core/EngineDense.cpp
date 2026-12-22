@@ -141,8 +141,9 @@ namespace {
         std::uint64_t    contextWindow() const override { return g.maxPositions; }
         Json             description() const override {
             return Json::object()
-                .set("backend", device ? "vulkan" : "cpu")
+                .set("backend", !device ? "cpu" : deviceApi == compute::Api::hip ? "hip" : "vulkan")
                 .set("device", device ? device->name() : std::string("CPU"))
+                .set("deviceFallback", deviceFallback)
                 .set("vramBytes", device ? device->allocatedBytes() : 0)
                 .set("layers", static_cast<std::uint64_t>(g.layers))
                 .set("layersOnDevice", static_cast<std::uint64_t>(layersOnDevice))
@@ -184,6 +185,8 @@ namespace {
         mutable layout::AlignedViews                 views;   // of the BF16 matrices a file places at odd addresses
         std::unique_ptr<Tokenizer>                  tokens;
         std::unique_ptr<compute::Device>            device;
+        compute::Api deviceApi = compute::Api::vulkan;   // what drives it
+        std::string  deviceFallback;                       // why it is not what was asked for
         std::size_t                                 layersOnDevice      = 0;
         std::uint64_t                               matrixBytesOnDevice = 0;
         DenseGeometry                               g;
@@ -327,7 +330,10 @@ namespace {
     }
 
     void Dense::placeOnDevice(const LoadOptions& options, const std::function<void(double, const std::string&)>& progress) {
-        device               = compute::open(options.gpu, 0, options.flushHostMemory ? compute::HostMemory::flushed : compute::HostMemory::asFound);
+        auto opened          = compute::openWith(options.deviceApi, options.gpu, options.flushHostMemory ? compute::HostMemory::flushed : compute::HostMemory::asFound);
+        device               = std::move(opened.device);
+        deviceApi            = opened.api;
+        deviceFallback       = std::move(opened.instead);
         std::uint64_t budget = options.vramBudgetBytes;
         if (budget == 0) {
             // A driver that gives no budget leaves it unknown: what a bounded reservation obtains stands in.
