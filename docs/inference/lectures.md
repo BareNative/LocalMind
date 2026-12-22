@@ -34,8 +34,8 @@ course a passé à attendre ses propres lectures. `--gap-ms` les remplace.
 
 `iocp`, `ioring`, `dispatch` et `rdadvise` sont compilées et essayées par la CI (octets du fichier, fermeture avec des lectures en
 vol). Aucune n'est adoptée : `iocp` et `ioring` ont été mesurées sous Windows ([bilan](lectures-bilan.md#windows),
-[ADR 0054](../adr/0054-garder-les-lectures-directes-sous-windows.md)), `dispatch` et `rdadvise` sur un MacBook Air M2
-([bilan](lectures-bilan.md#macos), [ADR 0052](../adr/0052-garder-les-lectures-directes-sous-macos.md)).
+[ADR 0063](../adr/0063-garder-les-lectures-directes-sous-windows.md)), `dispatch` et `rdadvise` sur un MacBook Air M2
+([bilan](lectures-bilan.md#macos), [ADR 0061](../adr/0061-garder-les-lectures-directes-sous-macos.md)).
 
 ### Ce qui est rapporté, par voie et par passe
 
@@ -88,7 +88,7 @@ accélérateurs viennent de l'inventaire de #196.
 fois paginable et une fois verrouillée (`mlock`, `VirtualLock`), écrit autant de mémoire qu'on le demande, puis chronomètre la
 relecture de chaque expert de l'arène, avec la relecture d'un expert depuis le SSD pour repère. Une arène que le système
 refuse de verrouiller (limite de mémoire verrouillée) le dit dans `unavailable`. Aucun modèle n'est chargé. Les résultats
-sont dans le [bilan](lectures-bilan.md#arène-paginable-ou-verrouillée) et l'[ADR 0053](../adr/0053-ne-pas-verrouiller-l-arene-des-experts.md).
+sont dans le [bilan](lectures-bilan.md#arène-paginable-ou-verrouillée) et l'[ADR 0062](../adr/0062-ne-pas-verrouiller-l-arene-des-experts.md).
 
 ## Ordonnancement
 
