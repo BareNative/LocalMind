@@ -52,6 +52,9 @@ target_sources(localmind_core
         src/core/Paired.cppm
         src/core/Layout.cppm
         src/core/Scratch.cppm
+        src/core/Segment.cppm
+        src/core/Execution.cppm
+        src/core/Session.cppm
         src/core/DirectIo.cppm
         src/core/Reads.cppm
         src/core/ReadsUring.cppm
@@ -97,6 +100,7 @@ target_sources(localmind_core
         src/core/EngineDense.cpp
         src/core/EngineMock.cpp
         src/core/Sampling.cpp
+        src/core/ComputeProgram.cpp
         src/core/ComputeVulkan.cpp)
 target_compile_features(localmind_core PUBLIC cxx_std_23)
 target_link_libraries(localmind_core PUBLIC Threads::Threads)
@@ -179,6 +183,10 @@ if(LOCALMIND_BUILD_TESTS)
         tests/DeviceTests.cpp
         tests/LayoutTests.cpp
         tests/ScratchTests.cpp
+        tests/SegmentTests.cpp
+        tests/ExecutionTests.cpp
+        tests/SessionTests.cpp
+        tests/FootprintTests.cpp
         tests/SettingsTests.cpp
         tests/BenchmarkTests.cpp
         tests/OptimiseTests.cpp
