@@ -25,6 +25,9 @@ struct ExpertMatrix {
 
 __device__ __forceinline__ uint exponentAt(const uint* scales, uint i) { return reinterpret_cast<const byte*>(scales)[i]; }
 
+// The invocations share the columns, a range each: the rows of an expert are short.
+#define SHARE(count) const uint me = threadIdx.x, share = ((count) + GROUP - 1u) / GROUP, begin = least(count, me * share), end = least(count, begin + share)
+
 // The experts of `slots`, one per layer of the dispatch: y[expert] = W x[expert], with the activation when `table` is given.
 KERNEL expertProduct(const uint* flag, Slots all, ExpertMatrix m, const uint* slots, const float* x, uint inputStride, float* y, const float* table) {
     __shared__ float partial[ROWS * GROUP];

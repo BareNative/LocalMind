@@ -5,7 +5,7 @@
 // LocalMind — core
 // Role: HIP compute device (AMD): weights in device memory, matrix products, programs of steps, routed experts and the operations of the vision encoder.
 // Thread: single (the engine serialises its calls) | Alloc: heap-init (arenas at load)
-// LLM: The kernels are in hip/*.hip and follow the shaders of shaders/*.comp, order of sums included; no type of the HIP SDK comes here (lm.hip hides it), so this unit builds everywhere
+// LLM: The kernels are in hip/*.hip and follow the shaders of shaders/*.comp, order of sums included except in the BF16 and FP8 products; no type of the HIP SDK comes here (lm.hip hides it), so this unit builds everywhere
 
 module;
 #include <algorithm>

@@ -5,11 +5,12 @@
 // LocalMind — HIP kernels
 // Role: y = W x for the matrices of the trunk: BF16, FP8 and the blocks of a GGUF file.
 // Thread: GPU invocations, 64 per workgroup | Alloc: none
-// LLM: matvecBf16 and matvecFp8 must give the same bits on the same weights: change the two together, with their order of sums (that of matvec_bf16.comp)
+// LLM: matvecBf16 and matvecFp8 must give the same bits on the same weights: change the two together, with their order of sums (not that of matvec_bf16.comp: the last bits differ from Vulkan)
 
-// A workgroup computes ROWS rows one after the other, its invocations sharing the columns, so that it reads the weights in
-// order; the last step adds the partial sums in the order of the invocations.
-#define SHARE(count) const uint me = threadIdx.x, share = ((count) + GROUP - 1u) / GROUP, begin = least(count, me * share), end = least(count, begin + share)
+// A workgroup computes ROWS rows one after the other. Its invocations take the columns in turn, a pair each, so that a wavefront
+// reads neighbouring words in one access; with a range of columns each, it read as many cache lines as it has invocations, and
+// a wide BF16 matrix took seventeen times longer (docs/inference/hip.md). The last step adds the partial sums in the order of the
+// invocations.
 
 // The sum of the partial sums of row `me`.
 __device__ __forceinline__ float gather(const float* partial, uint me) {
@@ -21,12 +22,11 @@ __device__ __forceinline__ float gather(const float* partial, uint me) {
 KERNEL matvecBf16(const uint* flag, const uint* w, const float* x, float* y, uint rows, uint columns) {
     __shared__ float partial[ROWS * GROUP];
     if (stopped(flag)) return;
-    const uint firstRow = blockIdx.x * ROWS, mine = least(ROWS, rows - firstRow), words = columns / 2u;
-    SHARE(words);
+    const uint firstRow = blockIdx.x * ROWS, mine = least(ROWS, rows - firstRow), words = columns / 2u, me = threadIdx.x;
     for (uint r = 0u; r < mine; ++r) {
         const uint* const row = w + static_cast<size_t>(firstRow + r) * words;
         float             sum = 0.0f;
-        for (uint i = begin; i < end; ++i) {
+        for (uint i = me; i < words; i += GROUP) {
             const uint pair = row[i];
             sum += floatOf(pair << 16) * x[2u * i] + floatOf(pair & 0xFFFF0000u) * x[2u * i + 1u];
         }
@@ -40,14 +40,13 @@ KERNEL matvecBf16(const uint* flag, const uint* w, const float* x, float* y, uin
 KERNEL matvecFp8(const uint* flag, const uint* w, const float* x, float* y, uint rows, uint columns) {
     __shared__ float partial[ROWS * GROUP];
     if (stopped(flag)) return;
-    const uint firstRow = blockIdx.x * ROWS, mine = least(ROWS, rows - firstRow), pairs = columns / 2u, blocks = columns / 32u;
-    SHARE(pairs);
+    const uint firstRow = blockIdx.x * ROWS, mine = least(ROWS, rows - firstRow), pairs = columns / 2u, blocks = columns / 32u, me = threadIdx.x;
     const byte* const scales = reinterpret_cast<const byte*>(w) + static_cast<size_t>(rows) * columns;
     for (uint r = 0u; r < mine; ++r) {
         const uint* const row   = w + static_cast<size_t>(firstRow + r) * (columns / 4u);
         const byte* const first = scales + static_cast<size_t>(firstRow + r) * blocks;
         float             sum   = 0.0f;
-        for (uint i = begin; i < end; ++i) {
+        for (uint i = me; i < pairs; i += GROUP) {
             const uint  codes = row[i / 2u] >> ((i & 1u) * 16u);
             const float scale = floatOf(static_cast<uint>(first[i / 16u]) << 23);
             sum += (e4m3(codes & 0xFFu) * scale) * x[2u * i] + (e4m3((codes >> 8) & 0xFFu) * scale) * x[2u * i + 1u];
