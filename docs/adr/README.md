@@ -81,5 +81,6 @@ qui suit les choix existants n'en demande pas.
 | [0061](0061-garder-les-lectures-directes-sous-macos.md) | Garder sous macOS les lectures directes, sans entretien du SSD | proposée |
 | [0062](0062-ne-pas-verrouiller-l-arene-des-experts.md) | Ne pas verrouiller l'arène des experts pour l'instant | proposée |
 | [0063](0063-garder-les-lectures-directes-sous-windows.md) | Garder sous Windows le pool de lectures directes, sans entretien du SSD | proposée |
+| [0064](0064-garder-l-arene-paginable-sous-windows.md) | Garder l'arène paginable sous Windows, le refus de verrouiller étant sans coût | proposée |
 | [0065](0065-repli-du-job-macos-sur-un-runner-local.md) | Donner le job macOS à un Mac local quand GitHub n'a pas de runner | proposée |
 | [0066](0066-tenir-le-mac-eveille-tant-que-des-jobs-sont-a-servir.md) | Tenir le Mac éveillé tant que des jobs macOS sont à servir | proposée |

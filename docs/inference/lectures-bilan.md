@@ -418,6 +418,31 @@ de la région ; une course de 200 tokens envoie environ 1 100 experts à la cart
 génération. La décision de l'ADR 0051 reste. La revoir demanderait un moteur qui envoie bien plus d'experts à la carte
 pendant la génération.
 
+### Arène paginable ou verrouillée
+
+`--arena-paging`, arène de 1 Gio (321 experts), pression de 25 à 100 % de la mémoire libre au début de la campagne
+(11,5 Gio), médiane de trois courses, temps de relecture d'un expert en ms. La relecture d'un expert depuis le SSD, cache
+vidé, prend 2,5 à 2,9 ms.
+
+| Pression | Paginable, p50 | p95 | p99 | max | Verrouillée, p50 | p95 | p99 | max |
+|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+| avant (arène juste remplie) | 0,26 | | 0,31 à 0,39 | 0,36 à 0,42 | 0,26 | | 0,32 à 1,19 | 0,37 à 1,9 |
+| 2,9 Gio (25 %) | 0,26 | 0,41 | 0,47 | 0,58 | 0,26 | 0,38 | 0,44 | 0,50 |
+| 5,7 Gio (50 %) | 0,31 | 0,46 | 0,54 | 0,66 | 0,26 | 0,35 | 0,44 | 0,67 |
+| 8,6 Gio (75 %) | 0,26 | 0,41 | 0,46 | 0,60 | 0,26 | 0,34 | 0,45 | 0,50 |
+| 11,5 Gio (100 %) | 1,17 | 3,7 | 24 | 418 | 0,26 | 0,30 | 0,36 | 0,66 |
+
+À 100 %, les trois courses diffèrent beaucoup : médiane de 0,40 à 2,57 ms, p99 de 0,50 à 94 ms, maximum de 0,6 ms à 1 s.
+Le fichier d'échange monte alors à 2,0 à 3,6 Go (1,2 à 2,2 Go au repos). La pression de 125 % n'est **pas mesurée** : la
+seule course n'avait pas fini après environ neuf minutes et a été arrêtée, le poste étant à court de mémoire. Les octets
+sont ceux d'avant dans toutes les courses.
+
+**Verrouiller sous Windows.** À la taille de travail par défaut (200 Kio au minimum), `VirtualLock` refuse dès le premier
+expert, en 0,02 à 0,5 ms : le repli sur l'arène paginable ne coûte rien et la laisse telle qu'elle est. Après
+`SetProcessWorkingSetSize`, qui n'a pas demandé de droits d'administrateur, l'arène de 1 Gio se verrouille entière dans les
+douze courses. Relever la taille de travail minimale promet au processus cette mémoire contre les autres programmes ; l'effet
+sur eux n'est pas mesuré ([ADR 0064](../adr/0064-garder-l-arene-paginable-sous-windows.md)).
+
 ## Statut de chaque piste
 
 *Adoptée* : dans le moteur ou le banc. *Écartée* : mesurée ici, sans gain. *Différée* : non mesurée, avec ce qui manque.
@@ -435,7 +460,7 @@ Une voie non adoptée n'est pas activée dans le moteur.
 | Ordre par échéance | sans objet | le moteur attend une demande avant la suivante |
 | Changements de sujet, vérification spéculative, rejeu à routes fixes en direct | mesurés sous macOS | [courses enregistrées](#courses-avec-changements-de-sujet-prompt-par-morceaux-et-vérification-spéculative) ; Linux et Windows : une course de chaque sorte à enregistrer |
 | Alignements de décalage, longueur et adresse | mesurés | `--read-capability` ; la fenêtre de 4096 octets suffit sur ce volume |
-| Arène paginable ou verrouillée | mesurée, non adoptée | [ADR 0062](../adr/0062-ne-pas-verrouiller-l-arene-des-experts.md) ; sous macOS seulement |
+| Arène paginable ou verrouillée | mesurée, non adoptée | [ADR 0062](../adr/0062-ne-pas-verrouiller-l-arene-des-experts.md) (macOS), [ADR 0064](../adr/0064-garder-l-arene-paginable-sous-windows.md) (Windows, 125 % de la mémoire libre non mesuré) |
 | Arène partagée, NUMA, double tampon, formats compacts | différée | une machine à plusieurs nœuds pour NUMA ; des variantes d'arène à comparer |
 | Disque seul contre volume en bandes | mesuré | ci-dessus |
 | Disques indépendants, contention du swap et d'autres lecteurs | différée | des fragments répartis sur deux disques ; un disque sans swap |

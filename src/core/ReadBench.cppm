@@ -19,6 +19,7 @@ module;
 #include <memory>
 #include <mutex>
 #include <numeric>
+#include <optional>
 #include <random>
 #include <span>
 #include <stdexcept>
@@ -104,7 +105,9 @@ struct Paging {
 /// Fills an arena with the first experts of the workload's files, then, `rounds` times, walks `pressureBytes` of other
 /// memory and reads every expert of the arena again. Once pageable, once locked:
 /// {"experts", "arenaBytes", "pressureBytes", "readMs": {...}, "arenas": [{"arena", "beforeMs", "afterMs", "unchanged"}]}.
-/// An arena that cannot be locked says why in "unavailable".
+/// A lock refused at the default limit of the process is timed in "refusal": {"expertsLocked", "ms"}, the cost of falling
+/// back to the pageable arena; it is asked again with more room where the process may make some ("raisedLimit"). An arena
+/// that cannot be locked at all says why in "unavailable".
 Json arenaPaging(const Workload& workload, const Paging& options);
 
 }   // namespace lm::readbench
@@ -584,14 +587,34 @@ Json arenaPaging(const Workload& workload, const Paging& options) {
         const auto                       batch = store.request(asked, {});
         std::vector<const std::uint8_t*> given;
         std::vector<std::uint64_t>       sums;
-        Locked                           locked;
-        bool                             held = true;
         for (std::size_t i = 0; i < asked.size(); ++i) {
-            const auto  bytes = batch.wait(i);
-            const auto  size  = static_cast<std::size_t>(workload.extents[asked[i]].bytes);
+            const auto bytes = batch.wait(i);
             if (bytes == nullptr) throw std::runtime_error("an expert could not be read");
             given.push_back(bytes);
-            if (locking) held = held && locked.add(bytes, size);
+        }
+        std::optional<io::LockRoom> room;   // before what it lets be locked, so that it goes after it
+        std::optional<Locked>       locked;
+        bool                        held    = true;
+        std::size_t                 reached = 0;
+        const auto                  lockAll = [&] {
+            locked.emplace();
+            reached = 0;
+            while (reached < asked.size() && locked->add(given[reached], static_cast<std::size_t>(workload.extents[asked[reached]].bytes))) ++reached;
+            return reached == asked.size();
+        };
+        if (locking) {
+            const double since = util::seconds();
+            held               = lockAll();
+            if (!held) {
+                locked.reset();   // what the engine would do: give the locked part back and go on pageable
+                one.set("refusal", Json::object().set("expertsLocked", reached).set("ms", 1000 * (util::seconds() - since)));
+                // The locked pages, those of the two ends of each expert included, and what the process needs besides.
+                room.emplace(static_cast<std::size_t>(useful) + asked.size() * 2 * io::directAlignment + (std::size_t{64} << 20));
+                if (room->granted()) {
+                    one.set("raisedLimit", true);
+                    held = lockAll();
+                }
+            }
         }
         if (!held) {
             one.set("unavailable", "the system refused to lock the arena (locked memory limit)");

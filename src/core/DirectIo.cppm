@@ -88,6 +88,36 @@ std::int64_t readAll(std::size_t size, bool direct, Some some) {
     return static_cast<std::int64_t>(total);
 }
 
+/// Room for this process to lock `bytes` more than it may by default, given back when the object goes. Windows bounds
+/// VirtualLock by the minimum working set of the process, which the process may raise itself. Not granted when the system
+/// refuses, or has no such bound to raise (Linux and macOS, where the limit is the administrator's).
+class LockRoom {
+public:
+    explicit LockRoom(std::size_t bytes) {
+#if defined(_WIN32)
+        DWORD flags = 0;
+        if (!GetProcessWorkingSetSizeEx(GetCurrentProcess(), &minimum, &maximum, &flags)) return;
+        held = SetProcessWorkingSetSize(GetCurrentProcess(), minimum + bytes, maximum + bytes) != 0;
+#else
+        (void)bytes;
+#endif
+    }
+    ~LockRoom() {
+#if defined(_WIN32)
+        if (held) SetProcessWorkingSetSize(GetCurrentProcess(), minimum, maximum);
+#endif
+    }
+    LockRoom(const LockRoom&)            = delete;
+    LockRoom& operator=(const LockRoom&) = delete;
+    bool granted() const { return held; }
+
+private:
+    bool held = false;
+#if defined(_WIN32)
+    SIZE_T minimum = 0, maximum = 0;
+#endif
+};
+
 /// File opened for reads that bypass the page cache when the platform and the file system allow it; `direct` says whether
 /// they do.
 class DirectFile {
