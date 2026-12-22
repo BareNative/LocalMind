@@ -212,8 +212,11 @@ namespace {
             .set("max", 1000 * bench::percentile(seconds, 1.0));
     }
 
-    void rest(double seconds) {
-        if (seconds > 0) std::this_thread::sleep_for(std::chrono::duration<double>(seconds));
+    /// Rests between two bursts and tells how long it took, which the figures of a pause are those of.
+    double rest(double seconds) {
+        const double since = util::seconds();
+        util::sleepFor(seconds);
+        return util::seconds() - since;
     }
 
     /// The bytes of an expert read the ordinary way: what every route is compared with.
@@ -268,13 +271,13 @@ namespace {
             useful = 0;
             const auto          before = store.traffic();
             const auto          wakes  = store.wakeReads();
-            std::vector<double> waits;
+            std::vector<double> waits, rests;
             std::uint64_t       unread = 0;
             const Load          load(options.loadThreads);
             const double        cpu = util::processCpuSeconds(), start = util::seconds();
             for (const auto& burst : workload.bursts) {
                 if (workload.fresh) store.clear();
-                rest(burst.gapSeconds);
+                rests.push_back(rest(burst.gapSeconds));
                 const double asked = util::seconds();
                 const auto   batch = store.request(burst.experts, {});
                 for (std::size_t i = 0; i < burst.experts.size(); ++i)
@@ -308,6 +311,7 @@ namespace {
                 .set("busySeconds", traffic.seconds - before.seconds)
                 .set("failed", unread)
                 .set("waitMs", spread(waits))
+                .set("restMs", spread(rests))
                 .set("serviceMs", spread(service))
                 .set("queueDepth", Json::object().set("mean", service.empty() ? 0.0 : static_cast<double>(depths) / static_cast<double>(service.size())).set("max", deepest))
                 .set("wakeReads", store.wakeReads() - wakes)
@@ -404,12 +408,12 @@ namespace {
             std::size_t widest = 1;
             for (const auto& burst : workload.bursts) widest = std::max(widest, burst.experts.size());
             std::vector<std::vector<std::uint8_t>> copies(widest, std::vector<std::uint8_t>(static_cast<std::size_t>(largest)));
-            std::vector<double>                    waits;
+            std::vector<double>                    waits, rests;
             std::uint64_t                          useful = 0;
             const Load                             load(options.loadThreads);
             const double                           cpu = util::processCpuSeconds(), start = util::seconds();
             for (const auto& burst : workload.bursts) {
-                rest(burst.gapSeconds);
+                rests.push_back(rest(burst.gapSeconds));
                 const double asked = util::seconds();
                 kernels::parallelFor(burst.experts.size(), 1, [&](std::size_t begin, std::size_t end) {
                     for (std::size_t i = begin; i < end; ++i) {
@@ -422,7 +426,7 @@ namespace {
             }
             const double seconds = util::seconds() - start, used = util::processCpuSeconds() - cpu;
             Json         one     = Json::object();
-            one.set("droppedFromPageCache", dropped).set("seconds", seconds).set("usefulBytes", useful).set("waitMs", spread(waits));
+            one.set("droppedFromPageCache", dropped).set("seconds", seconds).set("usefulBytes", useful).set("waitMs", spread(waits)).set("restMs", spread(rests));
             if (options.loadThreads == 0) one.set("cpuSeconds", used);
             passes.push(std::move(one));
         }

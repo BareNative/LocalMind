@@ -105,6 +105,28 @@ const Scenario readBenchRoutes{"The read benchmark replays one workload through 
     });
 }};
 
+const Scenario readBenchPauses{"The read benchmark rests as long as its workload asks, and says how long", [] {
+    given("a synthetic workload that rests 2 ms before each of its bursts", [] {});
+    then("no rest is shorter, and on Windows none is rounded up to the tick of the timer", [] {
+        const Weights        file(64 * 6000 + 1100);
+        readbench::Synthetic shape;
+        shape.expertBytes = 6000;
+        shape.bursts      = 40;
+        shape.gapSeconds  = 0.002;
+        readbench::Options one;
+        one.only          = {"direct", "mapped"};
+        one.verify        = false;
+        const auto result = readbench::run(readbench::synthetic({file.path.string()}, shape), one);
+        for (const auto& route : result["routes"].items()) {
+            const auto& rests = route["passes"].items().at(0)["restMs"];
+            expect(rests["p50"].asNumber() >= 1.9, "as long as asked");
+#if defined(_WIN32)
+            expect(rests["p50"].asNumber() < 8, "not one tick of 15.6 ms");
+#endif
+        }
+    });
+}};
+
 const Scenario readBenchPaging{"An arena is used again, pageable and locked, after other memory was walked", [] {
     given("a small file and an arena of four experts of it", [] {});
     then("both arenas report their times and keep their bytes, unless locking is refused", [] {
