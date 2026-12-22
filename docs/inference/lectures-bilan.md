@@ -259,6 +259,8 @@ i7-8700 (6 cœurs, 12 fils), 16 Go de RAM, RTX 4060 Ti 16 Go (pilote 617.42), NV
 porte aussi le système, le fichier d'échange (géré par le système) et le modèle ; Windows 11 (10.0.22631), MSVC 19.52.
 Poste sur secteur, veille empêchée pendant les campagnes, antivirus du système actif, sans exclusion du dossier du modèle
 (la créer demande les droits d'administrateur, que les mesures n'ont pas).
+Mémoire libre avant les courses : 9,4 à 13,4 Gio ; fichier d'échange occupé : 0,7 à 3,2 Go. La campagne des voies, arrêtée
+une fois par manque de mémoire pendant le motif long en `mapped`, a repris à la course interrompue.
 
 ### Première passe et cache de pages
 
