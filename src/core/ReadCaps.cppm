@@ -176,12 +176,16 @@ namespace {
 
     /// The disk under the volume of a file. The volume answers the storage queries of the disk it lies on, and asking needs
     /// no access right; a volume that spans several disks does not answer the number of one.
-    void describeDisk(const std::string& path, File& out) {
-        wchar_t mount[MAX_PATH + 1] = {}, volume[64] = {};
-        if (!GetVolumePathNameW(std::filesystem::absolute(of(path)).c_str(), mount, MAX_PATH)) return;
-        if (!GetVolumeNameForVolumeMountPointW(mount, volume, 64)) return;
-        std::wstring name = volume;
-        if (name.ends_with(L'\\')) name.pop_back();   // with it, the root directory of the volume would be opened
+    void describeDisk(HANDLE file, File& out) {
+        // The volume of the file that was opened, which a symbolic link may have put on another disk than its own path: a
+        // network share has no such name.
+        wchar_t     path[1024] = {};
+        const DWORD length     = GetFinalPathNameByHandleW(file, path, 1024, FILE_NAME_NORMALIZED | VOLUME_NAME_GUID);
+        if (length == 0 || length >= 1024) return;
+        std::wstring name = path;   // "\\?\Volume{...}\folder\file": without the backslash, the volume and not its root directory
+        const auto   end  = name.find(L'\\', 4);
+        if (end == std::wstring::npos) return;
+        name.resize(end);
         const HANDLE disk = CreateFileW(name.c_str(), 0, FILE_SHARE_READ | FILE_SHARE_WRITE, nullptr, OPEN_EXISTING, 0, nullptr);
         if (disk == INVALID_HANDLE_VALUE) return;
         DWORD                 returned = 0;
@@ -207,8 +211,8 @@ namespace {
         wchar_t name[MAX_PATH + 1] = {};
         if (GetVolumeInformationByHandleW(file, nullptr, 0, nullptr, nullptr, nullptr, name, MAX_PATH))
             for (const wchar_t* c = name; *c != 0; ++c) out.filesystem.push_back(static_cast<char>(*c));
+        describeDisk(file, out);
         CloseHandle(file);
-        describeDisk(path, out);
     }
     Alignment askedAlignment(const std::string& path) {
         Alignment    out;
