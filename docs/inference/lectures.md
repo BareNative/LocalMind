@@ -60,11 +60,17 @@ la commande échoue s'ils diffèrent (ADR 0004).
 | `direct`, `refusal` | une lecture directe d'un bloc a été servie, sinon la raison | oui | oui | oui |
 | `offsetAlignment`, `memoryAlignment` | ce que le système demande aux positions et longueurs, et aux adresses | `statx` (noyau 6.1) | secteur logique | rien n'est demandé |
 | `filesystem` | le système de fichiers | oui | oui | oui |
-| `device`, `raid`, `rotational` | le périphérique bloc et le niveau d'un volume logiciel | oui | non | non |
+| `device` | le périphérique bloc, ou ce d'où le volume est monté | oui | non | oui |
+| `raid`, `rotational` | le niveau d'un volume logiciel, un disque qui tourne | oui | non | non |
 
 Ce que le système ne dit pas est absent, jamais supposé. Un alignement demandé plus grand que les 4096 octets du moteur est
 un refus. Puis, sur le plus gros fichier : la durée et le débit de lectures à des places tirées au hasard, pour 4 Kio,
 64 Kio, 1 Mio et un expert, avec 1, 2, 4 et 8 lectures en vol (64 lectures par fil).
+
+La commande joint aussi `hardware`, l'inventaire de [lm.hw](../../src/core/Hardware.cppm) : les accélérateurs, chacun une
+fois quel que soit le nombre d'API qui le montrent, et les domaines mémoire dont ils allouent. `lockedMemoryLimit` est ce
+que le processus peut verrouiller, et donc enregistrer auprès du système (`RLIMIT_MEMLOCK` ; Linux et macOS, `unlimited`
+quand il n'y a pas de limite ; absent sous Windows).
 
 La fiche des fichiers est jointe au résultat du banc. Le planificateur ne la lit pas : ses domaines mémoire et ses
 accélérateurs viennent de l'inventaire de #196.
