@@ -223,7 +223,7 @@ pauses d'origine bornées à 100 ms, deux voies, deux passes :
 
 (première passe ; la seconde donne les mêmes chiffres à 2 % près.) Le prompt par morceaux lit 33 137 experts pour 600
 demandes : ses rafales sont plus grandes, d'où la durée et l'attente. À travers le cache de pages, l'attente médiane baisse de
-12 à 42 %, la durée de 0 à 4 %, et le processeur est multiplié par quatre à sept : la conclusion de l'[ADR 0052](../adr/0052-garder-les-lectures-directes-sous-macos.md)
+12 à 42 %, la durée de 0 à 4 %, et le processeur est multiplié par quatre à sept : la conclusion de l'[ADR 0061](../adr/0061-garder-les-lectures-directes-sous-macos.md)
 tient pour les trois sortes de courses.
 
 **Routes imposées en direct** : la course du drafter rejouée avec `--follow-routes` sur son propre enregistrement donne
