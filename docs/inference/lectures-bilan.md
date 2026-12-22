@@ -224,7 +224,7 @@ Une voie non adoptée n'est pas activée dans le moteur.
 | Ordre par échéance | sans objet | le moteur attend une demande avant la suivante |
 | Changements de sujet, vérification spéculative, rejeu à routes fixes en direct | différée | des courses enregistrées qui les contiennent |
 | Alignements de décalage, longueur et adresse | mesurés | `--read-capability` ; la fenêtre de 4096 octets suffit sur ce volume |
-| Arène paginable ou verrouillée | mesurée, non adoptée | [ADR 0053](../adr/0053-ne-pas-verrouiller-l-arene-des-experts.md) ; sous macOS seulement |
+| Arène paginable ou verrouillée | mesurée, non adoptée | [ADR 0062](../adr/0062-ne-pas-verrouiller-l-arene-des-experts.md) ; sous macOS seulement |
 | Arène partagée, NUMA, double tampon, formats compacts | différée | une machine à plusieurs nœuds pour NUMA ; des variantes d'arène à comparer |
 | Disque seul contre volume en bandes | mesuré | ci-dessus |
 | Disques indépendants, contention du swap et d'autres lecteurs | différée | des fragments répartis sur deux disques ; un disque sans swap |
