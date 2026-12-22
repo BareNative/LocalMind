@@ -43,6 +43,7 @@ import lm.plan;
 import lm.profile;
 import lm.routes;
 import lm.readbench;
+import lm.readcaps;
 import lm.io;
 import lm.records;
 import lm.settings;
@@ -1260,20 +1261,44 @@ std::string replayRoutes(const std::string& file) {
     }
 }
 
+namespace {
+    /// The weight files a command about reads is given: a file, a model directory, or a model of this machine.
+    std::vector<std::string> weightFiles(const std::string& name) {
+        namespace fs = std::filesystem;
+        const fs::path  target(std::u8string(name.begin(), name.end()));
+        std::error_code ignored;
+        if (fs::is_regular_file(target, ignored)) return {name};
+        model::ModelInfo info;
+        if (fs::is_directory(target, ignored)) info = model::inspectDirectory(name);
+        else if (!services || !services->hub->findLocal(name, info)) throw std::runtime_error(name + " is no file, no directory and no model of this machine");
+        if (info.shards.empty()) throw std::runtime_error("no weight file in " + name);
+        return info.shards;
+    }
+}   // namespace
+
+std::string readCapability(const std::string& target) {
+    try {
+        const auto shards = weightFiles(target);
+        Json       files  = Json::array();
+        std::string largest;
+        std::uint64_t most = 0;
+        for (const auto& path : shards) {
+            const auto file = readcaps::probe(path);
+            if (file.bytes >= most) most = file.bytes, largest = path;
+            files.push(readcaps::toJson(file));
+        }
+        Json times = Json::array();
+        for (const auto& l : readcaps::latencies(largest, {4096, 65536, 1 << 20, 3342336}, {1, 2, 4, 8}, 64)) times.push(readcaps::toJson(l));
+        return Json::object().set("files", std::move(files)).set("latencies", std::move(times)).dump();
+    }
+    catch (const std::exception& e) {
+        return Json::object().set("error", e.what()).dump();
+    }
+}
+
 std::string readBenchmark(const ReadBenchmarkOptions& options) {
     try {
-        namespace fs = std::filesystem;
-        const fs::path target(std::u8string(options.target.begin(), options.target.end()));
-        std::vector<std::string> shards;
-        std::error_code          ignored;
-        if (fs::is_regular_file(target, ignored)) shards.push_back(options.target);
-        else {
-            model::ModelInfo info;
-            if (fs::is_directory(target, ignored)) info = model::inspectDirectory(options.target);
-            else if (!services || !services->hub->findLocal(options.target, info)) throw std::runtime_error(options.target + " is no file, no directory and no model of this machine");
-            shards = info.shards;
-        }
-        if (shards.empty()) throw std::runtime_error("no weight file in " + options.target);
+        const auto shards = weightFiles(options.target);
         readbench::Workload workload;
         if (options.recording.empty()) {
             readbench::Synthetic shape;

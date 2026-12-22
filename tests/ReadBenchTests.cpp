@@ -60,6 +60,7 @@ const Scenario readBenchRoutes{"The read benchmark replays one workload through 
         const auto result = readbench::run(workload, {});
         const auto& routes = result["routes"].items();
         expect(routes.size() >= 3, "direct, buffered and mapped at least");
+        expect(result["files"].size() == 1 && result["files"].items().at(0)["bytes"].asInt() > 0, "with what the file offers");
         for (const auto& route : routes) {
             expect(route["unavailable"].isNull(), "the route runs");
             expect(route["bytesEqual"].asBool(), "with the bytes of the file");

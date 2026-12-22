@@ -155,6 +155,10 @@ struct ReadBenchmarkOptions {
 /// The figures of each route as JSON ({"error": ...} on failure). A repository needs start(); a path does not.
 std::string readBenchmark(const ReadBenchmarkOptions& options);
 
+/// What each weight file of the target and its volume offer to expert reads (lm.readcaps), with the read times by size
+/// and number in flight on the largest one; same targets and failures as readBenchmark.
+std::string readCapability(const std::string& target);
+
 /// Returns the statistics of the run as JSON ({"error": ...} on failure). `out(text, reasoning)` gets each piece.
 std::string run(const RunOptions& options, const std::function<void(const std::string& text, bool reasoning)>& out,
                 const std::function<void(double fraction, const std::string& stage)>& progress = {});
