@@ -32,10 +32,10 @@ Sous `--from-routes`, chaque demande relit ce que la course avait lu pour elle, 
 les lectures de la course, sans rejouer sa politique d'arène. Les pauses sont celles de l'enregistrement, bornées à 100 ms ; elles comprennent le temps que la
 course a passé à attendre ses propres lectures. `--gap-ms` les remplace.
 
-`iocp`, `dispatch` et `rdadvise` sont compilées et essayées par la CI (octets du fichier, fermeture avec des lectures en
-vol). `dispatch` et `rdadvise` ont été mesurées sur un MacBook Air M2 ([bilan](lectures-bilan.md#macos)) et ne sont pas
-adoptées ([ADR 0061](../adr/0061-garder-les-lectures-directes-sous-macos.md)) ; `iocp` n'a pas été mesurée sur du vrai
-matériel.
+`iocp`, `ioring`, `dispatch` et `rdadvise` sont compilées et essayées par la CI (octets du fichier, fermeture avec des lectures en
+vol). Aucune n'est adoptée : `iocp` et `ioring` ont été mesurées sous Windows ([bilan](lectures-bilan.md#windows),
+[ADR 0063](../adr/0063-garder-les-lectures-directes-sous-windows.md)), `dispatch` et `rdadvise` sur un MacBook Air M2
+([bilan](lectures-bilan.md#macos), [ADR 0061](../adr/0061-garder-les-lectures-directes-sous-macos.md)).
 
 ### Ce qui est rapporté, par voie et par passe
 

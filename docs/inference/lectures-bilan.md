@@ -314,6 +314,47 @@ Elles ne reprennent rien et ne sont pas adoptées. La cause du surcoût après u
 Dans une course enregistrée de 200 tokens, 67 des 5 400 intervalles entre deux demandes à l'arène (1,2 %) atteignent 50 ms
 (médiane : 9 ms). Ces intervalles comprennent la lecture précédente.
 
+### Voies de lecture
+
+Attente d'une demande, p50 / p95 en ms, première passe (cache de pages vidé), médiane de trois répétitions, pool de huit
+fils pour `direct`. « Court » : 256 demandes synthétiques, 2,1 Go. « Enregistré » : les 600 premières demandes à l'arène
+d'une course de 200 tokens, dont 282 lisent (1 822 experts, 1 720 distincts), pauses d'origine. « Long » : 4 000 demandes
+synthétiques, 33,5 Go lus, plus que la mémoire. « Chargé » : « court » avec 12 fils de calcul. `ioring` a été mesurée dans
+une seconde campagne, alternée avec `iocp`, qui y redonne ses chiffres à 0,1 ms près en médiane et en p95.
+
+| Voie | Court | Enregistré | Long | Chargé |
+|---|---:|---:|---:|---:|
+| `direct` | 7,6 / 10,8 | 6,1 / 100 | 7,8 / 11,0 | 7,5 / 9,8 |
+| `buffered` | 8,6 / 12,9 | 5,7 / 100 | 7,4 / 11,5 | 8,0 / 10,6 |
+| `mapped` | 27,7 / 41,8 | 16,8 / 360 | 14,6 / 39,6 | 21,4 / 35,5 |
+| `iocp` | 6,5 / 7,7 | 4,6 / 100 | 6,5 / 7,6 | 6,4 / 7,4 |
+| `ioring` | 6,5 / 7,8 | 4,6 / 101 | 6,5 / 7,6 | 6,5 / 7,4 |
+
+| Première passe | `direct` | `buffered` | `mapped` | `iocp` | `ioring` |
+|---|---:|---:|---:|---:|---:|
+| Rejeu enregistré, pauses comprises, s | 12,0 | 11,7 | 22,6 | 11,5 | 11,5 |
+| Motif long, s | 73 | 71 | 122 | 66 | 65 |
+| Motif long, processeur, s | 0,3 | 2,5 | 7,3 | 0,8 | 0,6 |
+
+À la seconde passe, `direct`, `iocp` et `ioring` redonnent les mêmes chiffres. À travers le cache (`buffered`, `mapped`),
+quand les experts relus tiennent en mémoire, la médiane tombe à 1,1 à 1,9 ms ; sur le motif long, elle reste à 6,7 ms pour
+`buffered` et 14,5 ms pour `mapped`. Les octets ont été comparés au fichier dans le motif court (tous égaux).
+
+**De bout en bout.** Une modification non conservée a branché `iocp` sur le moteur. Cinq paires de courses de 200 tokens,
+dans l'ordre pool puis `iocp`, `iocp` puis pool, et ainsi de suite, avec une arène de 6 Gio et les routes d'une même course
+imposées (`--follow-routes`) :
+
+| Médiane de cinq courses | Pool | `iocp` |
+|---|---:|---:|
+| Tokens/s | 4,97 | 4,91 |
+| Temps avec au moins une lecture en vol, s | 22,2 | 22,9 |
+| Entre deux tokens, p50, s | 0,20 | 0,20 |
+| Processeur, s | 3,3 | 4,1 |
+
+Le rapport des débits d'une paire va de 0,98 à 1,01 : le gain du banc ne se retrouve pas. Le moteur garde le pool
+([ADR 0063](../adr/0063-garder-les-lectures-directes-sous-windows.md)). Ces courses à routes imposées vont plus vite que les
+courses libres ci-dessus ; la cause n'a pas été cherchée.
+
 ## Statut de chaque piste
 
 *Adoptée* : dans le moteur ou le banc. *Écartée* : mesurée ici, sans gain. *Différée* : non mesurée, avec ce qui manque.
@@ -323,7 +364,7 @@ Une voie non adoptée n'est pas activée dans le moteur.
 
 | Piste | Statut | Preuve ou condition |
 |---|---|---|
-| Banc qui rejoue les lectures du moteur | adoptée | `--read-benchmark` ; mesuré sous Linux et [macOS](#macos) ; Windows : essayé par la CI, pas mesuré |
+| Banc qui rejoue les lectures du moteur | adoptée | `--read-benchmark` ; mesuré sous Linux et [macOS](#macos) ; Windows : mesuré ([Windows](#windows)) |
 | Capacités par fichier et volume | adoptée en partie | `--read-capability` ; domaines mémoire, adaptateurs et limites d'enregistrement non décrits, et le planificateur ne les lit pas |
 | Voie soumission/complétion, durées de vie, appareils simulés | adoptée | [ADR 0048](../adr/0048-voie-de-lecture-separee-de-l-arene.md) |
 | Identité du checkpoint, priorité et échéance dans une demande | différée | le contrat d'exécution de l'ADR 0037 |
@@ -343,12 +384,12 @@ Une voie non adoptée n'est pas activée dans le moteur.
 | `io_uring`, fichiers enregistrés, scrutation par le noyau | écartée | [ADR 0049](../adr/0049-io-uring-mesure-et-ecarte.md) |
 | `io_uring`, tampons enregistrés | différée | une limite de mémoire verrouillée au-dessus de 8 Mio |
 | `io_uring`, `IOPOLL` | non prise en charge ici | `nvme.poll_queues=0` |
-| Ports de complétion (Windows) | différée | une machine Windows ; la voie `iocp` est dans le banc |
-| `IoRing` (Windows 11) | différée | les mêmes mesures d'`iocp` d'abord |
+| Ports de complétion (Windows) | écartés | [ADR 0063](../adr/0063-garder-les-lectures-directes-sous-windows.md) ; la voie `iocp` reste dans le banc |
+| `IoRing` (Windows 11) | écartée | [ADR 0063](../adr/0063-garder-les-lectures-directes-sous-windows.md) ; la voie `ioring` reste dans le banc |
 | `dispatch_io`, `F_RDADVISE` (macOS) | écartée | [ADR 0061](../adr/0061-garder-les-lectures-directes-sous-macos.md) ; les voies restent dans le banc |
 | DirectStorage, Metal IO, MLX | différée | un moteur D3D12 ou Metal qui consomme le résultat ; la dépendance se discute d'abord |
 | Coût des pauses sous macOS | mesuré ; entretien écarté | [ADR 0061](../adr/0061-garder-les-lectures-directes-sous-macos.md) |
-| Coût des pauses sous Windows | mesuré ; entretien écarté | [pauses](#pauses-1) |
+| Coût des pauses sous Windows | mesuré ; entretien écarté | [ADR 0063](../adr/0063-garder-les-lectures-directes-sous-windows.md), [pauses](#pauses-1) |
 
 ### Chemins vers la carte et plusieurs cartes
 
