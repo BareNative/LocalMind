@@ -72,3 +72,4 @@ qui suit les choix existants n'en demande pas.
 | [0051](0051-ne-pas-importer-l-arene-dans-vulkan.md) | Ne pas importer l'arène des experts dans Vulkan | proposée |
 | [0052](0052-garder-les-lectures-directes-sous-macos.md) | Garder sous macOS les lectures directes, sans entretien du SSD | proposée |
 | [0053](0053-ne-pas-verrouiller-l-arene-des-experts.md) | Ne pas verrouiller l'arène des experts pour l'instant | proposée |
+| [0054](0054-garder-les-lectures-directes-sous-windows.md) | Garder sous Windows le pool de lectures directes, sans entretien du SSD | proposée |

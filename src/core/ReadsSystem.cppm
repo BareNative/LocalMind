@@ -5,7 +5,7 @@
 // LocalMind — core
 // Role: The read routes of one system, for the read benchmark: I/O completion ports and I/O rings on Windows; dispatch_io, and the pool with F_RDADVISE, on macOS.
 // Thread: submit() from the owner of the arena; completions on the thread or the queue of the route | Alloc: heap
-// LLM: A destructor returns only once the system writes no destination any more. None of these routes carries a measurement on real hardware: nothing but the benchmark uses them
+// LLM: A destructor returns only once the system writes no destination any more. Measured and not adopted (docs/adr/0052, 0054): nothing but the benchmark uses them
 
 module;
 #include <cstddef>
