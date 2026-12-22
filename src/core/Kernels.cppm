@@ -5,7 +5,7 @@
 // LocalMind — core
 // Role: CPU kernels: the number formats of the Mistral 5 checkpoints (BF16, FP8 E4M3 and its one-byte matrices, MXFP4), those of GGUF files (Q8_0, Q6_K, Q4_K) and the products built on them; the reference the GPU is checked against.
 // Thread: worker-safe (a shared pool of worker threads) | Alloc: heap-init (the pool, at first use)
-// LLM: Portable C++ with AVX2/FMA paths; the order of the arithmetic is part of the contract (docs/adr/0004)
+// LLM: Portable C++ with AVX2/FMA paths (and NEON for MXFP4, in the order of AVX2: docs/adr/0057); the order of the arithmetic is part of the contract (docs/adr/0004)
 
 module;
 #include <algorithm>
@@ -24,6 +24,15 @@ module;
 #if defined(__AVX2__) && (defined(__FMA__) || defined(_MSC_VER))
 #include <immintrin.h>
 #define LM_AVX2 1
+#endif
+// NEON is part of every 64-bit ARM processor: no run-time choice is needed.
+#if defined(__aarch64__) || defined(_M_ARM64)
+#if defined(_MSC_VER) && !defined(__clang__)
+#include <arm64_neon.h>
+#else
+#include <arm_neon.h>
+#endif
+#define LM_NEON 1
 #endif
 export module lm.kernels;
 
@@ -112,6 +121,9 @@ void matvecMxfp4(const std::uint8_t* codes, const std::uint8_t* scales, std::siz
 /// The same product for `count` vectors at once (x: count x columns, y: count x rows, both contiguous): every weight is decoded once for
 /// all of them. Each vector gets exactly what matvecMxfp4 gives it.
 void matmulMxfp4(const std::uint8_t* codes, const std::uint8_t* scales, std::size_t rows, std::size_t columns, const float* x, std::size_t count, float* y);
+/// The instructions the two products above were built with: "avx2", "neon" or "plain". The first two add in the same
+/// order and give the same bits; plain C++ adds one weight after the other, and may differ in the last bits.
+const char* mxfp4KernelName();
 
 // --- W4A8: the integer path of the experts (docs/adr/0016) ------------------------------------------------------------
 // MXFP4 weights as int8 (twice their E2M1 value) and int8 activations, both in groups of 32. The float products above
@@ -438,6 +450,50 @@ namespace detail {
 #endif
         return dotWeights(x, count, eight, [&](std::size_t i) { return e4m3Value(codes[i]) * scale(i); });
     }
+
+#if defined(LM_NEON)
+    /// y[t x stride] = one row of an MXFP4 matrix times the activation t, for N activations: each group is decoded once.
+    /// The order of the AVX2 path: eight lanes, each summing the four weights 8 apart of a group (the first product
+    /// rounded, the others fused), then fused with the scale of the group into one of eight accumulators.
+    template <std::size_t N>
+    void mxfp4RowNeon(const std::uint8_t* rowCodes, const std::uint8_t* rowScales, std::size_t columns, const float* x, float* y, std::size_t stride) {
+        // Twice the E2M1 value of each code (sign in bit 3), as matvecMxfp4.
+        alignas(16) static const std::int8_t doubled[16] = {0, 1, 2, 3, 4, 6, 8, 12, 0, -1, -2, -3, -4, -6, -8, -12};
+        const int8x16_t                      table       = vld1q_s8(doubled);
+        float32x4_t                          low[N], high[N];   // accumulators 0 to 3 and 4 to 7
+        for (std::size_t t = 0; t < N; ++t) low[t] = high[t] = vdupq_n_f32(0.0F);
+        for (std::size_t g = 0; g < columns / 32; ++g) {
+            const uint8x16_t bytes = vld1q_u8(rowCodes + g * 16);
+            const uint8x16_t even  = vandq_u8(bytes, vdupq_n_u8(0x0F));
+            const uint8x16_t odd   = vshrq_n_u8(bytes, 4);
+            const int8x16_t  head  = vqtbl1q_s8(table, vzip1q_u8(even, odd));   // weights 0..15 of the group, in order
+            const int8x16_t  tail  = vqtbl1q_s8(table, vzip2q_u8(even, odd));   // weights 16..31
+            float32x4_t      w[8];
+            const int16x8_t  wide[4] = {vmovl_s8(vget_low_s8(head)), vmovl_s8(vget_high_s8(head)), vmovl_s8(vget_low_s8(tail)), vmovl_s8(vget_high_s8(tail))};
+            for (int i = 0; i < 4; ++i) {
+                w[2 * i]     = vcvtq_f32_s32(vmovl_s16(vget_low_s16(wide[i])));
+                w[2 * i + 1] = vcvtq_f32_s32(vmovl_s16(vget_high_s16(wide[i])));
+            }
+            const float scale = rowScales[g] == 0 ? 0.0F : std::bit_cast<float>(static_cast<std::uint32_t>(rowScales[g] - 1) << 23);
+            for (std::size_t t = 0; t < N; ++t) {
+                const float* xg    = x + t * columns + g * 32;
+                float32x4_t  first = vmulq_f32(w[0], vld1q_f32(xg));
+                float32x4_t  last  = vmulq_f32(w[1], vld1q_f32(xg + 4));
+                for (int i = 1; i < 4; ++i) {
+                    first = vfmaq_f32(first, w[2 * i], vld1q_f32(xg + 8 * i));
+                    last  = vfmaq_f32(last, w[2 * i + 1], vld1q_f32(xg + 8 * i + 4));
+                }
+                low[t]  = vfmaq_n_f32(low[t], first, scale);
+                high[t] = vfmaq_n_f32(high[t], last, scale);
+            }
+        }
+        for (std::size_t t = 0; t < N; ++t) {
+            const float32x4_t half = vaddq_f32(low[t], high[t]);
+            const float32x2_t pair = vadd_f32(vget_low_f32(half), vget_high_f32(half));
+            y[t * stride]          = vget_lane_f32(pair, 0) + vget_lane_f32(pair, 1);
+        }
+    }
+#endif
 }   // namespace detail
 
 using namespace detail;
@@ -553,7 +609,20 @@ void matvecBf16Rows(const std::uint16_t* weights, std::size_t columns, const std
     for (std::size_t i = 0; i < count; ++i) y[i] = dotRowBf16(weights + static_cast<std::size_t>(rowIndices[i]) * columns, x, columns);
 }
 
+const char* mxfp4KernelName() {
+#if defined(LM_AVX2)
+    return "avx2";
+#elif defined(LM_NEON)
+    return "neon";
+#else
+    return "plain";
+#endif
+}
+
 void matvecMxfp4(const std::uint8_t* codes, const std::uint8_t* scales, std::size_t rows, std::size_t columns, const float* x, float* y) {
+#if defined(LM_NEON)
+    for (std::size_t r = 0; r < rows; ++r) mxfp4RowNeon<1>(codes + r * (columns / 2), scales + r * (columns / 32), columns, x, y + r, rows);
+#else
     // Twice the E2M1 value of each code, exact in int8 (sign in bit 3); the factor two is undone with the scale.
     alignas(16) static const std::int8_t doubled[16] = {0, 1, 2, 3, 4, 6, 8, 12, 0, -1, -2, -3, -4, -6, -8, -12};
     const std::size_t                    groups      = columns / 32;
@@ -596,6 +665,7 @@ void matvecMxfp4(const std::uint8_t* codes, const std::uint8_t* scales, std::siz
 #endif
         y[r] = total;
     }
+#endif
 }
 
 void matmulMxfp4(const std::uint8_t* codes, const std::uint8_t* scales, std::size_t rows, std::size_t columns, const float* x, std::size_t count, float* y) {
@@ -639,6 +709,14 @@ void matmulMxfp4(const std::uint8_t* codes, const std::uint8_t* scales, std::siz
                 y[(first + t) * rows + r] = _mm_cvtss_f32(_mm_add_ss(half, _mm_shuffle_ps(half, half, 1)));
             }
         }
+    }
+#elif defined(LM_NEON)
+    for (std::size_t r = 0; r < rows; ++r) {
+        const std::uint8_t* rowCodes  = codes + r * (columns / 2);
+        const std::uint8_t* rowScales = scales + r * (columns / 32);
+        std::size_t         t         = 0;
+        for (; t + 4 <= count; t += 4) mxfp4RowNeon<4>(rowCodes, rowScales, columns, x + t * columns, y + t * rows + r, rows);
+        for (; t < count; ++t) mxfp4RowNeon<1>(rowCodes, rowScales, columns, x + t * columns, y + t * rows + r, rows);
     }
 #else
     for (std::size_t t = 0; t < count; ++t) matvecMxfp4(codes, scales, rows, columns, x + t * columns, y + t * rows);
