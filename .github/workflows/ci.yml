@@ -17,7 +17,9 @@ concurrency:
 jobs:
   build:
     name: ${{ matrix.name }}
-    runs-on: ${{ matrix.os }}
+    # A Mac of the project takes the macOS job when GitHub gives it no runner: it then names itself in this variable, for one
+    # run (tools/macos-runner, docs/adr/0065). Without it, every job goes to the hosted runners.
+    runs-on: ${{ matrix.name == 'macos-clang' && fromJSON(vars.LOCALMIND_MACOS_RUNNER || '{}')[github.run_id] || matrix.os }}
     timeout-minutes: 60
     strategy:
       fail-fast: false
@@ -182,6 +184,19 @@ jobs:
           esac
           build/localmind_tests --exact "W4A8 integer products"
           LOCALMIND_TEST_TIMING=1 build/localmind_tests --exact "Speed of the expert products"
+
+      # The experiments of docs/adr/0059 (portable SIMD, C++26 accessors, senders): none is part of the product. They are built
+      # here to have the figures of an x86 processor beside those of ARM, and fail when a variant gives other bits.
+      - name: Experiments on newer C++ facilities
+        shell: bash
+        run: |
+          cmake -S tools/experiments -B build-experiments -G Ninja -DCMAKE_BUILD_TYPE=Release \
+            -DSTDEXEC_SOURCE_DIR="$PWD/build/_deps/stdexec-src"
+          cmake --build build-experiments
+          for experiment in features simd_blocks accessors senders; do
+            program="build-experiments/experiment_$experiment"
+            if [ -x "$program" ] || [ -x "$program.exe" ]; then "$program" || exit 1; fi
+          done
 
       # The Vulkan products (matrices, experts) and the GPU engine on synthetic checkpoints are compared with the CPU ones on
       # lavapipe, the software rasteriser of Mesa: no GPU is needed. The variable makes the tests run on it (they skip software
