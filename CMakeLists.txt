@@ -140,7 +140,7 @@ else()
     endif()
 endif()
 if(WIN32)
-    target_link_libraries(localmind_core PRIVATE cfgmgr32 ntdll onecoreuap)   # the device tree for the PCIe links, the load of each processor, I/O rings
+    target_link_libraries(localmind_core PRIVATE cfgmgr32 ntdll)   # the device tree for the PCIe links, the load of each processor
 endif()
 if(APPLE)
     target_link_libraries(localmind_core PRIVATE "-framework IOKit" "-framework CoreFoundation")

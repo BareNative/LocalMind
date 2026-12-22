@@ -170,14 +170,30 @@ Factory completionPorts() {
 #if defined(_WIN32) && defined(LM_IORING)
 namespace {
 
+    /// The ring of the system, looked up when a route opens: an import of these would keep the program from starting on a
+    /// Windows that has none.
+    struct RingCalls {
+        template <class Function> static Function find(const char* name) {
+            const HMODULE module = GetModuleHandleW(L"KernelBase.dll");
+            return module != nullptr ? reinterpret_cast<Function>(reinterpret_cast<void*>(GetProcAddress(module, name))) : nullptr;
+        }
+        decltype(&CreateIoRing)             create = find<decltype(&CreateIoRing)>("CreateIoRing");
+        decltype(&CloseIoRing)              close  = find<decltype(&CloseIoRing)>("CloseIoRing");
+        decltype(&BuildIoRingReadFile)      read   = find<decltype(&BuildIoRingReadFile)>("BuildIoRingReadFile");
+        decltype(&SubmitIoRing)             submit = find<decltype(&SubmitIoRing)>("SubmitIoRing");
+        decltype(&PopIoRingCompletion)      pop    = find<decltype(&PopIoRingCompletion)>("PopIoRingCompletion");
+        decltype(&SetIoRingCompletionEvent) follow = find<decltype(&SetIoRingCompletionEvent)>("SetIoRingCompletionEvent");
+        bool present() const { return create != nullptr && close != nullptr && read != nullptr && submit != nullptr && pop != nullptr && follow != nullptr; }
+    };
+
     class Ring final : public Backend {
     public:
         Ring(std::vector<std::string> shardPaths, Done told) : paths(std::move(shardPaths)), done(std::move(told)) {
             try {
                 const IORING_CREATE_FLAGS flags{IORING_CREATE_REQUIRED_FLAGS_NONE, IORING_CREATE_ADVISORY_FLAGS_NONE};
-                if (FAILED(CreateIoRing(IORING_VERSION_3, flags, entries, 2 * entries, &ring))) throw std::runtime_error("this system gives no I/O ring");
+                if (!calls.present() || FAILED(calls.create(IORING_VERSION_3, flags, entries, 2 * entries, &ring))) throw std::runtime_error("this system gives no I/O ring");
                 event = CreateEventW(nullptr, FALSE, FALSE, nullptr);
-                if (event == nullptr || FAILED(SetIoRingCompletionEvent(ring, event))) throw std::runtime_error("cannot follow the completions of the ring");
+                if (event == nullptr || FAILED(calls.follow(ring, event))) throw std::runtime_error("cannot follow the completions of the ring");
                 for (const auto& path : paths) {
                     const std::u8string name(path.begin(), path.end());
                     const HANDLE        file = CreateFileW(std::filesystem::path(name).c_str(), GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE, nullptr, OPEN_EXISTING,
@@ -213,10 +229,10 @@ namespace {
             Request* asked = operation.get();
             pending.insert(asked);
             operation.release();
-            const HRESULT built = BuildIoRingReadFile(ring, IoRingHandleRefFromHandle(files[request.shard]), IoRingBufferRefFromPointer(request.destination),
+            const HRESULT built = calls.read(ring, IoRingHandleRefFromHandle(files[request.shard]), IoRingBufferRefFromPointer(request.destination),
                                                       static_cast<UINT32>(request.length), request.offset, reinterpret_cast<UINT_PTR>(asked), IOSQE_FLAGS_NONE);
             if (FAILED(built)) refused.push_back(asked);
-            else unsubmitted = FAILED(SubmitIoRing(ring, 0, 0, nullptr));   // the thread of the ring asks again
+            else unsubmitted = FAILED(calls.submit(ring, 0, 0, nullptr));   // the thread of the ring asks again
             if (FAILED(built) || unsubmitted) SetEvent(event);
         }
 
@@ -231,12 +247,12 @@ namespace {
                     const std::scoped_lock lock(mutex);
                     if (stopping && pending.empty()) return;
                     failed.swap(refused);
-                    if (unsubmitted) unsubmitted = FAILED(SubmitIoRing(ring, 0, 0, nullptr));
+                    if (unsubmitted) unsubmitted = FAILED(calls.submit(ring, 0, 0, nullptr));
                     if (unsubmitted) wait = 1;
                 }
                 for (Request* request : failed) end(request, false, 0);
                 IORING_CQE completion{};
-                while (PopIoRingCompletion(ring, &completion) == S_OK)
+                while (calls.pop(ring, &completion) == S_OK)
                     end(reinterpret_cast<Request*>(completion.UserData), SUCCEEDED(completion.ResultCode), completion.Information);
                 {
                     const std::scoped_lock lock(mutex);
@@ -269,7 +285,7 @@ namespace {
         }
 
         void close() {
-            if (ring != nullptr) CloseIoRing(ring);   // before the files it may still name
+            if (ring != nullptr) calls.close(ring);   // before the files it may still name
             ring = nullptr;
             for (const HANDLE file : files) CloseHandle(file);
             files.clear();
@@ -277,6 +293,7 @@ namespace {
             event = nullptr;
         }
 
+        const RingCalls          calls;
         std::vector<std::string> paths;
         Done                     done;
         HIORING                  ring  = nullptr;
