@@ -206,6 +206,7 @@ if [ -f "$state" ]; then
     finish
     [ -f "$state" ] && exit 1
 fi
+[ "${1:-}" = --clean ] && exit 0   # only that (install.sh --uninstall)
 
 for status in queued in_progress; do
     gh api "$api/workflows/ci.yml/runs?status=$status&per_page=100" --jq ".workflow_runs[]

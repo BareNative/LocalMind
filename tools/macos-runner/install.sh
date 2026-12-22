@@ -11,15 +11,26 @@ target="$HOME/Library/Application Support/LocalMind-runner"   # a copy: a checko
 plist="$HOME/Library/LaunchAgents/$label.plist"
 source="$(cd "$(dirname "$0")" && pwd)"
 
-launchctl bootout "gui/$(id -u)/$label" 2>/dev/null || true
-if [ "${1:-}" = --uninstall ]; then
+if [ "${1:-}" = --uninstall ] && [ -f "$plist" ]; then
+    repo="$(plutil -extract EnvironmentVariables.LOCALMIND_RUNNER_REPO raw "$plist")"
+    owner="$(plutil -extract EnvironmentVariables.LOCALMIND_RUNNER_OWNER raw "$plist")"
+    # A job it was serving stops here, and one that had not started goes back to the hosted runners.
+    launchctl bootout "gui/$(id -u)/$label" 2>/dev/null || true
+    for _ in $(seq 1 60); do
+        LOCALMIND_RUNNER_REPO="$repo" LOCALMIND_RUNNER_OWNER="$owner" "$target/serve.sh" --clean || true
+        [ -f "$target/state" ] || [ -f "$target/lock" ] || break
+        sleep 3
+    done
+    if [ -f "$target/state" ]; then echo "the job it was serving could not be given back, see $target/serve.log"; exit 1; fi
     rm -f "$plist"
-    # The last look gives back a job it was serving; then nothing is left.
-    if [ -f "$target/state" ]; then echo "a job was being served: run $target/serve.sh once, then remove $target"; exit 1; fi
     rm -rf "$target"
     echo "removed"
     exit 0
+elif [ "${1:-}" = --uninstall ]; then
+    echo "not installed"
+    exit 0
 fi
+launchctl bootout "gui/$(id -u)/$label" 2>/dev/null || true
 
 [ "$(uname -sm)" = "Darwin arm64" ] || { echo "the macOS job needs an Apple Silicon Mac"; exit 1; }
 gh="$(command -v gh)" || { echo "gh is needed: brew install gh"; exit 1; }
