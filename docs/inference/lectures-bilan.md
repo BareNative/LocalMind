@@ -186,6 +186,50 @@ moteur ne fait pas pour ses experts. Dans les courses ci-dessus, aucun expert n'
 l'ADR 0051 reste : le moteur garde le tampon intermédiaire. La revoir demanderait une arène alignée sur 16 Kio et un chemin
 qui envoie des experts à la carte pendant la génération.
 
+### Courses avec changements de sujet, prompt par morceaux et vérification spéculative
+
+Trois courses enregistrées sur le même Mac (`--run --effort low`, température 0, `--record-routes`), chacune une seule fois.
+
+| Course | Prompt | Jetons | Demandes à l'arène | Lectures du SSD | tokens/s | Premier token, s |
+|---|---|---:|---:|---:|---:|---:|
+| Trois sujets sans rapport, l'un après l'autre | 61 tokens | 120 | 3 683 | 38 901 | 0,42 | 81 |
+| Texte de 327 tokens à lire, réponse d'une phrase | 327 tokens | 30 | 1 300 | 38 311 | 0,45 | 407 |
+| Explication d'un SSD, drafter (`--mtp on --draft-tokens 2`) | 28 tokens | 100 | 2 850 | 25 443 | 0,60 | 32 |
+
+Le drafter propose 65 tokens et en fait accepter 34. Sans `--mtp on`, `--draft-tokens` ne fait rien : un premier
+enregistrement, sans brouillon (0 token proposé), a été écarté. Ces courses vont plus lentement (0,4 à 0,6 token/s) que celles de la section
+« Génération et sonde » (0,85) ; la cause n'a pas été cherchée.
+
+**Anticipation, regroupement, ordre** (`--schedule-routes`) : le regroupement des extents voisins supprime 4,5, 18,7 et 5,4 %
+des demandes ; l'ordre par position change 243, 52 et 205 demandes. L'anticipation de la couche suivante par ce qui a suivi
+les experts choisis, à profondeur 1, lit 3 267, 1 080 et 1 782 experts dont 64, 60 et 55 % servent, et évite 5,4, 1,7 et 3,9 %
+des lectures ; à profondeur 8 elle en évite 28,5, 10,6 et 22,1 % en lisant plus d'experts qui ne servent pas (40 à 50 % servent). Aucune
+lecture n'est tardive : à une seconde et demie par token, l'hôte a le temps. L'évitement est un majorant (il suppose que
+l'anticipation ne ralentit pas les lectures demandées). Les chiffres de l'[ADR 0050](../adr/0050-lectures-a-la-demande.md)
+(moins de 3 % de lectures vues, la moitié trop tard) viennent d'une autre machine, sous Linux : ils ne se
+transposent pas à ce Mac.
+
+**Rejeu dans le banc**, 600 premières demandes de chaque course (les courses entières lisent de 86 à 130 Go par passe),
+pauses d'origine bornées à 100 ms, deux voies, deux passes :
+
+| Course | Voie | Durée, s | Attente p50 / p95, ms | Processeur, s |
+|---|---|---:|---:|---:|
+| Sujets | `direct` | 51,7 | 11,3 / 24,0 | 4,0 |
+| Sujets | `rdadvise` | 51,5 | 9,3 / 23,6 | 16,0 |
+| Morceaux | `direct` | 92,5 | 37,5 / 151 | 6,9 |
+| Morceaux | `rdadvise` | 94,2 | 32,9 / 169 | 47,0 |
+| Drafter | `direct` | 53,6 | 13,0 / 20,9 | 3,9 |
+| Drafter | `rdadvise` | 51,3 | 7,5 / 18,7 | 17,7 |
+
+(première passe ; la seconde donne les mêmes chiffres à 2 % près.) Le prompt par morceaux lit 33 137 experts pour 600
+demandes : ses rafales sont plus grandes, d'où la durée et l'attente. À travers le cache de pages, l'attente médiane baisse de
+12 à 42 %, la durée de 0 à 4 %, et le processeur est multiplié par quatre à sept : la conclusion de l'[ADR 0061](../adr/0061-garder-les-lectures-directes-sous-macos.md)
+tient pour les trois sortes de courses.
+
+**Routes imposées en direct** : la course du drafter rejouée avec `--follow-routes` sur son propre enregistrement donne
+0,63 token/s contre 0,60 et 24 818 lectures contre 25 443, une seule course chacune : cette différence n'est pas établie. Le
+routeur aurait choisi la même liste d'experts dans 1 855 des 4 368 consultations, et le même ordre dans 1 115.
+
 ### Arène paginable ou verrouillée
 
 `--arena-paging` remplit une arène de 1 Gio (321 experts) avec les premiers experts du modèle, la verrouille ou non (`mlock`),
@@ -222,7 +266,7 @@ Une voie non adoptée n'est pas activée dans le moteur.
 | Identité du checkpoint, priorité et échéance dans une demande | différée | le contrat d'exécution de l'ADR 0037 |
 | Regroupement, ordre par position, anticipation | écartée | [ADR 0050](../adr/0050-lectures-a-la-demande.md) |
 | Ordre par échéance | sans objet | le moteur attend une demande avant la suivante |
-| Changements de sujet, vérification spéculative, rejeu à routes fixes en direct | différée | des courses enregistrées qui les contiennent |
+| Changements de sujet, vérification spéculative, rejeu à routes fixes en direct | mesurés sous macOS | [courses enregistrées](#courses-avec-changements-de-sujet-prompt-par-morceaux-et-vérification-spéculative) ; Linux et Windows : une course de chaque sorte à enregistrer |
 | Alignements de décalage, longueur et adresse | mesurés | `--read-capability` ; la fenêtre de 4096 octets suffit sur ce volume |
 | Arène paginable ou verrouillée | mesurée, non adoptée | [ADR 0062](../adr/0062-ne-pas-verrouiller-l-arene-des-experts.md) ; sous macOS seulement |
 | Arène partagée, NUMA, double tampon, formats compacts | différée | une machine à plusieurs nœuds pour NUMA ; des variantes d'arène à comparer |
