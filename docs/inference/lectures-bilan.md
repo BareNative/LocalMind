@@ -161,6 +161,31 @@ macOS n'offre pas l'équivalent d'une limite de groupe de contrôle : la contrai
 mémoire. La seconde passe n'y gagne rien par le cache (`buffered` 72 s contre 71 à la première), et `direct` garde la même
 attente (3,3 ms) pour un processeur trois fois moindre.
 
+### Import de mémoire hôte
+
+`--host-import [Mio]` sur l'Apple M2 (MoltenVK 1.4.2), médiane de trois courses. L'import est accepté, avec un alignement de
+16 384 octets, et les octets relus sont ceux écrits après l'import dans chaque course.
+
+| Région importée | Import (une fois) | Soumission de 4 Kio, sans / avec |
+|---:|---:|---:|
+| 16 Mio | 0,16 ms | 0,17 / 0,17 ms |
+| 64 Mio | 0,53 ms | 0,19 / 0,19 ms |
+| 256 Mio | 2,1 ms | 0,20 / 0,20 ms |
+| 1 Gio | 8,6 ms | 0,20 / 0,20 ms |
+| 4 Gio | 44 ms | 0,20 / 0,20 ms |
+
+| Octets copiés | 3,5 Mo | 35 Mo | 64 Mio |
+|---|---:|---:|---:|
+| Par le tampon intermédiaire | 0,37 ms | 2,0 ms | 3,5 ms |
+| Depuis la région importée | 0,31 ms | 1,1 ms | 1,8 ms |
+
+Contrairement à RADV ([ADR 0051](../adr/0051-ne-pas-importer-l-arene-dans-vulkan.md)), la région importée n'alourdit pas les
+soumissions. Le gain est de 0,06 ms pour un bloc de la taille d'un expert et ne grandit qu'avec de grandes copies, que le
+moteur ne fait pas pour ses experts. Dans les courses ci-dessus, aucun expert n'est envoyé à la carte ; même si les quelque
+64 000 experts d'une course l'étaient un par un, le gain serait d'environ 4 s sur 235, moins de 2 %. La décision de
+l'ADR 0051 reste : le moteur garde le tampon intermédiaire. La revoir demanderait une arène alignée sur 16 Kio et un chemin
+qui envoie des experts à la carte pendant la génération.
+
 ## Statut de chaque piste
 
 *Adoptée* : dans le moteur ou le banc. *Écartée* : mesurée ici, sans gain. *Différée* : non mesurée, avec ce qui manque.
@@ -200,7 +225,7 @@ Une voie non adoptée n'est pas activée dans le moteur.
 
 | Piste | Statut | Preuve ou condition |
 |---|---|---|
-| Import de l'arène dans Vulkan | écartée sur RADV | [ADR 0051](../adr/0051-ne-pas-importer-l-arene-dans-vulkan.md) ; autres pilotes non mesurés |
+| Import de l'arène dans Vulkan | écartée sur RADV et MoltenVK | [ADR 0051](../adr/0051-ne-pas-importer-l-arene-dans-vulkan.md), [import sous macOS](#import-de-mémoire-hôte) ; autres pilotes non mesurés |
 | cuFile (GPUDirect Storage) | différée | une carte NVIDIA et un moteur CUDA |
 | hipFile | différée | un moteur HIP ; disque et système de fichiers pris en charge |
 | SYCL, USM | différée | un moteur SYCL |
