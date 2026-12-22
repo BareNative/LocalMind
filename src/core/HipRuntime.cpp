@@ -39,15 +39,16 @@ namespace {
     };
 
     // The instruction sets of the families the ROCm runtime supports. The wavefront follows from the family: the runtime takes no
-    // other (HIP "hardware features"). A longer prefix comes before a shorter one it starts with.
+    // other (HIP "hardware features"). One row per workgroup was measured on RDNA 4 alone (docs/inference/hip.md) and is assumed
+    // elsewhere. It changes no result: each row is summed in the same order. A longer prefix comes before a shorter one it starts with.
     constexpr std::array families{
-        Family{"gfx908", "gfx908", {"CDNA 1", 64, 64, true}},
-        Family{"gfx90a", "gfx90a", {"CDNA 2", 64, 64, true}},
-        Family{"gfx94", "gfx942", {"CDNA 3", 64, 64, true}},
-        Family{"gfx95", "gfx950", {"CDNA 4", 64, 64, true}},
-        Family{"gfx103", "gfx1030", {"RDNA 2", 32, 64, true}},
-        Family{"gfx11", "gfx1100", {"RDNA 3", 32, 64, true}},
-        Family{"gfx12", "gfx1201", {"RDNA 4", 32, 64, true}},
+        Family{"gfx908", "gfx908", {"CDNA 1", 64, 1, true}},
+        Family{"gfx90a", "gfx90a", {"CDNA 2", 64, 1, true}},
+        Family{"gfx94", "gfx942", {"CDNA 3", 64, 1, true}},
+        Family{"gfx95", "gfx950", {"CDNA 4", 64, 1, true}},
+        Family{"gfx103", "gfx1030", {"RDNA 2", 32, 1, true}},
+        Family{"gfx11", "gfx1100", {"RDNA 3", 32, 1, true}},
+        Family{"gfx12", "gfx1201", {"RDNA 4", 32, 1, true}},
     };
     constexpr auto representativeSets = [] {
         std::array<std::string_view, families.size()> out{};

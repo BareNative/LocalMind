@@ -10,9 +10,11 @@
 #include <algorithm>
 #include <array>
 #include <bit>
+#include <chrono>
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <memory>
 #include <random>
@@ -206,6 +208,81 @@ const Scenario hipExperts{"HIP experts against the CPU", [] {
 const Scenario hipEncoder{"HIP products and attention of the vision encoder against the CPU", [] {
     given("every HIP device of the machine", [&] {
         then("matrices with many vectors and full attention give the results of the CPU", [&] { onEveryDevice(encoderOperations); });
+    });
+}};
+
+/// What each API costs on the same card, from an empty round trip to the experts of a layer.
+const Scenario apiSpeed{"Speed of a device through each API that drives it", [] {
+    given("the shapes of Mistral 5 Nano, with random weights", [] {});
+    then("the time of each is printed", [] {
+        if (std::getenv("LOCALMIND_TEST_TIMING") == nullptr) return skip("LOCALMIND_TEST_TIMING is not set");
+        if (!lm::compute::available()) return skip("built without the GPU engine");
+        for (const auto& gpu : adapters()) {
+            if (gpu.kind == lm::hw::GpuKind::software) continue;
+            const auto   device = gpu.open();
+            std::mt19937 random(3);
+            // The median and the 95th centile of many passes, in microseconds, after a few that warm the caches.
+            const auto timed = [&](const char* what, const auto& pass) {
+                std::vector<double> took(300);
+                for (int i = 0; i < 20; ++i) pass();
+                for (auto& t : took) {
+                    const auto start = std::chrono::steady_clock::now();
+                    pass();
+                    t = std::chrono::duration<double, std::micro>(std::chrono::steady_clock::now() - start).count();
+                }
+                std::ranges::sort(took);
+                std::printf("| %s | %s | p50 %.1f us | p95 %.1f us |\n", device->name().c_str(), what, took[150], took[285]);
+            };
+            device->reserveWorkingMemory(1 << 20);
+            lm::compute::Program program;
+            std::vector<float>   x(8192, 1.0F), y(8192);
+            const auto           whole = [&] { device->run(program); };
+            program.upload(x.data(), 64, 64), program.download(64, y.data(), 64);
+            timed("an upload and a download of 64 floats", whole);
+            program.clear();
+            program.upload(x.data(), 64, 3072);
+            for (int i = 0; i < 100; ++i) program.roundBf16(64, 3072);
+            program.download(64, y.data(), 3072);
+            timed("100 roundings of 3072 floats, in order", whole);
+            for (const auto& [rows, columns] : {std::pair<std::size_t, std::size_t>{3072, 3072}, {768, 3072}, {8192, 3072}}) {
+                std::vector<std::uint8_t> codes(rows * columns), exponents(rows * columns / 32, 120);
+                for (auto& c : codes) c = static_cast<std::uint8_t>(random() % 0x7F);
+                const auto m = device->addMatrixFp8(codes.data(), exponents.data(), rows, columns);
+                program.clear();
+                program.upload(x.data(), 64, 64);
+                for (int i = 0; i < 20; ++i) program.matvec(m, 64, 16384);
+                program.download(16384, y.data(), 64);
+                timed(("20 FP8 products of " + std::to_string(rows) + " x " + std::to_string(columns)).c_str(), whole);
+                const lm::compute::Operation one[] = {{m, x.data(), y.data()}};
+                timed("the same product alone, from the host and back", [&] { device->run(one); });
+            }
+            // The matrices of an 8B dense model: a layer reads them once per token, and a prompt sends 32 vectors at a time.
+            for (const auto& [rows, columns] : {std::pair<std::size_t, std::size_t>{4096, 4096}, {12288, 4096}, {4096, 12288}}) {
+                std::vector<std::uint16_t> weights(rows * columns);
+                for (auto& w : weights) w = static_cast<std::uint16_t>(0x3C00 + random() % 0x80);
+                const auto                           m = device->addMatrix(weights.data(), rows, columns);
+                std::vector<float>                   in(32 * columns, 1.0F), out(32 * rows);
+                std::vector<lm::compute::Operation>  many;
+                for (std::size_t i = 0; i < 32; ++i) many.push_back({m, in.data() + i * columns, out.data() + i * rows});
+                const auto shape = std::to_string(rows) + " x " + std::to_string(columns);
+                timed(("a BF16 product of " + shape).c_str(), [&] { device->run(std::span(many).first(1)); });
+                timed(("32 BF16 products of " + shape).c_str(), [&] { device->run(many); });
+            }
+            constexpr std::size_t latent = 768, hidden = 4096;
+            device->configureExperts(latent, hidden, 16.0F, true, 10);
+            std::vector<std::uint8_t> w(hidden * latent / 2), scales(hidden * latent / 32, 120);
+            for (auto& c : w) c = static_cast<std::uint8_t>(random());
+            std::vector<lm::compute::Device::ExpertUpload> uploads;
+            std::vector<std::uint32_t>                     slots;
+            for (std::uint32_t k = 0; k < device->expertSlots(); ++k) uploads.push_back({k, w.data(), scales.data(), w.data(), scales.data()}), slots.push_back(k);
+            timed("one expert stored", [&] { device->storeExperts(std::span(uploads).first(1)); });
+            device->storeExperts(uploads);
+            std::vector<float> outputs(slots.size() * latent);
+            timed("ten experts, from the host and back", [&] {
+                device->submitExperts(slots, x.data());
+                device->collectExperts(outputs.data());
+            });
+        }
     });
 }};
 
