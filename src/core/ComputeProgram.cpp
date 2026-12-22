@@ -11,6 +11,7 @@ module;
 #include <algorithm>
 #include <cstddef>
 #include <cstdint>
+#include <stdexcept>
 #include <string>
 #include <vector>
 module lm.compute;
@@ -196,6 +197,55 @@ Footprint footprint(const Program::Step& step, const Geometry& geometry, bool st
     }
     if (stopping && computes(step.kind)) read(work(0, 1));
     return out;
+}
+
+void verify(const Program::Step& step, const Geometry& geometry, bool stopping) {
+    using Kind       = Program::Kind;
+    using Space      = Place::Space;
+    const auto  n    = step.count;
+    const auto* at   = step.at;
+    const auto  need = [](bool holds, const char* otherwise) {
+        if (!holds) throw std::runtime_error(otherwise);
+    };
+    switch (step.kind) {
+    case Kind::fakeQuantFp8: need(at[2] != 0 && n % at[2] == 0, "FP8 rounding goes by whole blocks"); break;
+    case Kind::fp8Rows: need(at[3] != 0 && at[3] % 4 == 0, "an FP8 cache goes by blocks of a multiple of 4 values"); break;
+    case Kind::topK: need(at[3] != 0 && at[3] <= n, "a selection keeps between one and all of its scores"); break;
+    case Kind::indexerScores: need(at[6] != 0 && at[6] % 4 == 0, "an indexer reads keys of a multiple of 4 values"); break;
+    case Kind::sparseAttend:
+        need(n != 0 && step.gdp.valueDim != 0 && step.gdp.valueDim % 8 == 0, "sparse attention needs positions, and keys of a multiple of 8 values");
+        need(at[5] == Program::everyPosition ? n == step.gdp.updates : n <= step.gdp.updates, "sparse attention over more positions than the cache holds");
+        break;
+    case Kind::route: need(step.gdp.heads != 0 && step.gdp.heads <= n && n <= 1024, "a router chooses between one and all of its experts, at most 1024"); break;
+    case Kind::gdpRecur: need(step.gdp.keyDim <= 256, "keys wider than the recurrence holds"); break;
+    case Kind::mark: need(n < Program::parts, "a program marks too many parts"); break;
+    default: break;
+    }
+
+    const Footprint touched = footprint(step, geometry, stopping);
+    const auto      inside  = [&](const Place& p) {
+        const std::uint64_t size = p.space == Space::host ? p.end : p.space == Space::work ? geometry.workFloats : geometry.stores.at(p.store.value);
+        need(p.begin <= p.end && p.end <= size, "a step of the program leaves its buffer");
+    };
+    const auto meet = [](const Place& a, const Place& b) {
+        return a.space != Space::host && a.space == b.space && a.store.value == b.store.value && a.begin < b.end && b.begin < a.end;
+    };
+    for (const Place& p : touched.read()) inside(p);
+    for (const Place& p : touched.written()) inside(p);
+    for (std::size_t w = 0; w < touched.writeCount; ++w) {
+        const Place& output = touched.writes[w];
+        for (std::size_t other = 0; other < w; ++other) need(!meet(output, touched.writes[other]), "a step of the program writes over what it reads");
+        // In place, each value or block is read before it is written: the two ranges are then the same. Of a GDP step only the state is
+        // (its first output), and of a router only the flag.
+        std::size_t allowed = touched.inPlace ? touched.readCount : 0;
+        if (step.kind == Kind::gdpConvolve || step.kind == Kind::gdpRecur) allowed = w == 0 ? 1 : 0;
+        if (step.kind == Kind::route && output.end > 1) allowed = 0;
+        for (const Place& input : touched.read()) {
+            if (!meet(output, input)) continue;
+            need(allowed > 0 && input.begin == output.begin && input.end == output.end, "a step of the program writes over what it reads");
+            --allowed;
+        }
+    }
 }
 
 segment::Segment segmentOf(const Program& program, const Geometry& geometry, std::uint64_t sessionFloats) {

@@ -3,7 +3,7 @@
 // Created: 2026-12-19
 //
 // LocalMind — tests
-// Role: Scenarios of the programs of the GPU device: each step, and their chaining in one submission, against the CPU kernels.
+// Role: Scenarios of the programs of the GPU devices, Vulkan and HIP: each step, and their chaining in one submission, against the CPU kernels.
 // Thread: main thread | Alloc: heap
 // LLM: LOCALMIND_TEST_SOFTWARE_GPU=1 runs them on lavapipe and fails when none is found (the CI does); name a new scenario in ci.yml
 
@@ -29,6 +29,7 @@
 
 import lm.compute;
 import lm.execution;
+import lm.hip;
 import lm.hw;
 import lm.kernels;
 
@@ -36,8 +37,8 @@ using namespace webfront::bdd;
 
 namespace {
 
-/// Runs `check` on every Vulkan adapter, software ones only on request, and says how it went: the scenario is skipped
-/// without an adapter, and fails on request without a software one.
+/// Runs `check` on every Vulkan adapter, software ones only on request, and on every HIP device, and says how it went: the scenario
+/// is skipped without either, and fails on request without a software adapter. `bindingRange` is a limit of Vulkan alone.
 void onEveryAdapter(void (*check)(lm::compute::Device&), std::uint64_t bindingRange = 0) {
     const bool softwareGpu    = std::getenv("LOCALMIND_TEST_SOFTWARE_GPU") != nullptr;
     int        tested         = 0;
@@ -51,8 +52,16 @@ void onEveryAdapter(void (*check)(lm::compute::Device&), std::uint64_t bindingRa
             ++tested;
             if (gpu.kind == lm::hw::GpuKind::software) ++softwareTested;
         }
+    if (bindingRange == 0)
+        for (const auto& hip : lm::hip::runtime().devices) {
+            if (!hip.unsupported.empty()) continue;
+            const auto device = lm::compute::openHip(hip.index);
+            std::printf("GPU steps on %s\n", device->name().c_str());
+            check(*device);
+            ++tested;
+        }
     if (softwareGpu) expect(softwareTested > 0, "a software rasteriser was tested (LOCALMIND_TEST_SOFTWARE_GPU is set)");
-    else if (tested == 0) skip("no Vulkan adapter other than a software rasteriser");
+    else if (tested == 0) skip("no HIP device, and no Vulkan adapter other than a software rasteriser");
 }
 
 /// The largest difference, relative to the largest value of the reference; infinite when a value is not finite.

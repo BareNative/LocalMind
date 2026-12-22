@@ -3,7 +3,7 @@
 // Created: 2026-12-22
 //
 // LocalMind — core
-// Role: HIP compute device (AMD): weights in device memory, matrix products, routed experts and the operations of the vision encoder.
+// Role: HIP compute device (AMD): weights in device memory, matrix products, programs of steps, routed experts and the operations of the vision encoder.
 // Thread: single (the engine serialises its calls) | Alloc: heap-init (arenas at load)
 // LLM: The kernels are in hip/*.hip and follow the shaders of shaders/*.comp, order of sums included; no type of the HIP SDK comes here (lm.hip hides it), so this unit builds everywhere
 
@@ -91,6 +91,10 @@ namespace {
             }
             catch (const std::exception&) {   // a lost device: what follows only gives back what the runtime still holds
             }
+            for (ProgramSlot& slot : programSlots) {
+                context->dropEvent(slot.over);
+                for (hip::Event mark : slot.marks) context->dropEvent(mark);
+            }
             context->dropEvent(expertOver);
             context->closeStream(expertStream);
             context->dropEvent(mainOver);
@@ -104,23 +108,23 @@ namespace {
         MatrixId addMatrix(const std::uint16_t* weights, std::size_t rows, std::size_t columns) override {
             if (columns % 8 != 0) throw std::runtime_error("matrix width must be a multiple of 8");
             const Part whole{weights, matrixBytes(layout::Format::bf16, rows, columns)};
-            return place(std::span(&whole, 1), rows, columns, Kind::bf16);
+            return place(std::span(&whole, 1), rows, columns, MatrixKind::bf16);
         }
         MatrixId addMatrixFp8(const std::uint8_t* codes, const std::uint8_t* exponents, std::size_t rows, std::size_t columns) override {
             if (columns % 32 != 0) throw std::runtime_error("the width of an FP8 matrix must be a multiple of 32");
             matrixBytes(layout::Format::fp8, rows, columns);
             const Part parts[] = {{codes, rows * columns}, {exponents, rows * (columns / 32)}};
-            return place(parts, rows, columns, Kind::fp8);
+            return place(parts, rows, columns, MatrixKind::fp8);
         }
         MatrixId addMatrixBlocks(BlockFormat format, const std::uint8_t* blocks, std::size_t rows, std::size_t columns) override {
             const layout::Format layoutFormat = format == BlockFormat::q8_0 ? layout::Format::q8_0 : format == BlockFormat::q6_k ? layout::Format::q6_k : layout::Format::q4_k;
             if (rows == 0 || columns == 0 || columns % layout::blockOf(layoutFormat).weights != 0) throw std::runtime_error("the width of a matrix of blocks must be a whole number of blocks");
             const Part whole{blocks, matrixBytes(layoutFormat, rows, columns)};
-            return place(std::span(&whole, 1), rows, columns, format == BlockFormat::q8_0 ? Kind::q8 : format == BlockFormat::q6_k ? Kind::q6 : Kind::q4);
+            return place(std::span(&whole, 1), rows, columns, format == BlockFormat::q8_0 ? MatrixKind::q8 : format == BlockFormat::q6_k ? MatrixKind::q6 : MatrixKind::q4);
         }
         MatrixId addData(const void* data, std::size_t bytes) override {
             const Part whole{data, bytes};
-            return place(std::span(&whole, 1), 1, bytes, Kind::data);
+            return place(std::span(&whole, 1), 1, bytes, MatrixKind::data);
         }
 
         void run(std::span<const Operation> operations) override {
@@ -222,6 +226,7 @@ namespace {
         void wait(const execution::Ticket& ticket) override {
             if (ticket.value == 0) return;
             if (const auto over = tickets.wait(ticket); !over) throw std::runtime_error(over.error().what);
+            deliver(ticket);
         }
         void cancel(const execution::Ticket& ticket) override {
             if (ticket.value == 0) return;
@@ -230,13 +235,36 @@ namespace {
                 pendingExperts = 0;
                 expertTicket   = {};
             }
+            for (ProgramSlot& slot : programSlots)
+                if (slot.run.ticket == ticket) slot.run.to.clear();
+            std::erase_if(unclaimed, [&](const Run& run) { return run.ticket == ticket; });
         }
 
-        void                                 reserveWorkingMemory(std::size_t) override { absent(); }
-        StoreId                              addStore(std::size_t) override { absent(); }
-        void                                 run(const Program&) override { absent(); }
-        execution::Ticket                    submit(const Program&) override { absent(); }
-        std::array<double, Program::parts>   partSeconds() const override { return {}; }
+        void reserveWorkingMemory(std::size_t floats) override {
+            if (work) throw std::runtime_error("the working memory is already allocated");
+            if (floats == 0 || floats > UINT32_MAX) throw std::runtime_error("unsupported size of working memory");   // an address of a program has 32 bits
+            work       = deviceMemory(std::uint64_t{floats} * sizeof(float));
+            workFloats = floats;
+            total += work.bytes();
+        }
+        StoreId addStore(std::size_t floats) override {
+            stores.push_back({deviceMemory(std::uint64_t{std::max<std::size_t>(floats, 1)} * sizeof(float)), floats});
+            total += stores.back().memory.bytes();
+            return {static_cast<std::uint32_t>(stores.size() - 1)};
+        }
+        std::array<double, Program::parts> partSeconds() const override { return seconds; }
+
+        void              run(const Program& program) override { wait(submit(program)); }
+        execution::Ticket submit(const Program& program) override {
+            if (program.empty()) return {};
+            // Results held for their wait() are bounded: a caller that does not want some says so with cancel().
+            const bool gives = std::ranges::any_of(program.steps(), [](const Program::Step& step) { return step.kind == Program::Kind::download && step.count != 0; });
+            const auto held  = unclaimed.size() + static_cast<std::size_t>(std::ranges::count_if(programSlots, [](const ProgramSlot& slot) { return !slot.run.to.empty(); }));
+            if (gives && held >= mostUnwaited) throw std::runtime_error("too many programs with downloads are waiting to be waited for");
+            auto run     = std::make_shared<ProgramRun>();
+            run->program = &program;
+            return dispatchTicket(programQueue, std::move(run));
+        }
 
         bool          integerDotProduct() const override { return context->target().integerDot; }
         std::uint32_t expertSlots() const override { return slotCount; }
@@ -331,8 +359,11 @@ namespace {
             Geometry out;
             out.matrix = [this](MatrixId id) {
                 const Matrix& m = matrices.at(id.value);
-                return Geometry::Matrix{m.rows, m.columns, m.kind == Kind::q8 || m.kind == Kind::q6 || m.kind == Kind::q4};
+                return Geometry::Matrix{m.rows, m.columns, m.kind == MatrixKind::q8 || m.kind == MatrixKind::q6 || m.kind == MatrixKind::q4};
             };
+            out.stores.reserve(stores.size());
+            for (const Store& s : stores) out.stores.push_back(s.floats);
+            out.workFloats = workFloats;
             out.latent = latent;
             out.hidden = hidden;
             return out;
@@ -341,11 +372,11 @@ namespace {
         std::string   name() const override { return context->device().name + " (HIP " + context->device().instructionSet + ")"; }
 
     private:
-        enum class Kind : std::uint8_t { bf16, fp8, q8, q6, q4, data };
+        enum class MatrixKind : std::uint8_t { bf16, fp8, q8, q6, q4, data };
         struct Matrix {
             const void*   at = nullptr;
             std::uint32_t rows = 0, columns = 0;
-            Kind          kind = Kind::bf16;
+            MatrixKind    kind = MatrixKind::bf16;
         };
         struct Arena {
             Memory        memory;
@@ -355,12 +386,53 @@ namespace {
             const void* data;
             std::size_t bytes;
         };
+        struct Store {
+            Memory      memory;
+            std::size_t floats = 0;
+        };
+        /// What a ticket of each queue runs. The pointers are read while submit() launches it, which it does at once.
+        struct ProgramRun final : execution::Executable {
+            const Program* program = nullptr;
+        };
+        /// A program on the stream or just over: where its downloads go, and they themselves once their buffer is needed.
+        struct Run {
+            execution::Ticket                             ticket;
+            std::vector<std::pair<float*, std::uint32_t>> to;
+            std::vector<float>                            kept;
+            std::vector<std::uint32_t>                    marked;
+            std::size_t                                   received = 0;
+        };
+        /// What one program on the stream holds until it is over.
+        struct ProgramSlot {
+            Memory                  uploads, downloads;
+            hip::Event              over = nullptr;
+            std::vector<hip::Event> marks;
+            Run                     run;
+            bool                    out = false;
+        };
+        static constexpr std::size_t programsAhead = 1;   // programs on the stream at once
+        static constexpr std::size_t mostUnwaited  = 4;   // programs whose downloads are held
         struct ExpertRun final : execution::Executable {
             std::span<const std::uint32_t> slots;
             const float*                   latent = nullptr;
         };
         static constexpr execution::QueueId programQueue = 0, expertQueue = 1;
-        /// The structures of hip/experts.hip, passed by value.
+        /// The structures of hip/steps.hip and hip/experts.hip, passed by value (GdpSizes is that of lm.compute).
+        struct Factors {
+            float write[3], retention[3];
+        };
+        static Factors factorsOf(const Program::Step& step) {
+            const float* const f = step.factors;
+            return {{f[0], f[1], f[2]}, {f[3], f[4], f[5]}};
+        }
+        struct AttendSizes {
+            std::uint32_t heads, width, count;
+        };
+        struct RouteSizes {
+            std::uint32_t experts, k, scoreSpace;
+            float         scale;
+            std::uint32_t halt;
+        };
         struct Slots {
             const void*   arenas;
             std::uint32_t count, perArena, slotWords;
@@ -378,8 +450,6 @@ namespace {
         static constexpr std::size_t encoderWork        = std::size_t{4} << 30;   // products of one submission
         /// Floats a kernel copies faster than the copy engine starts.
         static constexpr std::uint64_t smallTransfer = std::uint64_t{1} << 18;
-
-        [[noreturn]] static void absent() { throw std::runtime_error("the HIP backend does not compute this yet"); }
 
         static std::uint32_t narrow(std::size_t value) {
             const auto out = layout::narrow<std::uint32_t>(value);
@@ -407,7 +477,7 @@ namespace {
         }
 
         /// Copies the parts of a matrix, one after the other, to the end of the last arena. An address has 64 bits here: a matrix is never cut.
-        MatrixId place(std::span<const Part> parts, std::size_t rows, std::size_t columns, Kind kind) {
+        MatrixId place(std::span<const Part> parts, std::size_t rows, std::size_t columns, MatrixKind kind) {
             std::uint64_t bytes = 0;
             for (const auto& part : parts) bytes += part.bytes;
             const std::uint64_t words = (bytes + 3) / 4 * 4;   // the kernels read whole words
@@ -457,12 +527,12 @@ namespace {
         /// y = W x. `flag`: see hip/common.hip.
         void product(hip::Stream stream, const Matrix& m, const void* flag, const float* x, float* y) {
             switch (m.kind) {
-            case Kind::bf16: launch(stream, "matvecBf16", groups(m.rows, rowsPerGroup), 1, flag, m.at, x, y, m.rows, m.columns); return;
-            case Kind::fp8: launch(stream, "matvecFp8", groups(m.rows, rowsPerGroup), 1, flag, m.at, x, y, m.rows, m.columns); return;
-            case Kind::q8: launch(stream, "matvecQ8", groups(m.rows, 64), 1, flag, m.at, x, y, m.rows, m.columns); return;
-            case Kind::q6: launch(stream, "matvecQ6", groups(m.rows, 64), 1, flag, m.at, x, y, m.rows, m.columns); return;
-            case Kind::q4: launch(stream, "matvecQ4", groups(m.rows, 64), 1, flag, m.at, x, y, m.rows, m.columns); return;
-            case Kind::data: throw std::runtime_error("constants are not a matrix");
+            case MatrixKind::bf16: launch(stream, "matvecBf16", groups(m.rows, rowsPerGroup), 1, flag, m.at, x, y, m.rows, m.columns); return;
+            case MatrixKind::fp8: launch(stream, "matvecFp8", groups(m.rows, rowsPerGroup), 1, flag, m.at, x, y, m.rows, m.columns); return;
+            case MatrixKind::q8: launch(stream, "matvecQ8", groups(m.rows, 64), 1, flag, m.at, x, y, m.rows, m.columns); return;
+            case MatrixKind::q6: launch(stream, "matvecQ6", groups(m.rows, 64), 1, flag, m.at, x, y, m.rows, m.columns); return;
+            case MatrixKind::q4: launch(stream, "matvecQ4", groups(m.rows, 64), 1, flag, m.at, x, y, m.rows, m.columns); return;
+            case MatrixKind::data: throw std::runtime_error("constants are not a matrix");
             }
         }
         Slots allSlots() const { return {arenaTable.as(), slotCount, slotsPerArena, 2 * (codeWords + scaleWords)}; }
@@ -502,8 +572,11 @@ namespace {
         }
         execution::Result<void> launch(const execution::Ticket& ticket, const execution::Executable& executable, const execution::Bindings&) override {
             try {
-                const auto& run = static_cast<const ExpertRun&>(executable);
-                startExperts(ticket, run.slots, run.latent);
+                if (ticket.queue == programQueue) startProgram(ticket, *static_cast<const ProgramRun&>(executable).program);
+                else {
+                    const auto& run = static_cast<const ExpertRun&>(executable);
+                    startExperts(ticket, run.slots, run.latent);
+                }
             }
             catch (const std::exception& error) {
                 lostWhen(error);
@@ -513,6 +586,10 @@ namespace {
         }
         void report() override {
             try {
+                for (std::size_t i = 0; i < programSlots.size(); ++i) {   // the oldest first: they end in order
+                    ProgramSlot& slot = programSlots[(nextSlot + i) % programSlots.size()];
+                    if (slot.out && context->over(slot.over)) finishProgram(slot);
+                }
                 if (expertsRunning && context->over(expertOver)) finishExperts();
             }
             catch (const std::exception& error) {
@@ -521,6 +598,15 @@ namespace {
             }
         }
         void block(const execution::Ticket& ticket, std::stop_token stop) override {
+            if (ticket.queue == programQueue) {
+                for (std::size_t i = 0; i < programSlots.size(); ++i) {   // those before it end first
+                    ProgramSlot& slot = programSlots[(nextSlot + i) % programSlots.size()];
+                    if (!slot.out || slot.run.ticket.value > ticket.value) continue;
+                    if (!waitFor(slot.over, done.programWait, stop)) return;
+                    finishProgram(slot);
+                }
+                return;
+            }
             if (!(expertsRunning && *expertsRunning == ticket)) return;
             if (waitFor(expertOver, done.expertWait, stop)) finishExperts();
         }
@@ -559,13 +645,213 @@ namespace {
         }
 
         void sent(bool& out) {
-            if (!mainBusy && !expertsOut && idleSince > 0) done.idle += util::seconds() - idleSince;
+            if (nothingOut() && idleSince > 0) done.idle += util::seconds() - idleSince;
             out = true;
         }
-        /// The host has seen the end of what was on one of the two streams.
+        /// The host has seen the end of a submission.
         void ended(bool& out) {
             out = false;
-            if (!mainBusy && !expertsOut) idleSince = util::seconds();
+            if (nothingOut()) idleSince = util::seconds();
+        }
+        bool nothingOut() const {
+            return !mainBusy && !expertsOut && std::ranges::none_of(programSlots, &ProgramSlot::out);
+        }
+
+        // --- Programs ------------------------------------------------------------------------------------------------------
+
+        /// Starts the steps of a program on the stream, which runs them in order. A kernel starts as soon as it is launched: whatever the program
+        /// is refused for is found before the first one.
+        void startProgram(const execution::Ticket& ticket, const Program& program) {
+            using Kind = Program::Kind;
+            if (!work) throw std::runtime_error("the working memory is not allocated");
+            const Geometry shapes = geometry();
+            std::size_t    uploaded = 0, downloaded = 0;
+            for (const auto& step : program.steps()) {
+                verify(step, shapes, program.stops());
+                if (step.kind == Kind::matvec && matrices.at(step.matrix.value).kind == MatrixKind::data) throw std::runtime_error("constants are not a matrix");
+                if (step.kind == Kind::routedProducts && (expertArenas.empty() || integerExperts || step.count > maxBatch)) throw std::runtime_error("a program computes float experts of a configured cache");
+                if (step.kind == Kind::upload) uploaded += step.count;
+                if (step.kind == Kind::download) downloaded += step.count;
+            }
+            for (const auto& step : program.steps())   // a new table of the activation is a submission of its own
+                if (step.kind == Kind::clampedRelu2) activationTable(step.epsilon);
+
+            ProgramSlot& slot = programSlots[nextSlot];
+            free(slot);
+            grow(slot.uploads, uploaded);
+            grow(slot.downloads, downloaded);
+            if (slot.over == nullptr) slot.over = context->makeEvent();
+            const double began = util::seconds();
+            slot.run.ticket    = ticket;
+            std::size_t gone   = 0;
+            try {
+                for (const auto& step : program.steps()) start(step, program.stops(), slot, gone);
+                context->record(main, slot.over);
+            }
+            catch (const std::exception&) {   // what was launched may still read the buffers of the slot
+                slot.run = {};
+                try {
+                    context->record(main, slot.over);
+                    context->wait(slot.over);
+                }
+                catch (const std::exception&) {   // lost: the first error says why
+                }
+                throw;
+            }
+            sent(slot.out);
+            nextSlot = (nextSlot + 1) % programSlots.size();
+            done.recording += util::seconds() - began;
+            ++done.programs;
+        }
+
+        /// The event of a program has been seen: its figures are read and its ticket is over.
+        void finishProgram(ProgramSlot& slot) {
+            if (!slot.out) return;
+            ended(slot.out);
+            seconds = {};
+            try {
+                for (std::size_t i = 0; i + 1 < slot.run.marked.size(); ++i) seconds[slot.run.marked[i]] += context->secondsBetween(slot.marks[i], slot.marks[i + 1]);
+            }
+            catch (const std::exception&) {   // a runtime without the clock: no figure, but a result
+                seconds = {};
+            }
+            tickets.finished(slot.run.ticket);
+        }
+
+        /// Ends the program of a slot and keeps what it gave back, before its buffers are used again.
+        void free(ProgramSlot& slot) {
+            if (slot.out) {
+                waitFor(slot.over, done.programWait);
+                finishProgram(slot);
+            }
+            if (!slot.run.to.empty()) {
+                const double began = util::seconds();
+                slot.run.kept.assign(slot.downloads.as<float>(), slot.downloads.as<float>() + slot.run.received);
+                done.readback += util::seconds() - began;
+                unclaimed.push_back(std::move(slot.run));
+            }
+            slot.run = {};
+        }
+
+        /// Writes the downloads of a ticket where its program asked.
+        void deliver(const execution::Ticket& ticket) {
+            const auto copy = [this](const Run& run, const float* from) {
+                const double began = util::seconds();
+                for (const auto& [to, count] : run.to) {
+                    std::memcpy(to, from, std::size_t{count} * sizeof(float));
+                    from += count;
+                }
+                done.readback += util::seconds() - began;
+            };
+            for (ProgramSlot& slot : programSlots)
+                if (slot.run.ticket == ticket) {
+                    copy(slot.run, slot.downloads.as<float>());
+                    slot.run.to.clear();
+                    return;
+                }
+            const auto known = std::ranges::find(unclaimed, ticket, &Run::ticket);
+            if (known == unclaimed.end()) return;
+            copy(*known, known->kept.data());
+            unclaimed.erase(known);
+        }
+
+        /// Makes a host buffer of the programs hold at least `floats` floats.
+        void grow(Memory& memory, std::size_t floats) {
+            const std::uint64_t bytes = std::uint64_t{floats} * sizeof(float);
+            if (bytes <= memory.bytes()) return;
+            memory = {};
+            memory = hostMemory(std::bit_ceil(std::max<std::uint64_t>(bytes, 1U << 18)));
+        }
+
+        /// Launches a verified step. `gone`: floats of the uploads already placed.
+        void start(const Program::Step& step, bool stops, ProgramSlot& slot, std::size_t& gone) {
+            using Kind             = Program::Kind;
+            const auto*       at   = step.at;
+            const std::uint32_t n  = step.count;
+            const auto        in   = [this](std::uint64_t address) { return work.as<float>(address * sizeof(float)); };
+            const void* const flag = stops ? work.as() : nullptr;
+            const auto        data = [this](MatrixId id) { return matrices.at(id.value).at; };
+            const auto        each = [&](const char* name, std::uint32_t items, auto... arguments) { launch(main, name, groups(items, 64), 1, flag, arguments...); };
+            if (n == 0 && step.kind != Kind::matvec && step.kind != Kind::gdpRecur && step.kind != Kind::gdpGate && step.kind != Kind::mark) return;
+            switch (step.kind) {
+            case Kind::upload: {
+                float* const from = slot.uploads.as<float>() + gone;
+                std::memcpy(from, step.from, std::size_t{n} * sizeof(float));
+                transfer(in(at[0]), from, n);
+                gone += n;
+                return;
+            }
+            case Kind::download:
+                transfer(slot.downloads.as<float>() + slot.run.received, in(at[0]), n);
+                slot.run.to.emplace_back(step.to, n);
+                slot.run.received += n;
+                return;
+            case Kind::zero: context->zero(main, in(at[0]), std::uint64_t{n} * sizeof(float)); return;
+            case Kind::copy: copyWords(main, in(at[1]), in(at[0]), n); return;
+            case Kind::save: copyWords(main, stores.at(step.store.value).memory.as<float>(std::uint64_t{at[1]} * sizeof(float)), in(at[0]), n); return;
+            case Kind::restore: copyWords(main, in(at[1]), stores.at(step.store.value).memory.as<float>(std::uint64_t{at[0]} * sizeof(float)), n); return;
+            case Kind::matvec: product(main, matrices.at(step.matrix.value), flag, in(at[0]), in(at[1])); return;
+            case Kind::roundBf16: each("roundValues", n, in(at[0]), n); return;
+            case Kind::fakeQuantFp8: each("fakeQuantFp8", n / at[2], in(at[0]), in(at[1]), n / at[2], at[2]); return;
+            case Kind::clampedRelu2: each("clampedRelu2", n, in(at[0]), n, activationTable(step.epsilon)); return;
+            case Kind::add: each("addTo", n, in(at[0]), in(at[1]), n); return;
+            case Kind::mixStreams: each("mixStreams", n, in(at[0]), in(at[1]), n, factorsOf(step)); return;
+            case Kind::writeStreams: each("writeStreams", n, in(at[0]), in(at[1]), n, factorsOf(step)); return;
+            case Kind::rmsNorm:
+                each("rmsNormSums", (n + 63) / 64, in(at[0]), in(at[2]), n);
+                each("rmsNorm", n, data(step.matrix), in(at[0]), in(at[1]), in(at[2]), n, step.epsilon);
+                return;
+            case Kind::layerNorm:
+                for (std::uint32_t pass = 0; pass < 2; ++pass) each("layerNormSums", (n + 63) / 64, in(at[0]), in(at[2]), n, pass);
+                each("layerNorm", n, data(step.matrix), in(at[0]), in(at[1]), in(at[2]), n, step.epsilon);
+                return;
+            case Kind::gdpConvolve: each("gdpConvolve", n, data(step.matrix), in(at[0]), in(at[1]), in(at[2]), n); return;
+            case Kind::gdpRecur:
+                each("gdpRecur", step.gdp.heads * step.gdp.valueDim, data(step.matrix), in(at[0]), in(at[1]), in(at[2]), in(at[3]), in(at[4]), in(at[5]), step.gdp);
+                return;
+            case Kind::gdpGate: each("gdpGate", step.gdp.heads * step.gdp.valueDim, data(step.matrix), in(at[0]), in(at[1]), in(at[2]), step.gdp.heads, step.gdp.valueDim, step.epsilon); return;
+            case Kind::fp8Rows: each("fp8Rows", n, in(at[0]), in(at[1]), in(at[2]), n, at[3]); return;
+            case Kind::indexerScores: each("indexerScores", n, in(at[0]), in(at[1]), in(at[2]), in(at[3]), in(at[4]), n, at[5], at[6], step.epsilon); return;
+            case Kind::topK: {
+                float *const scores = in(at[0]), *const scratch_ = in(at[1]);
+                each("topKClear", 256, scratch_);
+                for (std::uint32_t byte = 4; byte-- > 0;) {
+                    each("topKCount", n, scores, scratch_, n, byte);
+                    each("topKPick", 1, scratch_, at[3], byte);
+                }
+                each("topKBlocks", (n + 63) / 64, scores, scratch_, n);
+                each("topKOffsets", 1, scratch_, n);
+                each("topKWrite", (n + 63) / 64, scores, scratch_, in(at[2]), n);
+                return;
+            }
+            case Kind::sparseAttend: {
+                const std::uint32_t heads = step.gdp.heads, width = step.gdp.valueDim;
+                const AttendSizes   sizes{heads, width, n};
+                const void* const   selected = at[5] == Program::everyPosition ? nullptr : in(at[5]);
+                each("sparseScores", heads * n, in(at[0]), in(at[1]), in(at[2]), selected, in(at[6]), sizes);
+                each("sparseWeights", heads, in(at[6]), sizes);
+                each("sparseSums", heads * width, in(at[3]), in(at[4]), selected, in(at[6]), in(at[7]), sizes);
+                return;
+            }
+            case Kind::route:
+                each("routeExperts", 1, work.as(), data(step.matrix), in(at[0]), in(at[1]), in(at[2]), RouteSizes{n, step.gdp.heads, step.gdp.keyDim, step.epsilon, step.gdp.valueDim});
+                return;
+            case Kind::routedProducts: {
+                const float* const  chosen = in(std::uint64_t{at[0]} + n), *const none = nullptr;
+                float* const        raw    = in(at[2]);
+                const std::uint32_t blocks = n * (hidden / 32);
+                launch(main, "expertProduct", groups(hidden, rowsPerGroup), n, flag, allSlots(), first, chosen, in(at[1]), std::uint32_t{0}, raw, expertTable);
+                if (quantize) each("fakeQuantFp8", blocks, raw, raw, blocks, std::uint32_t{32});
+                launch(main, "expertProduct", groups(latent, rowsPerGroup), n, flag, allSlots(), second, chosen, raw, hidden, in(at[3]), none);
+                return;
+            }
+            case Kind::mixExperts: each("mixExperts", n, in(std::uint64_t{at[0]} + 2 * std::uint64_t{at[3]}), in(at[1]), in(at[2]), n, at[3]); return;
+            case Kind::mark:
+                if (slot.run.marked.size() == slot.marks.size()) slot.marks.push_back(context->makeEvent());
+                context->record(main, slot.marks[slot.run.marked.size()]);
+                slot.run.marked.push_back(n);
+                return;
+            }
         }
 
         // --- Experts -------------------------------------------------------------------------------------------------------
@@ -665,6 +951,14 @@ namespace {
         bool                                             integerExperts = false, quantize = false, expertsOut = false;
         execution::Ticket                                expertTicket;      // of the outputs collectExperts() will give
         std::optional<execution::Ticket>                 expertsRunning;    // until its event has been seen
+        // Programs
+        Memory                                           work;
+        std::size_t                                      workFloats = 0;
+        std::vector<Store>                               stores;
+        std::array<ProgramSlot, programsAhead>           programSlots;
+        std::size_t                                      nextSlot = 0;      // the oldest, taken by the next program
+        std::vector<Run>                                 unclaimed;         // programs over that nobody has waited for yet
+        std::array<double, Program::parts>               seconds{};
         execution::Scheduler                             tickets{*this, 0, 2, UINT64_MAX};
     };
 

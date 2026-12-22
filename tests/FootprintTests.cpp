@@ -9,6 +9,8 @@
 
 #include <algorithm>
 #include <cstdint>
+#include <stdexcept>
+#include <string>
 #include <vector>
 
 #include <webfront/testing/bdd/Core.hpp>
@@ -115,6 +117,42 @@ const Scenario refused{"A program that leaves the working memory or writes over 
             expect(!first && first.error().fault == segment::Fault::outOfBounds, "past the working memory");
             const auto second = segment::order(compute::segmentOf(overlapping, geometry(), 0));
             expect(!second && second.error().fault == segment::Fault::overlap, "a copy over its source");
+        });
+    });
+}};
+
+const Scenario verified{"A step that cannot run is refused before the program starts", [] {
+    given("steps out of their buffers, over their inputs or of sizes they do not take, and steps that work in place", [] {
+        then("the first are refused with a reason and the others are not", [] {
+            const auto refuses = [](const auto& build) {
+                compute::Program program;
+                build(program);
+                try {
+                    for (const auto& step : program.steps()) compute::verify(step, geometry(), program.stops());
+                }
+                catch (const std::runtime_error& error) {
+                    return !std::string(error.what()).empty();
+                }
+                return false;
+            };
+            const float      factors[3] = {1, 1, 1};
+            compute::GdpSizes sizes{.heads = 2, .keyDim = 8, .valueDim = 8, .updates = 1};
+            using P = compute::Program;
+            expect(refuses([](P& p) { p.zero(4090, 7); }) && refuses([](P& p) { p.save(0, {0}, 60, 5); }), "out of the working memory, out of a store");
+            expect(refuses([](P& p) { p.copy(0, 32, 64); }) && refuses([](P& p) { p.fakeQuantFp8(0, 16, 64); }), "shifted over their input");
+            expect(refuses([](P& p) { p.matvec({0}, 100, 100); }), "a product in place");
+            expect(refuses([](P& p) { p.fakeQuantFp8(0, 0, 40); }) && refuses([](P& p) { p.topK(0, 8, 9, 100, 600); }), "a part of a block, a selection of more than there is");
+            expect(refuses([](P& p) { p.indexerScores({0, 200}, 4, 300, 400, 1, 30, 1, 500); }) && !refuses([](P& p) { p.indexerScores({0, 200}, 4, 300, 400, 1, 32, 1, 500); }),
+                   "keys whose codes do not fill their words");
+            expect(refuses([&](P& p) { p.gdpRecur({0}, sizes, 0, 200, 300, 400, 500, 200); }), "a recurrence that writes its read over its query, of the same size");
+            expect(refuses([&](P& p) { p.gdpRecur({0}, sizes, 0, 0, 300, 400, 500, 600); }), "a query within the memory");
+            expect(refuses([](P& p) { p.rmsNorm({0}, 0, 100, 150, 64, 1e-5F); }), "partial sums in the output");
+            expect(refuses([](P& p) { p.fp8Rows(0, {200, 210}, 2, 32); }), "codes and scales in the same place");
+            expect(refuses([](P& p) { p.stopAtFlag(), p.roundBf16(0, 8); }), "the flag of a program that stops");
+            expect(!refuses([&](P& p) {
+                p.roundBf16(0, 64), p.fakeQuantFp8(0, 0, 64), p.rmsNorm({0}, 0, 0, 64, 64, 1e-5F), p.add(0, 0, 8), p.writeStreams(0, factors, factors, 64, 64);
+                p.gdpRecur({0}, sizes, 0, 200, 300, 400, 500, 600), p.gdpConvolve({0}, 0, 64, 300, 64), p.matvec({0}, 100, 200);
+            }), "what works in place, and what does not overlap");
         });
     });
 }};
