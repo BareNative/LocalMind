@@ -79,6 +79,7 @@ target_sources(localmind_core
         src/core/Planner.cppm
         src/core/Tokenizer.cppm
         src/core/Kernels.cppm
+        src/core/Streams.cppm
         src/core/Compute.cppm
         src/core/Engine.cppm
         src/core/OpenAi.cppm
@@ -113,7 +114,7 @@ target_sources(localmind_core
         src/core/Sampling.cpp
         src/core/ComputeProgram.cpp
         src/core/ComputeVulkan.cpp
-        src/core/ComputeHip.cpp)
+        src/core/ComputeStreams.cpp)
 target_compile_features(localmind_core PUBLIC cxx_std_23)
 target_link_libraries(localmind_core PUBLIC Threads::Threads)
 if(LOCALMIND_VULKAN)

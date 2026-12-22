@@ -3,8 +3,8 @@
 // Created: 2026-12-22
 //
 // LocalMind — core
-// Role: AMD devices through HIP: the runtime found at run time, the devices it shows, the instruction sets LocalMind compiles its kernels for, and what it asks of a device.
-// Thread: thread-safe (a runtime is opened once and kept), but for a Context, used by one thread at a time | Alloc: heap
+// Role: AMD devices through HIP: the runtime found at run time, the devices it shows, the instruction sets LocalMind compiles its kernels for, and a device opened as a context of lm.streams.
+// Thread: thread-safe (a runtime is opened once and kept) | Alloc: heap
 // LLM: No type of the HIP SDK appears here, and nothing links to it: a build without its headers and a machine without its runtime both get a reason, never a failure to start (docs/adr/0060)
 
 module;
@@ -13,13 +13,13 @@ module;
 #include <functional>
 #include <memory>
 #include <span>
-#include <stdexcept>
 #include <string>
 #include <string_view>
 #include <vector>
 export module lm.hip;
 import lm.hw;
 import lm.json;
+import lm.streams;
 
 export namespace lm::hip {
 
@@ -80,59 +80,13 @@ const DeviceInfo* at(const Runtime& runtime, std::string_view pciAddress);
 
 // --- Computing on a device --------------------------------------------------------------------------------------------
 
-/// What stands for a stream, an event or a kernel of the runtime, whose types stay in HipContext.cpp.
-using Stream = void*;
-using Event  = void*;
-using Kernel = void*;
-
-/// The error a call of the runtime gave. `lost`: the device does not come back.
-struct Failure : std::runtime_error {
-    Failure(const std::string& what, bool deviceLost) : std::runtime_error(what), lost(deviceLost) {}
-    bool lost;
-};
-
-/// One device of the runtime and the kernels compiled for it. Every call throws Failure when the runtime refuses it.
-class Context {
-public:
-    virtual ~Context() = default;
-
-    virtual const DeviceInfo& device() const = 0;
-    virtual const Target&     target() const = 0;
-
-    /// Device memory, or null when there is not enough left.
-    virtual void* allocate(std::uint64_t bytes) = 0;
-    /// Locked host memory the device reads and writes at the same address, null when refused.
-    virtual void* allocateHost(std::uint64_t bytes) = 0;
-    virtual void  release(void* device)   = 0;
-    virtual void  releaseHost(void* host) = 0;
-
-    /// Work given to one stream runs in order; that of two streams runs in any order, but for follow().
-    virtual Stream openStream() = 0;
-    virtual void   closeStream(Stream stream) = 0;
-    virtual void   copy(Stream stream, void* to, const void* from, std::uint64_t bytes) = 0;   // host or device, not waited for
-    virtual void   zero(Stream stream, void* at, std::uint64_t bytes) = 0;
-    /// What the stream is given next starts after the event.
-    virtual void   follow(Stream stream, Event event) = 0;
-
-    virtual Event  makeEvent() = 0;
-    virtual void   dropEvent(Event event) = 0;
-    virtual void   record(Stream stream, Event event) = 0;   // over once what the stream holds is
-    virtual bool   over(Event event) = 0;
-    virtual void   wait(Event event) = 0;
-    virtual double secondsBetween(Event earlier, Event later) = 0;   // both over
-
-    virtual Kernel kernel(const char* name) = 0;
-    /// `arguments` points to each argument of the kernel, in order. Workgroups have 64 invocations.
-    virtual void   launch(Stream stream, Kernel kernel, std::uint32_t across, std::uint32_t down, std::span<void* const> arguments) = 0;
-};
-
 /// The text of the kernels, and what hiprtc makes of it for an instruction set, with or without such a device: the code, or
 /// the messages of the compiler. The result is kept for the life of the process.
 std::string_view                      kernelSource();
 std::expected<std::string, std::string> compile(std::string_view instructionSet);
 
 /// Opens a device of runtime(). Throws std::runtime_error with the reason when it cannot.
-std::unique_ptr<Context> openContext(int index);
+std::unique_ptr<streams::Context> openContext(int index);
 
 /// {built, unavailable, version, devices, peers, catalogue}: what `--hip` prints.
 Json report(const Runtime& runtime, const hw::Inventory& inventory);
