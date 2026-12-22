@@ -24,6 +24,7 @@ localmind --read-benchmark <modèle> --route direct --load 12 --gap-ms 0     # u
 | `uring-fixed` | la même, arène enregistrée auprès du noyau (limite de mémoire verrouillée) |
 | `uring-sqpoll` | la même, un fil du noyau prenant les soumissions |
 | `iocp` | Windows : lectures recouvertes sans tampon, complétions prises sur un port |
+| `ioring` | Windows 11 : les mêmes lectures en file dans un anneau d'E/S (`IoRing`) |
 | `dispatch` | macOS : canaux `dispatch_io` sur des fichiers `F_NOCACHE`, avec une copie depuis les tampons du système |
 | `rdadvise` | macOS : le pool à travers le cache, chaque plage annoncée par `F_RDADVISE` |
 

@@ -99,7 +99,7 @@ void usage() {
               "      [--arena-mib n] [--pressure-mib n]\n"
               "  --read-benchmark <file|directory|owner/name>   replay expert reads through each read route and print the figures\n"
               "      [--from-routes <file>]     the requests of a recording of routes (default: a synthetic pattern)\n"
-              "      [--route <name>]           direct, buffered, mapped; uring[-fixed|-sqpoll], iocp, dispatch, rdadvise by system\n"
+              "      [--route <name>]           direct, buffered, mapped; uring[-fixed|-sqpoll], iocp, ioring, dispatch, rdadvise by system\n"
               "      [--bursts n] [--gap-ms n] [--passes n] [--load threads] [--by-position] [--no-keep-awake] [--no-verify]\n"
               "\n"
               "  --benchmark <owner/name>       measure a local model and print the figures as JSON (Ctrl+C: stop)\n"

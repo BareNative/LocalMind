@@ -13,6 +13,7 @@
 #include <filesystem>
 #include <fstream>
 #include <iostream>
+#include <memory>
 #include <random>
 #include <stdexcept>
 #include <string>
@@ -63,29 +64,69 @@ const Scenario readRoutes{"Every read route gives the arena the bytes of the fil
         std::size_t ran = 0;
         for (const auto& route : lm::readbench::routes()) {
             if (route.mapped) continue;
-            try {
-                lm::experts::Store store({file.path.string()}, file.extents, Weights::count * 28'672, 8, 1, route.open);
-                bool               same = true;
-                for (int round = 0; round < 3; ++round) {
-                    store.clear();
-                    const auto batch = store.request(all, {});
-                    for (std::size_t e = 0; e < all.size(); ++e) same = same && file.matches(batch.wait(e), e);
-                }
-                expect(same, "the bytes of the file");
-                expect(store.traffic().failed == 0, "without a failed read");
-                ++ran;
-                for (int round = 0; round < 4; ++round) {
-                    lm::experts::Store closing({file.path.string()}, file.extents, Weights::count * 28'672, 8, 1, route.open);
-                    closing.request(all, {});
-                }
+            std::unique_ptr<lm::experts::Store> store;
+            try {   // only opening may refuse a route: what fails afterwards fails the scenario
+                store = std::make_unique<lm::experts::Store>(std::vector<std::string>{file.path.string()}, file.extents, Weights::count * 28'672, 8, 1, route.open);
             }
             catch (const std::runtime_error& e) {
-                // A kernel or a container may refuse io_uring; every other route listed for a system must run on it.
-                expect(route.name.starts_with("uring"), "only io_uring may be refused");
+                // A kernel or a container may refuse io_uring, and Windows 10 has no I/O ring; every other route listed for a system must run.
+                expect(route.name.starts_with("uring") || route.name == "ioring", "only io_uring and, before Windows 11, the I/O ring may be refused");
                 std::cout << route.name << " is not available here: " << e.what() << '\n';
+                continue;
+            }
+            bool same = true;
+            for (int round = 0; round < 3; ++round) {
+                store->clear();
+                const auto batch = store->request(all, {});
+                for (std::size_t e = 0; e < all.size(); ++e) same = same && file.matches(batch.wait(e), e);
+            }
+            expect(same, "the bytes of the file");
+            expect(store->traffic().failed == 0, "without a failed read");
+            ++ran;
+            for (int round = 0; round < 4; ++round) {
+                std::unique_ptr<lm::experts::Store> closing;
+                try {   // io_uring may be refused again, while the kernel still counts the memory of the store before
+                    closing = std::make_unique<lm::experts::Store>(std::vector<std::string>{file.path.string()}, file.extents, Weights::count * 28'672, 8, 1, route.open);
+                }
+                catch (const std::runtime_error& e) {
+                    expect(route.name.starts_with("uring"), "only io_uring may be refused when a store is opened again");
+                    std::cout << route.name << " could not be opened again: " << e.what() << '\n';
+                    break;
+                }
+                closing->request(all, {});
             }
         }
         expect(ran >= 2, "the reference routes at least");
+    });
+}};
+
+const Scenario longQueues{"A route takes more experts at once than its queues hold", [] {
+    given("two thousand small experts asked in one request", [] {});
+    then("every route completes them all, none waiting for a place the arena keeps it from taking", [] {
+        constexpr std::size_t            count = 2000, bytes = 512;
+        const Weights                    file;
+        std::vector<lm::experts::Extent> extents;
+        std::vector<std::uint32_t>       all;
+        for (std::uint32_t e = 0; e < count; ++e) extents.push_back({0, Weights::head + e * bytes, bytes}), all.push_back(e);
+        for (const auto& route : lm::readbench::routes()) {
+            if (route.mapped) continue;
+            std::unique_ptr<lm::experts::Store> store;
+            try {   // only opening may refuse a route: what fails afterwards fails the scenario
+                store = std::make_unique<lm::experts::Store>(std::vector<std::string>{file.path.string()}, extents, count * 8192, 8, 1, route.open);
+            }
+            catch (const std::runtime_error& e) {
+                expect(route.name.starts_with("uring") || route.name == "ioring", "only io_uring and the I/O ring may be refused");
+                std::cout << route.name << " is not available here: " << e.what() << '\n';
+                continue;
+            }
+            const auto batch = store->request(all, {});
+            bool       same  = true;
+            for (std::size_t e = 0; e < count; ++e) {
+                const auto given = batch.wait(e);
+                same             = same && given != nullptr && std::equal(given, given + bytes, file.content.begin() + static_cast<std::ptrdiff_t>(Weights::head + e * bytes));
+            }
+            expect(same, "the bytes of the file");
+        }
     });
 }};
 
