@@ -223,7 +223,7 @@ pauses d'origine bornées à 100 ms, deux voies, deux passes :
 
 (première passe ; la seconde donne les mêmes chiffres à 2 % près.) Le prompt par morceaux lit 33 137 experts pour 600
 demandes : ses rafales sont plus grandes, d'où la durée et l'attente. À travers le cache de pages, l'attente médiane baisse de
-12 à 42 %, la durée de 0 à 4 %, et le processeur est multiplié par quatre à sept : la conclusion de l'[ADR 0052](../adr/0052-garder-les-lectures-directes-sous-macos.md)
+12 à 42 %, la durée de 0 à 4 %, et le processeur est multiplié par quatre à sept : la conclusion de l'[ADR 0061](../adr/0061-garder-les-lectures-directes-sous-macos.md)
 tient pour les trois sortes de courses.
 
 **Routes imposées en direct** : la course du drafter rejouée avec `--follow-routes` sur son propre enregistrement donne
@@ -390,7 +390,7 @@ imposées (`--follow-routes`) :
 | Processeur, s | 3,3 | 4,1 |
 
 Le rapport des débits d'une paire va de 0,98 à 1,01 : le gain du banc ne se retrouve pas. Le moteur garde le pool
-([ADR 0054](../adr/0054-garder-les-lectures-directes-sous-windows.md)). Ces courses à routes imposées vont plus vite que les
+([ADR 0063](../adr/0063-garder-les-lectures-directes-sous-windows.md)). Ces courses à routes imposées vont plus vite que les
 courses libres ci-dessus ; la cause n'a pas été cherchée.
 
 ## Statut de chaque piste
@@ -410,7 +410,7 @@ Une voie non adoptée n'est pas activée dans le moteur.
 | Ordre par échéance | sans objet | le moteur attend une demande avant la suivante |
 | Changements de sujet, vérification spéculative, rejeu à routes fixes en direct | mesurés sous macOS | [courses enregistrées](#courses-avec-changements-de-sujet-prompt-par-morceaux-et-vérification-spéculative) ; Linux et Windows : une course de chaque sorte à enregistrer |
 | Alignements de décalage, longueur et adresse | mesurés | `--read-capability` ; la fenêtre de 4096 octets suffit sur ce volume |
-| Arène paginable ou verrouillée | mesurée, non adoptée | [ADR 0053](../adr/0053-ne-pas-verrouiller-l-arene-des-experts.md) ; sous macOS seulement |
+| Arène paginable ou verrouillée | mesurée, non adoptée | [ADR 0062](../adr/0062-ne-pas-verrouiller-l-arene-des-experts.md) ; sous macOS seulement |
 | Arène partagée, NUMA, double tampon, formats compacts | différée | une machine à plusieurs nœuds pour NUMA ; des variantes d'arène à comparer |
 | Disque seul contre volume en bandes | mesuré | ci-dessus |
 | Disques indépendants, contention du swap et d'autres lecteurs | différée | des fragments répartis sur deux disques ; un disque sans swap |
@@ -422,12 +422,12 @@ Une voie non adoptée n'est pas activée dans le moteur.
 | `io_uring`, fichiers enregistrés, scrutation par le noyau | écartée | [ADR 0049](../adr/0049-io-uring-mesure-et-ecarte.md) |
 | `io_uring`, tampons enregistrés | différée | une limite de mémoire verrouillée au-dessus de 8 Mio |
 | `io_uring`, `IOPOLL` | non prise en charge ici | `nvme.poll_queues=0` |
-| Ports de complétion (Windows) | écartés | [ADR 0054](../adr/0054-garder-les-lectures-directes-sous-windows.md) ; la voie `iocp` reste dans le banc |
-| `IoRing` (Windows 11) | écartée | [ADR 0054](../adr/0054-garder-les-lectures-directes-sous-windows.md) ; la voie `ioring` reste dans le banc |
-| `dispatch_io`, `F_RDADVISE` (macOS) | écartée | [ADR 0052](../adr/0052-garder-les-lectures-directes-sous-macos.md) ; les voies restent dans le banc |
+| Ports de complétion (Windows) | écartés | [ADR 0063](../adr/0063-garder-les-lectures-directes-sous-windows.md) ; la voie `iocp` reste dans le banc |
+| `IoRing` (Windows 11) | écartée | [ADR 0063](../adr/0063-garder-les-lectures-directes-sous-windows.md) ; la voie `ioring` reste dans le banc |
+| `dispatch_io`, `F_RDADVISE` (macOS) | écartée | [ADR 0061](../adr/0061-garder-les-lectures-directes-sous-macos.md) ; les voies restent dans le banc |
 | DirectStorage, Metal IO, MLX | différée | un moteur D3D12 ou Metal qui consomme le résultat ; la dépendance se discute d'abord |
-| Coût des pauses sous macOS | mesuré ; entretien écarté | [ADR 0052](../adr/0052-garder-les-lectures-directes-sous-macos.md) |
-| Coût des pauses sous Windows | mesuré ; entretien écarté | [ADR 0054](../adr/0054-garder-les-lectures-directes-sous-windows.md), [pauses](#pauses-1) |
+| Coût des pauses sous macOS | mesuré ; entretien écarté | [ADR 0061](../adr/0061-garder-les-lectures-directes-sous-macos.md) |
+| Coût des pauses sous Windows | mesuré ; entretien écarté | [ADR 0063](../adr/0063-garder-les-lectures-directes-sous-windows.md), [pauses](#pauses-1) |
 
 ### Chemins vers la carte et plusieurs cartes
 
