@@ -4,7 +4,7 @@
 [ADR 0027](../adr/0027-garder-le-ssd-eveille.md)
 
 Mesures du 21 décembre 2026 pour l'épique #174. Chacune vaut pour **la machine et le système qui l'ont donnée** : un poste
-Linux, puis un MacBook Air ([macOS](#macos)). Windows n'est pas mesuré.
+Linux, un MacBook Air ([macOS](#macos)) et, le 22 décembre, un poste Windows ([Windows](#windows)).
 
 ## Linux
 
@@ -250,6 +250,30 @@ occupés pendant ces courses), relire un expert paginable coûte **onze fois sa 
 fois. L'arène verrouillée ne varie pas, et les octets sont ceux d'avant dans toutes les courses. Les deux arènes comptent le
 même 1 Gio : verrouiller reprend à d'autres programmes la mémoire que le système leur aurait laissée. Ce banc ne mesure pas
 l'effet de ce transfert sur eux.
+
+## Windows
+
+### Machine
+
+i7-8700 (6 cœurs, 12 fils), 16 Go de RAM, RTX 4060 Ti 16 Go (pilote 617.42), NVMe PCIe 3.0 Crucial P1 1 To en NTFS, qui
+porte aussi le système, le fichier d'échange (géré par le système) et le modèle ; Windows 11 (10.0.22631), MSVC 19.52.
+Poste sur secteur, veille empêchée pendant les campagnes, antivirus du système actif, sans exclusion du dossier du modèle
+(la créer demande les droits d'administrateur, que les mesures n'ont pas).
+
+### Première passe et cache de pages
+
+Windows n'a pas de demande qui dise « oublie ce fichier ». Ouvrir le fichier sans tampon (`FILE_FLAG_NO_BUFFERING`) puis le
+fermer retire du cache les pages qu'il en gardait : c'est ce que fait `io::dropCached` sur ce système. Vérifié par le temps
+de relecture des 2 premiers Gio d'un fragment du modèle, une fois par mode :
+
+| Lecture | Première | Deuxième | Après l'ouverture sans tampon | Ensuite |
+|---|---:|---:|---:|---:|
+| à travers le cache, s | 1,50 | 0,39 | 1,42 | 0,36 |
+| par une projection des fichiers, s | 2,62 | 0,75 | 2,71 | 0,75 |
+
+Après l'ouverture, la relecture revient au temps du disque dans les deux cas. La documentation du système ne garantit pas ce
+comportement, et les pages qu'un processus projette encore peuvent rester : « première passe » veut dire ici « après cette
+demande », comme sous Linux et macOS.
 
 ## Statut de chaque piste
 
