@@ -157,7 +157,12 @@ namespace {
             begin();
             for (const Placed& p : placed) std::memcpy(staging.as<float>() + p.offset, p.x, std::size_t{p.columns} * sizeof(float));
             transfer(inputs.as<float>(), staging.as<float>(), sent);
-            for (std::size_t i = 0; i < operations.size(); ++i) product(main, matrices[operations[i].matrix.value], nullptr, inputs.as<float>() + from[i], results.as<float>() + to[i]);
+            for (std::size_t i = 0, next = 0; i < operations.size(); i = next) {
+                const Matrix& m = matrices[operations[i].matrix.value];
+                // The results follow one another; so do inputs that are not given twice.
+                for (next = i + 1; next < operations.size() && operations[next].matrix.value == operations[i].matrix.value && from[next] == from[next - 1] + m.columns;) ++next;
+                products(m, inputs.as<float>() + from[i], results.as<float>() + to[i], narrow(next - i));
+            }
             finishImmediate();
             const double began = util::seconds();
             for (std::size_t i = 0; i < operations.size(); ++i) std::memcpy(operations[i].y, results.as<float>() + to[i], std::size_t{matrices[operations[i].matrix.value].rows} * sizeof(float));
@@ -538,6 +543,14 @@ namespace {
             case MatrixKind::q4: launch(stream, "matvecQ4", groups(m.rows, 64), 1, flag, m.at, x, y, m.rows, m.columns); return;
             case MatrixKind::data: throw std::runtime_error("constants are not a matrix");
             }
+        }
+        /// The same matrix by vectors that follow one another, whose results do too.
+        void products(const Matrix& m, const float* x, float* y, std::uint32_t vectors) {
+            using streams::Traits;
+            if (vectors > 1 && context->traits().manyVectors && (m.kind == MatrixKind::bf16 || m.kind == MatrixKind::fp8))
+                launch(main, m.kind == MatrixKind::bf16 ? "matmatBf16" : "matmatFp8", groups(m.rows, Traits::tileRows), groups(vectors, Traits::tileVectors), m.at, x, y, m.rows, m.columns, vectors);
+            else
+                for (std::size_t v = 0; v < vectors; ++v) product(main, m, nullptr, x + v * m.columns, y + v * m.rows);
         }
         Slots allSlots() const { return {context->kernelAddress(arenaTable.as()), slotCount, slotsPerArena, 2 * (codeWords + scaleWords)}; }
 
