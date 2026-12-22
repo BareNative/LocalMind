@@ -83,7 +83,7 @@ Json inUse(const LoadOptions& options) {
 
 Json inUse(const LoadOptions& options, const Engine& engine) {
     LoadOptions actual = options;
-    if (const auto api = engine.description()["backend"].asString(); api != "cpu" && !api.empty()) actual.deviceApi = compute::apiNamed(api);
+    if (const auto api = engine.description()["backend"].asString(); compute::nameOf(compute::apiNamed(api)) == api) actual.deviceApi = compute::apiNamed(api);
     return inUse(actual);
 }
 
