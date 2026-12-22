@@ -65,6 +65,7 @@ la répartition sur trois niveaux de stockage praticable. Il exécute aussi les 
 | Moteur Mistral 5 Nano sur CPU (référence) | fonctionne : texte, raisonnement, émulation FP8 de l'entraînement |
 | API HTTP compatible OpenAI (flux, raisonnement séparé, appel de fonctions) | fonctionne en local ; testée avec le client Python d'OpenAI |
 | Moteur GPU Vulkan : tronc et tête en VRAM, cache d'experts rempli à la demande, experts absents calculés par le CPU | fonctionne sur Radeon (RADV), sur une GeForce RTX 4060 Ti (Windows) et sur un Apple M2 de 16 Go (MoltenVK), sans cache d'experts sur ce dernier ; pas encore essayé sur Intel |
+| Moteur HIP pour les cartes AMD, choisi par `--device-api hip` ([mesures](inference/hip.md)) | facultatif, sous Linux seulement, construit avec `-DLOCALMIND_HIP=ON` ; essayé sur une seule carte, une Radeon AI PRO R9700 ; revient à Vulkan en disant pourquoi quand il ne peut pas servir |
 | Prédiction multi-tokens (MTP) : brouillon de trois tokens jugé par le tronc | fonctionne ; accélère sur CPU, sans gain sur GPU, où elle n'est donc pas chargée ([ADR 0010](adr/0010-charger-le-drafter-la-ou-il-accelere.md), [ADR 0025](adr/0025-mtp-quand-la-carte-ne-garde-qu-une-partie-des-experts.md)) |
 | Niveau SSD : les experts qui ne tiennent pas en RAM sont lus par E/S directes dans une arène en RAM ([ADR 0013](adr/0013-lectures-directes-des-experts.md)) | fonctionne sous Linux, Windows et macOS |
 | Profil d'usage des experts gardé d'une session à l'autre utilisé par le planificateur et pour remplir les caches d'experts au chargement ([ADR 0014](adr/0014-profil-d-usage-des-experts.md)) | fonctionne |
@@ -139,6 +140,9 @@ ctest --test-dir build
 
 WebFront est pris dans `../WebFront` s'il existe, sinon téléchargé. cppmcache sert de lanceur de compilateur s'il est
 trouvé (`-DLOCALMIND_CPPMCACHE=<chemin>` pour le désigner, `OFF` pour s'en passer).
+
+`-DLOCALMIND_HIP=ON` ajoute le backend HIP des cartes AMD sous Linux : il demande les
+en-têtes de HIP 7 (`libamdhip64-dev`) pour construire, et ROCm seulement quand on s'en sert.
 
 ### Utiliser
 

@@ -95,8 +95,8 @@ float dotBf16(const std::uint16_t* weights, const float* x, std::size_t count);
 void addScaledBf16(const std::uint16_t* row, float factor, float* y, std::size_t count);
 /// y = bf16(W) x for a row-major BF16 matrix (rows x columns); FP32 accumulation; multi-threaded.
 void matvecBf16(const std::uint16_t* weights, std::size_t rows, std::size_t columns, const float* x, float* y);
-/// The same product for `count` vectors (x: count x columns, y: count x rows, contiguous): a row of weights is read once for all of
-/// them while it is in the cache. Each vector gets exactly what matvecBf16 gives it.
+/// The same product for `count` vectors (x: count x columns, y: count x rows, contiguous): every weight is decoded once for
+/// several of them. Each vector gets exactly what matvecBf16 gives it.
 void matmulBf16(const std::uint16_t* weights, std::size_t rows, std::size_t columns, const float* x, std::size_t count, float* y);
 /// Same, for the rows listed in `rowIndices` only (y has one entry per listed row).
 void matvecBf16Rows(const std::uint16_t* weights, std::size_t columns, const std::uint32_t* rowIndices, std::size_t count, const float* x, float* y);
@@ -204,6 +204,18 @@ void mixOutputs(const float* weights, const float* outputs, std::size_t k, std::
 
 /// relu(scale * tanh(x / scale))^2, rounded to BF16: the activation of every feed-forward of Mistral 5.
 void clampedRelu2(float* x, std::size_t count, float scale);
+/// The same activation read from a table: clampedRelu2() of every non-negative BF16 value, made by that very function (as the
+/// devices do, docs/adr/0067). The model gives it nothing but BF16 values, and every negative one gives zero.
+class ActivationTable {
+public:
+    ActivationTable() = default;
+    explicit ActivationTable(float scale);
+    /// Rounds each value to BF16, then replaces it by its activation: the bits of roundBf16() followed by clampedRelu2().
+    void apply(float* x, std::size_t count) const;
+
+private:
+    std::vector<std::uint16_t> entries;   // BF16, by the upper half of the float: 64 KiB, of which a model touches a few
+};
 
 /// The FP8 E4M3 code of a value (sign, four exponent bits with bias 7, three mantissa bits), rounded to nearest.
 std::uint8_t encodeE4M3(float value);
@@ -387,43 +399,151 @@ namespace detail {
         bool                     stopping = false;
     };
 
-    /// The dot product of every trunk matrix, whatever holds its weights: `eight(i)` gives the weights i to i + 7,
-    /// `one(i)` the weight i. One order of the arithmetic, so that two formats of the same weights give the same bits.
-    template <class Eight, class One>
-    inline float dotWeights(const float* x, std::size_t count, [[maybe_unused]] const Eight& eight, const One& one) {
+    /// The dot product of every trunk matrix, whatever holds its weights: `row.eight(i)` gives the weights i to i + 7
+    /// (with AVX2 only), `row.one(i)` the weight i. One order of the arithmetic, so that two formats of the same weights give the same bits.
+    /// Outside the vector registers of AVX2 a product is rounded before it is added, in a statement of its own: in one expression
+    /// a compiler may fuse the two or not, and Clang chooses by how it vectorises the loop around them.
+    template <class Row>
+    inline float dotWeights(const Row& row, const float* x, std::size_t count) {
 #if defined(LM_AVX2)
         __m256      acc0 = _mm256_setzero_ps(), acc1 = _mm256_setzero_ps(), acc2 = _mm256_setzero_ps(), acc3 = _mm256_setzero_ps();
         std::size_t i = 0;
         for (; i + 32 <= count; i += 32) {
-            acc0 = _mm256_fmadd_ps(eight(i), _mm256_loadu_ps(x + i), acc0);
-            acc1 = _mm256_fmadd_ps(eight(i + 8), _mm256_loadu_ps(x + i + 8), acc1);
-            acc2 = _mm256_fmadd_ps(eight(i + 16), _mm256_loadu_ps(x + i + 16), acc2);
-            acc3 = _mm256_fmadd_ps(eight(i + 24), _mm256_loadu_ps(x + i + 24), acc3);
+            acc0 = _mm256_fmadd_ps(row.eight(i), _mm256_loadu_ps(x + i), acc0);
+            acc1 = _mm256_fmadd_ps(row.eight(i + 8), _mm256_loadu_ps(x + i + 8), acc1);
+            acc2 = _mm256_fmadd_ps(row.eight(i + 16), _mm256_loadu_ps(x + i + 16), acc2);
+            acc3 = _mm256_fmadd_ps(row.eight(i + 24), _mm256_loadu_ps(x + i + 24), acc3);
         }
-        for (; i + 8 <= count; i += 8) acc0 = _mm256_fmadd_ps(eight(i), _mm256_loadu_ps(x + i), acc0);
+        for (; i + 8 <= count; i += 8) acc0 = _mm256_fmadd_ps(row.eight(i), _mm256_loadu_ps(x + i), acc0);
         __m256 acc  = _mm256_add_ps(_mm256_add_ps(acc0, acc1), _mm256_add_ps(acc2, acc3));
         __m128 low  = _mm_add_ps(_mm256_castps256_ps128(acc), _mm256_extractf128_ps(acc, 1));
         low         = _mm_add_ps(low, _mm_movehl_ps(low, low));
         float total = _mm_cvtss_f32(_mm_add_ss(low, _mm_shuffle_ps(low, low, 1)));
-        for (; i < count; ++i) total += one(i) * x[i];
+        for (; i < count; ++i) {
+            const float product = row.one(i) * x[i];
+            total += product;
+        }
         return total;
 #else
         float total = 0;
-        for (std::size_t i = 0; i < count; ++i) total += one(i) * x[i];
+        for (std::size_t i = 0; i < count; ++i) {
+            const float product = row.one(i) * x[i];
+            total += product;
+        }
         return total;
 #endif
     }
 
-    inline float dotRowBf16(const std::uint16_t* w, const float* x, std::size_t count) {
+    /// dotWeights() of one row with N vectors: a weight is decoded once for all of them, and each sum is made in the order of
+    /// dotWeights(), whose bits it has. `x` holds the vectors as Together lays them out; the sum of vector t goes to y[t * stride].
+    template <std::size_t N, class Row>
+    inline void dotWeightsTogether(const Row& row, const float* x, std::size_t count, float* y, std::size_t stride) {
+        float total[N];
 #if defined(LM_AVX2)
-        const auto eight = [w](std::size_t i) {
-            return _mm256_castsi256_ps(_mm256_slli_epi32(_mm256_cvtepu16_epi32(_mm_loadu_si128(reinterpret_cast<const __m128i*>(w + i))), 16));
-        };
+        std::size_t i = 0;
+        __m256      acc[N][4];
+        for (auto& lanes : acc)
+            for (auto& a : lanes) a = _mm256_setzero_ps();
+        for (; i + 32 <= count; i += 32)
+            for (std::size_t k = 0; k < 4; ++k) {
+                const __m256 w = row.eight(i + 8 * k);
+                for (std::size_t t = 0; t < N; ++t) acc[t][k] = _mm256_fmadd_ps(w, _mm256_loadu_ps(x + t * count + i + 8 * k), acc[t][k]);
+            }
+        for (; i + 8 <= count; i += 8) {
+            const __m256 w = row.eight(i);
+            for (std::size_t t = 0; t < N; ++t) acc[t][0] = _mm256_fmadd_ps(w, _mm256_loadu_ps(x + t * count + i), acc[t][0]);
+        }
+        for (std::size_t t = 0; t < N; ++t) {
+            const __m256 sum = _mm256_add_ps(_mm256_add_ps(acc[t][0], acc[t][1]), _mm256_add_ps(acc[t][2], acc[t][3]));
+            __m128       low = _mm_add_ps(_mm256_castps256_ps128(sum), _mm256_extractf128_ps(sum, 1));
+            low              = _mm_add_ps(low, _mm_movehl_ps(low, low));
+            total[t]         = _mm_cvtss_f32(_mm_add_ss(low, _mm_shuffle_ps(low, low, 1)));
+            for (std::size_t j = i; j < count; ++j) {
+                const float product = row.one(j) * x[t * count + j];
+                total[t] += product;
+            }
+        }
 #else
-        const auto eight = [](std::size_t) {};
+        for (auto& sum : total) sum = 0;
+        for (std::size_t i = 0; i < count; ++i) {
+            const float w = row.one(i);
+            for (std::size_t t = 0; t < N; ++t) {
+                const float product = w * x[i * N + t];
+                total[t] += product;
+            }
+        }
 #endif
-        return dotWeights(x, count, eight, [w](std::size_t i) { return bf16ToFloat(w[i]); });
+        for (std::size_t t = 0; t < N; ++t) y[t * stride] = total[t];
     }
+
+    /// The vectors of a product, in the groups the rows take them by. With AVX2 a vector has its four accumulators, and the
+    /// twelve of three vectors fit in the sixteen registers with a weight. Without it a sum is one chain of additions, which only
+    /// several vectors can fill the processor with: a group holds its vectors interleaved, one value of each after the other.
+    class Together {
+    public:
+        /// `room`: roomFor() floats, which it reads as long as it is used. They are the caller's: GCC 16 mistakes the comparisons of
+        /// vector iterators it finds in an importer for others when a class of this interface holds a vector.
+        Together(const float* x, std::size_t vectors, std::size_t columns, [[maybe_unused]] float* room) : given(x), laid(x), vectors(vectors), columns(columns) {
+#if !defined(LM_AVX2)
+            if (vectors < 2) return;
+            laid = room;
+            each([&]<std::size_t N>(std::size_t first) {
+                float* const to = room + first * columns;
+                for (std::size_t t = 0; t < N; ++t)
+                    for (std::size_t i = 0; i < columns; ++i) to[i * N + t] = x[(first + t) * columns + i];
+            });
+#endif
+        }
+        static std::size_t roomFor([[maybe_unused]] std::size_t vectors, [[maybe_unused]] std::size_t columns) {
+#if defined(LM_AVX2)
+            return 0;
+#else
+            return vectors < 2 ? 0 : vectors * columns;
+#endif
+        }
+        /// The products of one row, as dotWeights() takes it: that of vector t in y[t * stride].
+        template <class Row>
+        void apply(const Row& row, float* y, std::size_t stride) const {
+            each([&]<std::size_t N>(std::size_t first) {
+                if constexpr (N == 1) y[first * stride] = dotWeights(row, given + first * columns, columns);
+                else dotWeightsTogether<N>(row, laid + first * columns, columns, y + first * stride, stride);
+            });
+        }
+
+    private:
+        /// fn<N>(first) for each group of N vectors.
+        template <class Fn>
+        void each(const Fn& fn) const {
+            std::size_t first = 0;
+            const auto  by    = [&]<std::size_t N>() {
+                for (; first + N <= vectors; first += N) fn.template operator()<N>(first);
+            };
+#if defined(LM_AVX2)
+            by.template operator()<3>();
+            by.template operator()<2>();
+#else
+            by.template operator()<16>();
+            by.template operator()<8>();
+            by.template operator()<4>();
+            by.template operator()<2>();
+#endif
+            by.template operator()<1>();
+        }
+
+        const float *given, *laid;   // as they came, and as dotWeightsTogether() reads them
+        std::size_t vectors, columns;
+    };
+
+    /// A BF16 row, as dotWeights() takes it.
+    struct RowBf16 {
+        const std::uint16_t* weights;
+#if defined(LM_AVX2)
+        __m256 eight(std::size_t i) const {
+            return _mm256_castsi256_ps(_mm256_slli_epi32(_mm256_cvtepu16_epi32(_mm_loadu_si128(reinterpret_cast<const __m128i*>(weights + i))), 16));
+        }
+#endif
+        float one(std::size_t i) const { return bf16ToFloat(weights[i]); }
+    };
 
     /// The value of an E4M3 code, without a table: the SIMD path below does the same eight at a time.
     inline float e4m3Value(std::uint8_t code) {
@@ -433,10 +553,12 @@ namespace detail {
         return (code & 0x80U) != 0 ? -value : value;
     }
 
-    inline float dotFp8(const std::uint8_t* codes, const std::uint8_t* exponents, const float* x, std::size_t count) {
-        const auto scale = [exponents](std::size_t i) { return std::bit_cast<float>(static_cast<std::uint32_t>(exponents[i / 32]) << 23); };
+    /// An FP8 row, as dotWeights() takes it.
+    struct RowFp8 {
+        const std::uint8_t *codes, *exponents;
+        float               scale(std::size_t i) const { return std::bit_cast<float>(static_cast<std::uint32_t>(exponents[i / 32]) << 23); }
 #if defined(LM_AVX2)
-        const auto eight = [&](std::size_t i) {
+        __m256 eight(std::size_t i) const {
             const __m256i code      = _mm256_cvtepu8_epi32(_mm_loadl_epi64(reinterpret_cast<const __m128i*>(codes + i)));
             const __m256i magnitude = _mm256_and_si256(code, _mm256_set1_epi32(0x7F));
             const __m256  normal    = _mm256_castsi256_ps(_mm256_add_epi32(_mm256_slli_epi32(magnitude, 20), _mm256_set1_epi32(120 << 23)));
@@ -444,12 +566,10 @@ namespace detail {
             const __m256  value     = _mm256_blendv_ps(normal, subnormal, _mm256_castsi256_ps(_mm256_cmpgt_epi32(_mm256_set1_epi32(8), magnitude)));
             const __m256  sign      = _mm256_castsi256_ps(_mm256_slli_epi32(_mm256_and_si256(code, _mm256_set1_epi32(0x80)), 24));
             return _mm256_mul_ps(_mm256_xor_ps(value, sign), _mm256_set1_ps(scale(i)));
-        };
-#else
-        const auto eight = [](std::size_t) {};
+        }
 #endif
-        return dotWeights(x, count, eight, [&](std::size_t i) { return e4m3Value(codes[i]) * scale(i); });
-    }
+        float one(std::size_t i) const { return e4m3Value(codes[i]) * scale(i); }
+    };
 
 #if defined(LM_NEON)
     /// y[t x stride] = one row of an MXFP4 matrix times the activation t, for N activations: each group is decoded once.
@@ -545,7 +665,7 @@ float dot(const float* a, const float* b, std::size_t count) {
 }
 
 float dotBf16(const std::uint16_t* weights, const float* x, std::size_t count) {
-    return dotRowBf16(weights, x, count);
+    return dotWeights(RowBf16{weights}, x, count);
 }
 
 void addScaledBf16(const std::uint16_t* row, float factor, float* y, std::size_t count) {
@@ -555,14 +675,15 @@ void addScaledBf16(const std::uint16_t* row, float factor, float* y, std::size_t
 void matvecBf16(const std::uint16_t* weights, std::size_t rows, std::size_t columns, const float* x, float* y) {
     // About 64k weights per task: enough work to amortise the wake-up of a thread.
     parallelFor(rows, std::max<std::size_t>(1, 65536 / std::max<std::size_t>(1, columns)), [&](std::size_t begin, std::size_t end) {
-        for (std::size_t r = begin; r < end; ++r) y[r] = dotRowBf16(weights + r * columns, x, columns);
+        for (std::size_t r = begin; r < end; ++r) y[r] = dotWeights(RowBf16{weights + r * columns}, x, columns);
     });
 }
 
 void matmulBf16(const std::uint16_t* weights, std::size_t rows, std::size_t columns, const float* x, std::size_t count, float* y) {
+    std::vector<float> room(Together::roomFor(count, columns));
+    const Together     vectors(x, count, columns, room.data());
     parallelFor(rows, std::max<std::size_t>(1, 65536 / std::max<std::size_t>(1, columns)), [&](std::size_t begin, std::size_t end) {
-        for (std::size_t r = begin; r < end; ++r)
-            for (std::size_t t = 0; t < count; ++t) y[t * rows + r] = dotRowBf16(weights + r * columns, x + t * columns, columns);
+        for (std::size_t r = begin; r < end; ++r) vectors.apply(RowBf16{weights + r * columns}, y + r, rows);
     });
 }
 
@@ -594,19 +715,20 @@ bool packFp8(const std::uint16_t* latent, const float* scales, std::size_t rows,
 
 void matvecFp8(const std::uint8_t* codes, const std::uint8_t* exponents, std::size_t rows, std::size_t columns, const float* x, float* y) {
     parallelFor(rows, std::max<std::size_t>(1, 65536 / std::max<std::size_t>(1, columns)), [&](std::size_t begin, std::size_t end) {
-        for (std::size_t r = begin; r < end; ++r) y[r] = dotFp8(codes + r * columns, exponents + r * (columns / 32), x, columns);
+        for (std::size_t r = begin; r < end; ++r) y[r] = dotWeights(RowFp8{codes + r * columns, exponents + r * (columns / 32)}, x, columns);
     });
 }
 
 void matmulFp8(const std::uint8_t* codes, const std::uint8_t* exponents, std::size_t rows, std::size_t columns, const float* x, std::size_t count, float* y) {
+    std::vector<float> room(Together::roomFor(count, columns));
+    const Together     vectors(x, count, columns, room.data());
     parallelFor(rows, std::max<std::size_t>(1, 65536 / std::max<std::size_t>(1, columns)), [&](std::size_t begin, std::size_t end) {
-        for (std::size_t r = begin; r < end; ++r)
-            for (std::size_t t = 0; t < count; ++t) y[t * rows + r] = dotFp8(codes + r * columns, exponents + r * (columns / 32), x + t * columns, columns);
+        for (std::size_t r = begin; r < end; ++r) vectors.apply(RowFp8{codes + r * columns, exponents + r * (columns / 32)}, y + r, rows);
     });
 }
 
 void matvecBf16Rows(const std::uint16_t* weights, std::size_t columns, const std::uint32_t* rowIndices, std::size_t count, const float* x, float* y) {
-    for (std::size_t i = 0; i < count; ++i) y[i] = dotRowBf16(weights + static_cast<std::size_t>(rowIndices[i]) * columns, x, columns);
+    for (std::size_t i = 0; i < count; ++i) y[i] = dotWeights(RowBf16{weights + static_cast<std::size_t>(rowIndices[i]) * columns}, x, columns);
 }
 
 const char* mxfp4KernelName() {
@@ -806,6 +928,21 @@ void clampedRelu2(float* x, std::size_t count, float scale) {
     for (std::size_t i = 0; i < count; ++i) {
         const float clamped = std::max(0.0F, scale * std::tanh(x[i] * inverse));
         x[i]                = roundBf16(clamped * clamped);
+    }
+}
+
+ActivationTable::ActivationTable(float scale) : entries(std::size_t{1} << 15) {
+    std::vector<float> values(entries.size());
+    for (std::size_t i = 0; i < values.size(); ++i) values[i] = bf16ToFloat(static_cast<std::uint16_t>(i));
+    clampedRelu2(values.data(), values.size(), scale);
+    for (std::size_t i = 0; i < values.size(); ++i) entries[i] = static_cast<std::uint16_t>(std::bit_cast<std::uint32_t>(values[i]) >> 16);
+}
+
+void ActivationTable::apply(float* x, std::size_t count) const {
+    const std::uint16_t* const table = entries.data();
+    for (std::size_t i = 0; i < count; ++i) {
+        const std::uint32_t half = std::bit_cast<std::uint32_t>(roundBf16(x[i])) >> 16;
+        x[i]                     = bf16ToFloat(table[x[i] > 0.0F ? half : 0]);   // zero, as entry 0, for a negative value or a NaN
     }
 }
 
