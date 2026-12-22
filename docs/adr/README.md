@@ -78,6 +78,7 @@ qui suit les choix existants n'en demande pas.
 | [0057](0057-produit-mxfp4-neon-dans-l-ordre-d-avx2.md) | Calculer le produit MXFP4 en NEON dans l'ordre d'addition d'AVX2 | proposée |
 | [0058](0058-garder-les-tampons-par-lot-et-le-pool-exclusif.md) | Garder les tampons par lot d'experts et un pool de threads exclusif | proposée |
 | [0059](0059-rien-adopter-du-simd-portable-des-accesseurs-et-des-senders.md) | N'adopter ni le SIMD portable, ni les accesseurs de C++26, ni les senders | proposée |
+| [0060](0060-ouvrir-le-runtime-hip-a-l-execution.md) | Ouvrir le runtime HIP à l'exécution, et compiler ses noyaux sur la machine | proposée |
 | [0061](0061-garder-les-lectures-directes-sous-macos.md) | Garder sous macOS les lectures directes, sans entretien du SSD | proposée |
 | [0062](0062-ne-pas-verrouiller-l-arene-des-experts.md) | Ne pas verrouiller l'arène des experts pour l'instant | proposée |
 | [0063](0063-garder-les-lectures-directes-sous-windows.md) | Garder sous Windows le pool de lectures directes, sans entretien du SSD | proposée |
