@@ -3,25 +3,36 @@
 // Created: 2026-12-22
 //
 // LocalMind — tests
-// Role: Scenarios of the HIP runtime: the AMD targets, a runtime that is missing or is something else, and the devices of the machine.
+// Role: Scenarios of the HIP runtime: the AMD targets, a runtime that is missing or is something else, the devices of the machine, and what its kernels compute.
 // Thread: main thread | Alloc: heap
-// LLM: Scenarios are capture-less lambdas; only the last one needs a runtime with a device, and is skipped without
+// LLM: Scenarios are capture-less lambdas; those that need the compiler of ROCm or a device are skipped without
 
 #include <algorithm>
+#include <array>
+#include <bit>
+#include <cmath>
 #include <cstdint>
 #include <cstdio>
+#include <cstring>
+#include <random>
+#include <stdexcept>
 #include <string>
+#include <utility>
 #include <vector>
 
 #include <webfront/testing/bdd/Core.hpp>
 
 #include "Support.hpp"
 
+import lm.compute;
 import lm.hip;
 import lm.hw;
 import lm.json;
+import lm.kernels;
 
 using namespace webfront::bdd;
+
+#include "DeviceChecks.hpp"
 
 namespace {
 
@@ -104,6 +115,56 @@ const Scenario hipMachine{"The HIP devices of this machine are those the system 
                 expect(std::ranges::any_of(inventory.gpus, [&](const lm::hw::Gpu& g) { return g.pciAddress == d.pciAddress; }), "the system shows a card there");
             }
         });
+    });
+}};
+
+/// Runs `check` on every HIP device LocalMind has kernels for; the scenario is skipped without one.
+void onEveryDevice(void (*check)(lm::compute::Device&)) {
+    const auto& runtime = lm::hip::runtime();
+    if (!runtime.unavailable.empty()) return skip(runtime.unavailable);
+    int tested = 0;
+    for (const auto& d : runtime.devices) {
+        if (!d.unsupported.empty()) continue;
+        const auto device = lm::compute::openHip(d.index);
+        std::printf("HIP kernels on %s\n", device->name().c_str());
+        check(*device);
+        ++tested;
+    }
+    if (tested == 0) skip("no HIP device of a family LocalMind has kernels for");
+}
+
+const Scenario hipKernels{"The HIP kernels compile for each family of cards, without such a card", [] {
+    given("one instruction set of each family", [&] {
+        then("hiprtc accepts the kernels for it", [&] {
+            const auto known = lm::hip::representatives();
+            const auto first = lm::hip::compile(known.front());
+            if (!first && first.error().find("not installed") != std::string::npos) return skip(first.error());
+            if (!lm::hip::built()) return skip("built without HIP");
+            for (const auto set : known) {
+                const auto code    = lm::hip::compile(set);
+                const auto context = webfront::bdd::info(std::string(set).c_str());
+                if (!code) std::printf("%s\n", code.error().c_str());
+                expect(code && !code->empty(), "code for this instruction set");
+            }
+            expect(!lm::hip::compile("gfx803"), "an unknown family is refused before the compiler sees it");
+        });
+    });
+}};
+
+const Scenario hipProducts{"HIP products against the CPU", [] {
+    given("every HIP device of the machine", [&] {
+        then("BF16, FP8 and GGUF products give the results of the CPU", [&] {
+            onEveryDevice([](lm::compute::Device& device) {
+                denseProducts(device);
+                blockProducts(device);
+            });
+        });
+    });
+}};
+
+const Scenario hipEncoder{"HIP products and attention of the vision encoder against the CPU", [] {
+    given("every HIP device of the machine", [&] {
+        then("matrices with many vectors and full attention give the results of the CPU", [&] { onEveryDevice(encoderOperations); });
     });
 }};
 

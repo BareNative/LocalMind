@@ -22,3 +22,23 @@ function(localmind_find_hip out)
     message(STATUS "LocalMind: HIP backend with the headers of version ${version} (${LOCALMIND_HIP_INCLUDE_DIR})")
     set(${out} "${LOCALMIND_HIP_INCLUDE_DIR}" PARENT_SCOPE)
 endfunction()
+
+# localmind_add_hip_kernels(<target> <sources...>) embeds the kernels, joined in the order given, as one string literal in
+# hip_kernels.inc. Each file is a raw literal of its own; the compiler joins them.
+function(localmind_add_hip_kernels target)
+    set(include "${CMAKE_CURRENT_BINARY_DIR}/hip/hip_kernels.inc")
+    set(sources "")
+    foreach(source IN LISTS ARGN)
+        list(APPEND sources "${CMAKE_CURRENT_SOURCE_DIR}/${source}")
+    endforeach()
+    string(REPLACE ";" "|" joined "${sources}")
+    add_custom_command(
+        OUTPUT "${include}"
+        COMMAND "${CMAKE_COMMAND}" "-DINPUTS=${joined}" "-DOUTPUT=${include}" -P "${CMAKE_CURRENT_FUNCTION_LIST_DIR}/EmbedText.cmake"
+        DEPENDS ${sources} "${CMAKE_CURRENT_FUNCTION_LIST_DIR}/EmbedText.cmake"
+        COMMENT "Embedding the HIP kernels"
+        VERBATIM)
+    add_custom_target(${target}_hip_kernels DEPENDS "${include}")
+    add_dependencies(${target} ${target}_hip_kernels)
+    target_include_directories(${target} PRIVATE "${CMAKE_CURRENT_BINARY_DIR}/hip")
+endfunction()

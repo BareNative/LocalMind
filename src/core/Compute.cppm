@@ -4,9 +4,9 @@
 //
 // LocalMind — core
 // Role: GPU compute device: weight matrices kept in VRAM, the products the engine runs on them, the two operations of the vision encoder, and the programs that chain those products with
-// the steps between them without coming back to the host, Vulkan for every vendor.
+// the steps between them without coming back to the host, Vulkan for every vendor, or HIP for AMD.
 // Thread: single (the engine serialises its calls) | Alloc: heap-init (arenas at load)
-// LLM: Implemented by ComputeVulkan.cpp, and ComputeProgram.cpp for what needs no device; a step declares in footprint() all it touches, which the Vulkan backend checks as it records it; every product and every step of a program must match the CPU kernels of Kernels.cppm (the products of GGUF blocks: up to the order of the sums) (tests/KernelTests.cpp, tests/GpuStepTests.cpp)
+// LLM: Implemented by ComputeVulkan.cpp and ComputeHip.cpp, and ComputeProgram.cpp for what needs no device; a step declares in footprint() all it touches, which the Vulkan backend checks as it records it; every product and every step of a program must match the CPU kernels of Kernels.cppm (the products of GGUF blocks: up to the order of the sums) (tests/KernelTests.cpp, tests/GpuStepTests.cpp)
 
 module;
 #include <array>
@@ -332,6 +332,9 @@ enum class HostMemory { asFound, flushed };
 /// `bindingRange`, when not zero, lowers the bytes one binding of the weights or of the working memory may take below what the
 /// adapter reports, for the tests of adapters that bind little.
 std::unique_ptr<Device> open(int vulkanIndex, std::uint64_t bindingRange = 0, HostMemory hostMemory = HostMemory::asFound);
+/// Opens the device of that index of lm::hip::runtime(); throws std::runtime_error with the reason when it cannot. The host memory it
+/// shares is always coherent, and an address has 64 bits there: neither HostMemory nor a binding range applies.
+std::unique_ptr<Device> openHip(int hipIndex);
 /// True when LocalMind was built with the GPU engine.
 bool available();
 

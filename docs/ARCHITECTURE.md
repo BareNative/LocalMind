@@ -22,6 +22,7 @@ src/core/            le cœur, en modules C++23 (aucun en-tête propre ; les en-
     UploadRoutes.cpp                   mesure des voies de l'arène de l'hôte vers la carte : transit, pages verrouillées ou importées
   Hip.cppm             lm.hip        cartes AMD vues par HIP, cibles pour lesquelles les noyaux sont compilés (ADR 0060)
     HipRuntime.cpp                     le runtime HIP, ouvert à l'exécution
+    HipContext.cpp                     une carte : mémoire, flux, événements, noyaux de hip/*.hip compilés par hiprtc
   Layout.cppm          lm.layout     tailles vérifiées, tranches, fenêtres de fichier et plans des matrices de poids (ADR 0042)
   Scratch.cppm         lm.scratch   tampons temporaires d'une session : arène bornée, réutilisée, avec son pic et son remplissage
   Segment.cppm         lm.segment   segments : plages lues et écrites, ordre qu'elles imposent, choix du backend (ADR 0052)
@@ -53,6 +54,7 @@ src/core/            le cœur, en modules C++23 (aucun en-tête propre ; les en-
     EngineMock.cpp                     moteur scripté (vrai tokenizer, réponses fixes) pour les tests
   Compute.cppm         lm.compute    périphérique de calcul GPU
     ComputeVulkan.cpp                  Vulkan : arènes de poids, produits, programmes d'étapes enchaînées (ADR 0018), experts
+    ComputeHip.cpp                     HIP : les mêmes opérations par les noyaux de hip/*.hip, qui suivent les shaders
     shaders/*.comp                     noyaux GLSL, compilés en SPIR-V par glslc et embarqués
 src/app/
   Api.hpp / Api.cpp    façade : la seule unité qui importe les modules et que du code à en-têtes peut appeler

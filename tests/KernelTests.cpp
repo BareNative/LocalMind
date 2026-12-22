@@ -43,6 +43,8 @@ import lm.util;
 using namespace webfront::bdd;
 using lm::Json;
 
+#include "DeviceChecks.hpp"
+
 namespace {
 const Scenario numberFormats{"Number formats and products", [] {
     given("BF16, FP8 and MXFP4 values and matrices", [&] {
@@ -284,52 +286,8 @@ const Scenario vulkanProducts{"Vulkan products against the CPU", [] {
                         const auto device = lm::compute::open(gpu.vulkanIndex);
                         ++gpusTested;
                         std::mt19937 random(11);
-                        const std::size_t rows = 1000, columns = 3072;
-                        std::vector<std::uint16_t> w(rows * columns);
-                        std::vector<float> x(columns), cpu(rows), fromDevice(rows), second(rows);
-                        for (auto& v : w) v = static_cast<std::uint16_t>((random() & 0x8000U) | (0x3800U + random() % 0x800U));
-                        for (auto& v : x) v = static_cast<float>(static_cast<int>(random() % 2001) - 1000) / 700.0F;
-                        const auto padding = device->addMatrix(w.data(), 7, columns);   // so that the tested matrix does not start at offset 0
-                        const auto id      = device->addMatrix(w.data(), rows, columns);
-                        (void)padding;
-                        const lm::compute::Operation operations[] = {{id, x.data(), fromDevice.data()}, {id, x.data(), second.data()}};
-                        device->run(operations);
-                        lm::kernels::matvecBf16(w.data(), rows, columns, x.data(), cpu.data());
-                        double worst = 0;
-                        for (std::size_t r = 0; r < rows; ++r) worst = std::max({worst, static_cast<double>(std::fabs(cpu[r] - fromDevice[r])), static_cast<double>(std::fabs(cpu[r] - second[r]))});
-                        expect(worst < 2e-3, "GPU BF16 product matches the CPU");
-                        std::printf("GPU product on %s: largest difference %.2e\n", device->name().c_str(), worst);
-
-                        // The same weights in FP8: the device gives the bits it gives on the BF16 they round to. 257 rows
-                        // leave a partial workgroup and 96 columns fewer pairs than it has invocations.
-                        for (const auto& [fp8Rows, fp8Columns] : {std::pair<std::size_t, std::size_t>{1000, 3072}, {257, 96}, {3, 64}}) {
-                            const std::size_t          blocks = fp8Columns / 32;
-                            std::vector<std::uint8_t>  codes(fp8Rows * fp8Columns), exponents(fp8Rows * blocks);
-                            std::vector<std::uint16_t> rounded(fp8Rows * fp8Columns);
-                            for (auto& e : exponents) e = static_cast<std::uint8_t>(115 + random() % 10);
-                            for (std::size_t i = 0; i < codes.size(); ++i) {
-                                codes[i] = static_cast<std::uint8_t>(random());
-                                if ((codes[i] & 0x7F) == 0x7F) codes[i] = 0;
-                                const float scale = std::bit_cast<float>(static_cast<std::uint32_t>(exponents[i / fp8Columns * blocks + i % fp8Columns / 32]) << 23);
-                                rounded[i]        = static_cast<std::uint16_t>(std::bit_cast<std::uint32_t>(lm::kernels::decodeE4M3(codes[i]) * scale) >> 16);
-                            }
-                            const auto         half = device->addMatrix(rounded.data(), fp8Rows, fp8Columns);
-                            const auto         byte = device->addMatrixFp8(codes.data(), exponents.data(), fp8Rows, fp8Columns);
-                            std::vector<float> fromHalf(fp8Rows), fromByte(fp8Rows), again(fp8Rows);
-                            // In one submission, the two formats in turn.
-                            const lm::compute::Operation both[] = {{byte, x.data(), fromByte.data()}, {half, x.data(), fromHalf.data()}, {byte, x.data(), again.data()}};
-                            device->run(both);
-                            expect(std::memcmp(fromByte.data(), fromHalf.data(), fp8Rows * sizeof(float)) == 0 && std::memcmp(again.data(), fromHalf.data(), fp8Rows * sizeof(float)) == 0,
-                                   "the FP8 product of the device gives the bits of its BF16 product");
-                            std::vector<float> onCpu(fp8Rows);
-                            lm::kernels::matvecFp8(codes.data(), exponents.data(), fp8Rows, fp8Columns, x.data(), onCpu.data());
-                            float worstFp8 = 0, largest = 0;
-                            for (std::size_t r = 0; r < fp8Rows; ++r) {
-                                worstFp8 = std::max(worstFp8, std::fabs(onCpu[r] - fromByte[r]));
-                                largest  = std::max(largest, std::fabs(onCpu[r]));
-                            }
-                            expect(largest > 0 && worstFp8 / largest < 1e-3F, "GPU FP8 product matches the CPU");
-                        }
+                        denseProducts(*device);
+                        blockProducts(*device);
 
                         // Experts: two MXFP4 matrices with the activation and its FP8 rounding in between.
                         const std::size_t latent = 768, hidden = 4096;
@@ -588,55 +546,7 @@ const Scenario vulkanEncoder{"Vulkan products and attention of the vision encode
             if (gpu.kind == lm::hw::GpuKind::software && !softwareGpu) continue;
             const auto device = lm::compute::open(gpu.vulkanIndex);
             ++tested;
-            std::mt19937 random(5);
-            const auto   noise = [&](std::size_t size) {
-                std::vector<float> out(size);
-                for (auto& v : out) v = static_cast<float>(static_cast<int>(random() % 2001) - 1000) / 700.0F;
-                return out;
-            };
-            const auto gap = [](const std::vector<float>& a, const std::vector<float>& b) {
-                float worst = 0, largest = 0;
-                for (std::size_t i = 0; i < a.size(); ++i) worst = std::max(worst, std::fabs(a[i] - b[i])), largest = std::max(largest, std::fabs(a[i]));
-                return largest > 0 ? worst / largest : 1.0F;
-            };
-            // Rows and vectors that leave tiles partial, then more vectors than one submission takes.
-            for (const auto& [rows, columns, count] : {std::array<std::size_t, 3>{70, 588, 37}, {1, 4, 1}, {1, 4, 2'200'000}, {64, 2048, 4100}}) {
-                std::vector<std::uint16_t> w(rows * columns);
-                for (auto& v : w) v = static_cast<std::uint16_t>((random() & 0x8000U) | (0x3800U + random() % 0x800U));
-                const auto         x = noise(columns * count);
-                std::vector<float> cpu(rows * count), fromDevice(rows * count);
-                lm::kernels::matmulBf16(w.data(), rows, columns, x.data(), count, cpu.data());
-                device->matmul(w.data(), rows, columns, x.data(), count, fromDevice.data());
-                const float worst = gap(cpu, fromDevice);
-                std::printf("encoder product %zux%zux%zu on %s: largest relative difference %.2e\n", rows, columns, count, gpu.name.c_str(), worst);
-                expect(worst < 1e-4F, "the product of many vectors matches the CPU");
-            }
-            const std::size_t  count = 300, width = 96, headDim = 48;
-            const auto         q = noise(count * width), k = noise(count * width), v = noise(count * width);
-            std::vector<float> cpu(count * width), fromDevice(count * width);
-            for (std::size_t i = 0; i < count; ++i)
-                for (std::size_t at = 0; at < width; at += headDim) {
-                    std::vector<double> weight(count);
-                    double              highest = -1e300, total = 0;
-                    for (std::size_t j = 0; j < count; ++j) {
-                        double s = 0;
-                        for (std::size_t d = 0; d < headDim; ++d) s += double(q[i * width + at + d]) * k[j * width + at + d];
-                        highest = std::max(highest, weight[j] = s / std::sqrt(double(headDim)));
-                    }
-                    for (auto& w : weight) total += w = std::exp(w - highest);
-                    for (std::size_t d = 0; d < headDim; ++d) {
-                        double s = 0;
-                        for (std::size_t j = 0; j < count; ++j) s += weight[j] * v[j * width + at + d];
-                        cpu[i * width + at + d] = static_cast<float>(s / total);
-                    }
-                }
-            device->attend(q.data(), k.data(), v.data(), count, width, headDim, fromDevice.data());
-            const float worst = gap(cpu, fromDevice);
-            std::printf("encoder attention on %s: largest relative difference %.2e\n", gpu.name.c_str(), worst);
-            expect(worst < 1e-4F, "the attention matches the CPU");
-            device->releaseEncoder();
-            device->attend(q.data(), k.data(), v.data(), count, width, headDim, cpu.data());
-            expect(cpu == fromDevice, "the buffers given back are taken again");
+            encoderOperations(*device);
         }
         if (softwareGpu) expect(tested > 0, "a Vulkan adapter is found for the software job");
         else if (tested == 0) skip("no hardware GPU");

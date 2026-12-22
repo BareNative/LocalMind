@@ -94,6 +94,7 @@ target_sources(localmind_core
         src/core/Gpu.cpp
         src/core/UploadRoutes.cpp
         src/core/HipRuntime.cpp
+        src/core/HipContext.cpp
         src/core/HubClient.cpp
         src/core/ImagePng.cpp
         src/core/ImageJpeg.cpp
@@ -105,7 +106,8 @@ target_sources(localmind_core
         src/core/EngineMock.cpp
         src/core/Sampling.cpp
         src/core/ComputeProgram.cpp
-        src/core/ComputeVulkan.cpp)
+        src/core/ComputeVulkan.cpp
+        src/core/ComputeHip.cpp)
 target_compile_features(localmind_core PUBLIC cxx_std_23)
 target_link_libraries(localmind_core PUBLIC Threads::Threads)
 if(LOCALMIND_VULKAN)
@@ -122,9 +124,10 @@ if(LOCALMIND_VULKAN)
 endif()
 if(LOCALMIND_HIP)
     # The units that see the SDK, and they alone.
-    set_source_files_properties(src/core/HipRuntime.cpp PROPERTIES COMPILE_DEFINITIONS "LOCALMIND_HIP=1;__HIP_PLATFORM_AMD__=1")
+    set_source_files_properties(src/core/HipRuntime.cpp src/core/HipContext.cpp PROPERTIES COMPILE_DEFINITIONS "LOCALMIND_HIP=1;__HIP_PLATFORM_AMD__=1")
     target_include_directories(localmind_core SYSTEM PRIVATE "${hip_include}")
     target_link_libraries(localmind_core PRIVATE ${CMAKE_DL_LIBS})
+    localmind_add_hip_kernels(localmind_core src/core/hip/common.hip src/core/hip/products.hip src/core/hip/encoder.hip)
 endif()
 if(MSVC)
     # Every unit that imports the modules must be compiled with the same /utf-8 as they were, or MSVC warns (C5050).
