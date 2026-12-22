@@ -6,16 +6,21 @@
 // Role: GPU compute device: weight matrices kept in VRAM, the products the engine runs on them, the two operations of the vision encoder, and the programs that chain those products with
 // the steps between them without coming back to the host, Vulkan for every vendor.
 // Thread: single (the engine serialises its calls) | Alloc: heap-init (arenas at load)
-// LLM: Implemented by ComputeVulkan.cpp; every product and every step of a program must match the CPU kernels of Kernels.cppm (the products of GGUF blocks: up to the order of the sums) (tests/KernelTests.cpp, tests/GpuStepTests.cpp)
+// LLM: Implemented by ComputeVulkan.cpp, and ComputeProgram.cpp for what needs no device; a step declares in footprint() all it touches, which the Vulkan backend checks as it records it; every product and every step of a program must match the CPU kernels of Kernels.cppm (the products of GGUF blocks: up to the order of the sums) (tests/KernelTests.cpp, tests/GpuStepTests.cpp)
 
 module;
 #include <array>
+#include <cstddef>
 #include <cstdint>
+#include <functional>
 #include <memory>
 #include <span>
 #include <string>
 #include <vector>
 export module lm.compute;
+import lm.segment;
+import lm.execution;
+import lm.timeline;
 
 export namespace lm::compute {
 
@@ -184,6 +189,48 @@ private:
     bool              stopping = false;
 };
 
+// --- What a program touches ----------------------------------------------------------------------------------------------
+
+/// Floats [begin, end) of the working memory, of a store or of a buffer of the host.
+struct Place {
+    enum class Space { work, store, host };
+    Space         space = Space::work;
+    StoreId       store{};
+    const float*  host  = nullptr;
+    std::uint64_t begin = 0, end = 0;
+};
+
+/// What one step reads and writes. What a step writes and then reads for its own use (the partial sums of a norm, the scratch
+/// of a selection) is only in `writes`. The weights and constants are not listed: no step writes them.
+struct Footprint {
+    static constexpr std::size_t most = 8;
+    std::array<Place, most>      reads{}, writes{};
+    std::size_t                  readCount = 0, writeCount = 0;
+    bool                         inPlace = false;   // a range it writes is one it reads
+
+    std::span<const Place> read() const { return std::span(reads).first(readCount); }
+    std::span<const Place> written() const { return std::span(writes).first(writeCount); }
+};
+
+/// What footprint() needs to know of a device to size the steps of its programs.
+struct Geometry {
+    struct Matrix {
+        std::uint32_t rows = 0, columns = 0;
+        bool          sumsMayReorder = false;   // blocks of a GGUF file
+    };
+    std::function<Matrix(MatrixId)> matrix;
+    std::vector<std::uint64_t>      stores;   // floats of each
+    std::uint64_t                   workFloats = 0;
+    std::uint32_t                   latent = 0, hidden = 0;   // of the experts
+};
+
+/// `stopping`: of a program that stops at its flag, whose computing steps all read float 0.
+Footprint footprint(const Program::Step& step, const Geometry& geometry, bool stopping);
+
+/// The program as a segment, one node per step: the working memory below `sessionFloats` and the stores are the state of the
+/// session, the rest is scratch, and each pointer of an upload or a download is a buffer of the host.
+segment::Segment segmentOf(const Program& program, const Geometry& geometry, std::uint64_t sessionFloats);
+
 /// The block formats of a GGUF file that the device multiplies by (lm::kernels::QuantFormat, which this module does not import).
 enum class BlockFormat { q8_0, q6_k, q4_k };
 
@@ -213,8 +260,18 @@ public:
     virtual void reserveWorkingMemory(std::size_t floats) = 0;
     /// Allocates a buffer of `floats` floats that save() and restore() use.
     virtual StoreId addStore(std::size_t floats) = 0;
-    /// Runs the steps in one submission and waits; the downloads are then in the host.
+    /// Runs the steps in one submission and waits; the downloads are then in the host: wait(submit(program)).
     virtual void run(const Program& program) = 0;
+
+    /// The same without waiting. The program and what it uploads are read before this returns. The downloads are written by
+    /// wait() and by nothing else, so their pointers only have to be valid then. At most four programs with downloads may be left
+    /// unwaited: submit() throws beyond, until one is waited for or cancelled.
+    virtual execution::Ticket submit(const Program& program) = 0;
+    /// Whether the work of a ticket is over, without waiting. Throws when it failed or was cancelled.
+    virtual bool complete(const execution::Ticket& ticket) = 0;
+    virtual void wait(const execution::Ticket& ticket)     = 0;
+    /// The results are no longer wanted: they are never written. The work, once started, goes on.
+    virtual void cancel(const execution::Ticket& ticket) = 0;
 
     // --- The vision encoder: matrices that stay in the host, many vectors at a time -----------------------------------
     // Their buffers have fixed sizes, are allocated at the first call and hold until releaseEncoder(). Vectors and queries are cut
@@ -250,11 +307,17 @@ public:
     /// Starts the evaluation of the experts in `slots` on `latent` (already quantised when the model asks for it)
     /// and returns at once; collectExperts() waits and gives one output of `latent` floats per slot, in order.
     /// Between the two, run() may be called: the experts share nothing with the products.
-    virtual void submitExperts(std::span<const std::uint32_t> slots, const float* latent) = 0;
+    virtual execution::Ticket submitExperts(std::span<const std::uint32_t> slots, const float* latent) = 0;
     virtual void collectExperts(float* outputs) = 0;
 
     /// Seconds the last program spent in each part it marked, from the clock of the device (zeros without one).
     virtual std::array<double, Program::parts> partSeconds() const = 0;
+    /// What the submissions of this device have cost the host since it was opened. The idle time that precedes the next
+    /// submission is not counted, so that what two calls differ by holds none from before the first.
+    virtual timeline::DeviceActivity activity() = 0;
+
+    /// The sizes of what the programs run on, as they are now.
+    virtual Geometry geometry() const = 0;
 
     virtual std::uint64_t allocatedBytes() const = 0;
     virtual std::string   name() const           = 0;
