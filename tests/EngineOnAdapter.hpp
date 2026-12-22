@@ -16,7 +16,7 @@
 inline std::unique_ptr<lm::engine::Engine> loadAsAsked(const lm::model::ModelInfo& info, const lm::engine::LoadOptions& options = {}) {
     auto       engine = lm::engine::load(info, options);
     const auto runs   = engine->description()["backend"].asString();
-    if (options.gpu >= 0 && runs != (options.deviceApi == lm::compute::Api::hip ? "hip" : "vulkan"))
+    if (options.gpu >= 0 && runs != lm::compute::nameOf(options.deviceApi))
         throw std::runtime_error("the engine runs on " + runs + ": " + engine->description()["deviceFallback"].asString());
     return engine;
 }

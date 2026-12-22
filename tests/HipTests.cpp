@@ -30,6 +30,7 @@
 
 import lm.compute;
 import lm.hip;
+import lm.metal;
 import lm.hw;
 import lm.json;
 import lm.kernels;
@@ -221,17 +222,22 @@ const Scenario apiSpeed{"Speed of a device through each API that drives it", [] 
             if (gpu.kind == lm::hw::GpuKind::software) continue;
             const auto   device = gpu.open();
             std::mt19937 random(3);
-            // The median and the 95th centile of many passes, in microseconds, after a few that warm the caches.
+            // The median and the 95th centile of many passes, in microseconds, after a few that warm the caches: 300, or as many as a slow
+            // device does in a second and a half.
             const auto timed = [&](const char* what, const auto& pass) {
-                std::vector<double> took(300);
-                for (int i = 0; i < 20; ++i) pass();
-                for (auto& t : took) {
-                    const auto start = std::chrono::steady_clock::now();
+                using Clock = std::chrono::steady_clock;
+                std::vector<double> took;
+                const auto          warm = Clock::now();
+                for (int i = 0; i < 20 && Clock::now() - warm < std::chrono::milliseconds(200); ++i) pass();
+                const auto began = Clock::now();
+                while (took.size() < 300 && (took.size() < 9 || Clock::now() - began < std::chrono::milliseconds(1500))) {
+                    const auto start = Clock::now();
                     pass();
-                    t = std::chrono::duration<double, std::micro>(std::chrono::steady_clock::now() - start).count();
+                    took.push_back(std::chrono::duration<double, std::micro>(Clock::now() - start).count());
                 }
                 std::ranges::sort(took);
-                std::printf("| %s | %s | p50 %.1f us | p95 %.1f us |\n", device->name().c_str(), what, took[150], took[285]);
+                std::printf("| %s | %s | p50 %.1f us | p95 %.1f us |\n", device->name().c_str(), what, took[took.size() / 2], took[took.size() * 95 / 100]);
+                std::fflush(stdout);
             };
             device->reserveWorkingMemory(1 << 20);
             lm::compute::Program program;

@@ -38,6 +38,7 @@
 import lm.compute;
 import lm.engine;
 import lm.hip;
+import lm.metal;
 import lm.hw;
 import lm.image;
 import lm.json;
@@ -140,7 +141,7 @@ const Scenario visionOnDevice{"The vision tower computed with a GPU gives the em
             if (gpu.kind == lm::hw::GpuKind::software && !softwareGpu) continue;
             // Once as the memory is, once flushed and invalidated by hand, as memory that is not coherent asks.
             for (const auto host : {lm::compute::HostMemory::asFound, lm::compute::HostMemory::flushed}) {
-                const auto device      = gpu.api == lm::compute::Api::hip ? gpu.open() : lm::compute::open(gpu.vulkanIndex, 0, host);
+                const auto device      = gpu.api != lm::compute::Api::vulkan ? gpu.open() : lm::compute::open(gpu.vulkanIndex, 0, host);
                 auto       accelerator = lm::vision::acceleratorOf(*device);
                 // Counted, so that a silent return to the CPU does not pass for the device.
                 int        products = 0, attentions = 0;

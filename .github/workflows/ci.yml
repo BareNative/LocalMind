@@ -185,6 +185,15 @@ jobs:
           build/localmind_tests --exact "W4A8 integer products"
           LOCALMIND_TEST_TIMING=1 build/localmind_tests --exact "Speed of the expert products"
 
+      # The kernels of Metal are compiled when LocalMind runs. A runner whose GPU LocalMind takes compares them with the CPU in the
+      # tests; one without says here why.
+      - name: Metal devices
+        if: runner.os == 'macOS'
+        run: |
+          build/localmind --metal | tee metal.json
+          python3 -c "import json; r = json.load(open('metal.json')); assert r['built'] and (r['devices'] or r['unavailable'])"
+          build/localmind_tests --exact "Metal products against the CPU"
+
       # The experiments of docs/adr/0059 (portable SIMD, C++26 accessors, senders): none is part of the product. They are built
       # here to have the figures of an x86 processor beside those of ARM, and fail when a variant gives other bits.
       - name: Experiments on newer C++ facilities
@@ -440,5 +449,5 @@ jobs:
 
       - name: Fall back to Vulkan
         run: |
-          VK_DRIVER_FILES=/usr/share/vulkan/icd.d/lvp_icd.json LOCALMIND_TEST_SOFTWARE_GPU=1 build/localmind_tests --exact "An engine asked for HIP where it cannot run computes with Vulkan and says why" | tee fallback.log
+          VK_DRIVER_FILES=/usr/share/vulkan/icd.d/lvp_icd.json LOCALMIND_TEST_SOFTWARE_GPU=1 build/localmind_tests --exact "An engine asked for an API that cannot run computes with Vulkan and says why" | tee fallback.log
           grep -q "HIP asked for on" fallback.log

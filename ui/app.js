@@ -317,7 +317,7 @@ function renderEngine(state) {
             (state.description && !state.description.expertArenaSlots ? " · fichiers projetés en mémoire : les lectures du SSD par le système ne sont pas comptées" : "");
     }
     const d = state.description;
-    $("engine-backend").textContent = d ? (d.backend === "vulkan" || d.backend === "hip" ? `GPU · ${d.device.replace(/\s*\(.*\)/, "")}${d.backend === "hip" ? " (HIP)" : ""} · ${gio(d.vramBytes)} en VRAM${d.deviceFallback ? ` · Vulkan au lieu de HIP : ${d.deviceFallback}` : ""}` : `CPU · ${d.threads} fils d'exécution`) : "";
+    $("engine-backend").textContent = d ? (d.backend !== "cpu" ? `GPU · ${d.device.replace(/\s*\(.*\)/, "")}${{ hip: " (HIP)", metal: " (Metal)" }[d.backend] || ""} · ${gio(d.vramBytes)} en VRAM${d.deviceFallback ? ` · Vulkan à la place de l’API demandée : ${d.deviceFallback}` : ""}` : `CPU · ${d.threads} fils d'exécution`) : "";
     const served = stats.expertHits + stats.expertMisses;
     $("cache-box").hidden = !stats.cacheSlots;
     if (stats.cacheSlots) {

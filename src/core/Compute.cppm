@@ -16,6 +16,7 @@ module;
 #include <memory>
 #include <span>
 #include <string>
+#include <string_view>
 #include <vector>
 export module lm.compute;
 import lm.segment;
@@ -343,15 +344,20 @@ std::unique_ptr<Device> openHip(int hipIndex);
 /// The same with the device of that index of lm::metal::runtime().
 std::unique_ptr<Device> openMetal(int metalIndex);
 /// The API a device is driven by.
-enum class Api { vulkan, hip };
+enum class Api { vulkan, hip, metal };
+/// "vulkan", "hip" or "metal", as the settings, the engines and the reports write it.
+std::string_view nameOf(Api api);
+/// The API of that name; Vulkan for any other.
+Api apiNamed(std::string_view name);
 /// What openWith() gave: the device, the API it runs on, and why it is not the one asked for (in French; empty when it is).
 struct Opened {
     std::unique_ptr<Device> device;
     Api                     api = Api::vulkan;
     std::string             instead;
 };
-/// Opens the adapter of that Vulkan index through the API asked for. HIP drives the card at the same place of the machine; when it cannot
-/// (LocalMind built without it, no runtime, a card it does not take, kernels that do not compile), Vulkan does, and `instead` says why.
+/// Opens the adapter of that Vulkan index through the API asked for. HIP drives the card at the same place of the machine, Metal the
+/// device of the same name; when they cannot (LocalMind built without them, no runtime, a card they do not take, kernels that do not
+/// compile), Vulkan does, and `instead` says why.
 Opened openWith(Api wanted, int vulkanIndex, HostMemory hostMemory = HostMemory::asFound);
 
 /// True when LocalMind was built with the GPU engine.
