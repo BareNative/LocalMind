@@ -39,6 +39,16 @@ using namespace webfront::bdd;
 using lm::Json;
 
 namespace {
+
+// The routed experts of Mistral 5 Nano (some 59 GB) do not fit the memory of a small machine: mapped, the engine pages them in
+// and out without end. LOCALMIND_TEST_ARENA_MIB=<MiB> reads them into an arena of that size, as the application does there
+// (docs/adr/0013). What is computed does not change.
+lm::engine::LoadOptions realModelOptions() {
+    lm::engine::LoadOptions options;
+    if (const char* mib = std::getenv("LOCALMIND_TEST_ARENA_MIB")) options.expertArenaBytes = std::strtoull(mib, nullptr, 10) << 20;
+    return options;
+}
+
 // A long-context run with the real model (LOCALMIND_TEST_MODEL=<owner/name>; LOCALMIND_TEST_GPU=<Vulkan index>, default the CPU;
 // LOCALMIND_TEST_CONTEXT=<tokens>, default 2600): the indexer path of the sparse attention layers, which a context of at most
 // dsa.topk (2,048) tokens never takes. A fact is hidden near the end of a long text; the model must find it again.
@@ -54,7 +64,7 @@ const Scenario longContext{"Long context and prompt chunks with the real model",
             lm::model::ModelInfo info;
             expect(hub.findLocal(repository, info), "the model of the long-context run is on this machine");
             if (info.complete) {
-                lm::engine::LoadOptions load;
+                lm::engine::LoadOptions load = realModelOptions();
                 load.gpu          = gpu ? std::atoi(gpu) : -1;
                 auto engine = lm::engine::load(info, load);
                 std::string text;
@@ -160,7 +170,7 @@ const Scenario cacheSizes{"Greedy generation at several sizes of the device expe
             expect(hub.findLocal(repository, info), "the model is on this machine");
             if (!info.complete) return;
             for (const auto budget : budgets) {
-                lm::engine::LoadOptions load;
+                lm::engine::LoadOptions load = realModelOptions();
                 load.gpu           = gpu ? std::atoi(gpu) : -1;
                 load.deviceExperts = budget;
                 const auto engine  = lm::engine::load(info, load);
@@ -235,7 +245,7 @@ const Scenario drafterProposals{"The drafter of the real model proposes what the
             lm::model::ModelInfo info;
             expect(hub.findLocal(repository, info), "the model of the drafter run is on this machine");
             if (!info.complete) return;
-            lm::engine::LoadOptions load;
+            lm::engine::LoadOptions load = realModelOptions();
             load.gpu          = gpu ? std::atoi(gpu) : -1;
             load.drafter      = true;
             const auto engine = lm::engine::load(info, load);
@@ -289,7 +299,7 @@ const Scenario verificationPass{"Several tokens in one pass of the real model, a
             lm::model::ModelInfo info;
             expect(hub.findLocal(repository, info), "the model of the verification run is on this machine");
             if (!info.complete) return;
-            lm::engine::LoadOptions load;
+            lm::engine::LoadOptions load = realModelOptions();
             load.gpu          = gpu ? std::atoi(gpu) : -1;
             const auto engine = lm::engine::load(info, load);
             const auto prompt = engine->tokenizer().encodeChat({{"user", "Name the planets of the solar system, from the closest to the Sun."}}, "low", {});
@@ -370,7 +380,7 @@ const Scenario speculativeGeneration{"Greedy generation of the real model with m
             lm::model::ModelInfo info;
             expect(hub.findLocal(repository, info), "the model of the speculative run is on this machine");
             if (!info.complete) return;
-            lm::engine::LoadOptions load;
+            lm::engine::LoadOptions load = realModelOptions();
             load.gpu          = gpu ? std::atoi(gpu) : -1;
             load.drafter      = true;
             // An expert computed by the device and by the CPU differ in the last bits, and drafting changes what the cache holds:
@@ -418,7 +428,7 @@ const Scenario timePerPart{"Time per token of each part of the real model", [] {
             lm::model::ModelInfo info;
             expect(hub.findLocal(repository, info), "the model of the timed run is on this machine");
             if (!info.complete) return;
-            lm::engine::LoadOptions load;
+            lm::engine::LoadOptions load = realModelOptions();
             load.gpu            = gpu ? std::atoi(gpu) : -1;
             load.devicePrograms = !programs || std::atoi(programs) != 0;
             if (const char* cache = std::getenv("LOCALMIND_TEST_DEVICE_EXPERTS")) load.deviceExperts = static_cast<std::size_t>(std::atoll(cache));   // a fixed cache: timings that can be compared
@@ -468,7 +478,7 @@ const Scenario packedTrunk{"The packed trunk of the real model gives the logits 
             std::vector<std::vector<float>> single[2], chunk[2];
             std::int64_t                    onDevice[2] = {};
             for (const bool packed : {false, true}) {   // one engine at a time: two would not fit the device
-                lm::engine::LoadOptions load;
+                lm::engine::LoadOptions load = realModelOptions();
                 load.gpu         = gpu ? std::atoi(gpu) : -1;
                 load.packedTrunk = packed;
                 // Without cached experts: the two trunks leave caches of different sizes, and which experts the CPU computes
