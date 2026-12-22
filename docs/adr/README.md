@@ -69,3 +69,8 @@ qui suit les choix existants n'en demande pas.
 | [0048](0048-voie-de-lecture-separee-de-l-arene.md) | Séparer la voie de lecture de l'arène des experts | proposée |
 | [0049](0049-io-uring-mesure-et-ecarte.md) | Garder le pool de fils : `io_uring` mesuré et non adopté | proposée |
 | [0050](0050-lectures-a-la-demande.md) | Lire les experts à la demande, sans regroupement, tri ni anticipation | proposée |
+| [0052](0052-decrire-les-segments-par-les-plages-lues-et-ecrites.md) | Décrire un segment par les plages que ses nœuds lisent et écrivent | proposée |
+| [0053](0053-tickets-par-file-et-proprietes-retenues.md) | Suivre le travail asynchrone par des tickets par file, et retenir ce qu'il touche jusqu'à sa fin | proposée |
+| [0054](0054-publier-l-etat-quand-chaque-proprietaire-a-fini.md) | Publier l'état d'une session quand chaque propriétaire a fini, et garder les emplacements lus | proposée |
+| [0055](0055-attendre-la-copie-des-experts-vers-le-cache.md) | Attendre la copie des experts vers le cache, faute de gain mesuré à la recouvrir | proposée |
+| [0056](0056-garder-les-allocations-et-le-niveau-c23-du-chemin-processeur.md) | Garder les allocations par lot d'experts et le niveau C++23 sur le chemin processeur | proposée |
