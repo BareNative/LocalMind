@@ -452,6 +452,8 @@ namespace {
         Json                inUse, description, cold;
         std::vector<Run>    runs;
         std::uint64_t       peak = 0, spans = 0;
+        timeline::DeviceActivity activity{};   // of the measured runs
+        double              activitySeconds = 0;
         Json                criticalPath;   // of the last traced run
         std::uint64_t       imposed = 0, unrecorded = 0, sameExperts = 0;   // lookups of the measured runs, with fixed routes
         bool                stable = true;
@@ -571,8 +573,14 @@ Json compare(const settings::Values& first, const settings::Values& second, cons
             }
             stage = "pair " + std::to_string(pair + 1) + "/" + std::to_string(protocol.pairs) + ", " + (a == 0 ? "A" : "B");
             tell();
-            MemoryWatch watch;
+            MemoryWatch                   watch;
+            const timeline::DeviceActivity before = current.engine->deviceActivity();
+            const double                  began  = util::seconds();
             if (!run(a, results[a], true)) break;
+            timeline::DeviceActivity spent = current.engine->deviceActivity();
+            spent -= before;
+            arms[a].activity += spent;
+            arms[a].activitySeconds += util::seconds() - began;
             arms[a].peak = std::max(arms[a].peak, watch.stop());
         }
         if (stopped) break;
@@ -630,6 +638,18 @@ Json compare(const settings::Values& first, const settings::Values& second, cons
             out.set("speculation", Json::object()
                                        .set("acceptedDraftRate", static_cast<double>(accepted) / static_cast<double>(drafted))
                                        .set("draftSecondsPerToken", answered > 0 ? draftSeconds / static_cast<double>(answered) : 0));
+        if (const auto& d = arm.activity; d.programs + d.expertBatches + d.immediate > 0)
+            out.set("device", Json::object()
+                                  .set("programs", d.programs)
+                                  .set("expertBatches", d.expertBatches)
+                                  .set("immediate", d.immediate)
+                                  .set("recordingSeconds", d.recording)
+                                  .set("programWaitSeconds", d.programWait)
+                                  .set("expertWaitSeconds", d.expertWait)
+                                  .set("immediateWaitSeconds", d.immediateWait)
+                                  .set("readbackSeconds", d.readback)
+                                  .set("idleSeconds", d.idle)
+                                  .set("seconds", arm.activitySeconds));
         if (protocol.fixedRoutes)
             out.set("routes", Json::object().set("imposed", arm.imposed).set("sameAsItsRouter", arm.sameExperts).set("unrecorded", arm.unrecorded));
         if (protocol.traceSecond) out.set("spansRecorded", arm.spans).set("criticalPath", arm.criticalPath);
