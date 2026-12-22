@@ -349,6 +349,11 @@ const Scenario vulkanProducts{"Vulkan products against the CPU", [] {
                         for (auto& v : input) v = static_cast<float>(static_cast<int>(random() % 2001) - 1000) / 300.0F;
                         lm::kernels::fakeQuantFp8(input.data(), latent, 32);
                         const std::uint32_t slots[] = {1, 4};
+                        const auto unwanted = device->submitExperts(slots, input.data());
+                        device->cancel(unwanted);
+                        std::vector<float> untouched(2 * latent, -1.0F);
+                        device->collectExperts(untouched.data());
+                        expect(untouched == std::vector<float>(2 * latent, -1.0F), "a cancelled submission of experts gives nothing");
                         device->submitExperts(slots, input.data());
                         device->collectExperts(fromGpu.data());
                         double worstExpert = 0, scale = 0;

@@ -88,6 +88,17 @@ résultat pourquoi il ne s'applique plus.
 
 Sur une mémoire unifiée (`unified` dans le contexte), RAM et VRAM sont un seul domaine physique : ne pas les additionner.
 
+## Ce que coûtent les soumissions au périphérique
+
+Avec un GPU, chaque bras rapporte sous `device`, pour ses courses mesurées, ce que les soumissions ont coûté au processeur
+hôte : le nombre de programmes, de lots d'experts et de soumissions immédiates (`immediate` : produits et attentions hors
+programme, copies vers les caches) ; le temps passé à écrire les tampons de commandes et les données qu'ils envoient
+(`recordingSeconds`), bloqué sur les fences des programmes (`programWaitSeconds`), des experts (`expertWaitSeconds`) ou des soumissions
+immédiates (`immediateWaitSeconds`), à recopier les résultats (`readbackSeconds`) ; et `idleSeconds`, le temps entre deux soumissions
+pendant lequel rien n'était connu en file. La fin d'un travail n'est vue que quand on l'attend : ce temps mort est une borne
+inférieure. `seconds` est la durée totale de ces courses, à laquelle les autres se rapportent. Ces temps ne s'additionnent pas : le temps mort contient
+l'enregistrement fait pendant que rien n'était en file.
+
 ## Surcoût de l'instrumentation
 
 `--trace-overhead` compare une configuration avec elle-même, spans enregistrés ([ADR 0039](../adr/0039-spans-et-deux-horloges.md)).
