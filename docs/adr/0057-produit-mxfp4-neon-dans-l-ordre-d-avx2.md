@@ -47,3 +47,21 @@ Apple M2 (4 cœurs rapides et 4 économes), Clang de Homebrew, scénario `Speed 
 | Flottant, C++ simple (avant) | 2 193 µs |
 | Flottant, NEON | 579 µs |
 | Entier, NEON avec produits scalaires (W4A8) | 236 µs |
+
+**Dans le moteur.** Même machine (16 Go), Mistral 5 Nano, `--run --mtp off --expert-ram 1 --temperature 0`, 24 tokens, un
+prompt, dix paires avant / après dans l'ordre alterné, chacune depuis un dossier de données vide. Médianes, et médiane des
+rapports après / avant avec son intervalle à 95 % (rééchantillonnage). En CPU seul (`--cpu`), puis en charge mixte, la carte
+tenant 4 Gio de matrices du tronc (`--vram 4`) et le processeur tous les experts.
+
+| Charge | Mesure | Avant | Après | Rapport |
+| --- | --- | --- | --- | --- |
+| CPU seul | experts routés | 7,2 s | 4,8 s | 0,66 [0,40 ; 0,69] |
+| CPU seul | génération | 20,4 s | 18,2 s | 0,88 [0,86 ; 0,92] |
+| Mixte | experts routés | 8,8 s | 6,2 s | 0,71 [0,70 ; 0,71] |
+| Mixte | génération | 26,1 s | 25,4 s | 0,97 [0,94 ; 0,99] |
+
+La taille de l'arène des experts est fixée : laissée au plan, elle change d'un chargement à l'autre sur cette machine, et des
+courses y deviennent environ neuf fois plus lentes, avec les deux binaires, le temps passant alors dans le tronc et la tête.
+
+Chaque binaire écrit dix fois le même texte en CPU seul, et les deux textes diffèrent. En charge mixte, le nouveau écrit dix
+fois le sien ; l'ancien a écrit neuf fois le sien et une fois celui du nouveau, sans que la cause ait été cherchée.
