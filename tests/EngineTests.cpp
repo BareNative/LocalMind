@@ -101,6 +101,40 @@ std::pair<std::vector<std::vector<float>>, std::vector<std::vector<std::int32_t>
     return {logits, drafts};
 }
 
+const Scenario misalignedCheckpoint{"A checkpoint whose tensors are at odd addresses computes the same", [] {
+    given("the same synthetic checkpoint written on a multiple of 8 and one byte off it", [] {
+        then("both load and generate the same tokens with the same experts", [] {
+            const tiny::Checkpoint aligned;
+            tiny::Shape            shape;
+            shape.misalignment = 1;
+            const tiny::Checkpoint shifted(shape);
+            const auto             first = lm::engine::load(aligned.info()), second = lm::engine::load(shifted.info());
+            const auto             one = ask(*first, "When is the library open?"), other = ask(*second, "When is the library open?");
+            expect(one.ids == other.ids && one.stats.expertReads == other.stats.expertReads, "the same generation");
+            expect(first->stats().alignmentCopyBytes == 0 && second->stats().alignmentCopyBytes > 0, "only the shifted file costs copies, and they are counted");
+            expect(first->stats().convertedBytes > 0 && first->stats().convertedBytes == second->stats().convertedBytes, "the FP8 matrices rebuilt at load are counted");
+            expect(lm::engine::toJson(second->stats())["alignmentCopyBytes"].asInt() == static_cast<std::int64_t>(second->stats().alignmentCopyBytes), "and they are in the statistics of the API");
+        });
+    });
+}};
+
+const Scenario temporaryBuffers{"The temporaries of a session are reserved once and counted", [] {
+    given("a synthetic checkpoint and two generations of one conversation from the same state", [] {
+        then("the second reserves nothing more and gives the same tokens", [] {
+            const tiny::Checkpoint checkpoint;
+            const auto             engine = lm::engine::load(checkpoint.info());
+            const auto             first  = ask(*engine, "When is the library open?");
+            const auto             held   = engine->stats();
+            expect(held.scratchPeakBytes > 0 && held.scratchPaddingBytes < held.scratchPeakBytes && held.scratchReservedBytes >= held.scratchPeakBytes, "the figures of the arena");
+            expect(lm::engine::toJson(held)["scratchPeakBytes"].asInt() == static_cast<std::int64_t>(held.scratchPeakBytes), "and they are in the statistics of the API");
+            engine->reset();
+            const auto again = ask(*engine, "When is the library open?");
+            expect(again.ids == first.ids, "the same tokens from buffers used before");
+            expect(engine->stats().scratchReservedBytes == held.scratchReservedBytes, "nothing more is reserved");
+        });
+    });
+}};
+
 const Scenario tinyWarmUp{"The expert caches are filled from the profile before anything is asked", [] {
     given("a synthetic checkpoint and the profile an earlier session left of it", [&] {
         then("warm() brings the experts in a few at a time, what is computed stays the same, and the arena serves them without reading again", [&] {
@@ -262,6 +296,13 @@ const Scenario tinyOnGpu{"The GPU engine against the CPU on a synthetic checkpoi
 
                     const double differenceAll  = difference(reference, feed(*all, ids, false).first);
                     const double differenceSome = difference(reference, feed(*some, ids, false).first);
+
+                    // The same adapter with its mapped memory flushed and invalidated by hand, as memory that is not coherent asks.
+                    lm::engine::LoadOptions byHand;
+                    byHand.gpu             = gpu.vulkanIndex;
+                    byHand.flushHostMemory = true;
+                    const auto flushed     = lm::engine::load(info, byHand);
+                    expect(difference(reference, feed(*flushed, ids, false).first) == differenceAll, "flushing and invalidating changes no logit");
                     std::printf("GPU engine on %s: logits differ from the CPU's by %.2e (every expert cached), %.2e (%.0f of %.0f)\n", gpu.name.c_str(), differenceAll, differenceSome, cached, slots);
                     expect(differenceAll < 1e-3 && differenceSome < 1e-3, "the logits are those of the CPU engine");
 

@@ -135,33 +135,36 @@ const Scenario visionOnDevice{"The vision tower computed with a GPU gives the em
         int                     tested      = 0;
         for (const auto& gpu : lm::hw::enumerateVulkan()) {
             if (gpu.kind == lm::hw::GpuKind::software && !softwareGpu) continue;
-            const auto device      = lm::compute::open(gpu.vulkanIndex);
-            auto       accelerator = lm::vision::acceleratorOf(*device);
-            // Counted, so that a silent return to the CPU does not pass for the device.
-            int        products = 0, attentions = 0;
-            const auto matmul = accelerator.matmul;
-            const auto attend = accelerator.attend;
-            accelerator.matmul = [&](const std::uint16_t* w, std::size_t rows, std::size_t columns, const float* x, std::size_t count, float* y) {
-                matmul(w, rows, columns, x, count, y);
-                ++products;
-            };
-            accelerator.attend = [&](const float* q, const float* k, const float* v, std::size_t count, std::size_t width, std::size_t headDim, float* out) {
-                attend(q, k, v, count, width, headDim, out);
-                ++attentions;
-            };
-            ++tested;
-            for (const auto& [number, height, width] : {std::tuple{0, 56U, 84U}, std::tuple{1, 28U, 28U}}) {
-                const lm::image::Pixels pixels{width, height, file.floats("input." + std::to_string(number))};
-                products = attentions = 0;
-                const auto onDevice = tower.encode(pixels, {}, accelerator), onCpu = tower.encode(pixels);
-                double     error = 0, largest = 0;
-                for (std::size_t i = 0; i < std::min(onDevice.size(), onCpu.size()); ++i) {
-                    error   = std::max(error, std::abs(static_cast<double>(onDevice[i]) - onCpu[i]));
-                    largest = std::max(largest, std::abs(static_cast<double>(onCpu[i])));
+            // Once as the memory is, once flushed and invalidated by hand, as memory that is not coherent asks.
+            for (const auto host : {lm::compute::HostMemory::asFound, lm::compute::HostMemory::flushed}) {
+                const auto device      = lm::compute::open(gpu.vulkanIndex, 0, host);
+                auto       accelerator = lm::vision::acceleratorOf(*device);
+                // Counted, so that a silent return to the CPU does not pass for the device.
+                int        products = 0, attentions = 0;
+                const auto matmul = accelerator.matmul;
+                const auto attend = accelerator.attend;
+                accelerator.matmul = [&](const std::uint16_t* w, std::size_t rows, std::size_t columns, const float* x, std::size_t count, float* y) {
+                    matmul(w, rows, columns, x, count, y);
+                    ++products;
+                };
+                accelerator.attend = [&](const float* q, const float* k, const float* v, std::size_t count, std::size_t width, std::size_t headDim, float* out) {
+                    attend(q, k, v, count, width, headDim, out);
+                    ++attentions;
+                };
+                ++tested;
+                for (const auto& [number, height, width] : {std::tuple{0, 56U, 84U}, std::tuple{1, 28U, 28U}}) {
+                    const lm::image::Pixels pixels{width, height, file.floats("input." + std::to_string(number))};
+                    products = attentions = 0;
+                    const auto onDevice = tower.encode(pixels, {}, accelerator), onCpu = tower.encode(pixels);
+                    double     error = 0, largest = 0;
+                    for (std::size_t i = 0; i < std::min(onDevice.size(), onCpu.size()); ++i) {
+                        error   = std::max(error, std::abs(static_cast<double>(onDevice[i]) - onCpu[i]));
+                        largest = std::max(largest, std::abs(static_cast<double>(onCpu[i])));
+                    }
+                    expect(onDevice.size() == onCpu.size() && error < 0.01 * largest, "the embeddings");
+                    // The patch convolution, seven products and one attention in each of the two layers, then the merger and the adapter.
+                    expect(products == 1 + 2 * 7 + 3 && attentions == 2, "the device computed every product and attention");
                 }
-                expect(onDevice.size() == onCpu.size() && error < 0.01 * largest, "the embeddings");
-                // The patch convolution, seven products and one attention in each of the two layers, then the merger and the adapter.
-                expect(products == 1 + 2 * 7 + 3 && attentions == 2, "the device computed every product and attention");
             }
         }
         if (softwareGpu) expect(tested > 0, "a Vulkan adapter is found for the software job");
