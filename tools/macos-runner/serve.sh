@@ -241,7 +241,7 @@ look() {
     for status in queued in_progress failure; do
         gh api "$api/workflows/ci.yml/runs?status=$status&per_page=100" --jq ".workflow_runs[]
             | select(.head_repository.full_name == \"$repo\" and .event == \"pull_request\" and .actor.login == \"$owner\")
-            | select(.status != \"completed\" or (now - (.created_at | fromdate)) < 86400)
+            | select(.status != \"completed\" or (now - (.run_started_at | fromdate)) < 86400)
             | select(.pull_requests[0]) | \"\(.run_started_at) \(.id) \(.run_attempt) \(.pull_requests[0].number) \(.head_sha)\"" || return 2
     done >"$here/runs"
     while read -r _ run attempt pull commit; do
