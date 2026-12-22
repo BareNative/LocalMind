@@ -261,6 +261,8 @@ Poste sur secteur, veille empêchée pendant les campagnes, antivirus du systèm
 (la créer demande les droits d'administrateur, que les mesures n'ont pas).
 Mémoire libre avant les courses : 9,4 à 13,4 Gio ; fichier d'échange occupé : 0,7 à 3,2 Go. La campagne des voies, arrêtée
 une fois par manque de mémoire pendant le motif long en `mapped`, a repris à la course interrompue.
+Ces mesures précèdent la fusion dans la pile des changements de `develop` sur le suivi des soumissions Vulkan (#261 à #272) :
+les courses de génération n'ont pas été refaites après.
 
 ### Première passe et cache de pages
 
