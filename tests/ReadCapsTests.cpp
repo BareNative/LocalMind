@@ -85,8 +85,10 @@ const Scenario lockedMemory{"The memory a process may lock is told where the sys
 #if defined(_WIN32)
         expect(set.has_value() && set->minimum > 0 && set->minimum <= set->maximum, "the working set");
         expect(!limit->unlimited && limit->bytes == set->minimum, "its minimum bounds what may be locked");
+        expect(limit->upperBound, "and is told as a bound, not as what will be locked");
 #else
         expect(!set, "no working set to state");
+        expect(!limit->upperBound, "the limit is the one the system enforces");
 #endif
     });
 }};

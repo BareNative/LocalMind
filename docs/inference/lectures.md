@@ -69,6 +69,9 @@ la commande échoue s'ils diffèrent (ADR 0004).
 | `raid` | le niveau d'un volume logiciel | oui | non | non |
 | `rotational` | un disque qui tourne | oui | oui | non |
 
+Sous Windows, `rotational` est la pénalité de positionnement que le pilote déclare (`IncursSeekPenalty`), comme dans le
+rapport système : Windows ne dit pas la rotation elle-même.
+
 Ce que le système ne dit pas est absent, jamais supposé. Un alignement demandé plus grand que les 4096 octets du moteur est
 un refus. Puis, sur le plus gros fichier : la durée et le débit de lectures à des places tirées au hasard, pour 4 Kio,
 64 Kio, 1 Mio et un expert, avec 1, 2, 4 et 8 lectures en vol (64 lectures par fil).
@@ -76,7 +79,8 @@ un refus. Puis, sur le plus gros fichier : la durée et le débit de lectures à
 La commande joint aussi `hardware`, l'inventaire de [lm.hw](../../src/core/Hardware.cppm) : les accélérateurs, chacun une
 fois quel que soit le nombre d'API qui le montrent, et les domaines mémoire dont ils allouent. `lockedMemoryLimit` est ce
 que le processus peut verrouiller, et donc enregistrer auprès du système (`RLIMIT_MEMLOCK` sous Linux et macOS, `unlimited` quand il n'y a pas de limite ; sous Windows, la taille de travail
-minimale du processus, que `VirtualLock` ne dépasse pas et qu'il peut relever lui-même). Sous Windows, `workingSet`
+minimale du processus, qu'il peut relever lui-même : une borne haute seulement, signalée par `lockedMemoryLimitIsUpperBound`,
+car `VirtualLock` en garde une part, non publiée, pour lui). Sous Windows, `workingSet`
 donne aussi les tailles de travail minimale et maximale du processus.
 
 La fiche des fichiers est jointe au résultat du banc. Le planificateur ne la lit pas : ses domaines mémoire et ses
