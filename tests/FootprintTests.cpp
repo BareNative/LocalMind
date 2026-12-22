@@ -142,6 +142,8 @@ const Scenario verified{"A step that cannot run is refused before the program st
             expect(refuses([](P& p) { p.copy(0, 32, 64); }) && refuses([](P& p) { p.fakeQuantFp8(0, 16, 64); }), "shifted over their input");
             expect(refuses([](P& p) { p.matvec({0}, 100, 100); }), "a product in place");
             expect(refuses([](P& p) { p.fakeQuantFp8(0, 0, 40); }) && refuses([](P& p) { p.topK(0, 8, 9, 100, 600); }), "a part of a block, a selection of more than there is");
+            expect(refuses([](P& p) { p.indexerScores({0, 200}, 4, 300, 400, 1, 30, 1, 500); }) && !refuses([](P& p) { p.indexerScores({0, 200}, 4, 300, 400, 1, 32, 1, 500); }),
+                   "keys whose codes do not fill their words");
             expect(refuses([&](P& p) { p.gdpRecur({0}, sizes, 0, 200, 300, 400, 500, 200); }), "a recurrence that writes its read over its query, of the same size");
             expect(refuses([&](P& p) { p.gdpRecur({0}, sizes, 0, 0, 300, 400, 500, 600); }), "a query within the memory");
             expect(refuses([](P& p) { p.rmsNorm({0}, 0, 100, 150, 64, 1e-5F); }), "partial sums in the output");

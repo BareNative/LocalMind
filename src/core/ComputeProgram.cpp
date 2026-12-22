@@ -211,6 +211,7 @@ void verify(const Program::Step& step, const Geometry& geometry, bool stopping) 
     case Kind::fakeQuantFp8: need(at[2] != 0 && n % at[2] == 0, "FP8 rounding goes by whole blocks"); break;
     case Kind::fp8Rows: need(at[3] != 0 && at[3] % 4 == 0, "an FP8 cache goes by blocks of a multiple of 4 values"); break;
     case Kind::topK: need(at[3] != 0 && at[3] <= n, "a selection keeps between one and all of its scores"); break;
+    case Kind::indexerScores: need(at[6] != 0 && at[6] % 4 == 0, "an indexer reads keys of a multiple of 4 values"); break;
     case Kind::sparseAttend:
         need(n != 0 && step.gdp.valueDim != 0 && step.gdp.valueDim % 8 == 0, "sparse attention needs positions, and keys of a multiple of 8 values");
         need(at[5] == Program::everyPosition ? n == step.gdp.updates : n <= step.gdp.updates, "sparse attention over more positions than the cache holds");
