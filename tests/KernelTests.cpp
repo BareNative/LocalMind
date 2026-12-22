@@ -179,6 +179,12 @@ const Scenario integerProducts{"W4A8 integer products", [] {
             x[64] = 127.0F, x[65] = 0.5F, x[66] = 1.5F, x[67] = -2.5F;   // with a scale of 1: ties, to even
             for (std::size_t i = 68; i < 96; ++i) x[i] = 0.0F;
 
+            // The largest weights of either sign against the largest activations: where a sum of int16 products would saturate first.
+            std::fill(codes.begin(), codes.begin() + columns / 2, std::uint8_t{0x77});
+            std::fill(codes.begin() + columns / 2, codes.begin() + columns, std::uint8_t{0xFF});
+            std::fill(x.begin() + columns, x.begin() + columns + 64, 3.0F);
+            std::fill(x.begin() + columns + 64, x.begin() + columns + 128, -3.0F);
+
             x[96] = std::numeric_limits<float>::quiet_NaN();   // never produced by the model; every path must still agree on it
 
             const auto paths = integerPaths();
