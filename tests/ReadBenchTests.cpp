@@ -23,6 +23,7 @@
 #include "Support.hpp"
 
 import lm.experts;
+import lm.io;
 import lm.json;
 import lm.readbench;
 import lm.reads;
@@ -143,6 +144,7 @@ const Scenario readBenchPaging{"An arena is used again, pageable and locked, aft
         const auto& arenas = result["arenas"].items();
         expect(arenas.size() == 2 && arenas.at(0)["unavailable"].isNull(), "the pageable arena runs");
         for (const auto& arena : arenas) {
+            if (!arena["refusal"].isNull()) expect(arena["refusal"]["expertsLocked"].asInt() < 4, "a refusal tells how far it got");
             if (!arena["unavailable"].isNull()) continue;
             expect(arena["unchanged"].asBool(), "with the same bytes after the pressure");
             expect(arena["afterMs"]["max"].asNumber() >= arena["afterMs"]["p50"].asNumber(), "and the spread of the times");
@@ -150,7 +152,25 @@ const Scenario readBenchPaging{"An arena is used again, pageable and locked, aft
     });
 }};
 
-const Scenario readBenchRecording{"The read benchmark replays the arena requests of a recording", [] {
+const Scenario lockRoom{"A process makes room to lock more where the system lets it", [] {
+    given("8 MiB of memory, more than Windows lets a process lock by default", [] {});
+    then("Windows grants the room and takes the lock; the other systems have no such room to give", [] {
+        constexpr std::size_t bytes  = std::size_t{8} << 20;
+        const auto            memory = lm::io::allocateAligned(bytes);
+        expect(memory != nullptr, "allocated");
+        const lm::io::LockRoom room(2 * bytes);
+#if defined(_WIN32)
+        expect(room.granted(), "room");
+        expect(lm::io::lockMemory(memory.get(), bytes), "locked");
+        lm::io::unlockMemory(memory.get(), bytes);
+#else
+        expect(!room.granted(), "no such room");
+#endif
+    });
+}};
+
+const Scenario readBenchRecording{
+"The read benchmark replays the arena requests of a recording", [] {
     given("a recording with an arena of two slots: a request half held, one held whole, and one that reads two experts", [] {});
     then("the bursts are the reads of the run, apart as they were, and a recording without an arena is refused", [] {
         const Weights     file(4 * 6000);

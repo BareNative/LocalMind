@@ -87,8 +87,10 @@ accélérateurs viennent de l'inventaire de #196.
 `--arena-paging <fichier|dossier|owner/name> [--arena-mib n] [--pressure-mib n]` remplit une arène avec les premiers experts, une
 fois paginable et une fois verrouillée (`mlock`, `VirtualLock`), écrit autant de mémoire qu'on le demande, puis chronomètre la
 relecture de chaque expert de l'arène, avec la relecture d'un expert depuis le SSD pour repère. Une arène que le système
-refuse de verrouiller (limite de mémoire verrouillée) le dit dans `unavailable`. Aucun modèle n'est chargé. Les résultats
-sont dans le [bilan](lectures-bilan.md#arène-paginable-ou-verrouillée) et l'[ADR 0053](../adr/0053-ne-pas-verrouiller-l-arene-des-experts.md).
+refuse de verrouiller (limite de mémoire verrouillée) le dit dans `unavailable`. Sous Windows, un refus à la taille de travail
+par défaut est chronométré (`refusal` : experts verrouillés avant le refus, et temps jusqu'au retour à l'arène paginable),
+puis la commande relève la taille de travail (`SetProcessWorkingSetSize`) et recommence (`raisedLimit`). Aucun modèle n'est chargé. Les résultats
+sont dans le [bilan](lectures-bilan.md#arène-paginable-ou-verrouillée), l'[ADR 0053](../adr/0053-ne-pas-verrouiller-l-arene-des-experts.md) et l'[ADR 0055](../adr/0055-garder-l-arene-paginable-sous-windows.md).
 
 ## Ordonnancement
 
