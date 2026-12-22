@@ -145,7 +145,7 @@ endif()
 if(LOCALMIND_METAL)
     set_source_files_properties(src/core/MetalContext.cpp PROPERTIES COMPILE_DEFINITIONS "LOCALMIND_METAL=1")
     target_link_libraries(localmind_core PRIVATE "-framework Metal" "-framework Foundation" objc)
-    localmind_add_metal_kernels(localmind_core src/core/metal/common.metal)
+    localmind_add_metal_kernels(localmind_core src/core/metal/common.metal src/core/metal/products.metal src/core/metal/encoder.metal src/core/metal/experts.metal src/core/metal/steps.metal)
 endif()
 if(MSVC)
     # Every unit that imports the modules must be compiled with the same /utf-8 as they were, or MSVC warns (C5050).

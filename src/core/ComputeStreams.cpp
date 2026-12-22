@@ -3,9 +3,9 @@
 // Created: 2026-12-22
 //
 // LocalMind — core
-// Role: Compute device over the streams of lm.streams (HIP): weights in device memory, matrix products, programs of steps, routed experts and the operations of the vision encoder.
+// Role: Compute device over the streams of lm.streams (HIP, Metal): weights in device memory, matrix products, programs of steps, routed experts and the operations of the vision encoder.
 // Thread: single (the engine serialises its calls) | Alloc: heap-init (arenas at load)
-// LLM: Nothing here depends on the API: each backend gives a kernel of every name used here (hip/*.hip), which follows the shader of shaders/*.comp, order of sums included except in the BF16 and FP8 products. No type of an SDK comes here, so this unit builds everywhere
+// LLM: Nothing here depends on the API: each backend gives a kernel of every name used here (hip/*.hip, metal/*.metal), which follows the shader of shaders/*.comp, order of sums included except in the BF16 and FP8 products. No type of an SDK comes here, so this unit builds everywhere
 
 module;
 #include <algorithm>
@@ -33,6 +33,7 @@ import lm.hip;
 import lm.hw;
 import lm.kernels;
 import lm.layout;
+import lm.metal;
 import lm.segment;
 import lm.streams;
 import lm.timeline;
@@ -969,6 +970,10 @@ namespace {
 
 std::unique_ptr<Device> openHip(int hipIndex) {
     return std::make_unique<StreamDevice>(hip::openContext(hipIndex));
+}
+
+std::unique_ptr<Device> openMetal(int metalIndex) {
+    return std::make_unique<StreamDevice>(metal::openContext(metalIndex));
 }
 
 Opened openWith(Api wanted, int vulkanIndex, HostMemory hostMemory) {
