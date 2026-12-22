@@ -60,8 +60,10 @@ import lm.experts;
 import lm.io;
 import lm.json;
 import lm.kernels;
+import lm.layout;
 import lm.hw;
 import lm.model;
+import lm.scratch;
 import lm.tokenizer;
 import lm.image;
 import lm.timeline;
@@ -204,7 +206,7 @@ namespace {
         void                      setPromptChunk(std::size_t tokens) override { promptChunk = tokens; }
         Stats                     generate(const std::vector<ChatMessage>& messages, const SamplingOptions& options, const std::function<bool(const TokenEvent&)>& onToken) override;
         const Tokenizer&          tokenizer() const override { return *tokens; }
-        Stats                     stats() const override { return counters; }
+        Stats                     stats() const override { return withMemory(counters); }
         std::uint64_t             contextWindow() const override { return g.maxPositions; }
         Json                      description() const override {
             return Json::object()
@@ -232,6 +234,8 @@ namespace {
         const model::Tensor& tensor(const std::string& name) const;
         bool                 has(const std::string& name) const { return byName.contains(name); }
         const std::uint8_t*  bytes(const std::string& name) const;
+        /// The mapped bytes of a tensor, checked to be all in its file, on an address a multiple of `alignment` (else a copy).
+        const std::uint8_t*  view(const model::Tensor& t, std::size_t alignment) const;
         const std::uint16_t* vector16(const std::string& name, std::size_t count) const;
         Matrix               matrix(const std::string& prefix);
         std::vector<float>   floats(const std::string& name) const;
@@ -456,6 +460,9 @@ namespace {
         bool                                              quantize = true;
         bool                                              integerExperts = false;
         std::vector<std::unique_ptr<MappedFile>>          files;
+        mutable layout::AlignedViews                      views;   // of the tensors a file places at odd addresses
+        std::uint64_t                                     convertedBytes = 0;   // of the matrices matrix() rebuilt
+        double                                            conversionSeconds = 0;
         std::vector<std::vector<std::uint16_t>>           owned;    // FP8-rounded matrices in BF16
         std::vector<std::vector<std::uint8_t>>            owned8;   // ... or on one byte per weight: codes then exponents
         bool                                              packedTrunk = true;
@@ -503,6 +510,15 @@ namespace {
         std::vector<float>                      residual;   // streams x dim, BF16 values
         std::vector<float>                      logits;
         std::vector<float>                      scratch, normed, shortcut, update, extra, quantized;
+        /// The temporaries of the sublayers, for the thread that runs the trunk. The largest prompt chunk (settings::maxPromptChunk)
+        /// asks about a hundred MiB of it for the linear attention of Mistral 5 Nano; the limit grows with the width of the model.
+        scratch::Arena                          temporaries{std::size_t{256} << 20};
+        Stats                                   withMemory(Stats stats) const {
+            const scratch::Usage held = temporaries.usage();
+            stats.scratchPeakBytes = held.peakBytes, stats.scratchPaddingBytes = held.paddingBytes, stats.scratchReservedBytes = held.reservedBytes;
+            stats.alignmentCopyBytes = views.copiedBytes(), stats.convertedBytes = convertedBytes, stats.conversionSeconds = conversionSeconds;
+            return stats;
+        }
         std::vector<std::int32_t>               fed;               // the tokens the state has seen
         bool                                    midToken = false;  // a token was left half computed: the state is lost
         /// The recurrent state after `position` tokens. The attention caches only grow: cutting them is enough.
@@ -551,19 +567,22 @@ namespace {
         if (found == byName.end()) throw std::runtime_error("tensor missing from the checkpoint: " + name);
         return *found->second;
     }
-    const std::uint8_t* NemoChonk::bytes(const std::string& name) const {
-        const auto& t = tensor(name);
-        return files[t.shard]->data + t.offset;
+    const std::uint8_t* NemoChonk::view(const model::Tensor& t, std::size_t alignment) const {
+        const auto& file  = *files.at(t.shard);
+        const auto  whole = layout::slice({file.data, file.bytes}, t.offset, t.size);
+        if (!whole) throw std::runtime_error("truncated weight file: " + t.name);
+        return views.view(*whole, alignment);
     }
+    const std::uint8_t* NemoChonk::bytes(const std::string& name) const { return view(tensor(name), 1); }
     const std::uint16_t* NemoChonk::vector16(const std::string& name, std::size_t count) const {
         const auto& t = tensor(name);
         if (t.dtype != model::DType::bf16 || t.size != count * 2) throw std::runtime_error("unexpected shape or type for " + name);
-        return reinterpret_cast<const std::uint16_t*>(files[t.shard]->data + t.offset);
+        return reinterpret_cast<const std::uint16_t*>(view(t, 2));
     }
     Matrix NemoChonk::matrix(const std::string& prefix) {
         const auto& t = tensor(prefix + ".weight");
         if (t.dtype != model::DType::bf16 || t.shape.size() != 2) throw std::runtime_error("expected a BF16 matrix: " + prefix);
-        const auto*       stored = reinterpret_cast<const std::uint16_t*>(files[t.shard]->data + t.offset);
+        const auto*       stored = reinterpret_cast<const std::uint16_t*>(view(t, 2));
         const std::size_t rows = t.shape[0], columns = t.shape[1];
         if (!has(prefix + ".qscale_weight")) return {stored, rows, columns, false, {}, nullptr, nullptr};
 
@@ -573,12 +592,14 @@ namespace {
         const auto& scaleTensor = tensor(prefix + ".qscale_weight");
         if (scaleTensor.dtype != model::DType::f32 || scaleTensor.shape.size() != 2 || scaleTensor.shape[0] != rows || scaleTensor.shape[1] * 32 != columns)
             throw std::runtime_error("unexpected FP8 scales for " + prefix);
-        const auto* scales = reinterpret_cast<const float*>(files[scaleTensor.shard]->data + scaleTensor.offset);
+        const auto* scales = reinterpret_cast<const float*>(view(scaleTensor, 4));
+        const double since = util::seconds();   // the conversion alone: the views above are counted as copies
         if (packedTrunk) {
             owned8.emplace_back(rows * columns + rows * (columns / 32));
             std::uint8_t *codes = owned8.back().data(), *exponents = codes + rows * columns;
             // The scales of this family are E8M0 (params.json, use_ue8m0_for_qscales): powers of two, one byte each.
             if (!kernels::packFp8(stored, scales, rows, columns, codes, exponents)) throw std::runtime_error("an FP8 scale of " + prefix + " is not a power of two");
+            convertedBytes += owned8.back().size(), conversionSeconds += util::seconds() - since;
             return {nullptr, rows, columns, true, {}, codes, exponents};
         }
         owned.emplace_back(rows * columns);
@@ -593,12 +614,13 @@ namespace {
                     }
                 }
         });
+        convertedBytes += owned.back().size() * sizeof(std::uint16_t), conversionSeconds += util::seconds() - since;
         return {effective, rows, columns, true, {}, nullptr, nullptr};
     }
     std::vector<float> NemoChonk::floats(const std::string& name) const {
         const auto&        t = tensor(name);
         std::vector<float> out;
-        const auto*        p = files[t.shard]->data + t.offset;
+        const auto*        p = view(t, 1);
         if (t.dtype == model::DType::bf16) {
             out.resize(t.size / 2);
             for (std::size_t i = 0; i < out.size(); ++i) {
@@ -658,7 +680,8 @@ namespace {
         }
         const auto& bias = tensor(ffn + ".router_biases");
         if (bias.dtype != model::DType::f32) throw std::runtime_error("router biases are expected in FP32");
-        b.routerBias = reinterpret_cast<const float*>(files[bias.shard]->data + bias.offset);
+        if (bias.size != g.experts * sizeof(float)) throw std::runtime_error("one router bias per expert is expected in " + ffn);
+        b.routerBias = reinterpret_cast<const float*>(view(bias, 4));
         b.experts.resize(g.experts);
         bool contiguous = true;
         for (std::size_t e = 0; e < g.experts; ++e) {
@@ -666,6 +689,10 @@ namespace {
             const auto& w1    = tensor(expert + ".w1.weight");
             if (w1.dtype != model::DType::u8 || w1.shape.size() != 2 || w1.shape[0] != g.expertHidden || w1.shape[1] * 2 != g.latent)
                 throw std::runtime_error("unexpected MXFP4 expert shape in " + expert);
+            // The kernels read two matrices and their scales of these sizes, whatever the file says.
+            const std::uint64_t codes = g.expertHidden * g.latent / 2, scales = g.expertHidden * g.latent / 32;
+            for (const auto& [part, size] : {std::pair{".w1.weight", codes}, std::pair{".w1.weight_scale", scales}, std::pair{".w2.weight", codes}, std::pair{".w2.weight_scale", scales}})
+                if (tensor(expert + part).size != size) throw std::runtime_error("unexpected size of " + expert + part);
             b.experts[e] = {bytes(expert + ".w1.weight"), bytes(expert + ".w1.weight_scale"), bytes(expert + ".w2.weight"), bytes(expert + ".w2.weight_scale")};
             // The store reads an expert in one piece: its four tensors must follow each other in one shard.
             const Expert laid = expertAt(b.experts[e].w1);
@@ -914,6 +941,8 @@ namespace {
 
         const Json& p        = info.parameters;
         g.dim                = static_cast<std::size_t>(p["dim"].asInt());
+        // A chunk holds some tens of values per token and per unit of width: enough for models wider than Mistral 5 Nano.
+        temporaries.allow(std::uint64_t{settings::maxPromptChunk} * g.dim * 64 * sizeof(float));
         g.vocabulary         = static_cast<std::size_t>(p["vocab_size"].asInt());
         g.normEpsilon        = static_cast<float>(p["norm_eps"].asNumber(1e-5));
         g.heads              = static_cast<std::size_t>(p["gdp"]["n_qk_heads"].asInt());
@@ -1007,7 +1036,7 @@ namespace {
         if (options.gpu >= 0) {
             // The trunk and the head go to the device memory, in the order the layers run; what does not fit the
             // budget stays on the CPU. The routed experts are computed by the CPU in this version.
-            device               = compute::open(options.gpu);
+            device               = compute::open(options.gpu, 0, options.flushHostMemory ? compute::HostMemory::flushed : compute::HostMemory::asFound);
             std::uint64_t budget = options.vramBudgetBytes;
             if (budget == 0) {
                 // A driver that gives no budget leaves it unknown: what a bounded reservation obtains stands in.
@@ -1317,7 +1346,8 @@ namespace {
     }
 
     void NemoChonk::feedForwardChunk(const Matrix& w1, const Matrix& w2, std::size_t count, const float* in, float* out) {
-        std::vector<float> hidden(count * w1.rows);
+        scratch::Arena::Frame frame(temporaries);
+        const auto            hidden = frame.floats(count * w1.rows);
         linearChunk(w1, count, in, hidden.data());
         for (std::size_t t = 0; t < count; ++t) kernels::clampedRelu2(hidden.data() + t * w1.rows, w1.rows, g.clampScale);
         linearChunk(w2, count, hidden.data(), out);
@@ -1332,7 +1362,8 @@ namespace {
     void NemoChonk::write(const Connection& c, const float* u) { kernels::writeStreams(u, c.write, c.retention, g.dim, residual.data()); }
 
     void NemoChonk::feedForward(const Matrix& w1, const Matrix& w2, const float* in, float* out) {
-        std::vector<float> hidden(w1.rows);
+        scratch::Arena::Frame frame(temporaries);
+        const auto            hidden = frame.floats(w1.rows);
         linear(w1, in, hidden.data());
         kernels::clampedRelu2(hidden.data(), hidden.size(), g.clampScale);
         linear(w2, hidden.data(), out);
@@ -1342,13 +1373,14 @@ namespace {
     /// `mixed`: q, k, v projections (BF16-rounded) of the token; `gated` receives the normalised, gated read of the memory.
     void NemoChonk::linearMix(Block& b, const float* mixed, const float* gateLogits, const float* decayLogits, const float* betaLogits, float* gated) {
         const std::size_t qDim = b.wq.rows, kDim = b.wk.rows, vDim = b.wv.rows, channels = qDim + kDim + vDim, outDim = g.heads * g.valueDim;
-        std::vector<float> conv(channels);
+        scratch::Arena::Frame frame(temporaries);
+        const auto            conv = frame.floats(channels);
         kernels::gdpConvolve(b.convQ, mixed, b.convState.data(), conv.data(), qDim);
         kernels::gdpConvolve(b.convK, mixed + qDim, b.convState.data() + qDim * 3, conv.data() + qDim, kDim);
         kernels::gdpConvolve(b.convV, mixed + qDim + kDim, b.convState.data() + (qDim + kDim) * 3, conv.data() + qDim + kDim, vDim);
 
         const kernels::GdpShape shape{g.keyDim, g.valueDim, g.updates};
-        std::vector<float>      read(outDim);
+        const auto              read = frame.floats(outDim);
         kernels::parallelFor(g.heads, 2, [&](std::size_t begin, std::size_t end) {
             for (std::size_t h = begin; h < end; ++h)
                 kernels::gdpRecur(shape, b.memory.data() + h * g.valueDim * g.keyDim, conv.data() + qDim + h * g.updates * g.keyDim, conv.data() + qDim + kDim + h * g.updates * g.valueDim,
@@ -1752,13 +1784,14 @@ namespace {
     void NemoChonk::linearAttention(Block& b, const float* x, float* out) {
         if (b.onDevice) return linearAttentionOnDevice(b, 1, x, out, std::nullopt, 1);
         const std::size_t qDim = b.wq.rows, kDim = b.wk.rows, vDim = b.wv.rows, channels = qDim + kDim + vDim, outDim = g.heads * g.valueDim;
-        std::vector<float> mixed(channels), gateLogits(outDim), decayLogits(g.heads), betaLogits(g.heads * g.updates);
+        scratch::Arena::Frame frame(temporaries);
+        const auto            mixed = frame.floats(channels), gateLogits = frame.floats(outDim), decayLogits = frame.floats(g.heads), betaLogits = frame.floats(g.heads * g.updates);
         // None of these matrices carries scales: plain BF16 products of the same input, rounded to BF16.
         products({{&b.wq, x, mixed.data()}, {&b.wk, x, mixed.data() + qDim}, {&b.wv, x, mixed.data() + qDim + kDim},
                   {&b.woGate, x, gateLogits.data()}, {&b.wDecay, x, decayLogits.data()}, {&b.wBeta, x, betaLogits.data()}});
-        for (auto* v : {&mixed, &gateLogits, &decayLogits, &betaLogits})
-            for (auto& e : *v) e = roundBf16(e);
-        std::vector<float> gated(outDim);
+        for (const auto v : {mixed, gateLogits, decayLogits, betaLogits})
+            for (auto& e : v) e = roundBf16(e);
+        const auto gated = frame.floats(outDim);
         linearMix(b, mixed.data(), gateLogits.data(), decayLogits.data(), betaLogits.data(), gated.data());
         linear(b.wo, gated.data(), out);
     }
@@ -1774,16 +1807,18 @@ namespace {
             return;
         }
         const std::size_t qDim = b.wq.rows, kDim = b.wk.rows, vDim = b.wv.rows, channels = qDim + kDim + vDim, outDim = g.heads * g.valueDim;
-        std::vector<float> q(count * qDim), k(count * kDim), v(count * vDim), mixed(count * channels), gateLogits(count * outDim), decayLogits(count * g.heads), betaLogits(count * g.heads * g.updates);
+        scratch::Arena::Frame frame(temporaries);
+        const auto            q = frame.floats(count * qDim), k = frame.floats(count * kDim), v = frame.floats(count * vDim), mixed = frame.floats(count * channels);
+        const auto            gateLogits = frame.floats(count * outDim), decayLogits = frame.floats(count * g.heads), betaLogits = frame.floats(count * g.heads * g.updates);
         productsChunk(count, {{&b.wq, x, q.data()}, {&b.wk, x, k.data()}, {&b.wv, x, v.data()}, {&b.woGate, x, gateLogits.data()}, {&b.wDecay, x, decayLogits.data()}, {&b.wBeta, x, betaLogits.data()}});
         for (std::size_t t = 0; t < count; ++t) {
             std::copy_n(q.data() + t * qDim, qDim, mixed.data() + t * channels);
             std::copy_n(k.data() + t * kDim, kDim, mixed.data() + t * channels + qDim);
             std::copy_n(v.data() + t * vDim, vDim, mixed.data() + t * channels + qDim + kDim);
         }
-        for (auto* values : {&mixed, &gateLogits, &decayLogits, &betaLogits})
-            for (auto& e : *values) e = roundBf16(e);
-        std::vector<float> gated(count * outDim);
+        for (const auto values : {mixed, gateLogits, decayLogits, betaLogits})
+            for (auto& e : values) e = roundBf16(e);
+        const auto gated = frame.floats(count * outDim);
         for (std::size_t t = 0; t < count; ++t) {
             linearMix(b, mixed.data() + t * channels, gateLogits.data() + t * outDim, decayLogits.data() + t * g.heads, betaLogits.data() + t * g.heads * g.updates, gated.data() + t * outDim);
             if (states != nullptr && t + 1 < count) {
@@ -1802,7 +1837,8 @@ namespace {
         b.values.push(value);
 
         // Indexer key of this position: LayerNorm of its projection, stored in FP8 with one scale.
-        std::vector<float> normedKey(g.indexDim);
+        scratch::Arena::Frame frame(temporaries);
+        const auto            normedKey = frame.floats(g.indexDim);
         kernels::layerNorm(indexed, b.indexKeyNormGain, b.indexKeyNormBias, g.indexDim, g.indexEpsilon, normedKey.data());
         b.indexKeys.push(normedKey.data());
     }
@@ -1821,12 +1857,13 @@ namespace {
         std::vector<std::uint32_t> selected;
         if (positions > g.topK) {
             // Query side of the indexer: its own LayerNorm, an FP8 projection to indexHeads x indexDim, one scale per head.
-            std::vector<float> queryInput(g.dim), indexQuery(g.indexHeads * g.indexDim);
+            scratch::Arena::Frame indexing(temporaries);
+            const auto            queryInput = indexing.floats(g.dim), indexQuery = indexing.floats(g.indexHeads * g.indexDim);
             kernels::layerNorm(x, b.indexQueryNormGain, b.indexQueryNormBias, g.dim, g.indexEpsilon, queryInput.data());
             linear(b.indexQuery, queryInput.data(), indexQuery.data());
             if (quantize) kernels::fakeQuantFp8(indexQuery.data(), indexQuery.size(), g.indexDim);
             const float        headScale = 1.0F / std::sqrt(static_cast<float>(g.indexDim)) / std::sqrt(static_cast<float>(g.indexHeads));
-            std::vector<float> headWeights(g.indexHeads);
+            const auto         headWeights = indexing.floats(g.indexHeads);
             for (std::size_t h = 0; h < g.indexHeads; ++h) headWeights[h] = indexed[g.indexDim + h] * headScale;
             selected = kernels::indexerSelect(indexQuery.data(), headWeights.data(), g.indexHeads, b.indexKeys, g.topK);
             // The selection must be topK distinct cached positions, in increasing order.
@@ -1840,7 +1877,8 @@ namespace {
         }
 
         // The selected keys and values, decoded once for the sixteen query heads.
-        std::vector<float> keyRows(selected.size() * d), valueRows(selected.size() * d);
+        scratch::Arena::Frame frame(temporaries);
+        const auto            keyRows = frame.floats(selected.size() * d), valueRows = frame.floats(selected.size() * d);
         b.keys.gather(selected.data(), selected.size(), keyRows.data());
         b.values.gather(selected.data(), selected.size(), valueRows.data());
 
@@ -1853,18 +1891,20 @@ namespace {
         if (b.cacheOnDevice && b.keys.rows() < deviceCapacity) return sparseAttentionOnDevice(b, 1, x, out);
         const std::size_t d = g.headDim, queryDim = g.queryHeads * d;
         // q, k and v share one quantisation of the input.
-        std::vector<float> xq(x, x + g.dim);
+        scratch::Arena::Frame frame(temporaries);
+        const auto            xq = frame.floats(g.dim);
+        std::copy_n(x, g.dim, xq.begin());
         const float*       input = x;
         if (quantize && b.wq.scaled) {
             kernels::fakeQuantFp8(xq.data(), g.dim, 32);
             input = xq.data();
         }
-        std::vector<float> query(queryDim), key(d), value(d), indexed(g.indexDim + g.indexHeads);
+        const auto query = frame.floats(queryDim), key = frame.floats(d), value = frame.floats(d), indexed = frame.floats(g.indexDim + g.indexHeads);
         products({{&b.wq, input, query.data()}, {&b.wk, input, key.data()}, {&b.wv, input, value.data()},
                   {&b.indexKey, x, indexed.data()}, {&b.indexHeadWeights, x, indexed.data() + g.indexDim}});   // the indexer reads the unquantised input
-        for (auto* v : {&query, &key, &value, &indexed})
-            for (auto& e : *v) e = roundBf16(e);
-        std::vector<float> attended(queryDim);
+        for (const auto v : {query, key, value, indexed})
+            for (auto& e : v) e = roundBf16(e);
+        const auto attended = frame.floats(queryDim);
         sparseAttend(b, x, query.data(), key.data(), value.data(), indexed.data(), attended.data());
         linear(b.wo, attended.data(), out);
     }
@@ -1878,21 +1918,24 @@ namespace {
         }
         const std::size_t d = g.headDim, queryDim = g.queryHeads * d, indexedDim = g.indexDim + g.indexHeads;
         // q, k and v share one quantisation of the input.
-        std::vector<float> xq(x, x + count * g.dim);
+        scratch::Arena::Frame frame(temporaries);
+        const auto            xq = frame.floats(count * g.dim);
+        std::copy_n(x, count * g.dim, xq.begin());
         const float*       input = x;
         if (quantize && b.wq.scaled) {
             for (std::size_t t = 0; t < count; ++t) kernels::fakeQuantFp8(xq.data() + t * g.dim, g.dim, 32);
             input = xq.data();
         }
-        std::vector<float> query(count * queryDim), key(count * d), value(count * d), indexed(count * indexedDim), indexKeyOut(count * g.indexDim), headOut(count * g.indexHeads);
+        const auto query = frame.floats(count * queryDim), key = frame.floats(count * d), value = frame.floats(count * d), indexed = frame.floats(count * indexedDim);
+        const auto indexKeyOut = frame.floats(count * g.indexDim), headOut = frame.floats(count * g.indexHeads);
         productsChunk(count, {{&b.wq, input, query.data()}, {&b.wk, input, key.data()}, {&b.wv, input, value.data()}, {&b.indexKey, x, indexKeyOut.data()}, {&b.indexHeadWeights, x, headOut.data()}});
         for (std::size_t t = 0; t < count; ++t) {
             std::copy_n(indexKeyOut.data() + t * g.indexDim, g.indexDim, indexed.data() + t * indexedDim);
             std::copy_n(headOut.data() + t * g.indexHeads, g.indexHeads, indexed.data() + t * indexedDim + g.indexDim);
         }
-        for (auto* v : {&query, &key, &value, &indexed})
-            for (auto& e : *v) e = roundBf16(e);
-        std::vector<float> attended(count * queryDim);
+        for (const auto v : {query, key, value, indexed})
+            for (auto& e : v) e = roundBf16(e);
+        const auto attended = frame.floats(count * queryDim);
         for (std::size_t t = 0; t < count; ++t)
             sparseAttend(b, x + t * g.dim, query.data() + t * queryDim, key.data() + t * d, value.data() + t * d, indexed.data() + t * indexedDim, attended.data() + t * queryDim);
         linearChunk(b.wo, count, attended.data(), out);
@@ -1901,7 +1944,8 @@ namespace {
     /// The router and the latent projection of one token: the experts it uses (best first), their weights, and the FP8 latent
     /// they read.
     void NemoChonk::route(Block& b, const float* in, std::vector<std::uint32_t>& order, std::vector<float>& weight, std::vector<float>& latent) {
-        std::vector<float> routerLogits(g.experts);
+        scratch::Arena::Frame frame(temporaries);
+        const auto            routerLogits = frame.floats(g.experts);
         latent.resize(g.latent);
         products({{&b.gate, in, routerLogits.data()}, {&b.down, in, latent.data()}});   // router logits stay FP32
         for (auto& e : latent) e = roundBf16(e);
@@ -1966,7 +2010,8 @@ namespace {
 
     void NemoChonk::collectCached(const std::vector<std::uint32_t>& cached, std::vector<float>& outputs) {
         if (cached.empty()) return;
-        std::vector<float> fromDevice(cached.size() * g.latent);
+        scratch::Arena::Frame frame(temporaries);
+        const auto            fromDevice = frame.floats(cached.size() * g.latent);
         {
             const auto wait = probe.wait(timeline::Queue::deviceExperts, fromDevice.size() * sizeof(float), timeline::Domain::vram, timeline::Domain::ram);
             device->collectExperts(fromDevice.data());
@@ -2016,7 +2061,8 @@ namespace {
 
     /// The weighted sum of the experts' outputs, the norm and the projection back to the model width.
     void NemoChonk::mixExperts(Block& b, const std::vector<std::uint32_t>& order, const std::vector<float>& weight, const std::vector<float>& outputs, float* out) {
-        std::vector<float> mixed(g.latent);
+        scratch::Arena::Frame frame(temporaries);
+        const auto            mixed = frame.floats(g.latent);
         if (!b.drafter) {
             for (std::size_t k = 0; k < g.expertsPerToken; ++k) ++usage[static_cast<std::size_t>(b.moeIndex)][order[k]];
             if (recorder) recorder->use(static_cast<std::size_t>(b.moeIndex), order);
@@ -2027,7 +2073,7 @@ namespace {
             counters.expertBytes += g.expertsPerToken * (g.expertHidden * g.latent + g.expertHidden * g.latent / 16);
         }
 
-        std::vector<float> normedLatent(g.latent);
+        const auto         normedLatent = frame.floats(g.latent);
         kernels::rmsNorm(mixed.data(), b.latentNorm, g.latent, g.normEpsilon, normedLatent.data());
         linear(b.up, normedLatent.data(), out);
     }
@@ -2712,7 +2758,8 @@ namespace {
                 ++done;
                 continue;
             }
-            std::size_t end = std::min<std::size_t>(done + std::max<std::size_t>(promptChunk, 1), n - 1);
+            // A caller may ask more than the settings offer: the temporaries of a chunk grow with it.
+            std::size_t end = std::min<std::size_t>(done + std::clamp<std::size_t>(promptChunk, 1, settings::maxPromptChunk), n - 1);
             if (boundary > done) end = std::min(end, boundary);
             if (end - done == 1) next = forward(prompt[done], false);
             else forwardChunk(std::span<const std::int32_t>(prompt.data() + done, end - done));
@@ -2735,7 +2782,7 @@ namespace {
             vision::Tower tower(config, [this](const std::string& name, const std::vector<std::uint64_t>& shape) {
                 const auto& t = tensor(name);
                 if (t.dtype != model::DType::bf16 || t.shape != shape) throw std::runtime_error("unexpected shape or type for " + name);
-                return reinterpret_cast<const std::uint16_t*>(files[t.shard]->data + t.offset);
+                return reinterpret_cast<const std::uint16_t*>(view(t, 2));
             });
             gallery.emplace(std::move(tower), *tokens->tiling(), static_cast<std::int32_t>(g.vocabulary), device ? vision::acceleratorOf(*device) : vision::Accelerator{});
         }
@@ -2757,7 +2804,7 @@ namespace {
         if (!pictures.empty() && !encodeImages()) {
             resetCounters();
             counters.stopReason = "cancelled";
-            return counters;
+            return withMemory(counters);
         }
         const std::size_t         reused = resume(prompt);
         const std::vector<float>* next   = nullptr;
@@ -2771,7 +2818,7 @@ namespace {
         counters.promptSeconds = util::seconds() - start;
         if (done < prompt.size()) {   // cancelled while the prompt was read
             counters.stopReason = "cancelled";
-            return counters;
+            return withMemory(counters);
         }
 
         std::mt19937_64 random(seedOf(options));
@@ -2827,7 +2874,7 @@ namespace {
         for (const auto& layer : usage)
             for (const auto count : layer) distinct += count > 0 ? 1 : 0;
         counters.distinctExperts = distinct;
-        return counters;
+        return withMemory(counters);
     }
 
 }   // namespace
@@ -2874,6 +2921,12 @@ Json toJson(const Stats& s) {
         .set("draftedTokens", s.draftedTokens)
         .set("acceptedTokens", s.acceptedTokens)
         .set("draftSeconds", s.draftSeconds)
+        .set("scratchPeakBytes", s.scratchPeakBytes)
+        .set("scratchPaddingBytes", s.scratchPaddingBytes)
+        .set("scratchReservedBytes", s.scratchReservedBytes)
+        .set("alignmentCopyBytes", s.alignmentCopyBytes)
+        .set("convertedBytes", s.convertedBytes)
+        .set("conversionSeconds", s.conversionSeconds)
         .set("stopReason", s.stopReason);
 }
 
