@@ -481,7 +481,7 @@ deux autres restent sous 11 %. Au plus 15 lectures anticipées arriveraient trop
 À la seconde passe, `buffered` retombe à 1,2 ms en médiane sur les sujets et le drafter, 20 ms sur les morceaux, et finit en
 8,5 à 9,0 s ; les deux autres voies redonnent leurs chiffres. Les rafales du prompt par morceaux sont plus grandes (en
 moyenne 51 experts par demande qui lit), et `iocp` n'y gagne rien sur le pool : cela ne change pas
-l'[ADR 0054](../adr/0054-garder-les-lectures-directes-sous-windows.md).
+l'[ADR 0063](../adr/0063-garder-les-lectures-directes-sous-windows.md).
 
 **Routes imposées en direct** : la course du drafter rejouée avec `--follow-routes` sur son propre enregistrement donne
 2,4 tokens/s contre 3,5, avec 4 201 lectures contre 4 113 et 29 tokens acceptés contre 36, une seule course chacune : la
