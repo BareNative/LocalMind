@@ -11,7 +11,6 @@ module;
 #include <cstddef>
 #include <cstdint>
 #include <cstdlib>
-#include <filesystem>
 #include <memory>
 #include <stdexcept>
 #include <string>
@@ -165,10 +164,7 @@ private:
 /// False when it fails; pages a process still maps may stay.
 bool dropCached(const std::string& path) {
 #if defined(_WIN32)
-    // The path is UTF-8, which the A functions read so only in a program whose manifest says it.
-    const std::u8string name(path.begin(), path.end());
-    const HANDLE        file = CreateFileW(std::filesystem::path(name).c_str(), GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, nullptr,
-                                           OPEN_EXISTING, FILE_FLAG_NO_BUFFERING, nullptr);
+    const HANDLE file = CreateFileA(path.c_str(), GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, nullptr, OPEN_EXISTING, FILE_FLAG_NO_BUFFERING, nullptr);
     if (file == INVALID_HANDLE_VALUE) return false;
     CloseHandle(file);
     return true;
