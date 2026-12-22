@@ -87,3 +87,4 @@ qui suit les choix existants n'en demande pas.
 | [0066](0066-tenir-le-mac-eveille-tant-que-des-jobs-sont-a-servir.md) | Tenir le Mac éveillé tant que des jobs macOS sont à servir | proposée |
 | [0067](0067-activation-du-processeur-par-table.md) | Lire aussi sur le processeur l'activation dans une table | proposée |
 | [0068](0068-decoder-une-fois-les-lignes-du-tronc.md) | Décoder une fois les lignes du tronc pour plusieurs vecteurs, sans fusion hors d'AVX2 | proposée |
+| [0069](0069-poids-w4a8-non-signes-sur-x86.md) | Donner aux produits W4A8 de x86 des poids non signés | proposée |
