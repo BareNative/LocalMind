@@ -191,7 +191,10 @@ namespace {
         Ring(std::vector<std::string> shardPaths, Done told) : paths(std::move(shardPaths)), done(std::move(told)) {
             try {
                 const IORING_CREATE_FLAGS flags{IORING_CREATE_REQUIRED_FLAGS_NONE, IORING_CREATE_ADVISORY_FLAGS_NONE};
-                if (!calls.present() || FAILED(calls.create(IORING_VERSION_3, flags, entries, 2 * entries, &ring))) throw std::runtime_error("this system gives no I/O ring");
+                // Version 3 where the system has it, else the first one, which already has the reads used here.
+                if (!calls.present() || (FAILED(calls.create(IORING_VERSION_3, flags, entries, 2 * entries, &ring)) &&
+                                         FAILED(calls.create(IORING_VERSION_1, flags, entries, 2 * entries, &ring))))
+                    throw std::runtime_error("this system gives no I/O ring");
                 event = CreateEventW(nullptr, FALSE, FALSE, nullptr);
                 if (event == nullptr || FAILED(calls.follow(ring, event))) throw std::runtime_error("cannot follow the completions of the ring");
                 for (const auto& path : paths) {
