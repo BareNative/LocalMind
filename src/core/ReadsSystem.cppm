@@ -231,18 +231,29 @@ namespace {
         }
 
     private:
-        static constexpr UINT32 entries = 1024;
+        static constexpr UINT32   entries  = 1024;
+        static constexpr unsigned attempts = 100;   // waits of a tick at most: a second or two
 
         /// Puts one read in the submission queue. `mutex` held.
         void queue(std::unique_ptr<Request> operation) {
             Request* asked = operation.get();
             pending.insert(asked);
             operation.release();
-            const HRESULT built = calls.read(ring, IoRingHandleRefFromHandle(files[asked->shard]), IoRingBufferRefFromPointer(asked->destination),
-                                             static_cast<UINT32>(asked->length), asked->offset, reinterpret_cast<UINT_PTR>(asked), IOSQE_FLAGS_NONE);
-            if (FAILED(built)) refused.push_back(asked);
-            else unsubmitted = FAILED(calls.submit(ring, 0, 0, nullptr));   // the thread of the ring asks again
-            if (FAILED(built) || unsubmitted) SetEvent(event);
+            if (broken || FAILED(calls.read(ring, IoRingHandleRefFromHandle(files[asked->shard]), IoRingBufferRefFromPointer(asked->destination),
+                                            static_cast<UINT32>(asked->length), asked->offset, reinterpret_cast<UINT_PTR>(asked), IOSQE_FLAGS_NONE)))
+                refused.push_back(asked);
+            else {
+                unsent.push_back(asked);
+                flush();
+            }
+            if (!refused.empty() || !unsent.empty()) SetEvent(event);   // the thread of the ring ends the one, sends the other
+        }
+
+        /// Hands the queued reads to the system, which takes all of them or none. `mutex` held.
+        void flush() {
+            if (broken || unsent.empty() || FAILED(calls.submit(ring, 0, 0, nullptr))) return;
+            unsent.clear();
+            failures = 0;
         }
 
         void run() {
@@ -252,9 +263,16 @@ namespace {
                 {
                     const std::scoped_lock lock(mutex);
                     if (stopping && pending.empty()) return;
+                    flush();
+                    // A ring that keeps refusing is broken. What it was never given is read the ordinary way, and nothing
+                    // is submitted any more, so that no read of it can start later.
+                    if (!unsent.empty() && ++failures >= attempts) {
+                        broken = true;
+                        refused.insert(refused.end(), unsent.begin(), unsent.end());
+                        unsent.clear();
+                    }
                     failed.swap(refused);
-                    if (unsubmitted) unsubmitted = FAILED(calls.submit(ring, 0, 0, nullptr));
-                    if (unsubmitted) wait = 1;
+                    if (!unsent.empty()) wait = 1;
                 }
                 for (Request* request : failed) end(request, false, 0);
                 IORING_CQE completion{};
@@ -308,8 +326,9 @@ namespace {
         std::mutex               mutex;   // guards the submission queue and what follows
         std::set<Request*>       pending;   // in the ring
         std::deque<std::unique_ptr<Request>> waiting;   // not queued yet
-        std::vector<Request*>    refused;
-        bool                     unsubmitted = false, stopping = false;
+        std::vector<Request*>    refused, unsent;
+        unsigned                 failures = 0;
+        bool                     broken = false, stopping = false;
         std::thread              thread;
     };
 
