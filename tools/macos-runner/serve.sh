@@ -3,18 +3,20 @@
 # launchd starts it every minute (install.sh); it looks once, serves at most one job, and ends.
 # Written for the bash 3.2 of macOS. Needs gh, logged in with admin rights on the repository.
 #
-# The repository is public: no runner stays registered. One is made for one job, under a label nobody can guess, and only
-# for a run whose code comes from a branch of the repository itself, never from a fork.
+# The Mac serves its owner only: the pull requests they opened, whose last push and whose every commit are theirs. Who reviews
+# or merges them does not matter. The repository is public, so no runner stays registered: one is made for one job, under a
+# label nobody can guess, and refuses on arrival any job but the one it was made for.
 set -uo pipefail
 
 repo="${LOCALMIND_RUNNER_REPO:?the repository, owner/name}"
+owner="${LOCALMIND_RUNNER_OWNER:?the GitHub login of the owner of this Mac}"
 delay="${LOCALMIND_RUNNER_DELAY:-180}"          # seconds a job may wait for a hosted runner
 job_name="macos-clang"
 variable="LOCALMIND_MACOS_RUNNER"               # read by runs-on in ci.yml: {"<run id>": "<label>"}
 prefix="localmind-macos-"
 here="$(cd "$(dirname "$0")" && pwd)"
 state="$here/state"                             # the run being served: "<run id> <job id> <runner id>"
-skipped="$here/skipped"                         # runs whose workflow does not read the variable
+skipped="$here/skipped"                         # runs that are not the owner's, or whose workflow does not read the variable
 api="repos/$repo/actions"
 mkdir -p "$here"
 
@@ -28,7 +30,7 @@ log() { echo "$(date '+%Y-%m-%d %H:%M:%S') $*"; }
 # The macOS job of the latest attempt of a run: "<id> <status> <conclusion> <label> <runner> <age in seconds>", "-" for what is empty.
 macos_job() {
     gh api "$api/runs/$1/jobs?filter=latest&per_page=100" --jq ".jobs[] | select(.name == \"$job_name\")
-        | [.id, .status, .conclusion // \"-\", .labels[0] // \"-\", (if (.runner_name // \"\") == \"\" then \"-\" else \"taken\" end),
+        | [.id, .status, .conclusion // \"-\", ([.labels[] | select(startswith(\"$prefix\"))] + .labels)[0] // \"-\", (if (.runner_name // \"\") == \"\" then \"-\" else \"taken\" end),
            (now - (.created_at | fromdate) | floor)] | map(tostring) | join(\" \")"
 }
 others_running() {
@@ -112,8 +114,22 @@ reads_variable() {   # reads_variable <pull request or -> <commit>
     grep -q "$variable" <<<"$(gh api "repos/$repo/contents/.github/workflows/ci.yml?ref=$ref" -H "Accept: application/vnd.github.raw" 2>/dev/null)"
 }
 
+# Whether all the code a run builds is the owner's or already in develop. The run of a pull request builds the merge of its
+# head with its base, which can be another branch of a stack: both are looked at. A merge into develop is no pull request.
+is_owners() {   # is_owners <run> <pull request>
+    local actor commit author base ref
+    [ "$2" != - ] || return 1
+    read -r actor commit <<<"$(gh api "$api/runs/$1" --jq '"\(.actor.login) \(.head_sha)"')"
+    read -r author base <<<"$(gh api "repos/$repo/pulls/$2" --jq '"\(.user.login) \(.base.ref)"')"
+    [ "${actor:-}" = "$owner" ] && [ "${author:-}" = "$owner" ] && [ -n "${commit:-}" ] && [ -n "${base:-}" ] || return 1
+    for ref in "$commit" "$base"; do
+        # At most 250 commits are listed: with more, the count differs and the run is not taken.
+        [ "$(gh api "repos/$repo/compare/develop...$ref" --jq "([.commits[] | select(.author.login == \"$owner\")] | length) == .total_commits")" = true ] || return 1
+    done
+}
+
 serve() {
-    local run="$1" label answer runner id status conclusion now_label taken age i
+    local run="$1" label config runner id status conclusion now_label taken age i
     label="$prefix$(uuidgen | tr '[:upper:]' '[:lower:]')"
     install_runner || return 1
     read -r id status conclusion now_label taken age <<<"$(macos_job "$run")"
@@ -122,19 +138,30 @@ serve() {
     log "run $run: no hosted runner after $age s, taking the job here"
     echo "$run -" >"$state"
     cancel "$run" || { log "run $run: cannot be cancelled"; return 1; }
-    answer="$(gh api -X POST "$api/runners/generate-jitconfig" -f name="$label" -F runner_group_id=1 -f "labels[]=$label" -f work_folder=_work)" || return 1
-    runner="$(jq -r .runner.id <<<"$answer")"
+    read -r runner config <<<"$(gh api -X POST "$api/runners/generate-jitconfig" -f name="$label" -F runner_group_id=1 -f "labels[]=$label" \
+        -f work_folder=_work --jq '"\(.runner.id) \(.encoded_jit_config)"')"
+    [ -n "${config:-}" ] || { log "no runner can be registered"; return 1; }
     echo "$run $runner" >"$state"
 
+    # Runs before the first step of whatever job arrives, with what the runner itself says of it.
+    cat >"$here/accept.sh" <<HOOK
+#!/bin/bash
+[ "\$GITHUB_REPOSITORY" = "$repo" ] && [ "\$GITHUB_RUN_ID" = "$run" ] && [ "\$GITHUB_ACTOR" = "$owner" ] && exit 0
+echo "this runner was made for run $run of $owner"
+exit 1
+HOOK
+    chmod 700 "$here/accept.sh"
+
     # The job sees neither the environment of this script nor the usual home: its caches and settings stay apart. This is no
-    # sandbox: it runs as the user, and is trusted as the branches of the repository are.
+    # sandbox: it runs as the user, and is trusted because its code is theirs.
     mkdir -p "$here/home"
     rm -rf "$here/runner/_work/LocalMind" "$here/runner/_diag"
     set -m   # a process group of its own, so that finish() can stop all of it
     (cd "$here/runner" && exec env -i HOME="$here/home" USER="$USER" LOGNAME="$USER" SHELL=/bin/bash LANG=en_US.UTF-8 TMPDIR="${TMPDIR:-/tmp}" \
         PATH=/opt/homebrew/bin:/opt/homebrew/sbin:/usr/bin:/bin:/usr/sbin:/sbin \
+        ACTIONS_RUNNER_HOOK_JOB_STARTED="$here/accept.sh" \
         HOMEBREW_NO_AUTO_UPDATE=1 HOMEBREW_NO_INSTALL_UPGRADE=1 HOMEBREW_NO_INSTALL_CLEANUP=1 HOMEBREW_NO_ENV_HINTS=1 \
-        /usr/bin/caffeinate -ims ./run.sh --jitconfig "$(jq -r .encoded_jit_config <<<"$answer")") >"$here/runner.log" 2>&1 &
+        /usr/bin/caffeinate -ims ./run.sh --jitconfig "$config") >"$here/runner.log" 2>&1 &
     runner_pid=$!
     set +m
 
@@ -175,15 +202,15 @@ fi
 
 for status in queued in_progress; do
     gh api "$api/workflows/ci.yml/runs?status=$status&per_page=100" --jq ".workflow_runs[]
-        | select(.head_repository.full_name == \"$repo\" and (now - (.run_started_at | fromdate)) >= $delay)
+        | select(.head_repository.full_name == \"$repo\" and .event == \"pull_request\" and .actor.login == \"$owner\" and (now - (.run_started_at | fromdate)) >= $delay)
         | \"\(.run_started_at) \(.id) \(.pull_requests[0].number // \"-\") \(.head_sha)\"" || exit 1
 done | sort | while read -r _ run pull commit; do
     grep -qx "$run" "$skipped" 2>/dev/null && continue
     read -r id status conclusion label taken age <<<"$(macos_job "$run")"
     [ "${status:-}" = queued ] && [ "$taken" = - ] && [ "$age" -ge "$delay" ] || continue
     [ "$(others_running "$run")" = 0 ] || continue   # cancelling would lose what the other systems are doing
-    if reads_variable "$pull" "$commit"; then echo "$run"; break; fi
-    echo "$run" >>"$skipped"
+    if is_owners "$run" "$pull" && reads_variable "$pull" "$commit"; then echo "$run"; break; fi
+    gh api rate_limit >/dev/null 2>&1 && echo "$run" >>"$skipped"   # an answer, not a network that failed
 done >"$here/chosen"
 run="$(head -1 "$here/chosen")"
 [ -n "$run" ] && serve "$run"

@@ -1,5 +1,6 @@
 #!/bin/bash
-# Installs, or removes, the watcher that lends this Mac to the macOS job of the CI (docs/adr/0065).
+# Installs, or removes, the watcher that runs the macOS job of your own pull requests on this Mac when GitHub has no runner for
+# it (docs/adr/0065).
 #   tools/macos-runner/install.sh [owner/name]    default: the repository of this checkout
 #   tools/macos-runner/install.sh --uninstall
 # launchd starts it with the session of the user, then every minute; no process stays between two looks.
@@ -25,6 +26,8 @@ gh="$(command -v gh)" || { echo "gh is needed: brew install gh"; exit 1; }
 repo="${1:-$(cd "$source" && gh repo view --json nameWithOwner --jq .nameWithOwner)}"
 [ "$(gh api "repos/$repo" --jq .permissions.admin)" = true ] || { echo "gh needs admin rights on $repo to register a runner"; exit 1; }
 
+owner="$(gh api user --jq .login)"   # the only one it works for
+
 mkdir -p "$target" "$(dirname "$plist")"
 install -m 755 "$source/serve.sh" "$target/serve.sh"
 cat >"$plist" <<PLIST
@@ -37,6 +40,7 @@ cat >"$plist" <<PLIST
     <key>EnvironmentVariables</key><dict>
         <key>PATH</key><string>$(dirname "$gh"):/usr/bin:/bin:/usr/sbin:/sbin</string>
         <key>LOCALMIND_RUNNER_REPO</key><string>$repo</string>
+        <key>LOCALMIND_RUNNER_OWNER</key><string>$owner</string>
     </dict>
     <key>RunAtLoad</key><true/>
     <key>StartInterval</key><integer>60</integer>
@@ -48,4 +52,4 @@ cat >"$plist" <<PLIST
 PLIST
 plutil -lint -s "$plist"
 launchctl bootstrap "gui/$(id -u)" "$plist"
-echo "installed for $repo; what it does is in $target/serve.log"
+echo "installed for the pull requests of $owner on $repo; what it does is in $target/serve.log"

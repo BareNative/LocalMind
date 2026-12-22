@@ -27,7 +27,11 @@ Un Mac du projet surveille la file et prend le job quand il attend depuis trois 
   plus long des deux.
 - **Un runner par job** : il est enregistré pour un seul job (configuration *just-in-time*), sous une étiquette aléatoire, et
   disparaît ensuite. Entre deux jobs, le dépôt n'a aucun runner à viser.
-- **Jamais un fork** : seules les exécutions dont la branche est dans le dépôt sont prises.
+- **Réservé au propriétaire du Mac** : le script ne prend que les pull requests qu'il a ouvertes, dont le dernier envoi est de
+  lui et dont tous les commits absents de `develop` sont de lui, ceux de la branche visée compris (une pile). Qui les relit ou
+  les fusionne ne compte pas. Ni un fork, ni la branche d'un autre, ni les exécutions de `develop` après une fusion ne sont pris.
+- **Refus à l'arrivée** : un crochet du runner compare l'exécution et son auteur à ceux attendus avant la première étape. Un
+  workflow du dépôt qui lirait l'étiquette dans la variable n'obtient qu'un échec.
 - **Retour aux runners de GitHub** quand le Mac ne peut pas servir le job. Un script interrompu répare au lancement suivant.
 
 ## Alternatives écartées
@@ -40,9 +44,11 @@ Un Mac du projet surveille la file et prend le job quand il attend depuis trois 
 
 ## Conséquences
 
-- Le job s'exécute avec le compte de l'utilisateur du Mac, dans un dossier personnel à part, mais **sans isolation** : quiconque
-  peut pousser une branche sur le dépôt peut y exécuter du code. C'est la confiance déjà accordée à ces personnes, étendue à
-  cette machine.
+- Le job s'exécute avec le compte de l'utilisateur du Mac, dans un dossier personnel à part, mais **sans isolation**. L'auteur
+  d'un commit est celui que son adresse désigne : le contrôle écarte le code d'un tiers, pas une usurpation par quelqu'un qui
+  peut déjà pousser sur le dépôt et dont le propriétaire enverrait ensuite le commit. Le code déjà fusionné dans `develop` est
+  accepté, quel que soit son auteur.
+- Les pull requests des autres contributeurs restent dans la file de GitHub.
 - Il utilise les paquets Homebrew du Mac sans les mettre à jour, et le contrôle de la fenêtre native en ouvre une à l'écran.
 - Un Mac éteint ou en veille ne prend rien : le job reste dans la file de GitHub, comme avant.
 - Une exécution dont le workflow date d'avant cette décision n'est pas prise.
