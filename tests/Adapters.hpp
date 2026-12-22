@@ -9,6 +9,8 @@
 
 #pragma once
 
+#include <cstdio>
+#include <map>
 #include <memory>
 #include <stdexcept>
 #include <string>
@@ -26,13 +28,27 @@ struct Adapter : lm::hw::Gpu {
     }
 };
 
+/// The reason HIP cannot open a card of its runtime (kernels that do not compile, for one); empty when it can. Asked once: opening takes time.
+inline const std::string& refusalOf(int hipIndex) {
+    static std::map<int, std::string> known;
+    const auto [at, first] = known.try_emplace(hipIndex);
+    if (first) try {
+            (void)lm::compute::openHip(hipIndex);
+        }
+        catch (const std::exception& error) {
+            at->second = error.what();
+            std::printf("no HIP scenario on device %d: %s\n", hipIndex, error.what());
+        }
+    return at->second;
+}
+
 inline std::vector<Adapter> adapters() {
     std::vector<Adapter> out;
     for (const auto& gpu : lm::hw::enumerateVulkan()) {
         out.push_back({gpu, lm::compute::Api::vulkan});
         const auto& runtime = lm::hip::runtime();
         const auto* card    = runtime.unavailable.empty() ? lm::hip::at(runtime, gpu.pciAddress) : nullptr;
-        if (card == nullptr || !card->unsupported.empty()) continue;
+        if (card == nullptr || !card->unsupported.empty() || !refusalOf(card->index).empty()) continue;
         out.push_back({gpu, lm::compute::Api::hip});
         out.back().name = card->name + " (HIP " + card->instructionSet + ")";
     }

@@ -20,6 +20,7 @@
 #include <fstream>
 #include <iterator>
 #include <limits>
+#include <map>
 #include <memory>
 #include <random>
 #include <span>
@@ -43,6 +44,7 @@ import lm.tokenizer;
 using namespace webfront::bdd;
 
 #include "Adapters.hpp"
+#include "EngineOnAdapter.hpp"
 
 namespace {
 
@@ -103,15 +105,15 @@ void onEveryAdapter(void (*check)(const lm::model::ModelInfo&, const Adapter&)) 
 /// Every way the engine reads tokens, the recurrent state following on the device as it does on the host.
 void everyReading(const lm::model::ModelInfo& info, const Adapter& gpu) {
     lm::engine::LoadOptions options;
-    const auto              cpu = lm::engine::load(info, options);
+    const auto              cpu = loadAsAsked(info, options);
     options.gpu                 = gpu.vulkanIndex;
     options.deviceApi           = gpu.api;
-    const auto device           = lm::engine::load(info, options);
+    const auto device           = loadAsAsked(info, options);
     expect(device->description()["mixersOnDevice"].asNumber() == 2, "both GDP mixers of the checkpoint run on the adapter");
     expect(device->description()["feedForwardsOnDevice"].asNumber() > 0, "and its feed-forward sublayers");
     expect(device->description()["attentionsOnDevice"].asNumber() > 0, "and its sparse attention layers");
     options.devicePrograms = false;
-    const auto onHost      = lm::engine::load(info, options);
+    const auto onHost      = loadAsAsked(info, options);
     expect(onHost->description()["mixersOnDevice"].asNumber() == 0 && onHost->description()["feedForwardsOnDevice"].asNumber() == 0, "and on the host on request");
 
     // Longer than the piece a program takes, so that a chunk is split.
@@ -147,7 +149,7 @@ void everyReading(const lm::model::ModelInfo& info, const Adapter& gpu) {
     lm::engine::LoadOptions small = options;
     small.devicePrograms          = true;
     small.deviceCachePositions    = 24;
-    const auto overflowing        = lm::engine::load(info, small);
+    const auto overflowing        = loadAsAsked(info, small);
     const double beyond           = difference(reference, feed(*overflowing, ids));
     overflowing->reset();
     const double beyondTogether = difference(reference, overflowing->forwardMany(ids));
@@ -169,7 +171,7 @@ void everyReading(const lm::model::ModelInfo& info, const Adapter& gpu) {
     lm::engine::LoadOptions tight = small;
     tight.deviceCachePositions    = 4096;
     tight.vramBudgetBytes         = static_cast<std::uint64_t>(device->description()["matrixBytes"].asNumber()) + 250000;
-    const auto constrained        = lm::engine::load(info, tight);
+    const auto constrained        = loadAsAsked(info, tight);
     expect(constrained->description()["mixersOnDevice"].asNumber() == 2 && constrained->description()["feedForwardsOnDevice"].asNumber() > 0,
            "a tight budget keeps the mixers and the feed-forwards on the device");
     expect(difference(reference, feed(*constrained, ids)) < 1e-3, "and reads the same");
@@ -185,7 +187,7 @@ void everyReading(const lm::model::ModelInfo& info, const Adapter& gpu) {
     lm::engine::LoadOptions few    = options;
     few.devicePrograms             = true;
     few.vramBudgetBytes            = static_cast<std::uint64_t>(description["vramBytes"].asNumber() - (description["expertSlots"].asNumber() - 5) * expertBytes);
-    const auto         scarce      = lm::engine::load(info, few);
+    const auto         scarce      = loadAsAsked(info, few);
     expect(scarce->description()["wholeTokenOnDevice"].asBool(false) && scarce->description()["expertSlots"].asNumber() < description["expertSlots"].asNumber(), "a cache of a few experts");
     const double missed = difference(reference, feed(*scarce, ids));
     std::printf("GPU token programs with %d expert slots: %.2e, %llu programs for %zu tokens\n", static_cast<int>(scarce->description()["expertSlots"].asNumber()), missed,
@@ -196,7 +198,7 @@ void everyReading(const lm::model::ModelInfo& info, const Adapter& gpu) {
     // The drafter has tokens read together and taken back at every step of a generation.
     options.devicePrograms = true;
     options.drafter        = true;
-    const auto drafting    = lm::engine::load(info, options);
+    const auto drafting    = loadAsAsked(info, options);
     cpu->reset();
     expect(generate(*drafting, "When is the library open?") == generate(*cpu, "When is the library open?"), "with multi-token prediction, the same generation");
 }

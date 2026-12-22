@@ -13,6 +13,7 @@
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
+#include <map>
 #include <memory>
 #include <span>
 #include <stdexcept>
@@ -36,6 +37,7 @@ import lm.util;
 using namespace webfront::bdd;
 
 #include "Adapters.hpp"
+#include "EngineOnAdapter.hpp"
 
 namespace {
 
@@ -62,7 +64,7 @@ std::unique_ptr<lm::engine::Engine> denseEngine(const std::string& checkpoint, c
     expect(info.complete, "the checkpoint is whole");
     lm::engine::LoadOptions options;
     options.trainedQuantization = cacheAsServed;
-    return lm::engine::load(info, options);
+    return loadAsAsked(info, options);
 }
 
 /// The largest difference between two rows of logits.
@@ -167,7 +169,7 @@ const Scenario denseOnDevice{"A dense model split between the device and the CPU
             for (std::size_t i = reference.tokens.size() / 2; i < reference.tokens.size(); ++i) logits.push_back(*engine.forward(reference.tokens[i], true));
             return logits;
         };
-        const auto cpu      = lm::engine::load(info);
+        const auto cpu      = loadAsAsked(info);
         const auto expected = readAll(*cpu);
         const auto text     = greedy(*cpu);
         std::size_t devices = 0;
@@ -176,11 +178,11 @@ const Scenario denseOnDevice{"A dense model split between the device and the CPU
             lm::engine::LoadOptions onGpu;
             onGpu.gpu              = gpu.vulkanIndex;
             onGpu.deviceApi        = gpu.api;
-            const auto all         = lm::engine::load(info, onGpu);
+            const auto all         = loadAsAsked(info, onGpu);
             const auto description = all->description();
             expect(description["layersOnDevice"].asInt() == 3, "every layer is on the device");
             onGpu.vramBudgetBytes = static_cast<std::uint64_t>(description["matrixBytes"].asNumber()) - 1;
-            const auto some       = lm::engine::load(info, onGpu);
+            const auto some       = loadAsAsked(info, onGpu);
             expect(some->description()["layersOnDevice"].asInt() == 2, "one layer stays on the CPU when the budget lacks a byte");
             // The device adds the terms of a product in another order than the CPU: close, not the same bits.
             float largest = 0, worst = 0;
@@ -208,7 +210,7 @@ const Scenario denseRefusals{"The dense engine refuses a model it would compute 
         const auto whole = lm::model::inspectDirectory(std::string(LOCALMIND_TEST_DATA) + "/dense/window/hf");
         const auto refused = [](const lm::model::ModelInfo& info) {
             try {
-                lm::engine::load(info);
+                loadAsAsked(info);
             }
             catch (const std::runtime_error&) {
                 return true;

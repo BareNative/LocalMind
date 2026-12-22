@@ -20,6 +20,7 @@
 #include <fstream>
 #include <iterator>
 #include <limits>
+#include <map>
 #include <memory>
 #include <random>
 #include <set>
@@ -48,6 +49,7 @@ import lm.trace;
 using namespace webfront::bdd;
 
 #include "Adapters.hpp"
+#include "EngineOnAdapter.hpp"
 namespace timeline = lm::timeline;
 
 namespace {
@@ -130,7 +132,7 @@ const Scenario engineSpans{"A traced generation records its segments and waits, 
             for (const std::uint64_t arena : {0ULL, 1ULL}) {
                 lm::engine::LoadOptions options;
                 options.expertArenaBytes = arena;
-                const auto engine        = lm::engine::load(info, options);
+                const auto engine        = loadAsAsked(info, options);
                 for (const std::size_t chunk : {1UZ, 7UZ}) {
                     engine->restartCaches();
                     const auto         plain = generate(*engine, chunk);
@@ -166,7 +168,7 @@ const Scenario denseSpans{"A traced generation of a dense model records its laye
     given("a dense checkpoint of random weights", [] {
         then("its logits are the same and each layer has a span", [] {
             const tiny::DenseCheckpoint checkpoint;
-            const auto                  engine = lm::engine::load(lm::model::inspectDirectory((checkpoint.directory / "bf16").string(), "test/tiny-dense"));
+            const auto                  engine = loadAsAsked(lm::model::inspectDirectory((checkpoint.directory / "bf16").string(), "test/tiny-dense"));
             const auto                  plain  = *engine->forward(3, true);
             engine->reset();
             timeline::Timeline spans;
@@ -198,7 +200,7 @@ const Scenario deviceSpans{"On a device, a traced generation shows what the engi
                         options.gpu           = gpu.vulkanIndex;
                         options.deviceApi     = gpu.api;
                         options.deviceExperts = cached;
-                        const auto engine     = lm::engine::load(info, options);
+                        const auto engine     = loadAsAsked(info, options);
                         engine->restartCaches();
                         const auto         plain = generate(*engine, 7);
                         timeline::Timeline spans;
