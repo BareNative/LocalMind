@@ -67,9 +67,10 @@ std::string misaligned(const Alignment& asked, std::uint64_t used);
 struct LockLimit {
     bool          unlimited = false;
     std::uint64_t bytes     = 0;   // when not unlimited
+    bool          upperBound = false;   // less than `bytes` can be locked, by an amount the system does not state
 };
-/// Nothing where the system states no such limit. On Windows, the minimum working set of the process: VirtualLock takes
-/// a little less than that, and the process may raise it itself.
+/// Nothing where the system states no such limit. On Windows, an upper bound: the minimum working set of the process.
+/// VirtualLock keeps part of it for itself, and the process may raise it.
 std::optional<LockLimit> lockLimit();
 
 /// The least and most memory of the process Windows keeps resident, in bytes. Nothing on the other systems.
@@ -198,6 +199,7 @@ namespace {
         alignas(STORAGE_DEVICE_DESCRIPTOR) unsigned char buffer[1024] = {};
         if (DeviceIoControl(disk, IOCTL_STORAGE_QUERY_PROPERTY, &query, sizeof query, buffer, sizeof buffer, &returned, nullptr) && returned >= sizeof(STORAGE_DEVICE_DESCRIPTOR))
             out.bus = busName(reinterpret_cast<const STORAGE_DEVICE_DESCRIPTOR*>(buffer)->BusType);
+        // Windows states no rotation as such: the seek penalty the driver declares is read as one, as in the system report.
         query.PropertyId = StorageDeviceSeekPenaltyProperty;
         DEVICE_SEEK_PENALTY_DESCRIPTOR seek{};
         if (DeviceIoControl(disk, IOCTL_STORAGE_QUERY_PROPERTY, &query, sizeof query, &seek, sizeof seek, &returned, nullptr) && returned >= sizeof seek)
@@ -246,7 +248,7 @@ std::optional<WorkingSet> workingSet() {
 
 std::optional<LockLimit> lockLimit() {
 #if defined(_WIN32)
-    if (const auto set = workingSet()) return LockLimit{false, set->minimum};
+    if (const auto set = workingSet()) return LockLimit{false, set->minimum, true};
     return std::nullopt;
 #else
     rlimit limit{};
