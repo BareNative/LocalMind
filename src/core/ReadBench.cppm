@@ -3,7 +3,7 @@
 // Created: 2026-12-21
 //
 // LocalMind — core
-// Role: Replays the expert reads of the engine (a few at a time, apart from each other) through each read route, and reports what each route took and whether it brought the bytes of the file.
+// Role: Replays the expert reads of the engine (a few at a time, apart from each other) through each read route, and reports what each route took and whether it brought the bytes of the file; and what an arena left alone under memory pressure costs to use again, pageable or locked.
 // Thread: one call at a time; it starts its own load and reader threads | Alloc: heap
 // LLM: Every route replays the same bursts in the same order on the same extents; figures of routes whose bytes differ from the file must not be compared (ADR 0004)
 
@@ -18,6 +18,7 @@ module;
 #include <fstream>
 #include <memory>
 #include <mutex>
+#include <numeric>
 #include <random>
 #include <span>
 #include <stdexcept>
@@ -93,6 +94,18 @@ struct Options {
 /// Each route plays the workload `passes` times: {"workload": {...}, "routes": [{"route", "passes": [...], "bytesEqual"}]}.
 /// A route that cannot run says why in "unavailable"; when it was named, or no route ran, so does a top-level "error".
 Json run(const Workload& workload, const Options& options, const std::vector<Route>& among = routes());
+
+struct Paging {
+    std::uint64_t arenaBytes    = std::uint64_t{1} << 30;
+    std::uint64_t pressureBytes = std::uint64_t{1} << 30;   // other memory, written and walked while the arena is left alone
+    unsigned      rounds        = 3;
+};
+
+/// Fills an arena with the first experts of the workload's files, then, `rounds` times, walks `pressureBytes` of other
+/// memory and reads every expert of the arena again. Once pageable, once locked:
+/// {"experts", "arenaBytes", "pressureBytes", "readMs": {...}, "arenas": [{"arena", "beforeMs", "afterMs", "unchanged"}]}.
+/// An arena that cannot be locked says why in "unavailable".
+Json arenaPaging(const Workload& workload, const Paging& options);
 
 }   // namespace lm::readbench
 
@@ -324,6 +337,56 @@ namespace {
         out.set("bytesEqual", equal);
     }
 
+    std::uint64_t sumOf(const std::uint8_t* bytes, std::size_t size) {
+        std::uint64_t sum = 0, word = 0;
+        std::size_t   i = 0;
+        for (; i + sizeof word <= size; i += sizeof word) {
+            std::memcpy(&word, bytes + i, sizeof word);
+            sum += word;
+        }
+        for (; i < size; ++i) sum += bytes[i];
+        return sum;
+    }
+
+    /// Other memory in use: random, so that a system that compresses pages gains nothing on it.
+    class Pressure {
+    public:
+        explicit Pressure(std::uint64_t bytes) : words(static_cast<std::size_t>(bytes / sizeof(std::uint64_t))) {
+            std::uint64_t state = 0x9E3779B97F4A7C15ULL;
+            for (auto& w : words) {
+                state ^= state << 13;
+                state ^= state >> 7;
+                state ^= state << 17;
+                w = state;
+            }
+        }
+        void walk() {
+            for (std::size_t i = 0; i < words.size(); i += 512) ++words[i];   // one write a page of 4 KiB
+        }
+
+    private:
+        std::vector<std::uint64_t> words;
+    };
+
+    /// The pages of the experts of a batch, locked until the object goes.
+    class Locked {
+    public:
+        bool add(const std::uint8_t* bytes, std::size_t size) {
+            if (!io::lockMemory(bytes, size)) return false;
+            held.emplace_back(bytes, size);
+            return true;
+        }
+        ~Locked() {
+            for (const auto& [bytes, size] : held) io::unlockMemory(bytes, size);
+        }
+        Locked()                         = default;
+        Locked(const Locked&)            = delete;
+        Locked& operator=(const Locked&) = delete;
+
+    private:
+        std::vector<std::pair<const std::uint8_t*, std::size_t>> held;
+    };
+
     void copyOut(const experts::Extent& at, const io::MappedFile& file, std::vector<std::uint8_t>& into) {
         std::memcpy(into.data(), file.data + at.offset, static_cast<std::size_t>(at.bytes));
     }
@@ -487,6 +550,77 @@ Json run(const Workload& workload, const Options& options, const std::vector<Rou
     if (!broken.empty() && (!options.only.empty() || ran == 0)) out.set("error", broken);
     if (!failed.empty()) out.set("error", failed);
     return out;
+}
+
+Json arenaPaging(const Workload& workload, const Paging& options) {
+    check(workload);
+    const auto largest = std::ranges::max(workload.extents, {}, &experts::Extent::bytes).bytes;
+    const auto count   = static_cast<std::uint32_t>(std::min<std::uint64_t>(std::max<std::uint64_t>(options.arenaBytes / largest, 1), workload.extents.size()));
+    std::vector<std::uint32_t> asked(count);
+    std::iota(asked.begin(), asked.end(), 0U);
+    std::uint64_t useful = 0;
+    for (const auto e : asked) useful += workload.extents[e].bytes;
+
+    Json                arenas = Json::array();
+    std::vector<double> reads;
+    for (const bool locking : {false, true}) {
+        Json           one = Json::object().set("arena", locking ? "locked" : "pageable");
+        experts::Store store(workload.paths, workload.extents, 1, readers, count, {}, false);
+        // One at a time, from the drive: what reading an expert again costs, against which the arena is judged.
+        if (!locking) {
+            dropAll(workload);
+            for (const auto e : asked) {
+                const std::uint32_t lone[1] = {e};
+                const double        since   = util::seconds();
+                if (store.request(lone, {}).wait(0) == nullptr) throw std::runtime_error("an expert could not be read");
+                reads.push_back(util::seconds() - since);
+            }
+        }
+        const auto                       batch = store.request(asked, {});
+        std::vector<const std::uint8_t*> given;
+        std::vector<std::uint64_t>       sums;
+        Locked                           locked;
+        bool                             held = true;
+        for (std::size_t i = 0; i < asked.size(); ++i) {
+            const auto  bytes = batch.wait(i);
+            const auto  size  = static_cast<std::size_t>(workload.extents[asked[i]].bytes);
+            if (bytes == nullptr) throw std::runtime_error("an expert could not be read");
+            given.push_back(bytes);
+            if (locking) held = held && locked.add(bytes, size);
+        }
+        if (!held) {
+            one.set("unavailable", "the system refused to lock the arena (locked memory limit)");
+            arenas.push(std::move(one));
+            continue;
+        }
+        const auto use = [&](std::vector<double>& taken) {
+            bool same = true;
+            for (std::size_t i = 0; i < asked.size(); ++i) {
+                const double since = util::seconds();
+                const auto   sum   = sumOf(given[i], static_cast<std::size_t>(workload.extents[asked[i]].bytes));
+                taken.push_back(util::seconds() - since);
+                if (sums.size() == i) sums.push_back(sum);
+                same = same && sums[i] == sum;
+            }
+            return same;
+        };
+        std::vector<double> first, before, after;
+        use(first);   // the sums the later rounds are held to
+        bool     unchanged = use(before);
+        Pressure pressure(options.pressureBytes);
+        for (unsigned round = 0; round < std::max(1U, options.rounds); ++round) {
+            pressure.walk();
+            unchanged = use(after) && unchanged;
+        }
+        one.set("beforeMs", spread(before)).set("afterMs", spread(after)).set("unchanged", unchanged);
+        arenas.push(std::move(one));
+    }
+    return Json::object()
+        .set("experts", count)
+        .set("arenaBytes", useful)
+        .set("pressureBytes", options.pressureBytes)
+        .set("readMs", spread(reads))
+        .set("arenas", std::move(arenas));
 }
 
 }   // namespace lm::readbench
