@@ -164,6 +164,10 @@ std::string readCapability(const std::string& target);
 /// ({"error": ...} on failure). Needs no model and no start().
 std::string scheduleRoutes(const std::string& file);
 
+/// What each Vulkan adapter does of host memory given to it (VK_EXT_external_memory_host), compared with the staged upload,
+/// as JSON ({"error": ...} without an adapter). Needs no model and no start().
+std::string hostImport(unsigned long long arenaMib = 256);
+
 /// Returns the statistics of the run as JSON ({"error": ...} on failure). `out(text, reasoning)` gets each piece.
 std::string run(const RunOptions& options, const std::function<void(const std::string& text, bool reasoning)>& out,
                 const std::function<void(double fraction, const std::string& stage)>& progress = {});
