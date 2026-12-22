@@ -460,7 +460,7 @@ Json run(const Workload& workload, const Options& options, const std::vector<Rou
         .set("arenaSlots", arenaSlots(workload))
         .set("meanGapMs", 1000 * gaps / static_cast<double>(workload.bursts.size()))
         .set("loadThreads", options.loadThreads)
-        .set("keepAwake", options.keepAwake);
+        .set("keepAwake", options.keepAwake && experts::keepsDriveAwake);
     Json        results = Json::array();
     std::size_t ran     = 0;
     std::string broken, failed;
