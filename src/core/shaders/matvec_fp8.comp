@@ -11,6 +11,7 @@
 // workgroups share the rows and the columns as in matvec_bf16.comp.
 #version 450
 layout(local_size_x = 64) in;
+layout(constant_id = 2) const uint ROWS = 64u;   // of the matrix, that a workgroup computes: at most 64
 layout(constant_id = 0) const uint HALTABLE = 0u;   // of a program that stops at its flag
 layout(std430, set = 0, binding = 0) readonly buffer Weights { uint w[]; };
 layout(std430, set = 0, binding = 1) readonly buffer Input { float x[]; };
@@ -23,7 +24,7 @@ layout(push_constant) uniform Parameters {
     uint outputOffset;   // in floats
 } p;
 
-shared float partial[64 * 64];   // [row][invocation]: 16 KiB, what every Vulkan device provides
+shared float partial[ROWS * 64u];   // [row][invocation]: 16 KiB at most, what every Vulkan device provides
 
 // The value of an E4M3 code in the low byte: below 8 a subnormal, a multiple of 2^-9; above, only the bias moves.
 float value(uint code) {
@@ -35,8 +36,8 @@ float value(uint code) {
 void main() {
     if (HALTABLE != 0u && floatBitsToUint(x[0]) != 0u) return;
     const uint me       = gl_LocalInvocationID.x;
-    const uint firstRow = gl_WorkGroupID.x * 64u;
-    const uint rows     = min(64u, p.rows - firstRow);
+    const uint firstRow = gl_WorkGroupID.x * ROWS;
+    const uint rows     = min(ROWS, p.rows - firstRow);
     const uint pairs    = p.columns / 2u;
     const uint share    = (pairs + 63u) / 64u;
     const uint begin = min(pairs, me * share), end = min(pairs, begin + share);

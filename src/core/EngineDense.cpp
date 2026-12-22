@@ -144,6 +144,7 @@ namespace {
                 .set("backend", !device ? "cpu" : deviceApi == compute::Api::hip ? "hip" : "vulkan")
                 .set("device", device ? device->name() : std::string("CPU"))
                 .set("deviceFallback", deviceFallback)
+                .set("rowsPerGroup", device ? device->rowsPerGroup() : 0)
                 .set("vramBytes", device ? device->allocatedBytes() : 0)
                 .set("layers", static_cast<std::uint64_t>(g.layers))
                 .set("layersOnDevice", static_cast<std::uint64_t>(layersOnDevice))
@@ -330,7 +331,7 @@ namespace {
     }
 
     void Dense::placeOnDevice(const LoadOptions& options, const std::function<void(double, const std::string&)>& progress) {
-        auto opened          = compute::openWith(options.deviceApi, options.gpu, options.flushHostMemory ? compute::HostMemory::flushed : compute::HostMemory::asFound);
+        auto opened          = compute::openWith(options.deviceApi, options.gpu, options.flushHostMemory ? compute::HostMemory::flushed : compute::HostMemory::asFound, options.rowsPerGroup);
         device               = std::move(opened.device);
         deviceApi            = opened.api;
         deviceFallback       = std::move(opened.instead);

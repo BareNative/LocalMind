@@ -194,6 +194,16 @@ void everyReading(const lm::model::ModelInfo& info, const Adapter& gpu) {
     expect(missed < 1e-3, "reads the same");
     expect(scarce->stats().tokenPrograms > ids.size() && scarce->stats().expertMisses > 0 && scarce->stats().expertHits > 0, "stopping where experts are missing");
 
+    // The rows of a workgroup are a choice of speed; HIP has its own.
+    lm::engine::LoadOptions narrow = options;
+    narrow.devicePrograms          = true;
+    narrow.rowsPerGroup            = 4;
+    const auto split               = loadAsAsked(info, narrow);
+    if (gpu.api == lm::compute::Api::vulkan) {
+        expect(split->description()["rowsPerGroup"].asNumber() == 4 && lm::engine::inUse(narrow, *split)["rowsPerGroup"].asNumber() == 4, "the engine says how many rows a workgroup computes");
+        expect(feed(*split, ids) == one, "the logits keep their bits");
+    }
+
     // The drafter has tokens read together and taken back at every step of a generation.
     options.devicePrograms = true;
     options.drafter        = true;

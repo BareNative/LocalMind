@@ -77,7 +77,7 @@ namespace {
     class HipDevice final : public Device, private execution::Driver {
     public:
         explicit HipDevice(std::unique_ptr<hip::Context> opened) : context(std::move(opened)) {
-            rowsPerGroup = context->target().rowsPerGroup;
+            rowsOfGroup = context->target().rowsPerGroup;
             main         = context->openStream();
             mainOver     = context->makeEvent();
             staging      = hostMemory(stagingBytes);
@@ -370,6 +370,7 @@ namespace {
             return out;
         }
         std::uint64_t allocatedBytes() const override { return total; }
+        std::uint32_t rowsPerGroup() const override { return rowsOfGroup; }
         std::string   name() const override { return context->device().name + " (HIP " + context->device().instructionSet + ")"; }
 
     private:
@@ -528,8 +529,8 @@ namespace {
         /// y = W x. `flag`: see hip/common.hip.
         void product(hip::Stream stream, const Matrix& m, const void* flag, const float* x, float* y) {
             switch (m.kind) {
-            case MatrixKind::bf16: launch(stream, "matvecBf16", groups(m.rows, rowsPerGroup), 1, flag, m.at, x, y, m.rows, m.columns); return;
-            case MatrixKind::fp8: launch(stream, "matvecFp8", groups(m.rows, rowsPerGroup), 1, flag, m.at, x, y, m.rows, m.columns); return;
+            case MatrixKind::bf16: launch(stream, "matvecBf16", groups(m.rows, rowsOfGroup), 1, flag, m.at, x, y, m.rows, m.columns); return;
+            case MatrixKind::fp8: launch(stream, "matvecFp8", groups(m.rows, rowsOfGroup), 1, flag, m.at, x, y, m.rows, m.columns); return;
             case MatrixKind::q8: launch(stream, "matvecQ8", groups(m.rows, 64), 1, flag, m.at, x, y, m.rows, m.columns); return;
             case MatrixKind::q6: launch(stream, "matvecQ6", groups(m.rows, 64), 1, flag, m.at, x, y, m.rows, m.columns); return;
             case MatrixKind::q4: launch(stream, "matvecQ4", groups(m.rows, 64), 1, flag, m.at, x, y, m.rows, m.columns); return;
@@ -841,9 +842,9 @@ namespace {
                 const float* const  chosen = in(std::uint64_t{at[0]} + n), *const none = nullptr;
                 float* const        raw    = in(at[2]);
                 const std::uint32_t blocks = n * (hidden / 32);
-                launch(main, "expertProduct", groups(hidden, rowsPerGroup), n, flag, allSlots(), first, chosen, in(at[1]), std::uint32_t{0}, raw, expertTable);
+                launch(main, "expertProduct", groups(hidden, rowsOfGroup), n, flag, allSlots(), first, chosen, in(at[1]), std::uint32_t{0}, raw, expertTable);
                 if (quantize) each("fakeQuantFp8", blocks, raw, raw, blocks, std::uint32_t{32});
-                launch(main, "expertProduct", groups(latent, rowsPerGroup), n, flag, allSlots(), second, chosen, raw, hidden, in(at[3]), none);
+                launch(main, "expertProduct", groups(latent, rowsOfGroup), n, flag, allSlots(), second, chosen, raw, hidden, in(at[3]), none);
                 return;
             }
             case Kind::mixExperts: each("mixExperts", n, in(std::uint64_t{at[0]} + 2 * std::uint64_t{at[3]}), in(at[1]), in(at[2]), n, at[3]); return;
@@ -872,7 +873,7 @@ namespace {
             float* const       raw = scratch.as<float>() + latent + maxBatch, *const rounded = raw + std::size_t{maxBatch} * hidden, *const out = rounded + std::size_t{maxBatch} * hidden;
             const void* const  running = nullptr;   // never stopped
             const float* const none    = nullptr;
-            const auto         across  = [this](std::uint32_t rows) { return groups(rows, rowsPerGroup); };
+            const auto         across  = [this](std::uint32_t rows) { return groups(rows, rowsOfGroup); };
             const std::uint32_t blocks = count * (hidden / 32);
             if (integerExperts) {
                 float* const latentValues = out + std::size_t{maxBatch} * latent, *const latentScales = latentValues + latent / 4;
@@ -932,7 +933,7 @@ namespace {
         hip::Stream                                      main     = nullptr;
         hip::Event                                       mainOver = nullptr;
         bool                                             mainBusy = false, mainOpen = false;   // sent and not seen over; being given work
-        std::uint32_t                                    rowsPerGroup = 64;
+        std::uint32_t                                    rowsOfGroup = 64;
         Memory                                           staging, inputs, results;
         Memory                                           encoder, encoderUpload, encoderDownload;
         std::vector<Arena>                               arenas;
@@ -969,7 +970,7 @@ std::unique_ptr<Device> openHip(int hipIndex) {
     return std::make_unique<HipDevice>(hip::openContext(hipIndex));
 }
 
-Opened openWith(Api wanted, int vulkanIndex, HostMemory hostMemory) {
+Opened openWith(Api wanted, int vulkanIndex, HostMemory hostMemory, std::uint32_t rowsPerGroup) {
     std::string instead;
     if (wanted == Api::hip) {
         try {
@@ -985,7 +986,7 @@ Opened openWith(Api wanted, int vulkanIndex, HostMemory hostMemory) {
             instead = error.what();
         }
     }
-    return {open(vulkanIndex, 0, hostMemory), Api::vulkan, std::move(instead)};
+    return {open(vulkanIndex, 0, hostMemory, rowsPerGroup), Api::vulkan, std::move(instead)};
 }
 
 }   // namespace lm::compute

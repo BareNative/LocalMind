@@ -39,6 +39,9 @@ struct LoadOptions {
     int           gpu = -1;
     /// What drives that adapter. HIP falls back to Vulkan when it cannot; description() then says why ("deviceFallback").
     compute::Api  deviceApi = compute::Api::vulkan;
+    /// Rows of a matrix one workgroup of that adapter computes through Vulkan (compute::open); 0: what LocalMind chooses. What is computed does
+    /// not change.
+    std::uint32_t rowsPerGroup = 0;
     /// Device memory the engine may use; 0: what the adapter reports as free, minus a margin.
     std::uint64_t vramBudgetBytes = 0;
     /// A cap on that budget, 0: none. A unified memory needs it: the heap the adapter reports there is the memory the

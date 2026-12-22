@@ -752,6 +752,86 @@ void splitMatrices(lm::compute::Device& device) {
     }
 }
 
+/// Every product a workgroup computes by rows, on a device opened with `rowsPerGroup`: the values of each, one after the other.
+std::vector<float> productsByRows(int vulkanIndex, std::uint32_t rowsPerGroup) {
+    const auto   device = lm::compute::open(vulkanIndex, 0, lm::compute::HostMemory::asFound, rowsPerGroup);
+    std::mt19937 random(67);
+    expect(rowsPerGroup == 0 ? device->rowsPerGroup() > 0 : device->rowsPerGroup() == rowsPerGroup, "the device says how many rows");
+    std::vector<float> all;
+    const auto         keep = [&](const std::vector<float>& values) { all.insert(all.end(), values.begin(), values.end()); };
+
+    constexpr std::size_t rows = 301, columns = 1024;   // the last workgroup is partial for every count but 1 and 7
+    const auto            x       = drawn(random, columns, 1.0F);
+    const auto            weights = halves(random, rows * columns, 0.5F);
+    std::vector<std::uint8_t> codes(rows * columns), exponents(rows * columns / 32);
+    for (auto& c : codes) c = static_cast<std::uint8_t>(random() % 0x78);
+    for (auto& e : exponents) e = static_cast<std::uint8_t>(120 + random() % 8);
+    const lm::compute::MatrixId ids[2] = {device->addMatrix(weights.data(), rows, columns), device->addMatrixFp8(codes.data(), exponents.data(), rows, columns)};
+    std::vector<float>          first(rows), second(rows), inProgram(rows + 32);
+    const lm::compute::Operation operations[2] = {{ids[0], x.data(), first.data()}, {ids[1], x.data(), second.data()}};
+    device->run(operations);
+    keep(first), keep(second);
+
+    // What follows the output is not written: a workgroup too many would.
+    device->reserveWorkingMemory(columns + rows + 32);
+    const std::vector<float> guard(32, 3.0F);
+    for (const auto id : ids) {
+        lm::compute::Program program;
+        program.upload(x.data(), 0, columns);
+        program.upload(guard.data(), columns + rows, 32);
+        program.matvec(id, 0, columns);
+        program.download(columns, inProgram.data(), rows + 32);
+        device->run(program);
+        expect(std::equal(guard.begin(), guard.end(), inProgram.begin() + rows), "nothing is written after the output");
+        keep(inProgram);
+    }
+
+    // More rows than some adapters dispatch at once when a workgroup takes one: 65535 is what Vulkan guarantees.
+    constexpr std::size_t many = 70000;
+    const auto            tall = halves(random, many * 8, 0.5F);
+    std::vector<float>    long_(many);
+    const lm::compute::Operation one{device->addMatrix(tall.data(), many, 8), x.data(), long_.data()};
+    device->run(std::span(&one, 1));
+    keep(long_);
+
+    constexpr std::size_t latent = 64, hidden = 224;
+    for (const bool integer : {false, true}) {
+        if (integer && !device->integerDotProduct()) continue;
+        const auto cache = lm::compute::open(vulkanIndex, 0, lm::compute::HostMemory::asFound, rowsPerGroup);
+        cache->configureExperts(latent, hidden, 4.0F, true, 2, integer);
+        std::vector<std::uint8_t> w(hidden * latent / 2), scales(hidden * latent / 32);
+        for (auto& c : w) c = static_cast<std::uint8_t>(random());
+        for (auto& e : scales) e = static_cast<std::uint8_t>(120 + random() % 5);
+        const lm::compute::Device::ExpertUpload uploads[] = {{0, w.data(), scales.data(), w.data(), scales.data()}, {1, w.data(), scales.data(), w.data(), scales.data()}};
+        cache->storeExperts(uploads);
+        const std::uint32_t slots[] = {1, 0};
+        std::vector<float>  outputs(2 * latent);
+        cache->submitExperts(slots, x.data());
+        cache->collectExperts(outputs.data());
+        keep(outputs);
+    }
+    routedSublayer(*lm::compute::open(vulkanIndex, 0, lm::compute::HostMemory::asFound, rowsPerGroup));   // whose dispatches are written by the device
+    return all;
+}
+
+/// Any count of rows gives the bits of 64, the one the products had before there was a choice.
+void rowsOfWorkgroups(int vulkanIndex) {
+    const auto reference = productsByRows(vulkanIndex, lm::compute::maxRowsPerGroup);
+    for (const std::uint32_t rows : {0U, 1U, 4U, 7U, 32U}) {
+        const auto context = info(std::to_string(rows).c_str());
+        const auto given   = productsByRows(vulkanIndex, rows);
+        expect(given.size() == reference.size() && std::memcmp(given.data(), reference.data(), given.size() * sizeof(float)) == 0, "the same bits");
+    }
+    bool refused = false;
+    try {
+        lm::compute::open(vulkanIndex, 0, lm::compute::HostMemory::asFound, lm::compute::maxRowsPerGroup + 1);
+    }
+    catch (const std::runtime_error&) {
+        refused = true;
+    }
+    expect(refused, "more rows than the shared memory holds are refused");
+}
+
 /// What an adapter that binds one mebibyte must refuse, and what it must still compute.
 void littleBinding(lm::compute::Device& device) {
     using namespace lm::kernels;
@@ -811,6 +891,23 @@ const Scenario bindingLimits{"A GPU device refuses what a binding or a 32-bit ad
 const Scenario splitBindings{"A matrix larger than a binding gives the products of the CPU in runs of rows", [] {
     given("adapters limited to bindings of one mebibyte and matrices of up to five, in BF16, FP8 and Q8_0", [] {
         then("products in one submission and in a program are those of the CPU", [] { onEveryAdapter(splitMatrices, std::uint64_t{1} << 20); });
+    });
+}};
+
+const Scenario rowsPerGroup{"The rows a workgroup computes do not change the bits of a product", [] {
+    given("every Vulkan adapter, opened with workgroups of 1 to 64 rows", [] {
+        then("matrices of the trunk and experts give the same bits, and nothing is written beside them", [] {
+            if (!lm::compute::available()) return skip("built without the GPU engine");
+            const bool softwareGpu = std::getenv("LOCALMIND_TEST_SOFTWARE_GPU") != nullptr;
+            int        tested      = 0;
+            for (const auto& gpu : lm::hw::enumerateVulkan()) {
+                if (gpu.kind == lm::hw::GpuKind::software && !softwareGpu) continue;
+                std::printf("GPU steps on %s\n", gpu.name.c_str());
+                rowsOfWorkgroups(gpu.vulkanIndex);
+                ++tested;
+            }
+            if (tested == 0) skip("no Vulkan adapter other than a software rasteriser");
+        });
     });
 }};
 
