@@ -282,6 +282,45 @@ demande », comme sous Linux et macOS.
 maximum ; le minimum est aussi le plafond annoncé de ce que `VirtualLock` accepte (`lockedMemoryLimit`), loin d'une arène de
 1 Gio : la verrouiller demande de le relever.
 
+### Génération et sonde
+
+Mistral 5 Nano, `--run`, `--effort low`, température 0, 200 tokens, prompt de 36 tokens, trois courses successives, taille
+de l'arène laissée au placement : elle suit la mémoire libre au chargement. La sonde est `--bench`, trois fois.
+
+| | Sonde, séquentiel | Sonde, 8 lectures de la taille d'un expert | SSD pendant la génération |
+|---|---:|---:|---:|
+| Go/s | 1,76 | 1,59 | 1,25 à 1,33 |
+
+Le débit en génération (octets lus sur le temps avec au moins une lecture en vol) atteint **79 à 84 % de la sonde en
+parallèle**.
+
+| Par course | 1 | 2 | 3 |
+|---|---:|---:|---:|
+| Tokens/s | 3,12 | 3,19 | 3,48 |
+| Premier token, s | 9,9 | 9,4 | 8,8 |
+| Entre deux tokens, p50 / p99, s | 0,32 / 0,44 | 0,32 / 0,49 | 0,29 / 0,46 |
+| Arène, experts | 1 904 | 2 161 | 2 896 |
+| Lectures du SSD | 10 727 | 9 613 | 7 244 |
+| Octets lus sur le SSD, Go (sur 220 d'experts) | 35,9 | 32,2 | 24,2 |
+| Temps avec au moins une lecture en vol, s | 27,1 | 25,1 | 19,4 |
+| Processeur, s | 5,9 | 5,6 | 5,9 |
+| Mémoire résidente de pointe, Gio | 10,0 | 11,7 | 11,3 |
+| Chargement (`loadSeconds`), s | 59 | 59 | 67 |
+
+La carte porte 429 matrices, des tokens entiers et un cache de 2 165 experts.
+
+**Vérification du rapport.** Une quatrième course a été observée de l'extérieur, le processus relevé toutes les 100 ms :
+
+| Sur la génération (65 s) | Rapport de la course | Relevé extérieur |
+|---|---:|---:|
+| Processeur, s | 6,0 | 6,8 |
+| Mémoire résidente de pointe, Go | 13,22 | 13,21 |
+| Mémoire privée de pointe, Go | non rapportée | 26,9 |
+
+`loadSeconds` valait 76 s pour 78 s entre le lancement et le début de la génération, et `firstTokenSeconds` suit
+`promptSeconds`. Le relevé extérieur du processeur inclut la fin du processus. `peakRamBytes` est l'ensemble de travail : la
+mémoire privée engagée, qui en atteint ici le double, n'y est pas.
+
 ### Pauses
 
 Voie `direct`, motif synthétique (256 demandes de deux ou trois experts), sur les fichiers du modèle, médiane de trois

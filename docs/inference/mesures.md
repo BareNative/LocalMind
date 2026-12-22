@@ -26,7 +26,8 @@ protocole ci-dessous.
 
 Une figure que la course ne permet pas d'avoir (aucun jeton, un seul) est `null`. Avec le drafter, les jetons arrivent par
 rafales : les écarts à l'intérieur d'une rafale sont presque nuls. Sur une mémoire unifiée, l'ensemble résident ne compte
-pas forcément les allocations du pilote de la carte.
+pas forcément les allocations du pilote de la carte. Sous Windows, c'est l'ensemble de travail : la mémoire privée engagée,
+plus grande, n'y est pas.
 
 ## Déroulement
 
