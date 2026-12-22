@@ -36,6 +36,8 @@ plus rien. C'est arrivé à la #238 et à d'autres pull requests le même jour.
 
 - Un Mac déjà endormi quand le job arrive ne le voit qu'à son réveil, y compris un réveil de maintenance ; le job est alors
   repris même si GitHub y a renoncé.
+- Un Mac qui sert aussi un autre dépôt (WebFront) n'exécute qu'un job à la fois : chaque veilleur tient
+  `~/.macos-runner.lock` pendant que son job tourne, et seulement alors. Un veilleur qui attend ne bloque pas l'autre.
 - L'écran s'allume pendant un job, même la nuit. Une longue file de jobs vide la batterie d'autant.
 - Si de nouveaux jobs arrivent sans cesse, un ancien peut attendre plus d'un jour ; il faut alors le relancer à la main.
 - L'annotation est un texte de GitHub, pas un état de l'API : s'il change, les jobs abandonnés ne sont plus repris, sans autre
