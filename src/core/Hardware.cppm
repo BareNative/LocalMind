@@ -308,6 +308,22 @@ bool vulkanMemoryBudget(int vulkanIndex, std::uint64_t& deviceUsed, std::uint64_
 void* vulkanInstance();
 void* vulkanPhysicalDevice(int vulkanIndex);
 
+// --- Upload routes (measured, implemented in UploadRoutes.cpp) ----------------------------------------------------
+
+/// How bytes of an arena of the host reach the memory of the device: copied into a staging buffer from pageable pages (the
+/// path of the engine), the same from locked pages, or copied by the device from the pages imported as a buffer.
+enum class UploadRoute { staged, stagedLocked, imported };
+struct UploadTiming {
+    UploadRoute route = UploadRoute::staged;
+    bool        available = false;
+    std::string reason;   // why it is not
+    double      setupSeconds = 0;   // to lock or to import the arena, once
+    double      p50Seconds = 0, p95Seconds = 0;   // of one transfer, the copy into the staging buffer included
+    bool        exact = false;   // the device received the bytes of the arena
+};
+/// The three routes for transfers of `bytes`; empty when built without Vulkan.
+std::vector<UploadTiming> measureUploadRoutes(int vulkanIndex, std::uint64_t bytes, unsigned repeats = 32);
+
 // --- Device memory: what may be taken now -------------------------------------------------------------------------
 
 /// What is taken of a device whose driver gives no budget: never more than this, and only what an allocation confirms.
