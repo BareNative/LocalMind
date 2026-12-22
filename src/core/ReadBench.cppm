@@ -35,6 +35,7 @@ import lm.json;
 import lm.kernels;
 import lm.readcaps;
 import lm.reads;
+import lm.reads.uring;
 import lm.routes;
 import lm.util;
 
@@ -133,6 +134,7 @@ namespace {
     class Timed final : public reads::Backend {
     public:
         Timed(Log& into, std::unique_ptr<reads::Backend> route) : log(into), inner(std::move(route)) {}
+        void reserve(std::span<std::uint8_t* const> destinations, std::size_t bytes) override { inner->reserve(destinations, bytes); }
         void submit(const reads::Request& request) override {
             {
                 const std::scoped_lock lock(log.mutex);
@@ -417,7 +419,13 @@ Workload recorded(std::string_view recording, const std::vector<std::string>& sh
 }
 
 std::vector<Route> routes() {
-    return {{"direct", reads::pool(readers), false}, {"buffered", reads::pool(readers, false), false}, {"mapped", {}, true}};
+    std::vector<Route> out{{"direct", reads::pool(readers), false}, {"buffered", reads::pool(readers, false), false}, {"mapped", {}, true}};
+#if defined(__linux__)
+    out.push_back({"uring", reads::uring(), false});
+    out.push_back({"uring-fixed", reads::uring({.fixedBuffers = true}), false});
+    out.push_back({"uring-sqpoll", reads::uring({.sqPoll = true}), false});
+#endif
+    return out;
 }
 
 Json run(const Workload& workload, const Options& options, const std::vector<Route>& among) {

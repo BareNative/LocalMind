@@ -110,6 +110,9 @@ public:
         const auto told = [this](const reads::Completion& completion) { complete(completion); };
         route           = open ? open(paths, told) : reads::pool(readers)(paths, told);
         if (!route) throw std::runtime_error("no route to read the experts");
+        std::vector<std::uint8_t*> buffers;
+        for (const auto& slot : slots) buffers.push_back(slot.memory.get());
+        route->reserve(buffers, slotBytes);
 #if defined(__linux__)
         // Only where it was measured; a read through the page cache would not reach the drive.
         if (keepDriveAwake && !extents.empty() && io::DirectFile(paths[extents[0].shard]).direct) waking = std::thread([this] { keepAwake(); });
