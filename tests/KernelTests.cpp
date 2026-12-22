@@ -20,6 +20,7 @@
 #include <stdexcept>
 #include <random>
 #include <string>
+#include <string_view>
 #include <utility>
 #include <vector>
 
@@ -94,6 +95,60 @@ const Scenario numberFormats{"Number formats and products", [] {
             double expected = 0;
             for (std::size_t c = 0; c < 40; ++c) expected += static_cast<double>(bf16ToFloat(w[40 + c])) * in[c];
             expect(std::fabs(expected - out[1]) < 1e-4, "BF16 product");
+        });
+    });
+}};
+
+// The float MXFP4 product against the order of additions its vector paths share, written out in plain C++.
+const Scenario floatProducts{"The vector paths of the MXFP4 product add in one order", [] {
+    given("an MXFP4 matrix and activations at addresses no vector register is aligned on", [&] {
+        then("the product is that of the eight fused lanes, bit for bit, alone or with others", [&] {
+            using namespace lm::kernels;
+            std::printf("MXFP4 float kernel checked: %s\n", mxfp4KernelName());
+            if (std::string_view(mxfp4KernelName()) == "plain") skip("this build has no vector path for the MXFP4 product");
+            std::mt19937                    random(19);
+            std::normal_distribution<float> normal(0.0F, 1.0F);
+            const std::size_t               rows = 7, columns = 160, count = 11, groups = columns / 32;
+            // One element past the start of each buffer: codes and scales on odd addresses, activations 4 bytes off 16.
+            std::vector<std::uint8_t> codes(rows * columns / 2 + 1), scales(rows * groups + 1);
+            std::vector<float>        x(count * columns + 1);
+            for (auto& c : codes) c = static_cast<std::uint8_t>(random());
+            for (auto& s : scales) s = static_cast<std::uint8_t>(100 + random() % 56);
+            scales[3] = 0;   // the exponent of a group of zeros
+            for (std::size_t i = 0; i < x.size(); ++i) x[i] = normal(random) * ((i / 32) % 3 == 0 ? 100.0F : (i / 32) % 3 == 1 ? 1.0F : 0.001F);
+            const std::uint8_t* matrix    = codes.data() + 1;
+            const std::uint8_t* exponents = scales.data() + 1;
+            const float*        inputs    = x.data() + 1;
+
+            static constexpr float doubled[8] = {0, 1, 2, 3, 4, 6, 8, 12};
+            std::vector<float>     together(count * rows), alone(rows);
+            matmulMxfp4(matrix, exponents, rows, columns, inputs, count, together.data());
+            bool defined = true, same = true;
+            for (std::size_t t = 0; t < count; ++t) {
+                matvecMxfp4(matrix, exponents, rows, columns, inputs + t * columns, alone.data());
+                for (std::size_t r = 0; r < rows; ++r) {
+                    float lane[8] = {};
+                    for (std::size_t g = 0; g < groups; ++g) {
+                        const std::uint8_t exponent = exponents[r * groups + g];
+                        const float        scale    = exponent == 0 ? 0.0F : std::ldexp(1.0F, static_cast<int>(exponent) - 128);
+                        for (std::size_t j = 0; j < 8; ++j) {
+                            float sum = 0;
+                            for (std::size_t c = g * 32 + j; c < g * 32 + 32; c += 8) {
+                                const std::uint8_t byte   = matrix[r * columns / 2 + c / 2];
+                                const unsigned     code   = c % 2 == 0 ? byte & 0x0FU : byte >> 4;
+                                const float        weight = (code & 8U ? -1.0F : 1.0F) * doubled[code & 7U];
+                                sum                       = c < g * 32 + 8 ? weight * inputs[t * columns + c] : std::fma(weight, inputs[t * columns + c], sum);
+                            }
+                            lane[j] = std::fma(sum, scale, lane[j]);
+                        }
+                    }
+                    const float expected = ((lane[0] + lane[4]) + (lane[2] + lane[6])) + ((lane[1] + lane[5]) + (lane[3] + lane[7]));
+                    defined              = defined && std::bit_cast<std::uint32_t>(alone[r]) == std::bit_cast<std::uint32_t>(expected);
+                    same                 = same && std::bit_cast<std::uint32_t>(together[t * rows + r]) == std::bit_cast<std::uint32_t>(alone[r]);
+                }
+            }
+            expect(defined, "matvecMxfp4 is the product of its definition, bit for bit");
+            expect(same, "matmulMxfp4 gives every vector the result of matvecMxfp4, bit for bit");
         });
     });
 }};
@@ -231,7 +286,7 @@ const Scenario integerSpeed{"Speed of the expert products", [] {
                 quantizeInt8(mid.data(), hidden, mid8.data(), scalesMid.data());
                 matvecW4A8(w2.data(), s2.data(), latent, hidden, mid8.data(), scalesMid.data(), out.data());
             };
-            std::printf("expert on one thread: float %.0f us\n", inFloats);
+            std::printf("expert on one thread: float %s %.0f us\n", mxfp4KernelName(), inFloats);
             for (const auto path : integerPaths()) {
                 setIntegerPath(path);
                 const double took = best(integers);
