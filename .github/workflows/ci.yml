@@ -377,3 +377,46 @@ jobs:
         if: always()
         shell: bash
         run: cppmcache -s
+
+  # The HIP backend, with the headers of the distribution. The runner has no AMD card: what is checked is that LocalMind builds with
+  # HIP, starts, and says why there is no device. The other jobs build without the headers.
+  hip:
+    name: linux-hip
+    runs-on: ubuntu-26.04
+    timeout-minutes: 60
+    env:
+      CC: gcc-16
+      CXX: g++-16
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install the toolchain
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends -o Acquire::Retries=3 \
+            gcc-16 g++-16 cmake ninja-build pkg-config curl libwebkitgtk-6.0-dev libvulkan-dev glslc libamdhip64-dev
+
+      - name: Set up cppmcache
+        id: cppmcache
+        uses: ambroise-leclerc/cppmcache@v0.7.0
+        with:
+          compiler: g++-16
+          save: develop
+
+      - name: Configure
+        run: |
+          cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release -DLOCALMIND_NATIVE=OFF -DLOCALMIND_HIP=ON \
+            -DLOCALMIND_CPPMCACHE="${{ steps.cppmcache.outputs.path }}" | tee configure.log
+          grep -q "HIP backend with the headers" configure.log
+
+      - name: Build
+        run: cmake --build build
+
+      - name: Test
+        run: ctest --test-dir build --output-on-failure -j 4
+
+      - name: Start without a device
+        run: |
+          build/localmind --hip | tee hip.json
+          python3 -c "import json; r = json.load(open('hip.json')); assert r['built'] and r['unavailable'] and not r['devices']"
+          if ldd build/localmind | grep -E "amdhip|hiprtc"; then echo "the executable is linked to ROCm"; exit 1; fi

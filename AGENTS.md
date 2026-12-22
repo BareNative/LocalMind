@@ -14,6 +14,8 @@ ctest --test-dir build --output-on-failure
 
 - Il faut CMake ≥ 3.31, Ninja et un compilateur qui analyse les modules C++23 : GCC 16, Clang 20+ (celui de Homebrew sous
   macOS) ou MSVC 19.40+. Le SDK Vulkan est facultatif (`-DLOCALMIND_VULKAN=OFF` pour s'en passer).
+- `-DLOCALMIND_HIP=ON` (Linux) ajoute le backend HIP des cartes AMD : il demande les en-têtes de HIP 7 (`libamdhip64-dev`), pas le runtime, qui est
+  ouvert à l'exécution s'il est là (ADR 0060). `localmind --hip` dit ce qu'il montre.
 - `-DLOCALMIND_NATIVE=OFF` retire `-march=native` : c'est ce que fait la CI, pour que les binaires ne dépendent pas du processeur du poste qui les a construits.
 - WebFront est pris dans `../WebFront` s'il existe, sinon téléchargé. cppmcache sert de cache de compilation s'il est trouvé.
 - Des contrôles s'ajoutent quand leur variable d'environnement est donnée : `LOCALMIND_TEST_TEKKEN=<tekken.json>` (le tokenizer

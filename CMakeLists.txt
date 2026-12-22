@@ -14,9 +14,11 @@ list(APPEND CMAKE_MODULE_PATH "${CMAKE_CURRENT_SOURCE_DIR}/cmake")
 include(Cppmcache)
 include(Dependencies)
 include(Shaders)
+include(Hip)
 
 option(LOCALMIND_NATIVE "Tune the CPU kernels for the build machine (-march=native, /arch:AVX2 with MSVC)" ON)
 option(LOCALMIND_VULKAN "Build the Vulkan compute backend and the GPU probes" ON)
+option(LOCALMIND_HIP "Build the HIP compute backend for AMD GPUs (Linux; needs the HIP headers, not the runtime)" OFF)
 option(LOCALMIND_BUILD_TESTS "Build the unit tests" ON)
 
 find_package(Threads REQUIRED)
@@ -27,6 +29,12 @@ if(LOCALMIND_VULKAN)
         set(LOCALMIND_VULKAN OFF)
     endif()
 endif()
+if(LOCALMIND_HIP)
+    localmind_find_hip(hip_include)
+    if(NOT hip_include)
+        set(LOCALMIND_HIP OFF)
+    endif()
+endif()
 
 # ---------------------------------------------------------------------------------------------------------------------
 # Core: every subsystem is a named module. Third-party and standard headers only appear in global module fragments.
@@ -34,7 +42,7 @@ endif()
 add_library(localmind_core STATIC)
 # Results of a benchmark only compare between builds of the same type and flags (lm.records).
 # Each configuration has its own flags, and a multi-config generator only knows at build time which one it builds.
-set(build_flags "${CMAKE_CXX_FLAGS} native=${LOCALMIND_NATIVE} vulkan=${LOCALMIND_VULKAN}")
+set(build_flags "${CMAKE_CXX_FLAGS} native=${LOCALMIND_NATIVE} vulkan=${LOCALMIND_VULKAN} hip=${LOCALMIND_HIP}")
 foreach(config IN ITEMS Release Debug RelWithDebInfo MinSizeRel)
     string(TOUPPER "${config}" upper)
     string(APPEND build_flags " $<$<CONFIG:${config}>:${CMAKE_CXX_FLAGS_${upper}}>")
@@ -59,6 +67,7 @@ target_sources(localmind_core
         src/core/ExpertStore.cppm
         src/core/Gguf.cppm
         src/core/Hardware.cppm
+        src/core/Hip.cppm
         src/core/Hub.cppm
         src/core/Image.cppm
         src/core/Vision.cppm
@@ -84,6 +93,7 @@ target_sources(localmind_core
         src/core/HardwareBench.cpp
         src/core/Gpu.cpp
         src/core/UploadRoutes.cpp
+        src/core/HipRuntime.cpp
         src/core/HubClient.cpp
         src/core/ImagePng.cpp
         src/core/ImageJpeg.cpp
@@ -109,6 +119,12 @@ if(LOCALMIND_VULKAN)
         src/core/shaders/sparse_attend.comp src/core/shaders/fake_quant_blocks.comp
         src/core/shaders/route.comp src/core/shaders/routed_expert.comp src/core/shaders/mix_experts.comp src/core/shaders/expert_args.comp
         src/core/shaders/encoder_matmul.comp src/core/shaders/encoder_attend.comp)
+endif()
+if(LOCALMIND_HIP)
+    # The units that see the SDK, and they alone.
+    set_source_files_properties(src/core/HipRuntime.cpp PROPERTIES COMPILE_DEFINITIONS "LOCALMIND_HIP=1;__HIP_PLATFORM_AMD__=1")
+    target_include_directories(localmind_core SYSTEM PRIVATE "${hip_include}")
+    target_link_libraries(localmind_core PRIVATE ${CMAKE_DL_LIBS})
 endif()
 if(MSVC)
     # Every unit that imports the modules must be compiled with the same /utf-8 as they were, or MSVC warns (C5050).
@@ -175,6 +191,7 @@ if(LOCALMIND_BUILD_TESTS)
         tests/Main.cpp
         tests/CoreTests.cpp
         tests/DeviceTests.cpp
+        tests/HipTests.cpp
         tests/LayoutTests.cpp
         tests/ScratchTests.cpp
         tests/SegmentTests.cpp

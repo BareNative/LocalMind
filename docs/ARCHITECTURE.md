@@ -20,6 +20,8 @@ src/core/            le cœur, en modules C++23 (aucun en-tête propre ; les en-
     HardwareBench.cpp                  débits mémoire et SSD
     Gpu.cpp                            Vulkan : adaptateurs, budget mémoire, débit hôte <-> GPU
     UploadRoutes.cpp                   mesure des voies de l'arène de l'hôte vers la carte : transit, pages verrouillées ou importées
+  Hip.cppm             lm.hip        cartes AMD vues par HIP, cibles pour lesquelles les noyaux sont compilés (ADR 0060)
+    HipRuntime.cpp                     le runtime HIP, ouvert à l'exécution
   Layout.cppm          lm.layout     tailles vérifiées, tranches, fenêtres de fichier et plans des matrices de poids (ADR 0042)
   Scratch.cppm         lm.scratch   tampons temporaires d'une session : arène bornée, réutilisée, avec son pic et son remplissage
   Segment.cppm         lm.segment   segments : plages lues et écrites, ordre qu'elles imposent, choix du backend (ADR 0052)

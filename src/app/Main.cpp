@@ -102,6 +102,7 @@ void usage() {
               "  --benchmark-results <owner/name>   print the results kept for a model, and why any is out of date\n"
               "\n"
               "  --probe                        print the hardware inventory as JSON and exit\n"
+              "  --hip                          print what the HIP runtime of this machine shows as JSON and exit\n"
               "  --bench                        run the throughput probes (memory, PCIe, SSD), print them and exit\n"
               "  --local                        print the local models and their placement and exit\n"
               "  --inspect <owner/name>         print the content and the placement of a hub repository and exit\n"
@@ -147,6 +148,7 @@ int main(int argc, char** argv) {
         else if (a == "--tools-dir") options.toolsDirectory = next();
         else if (a == "--ui") ui = next();
         else if (a == "--probe") oneShot = "hardware";
+        else if (a == "--hip") oneShot = "hip";
         else if (a == "--bench") oneShot = "bench";
         else if (a == "--local") oneShot = "local";
         else if (a == "--run") run.repository = next();

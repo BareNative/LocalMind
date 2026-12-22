@@ -31,6 +31,7 @@
 import lm.bench;
 import lm.timeline;
 import lm.engine;
+import lm.hip;
 import lm.hub;
 import lm.compute;
 import lm.hw;
@@ -1014,6 +1015,7 @@ namespace {
                 .set("machine", plan::toJson(s.machine()))
                 .set("modelsDirectory", s.hub->modelsDirectory());
         }
+        if (method == "hip") return hip::report(hip::runtime(), s.inventory);
         if (method == "bench") {
             {
                 const std::scoped_lock lock(s.mutex);
