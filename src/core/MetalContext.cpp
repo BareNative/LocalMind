@@ -254,22 +254,22 @@ namespace {
         void copy(streams::Stream stream, void* to, const void* from, std::uint64_t bytes) override {
             if (bytes == 0) return;
             const Pool  pool;
-            const Place source_ = placeOf(from), target = placeOf(to);
+            const Place source_ = placeOf(from, bytes), target = placeOf(to, bytes);
             send<void>(blits(lane(stream)), "copyFromBuffer:sourceOffset:toBuffer:destinationOffset:size:", source_.buffer, source_.offset, target.buffer, target.offset, static_cast<unsigned long>(bytes));
         }
         void zero(streams::Stream stream, void* at, std::uint64_t bytes) override {
             if (bytes == 0) return;
             const Pool  pool;
-            const Place target = placeOf(at);
+            const Place target = placeOf(at, bytes);
             send<void>(blits(lane(stream)), "fillBuffer:range:value:", target.buffer, Range{target.offset, static_cast<unsigned long>(bytes)}, static_cast<unsigned char>(0));
         }
         void follow(streams::Stream stream, streams::Event event) override {
             const Moment& moment = *static_cast<const Moment*>(event);
-            if (moment.signal == nullptr) return;   // never recorded: nothing to wait for
+            if (!moment.signal) return;   // never recorded: nothing to wait for
             const Pool pool;
             Lane&      on = lane(stream);
             endEncoder(on);
-            send<void>(commands(on), "encodeWaitForEvent:value:", moment.signal, moment.value);
+            send<void>(commands(on), "encodeWaitForEvent:value:", moment.signal.get(), moment.value);
         }
 
         streams::Event makeEvent() override { return new Moment; }
@@ -289,7 +289,7 @@ namespace {
             endEncoder(on);
             send<void>(buffer, "encodeSignalEvent:value:", on.signal.get(), static_cast<unsigned long long>(++on.sent));
             moment.over   = Object::kept(buffer);
-            moment.signal = on.signal.get();
+            moment.signal = Object::kept(on.signal.get());
             moment.value  = on.sent;
             if (residencyChanged) {
                 send<void>(resident.get(), "commit");
@@ -391,7 +391,7 @@ namespace {
         };
         struct Moment {
             Object        over;               // the command buffer
-            id            signal = nullptr;   // that of the stream
+            Object        signal;             // that of the stream, which may be closed before the event is followed
             std::uint64_t value  = 0;
             unsigned long own = doNotSample, sample = doNotSample;
         };
@@ -417,11 +417,12 @@ namespace {
             residencyChanged = true;
             among.erase(known);
         }
-        Place placeOf(const void* memory) const {
+        /// The buffer that holds those bytes; a range that leaves it is refused, which Metal would not do.
+        Place placeOf(const void* memory, std::uint64_t bytes = 0) const {
             const auto     at    = reinterpret_cast<std::uintptr_t>(memory);
             const Buffers& among = (at & deviceBit) != 0 ? onDevice : onHost;
             auto           known = among.upper_bound(at);
-            if (known == among.begin() || at - (--known)->first > known->second.bytes) throw std::runtime_error("an address outside the memory of the device");
+            if (known == among.begin() || at - (--known)->first > known->second.bytes || bytes > known->second.bytes - (at - known->first)) throw std::runtime_error("an address outside the memory of the device");
             return {known->second.object.get(), static_cast<unsigned long>(at - known->first)};
         }
 

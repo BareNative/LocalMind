@@ -105,14 +105,27 @@ const Scenario metalStreams{"Metal streams run in order, wait for one another an
                 catch (const std::runtime_error&) {
                     std::printf("no clock on this device\n");
                 }
-                bool refused = false;
-                try {
-                    context->copy(first, back, back + words + 1, 4);
-                }
-                catch (const std::runtime_error&) {
-                    refused = true;
-                }
-                expect(refused, "an address outside the memory of the context is refused");
+                const auto refused = [](auto&& call) {
+                    try {
+                        call();
+                        return false;
+                    }
+                    catch (const std::runtime_error&) {
+                        return true;
+                    }
+                };
+                expect(refused([&] { context->copy(first, back, back + words + 1, 4); }), "an address outside the memory of the context is refused");
+                expect(refused([&] { context->copy(first, two, one + 1, bytes); }) && refused([&] { context->zero(first, two + words - 1, 8); }), "so is a range that leaves its buffer");
+
+                const auto third = context->openStream();   // an event outlives the stream that recorded it
+                context->copy(third, two, from, bytes);
+                context->record(third, events[0]);
+                context->closeStream(third);
+                context->follow(first, events[0]);
+                context->copy(first, back, two, bytes);
+                context->record(first, events[1]);
+                context->wait(events[1]);
+                expect(std::equal(from, from + words, back), "what a closed stream had been given is done, and followed");
                 for (const auto event : events) context->dropEvent(event);
                 context->closeStream(second);
                 context->closeStream(first);
