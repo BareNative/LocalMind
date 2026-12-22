@@ -155,15 +155,54 @@ void indexerScores(const float* queries, const float* weights, std::size_t heads
 
 std::vector<std::uint32_t> indexerSelect(const float* queries, const float* weights, std::size_t heads, const QuantizedRows& keys, std::size_t topK) {
     const std::size_t          positions = keys.rows();
+    std::vector<float>         scores(positions > topK ? positions : 0);
+    if (positions > topK) indexerScores(queries, weights, heads, keys, scores.data());
+    return positions > topK ? selectTop(scores.data(), positions, topK) : selectTop(nullptr, positions, positions);
+}
+
+std::vector<std::uint32_t> selectTopPlain(const float* scores, std::size_t positions, std::size_t topK) {
     std::vector<std::uint32_t> selected(positions);
     std::iota(selected.begin(), selected.end(), 0U);
     if (positions <= topK) return selected;
-    std::vector<float> scores(positions);
-    indexerScores(queries, weights, heads, keys, scores.data());
     std::nth_element(selected.begin(), selected.begin() + static_cast<std::ptrdiff_t>(topK), selected.end(),
                      [&](std::uint32_t l, std::uint32_t r) { return scores[l] != scores[r] ? scores[l] > scores[r] : l < r; });
     selected.resize(topK);
     std::sort(selected.begin(), selected.end());
+    return selected;
+}
+
+std::vector<std::uint32_t> selectTop(const float* scores, std::size_t positions, std::size_t topK) {
+    if (positions <= topK || topK == 0) return selectTopPlain(scores, positions, topK);
+    // The bucket of a score grows with it, whatever the roundings: every operation below keeps the order of its operands.
+    constexpr std::size_t buckets = 2048;
+    float                 least = scores[0], most = scores[0];
+    for (std::size_t j = 1; j < positions; ++j) least = std::min(least, scores[j]), most = std::max(most, scores[j]);
+    const float factor = static_cast<float>(buckets - 1) / (most - least);
+    if (!(factor > 0.0F) || !std::isfinite(factor)) return selectTopPlain(scores, positions, topK);   // one value for all, or no numbers
+    std::vector<std::uint16_t> bucket(positions);
+    std::vector<std::uint32_t> held(buckets);
+    for (std::size_t j = 0; j < positions; ++j) bucket[j] = static_cast<std::uint16_t>(static_cast<std::int32_t>((scores[j] - least) * factor));
+    for (std::size_t j = 0; j < positions; ++j) ++held[bucket[j]];
+    // Every bucket above `threshold` is kept whole; some of the scores of that one are.
+    std::size_t threshold = buckets, above = 0;
+    while (above + held[threshold - 1] < topK) above += held[--threshold];
+    --threshold;
+    std::vector<std::uint32_t> border;
+    border.reserve(held[threshold]);
+    for (std::size_t j = 0; j < positions; ++j)
+        if (bucket[j] == threshold) border.push_back(static_cast<std::uint32_t>(j));
+    const auto better = [&](std::uint32_t l, std::uint32_t r) { return scores[l] != scores[r] ? scores[l] > scores[r] : l < r; };
+    const auto last   = border.begin() + static_cast<std::ptrdiff_t>(topK - above - 1);   // the least of those kept
+    std::nth_element(border.begin(), last, border.end(), better);
+    const std::uint32_t        edge = *last;
+    std::vector<std::uint32_t> selected(positions);   // written without a branch: which position is kept cannot be predicted
+    std::size_t                kept = 0;
+    for (std::size_t j = 0; j < positions; ++j) {
+        selected[kept] = static_cast<std::uint32_t>(j);
+        const int higher = bucket[j] > threshold, atBorder = bucket[j] == threshold, best = scores[j] > scores[edge], tied = scores[j] == scores[edge] && j <= edge;
+        kept += static_cast<std::size_t>(higher | (atBorder & (best | tied)));
+    }
+    selected.resize(kept);
     return selected;
 }
 
