@@ -275,6 +275,14 @@ Après l'ouverture, la relecture revient au temps du disque dans les deux cas. L
 comportement, et les pages qu'un processus projette encore peuvent rester : « première passe » veut dire ici « après cette
 demande », comme sous Linux et macOS.
 
+### Ce que le système dit
+
+`--read-capability` sur le modèle : lectures directes acceptées, alignement demandé de 512 octets (secteur logique), NTFS,
+`PhysicalDrive0`, bus `nvme`, disque sans rotation. La taille de travail du processus est de 200 Kio au minimum et 1 380 Kio au
+maximum ; le minimum est annoncé comme borne haute de ce que `VirtualLock` accepte (`lockedMemoryLimit`,
+`lockedMemoryLimitIsUpperBound`) : un processus neuf, sur ce poste, a verrouillé 168 Kio page à page avant le refus (erreur
+1453), trois fois sur trois. C'est loin d'une arène de 1 Gio : la verrouiller demande de relever le working set.
+
 ## Statut de chaque piste
 
 *Adoptée* : dans le moteur ou le banc. *Écartée* : mesurée ici, sans gain. *Différée* : non mesurée, avec ce qui manque.

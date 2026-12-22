@@ -22,6 +22,7 @@ module;
 #include <vector>
 #if defined(_WIN32)
 #include <windows.h>
+#include <winioctl.h>
 #elif defined(__APPLE__)
 #include <sys/mount.h>
 #include <sys/param.h>
@@ -53,9 +54,10 @@ struct File {
     std::string   refusal;          // why not
     Alignment     alignment;
     std::string   filesystem;       // empty: unknown
-    std::string   device;           // the block device (Linux), or what the volume is mounted from (macOS); empty: unknown
+    std::string   device;           // the block device (Linux), what the volume is mounted from (macOS) or the disk under it (Windows); empty: unknown
+    std::string   bus;              // Windows: how that disk is attached ("nvme", "sata"...); empty: unknown
     std::string   raid;             // Linux: the level of a software array
-    int           rotational = -1;  // Linux; -1: unknown
+    int           rotational = -1;  // Linux and Windows; -1: unknown
 };
 
 /// Why reads aligned on `used` bytes cannot be direct where the system asks `asked`; empty when they can, or when it does not say.
@@ -65,9 +67,17 @@ std::string misaligned(const Alignment& asked, std::uint64_t used);
 struct LockLimit {
     bool          unlimited = false;
     std::uint64_t bytes     = 0;   // when not unlimited
+    bool          upperBound = false;   // less than `bytes` can be locked, by an amount the system does not state
 };
-/// Nothing where the system states no such limit (Windows).
+/// Nothing where the system states no such limit. On Windows, an upper bound: the minimum working set of the process.
+/// VirtualLock keeps part of it for itself, and the process may raise it.
 std::optional<LockLimit> lockLimit();
+
+/// The least and most memory of the process Windows keeps resident, in bytes. Nothing on the other systems.
+struct WorkingSet {
+    std::uint64_t minimum = 0, maximum = 0;
+};
+std::optional<WorkingSet> workingSet();
 
 /// What can be told of a file. A file that cannot be opened has no size and says so in `refusal`.
 File probe(const std::string& path);
@@ -148,12 +158,62 @@ namespace {
     Alignment askedAlignment(const std::string&) { return {}; }   // F_NOCACHE asks none
 #else
     std::wstring wide(const std::string& path) { return of(path).wstring(); }
+
+    const char* busName(STORAGE_BUS_TYPE bus) {
+        switch (bus) {
+            case BusTypeNvme: return "nvme";
+            case BusTypeSata: return "sata";
+            case BusTypeAta: return "ata";
+            case BusTypeUsb: return "usb";
+            case BusTypeSas: return "sas";
+            case BusTypeScsi: return "scsi";
+            case BusTypeSd: return "sd";
+            case BusTypeMmc: return "mmc";
+            case BusTypeRAID: return "raid";
+            case BusTypeSpaces: return "spaces";
+            default: return "";
+        }
+    }
+
+    /// The disk under the volume of a file. The volume answers the storage queries of the disk it lies on, and asking needs
+    /// no access right; a volume that spans several disks does not answer the number of one.
+    void describeDisk(HANDLE file, File& out) {
+        // The volume of the file that was opened, which a symbolic link may have put on another disk than its own path: a
+        // network share has no such name.
+        wchar_t     path[1024] = {};
+        const DWORD length     = GetFinalPathNameByHandleW(file, path, 1024, FILE_NAME_NORMALIZED | VOLUME_NAME_GUID);
+        if (length == 0 || length >= 1024) return;
+        std::wstring name = path;   // "\\?\Volume{...}\folder\file": without the backslash, the volume and not its root directory
+        const auto   end  = name.find(L'\\', 4);
+        if (end == std::wstring::npos) return;
+        name.resize(end);
+        const HANDLE disk = CreateFileW(name.c_str(), 0, FILE_SHARE_READ | FILE_SHARE_WRITE, nullptr, OPEN_EXISTING, 0, nullptr);
+        if (disk == INVALID_HANDLE_VALUE) return;
+        DWORD                 returned = 0;
+        STORAGE_DEVICE_NUMBER number{};
+        if (DeviceIoControl(disk, IOCTL_STORAGE_GET_DEVICE_NUMBER, nullptr, 0, &number, sizeof number, &returned, nullptr))
+            out.device = "PhysicalDrive" + std::to_string(number.DeviceNumber);
+        STORAGE_PROPERTY_QUERY query{};
+        query.PropertyId = StorageDeviceProperty;
+        query.QueryType  = PropertyStandardQuery;
+        alignas(STORAGE_DEVICE_DESCRIPTOR) unsigned char buffer[1024] = {};
+        if (DeviceIoControl(disk, IOCTL_STORAGE_QUERY_PROPERTY, &query, sizeof query, buffer, sizeof buffer, &returned, nullptr) && returned >= sizeof(STORAGE_DEVICE_DESCRIPTOR))
+            out.bus = busName(reinterpret_cast<const STORAGE_DEVICE_DESCRIPTOR*>(buffer)->BusType);
+        // Windows states no rotation as such: the seek penalty the driver declares is read as one, as in the system report.
+        query.PropertyId = StorageDeviceSeekPenaltyProperty;
+        DEVICE_SEEK_PENALTY_DESCRIPTOR seek{};
+        if (DeviceIoControl(disk, IOCTL_STORAGE_QUERY_PROPERTY, &query, sizeof query, &seek, sizeof seek, &returned, nullptr) && returned >= sizeof seek)
+            out.rotational = seek.IncursSeekPenalty ? 1 : 0;
+        CloseHandle(disk);
+    }
+
     void describeSystem(const std::string& path, File& out) {
         const HANDLE file = CreateFileW(wide(path).c_str(), 0, FILE_SHARE_READ | FILE_SHARE_WRITE, nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
         if (file == INVALID_HANDLE_VALUE) return;
         wchar_t name[MAX_PATH + 1] = {};
         if (GetVolumeInformationByHandleW(file, nullptr, 0, nullptr, nullptr, nullptr, name, MAX_PATH))
             for (const wchar_t* c = name; *c != 0; ++c) out.filesystem.push_back(static_cast<char>(*c));
+        describeDisk(file, out);
         CloseHandle(file);
     }
     Alignment askedAlignment(const std::string& path) {
@@ -175,8 +235,20 @@ std::string misaligned(const Alignment& asked, std::uint64_t used) {
     return {};
 }
 
+std::optional<WorkingSet> workingSet() {
+#if defined(_WIN32)
+    SIZE_T minimum = 0, maximum = 0;
+    DWORD  flags   = 0;
+    if (!GetProcessWorkingSetSizeEx(GetCurrentProcess(), &minimum, &maximum, &flags)) return std::nullopt;
+    return WorkingSet{minimum, maximum};
+#else
+    return std::nullopt;
+#endif
+}
+
 std::optional<LockLimit> lockLimit() {
 #if defined(_WIN32)
+    if (const auto set = workingSet()) return LockLimit{false, set->minimum, true};
     return std::nullopt;
 #else
     rlimit limit{};
@@ -267,6 +339,7 @@ Json toJson(const File& file) {
     if (file.alignment.memory != 0) out.set("memoryAlignment", file.alignment.memory);
     if (!file.filesystem.empty()) out.set("filesystem", file.filesystem);
     if (!file.device.empty()) out.set("device", file.device);
+    if (!file.bus.empty()) out.set("bus", file.bus);
     if (!file.raid.empty()) out.set("raid", file.raid);
     if (file.rotational >= 0) out.set("rotational", file.rotational == 1);
     return out;
