@@ -11,6 +11,9 @@
 // A workgroup computes ROWS rows one after the other, its 64 invocations sharing the columns, so that it reads the
 // weights in order. With one row per invocation, the rows read at the same time by the whole GPU outgrow the L2 cache
 // of an integrated adapter, and each cache line is fetched several times.
+// With 64 rows each invocation reads a range of the columns: few workgroups run at once, held back by the 16 KiB each
+// takes. With fewer rows many more run, and those ranges would be as many distant lines: the invocations take the columns in turn
+// instead, so that they read neighbouring words together.
 #version 450
 layout(local_size_x = 64) in;
 layout(constant_id = 2) const uint ROWS = 64u;   // of the matrix, that a workgroup computes: at most 64
@@ -28,6 +31,8 @@ layout(push_constant) uniform Parameters {
 
 shared float partial[ROWS * 64u];   // [row][invocation]: 16 KiB at most, what every Vulkan device provides
 
+const bool inTurn = ROWS < 64u;   // the columns, a pair for each invocation; else a range for each
+
 void main() {
     if (HALTABLE != 0u && floatBitsToUint(x[0]) != 0u) return;
     const uint me       = gl_LocalInvocationID.x;
@@ -39,7 +44,7 @@ void main() {
     for (uint r = 0u; r < rows; ++r) {
         const uint base = p.weightOffset + (firstRow + r) * words;
         precise float sum = 0.0;
-        for (uint i = begin; i < end; ++i) {
+        for (uint i = inTurn ? me : begin; i < (inTurn ? words : end); i += inTurn ? 64u : 1u) {
             const uint pair = w[base + i];
             const uint xi   = p.inputOffset + 2u * i;
             sum += uintBitsToFloat(pair << 16) * x[xi] + uintBitsToFloat(pair & 0xFFFF0000u) * x[xi + 1u];

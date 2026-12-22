@@ -33,6 +33,8 @@ float value(uint code) {
     return uintBitsToFloat(bits | ((code & 0x80u) << 24u));
 }
 
+const bool inTurn = ROWS < 64u;   // the columns, a pair for each invocation; else a range for each
+
 void main() {
     if (HALTABLE != 0u && floatBitsToUint(x[0]) != 0u) return;
     const uint me       = gl_LocalInvocationID.x;
@@ -47,7 +49,7 @@ void main() {
         const uint base  = p.weightOffset + (firstRow + r) * (p.columns / 4u);
         const uint first = (firstRow + r) * blocks;   // the scale byte of the row's first block
         precise float sum = 0.0;
-        for (uint i = begin; i < end; ++i) {
+        for (uint i = inTurn ? me : begin; i < (inTurn ? pairs : end); i += inTurn ? 64u : 1u) {
             const uint  codes = w[base + i / 2u] >> ((i & 1u) * 16u);
             const uint  block = first + i / 16u;
             const float scale = uintBitsToFloat(((w[scaleBase + block / 4u] >> ((block % 4u) * 8u)) & 0xFFu) << 23u);

@@ -197,11 +197,11 @@ void everyReading(const lm::model::ModelInfo& info, const Adapter& gpu) {
     // The rows of a workgroup are a choice of speed; HIP has its own.
     lm::engine::LoadOptions narrow = options;
     narrow.devicePrograms          = true;
-    narrow.rowsPerGroup            = 4;
+    narrow.rowsPerGroup            = 1;
     const auto split               = loadAsAsked(info, narrow);
     if (gpu.api == lm::compute::Api::vulkan) {
-        expect(split->description()["rowsPerGroup"].asNumber() == 4 && lm::engine::inUse(narrow, *split)["rowsPerGroup"].asNumber() == 4, "the engine says how many rows a workgroup computes");
-        expect(feed(*split, ids) == one, "the logits keep their bits");
+        expect(split->description()["rowsPerGroup"].asNumber() == 1 && lm::engine::inUse(narrow, *split)["rowsPerGroup"].asNumber() == 1, "the engine says how many rows a workgroup computes");
+        expect(difference(reference, feed(*split, ids)) < 1e-3, "and the logits are those of the CPU engine");
     }
 
     // The drafter has tokens read together and taken back at every step of a generation.
