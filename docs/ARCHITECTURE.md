@@ -22,6 +22,9 @@ src/core/            le cœur, en modules C++23 (aucun en-tête propre ; les en-
     UploadRoutes.cpp                   mesure des voies de l'arène de l'hôte vers la carte : transit, pages verrouillées ou importées
   Layout.cppm          lm.layout     tailles vérifiées, tranches, fenêtres de fichier et plans des matrices de poids (ADR 0042)
   Scratch.cppm         lm.scratch   tampons temporaires d'une session : arène bornée, réutilisée, avec son pic et son remplissage
+  Segment.cppm         lm.segment   segments : plages lues et écrites, ordre qu'elles imposent, choix du backend (ADR 0052)
+  Execution.cppm       lm.execution tickets par file, allocations possédées, dépendances, annulation et perte de carte (ADR 0053)
+  Session.cppm         lm.session   emplacements à génération et état d'une session, publié quand chaque propriétaire a fini (ADR 0054)
   DirectIo.cppm        lm.io         lectures qui contournent le cache de pages, mémoire alignée
   Reads.cppm           lm.reads      voie de lecture de l'arène : contrat soumission/complétion, réserve de fils en lectures directes (ADR 0048)
   ReadsUring.cppm      lm.reads.uring  voie io_uring avec O_DIRECT, pour le banc (ADR 0049)
