@@ -24,6 +24,7 @@ module;
 module lm.model;
 import lm.gguf;
 import lm.json;
+import lm.layout;
 import lm.util;
 
 namespace fs = std::filesystem;
@@ -203,12 +204,25 @@ std::uint64_t parseSafetensorsHeader(const std::string& data, std::uint32_t shar
         Tensor tensor;
         tensor.name  = name;
         tensor.dtype = parseDType(description["dtype"].asString());
-        for (const auto& d : description["shape"].items()) tensor.shape.push_back(static_cast<std::uint64_t>(d.asInt()));
+        std::optional<std::uint64_t> elements = 1;
+        for (const auto& d : description["shape"].items()) {
+            const std::int64_t extent = d.asInt(-1);
+            if (extent < 0) throw std::runtime_error("safetensors: negative or missing dimension: " + name);
+            tensor.shape.push_back(static_cast<std::uint64_t>(extent));
+            if (elements) elements = layout::multiply(*elements, static_cast<std::uint64_t>(extent));
+        }
         const auto& offsets = description["data_offsets"].items();
         if (offsets.size() != 2) throw std::runtime_error("safetensors: tensor without data_offsets: " + name);
+        const std::int64_t begin = offsets[0].asInt(-1), end = offsets[1].asInt(-1);
+        if (begin < 0 || end < begin) throw std::runtime_error("safetensors: data_offsets out of order: " + name);
+        const auto offset = layout::add(base, static_cast<std::uint64_t>(begin));
+        if (!offset || !layout::add(*offset, static_cast<std::uint64_t>(end - begin))) throw std::runtime_error("safetensors: data_offsets out of range: " + name);
         tensor.shard  = shard;
-        tensor.offset = base + static_cast<std::uint64_t>(offsets[0].asInt());
-        tensor.size   = static_cast<std::uint64_t>(offsets[1].asInt() - offsets[0].asInt());
+        tensor.offset = *offset;
+        tensor.size   = static_cast<std::uint64_t>(end - begin);
+        // A type LocalMind has no name for has no width here either: it is left to whoever reads it, which refuses it.
+        if (tensor.dtype != DType::unknown && (!elements || layout::multiply(*elements, dtypeBytes(tensor.dtype)) != tensor.size))
+            throw std::runtime_error("safetensors: the data of " + name + " is not the size its shape and type give");
         tensors.push_back(std::move(tensor));
     }
     return base;
