@@ -1,0 +1,51 @@
+#!/bin/bash
+# Installs, or removes, the watcher that lends this Mac to the macOS job of the CI (docs/adr/0065).
+#   tools/macos-runner/install.sh [owner/name]    default: the repository of this checkout
+#   tools/macos-runner/install.sh --uninstall
+# launchd starts it with the session of the user, then every minute; no process stays between two looks.
+set -euo pipefail
+
+label="dev.localmind.macos-runner"
+target="$HOME/Library/Application Support/LocalMind-runner"   # a copy: a checkout of another branch does not change what runs
+plist="$HOME/Library/LaunchAgents/$label.plist"
+source="$(cd "$(dirname "$0")" && pwd)"
+
+launchctl bootout "gui/$(id -u)/$label" 2>/dev/null || true
+if [ "${1:-}" = --uninstall ]; then
+    rm -f "$plist"
+    # The last look gives back a job it was serving; then nothing is left.
+    if [ -f "$target/state" ]; then echo "a job was being served: run $target/serve.sh once, then remove $target"; exit 1; fi
+    rm -rf "$target"
+    echo "removed"
+    exit 0
+fi
+
+[ "$(uname -sm)" = "Darwin arm64" ] || { echo "the macOS job needs an Apple Silicon Mac"; exit 1; }
+gh="$(command -v gh)" || { echo "gh is needed: brew install gh"; exit 1; }
+repo="${1:-$(cd "$source" && gh repo view --json nameWithOwner --jq .nameWithOwner)}"
+[ "$(gh api "repos/$repo" --jq .permissions.admin)" = true ] || { echo "gh needs admin rights on $repo to register a runner"; exit 1; }
+
+mkdir -p "$target" "$(dirname "$plist")"
+install -m 755 "$source/serve.sh" "$target/serve.sh"
+cat >"$plist" <<PLIST
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+    <key>Label</key><string>$label</string>
+    <key>ProgramArguments</key><array><string>/bin/bash</string><string>$target/serve.sh</string></array>
+    <key>EnvironmentVariables</key><dict>
+        <key>PATH</key><string>$(dirname "$gh"):/usr/bin:/bin:/usr/sbin:/sbin</string>
+        <key>LOCALMIND_RUNNER_REPO</key><string>$repo</string>
+    </dict>
+    <key>RunAtLoad</key><true/>
+    <key>StartInterval</key><integer>60</integer>
+    <key>ExitTimeOut</key><integer>180</integer>
+    <key>StandardOutPath</key><string>$target/serve.log</string>
+    <key>StandardErrorPath</key><string>$target/serve.log</string>
+</dict>
+</plist>
+PLIST
+plutil -lint -s "$plist"
+launchctl bootstrap "gui/$(id -u)" "$plist"
+echo "installed for $repo; what it does is in $target/serve.log"

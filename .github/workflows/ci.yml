@@ -17,7 +17,9 @@ concurrency:
 jobs:
   build:
     name: ${{ matrix.name }}
-    runs-on: ${{ matrix.os }}
+    # A Mac of the project takes the macOS job when GitHub gives it no runner: it then names itself in this variable, for one
+    # run (tools/macos-runner, docs/adr/0065). Without it, every job goes to the hosted runners.
+    runs-on: ${{ matrix.name == 'macos-clang' && fromJSON(vars.LOCALMIND_MACOS_RUNNER || '{}')[github.run_id] || matrix.os }}
     timeout-minutes: 60
     strategy:
       fail-fast: false

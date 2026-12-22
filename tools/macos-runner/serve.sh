@@ -1,0 +1,190 @@
+#!/bin/bash
+# Runs on this Mac the macOS job of the CI that GitHub gives no runner to (docs/adr/0065).
+# launchd starts it every minute (install.sh); it looks once, serves at most one job, and ends.
+# Written for the bash 3.2 of macOS. Needs gh, logged in with admin rights on the repository.
+#
+# The repository is public: no runner stays registered. One is made for one job, under a label nobody can guess, and only
+# for a run whose code comes from a branch of the repository itself, never from a fork.
+set -uo pipefail
+
+repo="${LOCALMIND_RUNNER_REPO:?the repository, owner/name}"
+delay="${LOCALMIND_RUNNER_DELAY:-180}"          # seconds a job may wait for a hosted runner
+job_name="macos-clang"
+variable="LOCALMIND_MACOS_RUNNER"               # read by runs-on in ci.yml: {"<run id>": "<label>"}
+prefix="localmind-macos-"
+here="$(cd "$(dirname "$0")" && pwd)"
+state="$here/state"                             # the run being served: "<run id> <job id> <runner id>"
+skipped="$here/skipped"                         # runs whose workflow does not read the variable
+api="repos/$repo/actions"
+mkdir -p "$here"
+
+# One instance at a time, also when it is started by hand. The lock of a process that is gone does not count.
+/usr/bin/shlock -f "$here/lock" -p $$ || exit 0
+trap 'rm -f "$here/lock"' EXIT
+[ "$(stat -f %z "$here/serve.log" 2>/dev/null || echo 0)" -gt 1000000 ] && : >"$here/serve.log"
+
+log() { echo "$(date '+%Y-%m-%d %H:%M:%S') $*"; }
+
+# The macOS job of the latest attempt of a run: "<id> <status> <conclusion> <label> <runner> <age in seconds>", "-" for what is empty.
+macos_job() {
+    gh api "$api/runs/$1/jobs?filter=latest&per_page=100" --jq ".jobs[] | select(.name == \"$job_name\")
+        | [.id, .status, .conclusion // \"-\", .labels[0] // \"-\", (if (.runner_name // \"\") == \"\" then \"-\" else \"taken\" end),
+           (now - (.created_at | fromdate) | floor)] | map(tostring) | join(\" \")"
+}
+others_running() {
+    gh api "$api/runs/$1/jobs?filter=latest&per_page=100" --jq "[.jobs[] | select(.name != \"$job_name\" and .status != \"completed\")] | length"
+}
+# Whether a run is still that of the head of its branch: starting an older one again would cancel the newer one.
+current() {
+    local branch commit
+    read -r branch commit <<<"$(gh api "$api/runs/$1" --jq '"\(.head_branch) \(.head_sha)"')"
+    [ -n "${commit:-}" ] && [ "$(gh api "repos/$repo/branches/$branch" --jq .commit.sha 2>/dev/null)" = "$commit" ]
+}
+offer() {   # offer <run> <label>
+    local value="{\"$1\":\"$2\"}"
+    gh api -X PATCH "$api/variables/$variable" -f value="$value" >/dev/null 2>&1 ||
+        gh api -X POST "$api/variables" -f name="$variable" -f value="$value" >/dev/null
+}
+withdraw() { gh api -X DELETE "$api/variables/$variable" >/dev/null 2>&1; }
+
+# Cancels a run and waits until it is over.
+cancel() {
+    gh api -X POST "$api/runs/$1/cancel" >/dev/null 2>&1
+    local i
+    for i in $(seq 1 40); do
+        [ "$(gh api "$api/runs/$1" --jq .status 2>/dev/null)" = completed ] && return 0
+        [ "$i" = 20 ] && gh api -X POST "$api/runs/$1/force-cancel" >/dev/null 2>&1
+        sleep 3
+    done
+    return 1
+}
+
+# Gives a job back to the hosted runners: it is started again without the variable. A job that is running or over is left alone.
+give_back() {
+    local id status conclusion label runner age
+    withdraw
+    read -r id status conclusion label runner age <<<"$(macos_job "$1")"
+    [ -n "${id:-}" ] || return 1
+    if [ "$status" != completed ] && [ "$runner" = - ]; then
+        case "$label" in "$prefix"*) cancel "$1" || return 1; conclusion=cancelled ;; *) return 0 ;; esac
+        read -r id status conclusion label runner age <<<"$(macos_job "$1")"
+    fi
+    if [ "$conclusion" = cancelled ] && [ "$runner" = - ] && current "$1"; then
+        gh api -X POST "$api/jobs/$id/rerun" >/dev/null || return 1
+        log "run $1: given back to the hosted runners"
+    fi
+}
+
+runner_pid=""
+finish() {
+    [ -f "$state" ] || return
+    local run runner
+    read -r run runner <"$state"
+    [ -n "$runner_pid" ] && kill -- "-$runner_pid" 2>/dev/null && wait "$runner_pid" 2>/dev/null
+    if give_back "$run"; then
+        [ "$runner" != - ] && gh api -X DELETE "$api/runners/$runner" >/dev/null 2>&1   # gone by itself after its job
+        rm -f "$state"
+    fi
+}
+trap 'finish; rm -f "$here/lock"' EXIT
+trap 'exit 1' INT TERM HUP
+
+# The runner GitHub asks for today, checked against the digest it gives.
+install_runner() {
+    local file url digest
+    read -r file url digest <<<"$(gh api "$api/runners/downloads" --jq '.[] | select(.os == "osx" and .architecture == "arm64") | "\(.filename) \(.download_url) \(.sha256_checksum)"')"
+    [ -n "${digest:-}" ] || { log "no runner to download"; return 1; }
+    [ "$(cat "$here/runner/.archive" 2>/dev/null)" = "$file" ] && return 0
+    log "installing $file"
+    rm -rf "$here/runner"
+    mkdir -p "$here/runner"
+    curl -fsSL --retry 3 -o "$here/runner.tar.gz" "$url" || return 1
+    if [ "$(shasum -a 256 "$here/runner.tar.gz" | cut -d' ' -f1)" != "$digest" ]; then log "$file has another digest"; return 1; fi
+    tar -xzf "$here/runner.tar.gz" -C "$here/runner" || return 1
+    rm -f "$here/runner.tar.gz"
+    echo "$file" >"$here/runner/.archive"
+}
+
+# Whether the workflow a run uses reads the variable. For a pull request it is the one of the merge with its base.
+reads_variable() {   # reads_variable <pull request or -> <commit>
+    local ref="$2"
+    [ "$1" != - ] && ref="refs/pull/$1/merge"
+    grep -q "$variable" <<<"$(gh api "repos/$repo/contents/.github/workflows/ci.yml?ref=$ref" -H "Accept: application/vnd.github.raw" 2>/dev/null)"
+}
+
+serve() {
+    local run="$1" label answer runner id status conclusion now_label taken age i
+    label="$prefix$(uuidgen | tr '[:upper:]' '[:lower:]')"
+    install_runner || return 1
+    read -r id status conclusion now_label taken age <<<"$(macos_job "$run")"
+    [ "$status" = queued ] && [ "$taken" = - ] || return 0   # a hosted runner came meanwhile
+
+    log "run $run: no hosted runner after $age s, taking the job here"
+    echo "$run -" >"$state"
+    cancel "$run" || { log "run $run: cannot be cancelled"; return 1; }
+    answer="$(gh api -X POST "$api/runners/generate-jitconfig" -f name="$label" -F runner_group_id=1 -f "labels[]=$label" -f work_folder=_work)" || return 1
+    runner="$(jq -r .runner.id <<<"$answer")"
+    echo "$run $runner" >"$state"
+
+    # The job sees neither the environment of this script nor the usual home: its caches and settings stay apart. This is no
+    # sandbox: it runs as the user, and is trusted as the branches of the repository are.
+    mkdir -p "$here/home"
+    rm -rf "$here/runner/_work/LocalMind" "$here/runner/_diag"
+    set -m   # a process group of its own, so that finish() can stop all of it
+    (cd "$here/runner" && exec env -i HOME="$here/home" USER="$USER" LOGNAME="$USER" SHELL=/bin/bash LANG=en_US.UTF-8 TMPDIR="${TMPDIR:-/tmp}" \
+        PATH=/opt/homebrew/bin:/opt/homebrew/sbin:/usr/bin:/bin:/usr/sbin:/sbin \
+        HOMEBREW_NO_AUTO_UPDATE=1 HOMEBREW_NO_INSTALL_UPGRADE=1 HOMEBREW_NO_INSTALL_CLEANUP=1 HOMEBREW_NO_ENV_HINTS=1 \
+        /usr/bin/caffeinate -ims ./run.sh --jitconfig "$(jq -r .encoded_jit_config <<<"$answer")") >"$here/runner.log" 2>&1 &
+    runner_pid=$!
+    set +m
+
+    current "$run" || { log "run $run: replaced by a newer one"; return 1; }
+    offer "$run" "$label" || { log "the variable cannot be written"; return 1; }
+    read -r id status conclusion now_label taken age <<<"$(macos_job "$run")"
+    gh api -X POST "$api/jobs/$id/rerun" >/dev/null || return 1
+    for i in $(seq 1 60); do
+        sleep 5
+        read -r id status conclusion now_label taken age <<<"$(macos_job "$run")"
+        [ "$taken" = taken ] && [ "$now_label" = "$label" ] && break
+        if [ "$status" = queued ] && [ "$now_label" != "$label" ] && [ "$i" -gt 6 ]; then
+            log "run $run: its workflow does not ask for this runner"
+            echo "$run" >>"$skipped"
+            return 1
+        fi
+        kill -0 "$runner_pid" 2>/dev/null || { log "the runner stopped, see $here/runner.log"; return 1; }
+    done
+    withdraw   # read once: a later manual rerun asks for a hosted runner again
+    [ "$taken" = taken ] || { log "run $run: the job never reached the runner"; return 1; }
+    log "run $run: running here as job $id"
+    wait "$runner_pid"
+    runner_pid=""
+    for i in 1 2 3 4 5 6; do
+        read -r id status conclusion now_label taken age <<<"$(macos_job "$run")"
+        [ "$status" = completed ] && break
+        sleep 5
+    done
+    log "run $run: $conclusion"
+}
+
+# What an instance that was killed left behind.
+if [ -f "$state" ]; then
+    log "cleaning up after an interrupted run"
+    finish
+    [ -f "$state" ] && exit 1
+fi
+
+for status in queued in_progress; do
+    gh api "$api/workflows/ci.yml/runs?status=$status&per_page=100" --jq ".workflow_runs[]
+        | select(.head_repository.full_name == \"$repo\" and (now - (.run_started_at | fromdate)) >= $delay)
+        | \"\(.run_started_at) \(.id) \(.pull_requests[0].number // \"-\") \(.head_sha)\"" || exit 1
+done | sort | while read -r _ run pull commit; do
+    grep -qx "$run" "$skipped" 2>/dev/null && continue
+    read -r id status conclusion label taken age <<<"$(macos_job "$run")"
+    [ "${status:-}" = queued ] && [ "$taken" = - ] && [ "$age" -ge "$delay" ] || continue
+    [ "$(others_running "$run")" = 0 ] || continue   # cancelling would lose what the other systems are doing
+    if reads_variable "$pull" "$commit"; then echo "$run"; break; fi
+    echo "$run" >>"$skipped"
+done >"$here/chosen"
+run="$(head -1 "$here/chosen")"
+[ -n "$run" ] && serve "$run"
+exit 0
