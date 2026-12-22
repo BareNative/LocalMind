@@ -42,12 +42,17 @@ current() {
     read -r branch commit <<<"$(gh api "$api/runs/$1" --jq '"\(.head_branch) \(.head_sha)"')"
     [ -n "${commit:-}" ] && [ "$(gh api "repos/$repo/branches/$branch" --jq .commit.sha 2>/dev/null)" = "$commit" ]
 }
+# The variable is also the lock between Macs: it can only be created once. One left for a quarter of an hour is abandoned.
 offer() {   # offer <run> <label>
-    local value="{\"$1\":\"$2\"}"
-    gh api -X PATCH "$api/variables/$variable" -f value="$value" >/dev/null 2>&1 ||
-        gh api -X POST "$api/variables" -f name="$variable" -f value="$value" >/dev/null
+    local stale
+    stale="$(gh api "$api/variables/$variable" --jq '(now - (.updated_at | fromdate)) > 900' 2>/dev/null)"
+    [ "$stale" = true ] && gh api -X DELETE "$api/variables/$variable" >/dev/null 2>&1
+    gh api -X POST "$api/variables" -f name="$variable" -f value="{\"$1\":\"$2\"}" >/dev/null 2>&1
 }
-withdraw() { gh api -X DELETE "$api/variables/$variable" >/dev/null 2>&1; }
+withdraw() {   # withdraw <run>: only what was offered for it
+    [ "$(gh api "$api/variables/$variable" --jq ".value | fromjson | has(\"$1\")" 2>/dev/null)" = true ] || return 0
+    gh api -X DELETE "$api/variables/$variable" >/dev/null 2>&1
+}
 
 # Cancels a run and waits until it is over.
 cancel() {
@@ -64,7 +69,7 @@ cancel() {
 # Gives a job back to the hosted runners: it is started again without the variable. A job that is running or over is left alone.
 give_back() {
     local id status conclusion label runner age
-    withdraw
+    withdraw "$1"
     read -r id status conclusion label runner age <<<"$(macos_job "$1")"
     [ -n "${id:-}" ] || return 1
     if [ "$status" != completed ] && [ "$runner" = - ]; then
@@ -107,24 +112,26 @@ install_runner() {
     echo "$file" >"$here/runner/.archive"
 }
 
+# The two checks below answer 0 for yes, 1 for no, and 2 when GitHub did not answer: only a no is remembered.
+
 # Whether the workflow a run uses reads the variable. For a pull request it is the one of the merge with its base.
-reads_variable() {   # reads_variable <pull request or -> <commit>
-    local ref="$2"
-    [ "$1" != - ] && ref="refs/pull/$1/merge"
-    grep -q "$variable" <<<"$(gh api "repos/$repo/contents/.github/workflows/ci.yml?ref=$ref" -H "Accept: application/vnd.github.raw" 2>/dev/null)"
+reads_variable() {   # reads_variable <pull request>
+    local text
+    text="$(gh api "repos/$repo/contents/.github/workflows/ci.yml?ref=refs/pull/$1/merge" -H "Accept: application/vnd.github.raw" 2>/dev/null)" || return 2
+    grep -q "$variable" <<<"$text"
 }
 
 # Whether all the code a run builds is the owner's or already in develop. The run of a pull request builds the merge of its
-# head with its base, which can be another branch of a stack: both are looked at. A merge into develop is no pull request.
-is_owners() {   # is_owners <run> <pull request>
-    local actor commit author base ref
-    [ "$2" != - ] || return 1
-    read -r actor commit <<<"$(gh api "$api/runs/$1" --jq '"\(.actor.login) \(.head_sha)"')"
-    read -r author base <<<"$(gh api "repos/$repo/pulls/$2" --jq '"\(.user.login) \(.base.ref)"')"
-    [ "${actor:-}" = "$owner" ] && [ "${author:-}" = "$owner" ] && [ -n "${commit:-}" ] && [ -n "${base:-}" ] || return 1
-    for ref in "$commit" "$base"; do
+# head with its base, which can be another branch of a stack: both are looked at.
+is_owners() {   # is_owners <pull request> <commit>
+    local author base ref own
+    read -r author base <<<"$(gh api "repos/$repo/pulls/$1" --jq '"\(.user.login) \(.base.ref)"')"
+    [ -n "${base:-}" ] || return 2
+    [ "$author" = "$owner" ] || return 1
+    for ref in "$2" "$base"; do
         # At most 250 commits are listed: with more, the count differs and the run is not taken.
-        [ "$(gh api "repos/$repo/compare/develop...$ref" --jq "([.commits[] | select(.author.login == \"$owner\")] | length) == .total_commits")" = true ] || return 1
+        own="$(gh api "repos/$repo/compare/develop...$ref" --jq "([.commits[] | select(.author.login == \"$owner\")] | length) == .total_commits")" || return 2
+        [ "$own" = true ] || return 1
     done
 }
 
@@ -135,8 +142,9 @@ serve() {
     read -r id status conclusion now_label taken age <<<"$(macos_job "$run")"
     [ "$status" = queued ] && [ "$taken" = - ] || return 0   # a hosted runner came meanwhile
 
-    log "run $run: no hosted runner after $age s, taking the job here"
+    offer "$run" "$label" || return 0   # another Mac is taking a job
     echo "$run -" >"$state"
+    log "run $run: no hosted runner after $age s, taking the job here"
     cancel "$run" || { log "run $run: cannot be cancelled"; return 1; }
     read -r runner config <<<"$(gh api -X POST "$api/runners/generate-jitconfig" -f name="$label" -F runner_group_id=1 -f "labels[]=$label" \
         -f work_folder=_work --jq '"\(.runner.id) \(.encoded_jit_config)"')"
@@ -166,7 +174,6 @@ HOOK
     set +m
 
     current "$run" || { log "run $run: replaced by a newer one"; return 1; }
-    offer "$run" "$label" || { log "the variable cannot be written"; return 1; }
     read -r id status conclusion now_label taken age <<<"$(macos_job "$run")"
     gh api -X POST "$api/jobs/$id/rerun" >/dev/null || return 1
     for i in $(seq 1 60); do
@@ -180,7 +187,7 @@ HOOK
         fi
         kill -0 "$runner_pid" 2>/dev/null || { log "the runner stopped, see $here/runner.log"; return 1; }
     done
-    withdraw   # read once: a later manual rerun asks for a hosted runner again
+    withdraw "$run"   # read once: a later manual rerun asks for a hosted runner again
     [ "$taken" = taken ] || { log "run $run: the job never reached the runner"; return 1; }
     log "run $run: running here as job $id"
     wait "$runner_pid"
@@ -203,14 +210,17 @@ fi
 for status in queued in_progress; do
     gh api "$api/workflows/ci.yml/runs?status=$status&per_page=100" --jq ".workflow_runs[]
         | select(.head_repository.full_name == \"$repo\" and .event == \"pull_request\" and .actor.login == \"$owner\" and (now - (.run_started_at | fromdate)) >= $delay)
-        | \"\(.run_started_at) \(.id) \(.pull_requests[0].number // \"-\") \(.head_sha)\"" || exit 1
+        | select(.pull_requests[0]) | \"\(.run_started_at) \(.id) \(.pull_requests[0].number) \(.head_sha)\"" || exit 1
 done | sort | while read -r _ run pull commit; do
     grep -qx "$run" "$skipped" 2>/dev/null && continue
     read -r id status conclusion label taken age <<<"$(macos_job "$run")"
     [ "${status:-}" = queued ] && [ "$taken" = - ] && [ "$age" -ge "$delay" ] || continue
     [ "$(others_running "$run")" = 0 ] || continue   # cancelling would lose what the other systems are doing
-    if is_owners "$run" "$pull" && reads_variable "$pull" "$commit"; then echo "$run"; break; fi
-    gh api rate_limit >/dev/null 2>&1 && echo "$run" >>"$skipped"   # an answer, not a network that failed
+    is_owners "$pull" "$commit" && reads_variable "$pull"
+    case $? in
+        0) echo "$run"; break ;;
+        1) echo "$run" >>"$skipped" ;;
+    esac
 done >"$here/chosen"
 run="$(head -1 "$here/chosen")"
 [ -n "$run" ] && serve "$run"
