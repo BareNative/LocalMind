@@ -1,4 +1,4 @@
-# 0052. Garder sous macOS les lectures directes, sans entretien du SSD
+# 0061. Garder sous macOS les lectures directes, sans entretien du SSD
 
 - **Statut** : proposée
 - **Date** : 2026-12-21
