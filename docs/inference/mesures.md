@@ -105,3 +105,43 @@ l'enregistrement fait pendant que rien n'était en file.
 `--trace-overhead` compare une configuration avec elle-même, spans enregistrés ([ADR 0039](../adr/0039-spans-et-deux-horloges.md)).
 Le bras tracé rapporte aussi le chemin critique de sa dernière course (`criticalPath`) : le temps des attentes exposées par
 file, et les segments.
+
+## Mesurer un noyau : poids dans le cache, et hors du cache
+
+Un modèle lit chaque matrice une fois par jeton, bien après que les caches l'ont oubliée. Une sonde qui répète le même produit lit au
+contraire des poids restés dans le cache : elle flatte certains découpages et cache l'effet de la distance entre les lignes.
+
+Les scénarios de vitesse des produits donnent donc **les deux chiffres**. À froid, chaque passe lit une autre copie des mêmes poids, à
+tour de rôle, et les copies font plus de 256 Mio ensemble (`tests/Timing.hpp`) : plus que les 64 Mio du dernier cache d'un Ryzen 9 3900X
+ou d'une Radeon AI PRO R9700. **C'est le chiffre à froid qui départage deux noyaux** ; celui à chaud dit ce que coûte le calcul seul.
+
+```
+LOCALMIND_TEST_TIMING=1 build/localmind_tests --exact "Speed of the expert products"
+LOCALMIND_TEST_TIMING=1 build/localmind_tests --exact "Speed of the trunk products over several vectors"
+LOCALMIND_TEST_TIMING=1 build/localmind_tests --exact "Speed of a device through each API that drives it"
+```
+
+Ryzen 9 3900X et Radeon AI PRO R9700 (RADV, Mesa 26.2.4), le 23 décembre 2026, médiane de trois courses pour la carte :
+
+| Produit | Dans le cache | Hors du cache | Rapport |
+|---|---:|---:|---:|
+| Processeur, BF16, un vecteur | 67 µs | 132 à 156 µs | × 2,0 à 2,3 |
+| Processeur, FP8, un vecteur | 275 à 287 µs | 287 à 297 µs | × 1,0 |
+| Processeur, un expert en flottants, un fil | 658 µs | 666 µs | × 1,0 |
+| Carte, 20 produits FP8, 768 × 3072 | 226 µs | 290 µs | × 1,3 |
+| Carte, 20 produits FP8, 3072 × 3072 | 479 µs | 585 µs | × 1,2 |
+| Carte, 20 produits FP8, 8192 × 3072 | 1,00 ms | 1,14 ms | × 1,1 |
+| Carte, dix experts, aller et retour | 174 µs | 182 µs | × 1,0 |
+
+Le classement peut s'inverser : sur le processeur, lire 32 vecteurs ensemble ne fait gagner que 11 % en BF16 quand les poids sont dans le
+cache, et 2,5 fois quand ils n'y sont pas. Là où le calcul domine (FP8 sur le processeur, un expert), les deux chiffres sont les mêmes.
+
+Les mesures demandent une carte pour elles seules : pendant qu'un autre programme en occupait la mémoire, des produits BF16 ont pris
+jusqu'à trente fois plus longtemps.
+
+Ces sondes ne remplacent pas les courses appariées : un produit isolé ne dit rien de ce qu'il déplace dans un programme entier (ADR 0036).
+
+## Garder les essais perdus
+
+Un essai rejeté est écrit là où le prochain lecteur du noyau regardera : dans l'ADR du noyau, avec ses chiffres, sa carte et la raison du rejet.
+La ligne `LLM` du shader y renvoie. Un essai sans ADR finit refait.
