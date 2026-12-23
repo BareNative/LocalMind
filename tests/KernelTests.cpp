@@ -822,6 +822,37 @@ const Scenario attentionTiles{"The sparse attention reads each cached row once f
     });
 }};
 
+// The selection by a histogram against the ranking of every score.
+const Scenario histogramSelection{"The best scores are found through a histogram", [] {
+    given("scores drawn from few and from many values, of either sign, equal, and spread over the whole range", [&] {
+        then("the positions kept are those a full ranking keeps, ties to the earlier one", [&] {
+            using namespace lm::kernels;
+            std::mt19937                    random(53);
+            std::normal_distribution<float> normal(0.0F, 1.0F);
+            bool                            same = true;
+            for (const std::size_t positions : {std::size_t{1}, std::size_t{2}, std::size_t{100}, std::size_t{5000}, std::size_t{20000}})
+                for (int kind = 0; kind < 8; ++kind) {
+                    std::vector<float> scores(positions);
+                    for (std::size_t j = 0; j < positions; ++j) {
+                        switch (kind) {
+                            case 0: scores[j] = normal(random); break;
+                            case 1: scores[j] = static_cast<float>(random() % 5); break;                    // many ties
+                            case 2: scores[j] = 0.0F; break;                                                // nothing but ties
+                            case 3: scores[j] = random() % 2 == 0 ? 0.0F : -0.0F; break;                    // zeros of both signs are equal
+                            case 4: scores[j] = j == positions / 2 ? 1e30F : normal(random); break;         // one bucket holds the others
+                            case 5: scores[j] = std::ldexp(normal(random), static_cast<int>(random() % 200) - 100); break;
+                            case 6: scores[j] = (j % 2 == 0 ? 3e38F : -3e38F) * static_cast<float>(random() % 2); break;   // a range no float holds
+                            default: scores[j] = 1e-44F * static_cast<float>(random() % 7); break;          // subnormal scores
+                        }
+                    }
+                    for (const std::size_t topK : {std::size_t{0}, std::size_t{1}, std::size_t{64}, positions / 2, positions - 1, positions, positions + 5})
+                        same = same && selectTop(scores.data(), positions, topK) == selectTopPlain(scores.data(), positions, topK);
+                }
+            expect(same, "selectTop keeps what selectTopPlain keeps");
+        });
+    });
+}};
+
 // Times the host side of one sparse attention of Mistral 5 Nano at the context lengths of #311. It checks the bits; the times are only printed.
 const Scenario attentionSpeed{"Speed of the sparse attention at long contexts", [] {
     const bool asked = std::getenv("LOCALMIND_TEST_TIMING") != nullptr;
@@ -858,6 +889,8 @@ const Scenario attentionSpeed{"Speed of the sparse attention at long contexts", 
                 const double       scored      = best([&] { indexerScores(indexQueries.data(), weights.data(), indexHeads, index, tiled.data()); });
                 expect(plain == tiled, "the same scores");
                 const auto   selected = indexerSelect(indexQueries.data(), weights.data(), indexHeads, index, topK);
+                const double ranked = best([&] { (void)selectTopPlain(plain.data(), positions, topK); });
+                const double counted = best([&] { (void)selectTop(plain.data(), positions, topK); });
                 const double headsPlain = best([&] {
                     keys.gather(selected.data(), topK, keyRows.data());
                     values.gather(selected.data(), topK, valueRows.data());
@@ -867,8 +900,8 @@ const Scenario attentionSpeed{"Speed of the sparse attention at long contexts", 
                 });
                 const double headsTiled = best([&] { attendHeads(queries.data(), heads, keys, values, selected.data(), topK, room.data(), together.data()); });
                 expect(alone == together, "the same attended values");
-                std::printf("sparse attention at %5zu positions, us, %u threads: scores %.0f plain on one thread, %.0f by tiles; heads %.0f one by one, %.0f by tiles\n", positions, threads(), scoredPlain, scored,
-                            headsPlain, headsTiled);
+                std::printf("sparse attention at %5zu positions, us, %u threads: scores %.0f plain on one thread, %.0f by tiles; selection %.0f by ranking, %.0f by histogram; heads %.0f one by one, %.0f by tiles\n",
+                            positions, threads(), scoredPlain, scored, ranked, counted, headsPlain, headsTiled);
             }
         });
     });

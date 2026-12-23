@@ -278,6 +278,10 @@ void indexerScoresPlain(const float* queries, const float* weights, std::size_t 
 /// earlier position), returned in increasing order. Only cached positions are scored, so the selection is causal by
 /// construction; with at most `topK` keys it is all of them. `queries`: heads x width, `weights`: one per head.
 std::vector<std::uint32_t> indexerSelect(const float* queries, const float* weights, std::size_t heads, const QuantizedRows& keys, std::size_t topK);
+/// Its selection: the `topK` best of `positions` finite scores, ties to the earlier position, in increasing order. A histogram finds
+/// the score where the selection stops, and only the scores around it are ranked. selectTopPlain() ranks them all: the definition.
+std::vector<std::uint32_t> selectTop(const float* scores, std::size_t positions, std::size_t topK);
+std::vector<std::uint32_t> selectTopPlain(const float* scores, std::size_t positions, std::size_t topK);
 
 inline float sigmoid(float x) {
     return 1.0F / (1.0F + std::exp(-x));
