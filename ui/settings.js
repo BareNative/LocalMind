@@ -19,7 +19,7 @@ const parts = [
     ["ssd", "ssd", "Stockage", "Poids lus du SSD pendant le calcul."],
 ];
 const illustrations = {
-    device: "set-device", deviceApi: "set-device", threads: "set-threads", promptThreads: "set-prompt", vramGiB: "set-vram", expertRamGiB: "set-ram", contextTokens: "set-context",
+    device: "set-device", deviceApi: "set-device", rowsPerGroup: "set-device", threads: "set-threads", promptThreads: "set-prompt", vramGiB: "set-vram", expertRamGiB: "set-ram", contextTokens: "set-context",
     promptChunk: "set-chunk", mtp: "set-mtp", draftTokens: "set-draft", prefetch: "set-prefetch", packedTrunk: "set-pack", devicePrograms: "set-programs",
     fp8Emulation: "set-precision", integerExperts: "set-int8",
 };
@@ -41,6 +41,7 @@ function shown(setting, value) {
     if (setting.type === "device") return value === "cpu" ? "processeur" : `GPU ${value}`;
     if (setting.type === "choice") return choiceNames[value] ?? String(value);
     if (setting.id === "threads" || setting.id === "promptThreads") return value === 0 ? "automatique" : String(value);
+    if (setting.id === "rowsPerGroup" && value === 0) return "automatique";
     if (setting.id === "vramGiB" || setting.id === "expertRamGiB") return value === 0 || value == null ? "selon le plan" : `${fr.format(value)} Gio`;
     return `${fr0.format(value)}${setting.unit ? " " + setting.unit : ""}`;
 }

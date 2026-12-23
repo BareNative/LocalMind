@@ -45,7 +45,7 @@ namespace lm::compute {
 bool available() {
     return false;
 }
-std::unique_ptr<Device> open(int, std::uint64_t, HostMemory) {
+std::unique_ptr<Device> open(int, std::uint64_t, HostMemory, std::uint32_t) {
     throw std::runtime_error("LocalMind was built without the GPU engine (Vulkan SDK or glslc missing)");
 }
 
@@ -157,14 +157,23 @@ namespace {
         if (result != VK_SUCCESS) throw std::runtime_error(std::string("Vulkan: ") + what + " failed (" + std::to_string(result) + ")");
     }
 
+    /// The rows of a matrix a workgroup computes when nobody chose. One was measured faster on a discrete card of AMD (docs/adr/0075); the
+    /// others keep the 64 that suited an integrated adapter (#35) until somebody measures them.
+    std::uint32_t chosenRows(const VkPhysicalDeviceProperties& adapter) {
+        constexpr std::uint32_t amd = 0x1002;
+        return adapter.vendorID == amd && adapter.deviceType == VK_PHYSICAL_DEVICE_TYPE_DISCRETE_GPU ? 1 : maxRowsPerGroup;
+    }
+
     class VulkanDevice final : public Device, private execution::Driver {
     public:
-        VulkanDevice(int vulkanIndex, std::uint64_t bindingRange, HostMemory hostMemory) : flushAlways(hostMemory == HostMemory::flushed) {
+        VulkanDevice(int vulkanIndex, std::uint64_t bindingRange, HostMemory hostMemory, std::uint32_t wantedRows) : flushAlways(hostMemory == HostMemory::flushed) {
+            if (wantedRows > maxRowsPerGroup) throw std::runtime_error("a workgroup computes at most 64 rows of a matrix");
             physical = static_cast<VkPhysicalDevice>(hw::vulkanPhysicalDevice(vulkanIndex));
             if (physical == VK_NULL_HANDLE) throw std::runtime_error("no such Vulkan adapter");
             VkPhysicalDeviceProperties properties{};
             vkGetPhysicalDeviceProperties(physical, &properties);
             deviceName = properties.deviceName;
+            rowsOfGroup = wantedRows != 0 ? wantedRows : chosenRows(properties);
             atom       = std::max<VkDeviceSize>(properties.limits.nonCoherentAtomSize, 1);
             maxRange   = properties.limits.maxStorageBufferRange;
             if (bindingRange != 0) maxRange = std::min<VkDeviceSize>(maxRange, bindingRange);
@@ -282,6 +291,10 @@ namespace {
             pipelineInfo.stage.module = shader;
             pipelineInfo.stage.pName  = "main";
             pipelineInfo.layout       = pipelineLayout;
+            // What the shaders are specialised with; one that lacks a constant ignores it. The variants stop at the flag of a program.
+            const Constants            running{0, 0, rowsOfGroup}, stopping{1, 0, rowsOfGroup};
+            const VkSpecializationInfo plainly = specialisation(running), halting = specialisation(stopping);
+            pipelineInfo.stage.pSpecializationInfo = &plainly;
             check(vkCreateComputePipelines(device, VK_NULL_HANDLE, 1, &pipelineInfo, nullptr, &pipeline), "vkCreateComputePipelines");
             moduleInfo.codeSize = sizeof matvecFp8Code;
             moduleInfo.pCode    = matvecFp8Code;
@@ -289,16 +302,12 @@ namespace {
             pipelineInfo.stage.module = fp8Shader;
             check(vkCreateComputePipelines(device, VK_NULL_HANDLE, 1, &pipelineInfo, nullptr, &fp8Pipeline), "vkCreateComputePipelines");
 
-            // The variants that stop at the flag of a program.
-            const std::uint32_t            stopping = 1;
-            const VkSpecializationMapEntry entry{0, 0, sizeof stopping};
-            const VkSpecializationInfo     halting{1, &entry, sizeof stopping, &stopping};
-            const auto                     variant = [&](VkShaderModule module, VkPipeline plain) {
+            const auto variant = [&](VkShaderModule module, VkPipeline plain) {
                 VkPipeline out                          = VK_NULL_HANDLE;
                 pipelineInfo.stage.module              = module;
                 pipelineInfo.stage.pSpecializationInfo = &halting;
                 check(vkCreateComputePipelines(device, VK_NULL_HANDLE, 1, &pipelineInfo, nullptr, &out), "vkCreateComputePipelines");
-                pipelineInfo.stage.pSpecializationInfo = nullptr;
+                pipelineInfo.stage.pSpecializationInfo = &plainly;
                 haltingOf.emplace_back(plain, out);
             };
             variant(shader, pipeline);
@@ -492,7 +501,7 @@ namespace {
                 const Matrix& m     = matrices.at(operations[i].matrix.value);
                 const auto    known = std::find_if(placed.begin(), placed.end(), [&](const Placed& p) { return p.x == operations[i].x; });
                 for (const Matrix& segment : segmentsOf(operations[i].matrix))
-                    if ((std::uint64_t{segment.rows} + 63) / 64 > maxGroups) throw std::runtime_error("a matrix is larger than the device dispatches at once");
+                    if (groupsOf(segment) > maxGroups) throw std::runtime_error("a matrix is larger than the device dispatches at once");
                 if (known != placed.end()) inputOffsets[i] = known->offset;
                 else {
                     if (std::uint64_t{inputUsed} + m.columns > ioFloats) throw std::runtime_error("too many inputs in one submission");
@@ -522,7 +531,7 @@ namespace {
                     }
                     const Push push{m.rows, m.columns, m.wordOffset, inputOffsets[i], at};
                     vkCmdPushConstants(command, pipelineLayout, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof push, &push);
-                    vkCmdDispatch(command, (m.rows + 63) / 64, 1, 1);
+                    vkCmdDispatch(command, groupsOf(m), 1, 1);
                     at += m.rows;
                 }
             }
@@ -694,6 +703,7 @@ namespace {
             slotsPerArena                = static_cast<std::uint32_t>(std::min<VkDeviceSize>(arenaBytes, maxRange) / slotBytes);
             // An expert goes to the device through the staging buffer, whole.
             if (slotBytes > stagingBytes) throw std::runtime_error("an expert is larger than the transfer buffer");
+            if (std::max(groupsOfRows(hidden), groupsOfRows(latent)) > maxGroups) throw std::runtime_error("an expert is larger than the device dispatches at once");
             if (slotsPerArena == 0 || latent % 32 != 0 || hidden % 32 != 0) throw std::runtime_error("unsupported expert geometry");
             // Scratch: the latent input, then per expert its hidden activation (raw and quantised) and its output, then the
             // int8 latent and its scales (the integer path; its hidden ones take the place of the FP8 ones).
@@ -741,14 +751,9 @@ namespace {
             moduleInfo.codeSize = sizeof routedExpertCode;
             moduleInfo.pCode    = routedExpertCode;
             check(vkCreateShaderModule(device, &moduleInfo, nullptr, &expertStep.module), "vkCreateShaderModule");
-            struct Constants {
-                std::uint32_t stops;
-                std::uint32_t activationAt;
-            };
-            const VkSpecializationMapEntry entries[2] = {{0, offsetof(Constants, stops), sizeof(std::uint32_t)}, {1, offsetof(Constants, activationAt), sizeof(std::uint32_t)}};
             for (std::uint32_t stops = 0; stops < 2; ++stops) {
-                const Constants             constants{stops, activationAt};
-                const VkSpecializationInfo  specialised{2, entries, sizeof constants, &constants};
+                const Constants             constants{stops, activationAt, rowsOfGroup};
+                const VkSpecializationInfo  specialised = specialisation(constants);
                 VkComputePipelineCreateInfo info{};
                 info.sType                     = VK_STRUCTURE_TYPE_COMPUTE_PIPELINE_CREATE_INFO;
                 info.stage.sType               = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO;
@@ -765,6 +770,7 @@ namespace {
         }
 
         std::uint32_t expertSlots() const override { return slotCount; }
+        std::uint32_t rowsPerGroup() const override { return rowsOfGroup; }
 
         void storeExperts(std::span<const ExpertUpload> uploads) override {
             const std::size_t slotBytes = std::size_t{slotWords} * 4, perBatch = static_cast<std::size_t>(stagingBytes / slotBytes);
@@ -1065,7 +1071,7 @@ namespace {
                 bind(slots[k]);
                 const ExpertPush push{hidden, latent / 32, base, base + codeWords, 0, rawBase + k * hidden, 1, activationAt};
                 vkCmdPushConstants(expertCommand, expertPipelineLayout, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof push, &push);
-                vkCmdDispatch(expertCommand, (hidden + 63) / 64, 1, 1);
+                vkCmdDispatch(expertCommand, groupsOfRows(hidden), 1, 1);
             }
             barrier();
             if (quantize) {
@@ -1083,7 +1089,7 @@ namespace {
                 bind(slots[k]);
                 const ExpertPush push{latent, hidden / 32, base, base + codeWords, (quantize ? quantBase : rawBase) + k * hidden, outBase + k * latent, 0, activationAt};
                 vkCmdPushConstants(expertCommand, expertPipelineLayout, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof push, &push);
-                vkCmdDispatch(expertCommand, (latent + 63) / 64, 1, 1);
+                vkCmdDispatch(expertCommand, groupsOfRows(latent), 1, 1);
             }
         }
 
@@ -1107,7 +1113,7 @@ namespace {
                 bind(slots[k]);
                 const ExpertPush push{hidden, latent / 32, base, base + codeWords, latentValues, rawBase + k * hidden, 1, activationAt, latentScales};
                 vkCmdPushConstants(expertCommand, expertPipelineLayout, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof push, &push);
-                vkCmdDispatch(expertCommand, (hidden + 63) / 64, 1, 1);
+                vkCmdDispatch(expertCommand, groupsOfRows(hidden), 1, 1);
             }
             barrier();
             // The hidden activations of every expert are contiguous: one dispatch quantises them all.
@@ -1118,7 +1124,7 @@ namespace {
                 bind(slots[k]);
                 const ExpertPush push{latent, hidden / 32, base, base + codeWords, quantBase + k * (hidden / 4), outBase + k * latent, 0, activationAt, hiddenScales + k * (hidden / 32)};
                 vkCmdPushConstants(expertCommand, expertPipelineLayout, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof push, &push);
-                vkCmdDispatch(expertCommand, (latent + 63) / 64, 1, 1);
+                vkCmdDispatch(expertCommand, groupsOfRows(latent), 1, 1);
             }
         }
 
@@ -1162,13 +1168,26 @@ namespace {
             VkDescriptorSet set  = VK_NULL_HANDLE;
             VkDescriptorSet programSet = VK_NULL_HANDLE;   // of an arena of matrices: its weights and the working memory
         };
-        /// A matrix, or a run of its rows: one that no binding holds whole is kept as consecutive entries, each in the
+        /// A matrix, or a run of its rows: one that no binding holds whole, or no dispatch computes whole, is kept as consecutive entries, each in the
         /// layout of the checkpoint, and `wholeRows` of the first one says how many rows they make together.
         struct Matrix {
             std::uint32_t arena, wordOffset, rows, columns;
             std::uint8_t  kind;   // 0: BF16, 1: FP8, 2 + BlockFormat: blocks of a GGUF file
             std::uint32_t wholeRows;
         };
+        /// The constants of the shaders, by their constant_id.
+        struct Constants {
+            std::uint32_t stops, activationAt, rows;
+        };
+        static VkSpecializationInfo specialisation(const Constants& constants) {   // points at `constants`
+            static constexpr VkSpecializationMapEntry entries[3] = {{0, offsetof(Constants, stops), sizeof(std::uint32_t)}, {1, offsetof(Constants, activationAt), sizeof(std::uint32_t)},
+                                                                    {2, offsetof(Constants, rows), sizeof(std::uint32_t)}};
+            return {3, entries, sizeof constants, &constants};
+        }
+        /// Workgroups of a product. Every dispatch of a shader that has the constant ROWS takes its count from here: more groups than its rows
+        /// fill would read and write far outside the matrix.
+        std::uint32_t groupsOfRows(std::uint32_t rows) const { return (rows + rowsOfGroup - 1) / rowsOfGroup; }
+        std::uint32_t groupsOf(const Matrix& m) const { return m.kind < 2 ? groupsOfRows(m.rows) : (m.rows + 63) / 64; }   // one row per invocation for the blocks of a GGUF file
         std::span<const Matrix> segmentsOf(MatrixId id) const {
             const Matrix& head = matrices.at(id.value);
             std::size_t   end  = id.value;
@@ -1385,9 +1404,12 @@ namespace {
         }
 
         void dispatch(Recording& recording, VkPipeline wanted, std::uint32_t arena, std::initializer_list<std::uint32_t> values, std::uint32_t items) {
-            if ((std::uint64_t{items} + 63) / 64 > maxGroups) throw std::runtime_error("a step of the program is larger than the device dispatches at once");
+            dispatchGroups(recording, wanted, arena, values, (std::uint64_t{items} + 63) / 64);
+        }
+        void dispatchGroups(Recording& recording, VkPipeline wanted, std::uint32_t arena, std::initializer_list<std::uint32_t> values, std::uint64_t groups) {
+            if (groups > maxGroups) throw std::runtime_error("a step of the program is larger than the device dispatches at once");
             bind(recording, wanted, arena, values);
-            vkCmdDispatch(command, (items + 63) / 64, 1, 1);
+            vkCmdDispatch(command, static_cast<std::uint32_t>(groups), 1, 1);
         }
 
         void record(const Program::Step& step, Recording& recording, std::size_t& sent, std::size_t& received) {
@@ -1449,7 +1471,7 @@ namespace {
                 order(recording, {in(at[0], head.columns)}, {in(at[1], head.wholeRows)});
                 Address out = at[1];
                 for (const Matrix& m : segmentsOf(step.matrix)) {
-                    dispatch(recording, pipelineOf(m), m.arena, {m.rows, m.columns, m.wordOffset, at[0], out}, m.rows);
+                    dispatchGroups(recording, pipelineOf(m), m.arena, {m.rows, m.columns, m.wordOffset, at[0], out}, groupsOf(m));
                     out += m.rows;
                 }
                 return;
@@ -1631,7 +1653,7 @@ namespace {
                 apart(activations, {scratch_});
                 const std::uint32_t listAt = at[4] + 6 * Program::maxExpertArenas;
                 order(recording, {chosen}, {scratch_});
-                dispatch(recording, argsStep.pipeline, any, {at[0], n, arenaCount, slotsPerArena, (hidden + 63) / 64, (latent + 63) / 64, at[4], listAt, recording.stops ? 1U : 0U}, 1);
+                dispatch(recording, argsStep.pipeline, any, {at[0], n, arenaCount, slotsPerArena, groupsOfRows(hidden), groupsOfRows(latent), at[4], listAt, recording.stops ? 1U : 0U}, 1);
                 const auto products = [&](std::uint32_t matrix, std::uint32_t rows, std::uint32_t columns, std::uint32_t codeBase, std::uint32_t scaleBase, Address from, std::uint32_t stride, Address to,
                                           std::uint32_t mode) {
                     for (std::uint32_t a = 0; a < arenaCount; ++a) {
@@ -1762,13 +1784,14 @@ namespace {
             return static_cast<std::size_t>(*bytes);
         }
 
-        /// place() for a matrix of `rows` rows of `rowBytes` bytes, in as many runs of rows as bindings ask; `partsOf` gives
+        /// place() for a matrix of `rows` rows of `rowBytes` bytes, in as many runs of rows as bindings and dispatches ask; `partsOf` gives
         /// the parts of a run.
         template <class Parts>
         MatrixId placeRows(std::size_t rows, std::size_t columns, std::uint8_t kind, std::size_t rowBytes, const Parts& partsOf) {
             const VkDeviceSize binding = maxRange / 4 * 4;
-            if (rows * VkDeviceSize{rowBytes} <= binding) return place(partsOf(0, rows), rows, columns, kind);
-            const auto perRun = static_cast<std::size_t>(binding / rowBytes);
+            const std::uint64_t dispatched = std::uint64_t{maxGroups} * (kind < 2 ? rowsOfGroup : 64);   // rows of one dispatch
+            if (rows * VkDeviceSize{rowBytes} <= binding && rows <= dispatched) return place(partsOf(0, rows), rows, columns, kind);
+            const auto perRun = static_cast<std::size_t>(std::min<std::uint64_t>(binding / rowBytes, dispatched));
             if (perRun == 0) throw std::runtime_error("a row of the matrix is larger than the device accepts in one buffer");
             const auto head = static_cast<std::uint32_t>(matrices.size());
             for (std::size_t first = 0; first < rows; first += perRun) place(partsOf(first, std::min(perRun, rows - first)), std::min(perRun, rows - first), columns, kind);
@@ -1986,6 +2009,7 @@ namespace {
         VkDescriptorSet                  encoderSet = VK_NULL_HANDLE;
         VkDeviceSize                     maxRange = 0, offsetAlignment = 1;
         std::uint32_t                    maxGroups = 0, maxGroupsDown = 0;
+        std::uint32_t                    rowsOfGroup = maxRowsPerGroup;   // of a matrix, that a workgroup computes
         std::string                      deviceName;
     };
 
@@ -1994,8 +2018,8 @@ namespace {
 bool available() {
     return true;
 }
-std::unique_ptr<Device> open(int vulkanIndex, std::uint64_t bindingRange, HostMemory hostMemory) {
-    return std::make_unique<VulkanDevice>(vulkanIndex, bindingRange, hostMemory);
+std::unique_ptr<Device> open(int vulkanIndex, std::uint64_t bindingRange, HostMemory hostMemory, std::uint32_t rowsPerGroup) {
+    return std::make_unique<VulkanDevice>(vulkanIndex, bindingRange, hostMemory, rowsPerGroup);
 }
 
 #endif

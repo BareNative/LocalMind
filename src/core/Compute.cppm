@@ -94,7 +94,7 @@ public:
     void matvec(MatrixId matrix, Address x, Address y) { add({.kind = Kind::matvec, .matrix = matrix, .at = {x, y}}); }
     /// The product of `tokens` inputs from x, `inputStride` floats apart (0: columns), into as many outputs from y, `stride` floats
     /// apart (0: rows): the bits that as many matvec steps give, the weights read once for 32 tokens where the device can
-    /// (Device::productTiles(), docs/adr/0075). It needs room for that: wovenFloats() floats at `woven`, which the step writes over
+    /// (Device::productTiles(), docs/adr/0076). It needs room for that: wovenFloats() floats at `woven`, which the step writes over
     /// (0: none, and a product per token).
     void matmat(MatrixId matrix, Address x, Address y, std::uint32_t tokens, std::uint32_t stride = 0, std::uint32_t inputStride = 0, Address woven = 0) {
         add({.kind = Kind::matmat, .matrix = matrix, .at = {x, y, stride, inputStride, woven}, .count = tokens});
@@ -344,6 +344,8 @@ public:
     virtual Geometry geometry() const = 0;
 
     virtual std::uint64_t allocatedBytes() const = 0;
+    /// Rows of a BF16, FP8 or MXFP4 matrix that one workgroup computes, one after the other.
+    virtual std::uint32_t rowsPerGroup() const = 0;
     virtual std::string   name() const           = 0;
 };
 
@@ -352,10 +354,15 @@ public:
 /// that the path is tested on adapters that only offer that.
 enum class HostMemory { asFound, flushed };
 
+/// The partial sums of that many rows fill the 16 KiB of shared memory every Vulkan device has.
+inline constexpr std::uint32_t maxRowsPerGroup = 64;
+
 /// Opens the adapter of that Vulkan index (see lm.hw); throws std::runtime_error with the reason when it cannot.
 /// `bindingRange`, when not zero, lowers the bytes one binding of the weights or of the working memory may take below what the
-/// adapter reports, for the tests of adapters that bind little.
-std::unique_ptr<Device> open(int vulkanIndex, std::uint64_t bindingRange = 0, HostMemory hostMemory = HostMemory::asFound);
+/// adapter reports, for the tests of adapters that bind little. `rowsPerGroup`, from 1 to maxRowsPerGroup, is the rows of a matrix one
+/// workgroup computes (0: what LocalMind chooses): few keep more of a large card busy, many read less memory at a time. The order of
+/// the sums depends on it, so the last bits of the results do too.
+std::unique_ptr<Device> open(int vulkanIndex, std::uint64_t bindingRange = 0, HostMemory hostMemory = HostMemory::asFound, std::uint32_t rowsPerGroup = 0);
 /// Opens the device of that index of lm::hip::runtime(); throws std::runtime_error with the reason when it cannot. The host memory it
 /// shares is always coherent, and an address has 64 bits there: neither HostMemory nor a binding range applies.
 std::unique_ptr<Device> openHip(int hipIndex);
@@ -377,8 +384,8 @@ struct Opened {
 };
 /// Opens the adapter of that Vulkan index through the API asked for. HIP drives the card at the same place of the machine, Metal the
 /// device of the same name; when they cannot (LocalMind built without them, no runtime, a card they do not take, kernels that do not
-/// compile), Vulkan does, and `instead` says why.
-Opened openWith(Api wanted, int vulkanIndex, HostMemory hostMemory = HostMemory::asFound);
+/// compile), Vulkan does, and `instead` says why. `rowsPerGroup` is that of open(): the others have their own (lm::streams::Traits).
+Opened openWith(Api wanted, int vulkanIndex, HostMemory hostMemory = HostMemory::asFound, std::uint32_t rowsPerGroup = 0);
 
 /// True when LocalMind was built with the GPU engine.
 bool available();

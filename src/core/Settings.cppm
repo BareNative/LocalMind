@@ -28,6 +28,7 @@ export namespace lm::settings {
 inline constexpr std::size_t   defaultPromptChunk   = 32;
 inline constexpr std::size_t   maxPromptChunk       = 512;
 inline constexpr std::uint32_t defaultDraftTokens   = 3;
+inline constexpr std::uint32_t maxRowsPerGroup      = 64;   // compute::maxRowsPerGroup
 inline constexpr std::uint64_t defaultContextTokens = 32768;
 
 enum class Type {
@@ -85,6 +86,11 @@ const std::vector<Setting>& all() {
                      .type = Type::choice, .results = Results::tolerance, .part = Part::gpu, .fallback = "vulkan", .choices = {"vulkan", "hip", "metal"}, .needsGpu = true,
                      .dependsOn = "device", .dependsOff = "cpu",
                      .flag = "device-api", .flagHelp = "vulkan, hip or metal: what drives the adapter (default: vulkan; the others fall back to it, and say why)"});
+        s.push_back({.id = "rowsPerGroup", .label = "Lignes par groupe du GPU", .description = "Lignes d'une matrice que Vulkan confie à un groupe de travail du GPU. Peu de lignes occupent mieux une grande carte, beaucoup ménagent sa mémoire. 0 : le choix de LocalMind.",
+                     .type = Type::integer, .results = Results::tolerance, .part = Part::gpu, .fallback = 0, .minimum = 0, .maximum = static_cast<double>(maxRowsPerGroup), .needsGpu = true,
+                     .dependsOn = "device", .dependsOff = "cpu",
+                     .flag = "rows-per-group", .flagHelp = "rows of a matrix one workgroup of the adapter computes with Vulkan, up to 64 (0: what LocalMind chooses)",
+                     .tries = {1, 64}});
         s.push_back({.id = "threads", .label = "Fils d'exécution", .description = "Fils du processeur qui se partagent les noyaux de calcul. 0 : les cœurs physiques.",
                      .type = Type::integer, .part = Part::cpu, .fallback = 0, .minimum = 0, .maximum = 512, .reload = false,
                      .flag = "threads", .flagHelp = "threads of the CPU kernels (0: the physical cores)",

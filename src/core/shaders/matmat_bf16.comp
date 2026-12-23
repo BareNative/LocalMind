@@ -5,12 +5,13 @@
 // LocalMind — shaders
 // Role: Y = W X for the tokens of a chunk at once, W a BF16 matrix: the weights of two rows are read and decoded once for 32 tokens.
 // Thread: GPU invocations (64 per workgroup, 2 rows x 32 tokens) | Alloc: none
-// LLM: For every token the pairs, the order and the expression of matvec_bf16.comp: the two must give the same bits (tests/GpuStepTests.cpp, docs/adr/0075). The inputs are read woven (weave_tokens.comp): read token after token, 32 streams cost sixteen times more
+// LLM: For every token the pairs, the order and the expression of matvec_bf16.comp: the two must give the same bits (tests/GpuStepTests.cpp, docs/adr/0076). The inputs are read woven (weave_tokens.comp): read token after token, 32 streams cost sixteen times more
 
 // The inputs of a group of 32 tokens lie column after column, the 32 tokens of a column side by side, zeros for the tokens the
 // chunk does not have: an invocation follows two streams of memory, its weights and its inputs, as matvec_bf16.comp does.
 #version 450
 layout(local_size_x = 64) in;
+layout(constant_id = 2) const uint ROWS = 64u;      // of the matrix, that a workgroup of matvec_bf16.comp computes: it sets the order of its sums
 layout(constant_id = 0) const uint HALTABLE = 0u;   // of a program that stops at its flag
 layout(std430, set = 0, binding = 0) readonly buffer Weights { uint w[]; };
 layout(std430, set = 0, binding = 1) readonly buffer Input { float x[]; };
@@ -26,6 +27,7 @@ layout(push_constant) uniform Parameters {
 } p;
 
 const uint R = 2u, T = 32u;
+const bool inTurn = ROWS < 64u;   // the columns, a pair for each invocation; else a range for each (as matvec_bf16.comp does)
 shared float partial[R * T * 64u];   // [row][token][invocation]: 16 KiB, what every Vulkan device provides
 
 void main() {
@@ -34,14 +36,14 @@ void main() {
     const uint firstRow = gl_WorkGroupID.x * R, group = gl_WorkGroupID.y;
     const uint rows     = min(R, p.rows - firstRow);
     const uint woven    = p.inputOffset + group * p.columns * T;
-    const uint words    = p.columns / 2u;
-    const uint share    = (words + 63u) / 64u;
-    const uint begin = min(words, me * share), end = min(words, begin + share);
+    const uint pairs    = p.columns / 2u;   // one word of two weights each
+    const uint share    = (pairs + 63u) / 64u;
+    const uint begin = min(pairs, me * share), end = min(pairs, begin + share);
     for (uint r = 0u; r < rows; ++r) {
-        const uint base = p.weightOffset + (firstRow + r) * words;
+        const uint base = p.weightOffset + (firstRow + r) * pairs;
         precise float sum[T];
         for (uint t = 0u; t < T; ++t) sum[t] = 0.0;
-        for (uint i = begin; i < end; ++i) {
+        for (uint i = inTurn ? me : begin; i < (inTurn ? pairs : end); i += inTurn ? 64u : 1u) {
             const uint  pair = w[base + i];
             const float w0 = uintBitsToFloat(pair << 16), w1 = uintBitsToFloat(pair & 0xFFFF0000u);
             const uint xi = woven + 2u * i * T;

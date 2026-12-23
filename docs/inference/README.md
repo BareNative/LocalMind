@@ -13,6 +13,7 @@
 | Dans quel ordre investir et quand renoncer ? | [Expériences, tests et déploiement](evolution.md) |
 | Que rejouer pour comparer des caches ? | [Enregistrement des routes](routes.md) |
 | Que fait le backend des cartes AMD ? | [HIP](hip.md) |
+| Combien de lignes un groupe de travail Vulkan calcule-t-il ? | [Lignes par groupe](lignes.md) |
 | Que fait le backend des puces Apple ? | [Metal](metal.md) |
 | Comment comparer deux configurations, et qu'a-t-on mesuré ? | [Protocole apparié](mesures.md), [rapports](rapports.md) |
 | Comment lire les experts plus vite, et comment le mesurer ? | [Lectures des experts](lectures.md) |
