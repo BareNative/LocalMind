@@ -217,7 +217,7 @@ void verify(const Program::Step& step, const Geometry& geometry, bool stopping) 
         need(at[5] == Program::everyPosition ? n == step.gdp.updates : n <= step.gdp.updates, "sparse attention over more positions than the cache holds");
         break;
     case Kind::route: need(step.gdp.heads != 0 && step.gdp.heads <= n && n <= 1024, "a router chooses between one and all of its experts, at most 1024"); break;
-    case Kind::gdpRecur: need(step.gdp.keyDim <= 256, "keys wider than the recurrence holds"); break;
+    case Kind::gdpRecur: need(step.gdp.keyDim != 0 && step.gdp.keyDim <= 256 && step.gdp.keyDim % 8 == 0, "a recurrence needs keys of a multiple of 8 values, at most 256"); break;
     case Kind::mark: need(n < Program::parts, "a program marks too many parts"); break;
     default: break;
     }

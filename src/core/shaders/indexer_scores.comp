@@ -5,7 +5,8 @@
 // LocalMind — shaders
 // Role: The indexer's score of every cached position: the weighted sum over its heads of the positive parts of their dot products with the position's key.
 // Thread: GPU invocations (64 per workgroup) | Alloc: none
-// LLM: The arithmetic of lm::kernels::indexerSelect before its selection; the order of the sums differs, the scores may by a few ulp
+// LLM: The arithmetic of lm::kernels::indexerSelect before its selection; the order of the sums differs, the scores may by a few ulp.
+// The loads of a loop come before its sums, which keep their order: no bit may change (docs/adr/0084)
 
 #version 450
 layout(local_size_x = 64) in;
@@ -35,13 +36,17 @@ void main() {
     if (HALTABLE != 0u && s[0] != 0u) return;
     const uint j = gl_GlobalInvocationID.x;
     if (j >= p.positions) return;
-    const float scale = load(p.scalesAt + j);
+    const uint  codesAt = p.codesAt + j * (p.width / 4u);
+    const float scale   = load(p.scalesAt + j);
     float score = 0.0;
     for (uint h = 0u; h < p.heads; ++h) {
+        const uint queryAt = p.queryAt + h * p.width;
         float dot = 0.0;
-        for (uint i = 0u; i < p.width; ++i) {
-            const uint code = s[p.codesAt + j * (p.width / 4u) + i / 4u] >> (8u * (i % 4u));
-            dot += load(p.queryAt + h * p.width + i) * (e4m3(code & 0xFFu) * scale);
+        for (uint first = 0u; first < p.width; first += 4u) {   // a word of codes and its four values of the query
+            const uint codes = s[codesAt + first / 4u];
+            float q[4];
+            for (uint i = 0u; i < 4u; ++i) q[i] = load(queryAt + first + i);
+            for (uint i = 0u; i < 4u; ++i) dot += q[i] * (e4m3((codes >> (8u * i)) & 0xFFu) * scale);
         }
         score += (load(p.weightsAt + h) * p.headScale) * max(0.0, dot);
     }
