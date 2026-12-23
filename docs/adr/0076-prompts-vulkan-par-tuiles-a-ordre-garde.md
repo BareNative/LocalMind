@@ -29,6 +29,20 @@ le réglage des autres cartes.
 
 Sur le produit FP8 à 32 jetons et 64 lignes, les matrices coopératives ont pris de 0,66 à 1,03 ms d'une série à l'autre.
 
+Sur la Radeon 8060S (Windows, pilote 26.12.1), une puce intégrée, les mêmes tuiles se comportent autrement (#345). Nano, prompt de
+419 jetons, 20 jetons générés :
+
+| Lignes par groupe | Tuiles | Prompt | Génération |
+|---:|---|---:|---:|
+| 64 | non | 15,7 jetons/s | 13,48 jetons/s |
+| 64 | oui | 22,5 jetons/s | 13,49 jetons/s |
+| 1 | non | 25,6 jetons/s | 16,60 jetons/s |
+| 1 | oui | 24,5 jetons/s | 16,42 jetons/s |
+
+Les quatre textes sont les mêmes, octet pour octet. Une tuile y prend de 3,3 à 3,5 ms quel que soit son nombre de jetons, contre
+moins de 1 ms sur la R9700. Elle n'y gagne qu'à partir de 14 jetons en BF16 et de 21 en FP8 avec 64 lignes par groupe ; avec une
+ligne, à partir de 20 en BF16 et jamais en FP8.
+
 ## Décision
 
 Nous ajoutons un pas `Program::matmat` : le produit d'une matrice par les jetons d'un morceau, avec un pas entre les entrées et entre
@@ -38,14 +52,17 @@ deux attentions et le feed-forward dense l'enregistrent.
 - **Sur Vulkan**, `matmat_bf16.comp` et `matmat_fp8.comp` lisent et décodent deux lignes une fois pour 32 jetons. Chaque invocation
   garde les colonnes, les paires, l'expression et l'ordre du shader `matvec` du même format, pour l'un et l'autre des ordres de
   l'ADR 0075.
-- **Les tuiles commencent à 8 jetons** quand un groupe calcule 64 lignes. Avec moins de lignes, là où le produit par jeton est plus
-  rapide, elles commencent à 16 jetons en FP8 et à 28 en BF16.
+- **Le périphérique mesure à son ouverture le nombre de jetons à partir duquel une tuile gagne**, pour chaque format : il chronomètre
+  des produits par jeton et des tuiles sur une matrice de la largeur du tronc (3072 colonnes, 48 Mio en BF16, 37 Mio en FP8),
+  jusqu'à ce que trois séries de suite se tiennent à 5 %. Au-delà de 32 jetons, les tuiles de ce format ne servent pas.
+  `Device::tilesFrom()` rend ces seuils.
+- **Un rastériseur logiciel et un périphérique aux liaisons trop petites pour ces matrices gardent 8 jetons**, sans mesure.
 - **Les entrées sont d'abord entrelacées** par `weave_tokens.comp` : colonne après colonne, les 32 jetons d'une colonne côte à côte.
   Une invocation suit alors deux flux de mémoire, comme pour un seul jeton.
-- **En dessous de ces seuils**, ou sans zone pour les entrées, c'est un produit par jeton.
+- **En dessous de son seuil**, ou sans zone pour les entrées, c'est un produit par jeton.
 - **Sur HIP et Metal**, des jetons qui se suivent vont aux tuiles de l'ADR 0073 quand le contexte les a, les autres à un produit par jeton.
 - `Device::productTiles()` dit si le périphérique lit les poids une fois pour plusieurs jetons. `LOCALMIND_NO_TILES=1` désactive les
-  tuiles de Vulkan, pour comparer des vitesses : les résultats ne changent pas.
+  tuiles de Vulkan et `LOCALMIND_TILES_FROM=<jetons>` impose leur seuil, pour comparer des vitesses : les résultats ne changent pas.
 
 ## Alternatives écartées
 
@@ -58,6 +75,9 @@ deux attentions et le feed-forward dense l'enregistrent.
   partagée que tout périphérique Vulkan garantit.
 - **Moins de 32 jetons par groupe.** Le temps d'une passe dépend peu du nombre de jetons du groupe : à 4 jetons par groupe, 32 jetons
   prennent 5,3 ms, plus qu'un produit par jeton.
+- **Des seuils constants.** Ceux tirés de la R9700 (8 jetons avec 64 lignes, 16 en FP8 et 28 en BF16 avec une) auraient rendu les
+  produits FP8 de 16 à 32 jetons de 1,5 à 3,4 fois plus lents sur la 8060S à une ligne par groupe.
+- **Une table de seuils par carte.** Deux cartes mesurées donnent quatre réponses différentes, et le réglage des lignes les déplace.
 
 ## Conséquences
 
@@ -70,9 +90,13 @@ Ce que cela coûte :
   de travail. Le moteur réserve la plus large de chaque sous-couche.
 - Les shaders `matvec_*` et `matmat_*` d'un même format se modifient ensemble.
 - Une tuile calcule 32 sommes quel que soit le nombre de jetons : la vérification de quelques jetons prédits n'y gagne rien.
-- Sur une carte à une ligne par groupe, le gain est modeste : 2,1 fois sur un produit FP8 de 32 jetons, 1,2 fois en BF16. Les seuils
-  de ce réglage viennent d'une seule carte.
+- Sur une carte à une ligne par groupe, le gain est modeste : 2,1 fois sur un produit FP8 de 32 jetons sur la R9700, 1,2 fois en
+  BF16 ; rien sur la 8060S, où le meilleur réglage est une ligne par groupe sans tuiles.
+- L'ouverture d'un périphérique prend environ 60 ms de plus sur la R9700, et alloue 90 Mio le temps de la mesure.
+- Près de 32 jetons, le seuil d'un format peut tomber d'un côté ou de l'autre d'une ouverture à la suivante (25 jetons ou jamais, en
+  BF16 sur la R9700) : les deux chemins y prennent le même temps. La matrice mesurée n'a pas la taille de chacune de celles du modèle.
 
-Ce qui n'est pas mesuré : le prompt entier de Nano avec ces tuiles, et la Radeon 8060S, dont la mémoire est partagée avec le
-processeur. Si le prompt y retombe nettement sous 25,9 jetons/s, le compromis entre vitesse et mêmes bits est à reprendre avec ce
-chiffre.
+Ce qui n'est pas mesuré : le prompt entier de Nano sur la R9700, et les seuils que la 8060S se donne elle-même.
+
+Sur la 8060S, une ligne par groupe sans tuiles fait mieux que tout le reste, génération comprise (+23 %) : le choix des lignes par
+groupe d'une puce AMD intégrée (ADR 0075) est à reprendre à part.

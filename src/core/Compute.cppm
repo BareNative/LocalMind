@@ -317,6 +317,9 @@ public:
     virtual bool          integerDotProduct() const = 0;
     /// True when a matmat step of several tokens reads the weights once for all of them. The bits are those of matvec either way.
     virtual bool          productTiles() const = 0;
+    /// The fewest tokens of a matmat that this device computes on tiles, for BF16 or FP8 rows; 0: never. A device measures it or
+    /// knows it, and it is at least Program::tilesFrom for the room to be there.
+    virtual std::uint32_t tilesFrom(bool /*fp8*/) const { return 0; }
     virtual std::uint32_t expertSlots() const = 0;
     /// Copies experts into slots, in one transfer. Each expert is given as its four tensors.
     struct ExpertUpload {

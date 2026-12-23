@@ -414,6 +414,147 @@ namespace {
             expertInputData = static_cast<float*>(mapped);
             check(vkMapMemory(device, expertOutputs.memory, 0, VK_WHOLE_SIZE, 0, &mapped), "vkMapMemory");
             expertOutputData = static_cast<float*>(mapped);
+            measureTiles(properties.deviceType == VK_PHYSICAL_DEVICE_TYPE_CPU);
+        }
+
+        /// The fewest tokens for which a tile is faster than the products per token it replaces, timed on this adapter for each
+        /// format (docs/adr/0076). No constant does: it went from 8 tokens to never between two cards, and with the rows a workgroup
+        /// computes. The matrices have the width of Mistral 5's trunk and more bytes than the cache of an integrated chip, so that
+        /// the passes of a product per token read memory as they do in a model. Nothing here changes a result: the tiles give the
+        /// bits of a product per token.
+        void measureTiles(bool software) {
+            tilesFromOf[0] = tilesFromOf[1] = Program::tilesFrom;
+            if (!hasTiles) return;
+            if (const char* forced = std::getenv("LOCALMIND_TILES_FROM"); forced != nullptr && *forced != 0) {   // to compare speeds; 0: never
+                tilesFromOf[0] = tilesFromOf[1] = static_cast<std::uint32_t>(std::strtoul(forced, nullptr, 10));
+                return;
+            }
+            constexpr std::uint32_t columns = 3072, tokens = 32, rowsOf[2] = {8192, 12288};   // 48 MiB of BF16, 37 MiB of FP8
+            constexpr VkDeviceSize  weightBytes = VkDeviceSize{rowsOf[0]} * columns * 2;
+            static_assert(weightBytes >= VkDeviceSize{rowsOf[1]} * (columns + columns / 32));
+            // A software rasteriser keeps the default: its times say nothing of a card, and the tests need it to take the tiles.
+            if (software || maxRange < weightBytes || groupsOfRows(rowsOf[1]) > maxGroups) return;
+            const std::uint32_t xAt = 64, wovenAt = xAt + tokens * columns, yAt = wovenAt + tokens * columns;
+            Buffer              weights, scratch;
+            VkDescriptorPool    pool    = VK_NULL_HANDLE;
+            VkCommandBuffer     trial   = VK_NULL_HANDLE;
+            VkFence             over    = VK_NULL_HANDLE;
+            const auto          release = [&] {
+                if (over != VK_NULL_HANDLE) vkDestroyFence(device, over, nullptr);
+                if (trial != VK_NULL_HANDLE) vkFreeCommandBuffers(device, commandPool, 1, &trial);
+                if (pool != VK_NULL_HANDLE) vkDestroyDescriptorPool(device, pool, nullptr);
+                destroy(weights);
+                destroy(scratch);
+            };
+            try {
+                const VkBufferUsageFlags usage = VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT;
+                weights = makeBuffer(weightBytes, usage, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT);
+                scratch = makeBuffer((VkDeviceSize{yAt} + VkDeviceSize{rowsOf[1]} * tokens) * sizeof(float), usage, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT);
+                const VkDescriptorPoolSize poolSize{VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 4};
+                VkDescriptorPoolCreateInfo poolInfo{};
+                poolInfo.sType         = VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO;
+                poolInfo.maxSets       = 1;
+                poolInfo.poolSizeCount = 1;
+                poolInfo.pPoolSizes    = &poolSize;
+                check(vkCreateDescriptorPool(device, &poolInfo, nullptr, &pool), "vkCreateDescriptorPool");
+                VkDescriptorSet             set = VK_NULL_HANDLE;
+                VkDescriptorSetAllocateInfo setInfo{};
+                setInfo.sType              = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO;
+                setInfo.descriptorPool     = pool;
+                setInfo.descriptorSetCount = 1;
+                setInfo.pSetLayouts        = &setLayout;
+                check(vkAllocateDescriptorSets(device, &setInfo, &set), "vkAllocateDescriptorSets");
+                const VkDescriptorBufferInfo buffers[4] = {{weights.buffer, 0, VK_WHOLE_SIZE}, {scratch.buffer, 0, VK_WHOLE_SIZE}, {scratch.buffer, 0, VK_WHOLE_SIZE}, {activations.buffer, 0, VK_WHOLE_SIZE}};
+                VkWriteDescriptorSet         writes[4]{};
+                for (std::uint32_t i = 0; i < 4; ++i) {
+                    writes[i].sType           = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
+                    writes[i].dstSet          = set;
+                    writes[i].dstBinding      = i;
+                    writes[i].descriptorCount = 1;
+                    writes[i].descriptorType  = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
+                    writes[i].pBufferInfo     = &buffers[i];
+                }
+                vkUpdateDescriptorSets(device, 4, writes, 0, nullptr);
+                VkCommandBufferAllocateInfo commandInfo{};
+                commandInfo.sType              = VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO;
+                commandInfo.commandPool        = commandPool;
+                commandInfo.level              = VK_COMMAND_BUFFER_LEVEL_PRIMARY;
+                commandInfo.commandBufferCount = 1;
+                check(vkAllocateCommandBuffers(device, &commandInfo, &trial), "vkAllocateCommandBuffers");
+                VkFenceCreateInfo fenceInfo{};
+                fenceInfo.sType = VK_STRUCTURE_TYPE_FENCE_CREATE_INFO;
+                check(vkCreateFence(device, &fenceInfo, nullptr, &over), "vkCreateFence");
+
+                // The seconds one submission takes, from its recording to its end.
+                const auto timed = [&](auto&& record) {
+                    const double             began = util::seconds();
+                    VkCommandBufferBeginInfo info{};
+                    info.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO;
+                    info.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
+                    check(vkBeginCommandBuffer(trial, &info), "vkBeginCommandBuffer");
+                    vkCmdBindDescriptorSets(trial, VK_PIPELINE_BIND_POINT_COMPUTE, pipelineLayout, 0, 1, &set, 0, nullptr);
+                    record();
+                    check(vkEndCommandBuffer(trial), "vkEndCommandBuffer");
+                    VkSubmitInfo submit{};
+                    submit.sType              = VK_STRUCTURE_TYPE_SUBMIT_INFO;
+                    submit.commandBufferCount = 1;
+                    submit.pCommandBuffers    = &trial;
+                    check(vkResetFences(device, 1, &over), "vkResetFences");
+                    check(vkQueueSubmit(queue, 1, &submit, over), "vkQueueSubmit");
+                    check(vkWaitForFences(device, 1, &over, VK_TRUE, UINT64_MAX), "vkWaitForFences");
+                    return util::seconds() - began;
+                };
+                const auto launch = [&](VkPipeline wanted, std::initializer_list<std::uint32_t> values, std::uint32_t across) {
+                    vkCmdBindPipeline(trial, VK_PIPELINE_BIND_POINT_COMPUTE, wanted);
+                    StepPush push{};
+                    std::copy(values.begin(), values.end(), push.values);
+                    vkCmdPushConstants(trial, pipelineLayout, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof push, &push);
+                    vkCmdDispatch(trial, across, 1, 1);
+                };
+                timed([&] {   // weights and inputs of ordinary sizes: no time depends on their values
+                    vkCmdFillBuffer(trial, weights.buffer, 0, VK_WHOLE_SIZE, 0x3C003C00U);
+                    vkCmdFillBuffer(trial, scratch.buffer, 0, VK_WHOLE_SIZE, 0x3F800000U);
+                });
+                // Enough products in a submission for its own cost, which is measured and taken off, not to decide.
+                constexpr int passes = 16, tiles = 2;
+                double        empty  = 1e30;
+                for (int i = 0; i < 4; ++i) empty = std::min(empty, timed([] {}));
+                for (std::uint32_t k = 0; k < 2; ++k) {
+                    const std::uint32_t rows = rowsOf[k];
+                    const auto perToken = [&] {
+                        for (int i = 0; i < passes; ++i) launch(k == 0 ? pipeline : fp8Pipeline, {rows, columns, 0, xAt, yAt}, groupsOfRows(rows));
+                    };
+                    const auto tile = [&] {
+                      for (int i = 0; i < tiles; ++i) {
+                        launch(weaveStep.pipeline, {tokens * columns, xAt, wovenAt, tokens, columns, columns}, (tokens * columns + 63) / 64);
+                        VkMemoryBarrier woven{};
+                        woven.sType         = VK_STRUCTURE_TYPE_MEMORY_BARRIER;
+                        woven.srcAccessMask = VK_ACCESS_SHADER_WRITE_BIT;
+                        woven.dstAccessMask = VK_ACCESS_SHADER_READ_BIT;
+                        vkCmdPipelineBarrier(trial, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, 0, 1, &woven, 0, nullptr, 0, nullptr);
+                        launch(tileStep[k].pipeline, {rows, columns, 0, wovenAt, yAt, tokens, rows}, (rows + 1) / 2);
+                      }
+                    };
+                    // A card that was idle takes several runs to reach its clocks, and the two times do not rise together: the best of
+                    // each, once three runs in a row come within a twentieth of it. Near 32 tokens the answer can still go either way
+                    // from one opening to the next: the two paths then take the same time, and give the same bits.
+                    double one = 1e30, all = 1e30;
+                    for (int round = 0, settled = 0; round < 16 && settled < 3; ++round) {
+                        const double a = std::max(timed(perToken) - empty, 1e-9) / passes, b = std::max(timed(tile) - empty, 1e-9) / tiles;
+                        settled = a <= one * 1.05 && b <= all * 1.05 && a >= one * 0.95 && b >= all * 0.95 ? settled + 1 : 0;
+                        one     = std::min(one, a);
+                        all     = std::min(all, b);
+                    }
+                    // A tile must beat the products by a margin, or noise decides; beyond 32 tokens another tile starts.
+                    const double from = std::floor(all * 1.05 / one) + 1;
+                    tilesFromOf[k]    = from > tokens ? 0 : static_cast<std::uint32_t>(std::max(from, 2.0));
+                }
+            }
+            catch (const std::runtime_error&) {   // no memory to spare for a trial: the default
+                tilesFromOf[0] = tilesFromOf[1] = Program::tilesFrom;
+            }
+            vkDeviceWaitIdle(device);
+            release();
         }
 
         ~VulkanDevice() override {
@@ -683,7 +824,8 @@ namespace {
         }
 
         bool integerDotProduct() const override { return hasIntegerDot; }
-        bool productTiles() const override { return hasTiles; }
+        bool productTiles() const override { return hasTiles && (tilesFromOf[0] != 0 || tilesFromOf[1] != 0); }
+        std::uint32_t tilesFrom(bool fp8) const override { return hasTiles ? tilesFromOf[fp8 ? 1 : 0] : 0; }
 
         void configureExperts(std::size_t latentSize, std::size_t hiddenSize, float clamp, bool quantizeActivation, std::uint32_t slots, bool integer) override {
             if (!expertArenas.empty()) throw std::runtime_error("the expert cache is already configured");
@@ -1483,10 +1625,9 @@ namespace {
                 apart(in(at[1], written), {in(at[0], read)});
                 if (n == 0) return;
                 // With room to weave them, and tokens enough, the weights are read once for 32 tokens. Below, a tile costs more than the
-                // products it replaces: it computes 32 sums whatever the tokens it has. Where a workgroup computes fewer than 64 rows the
-                // products per token are faster and the tiles start later, at what a Radeon AI PRO R9700 measured (docs/adr/0076).
-                const std::uint32_t tilesFrom = rowsOfGroup >= 64 ? Program::tilesFrom : head.kind == 0 ? 28 : 16;
-                if (hasTiles && at[4] != 0 && n >= tilesFrom && head.kind <= 1) {
+                // products it replaces: it computes 32 sums whatever the tokens it has. measureTiles() found where that turns.
+                const std::uint32_t from = head.kind <= 1 ? tilesFromOf[head.kind] : 0;
+                if (hasTiles && at[4] != 0 && from != 0 && n >= from) {
                     const std::uint32_t groups = (n + 31) / 32;
                     const std::uint64_t woven  = std::uint64_t{groups} * 32 * head.columns;
                     if (woven > UINT32_MAX || groups > maxGroupsDown) throw std::runtime_error("a step of the program is larger than the device dispatches at once");
@@ -2005,6 +2146,7 @@ namespace {
         std::vector<Store>               stores;
         StepShader                       weaveStep, tileStep[2];   // weave_tokens, then matmat_bf16 and matmat_fp8
         bool                             hasTiles = true;         // off with LOCALMIND_NO_TILES
+        std::uint32_t                    tilesFromOf[2] = {Program::tilesFrom, Program::tilesFrom};   // BF16, FP8: the fewest tokens of a tile; 0: never
         StepShader                       roundStep, quantStep, convolveStep, recurStep, gateStep, mixStep, writeStep, normStep, activationStep, addStep, rowsStep, layerStep, scoreStep, topStep, attendStep, blockQuantStep, routeStep, mixExpertsStep, expertStep, argsStep, matmulStep, encoderAttendStep;
         Buffer                           encoder, encoderUpload, encoderDownload;
         std::uint8_t *                   encoderSent = nullptr, *encoderReceived = nullptr;

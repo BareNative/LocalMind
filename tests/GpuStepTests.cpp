@@ -781,7 +781,8 @@ void productsOfSeveralTokens(lm::compute::Device& device) {
     using lm::compute::Program;
     constexpr std::uint32_t rows = 201, columns = 192, inputStride = columns + 8, outputStride = rows + 5, most = 40;
     constexpr std::uint32_t tallRows[2] = {3000, 6000}, tallTokens = 33;   // 1.1 MiB of BF16 rows, and of FP8 ones
-    if (device.productTiles()) std::printf("GPU tiles on %s\n", device.name().c_str());   // what the CI looks for
+    // What the CI looks for; the thresholds are those the adapter measured for itself.
+    if (device.productTiles()) std::printf("GPU tiles on %s, from %u tokens (BF16) and %u (FP8), 0: never\n", device.name().c_str(), device.tilesFrom(false), device.tilesFrom(true));
     std::mt19937 random(61);
     const auto   weights = halves(random, std::size_t{rows} * columns, 0.5F);
     const auto   draw    = [&](std::size_t rowsOf) {

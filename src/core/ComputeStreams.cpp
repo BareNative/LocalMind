@@ -282,6 +282,7 @@ namespace {
 
         bool          integerDotProduct() const override { return context->traits().integerDot; }
         bool          productTiles() const override { return context->traits().manyVectors; }
+        std::uint32_t tilesFrom(bool) const override { return context->traits().manyVectors ? 2 : 0; }   // as products() does
         std::uint32_t expertSlots() const override { return slotCount; }
 
         void configureExperts(std::size_t latentSize, std::size_t hiddenSize, float clamp, bool quantizeActivation, std::uint32_t slots, bool integer) override {
