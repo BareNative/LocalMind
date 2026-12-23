@@ -14,6 +14,7 @@ module;
 #include <cstdint>
 #include <cstdlib>
 #include <cstring>
+#include <exception>
 #include <memory>
 #include <span>
 #include <stdexcept>
@@ -254,17 +255,18 @@ namespace {
         /// Gives the driver the launches held back. Everything that looks at a stream, or gives it something else, comes here first.
         void flush() {
             use();
+            if (failed) std::rethrow_exception(std::exchange(failed, nullptr));
             if (held.launches.empty()) return;
             const Held now = std::exchange(held, {});
             replayed(now);
         }
-        /// The same before something is given back, where nothing may be thrown: what fails is told by the next wait. False: no context.
+        /// The same before something is given back, where nothing may be thrown: a failure is kept for the next flush(). False: no context.
         bool settle() noexcept {
             try {
                 flush();
             }
             catch (...) {
-                held.launches.clear();
+                failed = std::current_exception();
             }
             return cuda.cuCtxSetCurrent(context) == CUDA_SUCCESS;
         }
@@ -342,6 +344,7 @@ namespace {
         CUcontext        context = nullptr;   // that of the process for the device, counted by the driver
         CUmodule         module  = nullptr;
         Held               held;
+        std::exception_ptr failed;   // of launches settle() gave the driver, not told yet
         std::vector<Graph> graphs;
         std::uint64_t      clock = 0;   // of the last use of each graph
     };

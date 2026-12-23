@@ -245,6 +245,44 @@ const Scenario cudaReplay{"Launches replayed as a CUDA graph compute with the ar
     });
 }};
 
+/// Giving memory back sends the launches held until then, where nothing may be thrown.
+const Scenario cudaKept{"A CUDA launch refused while memory is given back is told by the next call", [] {
+    given("every CUDA device of the machine, and a launch without any workgroup", [&] {
+        then("the wait that follows fails once, and the next launch computes", [&] {
+            onEveryCard([](int index) {
+                const auto                  context = lm::cuda::openContext(index);
+                constexpr std::uint32_t     words   = 64;
+                auto* const                 from = static_cast<std::uint32_t*>(context->allocateHost(words * 4)), *const to = static_cast<std::uint32_t*>(context->allocateHost(words * 4));
+                const void* const           source = from;
+                void* const                 target = to;
+                const auto                  stream = context->openStream();
+                const auto                  over   = context->makeEvent();
+                const lm::streams::Argument arguments[] = {{&source, 8, 8, true}, {&target, 8, 8, true}, {&words, 4, 4, false}};
+                const auto                  ends = [&](std::uint32_t across, bool release) {
+                    void* const other = context->allocate(64);
+                    try {
+                        context->launch(stream, context->kernel("copyWords"), across, 1, arguments);
+                        if (release) context->release(other);
+                        context->record(stream, over);
+                        context->wait(over);
+                        return true;
+                    }
+                    catch (const lm::streams::Failure&) {
+                        return false;
+                    }
+                };
+                for (std::uint32_t i = 0; i < words; ++i) from[i] = i + 1, to[i] = 0;
+                expect(!ends(0, true), "the refusal is not lost");
+                expect(ends(1, true) && std::equal(from, from + words, to), "it is told once");
+                context->dropEvent(over);
+                context->closeStream(stream);
+                context->releaseHost(from);
+                context->releaseHost(to);
+            });
+        });
+    });
+}};
+
 /// A kernel is launched without waiting: what it does wrong is only known later, by the event that follows it. The driver then refuses
 /// CUDA to the whole process, hence a scenario that only runs when it is asked for, alone.
 const Scenario cudaLost{"A CUDA kernel that fails is told by the wait that follows, and Vulkan takes over", [] {
