@@ -130,8 +130,8 @@ autre programme sur la carte :
 | VRAM allouée (comptée) | 14,6 Go | 14,6 Go |
 | Chargement | 65 s | 63 s |
 
-Les deux écrivent le même texte. Une course par bras ne départage pas des écarts de cette taille : sans rien changer, l'écart médian de CUDA a varié de
-448 à 768 ms d'une course à l'autre. Ce que les graphes y ajoutent est dans
+Les deux écrivent le même texte. Une course par bras ne départage pas des écarts de cette taille : toujours sans graphes, quatre
+autres courses de CUDA, de 64 jetons, ont donné un écart médian de 592 à 768 ms. Ce que les graphes y ajoutent est dans
 l'[ADR 0078](../adr/0078-rejouer-les-lancements-par-graphes-cuda.md).
 
 Produits seuls, une ligne par groupe, même carte et même quantile que plus haut :
