@@ -89,3 +89,4 @@ qui suit les choix existants n'en demande pas.
 | [0068](0068-decoder-une-fois-les-lignes-du-tronc.md) | Décoder une fois les lignes du tronc pour plusieurs vecteurs, sans fusion hors d'AVX2 | proposée |
 | [0069](0069-poids-w4a8-non-signes-sur-x86.md) | Donner aux produits W4A8 de x86 des poids non signés | proposée |
 | [0070](0070-hip-reste-au-choix-de-l-utilisateur.md) | HIP reste au choix de l'utilisateur, et Vulkan le défaut sur les cartes AMD | proposée |
+| [0072](0072-metal-par-le-peripherique-a-flux.md) | Parler à Metal depuis C++, par le périphérique à flux écrit pour HIP | proposée |

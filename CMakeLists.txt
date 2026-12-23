@@ -15,10 +15,14 @@ include(Cppmcache)
 include(Dependencies)
 include(Shaders)
 include(Hip)
+include(Metal)
 
 option(LOCALMIND_NATIVE "Tune the CPU kernels for the build machine (-march=native, /arch:AVX2 with MSVC)" ON)
 option(LOCALMIND_VULKAN "Build the Vulkan compute backend and the GPU probes" ON)
 option(LOCALMIND_HIP "Build the HIP compute backend for AMD GPUs (Linux; needs the HIP headers, not the runtime)" OFF)
+if(APPLE)
+    option(LOCALMIND_METAL "Build the Metal compute backend for Apple GPUs (macOS)" ON)
+endif()
 option(LOCALMIND_BUILD_TESTS "Build the unit tests" ON)
 
 find_package(Threads REQUIRED)
@@ -42,7 +46,7 @@ endif()
 add_library(localmind_core STATIC)
 # Results of a benchmark only compare between builds of the same type and flags (lm.records).
 # Each configuration has its own flags, and a multi-config generator only knows at build time which one it builds.
-set(build_flags "${CMAKE_CXX_FLAGS} native=${LOCALMIND_NATIVE} vulkan=${LOCALMIND_VULKAN} hip=${LOCALMIND_HIP}")
+set(build_flags "${CMAKE_CXX_FLAGS} native=${LOCALMIND_NATIVE} vulkan=${LOCALMIND_VULKAN} hip=${LOCALMIND_HIP} metal=${LOCALMIND_METAL}")
 foreach(config IN ITEMS Release Debug RelWithDebInfo MinSizeRel)
     string(TOUPPER "${config}" upper)
     string(APPEND build_flags " $<$<CONFIG:${config}>:${CMAKE_CXX_FLAGS_${upper}}>")
@@ -80,6 +84,7 @@ target_sources(localmind_core
         src/core/Tokenizer.cppm
         src/core/Kernels.cppm
         src/core/Streams.cppm
+        src/core/Metal.cppm
         src/core/Compute.cppm
         src/core/Engine.cppm
         src/core/OpenAi.cppm
@@ -102,6 +107,7 @@ target_sources(localmind_core
         src/core/UploadRoutes.cpp
         src/core/HipRuntime.cpp
         src/core/HipContext.cpp
+        src/core/MetalContext.cpp
         src/core/HubClient.cpp
         src/core/ImagePng.cpp
         src/core/ImageJpeg.cpp
@@ -135,6 +141,11 @@ if(LOCALMIND_HIP)
     target_include_directories(localmind_core SYSTEM PRIVATE "${hip_include}")
     target_link_libraries(localmind_core PRIVATE ${CMAKE_DL_LIBS})
     localmind_add_hip_kernels(localmind_core src/core/hip/common.hip src/core/hip/products.hip src/core/hip/encoder.hip src/core/hip/experts.hip src/core/hip/steps.hip)
+endif()
+if(LOCALMIND_METAL)
+    set_source_files_properties(src/core/MetalContext.cpp PROPERTIES COMPILE_DEFINITIONS "LOCALMIND_METAL=1")
+    target_link_libraries(localmind_core PRIVATE "-framework Metal" "-framework Foundation" objc)
+    localmind_add_metal_kernels(localmind_core src/core/metal/common.metal)
 endif()
 if(MSVC)
     # Every unit that imports the modules must be compiled with the same /utf-8 as they were, or MSVC warns (C5050).
@@ -202,6 +213,7 @@ if(LOCALMIND_BUILD_TESTS)
         tests/CoreTests.cpp
         tests/DeviceTests.cpp
         tests/HipTests.cpp
+        tests/MetalTests.cpp
         tests/LayoutTests.cpp
         tests/ScratchTests.cpp
         tests/SegmentTests.cpp
