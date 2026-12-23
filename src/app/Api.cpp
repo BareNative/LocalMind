@@ -440,6 +440,7 @@ namespace {
         for (const auto& g : s.inventory.gpus) context.gpu = context.gpu || g.vulkanIndex >= 0;
         context.hip     = hip::built();
         context.metal   = metal::built();
+        context.cuda    = cuda::built();
         context.adapter = s.defaultGpu();
         context.cores   = s.inventory.cpu.physicalCores;
         context.threads = s.inventory.cpu.logicalCores;
@@ -876,6 +877,7 @@ namespace {
         for (const auto& g : s.inventory.gpus) context.gpu = context.gpu || g.vulkanIndex >= 0;
         context.hip     = hip::built();
         context.metal   = metal::built();
+        context.cuda    = cuda::built();
         context.adapter = s.defaultGpu();
         context.cores   = s.inventory.cpu.physicalCores;
         context.threads = s.inventory.cpu.logicalCores;

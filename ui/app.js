@@ -317,7 +317,7 @@ function renderEngine(state) {
             (state.description && !state.description.expertArenaSlots ? " · fichiers projetés en mémoire : les lectures du SSD par le système ne sont pas comptées" : "");
     }
     const d = state.description;
-    const gpuApi = { vulkan: "", hip: " (HIP)", metal: " (Metal)" }[d?.backend];   // undefined: the processor, or the scripted engine
+    const gpuApi = { vulkan: "", cuda: " (CUDA)", hip: " (HIP)", metal: " (Metal)" }[d?.backend];   // undefined: the processor, or the scripted engine
     $("engine-backend").textContent = d ? (gpuApi !== undefined ? `GPU · ${d.device.replace(/\s*\(.*\)/, "")}${gpuApi} · ${gio(d.vramBytes)} en VRAM${d.deviceFallback ? ` · Vulkan à la place de l’API demandée : ${d.deviceFallback}` : ""}` : `CPU · ${d.threads} fils d'exécution`) : "";
     const served = stats.expertHits + stats.expertMisses;
     $("cache-box").hidden = !stats.cacheSlots;

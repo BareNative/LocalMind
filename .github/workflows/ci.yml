@@ -497,3 +497,8 @@ jobs:
           build/localmind --cuda | tee cuda.json
           python3 -c "import json; r = json.load(open('cuda.json')); assert r['built'] and r['unavailable'] and not r['devices']"
           if ldd build/localmind | grep -iE "cuda|nvrtc"; then echo "the executable is linked to CUDA"; exit 1; fi
+
+      - name: Fall back to Vulkan
+        run: |
+          VK_DRIVER_FILES=/usr/share/vulkan/icd.d/lvp_icd.json LOCALMIND_TEST_SOFTWARE_GPU=1 build/localmind_tests --exact "An engine asked for an API that cannot run computes with Vulkan and says why" | tee fallback.log
+          grep -q "CUDA asked for on" fallback.log

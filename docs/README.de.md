@@ -68,6 +68,7 @@ Die Oberfläche ist derzeit auf Französisch.
 | OpenAI-kompatible HTTP-API (Streaming, getrennter Gedankengang, Funktionsaufrufe) | funktioniert lokal; mit dem Python-Client von OpenAI getestet |
 | Vulkan-GPU-Engine: Rumpf und Kopf im VRAM, Experten-Cache bei Bedarf gefüllt, fehlende Experten rechnet die CPU | funktioniert auf Radeon (RADV), auf einer GeForce RTX 4060 Ti (Windows) und auf einem Apple M2 mit 16 GB (MoltenVK), dort ohne Experten-Cache; noch nicht auf Intel erprobt |
 | HIP-Engine für AMD-Karten, gewählt mit `--device-api hip` ([Messungen](inference/hip.md), auf Französisch) | optional, nur unter Linux, gebaut mit `-DLOCALMIND_HIP=ON`; nur auf einer Radeon AI PRO R9700 erprobt; kehrt mit Angabe des Grundes zu Vulkan zurück, wenn sie nicht laufen kann |
+| CUDA-Engine für NVIDIA-Karten, gewählt mit `--device-api cuda` | optional, unter Linux und Windows, gebaut mit `-DLOCALMIND_CUDA=ON`; nur auf einer GeForce RTX 4060 Ti erprobt; kehrt mit Angabe des Grundes zu Vulkan zurück, wenn sie nicht laufen kann |
 | Metal-Engine für Apple-Chips, gewählt mit `--device-api metal` ([Messungen](inference/metal.md), auf Französisch) | standardmäßig gebaut, ab macOS 15; nur auf einem M2 erprobt; kehrt mit Angabe des Grundes zu Vulkan zurück, wenn sie nicht laufen kann |
 | Multi-Token-Vorhersage (MTP): drei Entwurfstoken, die der Rumpf prüft | funktioniert; schneller auf der CPU, ohne Gewinn auf der GPU, wo sie deshalb nicht geladen wird ([ADR 0010](adr/0010-charger-le-drafter-la-ou-il-accelere.md), [ADR 0025](adr/0025-mtp-quand-la-carte-ne-garde-qu-une-partie-des-experts.md)) |
 | SSD-Ebene: Experten, die nicht in den RAM passen, werden per Direktzugriff in eine RAM-Arena gelesen ([ADR 0013](adr/0013-lectures-directes-des-experts.md)) | funktioniert unter Linux, Windows und macOS |
@@ -146,6 +147,9 @@ wenn es gefunden wird (`-DLOCALMIND_CPPMCACHE=<Pfad>`, um es anzugeben, `OFF`, u
 
 `-DLOCALMIND_HIP=ON` ergänzt unter Linux das HIP-Backend für AMD-Karten: Zum Bauen
 werden die Header von HIP 7 (`libamdhip64-dev`) benötigt, ROCm erst bei der Benutzung.
+
+`-DLOCALMIND_CUDA=ON` ergänzt unter Linux und Windows das CUDA-Backend für NVIDIA-Karten: Zum Bauen
+wird das Toolkit CUDA 12 oder 13 benötigt, zum Ausführen nur der Treiber der Karte.
 
 ### Ausführen
 
