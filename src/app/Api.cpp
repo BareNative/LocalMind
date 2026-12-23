@@ -31,6 +31,7 @@
 import lm.bench;
 import lm.timeline;
 import lm.engine;
+import lm.cuda;
 import lm.hip;
 import lm.metal;
 import lm.hub;
@@ -1027,6 +1028,7 @@ namespace {
                 .set("modelsDirectory", s.hub->modelsDirectory());
         }
         if (method == "hip") return hip::report(hip::runtime(), s.inventory);
+        if (method == "cuda") return cuda::report(cuda::runtime(), s.inventory);
         if (method == "metal") return metal::report(metal::runtime());
         if (method == "bench") {
             {
