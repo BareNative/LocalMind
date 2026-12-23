@@ -2,7 +2,7 @@
 // Author: Ambroise Leclerc
 // Created: 2026-12-22
 //
-// LocalMind — HIP kernels
+// LocalMind — kernels of HIP and CUDA
 // Role: Routed experts: products with MXFP4 weights on floats or int8 activations, the activation between them and its roundings.
 // Thread: GPU invocations, 64 per workgroup | Alloc: none
 // LLM: The arithmetic and the order of sums of matvec_mxfp4.comp, routed_expert.comp, matvec_w4a8.comp and quantize_int8.comp. An expert outside the cache computes nothing: its slot is not an address
@@ -73,15 +73,6 @@ __device__ __forceinline__ int doubled(uint codes) {
     const uint nonZero = ((size + 0x7F7F7F7Fu) >> 7) & 0x01010101u;   // -0 stays 0
     const uint minus   = (x >> 3) & nonZero;
     return static_cast<int>((size ^ (minus * 0xFFu)) + minus);        // two's complement, byte by byte
-}
-
-// sum + the four products of signed bytes. GFX11 replaced the instruction by one that takes the signs as operands.
-__device__ __forceinline__ int dot4(int a, int b, int sum) {
-#if MIXED_SIGN_DOT
-    return __builtin_amdgcn_sudot4(true, a, true, b, sum, false);
-#else
-    return __builtin_amdgcn_sdot4(a, b, sum, false);
-#endif
 }
 
 // `x`: eight words of int8 per group and expert, `scales` one float per group.

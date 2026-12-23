@@ -2,7 +2,7 @@
 // Author: Ambroise Leclerc
 // Created: 2026-12-22
 //
-// LocalMind — HIP kernels
+// LocalMind — kernels of HIP and CUDA
 // Role: The steps of a program between its products: residual streams, norms, GDP mixer, FP8 cache, sparse attention, routing.
 // Thread: GPU invocations, 64 per workgroup | Alloc: none
 // LLM: One kernel per step, or per pass of a step, with the arithmetic and the order of the sums of the shader of the same name; each reads its flag first (a stopped program computes nothing). What each touches is what footprint() declares

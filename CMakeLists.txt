@@ -118,6 +118,7 @@ target_sources(localmind_core
         src/core/HipRuntime.cpp
         src/core/HipContext.cpp
         src/core/CudaRuntime.cpp
+        src/core/CudaContext.cpp
         src/core/MetalContext.cpp
         src/core/HubClient.cpp
         src/core/ImagePng.cpp
@@ -151,13 +152,16 @@ if(LOCALMIND_HIP)
     set_source_files_properties(src/core/HipRuntime.cpp src/core/HipContext.cpp PROPERTIES COMPILE_DEFINITIONS "LOCALMIND_HIP=1;__HIP_PLATFORM_AMD__=1")
     target_include_directories(localmind_core SYSTEM PRIVATE "${hip_include}")
     target_link_libraries(localmind_core PRIVATE ${CMAKE_DL_LIBS})
-    localmind_add_hip_kernels(localmind_core src/core/hip/common.hip src/core/hip/products.hip src/core/hip/encoder.hip src/core/hip/experts.hip src/core/hip/steps.hip)
+    localmind_add_hip_kernels(localmind_core src/core/hip/platform.hip src/core/hip/common.hip src/core/hip/products.hip src/core/hip/encoder.hip src/core/hip/experts.hip src/core/hip/steps.hip)
 endif()
 if(LOCALMIND_CUDA)
     # The units that see the SDK, and they alone.
-    set_source_files_properties(src/core/CudaRuntime.cpp PROPERTIES COMPILE_DEFINITIONS "LOCALMIND_CUDA=1")
+    set(cuda_rows 1)   # of a matrix, that one workgroup computes (docs/inference/cuda.md)
+    set_source_files_properties(src/core/CudaRuntime.cpp src/core/CudaContext.cpp PROPERTIES COMPILE_DEFINITIONS "LOCALMIND_CUDA=1;LOCALMIND_CUDA_ROWS=${cuda_rows}")
     target_include_directories(localmind_core SYSTEM PRIVATE "${cuda_include}")
     target_link_libraries(localmind_core PRIVATE ${CMAKE_DL_LIBS})
+    # All but the platform is shared with HIP.
+    localmind_add_cuda_kernels(localmind_core ${cuda_rows} src/core/cuda/platform.cu src/core/hip/common.hip src/core/hip/products.hip src/core/hip/encoder.hip src/core/hip/experts.hip src/core/hip/steps.hip src/core/cuda/tiles.cu)
 endif()
 if(LOCALMIND_METAL)
     set_source_files_properties(src/core/MetalContext.cpp PROPERTIES COMPILE_DEFINITIONS "LOCALMIND_METAL=1")
