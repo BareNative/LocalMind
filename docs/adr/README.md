@@ -93,3 +93,4 @@ qui suit les choix existants n'en demande pas.
 | [0072](0072-metal-par-le-peripherique-a-flux.md) | Parler à Metal depuis C++, par le périphérique à flux écrit pour HIP | proposée |
 | [0073](0073-prompts-metal-par-tuiles.md) | Lire les prompts sur Metal par nos tuiles, sans MLX ni opérations tensorielles | proposée |
 | [0074](0074-experts-en-memoire-partagee.md) | Écrire les experts là où le GPU Apple les lit | proposée |
+| [0075](0075-une-ligne-par-groupe-sur-les-cartes-amd-dediees.md) | Une ligne par groupe de travail sur les cartes AMD dédiées, 64 ailleurs | proposée |

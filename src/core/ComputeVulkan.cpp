@@ -147,16 +147,23 @@ namespace {
         if (result != VK_SUCCESS) throw std::runtime_error(std::string("Vulkan: ") + what + " failed (" + std::to_string(result) + ")");
     }
 
+    /// The rows of a matrix a workgroup computes when nobody chose. One was measured faster on a discrete card of AMD (docs/adr/0075); the
+    /// others keep the 64 that suited an integrated adapter (#35) until somebody measures them.
+    std::uint32_t chosenRows(const VkPhysicalDeviceProperties& adapter) {
+        constexpr std::uint32_t amd = 0x1002;
+        return adapter.vendorID == amd && adapter.deviceType == VK_PHYSICAL_DEVICE_TYPE_DISCRETE_GPU ? 1 : maxRowsPerGroup;
+    }
+
     class VulkanDevice final : public Device, private execution::Driver {
     public:
         VulkanDevice(int vulkanIndex, std::uint64_t bindingRange, HostMemory hostMemory, std::uint32_t wantedRows) : flushAlways(hostMemory == HostMemory::flushed) {
             if (wantedRows > maxRowsPerGroup) throw std::runtime_error("a workgroup computes at most 64 rows of a matrix");
-            rowsOfGroup = wantedRows != 0 ? wantedRows : maxRowsPerGroup;
             physical = static_cast<VkPhysicalDevice>(hw::vulkanPhysicalDevice(vulkanIndex));
             if (physical == VK_NULL_HANDLE) throw std::runtime_error("no such Vulkan adapter");
             VkPhysicalDeviceProperties properties{};
             vkGetPhysicalDeviceProperties(physical, &properties);
             deviceName = properties.deviceName;
+            rowsOfGroup = wantedRows != 0 ? wantedRows : chosenRows(properties);
             atom       = std::max<VkDeviceSize>(properties.limits.nonCoherentAtomSize, 1);
             maxRange   = properties.limits.maxStorageBufferRange;
             if (bindingRange != 0) maxRange = std::min<VkDeviceSize>(maxRange, bindingRange);
