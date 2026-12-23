@@ -235,6 +235,43 @@ const Scenario expertDestinations{"An expert read from a file straight into its 
     });
 }};
 
+const Scenario storedWhileComputed{"An expert stored while its slot is computed leaves the results of the one before", [] {
+    given("every Metal device LocalMind computes on, with experts in shared memory", [&] {
+        then("each batch has the experts its slots held when it was submitted", [&] {
+            const std::vector<std::vector<std::uint8_t>> experts{expertBytes(1), expertBytes(2)};
+            const std::vector<float>                     input(latentSize, 0.5F);
+            std::array<std::uint32_t, 10>                slots{};
+            std::iota(slots.begin(), slots.end(), 0U);
+            const auto all = [&](std::size_t which) {
+                std::vector<lm::compute::Device::ExpertUpload> out;
+                for (const auto slot : slots) out.push_back(uploadOf(slot, experts[which]));
+                return out;
+            };
+            for (const int index : usable()) {
+                const auto device = lm::compute::openMetal(index, true);
+                device->configureExperts(latentSize, hiddenSize, 16.0F, true, 10);
+                std::array<std::vector<float>, 2> expected;
+                for (std::size_t which : {0, 1}) {
+                    expected[which].resize(slots.size() * latentSize);
+                    device->storeExperts(all(which));
+                    device->submitExperts(slots, input.data());
+                    device->collectExperts(expected[which].data());
+                }
+                expect(expected[0] != expected[1], "two experts that differ");
+                bool kept = true;
+                for (std::size_t round = 0; round < 20; ++round) {   // the slots hold the second when the first is stored over it, and so on
+                    std::vector<float> got(slots.size() * latentSize);
+                    device->submitExperts(slots, input.data());
+                    device->storeExperts(all(round % 2));
+                    device->collectExperts(got.data());
+                    kept = kept && got == expected[1 - round % 2];
+                }
+                expect(kept, "a batch never reads an expert stored after it");
+            }
+        });
+    });
+}};
+
 const Scenario arenaCost{"Cost of private and shared expert arenas on Metal", [] {
     given("LOCALMIND_TEST_TIMING and every Metal device LocalMind computes on", [&] {
         then("experts stored, then computed, with the processor idle and with its threads reading memory", [&] {

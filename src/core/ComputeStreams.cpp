@@ -486,7 +486,7 @@ namespace {
             std::memcpy(to + codes + scales, u.w2, codes);
             std::memcpy(to + 2 * codes + scales, u.scale2, scales);
         }
-        /// Before the processor writes in place: a copy on the main stream comes after what the stream was given, a write does not.
+        /// Before the processor writes in place: a write comes before whatever still runs, on either stream.
         void settle() {
             begin();
             mainOpen = false;
@@ -495,6 +495,10 @@ namespace {
                 if (!slot.out) continue;
                 waitFor(slot.over, done.programWait);
                 finishProgram(slot);
+            }
+            if (expertsRunning) {
+                waitFor(expertOver, done.expertWait);
+                finishExperts();
             }
         }
 

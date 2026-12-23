@@ -22,7 +22,7 @@ Dans chaque course, le calcul en mémoire partagée est de 0 à 3 % plus lent.
 
 ## Décision
 
-- Les **arènes d'experts sont partagées** : `storeExperts()` écrit en place, une fois les programmes en vol finis.
+- Les **arènes d'experts sont partagées** : `storeExperts()` écrit en place, une fois finis les programmes et les experts en vol.
 - Le **tronc reste privé** : il est écrit une fois et lu à chaque jeton.
 - `Device::expertDestination()` donne l'emplacement d'un expert en mémoire du processeur, pour qu'une lecture du disque puisse y
   arriver directement (#174). Elle est vide quand le périphérique n'a pas de mémoire partagée.
