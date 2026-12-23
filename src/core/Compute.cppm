@@ -4,9 +4,9 @@
 //
 // LocalMind — core
 // Role: GPU compute device: weight matrices kept in VRAM, the products the engine runs on them, the two operations of the vision encoder, and the programs that chain those products with
-// the steps between them without coming back to the host, Vulkan for every vendor, or HIP for AMD.
+// the steps between them without coming back to the host, Vulkan for every vendor, HIP for AMD or Metal for Apple.
 // Thread: single (the engine serialises its calls) | Alloc: heap-init (arenas at load)
-// LLM: Implemented by ComputeVulkan.cpp and ComputeHip.cpp, and ComputeProgram.cpp for what needs no device; a step declares in footprint() all it touches, which the Vulkan backend checks as it records it; every product and every step of a program must match the CPU kernels of Kernels.cppm (the products of GGUF blocks: up to the order of the sums) (tests/KernelTests.cpp, tests/GpuStepTests.cpp)
+// LLM: Implemented by ComputeVulkan.cpp and ComputeStreams.cpp, and ComputeProgram.cpp for what needs no device; a step declares in footprint() all it touches, which the Vulkan backend checks as it records it; every product and every step of a program must match the CPU kernels of Kernels.cppm (the products of GGUF blocks: up to the order of the sums) (tests/KernelTests.cpp, tests/GpuStepTests.cpp)
 
 module;
 #include <array>
@@ -16,6 +16,7 @@ module;
 #include <memory>
 #include <span>
 #include <string>
+#include <string_view>
 #include <vector>
 export module lm.compute;
 import lm.segment;
@@ -314,6 +315,11 @@ public:
         const std::uint8_t *w1, *scale1, *w2, *scale2;
     };
     virtual void storeExperts(std::span<const ExpertUpload> uploads) = 0;
+    /// Where the four tensors of a slot can be written by the processor, or read from a file, one after the other as ExpertUpload gives
+    /// them; empty when only storeExperts() reaches the slot. Nothing submitted may use the slot until they are.
+    /// Slots follow one another without padding: they start on a page when their size is a whole number of pages, as that of Mistral 5 is. A
+    /// reader that needs an alignment checks the address.
+    virtual std::span<std::uint8_t> expertDestination(std::uint32_t /*slot*/) { return {}; }
     /// Starts the evaluation of the experts in `slots` on `latent` (already quantised when the model asks for it)
     /// and returns at once; collectExperts() waits and gives one output of `latent` floats per slot, in order.
     /// Between the two, run() may be called: the experts share nothing with the products.
@@ -345,16 +351,25 @@ std::unique_ptr<Device> open(int vulkanIndex, std::uint64_t bindingRange = 0, Ho
 /// Opens the device of that index of lm::hip::runtime(); throws std::runtime_error with the reason when it cannot. The host memory it
 /// shares is always coherent, and an address has 64 bits there: neither HostMemory nor a binding range applies.
 std::unique_ptr<Device> openHip(int hipIndex);
+/// The same with the device of that index of lm::metal::runtime().
+/// `shareExperts`: the processor writes the experts in place, where the device computes them, rather than staging a copy for the device
+/// (docs/adr/0074).
+std::unique_ptr<Device> openMetal(int metalIndex, bool shareExperts = true);
 /// The API a device is driven by.
-enum class Api { vulkan, hip };
+enum class Api { vulkan, hip, metal };
+/// "vulkan", "hip" or "metal", as the settings, the engines and the reports write it.
+std::string_view nameOf(Api api);
+/// The API of that name; Vulkan for any other.
+Api apiNamed(std::string_view name);
 /// What openWith() gave: the device, the API it runs on, and why it is not the one asked for (in French; empty when it is).
 struct Opened {
     std::unique_ptr<Device> device;
     Api                     api = Api::vulkan;
     std::string             instead;
 };
-/// Opens the adapter of that Vulkan index through the API asked for. HIP drives the card at the same place of the machine; when it cannot
-/// (LocalMind built without it, no runtime, a card it does not take, kernels that do not compile), Vulkan does, and `instead` says why.
+/// Opens the adapter of that Vulkan index through the API asked for. HIP drives the card at the same place of the machine, Metal the
+/// device of the same name; when they cannot (LocalMind built without them, no runtime, a card they do not take, kernels that do not
+/// compile), Vulkan does, and `instead` says why.
 Opened openWith(Api wanted, int vulkanIndex, HostMemory hostMemory = HostMemory::asFound);
 
 /// True when LocalMind was built with the GPU engine.

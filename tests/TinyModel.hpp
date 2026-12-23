@@ -37,6 +37,7 @@ struct Shape {
     std::size_t dim = 64, vocabulary = 272;
     std::size_t gdpHeads = 2, keyDim = 8, valueDim = 8, updates = 3;
     std::size_t queryHeads = 2, headDim = 32, topK = 8, indexHeads = 2, indexDim = 16;
+    std::size_t maxPositions = 4096;
     std::size_t experts = 8, expertsPerToken = 2, latent = 32, hidden = 64, denseHidden = 96;
     /// Two blocks of each mixer, with a dense feed-forward and a mixture of experts behind each kind.
     std::string pattern = "M-*EME*-";
@@ -118,7 +119,7 @@ private:
                  (s.vision ? "\"vision_encoder\":{\"patch_size\":2,\"spatial_merge_size\":2,\"hidden_size\":32,\"intermediate_size\":48,\"num_hidden_layers\":1,\"num_attention_heads\":2,\"num_channels\":3,"
                              "\"rope_theta\":10000.0,\"mm_projector_id\":\"patch_merge\",\"adapter_bias\":false,\"add_pre_mm_projector_layer_norm\":true,\"projector_gelu_tanh_approximate\":true},"
                            : "") +
-                 "\"dim\":" + n(s.dim) + ",\"vocab_size\":" + n(s.vocabulary) + ",\"norm_eps\":1e-05,\"max_position_embeddings\":4096,\"n_heads\":" + n(s.queryHeads) + ",\"n_kv_heads\":1,\"head_dim\":" + n(s.headDim) +
+                 "\"dim\":" + n(s.dim) + ",\"vocab_size\":" + n(s.vocabulary) + ",\"norm_eps\":1e-05,\"max_position_embeddings\":" + n(s.maxPositions) + ",\"n_heads\":" + n(s.queryHeads) + ",\"n_kv_heads\":1,\"head_dim\":" + n(s.headDim) +
                  ",\"dsa\":{\"topk\":" + n(s.topK) + ",\"n_heads\":" + n(s.indexHeads) + ",\"head_dim\":" + n(s.indexDim) + ",\"norm_eps\":1e-06}" +
                  ",\"moe\":{\"num_experts\":" + n(s.experts) + ",\"num_experts_per_tok\":" + n(s.expertsPerToken) + ",\"num_shared_experts\":1,\"expert_latent_dim\":" + n(s.latent) + ",\"expert_hidden_dim\":" + n(s.hidden) +
                  ",\"routed_scale\":1.5,\"router_bias_space\":\"score\"}" +

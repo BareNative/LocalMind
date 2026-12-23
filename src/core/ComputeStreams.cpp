@@ -3,9 +3,9 @@
 // Created: 2026-12-22
 //
 // LocalMind — core
-// Role: HIP compute device (AMD): weights in device memory, matrix products, programs of steps, routed experts and the operations of the vision encoder.
+// Role: Compute device over the streams of lm.streams (HIP, Metal): weights in device memory, matrix products, programs of steps, routed experts and the operations of the vision encoder.
 // Thread: single (the engine serialises its calls) | Alloc: heap-init (arenas at load)
-// LLM: The kernels are in hip/*.hip and follow the shaders of shaders/*.comp, order of sums included except in the BF16 and FP8 products; no type of the HIP SDK comes here (lm.hip hides it), so this unit builds everywhere
+// LLM: Nothing here depends on the API: each backend gives a kernel of every name used here (hip/*.hip, metal/*.metal), which follows the shader of shaders/*.comp, order of sums included except in the BF16 and FP8 products. No type of an SDK comes here, so this unit builds everywhere
 
 module;
 #include <algorithm>
@@ -24,6 +24,7 @@ module;
 #include <stop_token>
 #include <string>
 #include <thread>
+#include <type_traits>
 #include <utility>
 #include <vector>
 module lm.compute;
@@ -32,7 +33,9 @@ import lm.hip;
 import lm.hw;
 import lm.kernels;
 import lm.layout;
+import lm.metal;
 import lm.segment;
+import lm.streams;
 import lm.timeline;
 import lm.util;
 
@@ -44,8 +47,9 @@ namespace {
     class Memory {
     public:
         Memory() = default;
-        static Memory onDevice(hip::Context& context, std::uint64_t bytes) { return {context, context.allocate(bytes), bytes, false}; }
-        static Memory onHost(hip::Context& context, std::uint64_t bytes) { return {context, context.allocateHost(bytes), bytes, true}; }
+        static Memory onDevice(streams::Context& context, std::uint64_t bytes) { return {context, context.allocate(bytes), bytes, false}; }
+        static Memory shared(streams::Context& context, std::uint64_t bytes) { return {context, context.allocateShared(bytes), bytes, false}; }
+        static Memory onHost(streams::Context& context, std::uint64_t bytes) { return {context, context.allocateHost(bytes), bytes, true}; }
         Memory(Memory&& other) noexcept { *this = std::move(other); }
         Memory& operator=(Memory&& other) noexcept {
             std::swap(owner, other.owner);
@@ -67,17 +71,18 @@ namespace {
         std::uint64_t bytes() const { return size; }
 
     private:
-        Memory(hip::Context& context, void* memory, std::uint64_t bytes, bool onHostSide) : owner(&context), at(memory), size(bytes), host(onHostSide) {}
-        hip::Context* owner = nullptr;
+        Memory(streams::Context& context, void* memory, std::uint64_t bytes, bool onHostSide) : owner(&context), at(memory), size(bytes), host(onHostSide) {}
+        streams::Context* owner = nullptr;
         void*         at    = nullptr;
         std::uint64_t size  = 0;
         bool          host  = false;
     };
 
-    class HipDevice final : public Device, private execution::Driver {
+    class StreamDevice final : public Device, private execution::Driver {
     public:
-        explicit HipDevice(std::unique_ptr<hip::Context> opened) : context(std::move(opened)) {
-            rowsPerGroup = context->target().rowsPerGroup;
+        /// `share`: experts in memory the processor writes in place, where the device has some.
+        explicit StreamDevice(std::unique_ptr<streams::Context> opened, bool share = false) : context(std::move(opened)), shareExperts(share && context->traits().sharedMemory) {
+            rowsPerGroup = context->traits().rowsPerGroup;
             main         = context->openStream();
             mainOver     = context->makeEvent();
             staging      = hostMemory(stagingBytes);
@@ -85,7 +90,7 @@ namespace {
             results      = hostMemory(std::uint64_t{ioFloats} * sizeof(float));
             activations  = deviceMemory(std::uint64_t{maxActivations} * activationEntries * sizeof(float));
         }
-        ~HipDevice() override {
+        ~StreamDevice() override {
             try {
                 tickets.drain();
                 finishMain();
@@ -94,15 +99,15 @@ namespace {
             }
             for (ProgramSlot& slot : programSlots) {
                 context->dropEvent(slot.over);
-                for (hip::Event mark : slot.marks) context->dropEvent(mark);
+                for (streams::Event mark : slot.marks) context->dropEvent(mark);
             }
             context->dropEvent(expertOver);
             context->closeStream(expertStream);
             context->dropEvent(mainOver);
             context->closeStream(main);
         }
-        HipDevice(const HipDevice&)            = delete;
-        HipDevice& operator=(const HipDevice&) = delete;
+        StreamDevice(const StreamDevice&)            = delete;
+        StreamDevice& operator=(const StreamDevice&) = delete;
 
         // --- Matrices --------------------------------------------------------------------------------------------------
 
@@ -154,7 +159,12 @@ namespace {
             begin();
             for (const Placed& p : placed) std::memcpy(staging.as<float>() + p.offset, p.x, std::size_t{p.columns} * sizeof(float));
             transfer(inputs.as<float>(), staging.as<float>(), sent);
-            for (std::size_t i = 0; i < operations.size(); ++i) product(main, matrices[operations[i].matrix.value], nullptr, inputs.as<float>() + from[i], results.as<float>() + to[i]);
+            for (std::size_t i = 0, next = 0; i < operations.size(); i = next) {
+                const Matrix& m = matrices[operations[i].matrix.value];
+                // The results follow one another; so do inputs that are not given twice.
+                for (next = i + 1; next < operations.size() && operations[next].matrix.value == operations[i].matrix.value && from[next] == from[next - 1] + m.columns;) ++next;
+                products(m, inputs.as<float>() + from[i], results.as<float>() + to[i], narrow(next - i));
+            }
             finishImmediate();
             const double began = util::seconds();
             for (std::size_t i = 0; i < operations.size(); ++i) std::memcpy(operations[i].y, results.as<float>() + to[i], std::size_t{matrices[operations[i].matrix.value].rows} * sizeof(float));
@@ -179,8 +189,9 @@ namespace {
                 }
                 std::memcpy(encoderUpload.as(encoderWeightBytes), x + at * columns, part * columns * sizeof(float));
                 context->copy(main, encoder.as(encoderWeightBytes), encoderUpload.as(encoderWeightBytes), part * columns * sizeof(float));
-                launch(main, "encoderMatmul", groups(rows, 32), groups(part, 32), encoder.as<const void>(), encoder.as<const void>(encoderWeightBytes), encoder.as<void>(encoderWeightBytes + encoderIoBytes),
-                       narrow(rows), narrow(columns), narrow(part));
+                const bool tiles = context->traits().manyVectors;   // the kernel of a prompt serves here too
+                launch(main, tiles ? "matmatBf16" : "encoderMatmul", groups(rows, tiles ? streams::Traits::tileRows : 32), groups(part, tiles ? streams::Traits::tileVectors : 32), encoder.as<const void>(),
+                       encoder.as<const void>(encoderWeightBytes), encoder.as<void>(encoderWeightBytes + encoderIoBytes), narrow(rows), narrow(columns), narrow(part));
                 context->copy(main, encoderDownload.as(), encoder.as(encoderWeightBytes + encoderIoBytes), part * rows * sizeof(float));
                 finishImmediate();
                 std::memcpy(y + at * rows, encoderDownload.as(), part * rows * sizeof(float));
@@ -267,7 +278,7 @@ namespace {
             return dispatchTicket(programQueue, std::move(run));
         }
 
-        bool          integerDotProduct() const override { return context->target().integerDot; }
+        bool          integerDotProduct() const override { return context->traits().integerDot; }
         std::uint32_t expertSlots() const override { return slotCount; }
 
         void configureExperts(std::size_t latentSize, std::size_t hiddenSize, float clamp, bool quantizeActivation, std::uint32_t slots, bool integer) override {
@@ -290,28 +301,33 @@ namespace {
             // The input and the slots, as the host sends them; then per expert its hidden activation, raw and quantised, and its output; then
             // the int8 latent and its scales (the hidden ones take the place of the FP8 ones).
             scratch      = deviceMemory((2 * std::uint64_t{latent} + maxBatch + maxBatch * (2 * std::uint64_t{hidden} + latent)) * sizeof(float));
-            arenaTable   = deviceMemory(Program::maxExpertArenas * sizeof(void*));
+            arenaTable   = deviceMemory(Program::maxExpertArenas * sizeof(std::uint64_t));
             expertStream = context->openStream();
             expertOver   = context->makeEvent();
             slotsPerArena = static_cast<std::uint32_t>(arenaBytes / slotBytes);
             while (slotCount < slots && expertArenas.size() < Program::maxExpertArenas) {
                 const std::uint32_t wanted = std::min(slotsPerArena, slots - slotCount);
-                Memory              arena  = Memory::onDevice(*context, wanted * slotBytes);
+                Memory              arena  = shareExperts ? Memory::shared(*context, wanted * slotBytes) : Memory::onDevice(*context, wanted * slotBytes);
                 if (!arena) break;   // the device memory is full: the cache is as large as it could get
                 expertArenas.push_back(std::move(arena));
                 slotCount += wanted;
                 total += wanted * slotBytes;
             }
             begin();
-            for (std::size_t a = 0; a < expertArenas.size(); ++a) staging.as<const void*>()[a] = expertArenas[a].as();
-            if (!expertArenas.empty()) context->copy(main, arenaTable.as(), staging.as(), expertArenas.size() * sizeof(void*));
+            for (std::size_t a = 0; a < expertArenas.size(); ++a) staging.as<std::uint64_t>()[a] = context->kernelAddress(expertArenas[a].as());
+            if (!expertArenas.empty()) context->copy(main, arenaTable.as(), staging.as(), expertArenas.size() * sizeof(std::uint64_t));
             finishImmediate();
         }
 
         void storeExperts(std::span<const ExpertUpload> uploads) override {
-            const std::size_t matrixCodes = std::size_t{codeWords} * 4, matrixScales = std::size_t{scaleWords} * 4, slotBytes = 2 * (matrixCodes + matrixScales);
+            const std::size_t slotBytes = slotSize();
             if (uploads.empty()) return;
             if (std::ranges::any_of(uploads, [this](const ExpertUpload& u) { return u.slot >= slotCount; })) throw std::runtime_error("no such expert slot");
+            if (shareExperts) {
+                settle();
+                for (const ExpertUpload& u : uploads) pack(expertDestination(u.slot).data(), u);
+                return;
+            }
             const std::size_t perBatch = stagingBytes / slotBytes;
             for (std::size_t done_ = 0; done_ < uploads.size(); done_ += perBatch) {
                 const std::size_t count = std::min(perBatch, uploads.size() - done_);
@@ -319,14 +335,17 @@ namespace {
                 for (std::size_t i = 0; i < count; ++i) {
                     const ExpertUpload& u  = uploads[done_ + i];
                     std::uint8_t* const to = staging.as(i * slotBytes);
-                    std::memcpy(to, u.w1, matrixCodes);
-                    std::memcpy(to + matrixCodes, u.scale1, matrixScales);
-                    std::memcpy(to + matrixCodes + matrixScales, u.w2, matrixCodes);
-                    std::memcpy(to + 2 * matrixCodes + matrixScales, u.scale2, matrixScales);
+                    pack(to, u);
                     context->copy(main, expertArenas[u.slot / slotsPerArena].as(u.slot % slotsPerArena * std::uint64_t{slotBytes}), to, slotBytes);
                 }
                 finishImmediate();
             }
+        }
+
+        std::span<std::uint8_t> expertDestination(std::uint32_t slot) override {
+            if (slot >= slotCount) throw std::runtime_error("no such expert slot");
+            if (!shareExperts) return {};
+            return {static_cast<std::uint8_t*>(context->hostView(expertArenas[slot / slotsPerArena].as(slot % slotsPerArena * std::uint64_t{slotSize()}))), slotSize()};
         }
 
         execution::Ticket submitExperts(std::span<const std::uint32_t> slots, const float* latentInput) override {
@@ -370,7 +389,7 @@ namespace {
             return out;
         }
         std::uint64_t allocatedBytes() const override { return total; }
-        std::string   name() const override { return context->device().name + " (HIP " + context->device().instructionSet + ")"; }
+        std::string   name() const override { return context->name(); }
 
     private:
         enum class MatrixKind : std::uint8_t { bf16, fp8, q8, q6, q4, data };
@@ -406,8 +425,8 @@ namespace {
         /// What one program on the stream holds until it is over.
         struct ProgramSlot {
             Memory                  uploads, downloads;
-            hip::Event              over = nullptr;
-            std::vector<hip::Event> marks;
+            streams::Event              over = nullptr;
+            std::vector<streams::Event> marks;
             Run                     run;
             bool                    out = false;
         };
@@ -418,7 +437,7 @@ namespace {
             const float*                   latent = nullptr;
         };
         static constexpr execution::QueueId programQueue = 0, expertQueue = 1;
-        /// The structures of hip/steps.hip and hip/experts.hip, passed by value (GdpSizes is that of lm.compute).
+        /// The structures of the kernels, passed by value (GdpSizes is that of lm.compute).
         struct Factors {
             float write[3], retention[3];
         };
@@ -435,7 +454,7 @@ namespace {
             std::uint32_t halt;
         };
         struct Slots {
-            const void*   arenas;
+            std::uint64_t arenas;   // the address of their table
             std::uint32_t count, perArena, slotWords;
         };
         struct ExpertMatrix {
@@ -458,6 +477,30 @@ namespace {
             return *out;
         }
         static std::uint32_t groups(std::size_t items, std::size_t perGroup) { return narrow((items + perGroup - 1) / perGroup); }
+
+        std::size_t slotSize() const { return 2 * (std::size_t{codeWords} + scaleWords) * 4; }
+        void        pack(std::uint8_t* to, const ExpertUpload& u) const {
+            const std::size_t codes = std::size_t{codeWords} * 4, scales = std::size_t{scaleWords} * 4;
+            std::memcpy(to, u.w1, codes);
+            std::memcpy(to + codes, u.scale1, scales);
+            std::memcpy(to + codes + scales, u.w2, codes);
+            std::memcpy(to + 2 * codes + scales, u.scale2, scales);
+        }
+        /// Before the processor writes in place: a write comes before whatever still runs, on either stream.
+        void settle() {
+            begin();
+            mainOpen = false;
+            for (std::size_t i = 0; i < programSlots.size(); ++i) {
+                ProgramSlot& slot = programSlots[(nextSlot + i) % programSlots.size()];
+                if (!slot.out) continue;
+                waitFor(slot.over, done.programWait);
+                finishProgram(slot);
+            }
+            if (expertsRunning) {
+                waitFor(expertOver, done.expertWait);
+                finishExperts();
+            }
+        }
 
         Memory deviceMemory(std::uint64_t bytes) {
             Memory out = Memory::onDevice(*context, bytes);
@@ -514,19 +557,19 @@ namespace {
             encoderDownload = hostMemory(encoderIoBytes);   // last: the buffers are whole
         }
 
-        hip::Kernel kernel(const char* name) {
-            const auto known = std::ranges::find(kernels, name, &std::pair<const char*, hip::Kernel>::first);   // by address: a name is one literal here
+        streams::Kernel kernel(const char* name) {
+            const auto known = std::ranges::find(kernels, name, &std::pair<const char*, streams::Kernel>::first);   // by address: a name is one literal here
             if (known != kernels.end()) return known->second;
             return kernels.emplace_back(name, context->kernel(name)).second;
         }
         template <class... Arguments>
-        void launch(hip::Stream stream, const char* name, std::uint32_t across, std::uint32_t down, Arguments... arguments) {
-            void* const pointers[] = {const_cast<void*>(static_cast<const void*>(&arguments))...};
-            context->launch(stream, kernel(name), across, down, pointers);
+        void launch(streams::Stream stream, const char* name, std::uint32_t across, std::uint32_t down, Arguments... arguments) {
+            const streams::Argument each[] = {{&arguments, static_cast<std::uint32_t>(sizeof(Arguments)), static_cast<std::uint32_t>(alignof(Arguments)), std::is_pointer_v<Arguments>}...};
+            context->launch(stream, kernel(name), across, down, each);
         }
 
-        /// y = W x. `flag`: see hip/common.hip.
-        void product(hip::Stream stream, const Matrix& m, const void* flag, const float* x, float* y) {
+        /// y = W x. `flag`: null, or float 0 of the working memory, which stops a program (Program::stopAtFlag).
+        void product(streams::Stream stream, const Matrix& m, const void* flag, const float* x, float* y) {
             switch (m.kind) {
             case MatrixKind::bf16: launch(stream, "matvecBf16", groups(m.rows, rowsPerGroup), 1, flag, m.at, x, y, m.rows, m.columns); return;
             case MatrixKind::fp8: launch(stream, "matvecFp8", groups(m.rows, rowsPerGroup), 1, flag, m.at, x, y, m.rows, m.columns); return;
@@ -536,7 +579,15 @@ namespace {
             case MatrixKind::data: throw std::runtime_error("constants are not a matrix");
             }
         }
-        Slots allSlots() const { return {arenaTable.as(), slotCount, slotsPerArena, 2 * (codeWords + scaleWords)}; }
+        /// The same matrix by vectors that follow one another, whose results do too.
+        void products(const Matrix& m, const float* x, float* y, std::uint32_t vectors) {
+            using streams::Traits;
+            if (vectors > 1 && context->traits().manyVectors && (m.kind == MatrixKind::bf16 || m.kind == MatrixKind::fp8))
+                launch(main, m.kind == MatrixKind::bf16 ? "matmatBf16" : "matmatFp8", groups(m.rows, Traits::tileRows), groups(vectors, Traits::tileVectors), m.at, x, y, m.rows, m.columns, vectors);
+            else
+                for (std::size_t v = 0; v < vectors; ++v) product(main, m, nullptr, x + v * m.columns, y + v * m.rows);
+        }
+        Slots allSlots() const { return {context->kernelAddress(arenaTable.as()), slotCount, slotsPerArena, 2 * (codeWords + scaleWords)}; }
 
         /// The table of the activation clamped at `scale`; made by the CPU kernel the first time it is asked for, so that the device gives its
         /// bits whatever the precision of its tanh. The first call for a scale waits for the device.
@@ -556,7 +607,7 @@ namespace {
             return table;
         }
 
-        void copyWords(hip::Stream stream, void* to, const void* from, std::size_t words) {
+        void copyWords(streams::Stream stream, void* to, const void* from, std::size_t words) {
             launch(stream, "copyWords", groups(words, 64), 1, from, to, narrow(words));
         }
         void transfer(float* to, const float* from, std::uint64_t floats) {
@@ -613,10 +664,10 @@ namespace {
         }
         /// A lost device ends every ticket; the call that saw it still throws.
         void lostWhen(const std::exception& error) {
-            if (const auto* failure = dynamic_cast<const hip::Failure*>(&error); failure != nullptr && failure->lost) tickets.lost(failure->what());
+            if (const auto* failure = dynamic_cast<const streams::Failure*>(&error); failure != nullptr && failure->lost) tickets.lost(failure->what());
         }
         /// Waits for an event, the time it takes being added to `spent`; false when the stop came first.
-        bool waitFor(hip::Event event, double& spent, const std::stop_token& stop = {}) {
+        bool waitFor(streams::Event event, double& spent, const std::stop_token& stop = {}) {
             const double began = util::seconds();
             bool         ended = true;
             try {
@@ -855,7 +906,7 @@ namespace {
             case Kind::mixExperts: each("mixExperts", n, in(std::uint64_t{at[0]} + 2 * std::uint64_t{at[3]}), in(at[1]), in(at[2]), n, at[3]); return;
             case Kind::mark:
                 if (slot.run.marked.size() == slot.marks.size()) slot.marks.push_back(context->makeEvent());
-                context->record(main, slot.marks[slot.run.marked.size()]);
+                context->stamp(main, slot.marks[slot.run.marked.size()]);
                 slot.run.marked.push_back(n);
                 return;
             }
@@ -933,10 +984,10 @@ namespace {
             ended(mainBusy);
         }
 
-        std::unique_ptr<hip::Context>                    context;
-        std::vector<std::pair<const char*, hip::Kernel>> kernels;
-        hip::Stream                                      main     = nullptr;
-        hip::Event                                       mainOver = nullptr;
+        std::unique_ptr<streams::Context>                    context;
+        std::vector<std::pair<const char*, streams::Kernel>> kernels;
+        streams::Stream                                      main     = nullptr;
+        streams::Event                                       mainOver = nullptr;
         bool                                             mainBusy = false, mainOpen = false;   // sent and not seen over; being given work
         std::uint32_t                                    rowsPerGroup = 64;
         Memory                                           staging, inputs, results;
@@ -947,13 +998,14 @@ namespace {
         timeline::DeviceActivity                         done;
         double                                           recordingSince = 0, idleSince = 0;
         // Experts
-        hip::Stream                                      expertStream = nullptr;
-        hip::Event                                       expertOver   = nullptr;
+        streams::Stream                                      expertStream = nullptr;
+        streams::Event                                       expertOver   = nullptr;
         Memory                                           activations, expertInputs, expertOutputs, scratch, arenaTable;
         std::vector<float>                               activationScales;
         std::vector<Memory>                              expertArenas;
         const float*                                     expertTable = nullptr;
         ExpertMatrix                                     first, second;
+        bool                                             shareExperts = false;
         std::uint32_t                                    latent = 0, hidden = 0, codeWords = 0, scaleWords = 0, slotCount = 0, slotsPerArena = 1, pendingExperts = 0;
         bool                                             integerExperts = false, quantize = false, expertsOut = false;
         execution::Ticket                                expertTicket;      // of the outputs collectExperts() will give
@@ -972,18 +1024,37 @@ namespace {
 }   // namespace
 
 std::unique_ptr<Device> openHip(int hipIndex) {
-    return std::make_unique<HipDevice>(hip::openContext(hipIndex));
+    return std::make_unique<StreamDevice>(hip::openContext(hipIndex));
+}
+
+std::unique_ptr<Device> openMetal(int metalIndex, bool shareExperts) {
+    return std::make_unique<StreamDevice>(metal::openContext(metalIndex), shareExperts);
+}
+
+std::string_view nameOf(Api api) {
+    return api == Api::hip ? "hip" : api == Api::metal ? "metal" : "vulkan";
+}
+Api apiNamed(std::string_view name) {
+    return name == "hip" ? Api::hip : name == "metal" ? Api::metal : Api::vulkan;
 }
 
 Opened openWith(Api wanted, int vulkanIndex, HostMemory hostMemory) {
     std::string instead;
-    if (wanted == Api::hip) {
+    if (wanted != Api::vulkan) {
         try {
-            const auto& runtime = hip::runtime();
-            if (!runtime.unavailable.empty()) throw std::runtime_error(runtime.unavailable);
             const auto  adapters = hw::enumerateVulkan();
             const auto  asked    = std::ranges::find(adapters, vulkanIndex, &hw::Gpu::vulkanIndex);
-            const auto* card     = asked == adapters.end() ? nullptr : hip::at(runtime, asked->pciAddress);
+            const bool  known    = asked != adapters.end();
+            if (wanted == Api::metal) {
+                const auto& runtime = metal::runtime();
+                if (!runtime.unavailable.empty()) throw std::runtime_error(runtime.unavailable);
+                const auto* device = known ? metal::named(runtime, asked->name) : nullptr;
+                if (device == nullptr) throw std::runtime_error("Metal ne montre pas ce GPU, ou LocalMind n'a pas de noyaux pour lui");
+                return {openMetal(device->index), Api::metal, {}};
+            }
+            const auto& runtime = hip::runtime();
+            if (!runtime.unavailable.empty()) throw std::runtime_error(runtime.unavailable);
+            const auto* card = known ? hip::at(runtime, asked->pciAddress) : nullptr;
             if (card == nullptr) throw std::runtime_error("HIP ne montre pas cette carte");
             return {openHip(card->index), Api::hip, {}};
         }
