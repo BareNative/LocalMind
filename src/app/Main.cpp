@@ -114,6 +114,7 @@ void usage() {
               "  --probe                        print the hardware inventory as JSON and exit\n"
               "  --hip                          print what the HIP runtime of this machine shows as JSON and exit\n"
               "  --cuda                         print what the NVIDIA driver of this machine shows as JSON and exit\n"
+              "  --cuda-copies [MiB]            copy between the NVIDIA cards, straight and through the host, and print the times\n"
               "  --metal                        print the Metal devices of this machine as JSON and exit\n"
               "  --bench                        run the throughput probes (memory, PCIe, SSD), print them and exit\n"
               "  --local                        print the local models and their placement and exit\n"
@@ -215,6 +216,11 @@ int main(int argc, char** argv) {
         }
         else if (a == "--no-keep-awake") reading.keepAwake = false;
         else if (a == "--no-verify") reading.verify = false;
+        else if (a == "--cuda-copies") {
+            const auto mib = i + 1 < arguments.size() && !arguments[i + 1].starts_with('-') ? std::stoull(std::string{next()}) : 256ULL;
+            std::puts(lm::api::cudaCopies(mib).c_str());
+            return 0;
+        }
         else if (a == "--host-import") {
             const auto mib    = i + 1 < arguments.size() && !arguments[i + 1].starts_with('-') ? std::stoull(std::string{next()}) : 256ULL;
             const auto result = lm::api::hostImport(mib);

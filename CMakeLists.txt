@@ -119,6 +119,7 @@ target_sources(localmind_core
         src/core/HipContext.cpp
         src/core/CudaRuntime.cpp
         src/core/CudaContext.cpp
+        src/core/CudaCopies.cpp
         src/core/MetalContext.cpp
         src/core/HubClient.cpp
         src/core/ImagePng.cpp
@@ -157,7 +158,7 @@ endif()
 if(LOCALMIND_CUDA)
     # The units that see the SDK, and they alone.
     set(cuda_rows 1)   # of a matrix, that one workgroup computes (docs/inference/cuda.md)
-    set_source_files_properties(src/core/CudaRuntime.cpp src/core/CudaContext.cpp PROPERTIES COMPILE_DEFINITIONS "LOCALMIND_CUDA=1;LOCALMIND_CUDA_ROWS=${cuda_rows}")
+    set_source_files_properties(src/core/CudaRuntime.cpp src/core/CudaContext.cpp src/core/CudaCopies.cpp PROPERTIES COMPILE_DEFINITIONS "LOCALMIND_CUDA=1;LOCALMIND_CUDA_ROWS=${cuda_rows}")
     target_include_directories(localmind_core SYSTEM PRIVATE "${cuda_include}")
     target_link_libraries(localmind_core PRIVATE ${CMAKE_DL_LIBS})
     # All but the platform is shared with HIP.

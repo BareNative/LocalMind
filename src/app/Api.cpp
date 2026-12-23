@@ -1368,6 +1368,11 @@ std::string scheduleRoutes(const std::string& file) {
     }
 }
 
+std::string cudaCopies(unsigned long long mib) {
+    const auto& runtime = cuda::runtime();
+    return cuda::copiesReport(runtime, cuda::copies(runtime, mib << 20)).dump();
+}
+
 std::string hostImport(unsigned long long arenaMib) {
     Json adapters = Json::array();
     for (const auto& gpu : hw::enumerateVulkan()) {

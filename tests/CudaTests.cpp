@@ -186,6 +186,65 @@ const Scenario cudaEncoder{"CUDA products and attention of the vision encoder ag
     });
 }};
 
+/// Two cards are needed for a straight copy to cross a link; the relay is the same work with one, read and written by the same card.
+const Scenario cudaCopies{"Copies between CUDA cards arrive whole, straight and through the host", [] {
+    given("every pair of CUDA devices of the machine, or the only one with itself", [&] {
+        then("each route gives the bytes that left, or the reason it is not taken", [&] {
+            const auto& runtime = lm::cuda::runtime();
+            const auto  made    = lm::cuda::copies(runtime, (std::uint64_t{9} << 20) + 12);   // the last part of a relay is not a whole one
+            if (made.empty()) return skip(runtime.unavailable.empty() ? "no CUDA device LocalMind takes" : runtime.unavailable);
+            for (const auto& copy : made) {
+                std::printf("%d to %d, %s: %s\n", copy.from, copy.to, copy.direct ? "straight" : "through the host",
+                            copy.unavailable.empty() ? (std::to_string(static_cast<double>(copy.bytes) / copy.seconds / 1e9) + " GB/s").c_str() : copy.unavailable.c_str());
+                expect(copy.exact == copy.unavailable.empty(), "whole, or not made");
+                expect(copy.direct || copy.exact, "the host relays between any two cards");
+            }
+            expect(!lm::cuda::copyBetween(-1, 0, false, 64).unavailable.empty(), "a card that is not there has its reason");
+        });
+    });
+}};
+
+/// Launches that come back are replayed as one graph: its nodes must take the arguments of each time, and nothing of memory given back.
+const Scenario cudaReplay{"Launches replayed as a CUDA graph compute with the arguments of each time", [] {
+    given("every CUDA device of the machine, and the same launches with other addresses", [&] {
+        then("each time gives its own results, and so does the first after memory was given back", [&] {
+            onEveryCard([](int index) {
+                const auto              context = lm::cuda::openContext(index);
+                constexpr std::uint32_t words = 256, steps = 24;
+                const auto              stream = context->openStream();
+                const auto              over   = context->makeEvent();
+                const auto              kernel = context->kernel("copyWords");
+                auto*                   from   = static_cast<std::uint32_t*>(context->allocateHost(words * steps * 4));
+                auto*                   to     = static_cast<std::uint32_t*>(context->allocateHost(words * steps * 4));
+                bool                    same = true;
+                for (std::uint32_t round = 0; round < 12; ++round) {
+                    if (round == 8) {   // the graph built so far names this memory
+                        context->releaseHost(to);
+                        to = static_cast<std::uint32_t*>(context->allocateHost(words * steps * 4));
+                    }
+                    const std::uint32_t count = words - round % 3;   // the shape stays, an argument changes
+                    for (std::uint32_t i = 0; i < words * steps; ++i) from[i] = i * 7 + round, to[i] = 0;
+                    for (std::uint32_t s = 0; s < steps; ++s) {
+                        const void* const           source = from + (s + round) % steps * words;
+                        void* const                 target = to + s * words;
+                        const lm::streams::Argument arguments[] = {{&source, 8, 8, true}, {&target, 8, 8, true}, {&count, 4, 4, false}};
+                        context->launch(stream, kernel, 4, 1, arguments);
+                    }
+                    context->record(stream, over);
+                    context->wait(over);
+                    for (std::uint32_t s = 0; s < steps; ++s)
+                        for (std::uint32_t i = 0; i < words; ++i) same = same && to[s * words + i] == (i < count ? from[(s + round) % steps * words + i] : 0U);
+                }
+                expect(same, "every word of every round");
+                context->dropEvent(over);
+                context->closeStream(stream);
+                context->releaseHost(from);
+                context->releaseHost(to);
+            });
+        });
+    });
+}};
+
 /// A kernel is launched without waiting: what it does wrong is only known later, by the event that follows it. The driver then refuses
 /// CUDA to the whole process, hence a scenario that only runs when it is asked for, alone.
 const Scenario cudaLost{"A CUDA kernel that fails is told by the wait that follows, and Vulkan takes over", [] {

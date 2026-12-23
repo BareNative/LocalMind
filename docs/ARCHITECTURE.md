@@ -27,6 +27,7 @@ src/core/            le cœur, en modules C++23 (aucun en-tête propre ; les en-
   Cuda.cppm            lm.cuda       cartes NVIDIA vues par CUDA, et ce que le pilote dit de chaque paire (ADR 0077)
     CudaRuntime.cpp                    le pilote CUDA, ouvert à l'exécution
     CudaContext.cpp                    une carte : mémoire, flux, événements, noyaux de hip/*.hip et cuda/*.cu
+    CudaCopies.cpp                     copies entre deux cartes, directes et par l'hôte, vérifiées et chronométrées
     cuda/CudaKernels.cpp               outil de construction : compile ces noyaux par nvrtc, une fois par génération de cartes
   Metal.cppm           lm.metal      GPU des puces Apple vus par Metal, ce que LocalMind leur demande (ADR 0072)
     MetalContext.cpp                   un GPU : mémoire, files, événements, noyaux de metal/*.metal compilés par Metal
