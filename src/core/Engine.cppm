@@ -37,7 +37,7 @@ struct LoadOptions {
     unsigned     threads = 0;   // 0: the physical cores
     /// Vulkan index of the adapter that holds the trunk and computes its products; -1: CPU only.
     int           gpu = -1;
-    /// What drives that adapter. HIP falls back to Vulkan when it cannot; description() then says why ("deviceFallback").
+    /// What drives that adapter. The others fall back to Vulkan when they cannot; description() then says why ("deviceFallback").
     compute::Api  deviceApi = compute::Api::vulkan;
     /// Rows of a matrix one workgroup of that adapter computes through Vulkan (compute::open); 0: what LocalMind chooses. Only the
     /// order of the sums changes.
