@@ -302,6 +302,7 @@ const Scenario verificationPass{"Several tokens in one pass of the real model, a
             if (!info.complete) return;
             lm::engine::LoadOptions load = realModelOptions();
             load.gpu          = gpu ? std::atoi(gpu) : -1;
+            load.drafter      = true;   // the pass exists to judge its proposals: what they cost counts too (ADR 0036)
             const auto engine = lm::engine::load(info, load);
             const auto prompt = engine->tokenizer().encodeChat({{"user", "Name the planets of the solar system, from the closest to the Sun."}}, "low", {});
             const auto tail   = engine->tokenizer().encode(" Mercury, Venus, Earth, Mars and Jupiter");
@@ -348,6 +349,11 @@ const Scenario verificationPass{"Several tokens in one pass of the real model, a
                                 (unsigned long long)(after.expertHits - middle.expertHits), (unsigned long long)(after.expertMisses - middle.expertMisses), (unsigned long long)(after.expertUploads - middle.expertUploads),
                                 (unsigned long long)(after.tokenPrograms - middle.tokenPrograms));
             }
+            std::size_t proposals = 0;
+            double      drafting  = 0;
+            engine->draft(tail.front());   // its experts, once before timing
+            for (int round = 0; round < 3; ++round) drafting += timed([&] { proposals += engine->draft(tail.front()).size(); });
+            if (proposals > 0) std::printf("  drafting: %.1f ms per proposal\n", 1000 * drafting / static_cast<double>(proposals));
             const auto show = [](const char* name, const Parts& p, double each) {
                 std::printf("  %s (ms): linear attention %.0f, sparse attention %.0f, routed experts %.0f, shared experts %.0f, head %.0f, residual %.0f\n", name, 1000 * p.linear / each, 1000 * p.sparse / each,
                             1000 * p.routed / each, 1000 * p.shared / each, 1000 * p.head / each, 1000 * p.residual / each);

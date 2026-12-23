@@ -101,3 +101,4 @@ qui suit les choix existants n'en demande pas.
 | [0082](0082-arrondir-dans-le-produit.md) | Arrondir en BF16 dans le produit | proposée |
 | [0083](0083-reglages-libres-et-arithmetique-des-shaders.md) | Séparer les réglages libres d'un shader de son arithmétique | proposée |
 | [0084](0084-lire-avant-d-additionner.md) | Dans un shader, lire les valeurs avant de les additionner | proposée |
+| [0085](0085-mtp-sur-gpu-remesuree.md) | MTP sur GPU, remesurée : rien à reprendre du fork | proposée |
