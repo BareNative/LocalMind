@@ -23,6 +23,7 @@ layout(push_constant) uniform Parameters {
     uint weightOffset;   // in words, of the first row
     uint inputOffset;    // in floats
     uint outputOffset;   // in floats
+    uint rounded;        // 1: the results to BF16
 } p;
 
 shared float partial[ROWS * 64u];   // [row][invocation]: 16 KiB at most, what every Vulkan device provides
@@ -38,6 +39,14 @@ float value(uint code) {
 float scaleOf(uint scaleBase, uint block) { return uintBitsToFloat(((w[scaleBase + block / 4u] >> ((block % 4u) * 8u)) & 0xFFu) << 23u); }
 
 const bool inTurn = ROWS < 64u;   // the columns, sixteen for each invocation; else a range for each
+
+/// lm::kernels::roundBf16, when the program asks for it (Program::matvec): what a step of its own would do, without its barrier.
+float stored(float value) {
+    uint bits = floatBitsToUint(value);
+    if (p.rounded == 0u || (bits & 0x7F800000u) == 0x7F800000u) return value;
+    bits += 0x7FFFu + ((bits >> 16) & 1u);
+    return uintBitsToFloat(bits & 0xFFFF0000u);
+}
 
 void main() {
     if (HALTABLE != 0u && floatBitsToUint(x[0]) != 0u) return;
@@ -76,5 +85,5 @@ void main() {
     if (me >= rows) return;
     precise float total = 0.0;
     for (uint i = 0u; i < 64u; ++i) total += partial[me * 64u + i];
-    y[p.outputOffset + firstRow + me] = total;
+    y[p.outputOffset + firstRow + me] = stored(total);
 }

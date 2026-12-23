@@ -90,8 +90,9 @@ public:
     void copy(Address from, Address to, std::uint32_t count) { add({.kind = Kind::copy, .at = {from, to}, .count = count}); }
     void save(Address from, StoreId store, std::uint32_t offset, std::uint32_t count) { add({.kind = Kind::save, .store = store, .at = {from, offset}, .count = count}); }
     void restore(StoreId store, std::uint32_t offset, Address to, std::uint32_t count) { add({.kind = Kind::restore, .store = store, .at = {offset, to}, .count = count}); }
-    /// y = W x, both in the working memory.
-    void matvec(MatrixId matrix, Address x, Address y) { add({.kind = Kind::matvec, .matrix = matrix, .at = {x, y}}); }
+    /// y = W x, both in the working memory. `rounded`: each result to BF16, the bits of a roundBf16 step that would follow, without
+    /// its dispatch and the barrier before it.
+    void matvec(MatrixId matrix, Address x, Address y, bool rounded = false) { add({.kind = Kind::matvec, .matrix = matrix, .at = {x, y, rounded ? 1U : 0U}}); }
     /// lm::kernels::roundBf16 on each value, in place.
     void roundBf16(Address at, std::uint32_t count) { add({.kind = Kind::roundBf16, .at = {at}, .count = count}); }
     /// lm::kernels::fakeQuantFp8 by blocks of `block` values: `count` is a multiple of it.

@@ -93,7 +93,8 @@ Sur une mémoire unifiée (`unified` dans le contexte), RAM et VRAM sont un seul
 
 Avec un GPU, chaque bras rapporte sous `device`, pour ses courses mesurées, ce que les soumissions ont coûté au processeur
 hôte : le nombre de programmes, de lots d'experts et de soumissions immédiates (`immediate` : produits et attentions hors
-programme, copies vers les caches) ; le temps passé à écrire les tampons de commandes et les données qu'ils envoient
+programme, copies vers les caches) ; dans les programmes, celui des lancements de noyaux (`steps`) et des barrières (`barriers`, sous
+Vulkan seulement : un flux HIP ou CUDA exécute ses lancements dans l'ordre) ; le temps passé à écrire les tampons de commandes et les données qu'ils envoient
 (`recordingSeconds`), bloqué sur les fences des programmes (`programWaitSeconds`), des experts (`expertWaitSeconds`) ou des soumissions
 immédiates (`immediateWaitSeconds`), à recopier les résultats (`readbackSeconds`) ; et `idleSeconds`, le temps entre deux soumissions
 pendant lequel rien n'était connu en file. La fin d'un travail n'est vue que quand on l'attend : ce temps mort est une borne

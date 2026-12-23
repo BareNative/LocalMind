@@ -617,6 +617,7 @@ const Scenario vulkanProducts{"Vulkan products against the CPU", [] {
                         std::mt19937 random(11);
                         denseProducts(*device);
                         blockProducts(*device);
+                        roundedProducts(*device);
 
                         if (softwareGpu) expect(device->integerDotProduct(), "the adapter has packed integer dot products");
                         routedExperts([&] { return lm::compute::open(gpu.vulkanIndex); });

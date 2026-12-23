@@ -1528,8 +1528,7 @@ namespace {
             program.fakeQuantFp8(x, rounded, static_cast<std::uint32_t>(m.columns));
             x = rounded;
         }
-        program.matvec(m.onDevice, x, y);
-        program.roundBf16(y, static_cast<std::uint32_t>(m.rows));
+        program.matvec(m.onDevice, x, y, true);
     }
 
     void NemoChonk::appendFeedForward(compute::Program& program, const Block& b, compute::Address stream, compute::Address mixed, std::optional<compute::Address> routed,
@@ -1640,17 +1639,12 @@ namespace {
             input = quantizedAt;
         }
         for (std::uint32_t t = 0; t < n; ++t) {
-            program.matvec(b.wq.onDevice, input + t * dim, queryAt + t * queryDim);
-            program.matvec(b.wk.onDevice, input + t * dim, keyAt + t * d);
-            program.matvec(b.wv.onDevice, input + t * dim, valueAt + t * d);
-            program.matvec(b.indexKey.onDevice, xAt + t * dim, indexKeyAt + t * indexDim);
-            program.matvec(b.indexHeadWeights.onDevice, xAt + t * dim, headAt + t * indexHeads);
+            program.matvec(b.wq.onDevice, input + t * dim, queryAt + t * queryDim, true);
+            program.matvec(b.wk.onDevice, input + t * dim, keyAt + t * d, true);
+            program.matvec(b.wv.onDevice, input + t * dim, valueAt + t * d, true);
+            program.matvec(b.indexKey.onDevice, xAt + t * dim, indexKeyAt + t * indexDim, true);
+            program.matvec(b.indexHeadWeights.onDevice, xAt + t * dim, headAt + t * indexHeads, true);
         }
-        program.roundBf16(queryAt, n * queryDim);
-        program.roundBf16(keyAt, n * d);
-        program.roundBf16(valueAt, n * d);
-        program.roundBf16(indexKeyAt, n * indexDim);
-        program.roundBf16(headAt, n * indexHeads);
         for (std::uint32_t t = 0; t < n; ++t) program.layerNorm(b.indexKeyNorm, indexKeyAt + t * indexDim, normedAt + t * indexDim, partialsAt, indexDim, g.indexEpsilon);
         const compute::Address sources[] = {keyAt, valueAt, normedAt};
         for (std::size_t c = 0; c < 3; ++c) {
@@ -1670,8 +1664,7 @@ namespace {
                     program.fakeQuantFp8(queryInAt, queryQuantAt, dim);
                     normed = queryQuantAt;
                 }
-                program.matvec(b.indexQuery.onDevice, normed, indexQueryAt);
-                program.roundBf16(indexQueryAt, indexHeads * indexDim);
+                program.matvec(b.indexQuery.onDevice, normed, indexQueryAt, true);
                 program.fakeQuantFp8(indexQueryAt, indexQueryAt, indexHeads * indexDim, indexDim);
                 program.indexerScores(b.indexAt, positions, indexQueryAt, headAt + t * indexHeads, indexHeads, indexDim, headScale, scoresAt);
                 program.topK(scoresAt, positions, topK, topScratchAt, pickedAt + t * topK);
@@ -1686,8 +1679,7 @@ namespace {
             program.fakeQuantFp8(attendedAt, roundedAt, n * queryDim);
             woIn = roundedAt;
         }
-        for (std::uint32_t t = 0; t < n; ++t) program.matvec(b.wo.onDevice, woIn + t * queryDim, outAt + t * dim);
-        program.roundBf16(outAt, n * dim);
+        for (std::uint32_t t = 0; t < n; ++t) program.matvec(b.wo.onDevice, woIn + t * queryDim, outAt + t * dim, true);
         for (std::size_t c = 0; c < 3; ++c) {
             const Column& column = columns[c];
             fresh[2 * c].resize(std::size_t{n} * column.codes);
@@ -1763,16 +1755,13 @@ namespace {
 
         for (std::uint32_t t = 0; t < n; ++t) {
             const compute::Address input = xAt + t * dim, mixed = mixedAt + t * all, decays = logitsAt + t * logits;
-            program.matvec(b.wq.onDevice, input, mixed);
-            program.matvec(b.wk.onDevice, input, mixed + qDim);
-            program.matvec(b.wv.onDevice, input, mixed + qDim + kDim);
-            program.matvec(b.woGate.onDevice, input, gateAt + t * outDim);
-            program.matvec(b.wDecay.onDevice, input, decays);
-            program.matvec(b.wBeta.onDevice, input, decays + u(g.heads));
+            program.matvec(b.wq.onDevice, input, mixed, true);
+            program.matvec(b.wk.onDevice, input, mixed + qDim, true);
+            program.matvec(b.wv.onDevice, input, mixed + qDim + kDim, true);
+            program.matvec(b.woGate.onDevice, input, gateAt + t * outDim, true);
+            program.matvec(b.wDecay.onDevice, input, decays, true);
+            program.matvec(b.wBeta.onDevice, input, decays + u(g.heads), true);
         }
-        program.roundBf16(mixedAt, n * all);
-        program.roundBf16(gateAt, n * outDim);
-        program.roundBf16(logitsAt, n * logits);
         for (std::uint32_t t = 0; t < n; ++t) {   // the recurrence, token after token
             program.gdpConvolve(b.convFilters, mixedAt + t * all, convState, convAt, all);
             program.gdpRecur(b.decayParameters, sizes, b.stateAt, convAt, convAt + qDim, convAt + qDim + kDim, logitsAt + t * logits, readAt);
@@ -1787,8 +1776,7 @@ namespace {
             program.fakeQuantFp8(gatedAt, quantAt, n * outDim);
             woIn = quantAt;
         }
-        for (std::uint32_t t = 0; t < n; ++t) program.matvec(b.wo.onDevice, woIn + t * outDim, outAt + t * dim);
-        program.roundBf16(outAt, n * dim);
+        for (std::uint32_t t = 0; t < n; ++t) program.matvec(b.wo.onDevice, woIn + t * outDim, outAt + t * dim, true);
     }
 
     void NemoChonk::linearAttention(Block& b, const float* x, float* out) {

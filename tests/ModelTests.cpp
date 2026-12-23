@@ -32,6 +32,7 @@ import lm.kernels;
 import lm.model;
 import lm.openai;
 import lm.plan;
+import lm.timeline;
 import lm.tokenizer;
 import lm.util;
 
@@ -439,9 +440,11 @@ const Scenario timePerPart{"Time per token of each part of the real model", [] {
             options.reasoningEffort = "low";
             std::vector<std::int32_t> ids;
             lm::engine::Stats         stats;
+            lm::timeline::DeviceActivity spent;
             for (int run = 0; run < 2; ++run) {
                 ids.clear();
                 engine->reset();
+                spent = engine->deviceActivity();
                 stats = engine->generate({{"user", "Explain in a short paragraph why the sky is blue."}}, options, [&](const lm::engine::TokenEvent& event) {
                     ids.push_back(event.id);
                     return true;
@@ -449,6 +452,9 @@ const Scenario timePerPart{"Time per token of each part of the real model", [] {
             }
             const auto   read = static_cast<double>(stats.promptTokens - stats.reusedTokens + stats.generatedTokens);
             const double each = 1000 / read;
+            auto         now  = engine->deviceActivity();
+            now -= spent;
+            std::printf("%.1f steps and %.1f barriers per token\n", static_cast<double>(now.steps) / read, static_cast<double>(now.barriers) / read);
             std::printf("time per token (%.0f tokens, %s): linear attention %.2f ms, sparse attention %.2f, routed experts %.2f, shared experts and FFN %.2f, residual %.2f, head %.2f; %.2f tokens/s in generation; "
                         "%llu experts read from VRAM, %llu computed by the CPU; %llu token programs\nids:",
                         read, engine->description().dump().c_str(), stats.linearAttentionSeconds * each, stats.sparseAttentionSeconds * each, stats.routedExpertSeconds * each, stats.sharedExpertSeconds * each,
