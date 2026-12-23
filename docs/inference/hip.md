@@ -97,6 +97,33 @@ processeur reste du même ordre, et FP8 donne toujours les bits de BF16 sur les 
 Le repli est montré par le scénario « An engine asked for HIP where it cannot run computes with Vulkan and says why », que la CI
 exécute avec le vrai runtime et sans carte AMD. Les autres jobs de la CI construisent et testent LocalMind sans HIP.
 
+## Depuis que le périphérique est partagé avec Metal
+
+La PR #337 a mis le périphérique écrit pour HIP derrière un contexte abstrait (`lm.streams`), que Metal et CUDA prennent aussi. La
+CI n'a pas de carte AMD : elle compile ce code sans l'exécuter. Il a été repris sur la R9700 le 23 décembre 2026, depuis `develop` à 1586473
+(Linux 7.0, HIP 7.1.52801, GCC 16).
+
+- **La suite passe** : 257 scénarios, aucun échec ; ceux qui demandent un modèle, un tokenizer ou une autre API sont sautés. Ceux de HIP, de `GpuStepTests.cpp` et de `GpuEngineTests.cpp` ont bien calculé sur la carte.
+- **La vitesse n'a pas bougé** depuis 588d74b, le commit d'avant #337. Temps médians, deux courses alternées de chaque version :
+
+| Travail | 588d74b | 1586473 |
+|---|---:|---:|
+| Aller-retour de 64 flottants | 33 µs | 33 µs |
+| 20 produits FP8, 768 × 3072 | 238 µs | 238 µs |
+| 20 produits FP8, 8192 × 3072 | 1,31 ms | 1,31 ms |
+| 32 produits BF16, 4096 × 4096 | 1,31 ms | 1,29 ms |
+| 32 produits BF16, 12288 × 4096 | 5,66 ms | 5,66 ms |
+| 32 produits BF16, 4096 × 12288 | 5,77 ms | 5,77 ms |
+| Un expert rangé | 257 µs | 255 µs |
+| Dix experts, aller et retour | 157 µs | 157 µs |
+
+  Une première paire, prise pendant qu'un autre programme se servait de la carte, est écartée. Vingt produits FP8 de 3072 × 3072 prennent 720 µs dans les
+  deux versions, sauf une course de l'ancienne à 992 µs.
+- **Un prompt répond** avec Mistral 5 Nano et la moitié des experts sur la carte (7152 sur 14336) : 120 jetons, 2398 experts manquants, dont 636
+  rangés pendant que d'autres calculaient. 84 ms entre deux jetons en médiane, contre 55 ms par Vulkan juste après : l'écart que donnent les mesures appariées
+  ci-dessous. Les deux réponses diffèrent après quelques phrases, comme deux réponses de Vulkan entre elles
+  ([ADR 0035](../adr/0035-generation-gloutonne-et-etat-du-cache-d-experts.md)).
+
 ## Mesures appariées contre RADV
 
 Dix paires, niveau `quick`, selon le [protocole](mesures.md), le 22 décembre 2026. Ryzen 9 3900X, 92 Gio de RAM, Radeon AI PRO
