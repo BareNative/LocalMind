@@ -255,7 +255,10 @@ namespace {
         /// Gives the driver the launches held back. Everything that looks at a stream, or gives it something else, comes here first.
         void flush() {
             use();
-            if (failed) std::rethrow_exception(std::exchange(failed, nullptr));
+            if (failed) {   // what was asked for since follows work that was not done: it goes with it, before the memory it names does
+                held.launches.clear();
+                std::rethrow_exception(std::exchange(failed, nullptr));
+            }
             if (held.launches.empty()) return;
             const Held now = std::exchange(held, {});
             replayed(now);
@@ -267,6 +270,7 @@ namespace {
             }
             catch (...) {
                 failed = std::current_exception();
+                held.launches.clear();
             }
             return cuda.cuCtxSetCurrent(context) == CUDA_SUCCESS;
         }

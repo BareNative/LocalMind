@@ -263,6 +263,12 @@ const Scenario cudaKept{"A CUDA launch refused while memory is given back is tol
                     try {
                         context->launch(stream, context->kernel("copyWords"), across, 1, arguments);
                         if (release) context->release(other);
+                        if (across == 0) {   // held after the refusal, then its own memory is given back: it must not be sent
+                            void* const                 gone    = context->allocate(words * 4);
+                            const lm::streams::Argument later[] = {{&source, 8, 8, true}, {&gone, 8, 8, true}, {&words, 4, 4, false}};
+                            context->launch(stream, context->kernel("copyWords"), 1, 1, later);
+                            context->release(gone);
+                        }
                         context->record(stream, over);
                         context->wait(over);
                         return true;
