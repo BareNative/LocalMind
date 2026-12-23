@@ -1885,15 +1885,9 @@ namespace {
             std::iota(selected.begin(), selected.end(), 0U);
         }
 
-        // The selected keys and values, decoded once for the sixteen query heads.
         scratch::Arena::Frame frame(temporaries);
-        const auto            keyRows = frame.floats(selected.size() * d), valueRows = frame.floats(selected.size() * d);
-        b.keys.gather(selected.data(), selected.size(), keyRows.data());
-        b.values.gather(selected.data(), selected.size(), valueRows.data());
-
-        kernels::parallelFor(g.queryHeads, selected.size() > 256 ? 1 : g.queryHeads, [&](std::size_t begin, std::size_t end) {
-            for (std::size_t h = begin; h < end; ++h) kernels::attendHead(query + h * d, keyRows.data(), valueRows.data(), selected.size(), d, attendedOut + h * d);
-        });
+        const auto            room = frame.floats(selected.size() * (d + g.queryHeads));
+        kernels::attendHeads(query, g.queryHeads, b.keys, b.values, selected.data(), selected.size(), room.data(), attendedOut);
     }
 
     void NemoChonk::sparseAttention(Block& b, const float* x, float* out) {

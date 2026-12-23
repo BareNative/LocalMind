@@ -23,8 +23,11 @@ set(core ${CMAKE_CURRENT_SOURCE_DIR}/../../src/core)
 add_library(experiment_core STATIC)
 target_sources(experiment_core
     PUBLIC FILE_SET CXX_MODULES BASE_DIRS ${core} FILES ${core}/Kernels.cppm ${core}/Segment.cppm ${core}/Execution.cppm
-    PRIVATE ${core}/KernelsGguf.cpp ${core}/KernelsW4A8.cpp)
+    PRIVATE ${core}/KernelsGguf.cpp ${core}/KernelsW4A8.cpp ${core}/KernelsAttention.cpp)
 target_link_libraries(experiment_core PUBLIC Threads::Threads)
+if(NOT MSVC)
+    set_source_files_properties(${core}/KernelsAttention.cpp PROPERTIES COMPILE_OPTIONS "-ffp-contract=off")   # as in LocalMind
+endif()
 if(MSVC)
     target_compile_options(experiment_core PUBLIC /utf-8)
 elseif(EXPERIMENTS_NATIVE)

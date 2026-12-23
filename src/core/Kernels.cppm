@@ -89,6 +89,10 @@ void fakeQuantFp8(float* x, std::size_t count, std::size_t block);
 // --- Vector operations ---------------------------------------------------------------------------------------------
 
 float dot(const float* a, const float* b, std::size_t count);
+/// dot() for the sparse attention: what does not go through the registers of AVX2 rounds each product before it adds it, where dot()
+/// leaves the compiler to fuse the two or not. Several of these can be computed side by side with the same bits (docs/adr/0071).
+/// It is in KernelsAttention.cpp, which is compiled without fusion.
+float dotApart(const float* a, const float* b, std::size_t count);
 /// The product of one BF16 row with x, on the calling thread: for callers that already run on the workers.
 float dotBf16(const std::uint16_t* weights, const float* x, std::size_t count);
 /// y += factor * bf16(row), on the calling thread.
@@ -192,6 +196,8 @@ void layerNorm(const float* in, const std::uint16_t* gain, const std::uint16_t* 
 /// The sparse attention of one query head over `count` decoded key and value rows of `width` values: scaled dot products,
 /// softmax with its weights rounded to BF16, and the weighted values, rounded to BF16.
 void attendHead(const float* query, const float* keys, const float* values, std::size_t count, std::size_t width, float* out);
+/// Its second half: `weight` holds the scaled dot products, and is left with their exponentials.
+void attendWeighted(float* weight, const float* values, std::size_t count, std::size_t width, float* out);
 
 /// The router of a mixture of experts: into `order` the k experts of highest biased score (the bias added to the sigmoid of
 /// the logit in the score space, to the logit otherwise), best first, ties to the lowest index; into `weights` the sigmoids of
@@ -234,6 +240,7 @@ public:
     std::size_t   rows() const { return rowWidth == 0 ? 0 : count; }
     std::size_t   width() const { return rowWidth; }
     bool          fp8() const { return isFp8; }
+    std::size_t   block() const { return blockSize; }
     std::uint64_t bytes() const { return codes.size() + scales.size() + halves.size() * 2; }
     /// Bytes one more row takes.
     std::uint64_t bytesPerRow() const { return isFp8 ? rowWidth + rowWidth / blockSize : rowWidth * 2; }
@@ -257,6 +264,14 @@ private:
     std::vector<std::uint8_t>  codes, scales;   // FP8: `width` codes and `width / block` scale exponents per row
     std::vector<std::uint16_t> halves;          // BF16
 };
+
+/// The attention of every head of `queries` (heads x the width of a row) over the cached rows listed in `selected`: each gets the
+/// bits attendHead() gives it from the same rows decoded. `room`: count x (width + heads) floats to work in. Multi-threaded.
+void attendHeads(const float* queries, std::size_t heads, const QuantizedRows& keys, const QuantizedRows& values, const std::uint32_t* selected, std::size_t count, float* room, float* out);
+
+/// The scores of the indexer, below, for every row of `keys`: what indexerScoresPlain(), their definition, gives. Multi-threaded.
+void indexerScores(const float* queries, const float* weights, std::size_t heads, const QuantizedRows& keys, float* scores);
+void indexerScoresPlain(const float* queries, const float* weights, std::size_t heads, const QuantizedRows& keys, float* scores);
 
 /// The lightning indexer of the sparse attention layers: the score of every cached key for one query is
 /// sum over heads of weights[h] * max(0, query[h] . key), and the `topK` best positions are kept (ties go to the
@@ -879,22 +894,37 @@ void layerNorm(const float* in, const std::uint16_t* gain, const std::uint16_t* 
 void attendHead(const float* query, const float* keys, const float* values, std::size_t count, std::size_t width, float* out) {
     const float        scale = 1.0F / std::sqrt(static_cast<float>(width));
     std::vector<float> weight(count);
-    float              maximum = -INFINITY;
-    for (std::size_t n = 0; n < count; ++n) {
-        weight[n] = dot(query, keys + n * width, width) * scale;
-        maximum   = std::max(maximum, weight[n]);
-    }
+    for (std::size_t n = 0; n < count; ++n) weight[n] = dotApart(query, keys + n * width, width) * scale;
+    attendWeighted(weight.data(), values, count, width, out);
+}
+
+void attendWeighted(float* weight, const float* values, std::size_t count, std::size_t width, float* out) {
+    float maximum = -INFINITY;
+    for (std::size_t n = 0; n < count; ++n) maximum = std::max(maximum, weight[n]);
     double total = 0;
-    for (auto& w : weight) {
-        w = std::exp(w - maximum);
-        total += w;
+    for (std::size_t n = 0; n < count; ++n) {
+        weight[n] = std::exp(weight[n] - maximum);
+        total += weight[n];
     }
     std::fill(out, out + width, 0.0F);
-    for (std::size_t n = 0; n < count; ++n) {
+    // Four rows per pass over `out`, one after the other in the sum: what is read and written of it is divided by four.
+    std::size_t n = 0;
+    for (; n + 4 <= count; n += 4) {
+        const float  p0 = roundBf16(weight[n]), p1 = roundBf16(weight[n + 1]), p2 = roundBf16(weight[n + 2]), p3 = roundBf16(weight[n + 3]);
+        const float *v0 = values + n * width, *v1 = v0 + width, *v2 = v1 + width, *v3 = v2 + width;
+        for (std::size_t i = 0; i < width; ++i) {
+            float sum = out[i];
+            sum += p0 * v0[i];
+            sum += p1 * v1[i];
+            sum += p2 * v2[i];
+            sum += p3 * v3[i];
+            out[i] = sum;
+        }
+    }
+    for (; n < count; ++n) {
         const float  p = roundBf16(weight[n]);
         const float* v = values + n * width;
-        if (p != 0.0F)
-            for (std::size_t i = 0; i < width; ++i) out[i] += p * v[i];
+        for (std::size_t i = 0; i < width; ++i) out[i] += p * v[i];
     }
     const float inverse = static_cast<float>(1.0 / total);
     for (std::size_t i = 0; i < width; ++i) out[i] = roundBf16(out[i] * inverse);
@@ -1077,39 +1107,21 @@ void QuantizedRows::decode(std::size_t j, float* out) const {
         for (std::size_t i = 0; i < rowWidth; ++i) out[i] = bf16ToFloat(halves[j * rowWidth + i]);
         return;
     }
-    const auto&         table  = e4m3Table().value;
     const std::size_t   blocks = rowWidth / blockSize;
     const std::uint8_t* code   = codes.data() + j * rowWidth;
     for (std::size_t b = 0; b < blocks; ++b) {
         const float scale = std::bit_cast<float>(static_cast<std::uint32_t>(scales[j * blocks + b]) << 23);
-        for (std::size_t i = b * blockSize; i < (b + 1) * blockSize; ++i) out[i] = table[code[i]] * scale;
+        for (std::size_t i = b * blockSize; i < (b + 1) * blockSize; ++i) {   // e4m3Value(), which no code of a cache takes to a NaN, as vectors
+            const std::uint32_t magnitude = code[i] & 0x7FU;
+            const float         normal    = std::bit_cast<float>((magnitude << 20) + (120U << 23));
+            const float         subnormal = static_cast<float>(static_cast<std::int32_t>(magnitude)) * 0.001953125F;
+            out[i] = std::bit_cast<float>(std::bit_cast<std::uint32_t>(magnitude < 8 ? subnormal : normal) | (code[i] & 0x80U) << 24) * scale;
+        }
     }
 }
 
 void QuantizedRows::gather(const std::uint32_t* which, std::size_t number, float* out) const {
     for (std::size_t n = 0; n < number; ++n) decode(which[n], out + n * rowWidth);
-}
-
-std::vector<std::uint32_t> indexerSelect(const float* queries, const float* weights, std::size_t heads, const QuantizedRows& keys, std::size_t topK) {
-    const std::size_t          positions = keys.rows(), width = keys.width();
-    std::vector<std::uint32_t> selected(positions);
-    std::iota(selected.begin(), selected.end(), 0U);
-    if (positions <= topK) return selected;
-    std::vector<float> scores(positions);
-    parallelFor(positions, 2048, [&](std::size_t begin, std::size_t end) {
-        std::vector<float> key(width);
-        for (std::size_t j = begin; j < end; ++j) {
-            keys.decode(j, key.data());
-            float score = 0;
-            for (std::size_t h = 0; h < heads; ++h) score += weights[h] * std::max(0.0F, dot(queries + h * width, key.data(), width));
-            scores[j] = score;
-        }
-    });
-    std::nth_element(selected.begin(), selected.begin() + static_cast<std::ptrdiff_t>(topK), selected.end(),
-                     [&](std::uint32_t l, std::uint32_t r) { return scores[l] != scores[r] ? scores[l] > scores[r] : l < r; });
-    selected.resize(topK);
-    std::sort(selected.begin(), selected.end());
-    return selected;
 }
 
 }   // namespace lm::kernels

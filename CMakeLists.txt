@@ -101,6 +101,7 @@ target_sources(localmind_core
         src/core/Devices.cpp
         src/core/Links.cpp
         src/core/KernelsW4A8.cpp
+        src/core/KernelsAttention.cpp
         src/core/KernelsGguf.cpp
         src/core/HardwareBench.cpp
         src/core/Gpu.cpp
@@ -170,6 +171,7 @@ if(MSVC)
     endif()
 else()
     target_compile_options(localmind_core PRIVATE -Wall -Wextra -Wpedantic)
+    set_source_files_properties(src/core/KernelsAttention.cpp PROPERTIES COMPILE_OPTIONS "-ffp-contract=off")   # its order of roundings is the same everywhere (docs/adr/0071)
     if(LOCALMIND_NATIVE)
         target_compile_options(localmind_core PRIVATE -march=native)
     endif()
