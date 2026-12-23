@@ -312,6 +312,8 @@ public:
     virtual void storeExperts(std::span<const ExpertUpload> uploads) = 0;
     /// Where the four tensors of a slot can be written by the processor, or read from a file, one after the other as ExpertUpload gives
     /// them; empty when only storeExperts() reaches the slot. Nothing submitted may use the slot until they are.
+    /// Slots follow one another without padding: they start on a page when their size is a whole number of pages, as that of Mistral 5 is. A
+    /// reader that needs an alignment checks the address.
     virtual std::span<std::uint8_t> expertDestination(std::uint32_t /*slot*/) { return {}; }
     /// Starts the evaluation of the experts in `slots` on `latent` (already quantised when the model asks for it)
     /// and returns at once; collectExperts() waits and gives one output of `latent` floats per slot, in order.

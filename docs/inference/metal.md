@@ -53,8 +53,9 @@ operations through each API that drives a device"`.
 
 Les experts sont écrits par le processeur là où le GPU les lit ; le tronc est dans une mémoire que le GPU seul atteint (ADR 0074). Ce
 que Metal dit pouvoir garder résident (`workingSetBytes`) borne ces allocations : au-delà, elles sont refusées et le cache
-d'experts est plus petit. `Device::expertDestination()` donne l'adresse d'un emplacement d'expert, alignée sur 4096 octets : une
-lecture du disque peut y arriver sans copie (#174).
+d'experts est plus petit. `Device::expertDestination()` donne l'adresse d'un emplacement d'expert, où une lecture du
+disque peut arriver sans copie (#174). Les emplacements se suivent sans remplissage : ceux de Mistral 5 font 816 pages de 4096 octets
+et sont donc alignés ; pour une autre géométrie, c'est à celui qui lit de le vérifier.
 
 Pour refaire la comparaison des arènes :
 `LOCALMIND_TEST_TIMING=1 build/localmind_tests --exact "Cost of private and shared expert arenas on Metal"`.
