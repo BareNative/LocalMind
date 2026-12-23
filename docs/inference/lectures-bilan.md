@@ -532,7 +532,7 @@ Une voie non adoptée n'est pas activée dans le moteur.
 | Piste | Statut | Preuve ou condition |
 |---|---|---|
 | Import de l'arène dans Vulkan | écartée sur RADV, MoltenVK et le pilote NVIDIA sous Windows | [ADR 0051](../adr/0051-ne-pas-importer-l-arene-dans-vulkan.md), [import sous macOS](#import-de-mémoire-hôte), [sous Windows](#import-de-mémoire-hôte-1) ; autres pilotes non mesurés |
-| cuFile (GPUDirect Storage) | différée | une carte NVIDIA et un moteur CUDA |
+| cuFile (GPUDirect Storage) | différée | une carte NVIDIA sous Linux natif ; ce que le moteur CUDA offre est dans [cuda.md](cuda.md) |
 | hipFile | différée | un moteur HIP ; disque et système de fichiers pris en charge |
 | SYCL, USM | différée | un moteur SYCL |
 | Compteurs prouvant le chemin réellement emprunté | différée | un premier transfert direct à vérifier |

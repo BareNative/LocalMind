@@ -68,6 +68,7 @@ La interfaz está por ahora en francés.
 | API HTTP compatible con OpenAI (flujo, razonamiento aparte, llamada a funciones) | funciona en local; probada con el cliente Python de OpenAI |
 | Motor GPU Vulkan: tronco y cabeza en VRAM, caché de expertos llenada bajo demanda, expertos ausentes calculados por la CPU | funciona en Radeon (RADV), en una GeForce RTX 4060 Ti (Windows) y en un Apple M2 de 16 GB (MoltenVK), sin caché de expertos en este último; aún no probado en Intel |
 | Motor HIP para tarjetas AMD, elegido con `--device-api hip` ([mediciones](inference/hip.md), en francés) | opcional, solo en Linux, compilado con `-DLOCALMIND_HIP=ON`; probado únicamente en una Radeon AI PRO R9700; vuelve a Vulkan, e indica por qué, cuando no puede funcionar |
+| Motor CUDA para tarjetas NVIDIA, elegido con `--device-api cuda` ([mediciones](inference/cuda.md), en francés) | opcional, en Linux y Windows, compilado con `-DLOCALMIND_CUDA=ON`; probado únicamente en una GeForce RTX 4060 Ti; vuelve a Vulkan, e indica por qué, cuando no puede funcionar |
 | Motor Metal para chips de Apple, elegido con `--device-api metal` ([mediciones](inference/metal.md), en francés) | compilado por defecto, a partir de macOS 15; probado únicamente en un M2; vuelve a Vulkan, e indica por qué, cuando no puede funcionar |
 | Predicción multitoken (MTP): borrador de tres tokens juzgado por el tronco | funciona; acelera en CPU, sin ganancia en GPU, donde por tanto no se carga ([ADR 0010](adr/0010-charger-le-drafter-la-ou-il-accelere.md), [ADR 0025](adr/0025-mtp-quand-la-carte-ne-garde-qu-une-partie-des-experts.md)) |
 | Nivel SSD: los expertos que no caben en la RAM se leen con E/S directa en una arena en RAM ([ADR 0013](adr/0013-lectures-directes-des-experts.md)) | funciona en Linux, Windows y macOS |
@@ -146,6 +147,9 @@ encuentra (`-DLOCALMIND_CPPMCACHE=<ruta>` para indicarlo, `OFF` para prescindir 
 
 `-DLOCALMIND_HIP=ON` añade en Linux el backend HIP para tarjetas AMD: para compilar
 necesita las cabeceras de HIP 7 (`libamdhip64-dev`), y ROCm solo cuando se usa.
+
+`-DLOCALMIND_CUDA=ON` añade en Linux y Windows el backend CUDA para tarjetas NVIDIA: para compilar
+necesita el kit CUDA 12 o 13, y para ejecutarse solo el controlador de la tarjeta.
 
 ### Ejecutar
 

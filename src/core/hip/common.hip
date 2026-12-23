@@ -2,12 +2,10 @@
 // Author: Ambroise Leclerc
 // Created: 2026-12-22
 //
-// LocalMind — HIP kernels
-// Role: What the HIP kernels share: the bits of floats, the roundings of the formats, the values of FP8 codes, the stop of a program.
+// LocalMind — kernels of HIP and CUDA
+// Role: What the kernels share: the bits of floats, the roundings of the formats, the values of FP8 codes, the stop of a program.
 // Thread: GPU invocations | Alloc: none
-// LLM: These files are embedded as text, joined in the order of cmake/Hip.cmake and compiled by hiprtc on the machine (docs/adr/0060). WAVEFRONT and ROWS come from lm::hip::targetOf. Compiled with -ffp-contract=off: a product and a sum are never fused unless fmaf() says so
-
-#include <hip/hip_runtime.h>
+// LLM: These files are joined in the order CMakeLists.txt gives, after the platform.* of the API. HIP embeds the text and compiles it on the machine (docs/adr/0060), with ROWS from lm::hip::targetOf; CUDA compiles it during the build (docs/adr/0077). Both keep a product and a sum apart unless fmaf() says otherwise
 
 typedef unsigned int  uint;
 typedef unsigned char byte;

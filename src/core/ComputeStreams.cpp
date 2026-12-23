@@ -3,9 +3,9 @@
 // Created: 2026-12-22
 //
 // LocalMind — core
-// Role: Compute device over the streams of lm.streams (HIP, Metal): weights in device memory, matrix products, programs of steps, routed experts and the operations of the vision encoder.
+// Role: Compute device over the streams of lm.streams (HIP, CUDA, Metal): weights in device memory, matrix products, programs of steps, routed experts and the operations of the vision encoder.
 // Thread: single (the engine serialises its calls) | Alloc: heap-init (arenas at load)
-// LLM: Nothing here depends on the API: each backend gives a kernel of every name used here (hip/*.hip, metal/*.metal), which follows the shader of shaders/*.comp, order of sums included except in the BF16 and FP8 products. No type of an SDK comes here, so this unit builds everywhere
+// LLM: Nothing here depends on the API: each backend gives a kernel of every name used here (hip/*.hip, which CUDA compiles too, cuda/*.cu, metal/*.metal), which follows the shader of shaders/*.comp, order of sums included except in the BF16 and FP8 products. No type of an SDK comes here, so this unit builds everywhere
 
 module;
 #include <algorithm>
@@ -28,6 +28,7 @@ module;
 #include <utility>
 #include <vector>
 module lm.compute;
+import lm.cuda;
 import lm.execution;
 import lm.hip;
 import lm.hw;
@@ -179,7 +180,9 @@ namespace {
                 throw std::runtime_error("unsupported matrix of the encoder");
             reserveEncoder();
             // A submission takes what fits the two regions, and no more work than a slow adapter does well within a second.
-            const std::size_t fit = std::min<std::size_t>(encoderIoBytes / (std::max(rows, columns) * sizeof(float)), std::max<std::size_t>(32, encoderWork / (rows * columns)));
+            const bool        tiles = context->traits().manyVectors;   // the kernel of a prompt serves here too
+            const std::size_t deep  = std::size_t{context->traits().mostDown} * (tiles ? context->traits().tileVectors : 32);
+            const std::size_t fit   = std::min({encoderIoBytes / (std::max(rows, columns) * sizeof(float)), std::max<std::size_t>(32, encoderWork / (rows * columns)), deep});
             for (std::size_t at = 0; at < count; at += fit) {
                 const std::size_t part = std::min(fit, count - at);
                 begin();
@@ -189,8 +192,7 @@ namespace {
                 }
                 std::memcpy(encoderUpload.as(encoderWeightBytes), x + at * columns, part * columns * sizeof(float));
                 context->copy(main, encoder.as(encoderWeightBytes), encoderUpload.as(encoderWeightBytes), part * columns * sizeof(float));
-                const bool tiles = context->traits().manyVectors;   // the kernel of a prompt serves here too
-                launch(main, tiles ? "matmatBf16" : "encoderMatmul", groups(rows, tiles ? streams::Traits::tileRows : 32), groups(part, tiles ? streams::Traits::tileVectors : 32), encoder.as<const void>(),
+                launch(main, tiles ? "matmatBf16" : "encoderMatmul", groups(rows, tiles ? context->traits().tileRows : 32), groups(part, tiles ? context->traits().tileVectors : 32), encoder.as<const void>(),
                        encoder.as<const void>(encoderWeightBytes), encoder.as<void>(encoderWeightBytes + encoderIoBytes), narrow(rows), narrow(columns), narrow(part));
                 context->copy(main, encoderDownload.as(), encoder.as(encoderWeightBytes + encoderIoBytes), part * rows * sizeof(float));
                 finishImmediate();
@@ -583,9 +585,8 @@ namespace {
         }
         /// The same matrix by vectors that follow one another, whose results do too.
         void products(const Matrix& m, const float* x, float* y, std::uint32_t vectors) {
-            using streams::Traits;
             if (vectors > 1 && context->traits().manyVectors && (m.kind == MatrixKind::bf16 || m.kind == MatrixKind::fp8))
-                launch(main, m.kind == MatrixKind::bf16 ? "matmatBf16" : "matmatFp8", groups(m.rows, Traits::tileRows), groups(vectors, Traits::tileVectors), m.at, x, y, m.rows, m.columns, vectors);
+                launch(main, m.kind == MatrixKind::bf16 ? "matmatBf16" : "matmatFp8", groups(m.rows, context->traits().tileRows), groups(vectors, context->traits().tileVectors), m.at, x, y, m.rows, m.columns, vectors);
             else
                 for (std::size_t v = 0; v < vectors; ++v) product(main, m, nullptr, x + v * m.columns, y + v * m.rows);
         }
@@ -1033,15 +1034,19 @@ std::unique_ptr<Device> openHip(int hipIndex) {
     return std::make_unique<StreamDevice>(hip::openContext(hipIndex));
 }
 
+std::unique_ptr<Device> openCuda(int cudaIndex) {
+    return std::make_unique<StreamDevice>(cuda::openContext(cudaIndex));
+}
+
 std::unique_ptr<Device> openMetal(int metalIndex, bool shareExperts) {
     return std::make_unique<StreamDevice>(metal::openContext(metalIndex), shareExperts);
 }
 
 std::string_view nameOf(Api api) {
-    return api == Api::hip ? "hip" : api == Api::metal ? "metal" : "vulkan";
+    return api == Api::hip ? "hip" : api == Api::cuda ? "cuda" : api == Api::metal ? "metal" : "vulkan";
 }
 Api apiNamed(std::string_view name) {
-    return name == "hip" ? Api::hip : name == "metal" ? Api::metal : Api::vulkan;
+    return name == "hip" ? Api::hip : name == "cuda" ? Api::cuda : name == "metal" ? Api::metal : Api::vulkan;
 }
 
 Opened openWith(Api wanted, int vulkanIndex, HostMemory hostMemory, std::uint32_t rowsPerGroup) {
@@ -1057,6 +1062,13 @@ Opened openWith(Api wanted, int vulkanIndex, HostMemory hostMemory, std::uint32_
                 const auto* device = known ? metal::named(runtime, asked->name) : nullptr;
                 if (device == nullptr) throw std::runtime_error("Metal ne montre pas ce GPU, ou LocalMind n'a pas de noyaux pour lui");
                 return {openMetal(device->index), Api::metal, {}};
+            }
+            if (wanted == Api::cuda) {
+                const auto& runtime = cuda::runtime();
+                if (!runtime.unavailable.empty()) throw std::runtime_error(runtime.unavailable);
+                const auto* card = known ? cuda::at(runtime, asked->pciAddress) : nullptr;
+                if (card == nullptr) throw std::runtime_error("CUDA ne montre pas cette carte");
+                return {openCuda(card->index), Api::cuda, {}};
             }
             const auto& runtime = hip::runtime();
             if (!runtime.unavailable.empty()) throw std::runtime_error(runtime.unavailable);

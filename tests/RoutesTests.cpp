@@ -37,6 +37,7 @@
 import lm.compute;
 import lm.engine;
 import lm.expertcache;
+import lm.cuda;
 import lm.hip;
 import lm.metal;
 import lm.hw;

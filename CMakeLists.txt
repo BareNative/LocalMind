@@ -15,11 +15,13 @@ include(Cppmcache)
 include(Dependencies)
 include(Shaders)
 include(Hip)
+include(Cuda)
 include(Metal)
 
 option(LOCALMIND_NATIVE "Tune the CPU kernels for the build machine (-march=native, /arch:AVX2 with MSVC)" ON)
 option(LOCALMIND_VULKAN "Build the Vulkan compute backend and the GPU probes" ON)
 option(LOCALMIND_HIP "Build the HIP compute backend for AMD GPUs (Linux; needs the HIP headers, not the runtime)" OFF)
+option(LOCALMIND_CUDA "Build the CUDA compute backend for NVIDIA GPUs (Linux and Windows; needs the CUDA toolkit to build, not to run)" OFF)
 if(APPLE)
     option(LOCALMIND_METAL "Build the Metal compute backend for Apple GPUs (macOS)" ON)
 endif()
@@ -39,6 +41,12 @@ if(LOCALMIND_HIP)
         set(LOCALMIND_HIP OFF)
     endif()
 endif()
+if(LOCALMIND_CUDA)
+    localmind_find_cuda(cuda_include)
+    if(NOT cuda_include)
+        set(LOCALMIND_CUDA OFF)
+    endif()
+endif()
 
 # ---------------------------------------------------------------------------------------------------------------------
 # Core: every subsystem is a named module. Third-party and standard headers only appear in global module fragments.
@@ -46,7 +54,7 @@ endif()
 add_library(localmind_core STATIC)
 # Results of a benchmark only compare between builds of the same type and flags (lm.records).
 # Each configuration has its own flags, and a multi-config generator only knows at build time which one it builds.
-set(build_flags "${CMAKE_CXX_FLAGS} native=${LOCALMIND_NATIVE} vulkan=${LOCALMIND_VULKAN} hip=${LOCALMIND_HIP} metal=${LOCALMIND_METAL}")
+set(build_flags "${CMAKE_CXX_FLAGS} native=${LOCALMIND_NATIVE} vulkan=${LOCALMIND_VULKAN} hip=${LOCALMIND_HIP} cuda=${LOCALMIND_CUDA} metal=${LOCALMIND_METAL}")
 foreach(config IN ITEMS Release Debug RelWithDebInfo MinSizeRel)
     string(TOUPPER "${config}" upper)
     string(APPEND build_flags " $<$<CONFIG:${config}>:${CMAKE_CXX_FLAGS_${upper}}>")
@@ -75,6 +83,7 @@ target_sources(localmind_core
         src/core/Gguf.cppm
         src/core/Hardware.cppm
         src/core/Hip.cppm
+        src/core/Cuda.cppm
         src/core/Hub.cppm
         src/core/Image.cppm
         src/core/Vision.cppm
@@ -108,6 +117,9 @@ target_sources(localmind_core
         src/core/UploadRoutes.cpp
         src/core/HipRuntime.cpp
         src/core/HipContext.cpp
+        src/core/CudaRuntime.cpp
+        src/core/CudaContext.cpp
+        src/core/CudaCopies.cpp
         src/core/MetalContext.cpp
         src/core/HubClient.cpp
         src/core/ImagePng.cpp
@@ -141,7 +153,16 @@ if(LOCALMIND_HIP)
     set_source_files_properties(src/core/HipRuntime.cpp src/core/HipContext.cpp PROPERTIES COMPILE_DEFINITIONS "LOCALMIND_HIP=1;__HIP_PLATFORM_AMD__=1")
     target_include_directories(localmind_core SYSTEM PRIVATE "${hip_include}")
     target_link_libraries(localmind_core PRIVATE ${CMAKE_DL_LIBS})
-    localmind_add_hip_kernels(localmind_core src/core/hip/common.hip src/core/hip/products.hip src/core/hip/encoder.hip src/core/hip/experts.hip src/core/hip/steps.hip)
+    localmind_add_hip_kernels(localmind_core src/core/hip/platform.hip src/core/hip/common.hip src/core/hip/products.hip src/core/hip/encoder.hip src/core/hip/experts.hip src/core/hip/steps.hip)
+endif()
+if(LOCALMIND_CUDA)
+    # The units that see the SDK, and they alone.
+    set(cuda_rows 1)   # of a matrix, that one workgroup computes (docs/inference/cuda.md)
+    set_source_files_properties(src/core/CudaRuntime.cpp src/core/CudaContext.cpp src/core/CudaCopies.cpp PROPERTIES COMPILE_DEFINITIONS "LOCALMIND_CUDA=1;LOCALMIND_CUDA_ROWS=${cuda_rows}")
+    target_include_directories(localmind_core SYSTEM PRIVATE "${cuda_include}")
+    target_link_libraries(localmind_core PRIVATE ${CMAKE_DL_LIBS})
+    # All but the platform is shared with HIP.
+    localmind_add_cuda_kernels(localmind_core ${cuda_rows} src/core/cuda/platform.cu src/core/hip/common.hip src/core/hip/products.hip src/core/hip/encoder.hip src/core/hip/experts.hip src/core/hip/steps.hip src/core/cuda/tiles.cu)
 endif()
 if(LOCALMIND_METAL)
     set_source_files_properties(src/core/MetalContext.cpp PROPERTIES COMPILE_DEFINITIONS "LOCALMIND_METAL=1")
@@ -215,6 +236,7 @@ if(LOCALMIND_BUILD_TESTS)
         tests/CoreTests.cpp
         tests/DeviceTests.cpp
         tests/HipTests.cpp
+        tests/CudaTests.cpp
         tests/MetalTests.cpp
         tests/LayoutTests.cpp
         tests/ScratchTests.cpp

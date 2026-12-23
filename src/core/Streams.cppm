@@ -5,7 +5,7 @@
 // LocalMind — core
 // Role: What a compute device asks of an API that runs kernels on streams and gives memory by address: the common ground of the backends that are not Vulkan.
 // Thread: a Context is used by one thread at a time | Alloc: none here
-// LLM: ComputeStreams.cpp is the only user and holds the whole device; a backend (HipContext.cpp) only moves bytes and starts kernels. A device address is never read by the host, and a host address reaches a kernel only as an argument of its own, which the backend may translate
+// LLM: ComputeStreams.cpp is the only user and holds the whole device; a backend (HipContext.cpp, CudaContext.cpp, MetalContext.cpp) only moves bytes and starts kernels. A device address is never read by the host, and a host address reaches a kernel only as an argument of its own, which the backend may translate
 
 module;
 #include <cstdint>
@@ -33,9 +33,10 @@ struct Traits {
     std::uint32_t rowsPerGroup = 64;      // of a matrix, that one workgroup computes: its partial sums must fit the shared memory
     bool          integerDot   = false;   // products of int8 (W4A8 experts)
     bool          sharedMemory = false;   // allocateShared() gives some
-    bool          manyVectors  = false;   // matmatBf16, which the encoder then uses too, and matmatFp8, by tiles of tileRows x tileVectors
+    bool          manyVectors  = false;   // matmatBf16, which the encoder then uses too, and matmatFp8, by tiles of tileRows x tileVectors, those of its kernels
+    std::uint32_t mostDown     = UINT32_MAX;   // workgroups of a launch along its second axis
 
-    static constexpr std::uint32_t tileRows = 8, tileVectors = 4;
+    std::uint32_t tileRows = 8, tileVectors = 4;
 };
 
 /// One argument of a kernel. `address`: a pointer to memory of the context, on the device or on the host; a pointer inside a structure

@@ -31,6 +31,7 @@
 import lm.bench;
 import lm.timeline;
 import lm.engine;
+import lm.cuda;
 import lm.hip;
 import lm.metal;
 import lm.hub;
@@ -439,6 +440,7 @@ namespace {
         for (const auto& g : s.inventory.gpus) context.gpu = context.gpu || g.vulkanIndex >= 0;
         context.hip     = hip::built();
         context.metal   = metal::built();
+        context.cuda    = cuda::built();
         context.adapter = s.defaultGpu();
         context.cores   = s.inventory.cpu.physicalCores;
         context.threads = s.inventory.cpu.logicalCores;
@@ -875,6 +877,7 @@ namespace {
         for (const auto& g : s.inventory.gpus) context.gpu = context.gpu || g.vulkanIndex >= 0;
         context.hip     = hip::built();
         context.metal   = metal::built();
+        context.cuda    = cuda::built();
         context.adapter = s.defaultGpu();
         context.cores   = s.inventory.cpu.physicalCores;
         context.threads = s.inventory.cpu.logicalCores;
@@ -1027,6 +1030,7 @@ namespace {
                 .set("modelsDirectory", s.hub->modelsDirectory());
         }
         if (method == "hip") return hip::report(hip::runtime(), s.inventory);
+        if (method == "cuda") return cuda::report(cuda::runtime(), s.inventory);
         if (method == "metal") return metal::report(metal::runtime());
         if (method == "bench") {
             {
@@ -1362,6 +1366,11 @@ std::string scheduleRoutes(const std::string& file) {
     catch (const std::exception& e) {
         return Json::object().set("error", e.what()).dump();
     }
+}
+
+std::string cudaCopies(unsigned long long mib) {
+    const auto& runtime = cuda::runtime();
+    return cuda::copiesReport(runtime, cuda::copies(runtime, mib << 20)).dump();
 }
 
 std::string hostImport(unsigned long long arenaMib) {
