@@ -3,32 +3,46 @@
 // Created: 2026-12-22
 //
 // LocalMind — tests
-// Role: Scenarios of the Metal backend: the devices of the machine or why there is none, and its streams.
+// Role: Scenarios of the Metal backend: the devices of the machine or why there is none, its streams, and what its kernels compute.
 // Thread: main thread | Alloc: heap
 // LLM: Scenarios are capture-less lambdas; those that compute are skipped without an Apple GPU
 
 #include <algorithm>
 #include <array>
 #include <atomic>
+#include <bit>
 #include <chrono>
+#include <cmath>
 #include <cstdint>
 #include <cstdio>
+#include <cstdlib>
+#include <cstring>
 #include <memory>
+#include <random>
+#include <span>
 #include <stdexcept>
 #include <string>
 #include <thread>
 #include <type_traits>
+#include <utility>
 #include <vector>
 
 #include <webfront/testing/bdd/Core.hpp>
 
 #include "Support.hpp"
 
+import lm.compute;
+import lm.hip;
 import lm.metal;
+import lm.hw;
 import lm.json;
+import lm.kernels;
 import lm.streams;
 
 using namespace webfront::bdd;
+
+#include "Adapters.hpp"
+#include "DeviceChecks.hpp"
 
 namespace {
 
@@ -151,6 +165,34 @@ const Scenario metalStreams{"Metal streams run in order, wait for one another an
                 context->releaseHost(from);
                 context->releaseHost(back);
             }
+        });
+    });
+}};
+
+const Scenario metalProducts{"Metal products against the CPU", [] {
+    given("every Metal device LocalMind computes on", [&] {
+        then("BF16, FP8 and GGUF products give the results of the CPU", [&] {
+            for (const int index : usable()) {
+                const auto device = lm::compute::openMetal(index);
+                denseProducts(*device);
+                blockProducts(*device);
+            }
+        });
+    });
+}};
+
+const Scenario metalExperts{"Metal experts against the CPU", [] {
+    given("every Metal device LocalMind computes on", [&] {
+        then("experts on floats and on int8 activations give the results of the CPU, and a cancelled submission gives nothing", [&] {
+            for (const int index : usable()) routedExperts([&] { return lm::compute::openMetal(index); });
+        });
+    });
+}};
+
+const Scenario metalEncoder{"Metal products and attention of the vision encoder against the CPU", [] {
+    given("every Metal device LocalMind computes on", [&] {
+        then("matrices with many vectors and full attention give the results of the CPU", [&] {
+            for (const int index : usable()) encoderOperations(*lm::compute::openMetal(index));
         });
     });
 }};
