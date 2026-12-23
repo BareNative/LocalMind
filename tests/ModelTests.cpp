@@ -26,6 +26,7 @@
 import lm.compute;
 import lm.engine;
 import lm.hub;
+import lm.insight;
 import lm.hw;
 import lm.json;
 import lm.kernels;
@@ -440,6 +441,8 @@ const Scenario timePerPart{"Time per token of each part of the real model", [] {
             load.devicePrograms = !programs || std::atoi(programs) != 0;
             if (const char* cache = std::getenv("LOCALMIND_TEST_DEVICE_EXPERTS")) load.deviceExperts = static_cast<std::size_t>(std::atoll(cache));   // a fixed cache: timings that can be compared
             const auto engine   = lm::engine::load(info, load);
+            lm::insight::Probe insight;
+            if (std::getenv("LOCALMIND_TEST_PROBE")) engine->setProbe(&insight);   // what looking at the model costs
             lm::engine::SamplingOptions options;
             options.temperature     = 0;
             options.maxTokens       = static_cast<std::uint32_t>(count ? std::atoi(count) : 128);
