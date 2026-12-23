@@ -871,6 +871,7 @@ void rowsOfWorkgroups(int vulkanIndex) {
         denseProducts(*device);
         routedExperts([&] { return opened(rowsPerGroup); });
         routedSublayer(*opened(rowsPerGroup));   // whose dispatches are written by the device
+        if (rowsPerGroup == 1 || rowsPerGroup == 64) productsOfSeveralTokens(*opened(rowsPerGroup));   // the tiles follow either order of the sums
 
         // A last workgroup that is partial, and what follows the output, which a workgroup too many would write.
         std::mt19937          random(67);

@@ -1482,9 +1482,11 @@ namespace {
                 const std::uint64_t read = n == 0 ? 0 : std::uint64_t{inputStride} * (n - 1) + head.columns, written = n == 0 ? 0 : std::uint64_t{stride} * (n - 1) + head.wholeRows;
                 apart(in(at[1], written), {in(at[0], read)});
                 if (n == 0) return;
-                // From tilesFrom tokens on, and with room to weave them, the weights are read once for 32 tokens. Below, a tile costs
-                // more than the products it replaces: it computes 32 sums whatever the tokens it has.
-                if (hasTiles && at[4] != 0 && n >= Program::tilesFrom && head.kind <= 1) {
+                // With room to weave them, and tokens enough, the weights are read once for 32 tokens. Below, a tile costs more than the
+                // products it replaces: it computes 32 sums whatever the tokens it has. Where a workgroup computes fewer than 64 rows the
+                // products per token are faster and the tiles start later, at what a Radeon AI PRO R9700 measured (docs/adr/0076).
+                const std::uint32_t tilesFrom = rowsOfGroup >= 64 ? Program::tilesFrom : head.kind == 0 ? 28 : 16;
+                if (hasTiles && at[4] != 0 && n >= tilesFrom && head.kind <= 1) {
                     const std::uint32_t groups = (n + 31) / 32;
                     const std::uint64_t woven  = std::uint64_t{groups} * 32 * head.columns;
                     if (woven > UINT32_MAX || groups > maxGroupsDown) throw std::runtime_error("a step of the program is larger than the device dispatches at once");
@@ -1505,7 +1507,7 @@ namespace {
                 order(recording, {in(at[0], read)}, {in(at[1], written)});
                 Address out = at[1];
                 for (const Matrix& m : segmentsOf(step.matrix)) {   // a product per token
-                    for (std::uint32_t t = 0; t < n; ++t) dispatch(recording, pipelineOf(m), m.arena, {m.rows, m.columns, m.wordOffset, at[0] + t * inputStride, out + t * stride}, m.rows);
+                    for (std::uint32_t t = 0; t < n; ++t) dispatchGroups(recording, pipelineOf(m), m.arena, {m.rows, m.columns, m.wordOffset, at[0] + t * inputStride, out + t * stride}, groupsOf(m));
                     out += m.rows;
                 }
                 return;

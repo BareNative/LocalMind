@@ -14,15 +14,20 @@ Radeon 8060S, le prompt de Nano passait de 15,6 à 25,9 jetons/s. Mais l'ordre d
 les mêmes bits seul et dans un morceau, et le texte généré changeait d'un mot. L'ADR 0073 a refusé cela sur Metal, où MLX a été écarté
 parce qu'une réponse aurait dépendu du découpage de son prompt.
 
-Temps d'un produit de 9216 × 3072 sur une Radeon AI PRO R9700 (RADV, Mesa 26.2.4), le meilleur de cinq séries de cent :
+Temps d'un produit de 9216 × 3072 sur une Radeon AI PRO R9700 (RADV, Mesa 26.2.4), le meilleur de cinq séries de cent. L'ADR 0075
+y fait calculer une ligne par groupe de travail, ce qui a rendu le produit par jeton deux à cinq fois plus rapide ; 64 lignes reste
+le réglage des autres cartes.
 
-| Jetons | FP8, un produit par jeton | FP8, tuiles | BF16, un produit par jeton | BF16, tuiles |
-|---:|---:|---:|---:|---:|
-| 8 | 0,99 ms | 0,78 ms | 1,38 ms | 0,83 ms |
-| 16 | 1,90 ms | 0,84 ms | 2,50 ms | 0,87 ms |
-| 32 | 3,89 ms | 0,88 ms | 4,83 ms | 0,93 ms |
+| Lignes par groupe | Jetons | FP8, un produit par jeton | FP8, tuiles | BF16, un produit par jeton | BF16, tuiles |
+|---:|---:|---:|---:|---:|---:|
+| 64 | 8 | 0,97 ms | 0,76 ms | 1,38 ms | 0,81 ms |
+| 64 | 16 | 1,88 ms | 0,83 ms | 2,51 ms | 0,87 ms |
+| 64 | 32 | 3,91 ms | 0,87 ms | 4,90 ms | 0,94 ms |
+| 1 | 8 | 0,40 ms | 0,68 ms | 0,27 ms | 0,68 ms |
+| 1 | 16 | 0,77 ms | 0,70 ms | 0,53 ms | 0,70 ms |
+| 1 | 32 | 1,54 ms | 0,73 ms | 0,89 ms | 0,73 ms |
 
-Sur le même produit FP8 à 32 jetons, les matrices coopératives ont pris de 0,66 à 1,03 ms d'une série à l'autre.
+Sur le produit FP8 à 32 jetons et 64 lignes, les matrices coopératives ont pris de 0,66 à 1,03 ms d'une série à l'autre.
 
 ## Décision
 
@@ -30,11 +35,14 @@ Nous ajoutons un pas `Program::matmat` : le produit d'une matrice par les jetons
 les sorties des jetons, et une zone où ranger les entrées. Il rend, pour chaque jeton, **les bits de `matvec`**. Les projections des
 deux attentions et le feed-forward dense l'enregistrent.
 
-- **Sur Vulkan**, à partir de 8 jetons, `matmat_bf16.comp` et `matmat_fp8.comp` lisent et décodent deux lignes une fois pour 32 jetons.
-  Chaque invocation garde la tranche de colonnes, les paires, l'expression et l'ordre du shader `matvec` du même format.
+- **Sur Vulkan**, `matmat_bf16.comp` et `matmat_fp8.comp` lisent et décodent deux lignes une fois pour 32 jetons. Chaque invocation
+  garde les colonnes, les paires, l'expression et l'ordre du shader `matvec` du même format, pour l'un et l'autre des ordres de
+  l'ADR 0075.
+- **Les tuiles commencent à 8 jetons** quand un groupe calcule 64 lignes. Avec moins de lignes, là où le produit par jeton est plus
+  rapide, elles commencent à 16 jetons en FP8 et à 28 en BF16.
 - **Les entrées sont d'abord entrelacées** par `weave_tokens.comp` : colonne après colonne, les 32 jetons d'une colonne côte à côte.
   Une invocation suit alors deux flux de mémoire, comme pour un seul jeton.
-- **En dessous de 8 jetons**, ou sans zone pour les entrées, c'est un produit par jeton.
+- **En dessous de ces seuils**, ou sans zone pour les entrées, c'est un produit par jeton.
 - **Sur HIP et Metal**, des jetons qui se suivent vont aux tuiles de l'ADR 0073 quand le contexte les a, les autres à un produit par jeton.
 - `Device::productTiles()` dit si le périphérique lit les poids une fois pour plusieurs jetons. `LOCALMIND_NO_TILES=1` désactive les
   tuiles de Vulkan, pour comparer des vitesses : les résultats ne changent pas.
@@ -62,6 +70,8 @@ Ce que cela coûte :
   de travail. Le moteur réserve la plus large de chaque sous-couche.
 - Les shaders `matvec_*` et `matmat_*` d'un même format se modifient ensemble.
 - Une tuile calcule 32 sommes quel que soit le nombre de jetons : la vérification de quelques jetons prédits n'y gagne rien.
+- Sur une carte à une ligne par groupe, le gain est modeste : 2,1 fois sur un produit FP8 de 32 jetons, 1,2 fois en BF16. Les seuils
+  de ce réglage viennent d'une seule carte.
 
 Ce qui n'est pas mesuré : le prompt entier de Nano avec ces tuiles, et la Radeon 8060S, dont la mémoire est partagée avec le
 processeur. Si le prompt y retombe nettement sous 25,9 jetons/s, le compromis entre vitesse et mêmes bits est à reprendre avec ce

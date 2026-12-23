@@ -101,7 +101,8 @@ public:
     }
     /// The room a matmat of `tokens` inputs of `columns` floats asks for: its inputs by groups of 32 tokens, column after column.
     static constexpr std::uint32_t wovenFloats(std::uint32_t tokens, std::uint32_t columns) { return (tokens + 31) / 32 * 32 * columns; }
-    /// The tokens from which a tile is worth more than the products per token it replaces: it computes 32 sums whatever it is given.
+    /// The fewest tokens for which a device takes a tile, and so for which room is worth giving: a tile computes 32 sums whatever it
+    /// is given, and a device starts later where its products per token are faster.
     static constexpr std::uint32_t tilesFrom = 8;
     /// lm::kernels::roundBf16 on each value, in place.
     void roundBf16(Address at, std::uint32_t count) { add({.kind = Kind::roundBf16, .at = {at}, .count = count}); }
