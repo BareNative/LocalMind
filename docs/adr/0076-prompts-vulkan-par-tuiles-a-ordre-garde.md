@@ -92,7 +92,7 @@ Ce que cela coûte :
 - Une tuile calcule 32 sommes quel que soit le nombre de jetons : la vérification de quelques jetons prédits n'y gagne rien.
 - Sur une carte à une ligne par groupe, le gain est modeste : 2,1 fois sur un produit FP8 de 32 jetons sur la R9700, 1,2 fois en
   BF16 ; rien sur la 8060S, où le meilleur réglage est une ligne par groupe sans tuiles.
-- L'ouverture d'un périphérique prend environ 60 ms de plus sur la R9700, et alloue 90 Mio le temps de la mesure.
+- L'ouverture d'un périphérique prend de 60 à 90 ms de plus sur la R9700, et alloue 90 Mio le temps de la mesure.
 - Près de 32 jetons, le seuil d'un format peut tomber d'un côté ou de l'autre d'une ouverture à la suivante (25 jetons ou jamais, en
   BF16 sur la R9700) : les deux chemins y prennent le même temps. La matrice mesurée n'a pas la taille de chacune de celles du modèle.
 
