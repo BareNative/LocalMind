@@ -32,6 +32,9 @@ struct Failure : std::runtime_error {
 struct Traits {
     std::uint32_t rowsPerGroup = 64;      // of a matrix, that one workgroup computes: its partial sums must fit the shared memory
     bool          integerDot   = false;   // products of int8 (W4A8 experts)
+    bool          manyVectors  = false;   // matmatBf16, which the encoder then uses too, and matmatFp8, by tiles of tileRows x tileVectors
+
+    static constexpr std::uint32_t tileRows = 8, tileVectors = 4;
 };
 
 /// One argument of a kernel. `address`: a pointer to memory of the context, on the device or on the host; a pointer inside a structure
