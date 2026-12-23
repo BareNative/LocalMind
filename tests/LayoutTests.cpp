@@ -29,6 +29,7 @@
 
 import lm.compute;
 import lm.hip;
+import lm.metal;
 import lm.hw;
 import lm.kernels;
 import lm.layout;

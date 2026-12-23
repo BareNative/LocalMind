@@ -32,6 +32,7 @@ import lm.bench;
 import lm.timeline;
 import lm.engine;
 import lm.hip;
+import lm.metal;
 import lm.hub;
 import lm.compute;
 import lm.hw;
@@ -437,6 +438,7 @@ namespace {
         settings::Context context;
         for (const auto& g : s.inventory.gpus) context.gpu = context.gpu || g.vulkanIndex >= 0;
         context.hip     = hip::built();
+        context.metal   = metal::built();
         context.adapter = s.defaultGpu();
         context.cores   = s.inventory.cpu.physicalCores;
         context.threads = s.inventory.cpu.logicalCores;
@@ -872,6 +874,7 @@ namespace {
         settings::Context context;
         for (const auto& g : s.inventory.gpus) context.gpu = context.gpu || g.vulkanIndex >= 0;
         context.hip     = hip::built();
+        context.metal   = metal::built();
         context.adapter = s.defaultGpu();
         context.cores   = s.inventory.cpu.physicalCores;
         context.threads = s.inventory.cpu.logicalCores;
@@ -1024,6 +1027,7 @@ namespace {
                 .set("modelsDirectory", s.hub->modelsDirectory());
         }
         if (method == "hip") return hip::report(hip::runtime(), s.inventory);
+        if (method == "metal") return metal::report(metal::runtime());
         if (method == "bench") {
             {
                 const std::scoped_lock lock(s.mutex);

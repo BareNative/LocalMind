@@ -8,6 +8,8 @@
 // LLM: Every function of the runtime is found by name, with the headers' own types: add one to Functions, never call it directly. The device is made current before each use, since another context may have changed it
 
 module;
+#include <algorithm>
+#include <array>
 #include <cstddef>
 #include <cstdint>
 #include <expected>
@@ -25,6 +27,7 @@ module;
 #include <hip/hiprtc.h>
 #endif
 module lm.hip;
+import lm.streams;
 
 namespace lm::hip {
 
@@ -36,7 +39,7 @@ std::string_view kernelSource() {
 std::expected<std::string, std::string> compile(std::string_view) {
     return std::unexpected("LocalMind was built without HIP");
 }
-std::unique_ptr<Context> openContext(int) {
+std::unique_ptr<streams::Context> openContext(int) {
     throw std::runtime_error("LocalMind was built without HIP");
 }
 
@@ -131,7 +134,7 @@ namespace {
         }
     }
 
-    class HipContext final : public Context {
+    class HipContext final : public streams::Context {
     public:
         HipContext(const DeviceInfo& device, const Target& target) : about(device), shape(target), hip(functions()) {
             const auto code = compile(device.instructionSet);
@@ -146,8 +149,8 @@ namespace {
         HipContext(const HipContext&)            = delete;
         HipContext& operator=(const HipContext&) = delete;
 
-        const DeviceInfo& device() const override { return about; }
-        const Target&     target() const override { return shape; }
+        std::string     name() const override { return about.name + " (HIP " + about.instructionSet + ")"; }
+        streams::Traits traits() const override { return {shape.rowsPerGroup, shape.integerDot}; }
 
         void* allocate(std::uint64_t bytes) override {
             use();
@@ -167,62 +170,65 @@ namespace {
             if (host != nullptr) (void)hip.hipHostFree(host);
         }
 
-        Stream openStream() override {
+        streams::Stream openStream() override {
             use();
             hipStream_t out = nullptr;
             check(hip.hipStreamCreate(&out), "hipStreamCreate");
             return out;
         }
-        void closeStream(Stream stream) override {
+        void closeStream(streams::Stream stream) override {
             if (stream != nullptr) (void)hip.hipStreamDestroy(static_cast<hipStream_t>(stream));
         }
-        void copy(Stream stream, void* to, const void* from, std::uint64_t bytes) override {
+        void copy(streams::Stream stream, void* to, const void* from, std::uint64_t bytes) override {
             use();
             check(hip.hipMemcpyAsync(to, from, bytes, hipMemcpyDefault, static_cast<hipStream_t>(stream)), "hipMemcpyAsync");
         }
-        void zero(Stream stream, void* at, std::uint64_t bytes) override {
+        void zero(streams::Stream stream, void* at, std::uint64_t bytes) override {
             use();
             check(hip.hipMemsetAsync(at, 0, bytes, static_cast<hipStream_t>(stream)), "hipMemsetAsync");
         }
-        void follow(Stream stream, Event event) override {
+        void follow(streams::Stream stream, streams::Event event) override {
             use();
             check(hip.hipStreamWaitEvent(static_cast<hipStream_t>(stream), static_cast<hipEvent_t>(event), 0), "hipStreamWaitEvent");
         }
 
-        Event makeEvent() override {
+        streams::Event makeEvent() override {
             use();
             hipEvent_t out = nullptr;
             check(hip.hipEventCreate(&out), "hipEventCreate");
             return out;
         }
-        void dropEvent(Event event) override {
+        void dropEvent(streams::Event event) override {
             if (event != nullptr) (void)hip.hipEventDestroy(static_cast<hipEvent_t>(event));
         }
-        void record(Stream stream, Event event) override {
+        void record(streams::Stream stream, streams::Event event) override {
             use();
             check(hip.hipEventRecord(static_cast<hipEvent_t>(event), static_cast<hipStream_t>(stream)), "hipEventRecord");
         }
-        bool over(Event event) override {
+        bool over(streams::Event event) override {
             const auto result = hip.hipEventQuery(static_cast<hipEvent_t>(event));
             if (result == hipErrorNotReady) return false;
             check(result, "hipEventQuery");
             return true;
         }
-        void   wait(Event event) override { check(hip.hipEventSynchronize(static_cast<hipEvent_t>(event)), "hipEventSynchronize"); }
-        double secondsBetween(Event earlier, Event later) override {
+        void   wait(streams::Event event) override { check(hip.hipEventSynchronize(static_cast<hipEvent_t>(event)), "hipEventSynchronize"); }
+        double secondsBetween(streams::Event earlier, streams::Event later) override {
             float milliseconds = 0;
             check(hip.hipEventElapsedTime(&milliseconds, static_cast<hipEvent_t>(earlier), static_cast<hipEvent_t>(later)), "hipEventElapsedTime");
             return static_cast<double>(milliseconds) * 1e-3;
         }
 
-        Kernel kernel(const char* name) override {
+        streams::Kernel kernel(const char* name) override {
             hipFunction_t out = nullptr;
             check(hip.hipModuleGetFunction(&out, module, name), name);
             return out;
         }
-        void launch(Stream stream, Kernel kernel, std::uint32_t across, std::uint32_t down, std::span<void* const> arguments) override {
+        void launch(streams::Stream stream, streams::Kernel kernel, std::uint32_t across, std::uint32_t down, std::span<const streams::Argument> arguments) override {
             use();
-            check(hip.hipModuleLaunchKernel(static_cast<hipFunction_t>(kernel), across, down, 1, 64, 1, 1, 0, static_cast<hipStream_t>(stream), const_cast<void**>(arguments.data()), nullptr),
+            std::array<void*, 16> at{};
+            if (arguments.size() > at.size()) throw std::runtime_error("too many arguments of a kernel");
+            std::ranges::transform(arguments, at.begin(), [](const streams::Argument& argument) { return const_cast<void*>(argument.value); });
+            check(hip.hipModuleLaunchKernel(static_cast<hipFunction_t>(kernel), across, down, 1, 64, 1, 1, 0, static_cast<hipStream_t>(stream), at.data(), nullptr),
                   "hipModuleLaunchKernel");
         }
 
@@ -231,7 +237,7 @@ namespace {
         void check(hipError_t result, const char* call) const {
             if (result == hipSuccess) return;
             const bool lost = result == hipErrorNoDevice || result == hipErrorContextIsDestroyed || result == hipErrorLaunchFailure || result == hipErrorIllegalAddress || result == hipErrorUnknown;
-            throw Failure(std::string("HIP: ") + call + ": " + hip.hipGetErrorString(result), lost);
+            throw streams::Failure(std::string("HIP: ") + call + ": " + hip.hipGetErrorString(result), lost);
         }
 
         DeviceInfo       about;
@@ -257,7 +263,7 @@ std::expected<std::string, std::string> compile(std::string_view instructionSet)
     return out;
 }
 
-std::unique_ptr<Context> openContext(int index) {
+std::unique_ptr<streams::Context> openContext(int index) {
     const Runtime& found = runtime();
     if (!found.unavailable.empty()) throw std::runtime_error(found.unavailable);
     if (index < 0 || static_cast<std::size_t>(index) >= found.devices.size()) throw std::runtime_error("no such HIP device");
