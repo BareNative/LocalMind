@@ -113,6 +113,7 @@ void usage() {
               "\n"
               "  --probe                        print the hardware inventory as JSON and exit\n"
               "  --hip                          print what the HIP runtime of this machine shows as JSON and exit\n"
+              "  --cuda                         print what the NVIDIA driver of this machine shows as JSON and exit\n"
               "  --metal                        print the Metal devices of this machine as JSON and exit\n"
               "  --bench                        run the throughput probes (memory, PCIe, SSD), print them and exit\n"
               "  --local                        print the local models and their placement and exit\n"
@@ -163,6 +164,7 @@ int main(int argc, char** argv) {
         else if (a == "--ui") ui = next();
         else if (a == "--probe") oneShot = "hardware";
         else if (a == "--hip") oneShot = "hip";
+        else if (a == "--cuda") oneShot = "cuda";
         else if (a == "--metal") oneShot = "metal";
         else if (a == "--bench") oneShot = "bench";
         else if (a == "--local") oneShot = "local";

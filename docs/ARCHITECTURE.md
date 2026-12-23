@@ -24,6 +24,8 @@ src/core/            le cœur, en modules C++23 (aucun en-tête propre ; les en-
   Hip.cppm             lm.hip        cartes AMD vues par HIP, cibles pour lesquelles les noyaux sont compilés (ADR 0060)
     HipRuntime.cpp                     le runtime HIP, ouvert à l'exécution
     HipContext.cpp                     une carte : mémoire, flux, événements, noyaux de hip/*.hip compilés par hiprtc
+  Cuda.cppm            lm.cuda       cartes NVIDIA vues par CUDA, et ce que le pilote dit de chaque paire (ADR 0077)
+    CudaRuntime.cpp                    le pilote CUDA, ouvert à l'exécution
   Metal.cppm           lm.metal      GPU des puces Apple vus par Metal, ce que LocalMind leur demande (ADR 0072)
     MetalContext.cpp                   un GPU : mémoire, files, événements, noyaux de metal/*.metal compilés par Metal
   Layout.cppm          lm.layout     tailles vérifiées, tranches, fenêtres de fichier et plans des matrices de poids (ADR 0042)

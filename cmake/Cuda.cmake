@@ -1,0 +1,26 @@
+# The CUDA backend (Linux and Windows, NVIDIA): only the headers of the toolkit are needed here. The driver, which holds the CUDA API, is
+# opened when LocalMind runs, so that the executable starts on a machine without an NVIDIA card (docs/adr/0077).
+#
+# localmind_find_cuda(<variable>) sets <variable> to the include directory, or to an empty value with the reason in a status message.
+function(localmind_find_cuda out)
+    set(${out} "" PARENT_SCOPE)
+    if(NOT CMAKE_SYSTEM_NAME MATCHES "^(Linux|Windows)$")
+        message(STATUS "LocalMind: CUDA is only supported on Linux and Windows, the CUDA backend is disabled")
+        return()
+    endif()
+    find_path(LOCALMIND_CUDA_INCLUDE_DIR cuda.h HINTS "$ENV{CUDA_PATH}/include" "$ENV{CUDA_HOME}/include" /usr/local/cuda/include)
+    if(NOT LOCALMIND_CUDA_INCLUDE_DIR)
+        message(STATUS "LocalMind: the CUDA headers were not found, the CUDA backend is disabled")
+        return()
+    endif()
+    file(STRINGS "${LOCALMIND_CUDA_INCLUDE_DIR}/cuda.h" version REGEX "^#define CUDA_VERSION +[0-9]+")
+    string(REGEX REPLACE "[^0-9]" "" version "${version}")
+    if(NOT version OR version LESS 12000)
+        message(STATUS "LocalMind: the CUDA headers are older than version 12, the CUDA backend is disabled")
+        return()
+    endif()
+    math(EXPR major "${version} / 1000")
+    math(EXPR minor "${version} % 1000 / 10")
+    message(STATUS "LocalMind: CUDA backend with the headers of version ${major}.${minor} (${LOCALMIND_CUDA_INCLUDE_DIR})")
+    set(${out} "${LOCALMIND_CUDA_INCLUDE_DIR}" PARENT_SCOPE)
+endfunction()
