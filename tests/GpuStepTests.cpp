@@ -31,6 +31,7 @@
 import lm.compute;
 import lm.execution;
 import lm.hip;
+import lm.metal;
 import lm.hw;
 import lm.kernels;
 
@@ -56,6 +57,14 @@ void onEveryAdapter(void (*check)(lm::compute::Device&), std::uint64_t bindingRa
             if (gpu.kind == lm::hw::GpuKind::software) ++softwareTested;
         }
     if (bindingRange == 0)
+        for (const auto& metal : lm::metal::runtime().devices) {
+            if (!metal.unsupported.empty()) continue;
+            const auto device = lm::compute::openMetal(metal.index);
+            std::printf("GPU steps on %s\n", device->name().c_str());
+            check(*device);
+            ++tested;
+        }
+    if (bindingRange == 0)
         for (const auto& hip : lm::hip::runtime().devices) {
             if (!hip.unsupported.empty() || withoutCompiler(hip)) continue;
             const auto device = lm::compute::openHip(hip.index);
@@ -64,7 +73,7 @@ void onEveryAdapter(void (*check)(lm::compute::Device&), std::uint64_t bindingRa
             ++tested;
         }
     if (softwareGpu) expect(softwareTested > 0, "a software rasteriser was tested (LOCALMIND_TEST_SOFTWARE_GPU is set)");
-    else if (tested == 0) skip("no HIP device, and no Vulkan adapter other than a software rasteriser");
+    else if (tested == 0) skip("no HIP or Metal device, and no Vulkan adapter other than a software rasteriser");
 }
 
 /// The largest difference, relative to the largest value of the reference; infinite when a value is not finite.
