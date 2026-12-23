@@ -1,4 +1,4 @@
-# 0071. Une ligne par groupe de travail sur les cartes AMD dédiées, 64 ailleurs
+# 0075. Une ligne par groupe de travail sur les cartes AMD dédiées, 64 ailleurs
 
 - **Statut** : proposée
 - **Date** : 2026-12-23

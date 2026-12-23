@@ -60,6 +60,20 @@ inline void denseProducts(lm::compute::Device& device) {
         device.run(both);
         expect(std::memcmp(fromByte.data(), fromHalf.data(), fp8Rows * sizeof(float)) == 0 && std::memcmp(again.data(), fromHalf.data(), fp8Rows * sizeof(float)) == 0,
                "the FP8 product of the device gives the bits of its BF16 product");
+        // Nine vectors together, the fifth being the first again: whatever a device computes at once, each has the bits it has alone.
+        constexpr std::size_t several = 9;
+        std::vector<float>    inputs(several * fp8Columns), together(2 * several * fp8Rows), alone(fp8Rows);
+        for (auto& v : inputs) v = static_cast<float>(static_cast<int>(random() % 2001) - 1000) / 700.0F;
+        std::vector<lm::compute::Operation> many;
+        for (std::size_t i = 0; i < 2 * several; ++i) many.push_back({i < several ? byte : half, inputs.data() + (i % several == 4 ? 0 : i % several) * fp8Columns, together.data() + i * fp8Rows});
+        device.run(many);
+        bool same = true;
+        for (const auto& each : many) {
+            const lm::compute::Operation one[] = {{each.matrix, each.x, alone.data()}};
+            device.run(one);
+            same = same && std::memcmp(alone.data(), each.y, fp8Rows * sizeof(float)) == 0;
+        }
+        expect(same, "a vector has the same product alone and among others");
         std::vector<float> onCpu(fp8Rows);
         lm::kernels::matvecFp8(codes.data(), exponents.data(), fp8Rows, fp8Columns, x.data(), onCpu.data());
         float worstFp8 = 0, largest = 0;

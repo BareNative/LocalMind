@@ -147,7 +147,7 @@ namespace {
         if (result != VK_SUCCESS) throw std::runtime_error(std::string("Vulkan: ") + what + " failed (" + std::to_string(result) + ")");
     }
 
-    /// The rows of a matrix a workgroup computes when nobody chose. One was measured faster on a discrete card of AMD (docs/adr/0071); the
+    /// The rows of a matrix a workgroup computes when nobody chose. One was measured faster on a discrete card of AMD (docs/adr/0075); the
     /// others keep the 64 that suited an integrated adapter (#35) until somebody measures them.
     std::uint32_t chosenRows(const VkPhysicalDeviceProperties& adapter) {
         constexpr std::uint32_t amd = 0x1002;

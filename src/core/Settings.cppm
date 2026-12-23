@@ -64,7 +64,6 @@ struct Setting {
     std::string_view unit;          // of a number or an integer, in French
     bool             reload       = true;    // a change takes a new load of the model
     bool             needsGpu     = false;
-    bool             needsHip     = false;   // LocalMind built with HIP
     bool             needsExperts = false;   // a mixture-of-experts model
     bool             needsDrafter = false;   // a model with a multi-token prediction head
     std::string_view dependsOn;     // id of a setting that must not be `dependsOff` for this one to act; empty: none
@@ -83,10 +82,10 @@ const std::vector<Setting>& all() {
         s.push_back({.id = "device", .label = "Périphérique de calcul", .description = "Le GPU qui garde le tronc et calcule ses produits, ou le processeur seul.",
                      .type = Type::device, .results = Results::tolerance, .part = Part::gpu, .fallback = {}, .needsGpu = true,
                      .flag = "device", .flagHelp = "cpu, or the Vulkan index of the adapter (default: the one the planner chose)"});
-        s.push_back({.id = "deviceApi", .label = "API du GPU", .description = "Ce qui pilote le GPU : Vulkan, ou HIP pour une carte AMD avec ROCm. Si HIP ne peut pas, Vulkan calcule et la raison est affichée.",
-                     .type = Type::choice, .results = Results::tolerance, .part = Part::gpu, .fallback = "vulkan", .choices = {"vulkan", "hip"}, .needsGpu = true, .needsHip = true,
+        s.push_back({.id = "deviceApi", .label = "API du GPU", .description = "Ce qui pilote le GPU : Vulkan, HIP pour une carte AMD avec ROCm, ou Metal pour une puce Apple. Si HIP ou Metal ne peut pas, Vulkan calcule et la raison est affichée.",
+                     .type = Type::choice, .results = Results::tolerance, .part = Part::gpu, .fallback = "vulkan", .choices = {"vulkan", "hip", "metal"}, .needsGpu = true,
                      .dependsOn = "device", .dependsOff = "cpu",
-                     .flag = "device-api", .flagHelp = "vulkan or hip: what drives the adapter (default: vulkan; hip falls back to it, and says why)"});
+                     .flag = "device-api", .flagHelp = "vulkan, hip or metal: what drives the adapter (default: vulkan; the others fall back to it, and say why)"});
         s.push_back({.id = "rowsPerGroup", .label = "Lignes par groupe du GPU", .description = "Lignes d'une matrice que Vulkan confie à un groupe de travail du GPU. Peu de lignes occupent mieux une grande carte, beaucoup ménagent sa mémoire. 0 : le choix de LocalMind.",
                      .type = Type::integer, .results = Results::tolerance, .part = Part::gpu, .fallback = 0, .minimum = 0, .maximum = static_cast<double>(maxRowsPerGroup), .needsGpu = true,
                      .dependsOn = "device", .dependsOff = "cpu",
@@ -258,6 +257,7 @@ private:
 struct Context {
     bool     gpu      = false;   // an adapter Vulkan can compute on
     bool     hip      = false;   // LocalMind was built with HIP
+    bool     metal    = false;   // the same with Metal
     bool     experts  = true;    // the model is a mixture of experts
     bool     drafter  = true;    // the model has a multi-token prediction head
     int      adapter  = -1;      // Vulkan index of the one the planner computes on
@@ -285,7 +285,7 @@ std::vector<Json> candidates(const Setting& setting, const Context& context) {
 /// Why `setting` cannot act here, in French; empty when it can.
 std::string unavailable(const Setting& setting, const Context& context, const Values& values = {}) {
     if (setting.needsGpu && !context.gpu) return "Aucun GPU utilisable par Vulkan sur cette machine.";
-    if (setting.needsHip && !context.hip) return "LocalMind a été construit sans HIP.";
+    if (setting.id == "deviceApi" && !context.hip && !context.metal) return "LocalMind a été construit sans HIP ni Metal : Vulkan pilote le GPU.";
     if (setting.needsExperts && !context.experts) return "Ce modèle n'est pas un mélange d'experts.";
     if (setting.needsDrafter && !context.drafter) return "Ce modèle n'a pas de tête de prédiction multi-tokens.";
     if (!setting.dependsOn.empty() && values.get(setting.dependsOn).dump() == setting.dependsOff.dump())

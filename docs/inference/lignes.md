@@ -1,6 +1,6 @@
 # Lignes par groupe de travail sous Vulkan
 
-[Architecture](README.md) · [Protocole de mesure](mesures.md) · [ADR 0071](../adr/0071-une-ligne-par-groupe-sur-les-cartes-amd-dediees.md)
+[Architecture](README.md) · [Protocole de mesure](mesures.md) · [ADR 0075](../adr/0075-une-ligne-par-groupe-sur-les-cartes-amd-dediees.md)
 
 Un groupe de travail est fait de 64 invocations, qui se partagent les colonnes d'une matrice. Il en calcule une ou plusieurs
 lignes, l'une après l'autre. `--rows-per-group` choisit ce nombre, de 1 à 64 ; 0 laisse LocalMind choisir.

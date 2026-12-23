@@ -38,6 +38,7 @@ import lm.compute;
 import lm.engine;
 import lm.expertcache;
 import lm.hip;
+import lm.metal;
 import lm.hw;
 import lm.json;
 import lm.model;
