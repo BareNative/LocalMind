@@ -95,6 +95,7 @@ Footprint footprint(const Program::Step& step, const Geometry& geometry, bool st
         const auto m = geometry.matrix(step.matrix);
         const std::uint64_t stride = at[2] != 0 ? at[2] : m.rows, inputStride = at[3] != 0 ? at[3] : m.columns;
         read(work(at[0], n == 0 ? 0 : inputStride * (n - 1) + m.columns));
+        if (at[4] != 0) write(work(at[4], Program::wovenFloats(n, static_cast<std::uint32_t>(m.columns))));   // the inputs, woven for the tiles
         write(work(at[1], n == 0 ? 0 : stride * (n - 1) + m.rows));
         break;
     }
@@ -314,7 +315,7 @@ segment::Segment segmentOf(const Program& program, const Geometry& geometry, std
         if (step.kind == Program::Kind::roundBf16) node.arithmetic.rounding = segment::Rounding::bf16;
         if (step.kind == Program::Kind::fakeQuantFp8 || step.kind == Program::Kind::fp8Rows) node.arithmetic.rounding = segment::Rounding::fp8;
         if (step.kind == Program::Kind::matvec) node.arithmetic.sumsMayReorder = geometry.matrix(step.matrix).sumsMayReorder;
-        if (step.kind == Program::Kind::matmat) node.arithmetic.sumsMayReorder = true;   // tiles of 16 columns where the device has them
+        if (step.kind == Program::Kind::matmat) node.arithmetic.sumsMayReorder = geometry.matrix(step.matrix).sumsMayReorder;   // the sums of matvec
         out.nodes.push_back(std::move(node));
     }
     return out;

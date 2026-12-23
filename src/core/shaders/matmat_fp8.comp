@@ -3,39 +3,30 @@
 // Created: 2026-12-23
 //
 // LocalMind — shaders
-// Role: Y = W X for the tokens of a chunk at once, W a FP8 (E4M3 codes, one exponent byte per 32 weights) matrix: each tile of weights is read once for 32 tokens, on cooperative matrices.
-// Thread: GPU invocations (256 per workgroup, 64 rows x 32 tokens) | Alloc: 26 KiB of shared memory
-// LLM: Weights and inputs reach FP16 multiplied by a power of two, one per matrix (shift) and one per token (lift), and the FP32 sums are divided back. An input keeps about 22 of its 24 bits and the driver orders the sums: the results are those of matvec_fp8.comp to a tolerance, never bit for bit (docs/adr/0075). Keep every ldexp within 100 binades: beyond 128 its result is undefined
+// Role: Y = W X for the tokens of a chunk at once, W a FP8 matrix (E4M3 codes, one exponent byte per 32 weights of a row): the weights of two rows are read and decoded once for 32 tokens.
+// Thread: GPU invocations (64 per workgroup, 2 rows x 32 tokens) | Alloc: none
+// LLM: For every token the pairs, the order and the expression of matvec_fp8.comp: the two must give the same bits (tests/GpuStepTests.cpp, docs/adr/0075). The inputs are read woven (weave_tokens.comp): read token after token, 32 streams cost sixteen times more
 
+// The inputs of a group of 32 tokens lie column after column, the 32 tokens of a column side by side, zeros for the tokens the
+// chunk does not have: an invocation follows two streams of memory, its weights and its inputs, as matvec_fp8.comp does.
 #version 450
-#extension GL_KHR_cooperative_matrix : require
-#extension GL_KHR_memory_scope_semantics : require
-#extension GL_EXT_shader_explicit_arithmetic_types_float16 : require
-#extension GL_KHR_shader_subgroup_basic : require
-layout(local_size_x = 256) in;
+layout(local_size_x = 64) in;
 layout(constant_id = 0) const uint HALTABLE = 0u;   // of a program that stops at its flag
 layout(std430, set = 0, binding = 0) readonly buffer Weights { uint w[]; };
 layout(std430, set = 0, binding = 1) readonly buffer Input { float x[]; };
 layout(std430, set = 0, binding = 2) writeonly buffer Output { float y[]; };
 layout(push_constant) uniform Parameters {
     uint rows;           // of this segment of the matrix
-    uint columns;        // a multiple of 64
+    uint columns;
     uint weightOffset;   // in words, of the first row of the segment
-    uint inputOffset;    // of token 0; token t at t * inputStride
+    uint inputOffset;    // of the woven inputs of the first group of tokens; a group takes 32 * columns floats
     uint outputOffset;   // of row 0 of the segment for token 0; token t at t * outputStride
     uint tokens;
-    uint outputStride;   // the rows of the whole matrix
-    int  shift;
-    uint inputStride;
+    uint outputStride;
 } p;
 
-const uint TR = 64u, TT = 32u, TK = 64u;
-shared float16_t ws[TR * TK];   // [row][k]
-shared float16_t xh[TT * TK];   // [token][k]: the input in FP16
-shared float16_t xl[TT * TK];   // and what FP16 left of it, so that the two hold about 22 bits of the float
-shared float     ys[TR * TT];   // [row][token]
-shared float     reach[256];    // the largest input of a token among the columns of one invocation
-shared int       lift[TT];      // the power of two that brings the inputs of a token just below 2^15
+const uint R = 2u, T = 32u;
+shared float partial[R * T * 64u];   // [row][token][invocation]: 16 KiB, what every Vulkan device provides
 
 // The value of an E4M3 code in the low byte (as in matvec_fp8.comp).
 float value(uint code) {
@@ -46,76 +37,34 @@ float value(uint code) {
 
 void main() {
     if (HALTABLE != 0u && floatBitsToUint(x[0]) != 0u) return;
-    const uint me = gl_LocalInvocationIndex, sg = gl_SubgroupID, row0 = gl_WorkGroupID.x * TR, tok0 = gl_WorkGroupID.y * TT;
-    coopmat<float, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator> acc0 = coopmat<float, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator>(0.0);
-    coopmat<float, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator> acc1 = coopmat<float, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator>(0.0);
-    {   // The inputs are not bounded as the weights are: without a scale of its own a token above 65504 would give infinities,
-        // and one below 2^-25 nothing. Eight invocations share the columns of each token.
-        const uint t = me % TT, part = me / TT, tok = tok0 + t, share = p.columns / 8u;
-        float most = 0.0;
-        if (tok < p.tokens)
-            for (uint c = part * share; c < (part + 1u) * share; ++c) most = max(most, abs(x[p.inputOffset + tok * p.inputStride + c]));
-        reach[me] = most;
-    }
-    barrier();
-    if (me < TT) {
-        float most = 0.0;
-        for (uint part = 0u; part < 8u; ++part) most = max(most, reach[part * TT + me]);
-        const int e = int((floatBitsToUint(most) >> 23) & 0xFFu);   // most < 2^(e - 126): times 2^(141 - e), below 2^15
-        lift[me] = e == 0 || e == 255 ? 0 : clamp(141 - e, -100, 100);   // zeros, infinities and NaN go as they are
-    }
-    barrier();
-    for (uint k0 = 0u; k0 < p.columns; k0 += TK) {
-        const uint quarter = p.columns / 4u, blocks = p.columns / 32u, scaleBase = p.weightOffset + p.rows * quarter;
-        for (uint i = me; i < TR * (TK / 4u); i += 256u) {   // the weights of the tile: 64 rows x 16 words of four codes
-            const uint r = i / (TK / 4u), c = i % (TK / 4u), row = row0 + r;
-            uint codes = 0u;
-            int  scale = 0;
-            if (row < p.rows) {
-                codes = w[p.weightOffset + row * quarter + k0 / 4u + c];
-                const uint block = row * blocks + (k0 + 4u * c) / 32u;
-                const uint e     = (w[scaleBase + block / 4u] >> (8u * (block & 3u))) & 0xFFu;
-                scale = e == 0u ? -1000 : int(e) - 127 + p.shift;   // exponent 0: the block is zero
-            }
-            for (uint j = 0u; j < 4u; ++j) ws[r * TK + 4u * c + j] = float16_t(scale == -1000 ? 0.0 : ldexp(value((codes >> (8u * j)) & 0xFFu), scale));
+    const uint me       = gl_LocalInvocationID.x;
+    const uint firstRow = gl_WorkGroupID.x * R, group = gl_WorkGroupID.y;
+    const uint rows     = min(R, p.rows - firstRow);
+    const uint woven    = p.inputOffset + group * p.columns * T;
+    const uint pairs    = p.columns / 2u;
+    const uint share    = (pairs + 63u) / 64u;
+    const uint begin = min(pairs, me * share), end = min(pairs, begin + share);
+    const uint blocks    = p.columns / 32u;
+    const uint scaleBase = p.weightOffset + p.rows * (p.columns / 4u);
+    for (uint r = 0u; r < rows; ++r) {
+        const uint base  = p.weightOffset + (firstRow + r) * (p.columns / 4u);
+        const uint first = (firstRow + r) * blocks;   // the scale byte of the row's first block
+        precise float sum[T];
+        for (uint t = 0u; t < T; ++t) sum[t] = 0.0;
+        for (uint i = begin; i < end; ++i) {
+            const uint  codes = w[base + i / 2u] >> ((i & 1u) * 16u);
+            const uint  block = first + i / 16u;
+            const float scale = uintBitsToFloat(((w[scaleBase + block / 4u] >> ((block % 4u) * 8u)) & 0xFFu) << 23u);
+            const float w0 = value(codes & 0xFFu) * scale, w1 = value((codes >> 8u) & 0xFFu) * scale;
+            const uint xi = woven + 2u * i * T;
+            for (uint t = 0u; t < T; ++t) sum[t] += w0 * x[xi + t] + w1 * x[xi + T + t];
         }
-
-    barrier();
-    for (uint i = me; i < TT * TK; i += 256u) {   // the inputs of the tile: 32 tokens x 64 columns
-        const uint t = i / TK, tok = tok0 + t;
-        const float     v  = tok < p.tokens ? ldexp(x[p.inputOffset + tok * p.inputStride + k0 + i % TK], lift[t]) : 0.0;
-        // The high half is cut in the bits of the float, not by a conversion to FP16 and back: a compiler that takes that round trip
-        // for the value itself (Mesa does) leaves nothing in the low half. Eleven bits here, the next eleven or so below.
-        const float top = uintBitsToFloat(floatBitsToUint(v) & 0xFFFFE000u);
-        xh[i] = float16_t(top);
-        xl[i] = float16_t(v - top);
+        for (uint t = 0u; t < T; ++t) partial[(r * T + t) * 64u + me] = sum[t];
     }
     barrier();
-    if (sg < TR / 16u) {   // one subgroup per 16 rows; with subgroups of 32 lanes the other four only load
-        for (uint kk = 0u; kk < TK; kk += 16u) {
-            coopmat<float16_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseA> a;
-            coopMatLoad(a, ws, sg * 16u * TK + kk, TK, gl_CooperativeMatrixLayoutRowMajor);
-            coopmat<float16_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseB> b0, b1;
-            coopMatLoad(b0, xl, kk, TK, gl_CooperativeMatrixLayoutColumnMajor);
-            coopMatLoad(b1, xl, 16u * TK + kk, TK, gl_CooperativeMatrixLayoutColumnMajor);
-            acc0 = coopMatMulAdd(a, b0, acc0);
-            acc1 = coopMatMulAdd(a, b1, acc1);
-            coopMatLoad(b0, xh, kk, TK, gl_CooperativeMatrixLayoutColumnMajor);
-            coopMatLoad(b1, xh, 16u * TK + kk, TK, gl_CooperativeMatrixLayoutColumnMajor);
-            acc0 = coopMatMulAdd(a, b0, acc0);
-            acc1 = coopMatMulAdd(a, b1, acc1);
-        }
-    }
-    barrier();   // the tiles are read before the next ones are written over them
-    }
-    if (sg < TR / 16u) {
-        coopMatStore(acc0, ys, sg * 16u * TT, TT, gl_CooperativeMatrixLayoutRowMajor);
-        coopMatStore(acc1, ys, sg * 16u * TT + 16u, TT, gl_CooperativeMatrixLayoutRowMajor);
-    }
-    barrier();
-    for (uint i = me; i < TR * TT; i += 256u) {   // what lies in the matrix and in the chunk, a row of tokens at a time
-        const uint t = i / TR, r = i % TR, row = row0 + r, tok = tok0 + t;
-        if (row < p.rows && tok < p.tokens) y[p.outputOffset + tok * p.outputStride + row] = ldexp(ldexp(ys[r * TT + t], -p.shift), -lift[t]);
-    }
+    const uint r = me / T, token = group * T + me % T;   // one invocation per sum of the group
+    if (r >= rows || token >= p.tokens) return;
+    precise float total = 0.0;
+    for (uint i = 0u; i < 64u; ++i) total += partial[me * 64u + i];
+    y[p.outputOffset + token * p.outputStride + firstRow + r] = total;
 }
-

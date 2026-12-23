@@ -279,7 +279,7 @@ namespace {
         }
 
         bool          integerDotProduct() const override { return context->traits().integerDot; }
-        bool          productTiles() const override { return false; }   // matmat keeps the sums of matvec here, tiles or not
+        bool          productTiles() const override { return context->traits().manyVectors; }
         std::uint32_t expertSlots() const override { return slotCount; }
 
         void configureExperts(std::size_t latentSize, std::size_t hiddenSize, float clamp, bool quantizeActivation, std::uint32_t slots, bool integer) override {

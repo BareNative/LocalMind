@@ -6,7 +6,7 @@
 // Role: GPU compute device: weight matrices kept in VRAM, the products the engine runs on them, the two operations of the vision encoder, and the programs that chain those products with
 // the steps between them without coming back to the host, Vulkan for every vendor, HIP for AMD or Metal for Apple.
 // Thread: single (the engine serialises its calls) | Alloc: heap-init (arenas at load)
-// LLM: Implemented by ComputeVulkan.cpp and ComputeStreams.cpp, and ComputeProgram.cpp for what needs no device; a step declares in footprint() all it touches, which the Vulkan backend checks as it records it; every product and every step of a program must match the CPU kernels of Kernels.cppm (the products of GGUF blocks: up to the order of the sums; matmat on the tiles of a device whose productTiles() is true: to a tolerance, docs/adr/0075) (tests/KernelTests.cpp, tests/GpuStepTests.cpp)
+// LLM: Implemented by ComputeVulkan.cpp and ComputeStreams.cpp, and ComputeProgram.cpp for what needs no device; a step declares in footprint() all it touches, which the Vulkan backend checks as it records it; every product and every step of a program must match the CPU kernels of Kernels.cppm (the products of GGUF blocks: up to the order of the sums) (tests/KernelTests.cpp, tests/GpuStepTests.cpp)
 
 module;
 #include <array>
@@ -93,10 +93,16 @@ public:
     /// y = W x, both in the working memory.
     void matvec(MatrixId matrix, Address x, Address y) { add({.kind = Kind::matvec, .matrix = matrix, .at = {x, y}}); }
     /// The product of `tokens` inputs from x, `inputStride` floats apart (0: columns), into as many outputs from y, `stride` floats
-    /// apart (0: rows): what as many matvec steps give, the weights read once for all of them where the device can.
-    void matmat(MatrixId matrix, Address x, Address y, std::uint32_t tokens, std::uint32_t stride = 0, std::uint32_t inputStride = 0) {
-        add({.kind = Kind::matmat, .matrix = matrix, .at = {x, y, stride, inputStride}, .count = tokens});
+    /// apart (0: rows): the bits that as many matvec steps give, the weights read once for 32 tokens where the device can
+    /// (Device::productTiles(), docs/adr/0075). It needs room for that: wovenFloats() floats at `woven`, which the step writes over
+    /// (0: none, and a product per token).
+    void matmat(MatrixId matrix, Address x, Address y, std::uint32_t tokens, std::uint32_t stride = 0, std::uint32_t inputStride = 0, Address woven = 0) {
+        add({.kind = Kind::matmat, .matrix = matrix, .at = {x, y, stride, inputStride, woven}, .count = tokens});
     }
+    /// The room a matmat of `tokens` inputs of `columns` floats asks for: its inputs by groups of 32 tokens, column after column.
+    static constexpr std::uint32_t wovenFloats(std::uint32_t tokens, std::uint32_t columns) { return (tokens + 31) / 32 * 32 * columns; }
+    /// The tokens from which a tile is worth more than the products per token it replaces: it computes 32 sums whatever it is given.
+    static constexpr std::uint32_t tilesFrom = 8;
     /// lm::kernels::roundBf16 on each value, in place.
     void roundBf16(Address at, std::uint32_t count) { add({.kind = Kind::roundBf16, .at = {at}, .count = count}); }
     /// lm::kernels::fakeQuantFp8 by blocks of `block` values: `count` is a multiple of it.
@@ -308,8 +314,7 @@ public:
     virtual void          configureExperts(std::size_t latent, std::size_t hidden, float clampScale, bool quantize, std::uint32_t slots, bool integer = false) = 0;
     /// True when the driver exposes packed integer dot products in compute shaders, accelerated or not.
     virtual bool          integerDotProduct() const = 0;
-    /// True when a matmat step of several tokens runs on tiles of cooperative matrices: its sums are then in another order than
-    /// those of matvec, and its inputs are read in two FP16 halves (docs/adr/0075).
+    /// True when a matmat step of several tokens reads the weights once for all of them. The bits are those of matvec either way.
     virtual bool          productTiles() const = 0;
     virtual std::uint32_t expertSlots() const = 0;
     /// Copies experts into slots, in one transfer. Each expert is given as its four tensors.
