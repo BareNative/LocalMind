@@ -777,6 +777,136 @@ const Scenario sparseIndexer{"Sparse attention indexer beyond dsa.topk", [] {
     });
 }};
 
+// The attention over tiles of cached rows against its plain kernels, one key and one head at a time.
+const Scenario attentionTiles{"The sparse attention reads each cached row once for every head", [] {
+    given("caches of several widths in FP8 and in BF16, and one to sixteen heads", [&] {
+        then("the scores and the attended values are those of the plain kernels, bit for bit", [&] {
+            using namespace lm::kernels;
+            std::mt19937                    random(41);
+            std::normal_distribution<float> normal(0.0F, 1.0F);
+            bool                            sameScores = true, sameHeads = true;
+            for (const bool fp8 : {true, false})
+                for (const std::size_t width : {std::size_t{16}, std::size_t{40}, std::size_t{128}, std::size_t{256}}) {
+                    constexpr std::size_t positions = 61;   // tiles of sixteen, of four, and what is left
+                    QuantizedRows         keys(width, width / 2, fp8), values(width, width, fp8);
+                    std::vector<float>    row(width);
+                    for (std::size_t j = 0; j < positions; ++j) {
+                        const float size = j % 7 == 0 ? 1e-30F : j % 7 == 1 ? 1e3F : j % 7 == 2 ? 0.0F : 1.0F;   // down to scales that make subnormal products
+                        for (auto* rows : {&keys, &values}) {
+                            for (auto& v : row) v = roundBf16(normal(random) * size);
+                            rows->push(row.data());
+                        }
+                    }
+                    for (const std::size_t heads : {std::size_t{1}, std::size_t{2}, std::size_t{4}, std::size_t{7}, std::size_t{16}}) {
+                        std::vector<float> queries(heads * width), weights(heads), plain(positions), tiled(positions);
+                        for (auto& v : queries) v = roundBf16(normal(random) * (heads == 2 ? 1e-9F : 1.0F));
+                        for (auto& v : weights) v = normal(random) * 0.1F;
+                        indexerScoresPlain(queries.data(), weights.data(), heads, keys, plain.data());
+                        indexerScores(queries.data(), weights.data(), heads, keys, tiled.data());
+                        sameScores = sameScores && std::memcmp(plain.data(), tiled.data(), positions * sizeof(float)) == 0;
+                        for (const std::size_t count : {std::size_t{1}, std::size_t{18}, positions}) {
+                            std::vector<std::uint32_t> selected;
+                            for (std::uint32_t j = 0; selected.size() < count; j += count == 18 ? 3 : 1) selected.push_back(j);
+                            std::vector<float> keyRows(count * width), valueRows(count * width), alone(heads * width), together(heads * width), room(count * (width + heads));
+                            keys.gather(selected.data(), count, keyRows.data());
+                            values.gather(selected.data(), count, valueRows.data());
+                            for (std::size_t h = 0; h < heads; ++h) attendHead(queries.data() + h * width, keyRows.data(), valueRows.data(), count, width, alone.data() + h * width);
+                            attendHeads(queries.data(), heads, keys, values, selected.data(), count, room.data(), together.data());
+                            sameHeads = sameHeads && std::memcmp(alone.data(), together.data(), alone.size() * sizeof(float)) == 0;
+                        }
+                    }
+                }
+            expect(sameScores, "indexerScores gives every key the score of indexerScoresPlain");
+            expect(sameHeads, "attendHeads gives every head the values of attendHead");
+        });
+    });
+}};
+
+// The selection by a histogram against the ranking of every score.
+const Scenario histogramSelection{"The best scores are found through a histogram", [] {
+    given("scores drawn from few and from many values, of either sign, equal, and spread over the whole range", [&] {
+        then("the positions kept are those a full ranking keeps, ties to the earlier one", [&] {
+            using namespace lm::kernels;
+            std::mt19937                    random(53);
+            std::normal_distribution<float> normal(0.0F, 1.0F);
+            bool                            same = true;
+            for (const std::size_t positions : {std::size_t{1}, std::size_t{2}, std::size_t{100}, std::size_t{5000}, std::size_t{20000}})
+                for (int kind = 0; kind < 8; ++kind) {
+                    std::vector<float> scores(positions);
+                    for (std::size_t j = 0; j < positions; ++j) {
+                        switch (kind) {
+                            case 0: scores[j] = normal(random); break;
+                            case 1: scores[j] = static_cast<float>(random() % 5); break;                    // many ties
+                            case 2: scores[j] = 0.0F; break;                                                // nothing but ties
+                            case 3: scores[j] = random() % 2 == 0 ? 0.0F : -0.0F; break;                    // zeros of both signs are equal
+                            case 4: scores[j] = j == positions / 2 ? 1e30F : normal(random); break;         // one bucket holds the others
+                            case 5: scores[j] = std::ldexp(normal(random), static_cast<int>(random() % 200) - 100); break;
+                            case 6: scores[j] = (j % 2 == 0 ? 3e38F : -3e38F) * static_cast<float>(random() % 2); break;   // a range no float holds
+                            default: scores[j] = 1e-44F * static_cast<float>(random() % 7); break;          // subnormal scores
+                        }
+                    }
+                    for (const std::size_t topK : {std::size_t{0}, std::size_t{1}, std::size_t{64}, positions / 2, positions - 1, positions, positions + 5})
+                        same = same && selectTop(scores.data(), positions, topK) == selectTopPlain(scores.data(), positions, topK);
+                }
+            expect(same, "selectTop keeps what selectTopPlain keeps");
+        });
+    });
+}};
+
+// Times the host side of one sparse attention of Mistral 5 Nano at the context lengths of #311. It checks the bits; the times are only printed.
+const Scenario attentionSpeed{"Speed of the sparse attention at long contexts", [] {
+    const bool asked = std::getenv("LOCALMIND_TEST_TIMING") != nullptr;
+    given("a cache of 2 048, 8 192 and 32 768 positions", [&] {
+        then("the time of each step is printed, by the plain kernels and by tiles", [&] {
+            if (!asked) skip("LOCALMIND_TEST_TIMING is not set");
+            using namespace lm::kernels;
+            constexpr std::size_t           width = 256, heads = 16, indexWidth = 128, indexHeads = 4, topK = 2048;
+            std::mt19937                    random(43);
+            std::normal_distribution<float> normal(0.0F, 1.0F);
+            QuantizedRows                   keys(width, width / 2, true), values(width, width / 2, true), index(indexWidth, indexWidth, true);
+            std::vector<float>              row(width), queries(heads * width), indexQueries(indexHeads * indexWidth), weights(indexHeads);
+            for (auto& v : queries) v = roundBf16(normal(random));
+            for (auto& v : indexQueries) v = normal(random);
+            fakeQuantFp8(indexQueries.data(), indexQueries.size(), indexWidth);
+            for (auto& v : weights) v = normal(random) * 0.04F;
+            const auto best = [](const auto& pass) {
+                double fastest = 1e9;
+                for (int i = 0; i < 12; ++i) {
+                    const auto start = std::chrono::steady_clock::now();
+                    pass();
+                    fastest = std::min(fastest, std::chrono::duration<double>(std::chrono::steady_clock::now() - start).count());
+                }
+                return fastest * 1e6;
+            };
+            for (const std::size_t positions : {std::size_t{2048}, std::size_t{8192}, std::size_t{32768}}) {
+                while (keys.rows() < positions)
+                    for (auto* rows : {&keys, &values, &index}) {
+                        for (auto& v : row) v = normal(random);
+                        rows->push(row.data());
+                    }
+                std::vector<float> plain(positions), tiled(positions), keyRows(topK * width), valueRows(topK * width), alone(heads * width), together(heads * width), room(topK * (width + heads));
+                const double       scoredPlain = best([&] { indexerScoresPlain(indexQueries.data(), weights.data(), indexHeads, index, plain.data()); });
+                const double       scored      = best([&] { indexerScores(indexQueries.data(), weights.data(), indexHeads, index, tiled.data()); });
+                expect(plain == tiled, "the same scores");
+                const auto   selected = indexerSelect(indexQueries.data(), weights.data(), indexHeads, index, topK);
+                const double ranked = best([&] { (void)selectTopPlain(plain.data(), positions, topK); });
+                const double counted = best([&] { (void)selectTop(plain.data(), positions, topK); });
+                const double headsPlain = best([&] {
+                    keys.gather(selected.data(), topK, keyRows.data());
+                    values.gather(selected.data(), topK, valueRows.data());
+                    parallelFor(heads, 1, [&](std::size_t begin, std::size_t end) {
+                        for (std::size_t h = begin; h < end; ++h) attendHead(queries.data() + h * width, keyRows.data(), valueRows.data(), topK, width, alone.data() + h * width);
+                    });
+                });
+                const double headsTiled = best([&] { attendHeads(queries.data(), heads, keys, values, selected.data(), topK, room.data(), together.data()); });
+                expect(alone == together, "the same attended values");
+                std::printf("sparse attention at %5zu positions, us, %u threads: scores %.0f plain on one thread, %.0f by tiles; selection %.0f by ranking, %.0f by histogram; heads %.0f one by one, %.0f by tiles\n",
+                            positions, threads(), scoredPlain, scored, ranked, counted, headsPlain, headsTiled);
+            }
+        });
+    });
+}};
+
 }   // namespace
 
 // The two operations the vision encoder runs on the device, against the CPU. Sums are taken in another order there: the values
