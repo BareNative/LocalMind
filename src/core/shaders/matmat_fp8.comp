@@ -4,8 +4,8 @@
 //
 // LocalMind — shaders
 // Role: Y = W X for the tokens of a chunk at once, W a FP8 (E4M3 codes, one exponent byte per 32 weights) matrix: each tile of weights is read once for 32 tokens, on cooperative matrices.
-// Thread: GPU invocations (256 per workgroup, 64 rows x 32 tokens) | Alloc: 24 KiB of shared memory
-// LLM: The weights reach FP16 multiplied by 2^shift, so that they stay in its normal range; the sums are in FP32 and divided back. Only the order of the sums differs from matvec_fp8.comp
+// Thread: GPU invocations (256 per workgroup, 64 rows x 32 tokens) | Alloc: 26 KiB of shared memory
+// LLM: Weights and inputs reach FP16 multiplied by a power of two, one per matrix (shift) and one per token (lift), and the FP32 sums are divided back. An input keeps about 22 of its 24 bits and the driver orders the sums: the results are those of matvec_fp8.comp to a tolerance, never bit for bit (docs/adr/0075). Keep every ldexp within 100 binades: beyond 128 its result is undefined
 
 #version 450
 #extension GL_KHR_cooperative_matrix : require
@@ -34,6 +34,8 @@ shared float16_t ws[TR * TK];   // [row][k]
 shared float16_t xh[TT * TK];   // [token][k]: the input in FP16
 shared float16_t xl[TT * TK];   // and what FP16 left of it, so that the two hold about 22 bits of the float
 shared float     ys[TR * TT];   // [row][token]
+shared float     reach[256];    // the largest input of a token among the columns of one invocation
+shared int       lift[TT];      // the power of two that brings the inputs of a token just below 2^15
 
 // The value of an E4M3 code in the low byte (as in matvec_fp8.comp).
 float value(uint code) {
@@ -47,6 +49,22 @@ void main() {
     const uint me = gl_LocalInvocationIndex, sg = gl_SubgroupID, row0 = gl_WorkGroupID.x * TR, tok0 = gl_WorkGroupID.y * TT;
     coopmat<float, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator> acc0 = coopmat<float, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator>(0.0);
     coopmat<float, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator> acc1 = coopmat<float, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator>(0.0);
+    {   // The inputs are not bounded as the weights are: without a scale of its own a token above 65504 would give infinities,
+        // and one below 2^-25 nothing. Eight invocations share the columns of each token.
+        const uint t = me % TT, part = me / TT, tok = tok0 + t, share = p.columns / 8u;
+        float most = 0.0;
+        if (tok < p.tokens)
+            for (uint c = part * share; c < (part + 1u) * share; ++c) most = max(most, abs(x[p.inputOffset + tok * p.inputStride + c]));
+        reach[me] = most;
+    }
+    barrier();
+    if (me < TT) {
+        float most = 0.0;
+        for (uint part = 0u; part < 8u; ++part) most = max(most, reach[part * TT + me]);
+        const int e = int((floatBitsToUint(most) >> 23) & 0xFFu);   // most < 2^(e - 126): times 2^(141 - e), below 2^15
+        lift[me] = e == 0 || e == 255 ? 0 : clamp(141 - e, -100, 100);   // zeros, infinities and NaN go as they are
+    }
+    barrier();
     for (uint k0 = 0u; k0 < p.columns; k0 += TK) {
         const uint quarter = p.columns / 4u, blocks = p.columns / 32u, scaleBase = p.weightOffset + p.rows * quarter;
         for (uint i = me; i < TR * (TK / 4u); i += 256u) {   // the weights of the tile: 64 rows x 16 words of four codes
@@ -65,10 +83,12 @@ void main() {
     barrier();
     for (uint i = me; i < TT * TK; i += 256u) {   // the inputs of the tile: 32 tokens x 64 columns
         const uint t = i / TK, tok = tok0 + t;
-        const float     v  = tok < p.tokens ? x[p.inputOffset + tok * p.inputStride + k0 + i % TK] : 0.0;
-        const float16_t hi = float16_t(v);
-        xh[i] = hi;
-        xl[i] = float16_t(v - float(hi));
+        const float     v  = tok < p.tokens ? ldexp(x[p.inputOffset + tok * p.inputStride + k0 + i % TK], lift[t]) : 0.0;
+        // The high half is cut in the bits of the float, not by a conversion to FP16 and back: a compiler that takes that round trip
+        // for the value itself (Mesa does) leaves nothing in the low half. Eleven bits here, the next eleven or so below.
+        const float top = uintBitsToFloat(floatBitsToUint(v) & 0xFFFFE000u);
+        xh[i] = float16_t(top);
+        xl[i] = float16_t(v - top);
     }
     barrier();
     if (sg < TR / 16u) {   // one subgroup per 16 rows; with subgroups of 32 lanes the other four only load
@@ -95,7 +115,7 @@ void main() {
     barrier();
     for (uint i = me; i < TR * TT; i += 256u) {   // what lies in the matrix and in the chunk, a row of tokens at a time
         const uint t = i / TR, r = i % TR, row = row0 + r, tok = tok0 + t;
-        if (row < p.rows && tok < p.tokens) y[p.outputOffset + tok * p.outputStride + row] = ldexp(ys[r * TT + t], -p.shift);
+        if (row < p.rows && tok < p.tokens) y[p.outputOffset + tok * p.outputStride + row] = ldexp(ldexp(ys[r * TT + t], -p.shift), -lift[t]);
     }
 }
 

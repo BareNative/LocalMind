@@ -210,17 +210,21 @@ namespace {
                 if (hasIntegerDot) extensions.push_back(VK_KHR_SHADER_INTEGER_DOT_PRODUCT_EXTENSION_NAME);
             }
             // The products of a chunk on cooperative matrices: FP16 tiles of 16 x 16 x 16 summed in FP32, by subgroups of 32 or 64
-            // lanes, with 24 KiB of shared memory (matmat_*.comp). Without them a chunk is a product per token.
+            // lanes, in workgroups of 256 invocations with 26 KiB of shared memory (matmat_*.comp). Without them a chunk is a product per token.
             VkPhysicalDeviceCooperativeMatrixFeaturesKHR coopFeatures{};
             coopFeatures.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_COOPERATIVE_MATRIX_FEATURES_KHR;
             VkPhysicalDeviceVulkan12Features vulkan12{};
             vulkan12.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_2_FEATURES;
-            if (hasCoopExtension && properties.apiVersion >= VK_API_VERSION_1_2 && properties.limits.maxComputeSharedMemorySize >= 24 * 1024) {
+            if (hasCoopExtension && properties.apiVersion >= VK_API_VERSION_1_2 && properties.limits.maxComputeSharedMemorySize >= 26 * 1024 &&
+                properties.limits.maxComputeWorkGroupInvocations >= 256 && properties.limits.maxComputeWorkGroupSize[0] >= 256) {   // the specification promises 128 of each
                 VkPhysicalDeviceSubgroupProperties subgroups{};
                 subgroups.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SUBGROUP_PROPERTIES;
                 VkPhysicalDeviceProperties2 more{};
                 more.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2;
                 more.pNext = &subgroups;
+                VkPhysicalDeviceCooperativeMatrixPropertiesKHR coopLimits{};
+                coopLimits.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_COOPERATIVE_MATRIX_PROPERTIES_KHR;
+                subgroups.pNext  = &coopLimits;
                 vkGetPhysicalDeviceProperties2(physical, &more);
                 coopFeatures.pNext = &vulkan12;
                 VkPhysicalDeviceFeatures2 features{};
@@ -231,21 +235,25 @@ namespace {
                 if (const auto list = reinterpret_cast<PFN_vkGetPhysicalDeviceCooperativeMatrixPropertiesKHR>(vkGetInstanceProcAddr(static_cast<VkInstance>(hw::vulkanInstance()), "vkGetPhysicalDeviceCooperativeMatrixPropertiesKHR"))) {
                     std::uint32_t count = 0;
                     list(physical, &count, nullptr);
-                    std::vector<VkCooperativeMatrixPropertiesKHR> shapes(count, VkCooperativeMatrixPropertiesKHR{VK_STRUCTURE_TYPE_COOPERATIVE_MATRIX_PROPERTIES_KHR});
+                    VkCooperativeMatrixPropertiesKHR shape{};
+                    shape.sType = VK_STRUCTURE_TYPE_COOPERATIVE_MATRIX_PROPERTIES_KHR;
+                    std::vector<VkCooperativeMatrixPropertiesKHR> shapes(count, shape);
                     list(physical, &count, shapes.data());
                     for (const auto& s : shapes)
                         tile = tile || (s.MSize == 16 && s.NSize == 16 && s.KSize == 16 && s.AType == VK_COMPONENT_TYPE_FLOAT16_KHR && s.BType == VK_COMPONENT_TYPE_FLOAT16_KHR &&
                                         s.CType == VK_COMPONENT_TYPE_FLOAT32_KHR && s.ResultType == VK_COMPONENT_TYPE_FLOAT32_KHR && s.scope == VK_SCOPE_SUBGROUP_KHR);
                 }
-                hasTiles = tile && coopFeatures.cooperativeMatrix && vulkan12.shaderFloat16 && vulkan12.vulkanMemoryModel && (subgroups.subgroupSize == 32 || subgroups.subgroupSize == 64) &&
+                hasTiles = tile && (coopLimits.cooperativeMatrixSupportedStages & VK_SHADER_STAGE_COMPUTE_BIT) && coopFeatures.cooperativeMatrix && vulkan12.shaderFloat16 && vulkan12.vulkanMemoryModel && (subgroups.subgroupSize == 32 || subgroups.subgroupSize == 64) &&
                            (subgroups.supportedStages & VK_SHADER_STAGE_COMPUTE_BIT) && (subgroups.supportedOperations & VK_SUBGROUP_FEATURE_BASIC_BIT);
                 if (const char* off = std::getenv("LOCALMIND_NO_TILES"); off != nullptr && *off != 0 && *off != '0') hasTiles = false;
             }
             if (hasTiles) {
                 extensions.push_back(VK_KHR_COOPERATIVE_MATRIX_EXTENSION_NAME);
-                coopFeatures = {VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_COOPERATIVE_MATRIX_FEATURES_KHR};
+                coopFeatures       = {};
+                coopFeatures.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_COOPERATIVE_MATRIX_FEATURES_KHR;
                 coopFeatures.cooperativeMatrix = VK_TRUE;
-                vulkan12                       = {VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_2_FEATURES};
+                vulkan12                       = {};
+                vulkan12.sType                 = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_2_FEATURES;
                 vulkan12.shaderFloat16         = VK_TRUE;
                 vulkan12.vulkanMemoryModel     = VK_TRUE;
                 vulkan12.pNext                 = &coopFeatures;
@@ -346,13 +354,30 @@ namespace {
             if (hasTiles) {
                 const std::uint32_t* const tileCode[2]  = {matmatBf16Code, matmatFp8Code};
                 const std::size_t          tileBytes[2] = {sizeof matmatBf16Code, sizeof matmatFp8Code};
-                for (std::size_t f = 0; f < 2; ++f) {
+                // A driver that lists the tiles and then refuses these shaders keeps its products per token: the device is not lost for that.
+                VkPipeline stoppingTile[2] = {VK_NULL_HANDLE, VK_NULL_HANDLE};
+                bool       made       = true;
+                for (std::size_t f = 0; f < 2 && made; ++f) {
                     moduleInfo.codeSize = tileBytes[f];
                     moduleInfo.pCode    = tileCode[f];
-                    check(vkCreateShaderModule(device, &moduleInfo, nullptr, &tileShader[f]), "vkCreateShaderModule");
+                    made                = vkCreateShaderModule(device, &moduleInfo, nullptr, &tileShader[f]) == VK_SUCCESS;
                     pipelineInfo.stage.module = tileShader[f];
-                    check(vkCreateComputePipelines(device, VK_NULL_HANDLE, 1, &pipelineInfo, nullptr, &tilePipeline[f]), "vkCreateComputePipelines");
-                    variant(tileShader[f], tilePipeline[f]);
+                    made = made && vkCreateComputePipelines(device, VK_NULL_HANDLE, 1, &pipelineInfo, nullptr, &tilePipeline[f]) == VK_SUCCESS;
+                    pipelineInfo.stage.pSpecializationInfo = &halting;
+                    made = made && vkCreateComputePipelines(device, VK_NULL_HANDLE, 1, &pipelineInfo, nullptr, &stoppingTile[f]) == VK_SUCCESS;
+                    pipelineInfo.stage.pSpecializationInfo = nullptr;
+                }
+                if (made)
+                    for (std::size_t f = 0; f < 2; ++f) haltingOf.emplace_back(tilePipeline[f], stoppingTile[f]);
+                else {
+                    for (std::size_t f = 0; f < 2; ++f) {
+                        if (stoppingTile[f] != VK_NULL_HANDLE) vkDestroyPipeline(device, stoppingTile[f], nullptr);
+                        if (tilePipeline[f] != VK_NULL_HANDLE) vkDestroyPipeline(device, tilePipeline[f], nullptr);
+                        if (tileShader[f] != VK_NULL_HANDLE) vkDestroyShaderModule(device, tileShader[f], nullptr);
+                        tilePipeline[f] = VK_NULL_HANDLE;
+                        tileShader[f]   = VK_NULL_HANDLE;
+                    }
+                    hasTiles = false;
                 }
             }
             // The products with the blocks of a GGUF file: one pipeline per format, in the order of BlockFormat.
@@ -511,7 +536,7 @@ namespace {
             const MatrixId id = placeRows(rows, columns, std::uint8_t{0}, columns * 2, [&](std::size_t first, std::size_t count) {
                 return std::vector<Part>{{reinterpret_cast<const std::uint8_t*>(weights + first * columns), count * columns * 2}};
             });
-            if (hasTiles) {   // |w| < 2^(e - 126) for the largest exponent field e: times 2^shift, below 2^15
+            if (hasTiles && columns % 64 == 0) {   // of a matrix the tiles take. |w| < 2^(e - 126) for the largest exponent field e: times 2^shift, below 2^15
                 unsigned largest = 0;
                 for (std::size_t i = 0; i < rows * columns; ++i) largest = std::max(largest, (weights[i] >> 7) & 0xFFU);
                 setShift(id, largest == 0 ? 0 : 141 - static_cast<int>(largest));
@@ -525,7 +550,7 @@ namespace {
             const MatrixId id = placeRows(rows, columns, std::uint8_t{1}, columns + columns / 32, [&](std::size_t first, std::size_t count) {
                 return std::vector<Part>{{codes + first * columns, count * columns}, {exponents + first * (columns / 32), count * (columns / 32)}};
             });
-            if (hasTiles) {   // codes below 2^9 times 2^(e - 127) for the largest exponent byte e: times 2^shift, below 2^15
+            if (hasTiles && columns % 64 == 0) {   // codes below 2^9 times 2^(e - 127) for the largest exponent byte e: times 2^shift, below 2^15
                 unsigned largest = 0;
                 for (std::size_t i = 0; i < rows * (columns / 32); ++i) largest = std::max<unsigned>(largest, exponents[i]);
                 setShift(id, largest == 0 ? 0 : 133 - static_cast<int>(largest));
@@ -737,6 +762,7 @@ namespace {
         }
 
         bool integerDotProduct() const override { return hasIntegerDot; }
+        bool productTiles() const override { return hasTiles; }
 
         void configureExperts(std::size_t latentSize, std::size_t hiddenSize, float clamp, bool quantizeActivation, std::uint32_t slots, bool integer) override {
             if (!expertArenas.empty()) throw std::runtime_error("the expert cache is already configured");

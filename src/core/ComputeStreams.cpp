@@ -279,6 +279,7 @@ namespace {
         }
 
         bool          integerDotProduct() const override { return context->traits().integerDot; }
+        bool          productTiles() const override { return false; }   // matmat keeps the sums of matvec here, tiles or not
         std::uint32_t expertSlots() const override { return slotCount; }
 
         void configureExperts(std::size_t latentSize, std::size_t hiddenSize, float clamp, bool quantizeActivation, std::uint32_t slots, bool integer) override {
@@ -843,10 +844,14 @@ namespace {
             case Kind::save: copyWords(main, stores.at(step.store.value).memory.as<float>(std::uint64_t{at[1]} * sizeof(float)), in(at[0]), n); return;
             case Kind::restore: copyWords(main, in(at[1]), stores.at(step.store.value).memory.as<float>(std::uint64_t{at[0]} * sizeof(float)), n); return;
             case Kind::matvec: product(main, matrices.at(step.matrix.value), flag, in(at[0]), in(at[1])); return;
-            case Kind::matmat: {   // the products of the tokens one after the other: the kernels of HIP have no tiles yet
+            case Kind::matmat: {
                 const Matrix& m = matrices.at(step.matrix.value);
                 const std::uint64_t stride = at[2] != 0 ? at[2] : m.rows, inputStride = at[3] != 0 ? at[3] : m.columns;
-                for (std::uint32_t t = 0; t < n; ++t) product(main, m, flag, in(at[0] + t * inputStride), in(at[1] + t * stride));
+                // Tokens that follow one another go to the tiles of a context that has them, which keep the bits of a product alone;
+                // those kernels read no flag, so a program that stops takes a product per token, as do strides.
+                if (flag == nullptr && stride == m.rows && inputStride == m.columns) products(m, in(at[0]), in(at[1]), n);
+                else
+                    for (std::uint32_t t = 0; t < n; ++t) product(main, m, flag, in(at[0] + t * inputStride), in(at[1] + t * stride));
                 return;
             }
             case Kind::roundBf16: each("roundValues", n, in(at[0]), n); return;

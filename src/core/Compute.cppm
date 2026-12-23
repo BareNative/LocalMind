@@ -6,7 +6,7 @@
 // Role: GPU compute device: weight matrices kept in VRAM, the products the engine runs on them, the two operations of the vision encoder, and the programs that chain those products with
 // the steps between them without coming back to the host, Vulkan for every vendor, HIP for AMD or Metal for Apple.
 // Thread: single (the engine serialises its calls) | Alloc: heap-init (arenas at load)
-// LLM: Implemented by ComputeVulkan.cpp and ComputeStreams.cpp, and ComputeProgram.cpp for what needs no device; a step declares in footprint() all it touches, which the Vulkan backend checks as it records it; every product and every step of a program must match the CPU kernels of Kernels.cppm (the products of GGUF blocks: up to the order of the sums) (tests/KernelTests.cpp, tests/GpuStepTests.cpp)
+// LLM: Implemented by ComputeVulkan.cpp and ComputeStreams.cpp, and ComputeProgram.cpp for what needs no device; a step declares in footprint() all it touches, which the Vulkan backend checks as it records it; every product and every step of a program must match the CPU kernels of Kernels.cppm (the products of GGUF blocks: up to the order of the sums; matmat on the tiles of a device whose productTiles() is true: to a tolerance, docs/adr/0075) (tests/KernelTests.cpp, tests/GpuStepTests.cpp)
 
 module;
 #include <array>
@@ -308,6 +308,9 @@ public:
     virtual void          configureExperts(std::size_t latent, std::size_t hidden, float clampScale, bool quantize, std::uint32_t slots, bool integer = false) = 0;
     /// True when the driver exposes packed integer dot products in compute shaders, accelerated or not.
     virtual bool          integerDotProduct() const = 0;
+    /// True when a matmat step of several tokens runs on tiles of cooperative matrices: its sums are then in another order than
+    /// those of matvec, and its inputs are read in two FP16 halves (docs/adr/0075).
+    virtual bool          productTiles() const = 0;
     virtual std::uint32_t expertSlots() const = 0;
     /// Copies experts into slots, in one transfer. Each expert is given as its four tensors.
     struct ExpertUpload {

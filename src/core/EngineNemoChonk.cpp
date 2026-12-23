@@ -301,7 +301,7 @@ namespace {
         void        appendFeedForward(compute::Program& program, const Block& b, compute::Address stream, compute::Address mixed, std::optional<compute::Address> routed,
                                       compute::Address scratch, compute::Address partials) const;
         void        appendFeedForwards(compute::Program& program, const Block& b, std::uint32_t n, compute::Address streamsAt, compute::Address mixedAt,
-                                       std::optional<compute::Address> routedAt, compute::Address rowsAt, std::uint32_t row, compute::Address partials) const;
+                                       std::optional<compute::Address> routedAt, compute::Address rowsAt, compute::Address partials) const;
         std::size_t feedForwardRow(const Block& b) const { return 4 * g.dim + 2 * b.w1.rows; }
         /// linear() in a program: the input rounded for a scaled matrix (at `rounded`), the product rounded to BF16.
         void        appendLinear(compute::Program& program, const Matrix& m, compute::Address x, compute::Address rounded, compute::Address y) const;
@@ -1547,15 +1547,15 @@ namespace {
         program.writeStreams(out, b.ffn.write, b.ffn.retention, stream, dim);
     }
 
-    /// appendFeedForward for the `n` tokens of a piece, one after the other from each address (`row` floats of scratch each): the
+    /// appendFeedForward for the `n` tokens of a piece, one after the other from each address (feedForwardRow() floats of scratch each): the
     /// steps of a token alone go token by token, the two products take all the tokens at once.
     void NemoChonk::appendFeedForwards(compute::Program& program, const Block& b, std::uint32_t n, compute::Address streamsAt, compute::Address mixedAt,
-                                       std::optional<compute::Address> routedAt, compute::Address rowsAt, std::uint32_t row, compute::Address partials) const {
+                                       std::optional<compute::Address> routedAt, compute::Address rowsAt, compute::Address partials) const {
         const auto dim = static_cast<std::uint32_t>(g.dim), hidden = static_cast<std::uint32_t>(b.w1.rows), width = static_cast<std::uint32_t>(streams * g.dim);
         if (n == 1) return appendFeedForward(program, b, streamsAt, mixedAt, routedAt, rowsAt, partials);
         // The n rows of scratch, laid out step after step rather than token after token, so that the products read and write
-        // whole runs: n reads, n normed, n quant, n out (dim each), then n inner and n quantInner (hidden each).
-        (void)row;
+        // whole runs: n reads, n normed, n quant, n out (dim each), then n inner and n quantInner (hidden each), which is n times
+        // feedForwardRow().
         const compute::Address normed = rowsAt + n * dim, quant = normed + n * dim, out = quant + n * dim, inner = out + n * dim, quantInner = inner + n * hidden;
         const bool             scaled1 = b.w1.scaled && quantize, scaled2 = b.w2.scaled && quantize;
         for (std::uint32_t t = 0; t < n; ++t) {
@@ -1592,7 +1592,7 @@ namespace {
             program.upload(streamsOf + first * width, streamsAt, n * width);
             program.upload(mixed + first * g.dim, mixedAt, n * dim);
             if (routed != nullptr) program.upload(routed + first * g.dim, routedAt, n * dim);
-            appendFeedForwards(program, b, n, streamsAt, mixedAt, routed != nullptr ? std::optional(routedAt) : std::nullopt, rowsAt, row, partialsAt);
+            appendFeedForwards(program, b, n, streamsAt, mixedAt, routed != nullptr ? std::optional(routedAt) : std::nullopt, rowsAt, partialsAt);
             program.download(streamsAt, streamsOf + first * width, n * width);
             submit(program);
         }
