@@ -39,6 +39,8 @@ PromptThreads::~PromptThreads() {
     if (before != 0) kernels::setThreads(before);
 }
 
+static_assert(settings::maxRowsPerGroup == compute::maxRowsPerGroup);
+
 void apply(const settings::Values& values, LoadOptions& options) {
     const auto boolean = [&](const char* id, bool& out) { out = values.get(id).asBool(out); };
     const auto gib     = [&](const char* id, std::uint64_t& out) {
@@ -47,6 +49,7 @@ void apply(const settings::Values& values, LoadOptions& options) {
     if (const auto v = values.get("device"); v.isString()) options.gpu = -1;
     else if (v.isNumber()) options.gpu = static_cast<int>(v.asInt());
     if (const auto v = values.get("deviceApi"); v.isString()) options.deviceApi = compute::apiNamed(v.str());
+    options.rowsPerGroup = static_cast<std::uint32_t>(values.get("rowsPerGroup").asInt(options.rowsPerGroup));
     options.threads     = static_cast<unsigned>(values.get("threads").asInt(options.threads));
     options.promptChunk = static_cast<std::size_t>(values.get("promptChunk").asInt(static_cast<std::int64_t>(options.promptChunk)));
     gib("vramGiB", options.vramBudgetBytes);
@@ -69,6 +72,7 @@ Json inUse(const LoadOptions& options) {
     return Json::object()
         .set("device", options.gpu < 0 ? Json("cpu") : Json(options.gpu))
         .set("deviceApi", std::string(compute::nameOf(options.deviceApi)))
+        .set("rowsPerGroup", options.rowsPerGroup)
         .set("threads", options.threads)
         .set("vramGiB", static_cast<double>(options.vramBudgetBytes) / gib)
         .set("expertRamGiB", static_cast<double>(options.expertArenaBytes) / gib)
@@ -84,6 +88,7 @@ Json inUse(const LoadOptions& options) {
 Json inUse(const LoadOptions& options, const Engine& engine) {
     LoadOptions actual = options;
     if (const auto api = engine.description()["backend"].asString(); compute::nameOf(compute::apiNamed(api)) == api) actual.deviceApi = compute::apiNamed(api);
+    actual.rowsPerGroup = static_cast<std::uint32_t>(engine.description()["rowsPerGroup"].asInt(actual.rowsPerGroup));
     return inUse(actual);
 }
 

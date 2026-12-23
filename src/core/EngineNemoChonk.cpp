@@ -214,6 +214,7 @@ namespace {
                 .set("backend", !device ? std::string("cpu") : std::string(compute::nameOf(deviceApi)))
                 .set("device", device ? device->name() : std::string("CPU"))
                 .set("deviceFallback", deviceFallback)
+                .set("rowsPerGroup", device ? device->rowsPerGroup() : 0)
                 .set("vramBytes", device ? device->allocatedBytes() : 0)
                 .set("matricesOnDevice", matricesOnDevice)
                 .set("mixersOnDevice", static_cast<std::uint64_t>(mixersOnDevice))
@@ -1042,7 +1043,7 @@ namespace {
         if (options.gpu >= 0) {
             // The trunk and the head go to the device memory, in the order the layers run; what does not fit the
             // budget stays on the CPU. The routed experts are computed by the CPU in this version.
-            auto opened          = compute::openWith(options.deviceApi, options.gpu, options.flushHostMemory ? compute::HostMemory::flushed : compute::HostMemory::asFound);
+            auto opened          = compute::openWith(options.deviceApi, options.gpu, options.flushHostMemory ? compute::HostMemory::flushed : compute::HostMemory::asFound, options.rowsPerGroup);
             device               = std::move(opened.device);
             deviceApi            = opened.api;
             deviceFallback       = std::move(opened.instead);

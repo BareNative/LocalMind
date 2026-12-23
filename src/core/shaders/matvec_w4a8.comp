@@ -10,6 +10,7 @@
 #version 450
 #extension GL_EXT_integer_dot_product : require
 layout(local_size_x = 64) in;
+layout(constant_id = 2) const uint ROWS = 64u;   // of the matrix, that a workgroup computes: at most 64
 layout(std430, set = 0, binding = 0) readonly buffer Weights { uint w[]; };
 layout(std430, set = 0, binding = 1) buffer Scratch { uint s[]; };   // floats as their bits, int8 values four to a word
 layout(std430, set = 0, binding = 3) readonly buffer Activation { uint a[]; };   // lm::kernels::clampedRelu2 of every positive BF16 value
@@ -51,12 +52,12 @@ float activation(float x) {
     return (bits >> 31) != 0u ? 0.0 : uintBitsToFloat(a[p.activationAt + (bits >> 16)]);
 }
 
-shared float partial[64 * 64];   // [row][invocation]: 16 KiB, what every Vulkan device provides
+shared float partial[ROWS * 64u];   // [row][invocation]: 16 KiB at most, what every Vulkan device provides
 
 void main() {
     const uint me       = gl_LocalInvocationID.x;
-    const uint firstRow = gl_WorkGroupID.x * 64u;
-    const uint rows     = min(64u, p.rows - firstRow);
+    const uint firstRow = gl_WorkGroupID.x * ROWS;
+    const uint rows     = min(ROWS, p.rows - firstRow);
     const uint share    = (p.groups + 63u) / 64u;
     const uint begin = min(p.groups, me * share), end = min(p.groups, begin + share);
     for (uint r = 0u; r < rows; ++r) {

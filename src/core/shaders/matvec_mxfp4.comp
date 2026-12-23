@@ -7,11 +7,12 @@
 // Thread: GPU invocations (64 per workgroup) | Alloc: none
 // LLM: Same row order as matvec_bf16.comp; mode 1 applies the activation of the experts to the result, read from a table of the CPU (docs/adr/0020)
 
-// scale per 32 weights. Inputs and outputs are regions of the scratch buffer. A workgroup computes 64 rows one after
+// scale per 32 weights. Inputs and outputs are regions of the scratch buffer. A workgroup computes ROWS rows one after
 // the other, its invocations sharing the columns, so that it reads the weights in order (see matvec_bf16.comp).
 // mode 1 applies the activation of the experts to the result: BF16 rounding, then relu(c * tanh(x / c))^2 rounded to BF16, looked up.
 #version 450
 layout(local_size_x = 64) in;
+layout(constant_id = 2) const uint ROWS = 64u;   // of the matrix, that a workgroup computes: at most 64
 layout(std430, set = 0, binding = 0) readonly buffer Weights { uint w[]; };
 layout(std430, set = 0, binding = 1) buffer Scratch { float s[]; };
 layout(std430, set = 0, binding = 3) readonly buffer Activation { uint a[]; };   // lm::kernels::clampedRelu2 of every positive BF16 value
@@ -40,12 +41,12 @@ float activation(float x) {
     return (bits >> 31) != 0u ? 0.0 : uintBitsToFloat(a[p.activationAt + (bits >> 16)]);
 }
 
-shared float partial[64 * 64];   // [row][invocation]: 16 KiB, what every Vulkan device provides
+shared float partial[ROWS * 64u];   // [row][invocation]: 16 KiB at most, what every Vulkan device provides
 
 void main() {
     const uint me       = gl_LocalInvocationID.x;
-    const uint firstRow = gl_WorkGroupID.x * 64u;
-    const uint rows     = min(64u, p.rows - firstRow);
+    const uint firstRow = gl_WorkGroupID.x * ROWS;
+    const uint rows     = min(ROWS, p.rows - firstRow);
     const uint words    = p.groups * 4u;   // eight codes each
     const uint share    = (words + 63u) / 64u;
     const uint begin = min(words, me * share), end = min(words, begin + share);

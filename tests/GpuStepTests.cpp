@@ -37,6 +37,8 @@ import lm.kernels;
 
 using namespace webfront::bdd;
 
+#include "DeviceChecks.hpp"
+
 #include "Adapters.hpp"
 
 namespace {
@@ -761,6 +763,55 @@ void splitMatrices(lm::compute::Device& device) {
     }
 }
 
+/// Every product a workgroup computes by rows, on an adapter opened with several counts of them, against the CPU.
+void rowsOfWorkgroups(int vulkanIndex) {
+    const auto opened = [&](std::uint32_t rows) { return lm::compute::open(vulkanIndex, 0, lm::compute::HostMemory::asFound, rows); };
+    for (const std::uint32_t rowsPerGroup : {1U, 4U, 7U, 63U, 64U}) {
+        const auto context = info(std::to_string(rowsPerGroup).c_str());
+        const auto device  = opened(rowsPerGroup);
+        expect(device->rowsPerGroup() == rowsPerGroup, "the device says how many rows");
+        denseProducts(*device);
+        routedExperts([&] { return opened(rowsPerGroup); });
+        routedSublayer(*opened(rowsPerGroup));   // whose dispatches are written by the device
+
+        // A last workgroup that is partial, and what follows the output, which a workgroup too many would write.
+        std::mt19937          random(67);
+        constexpr std::size_t rows = 302, columns = 1024;
+        const auto            x       = drawn(random, columns, 1.0F);
+        const auto            weights = halves(random, rows * columns, 0.5F);
+        const auto            matrix  = device->addMatrix(weights.data(), rows, columns);
+        std::vector<float>    expected(rows), given(rows + 32);
+        const std::vector<float> guard(32, 3.0F);
+        lm::kernels::matvecBf16(weights.data(), rows, columns, x.data(), expected.data());
+        device->reserveWorkingMemory(columns + rows + 32);
+        lm::compute::Program program;
+        program.upload(x.data(), 0, columns);
+        program.upload(guard.data(), columns + rows, 32);
+        program.matvec(matrix, 0, columns);
+        program.download(columns, given.data(), rows + 32);
+        device->run(program);
+        expect(difference(expected.data(), given.data(), rows) < 1e-4, "the product of the CPU");
+        expect(std::equal(guard.begin(), guard.end(), given.begin() + rows), "nothing is written after the output");
+
+        // More rows than some adapters dispatch at once when a workgroup takes one: Vulkan guarantees 65535 workgroups.
+        constexpr std::size_t many = 70000;
+        const auto            tall = halves(random, many * 8, 0.5F);
+        std::vector<float>    expectedTall(many), givenTall(many);
+        lm::kernels::matvecBf16(tall.data(), many, 8, x.data(), expectedTall.data());
+        const lm::compute::Operation one{device->addMatrix(tall.data(), many, 8), x.data(), givenTall.data()};
+        device->run(std::span(&one, 1));
+        expect(difference(expectedTall.data(), givenTall.data(), many) < 1e-4, "and that of a very tall matrix");
+    }
+    bool refused = false;
+    try {
+        opened(lm::compute::maxRowsPerGroup + 1);
+    }
+    catch (const std::runtime_error&) {
+        refused = true;
+    }
+    expect(refused, "more rows than the shared memory holds are refused");
+}
+
 /// What an adapter that binds one mebibyte must refuse, and what it must still compute.
 void littleBinding(lm::compute::Device& device) {
     using namespace lm::kernels;
@@ -820,6 +871,23 @@ const Scenario bindingLimits{"A GPU device refuses what a binding or a 32-bit ad
 const Scenario splitBindings{"A matrix larger than a binding gives the products of the CPU in runs of rows", [] {
     given("adapters limited to bindings of one mebibyte and matrices of up to five, in BF16, FP8 and Q8_0", [] {
         then("products in one submission and in a program are those of the CPU", [] { onEveryAdapter(splitMatrices, std::uint64_t{1} << 20); });
+    });
+}};
+
+const Scenario rowsPerGroup{"The products are those of the CPU whatever the rows a workgroup computes", [] {
+    given("every Vulkan adapter, opened with workgroups of 1 to 64 rows", [] {
+        then("matrices of the trunk and experts give the products of the CPU, and nothing is written beside them", [] {
+            if (!lm::compute::available()) return skip("built without the GPU engine");
+            const bool softwareGpu = std::getenv("LOCALMIND_TEST_SOFTWARE_GPU") != nullptr;
+            int        tested      = 0;
+            for (const auto& gpu : lm::hw::enumerateVulkan()) {
+                if (gpu.kind == lm::hw::GpuKind::software && !softwareGpu) continue;
+                std::printf("GPU steps on %s\n", gpu.name.c_str());
+                rowsOfWorkgroups(gpu.vulkanIndex);
+                ++tested;
+            }
+            if (tested == 0) skip("no Vulkan adapter other than a software rasteriser");
+        });
     });
 }};
 

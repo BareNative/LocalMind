@@ -9,6 +9,7 @@
 
 #version 450
 layout(local_size_x = 64) in;
+layout(constant_id = 2) const uint ROWS = 64u;   // of the matrix, that a workgroup computes: at most 64
 layout(constant_id = 0) const uint HALTABLE = 0u;   // of a program that stops at its flag
 layout(constant_id = 1) const uint activationAt = 0u;
 layout(std430, set = 0, binding = 0) readonly buffer Weights { uint w[]; };   // one arena of expert slots
@@ -43,7 +44,7 @@ float activation(float x) {
     return (bits >> 31) != 0u ? 0.0 : uintBitsToFloat(a[activationAt + (bits >> 16)]);
 }
 
-shared float partial[64 * 64];   // [row][invocation]: 16 KiB, what every Vulkan device provides
+shared float partial[ROWS * 64u];   // [row][invocation]: 16 KiB at most, what every Vulkan device provides
 
 void main() {
     if (HALTABLE != 0u && floatBitsToUint(s[0]) != 0u) return;
@@ -51,8 +52,8 @@ void main() {
     const uint slot   = floatBitsToUint(s[p.slotsAt + expert]);
     const uint me       = gl_LocalInvocationID.x;
     const uint base     = (slot % p.perArena) * p.slotWords;
-    const uint firstRow = gl_WorkGroupID.x * 64u;
-    const uint rows     = min(64u, p.rows - firstRow);
+    const uint firstRow = gl_WorkGroupID.x * ROWS;
+    const uint rows     = min(ROWS, p.rows - firstRow);
     const uint words    = p.groups * 4u;   // eight codes each
     const uint share    = (words + 63u) / 64u;
     const uint begin = min(words, me * share), end = min(words, begin + share);
