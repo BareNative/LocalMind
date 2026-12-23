@@ -3,26 +3,40 @@
 // Created: 2026-12-23
 //
 // LocalMind — tests
-// Role: Scenarios of the CUDA driver: the cards LocalMind has kernels for, a driver that is missing or is something else, the pairs of cards and the devices of the machine.
+// Role: Scenarios of the CUDA driver: the cards LocalMind has kernels for, a driver that is missing or is something else, the pairs of cards, the devices of the machine, and what its kernels compute.
 // Thread: main thread | Alloc: heap
 // LLM: Scenarios are capture-less lambdas; those that need the driver or a card are skipped without
 
 #include <algorithm>
+#include <array>
+#include <bit>
+#include <cmath>
 #include <cstdint>
 #include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <memory>
+#include <random>
 #include <span>
+#include <stdexcept>
 #include <string>
+#include <utility>
 #include <vector>
 
 #include <webfront/testing/bdd/Core.hpp>
 
 #include "Support.hpp"
 
+import lm.compute;
 import lm.cuda;
 import lm.hw;
 import lm.json;
+import lm.kernels;
+import lm.streams;
 
 using namespace webfront::bdd;
+
+#include "DeviceChecks.hpp"
 
 namespace {
 
@@ -38,8 +52,12 @@ lm::cuda::DeviceInfo device(int index, const char* pci, std::uint64_t bytes) {
 
 const Scenario cudaCards{"An NVIDIA card older than the CUDA kernels is refused by its capability", [] {
     given("the capabilities the driver gives", [&] {
-        then("Turing and later are taken, and an older card has its reason", [&] {
-            expect(lm::cuda::refusalOf(75).empty() && lm::cuda::refusalOf(89).empty() && lm::cuda::refusalOf(120).empty(), "from 7.5 on");
+        then("the cards of the generations the build compiled for are taken, and the others have their reason", [&] {
+            const auto compiled = lm::cuda::architectures();
+            expect(compiled.empty() != lm::cuda::built(), "a build with CUDA has compiled for some");
+            expect(std::ranges::all_of(compiled, [](unsigned each) { return lm::cuda::refusalOf(each).empty(); }), "each of them is taken");
+            if (std::ranges::find(compiled, 80U) != compiled.end()) expect(lm::cuda::refusalOf(89).empty(), "and a later card of its generation");
+            if (lm::cuda::built()) expect(lm::cuda::refusalOf(990).find("99.0") != std::string::npos, "one of a generation to come is not");
             expect(lm::cuda::refusalOf(70).find("7.0") != std::string::npos && !lm::cuda::refusalOf(0).empty(), "an older one, and one that is not said");
         });
     });
@@ -124,6 +142,82 @@ const Scenario cudaMachine{"The CUDA devices of this machine are described by th
                 const bool placed = std::ranges::any_of(inventory.gpus, [](const lm::hw::Gpu& g) { return g.vendorId == 0x10de && !g.pciAddress.empty(); });
                 if (placed) expect(std::ranges::any_of(inventory.gpus, [&](const lm::hw::Gpu& g) { return g.pciAddress == d.pciAddress; }), "the system shows a card there");
             }
+        });
+    });
+}};
+
+/// Runs `check` on the index of every CUDA device LocalMind has kernels for; the scenario is skipped without one.
+void onEveryCard(void (*check)(int index)) {
+    const auto& runtime = lm::cuda::runtime();
+    if (!runtime.unavailable.empty()) return skip(runtime.unavailable);
+    int tested = 0;
+    for (const auto& d : runtime.devices) {
+        if (!d.unsupported.empty()) continue;
+        std::printf("CUDA kernels on %s\n", d.name.c_str());
+        check(d.index);
+        ++tested;
+    }
+    if (tested == 0) skip("no CUDA device LocalMind takes");
+}
+
+const Scenario cudaProducts{"CUDA products against the CPU", [] {
+    given("every CUDA device of the machine", [&] {
+        then("BF16, FP8 and GGUF products give the results of the CPU, and a vector the same bits alone and among others", [&] {
+            onEveryCard([](int index) {
+                const auto device = lm::compute::openCuda(index);
+                denseProducts(*device);
+                blockProducts(*device);
+            });
+        });
+    });
+}};
+
+const Scenario cudaExperts{"CUDA experts against the CPU", [] {
+    given("every CUDA device of the machine", [&] {
+        then("experts on floats and on int8 activations give the results of the CPU, and a cancelled submission gives nothing", [&] {
+            onEveryCard([](int index) { routedExperts([index] { return lm::compute::openCuda(index); }); });
+        });
+    });
+}};
+
+const Scenario cudaEncoder{"CUDA products and attention of the vision encoder against the CPU", [] {
+    given("every CUDA device of the machine", [&] {
+        then("matrices with many vectors and full attention give the results of the CPU", [&] { onEveryCard([](int index) { encoderOperations(*lm::compute::openCuda(index)); }); });
+    });
+}};
+
+/// A kernel is launched without waiting: what it does wrong is only known later, by the event that follows it. The driver then refuses
+/// CUDA to the whole process, hence a scenario that only runs when it is asked for, alone.
+const Scenario cudaLost{"A CUDA kernel that fails is told by the wait that follows, and Vulkan takes over", [] {
+    given("every CUDA device of the machine, and a kernel that writes to no memory", [&] {
+        then("the failure says that the device is lost, and the next device opened is one of Vulkan, with the reason", [&] {
+            if (std::getenv("LOCALMIND_TEST_LOST_GPU") == nullptr) return skip("LOCALMIND_TEST_LOST_GPU is not set");
+            onEveryCard([](int index) {
+                const auto                  context = lm::cuda::openContext(index);
+                constexpr std::uint32_t     words   = 64;
+                const void* const           source  = context->allocateHost(words * 4);
+                void* const                 target  = nullptr;
+                const auto                  stream  = context->openStream();
+                const auto                  over    = context->makeEvent();
+                const lm::streams::Argument arguments[] = {{&source, 8, 8, true}, {&target, 8, 8, true}, {&words, 4, 4, false}};
+                bool lost = false;
+                try {
+                    context->launch(stream, context->kernel("copyWords"), 1, 1, arguments);
+                    context->record(stream, over);
+                    context->wait(over);
+                }
+                catch (const lm::streams::Failure& failure) {
+                    std::printf("%s\n", failure.what());
+                    lost = failure.lost;
+                }
+                expect(lost, "the device is lost");
+                for (const auto& gpu : lm::hw::enumerateVulkan()) {
+                    if (gpu.pciAddress != lm::cuda::runtime().devices[static_cast<std::size_t>(index)].pciAddress) continue;
+                    const auto opened = lm::compute::openWith(lm::compute::Api::cuda, gpu.vulkanIndex);
+                    std::printf("instead: %s\n", opened.instead.c_str());
+                    expect(opened.api == lm::compute::Api::vulkan && !opened.instead.empty(), "Vulkan opens the card, and says why");
+                }
+            });
         });
     });
 }};

@@ -33,8 +33,12 @@ import lm.json;
 namespace lm::cuda {
 
 std::string refusalOf(unsigned architecture) {
-    if (architecture >= oldestArchitecture) return {};
-    return "LocalMind n'a pas de noyaux CUDA pour les cartes de capacité " + std::to_string(architecture / 10) + "." + std::to_string(architecture % 10) + " (il faut au moins 7.5)";
+    const std::string capability = std::to_string(architecture / 10) + "." + std::to_string(architecture % 10);
+    if (architecture < oldestArchitecture) return "LocalMind n'a pas de noyaux CUDA pour les cartes de capacité " + capability + " (il faut au moins 7.5)";
+    const auto compiled = architectures();
+    if (built() && std::ranges::none_of(compiled, [&](unsigned each) { return each / 10 == architecture / 10 && each <= architecture; }))
+        return "LocalMind a été construit avec un kit CUDA qui ne compile pas pour les cartes de capacité " + capability;
+    return {};
 }
 
 #if !defined(LOCALMIND_CUDA)
@@ -199,6 +203,12 @@ Runtime openRuntime(const std::string& library) {
 const Runtime& runtime() {
     static const Runtime found = openRuntime(driverLibrary);
     return found;
+}
+
+void* driverFunction(const char* name) {
+    static void* const library = openLibrary(driverLibrary);
+    void*              out     = nullptr;
+    return library != nullptr && resolve(library, name, out) ? out : nullptr;
 }
 
 #endif

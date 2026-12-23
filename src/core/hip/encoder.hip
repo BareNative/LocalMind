@@ -2,7 +2,7 @@
 // Author: Ambroise Leclerc
 // Created: 2026-12-22
 //
-// LocalMind — HIP kernels
+// LocalMind — kernels of HIP and CUDA
 // Role: The two operations of the vision encoder: a matrix by many vectors, and full attention over one head.
 // Thread: GPU invocations, 64 per workgroup | Alloc: none
 // LLM: The arithmetic of encoder_matmul.comp and encoder_attend.comp; the order of the sums is free (Device::matmul)

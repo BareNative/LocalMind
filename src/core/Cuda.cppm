@@ -3,13 +3,14 @@
 // Created: 2026-12-23
 //
 // LocalMind — core
-// Role: NVIDIA devices through CUDA: the driver found at run time, the devices it shows, and what it says of each pair of them.
+// Role: NVIDIA devices through CUDA: the driver found at run time, the devices it shows, what it says of each pair of them, and a device opened as a context of lm.streams.
 // Thread: thread-safe (the driver is opened once and kept) | Alloc: heap
 // LLM: No type of the CUDA SDK appears here, and nothing links to it: a build without its headers and a machine without the driver both get a reason, never a failure to start (docs/adr/0077)
 
 module;
 #include <cstdint>
 #include <functional>
+#include <memory>
 #include <span>
 #include <string>
 #include <string_view>
@@ -17,6 +18,7 @@ module;
 export module lm.cuda;
 import lm.hw;
 import lm.json;
+import lm.streams;
 
 export namespace lm::cuda {
 
@@ -66,7 +68,20 @@ std::vector<hw::View> views(const Runtime& runtime);
 /// The device at a PCI address, or null.
 const DeviceInfo* at(const Runtime& runtime, std::string_view pciAddress);
 
+// --- Computing on a device --------------------------------------------------------------------------------------------
+
+/// The architectures the kernels were compiled for during the build, oldest first: each serves the later cards of its generation.
+std::span<const unsigned> architectures();
+
+/// Opens a device of runtime(). Throws std::runtime_error with the reason when it cannot.
+std::unique_ptr<streams::Context> openContext(int index);
+
 /// {built, unavailable, version, devices, peers, catalogue}: what `--cuda` prints.
 Json report(const Runtime& runtime, const hw::Inventory& inventory);
 
+}   // namespace lm::cuda
+
+namespace lm::cuda {
+/// A function of the driver runtime() opened, or null.
+void* driverFunction(const char* name);
 }   // namespace lm::cuda

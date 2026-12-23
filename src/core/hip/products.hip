@@ -2,7 +2,7 @@
 // Author: Ambroise Leclerc
 // Created: 2026-12-22
 //
-// LocalMind — HIP kernels
+// LocalMind — kernels of HIP and CUDA
 // Role: y = W x for the matrices of the trunk: BF16, FP8 and the blocks of a GGUF file.
 // Thread: GPU invocations, 64 per workgroup | Alloc: none
 // LLM: matvecBf16 and matvecFp8 must give the same bits on the same weights: change the two together, with their order of sums (not that of matvec_bf16.comp: the last bits differ from Vulkan)
@@ -60,8 +60,7 @@ KERNEL matvecFp8(const uint* flag, const uint* w, const float* x, float* y, uint
 // --- Blocks of a GGUF file: one invocation per row, the sums of a block in the order of its shader --------------------
 
 __device__ __forceinline__ float halfFloat(const byte* at) {   // IEEE half, little endian, at any address
-    const uint half = static_cast<uint>(at[0]) | (static_cast<uint>(at[1]) << 8);
-    return __half2float(*reinterpret_cast<const __half*>(&half));
+    return halfValue(static_cast<uint>(at[0]) | (static_cast<uint>(at[1]) << 8));
 }
 
 struct BlockQ8 {

@@ -5,7 +5,7 @@
 // LocalMind — tests
 // Role: The adapters of the machine, once for each API that drives them, for the scenarios that compare a device with the CPU.
 // Thread: main thread | Alloc: heap
-// LLM: Include it after the imports (lm.compute, lm.hip, lm.metal, lm.hw), the standard headers it lists being included before them. A card HIP takes comes twice, Vulkan first; a card only HIP shows does not come: the engine names its device by a Vulkan index
+// LLM: Include it after the imports (lm.compute, lm.cuda, lm.hip, lm.metal, lm.hw), the standard headers it lists being included before them. A card HIP or CUDA takes comes twice, Vulkan first; a card Vulkan does not show does not come: the engine names its device by a Vulkan index
 
 #pragma once
 
@@ -41,6 +41,11 @@ inline std::vector<Adapter> adapters() {
         if (const auto* device = metal.unavailable.empty() ? lm::metal::named(metal, gpu.name) : nullptr; device != nullptr) {
             out.push_back({gpu, lm::compute::Api::metal});
             out.back().name += " (Metal)";
+        }
+        const auto& nvidia = lm::cuda::runtime();
+        if (const auto* card = nvidia.unavailable.empty() ? lm::cuda::at(nvidia, gpu.pciAddress) : nullptr; card != nullptr && card->unsupported.empty()) {
+            out.push_back({gpu, lm::compute::Api::cuda});
+            out.back().name += " (CUDA)";
         }
         const auto& runtime = lm::hip::runtime();
         const auto* card    = runtime.unavailable.empty() ? lm::hip::at(runtime, gpu.pciAddress) : nullptr;

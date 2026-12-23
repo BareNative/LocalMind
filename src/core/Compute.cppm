@@ -4,7 +4,7 @@
 //
 // LocalMind — core
 // Role: GPU compute device: weight matrices kept in VRAM, the products the engine runs on them, the two operations of the vision encoder, and the programs that chain those products with
-// the steps between them without coming back to the host, Vulkan for every vendor, HIP for AMD or Metal for Apple.
+// the steps between them without coming back to the host, Vulkan for every vendor, HIP for AMD, CUDA for NVIDIA or Metal for Apple.
 // Thread: single (the engine serialises its calls) | Alloc: heap-init (arenas at load)
 // LLM: Implemented by ComputeVulkan.cpp and ComputeStreams.cpp, and ComputeProgram.cpp for what needs no device; a step declares in footprint() all it touches, which the Vulkan backend checks as it records it; every product and every step of a program must match the CPU kernels of Kernels.cppm (the products of GGUF blocks: up to the order of the sums) (tests/KernelTests.cpp, tests/GpuStepTests.cpp)
 
@@ -353,13 +353,15 @@ std::unique_ptr<Device> open(int vulkanIndex, std::uint64_t bindingRange = 0, Ho
 /// Opens the device of that index of lm::hip::runtime(); throws std::runtime_error with the reason when it cannot. The host memory it
 /// shares is always coherent, and an address has 64 bits there: neither HostMemory nor a binding range applies.
 std::unique_ptr<Device> openHip(int hipIndex);
+/// The same with the device of that index of lm::cuda::runtime().
+std::unique_ptr<Device> openCuda(int cudaIndex);
 /// The same with the device of that index of lm::metal::runtime().
 /// `shareExperts`: the processor writes the experts in place, where the device computes them, rather than staging a copy for the device
 /// (docs/adr/0074).
 std::unique_ptr<Device> openMetal(int metalIndex, bool shareExperts = true);
 /// The API a device is driven by.
-enum class Api { vulkan, hip, metal };
-/// "vulkan", "hip" or "metal", as the settings, the engines and the reports write it.
+enum class Api { vulkan, hip, metal, cuda };
+/// "vulkan", "hip", "metal" or "cuda", as the settings, the engines and the reports write it.
 std::string_view nameOf(Api api);
 /// The API of that name; Vulkan for any other.
 Api apiNamed(std::string_view name);
@@ -369,7 +371,7 @@ struct Opened {
     Api                     api = Api::vulkan;
     std::string             instead;
 };
-/// Opens the adapter of that Vulkan index through the API asked for. HIP drives the card at the same place of the machine, Metal the
+/// Opens the adapter of that Vulkan index through the API asked for. HIP and CUDA drive the card at the same place of the machine, Metal the
 /// device of the same name; when they cannot (LocalMind built without them, no runtime, a card they do not take, kernels that do not
 /// compile), Vulkan does, and `instead` says why. `rowsPerGroup` is that of open(): the others have their own (lm::streams::Traits).
 Opened openWith(Api wanted, int vulkanIndex, HostMemory hostMemory = HostMemory::asFound, std::uint32_t rowsPerGroup = 0);
