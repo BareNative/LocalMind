@@ -485,6 +485,7 @@ namespace {
         compute::Address                                  deviceScratch = 0;   // of the working memory, after the states
         compute::Address                                  deviceToken = 0;     // what tokenOnDevice() keeps there, before the scratch
         bool                                              tokenPrograms = false;
+        std::size_t                                       tokenWindow   = 0;   // blocks a program of tokenOnDevice records ahead; 0: all of them
         std::vector<compute::StoreId>                     journalStores;       // reserved at load: the journal of multi-token prediction
         std::unique_ptr<experts::Store>                   store;   // none: the experts are read from the mapped files
         experts::Traffic                                  storeBefore;   // what the store had read when the figures started
@@ -2133,6 +2134,11 @@ namespace {
         std::vector<float>              table(g.experts * blocks.size()), chosen(3 * std::size_t{k} * blocks.size()), flag(1), logits(ahead ? experts : 0), latentIn(ahead ? latent : 0);
         std::vector<Attending>          attending(blocks.size());
         const float                     lowered = 0;   // the flag
+        // A program records the blocks it may run, and one that stops ran few of them: when the last token stopped, a program takes
+        // about twice the blocks it ran between two stops, and another follows if none came (docs/adr/0080).
+        const std::size_t               window  = tokenWindow == 0 ? blocks.size() : tokenWindow;
+        std::size_t                     stops   = 0;
+        bool                            first   = true;   // no program of this token has run yet: the streams are on the host
         const auto mixerOf = [&](compute::Program& program, Block& b, std::size_t i) {
             program.mark(b.linearAttention ? linearPart : sparsePart);
             if (b.linearAttention) appendMixer(program, b, 1, normedAt, updateAt, deviceScratch, keep, chunk);
@@ -2175,14 +2181,16 @@ namespace {
             compute::Program program;
             program.upload(&lowered, 0, 1);
             // After a stop with `ahead`, the streams of the card already hold what the mixer of the block wrote: those of the host,
-            // read before it, must not come back over them.
-            if (!(resumed && ahead)) program.upload(residual.data(), streamsAt, width);
+            // read before it, must not come back over them. After a program that ran to its end, they hold its streams.
+            if (first) program.upload(residual.data(), streamsAt, width);
+            first = false;
             if (resumed) {
                 if (!ahead) program.upload(update.data(), updateAt, dim);
                 if (blocks[next].feedForward == 2) program.upload(extra.data(), extraAt, dim);
             }
             program.stopAtFlag();
-            for (std::size_t i = next; i < blocks.size(); ++i) {
+            const std::size_t end = std::min(blocks.size(), next + window);
+            for (std::size_t i = next; i < end; ++i) {
                 Block&     b    = blocks[i];
                 const bool tail = resumed && i == next;
                 if (!tail) {
@@ -2218,9 +2226,9 @@ namespace {
             ran(program);
 
             const std::uint32_t stoppedAt = std::bit_cast<std::uint32_t>(flag[0]);
-            const std::size_t   halted    = stoppedAt == 0 ? blocks.size() : stoppedAt - 1;
+            const std::size_t   halted    = stoppedAt == 0 ? end : stoppedAt - 1;
             // What the blocks that ran asked of the host, in their order. With `ahead` the block of the stop has only routed.
-            for (std::size_t i = next; i < blocks.size() && (ahead ? i < halted : i <= halted); ++i) {
+            for (std::size_t i = next; i < end && (ahead ? i < halted : i <= halted); ++i) {
                 Block& b = blocks[i];
                 if (resumed && i == next) continue;
                 if (!b.linearAttention) finishAttention(b, attending[i]);
@@ -2235,7 +2243,12 @@ namespace {
                 counters.expertBytes += k * (g.expertHidden * g.latent + g.expertHidden * g.latent / 16);
                 counters.expertBytesVram += k * bytesPerExpert();
             }
-            if (halted == blocks.size()) break;
+            if (halted == end) {   // it ran to its end: the next blocks, if any
+                next    = end;
+                resumed = false;
+                continue;
+            }
+            ++stops;
             Block&     b    = blocks[halted];
             const auto span = probe.part(timeline::Segment::routedExperts, static_cast<std::int32_t>(halted));
             if (!ahead) {
@@ -2267,6 +2280,7 @@ namespace {
             next    = halted;
             resumed = true;
         }
+        tokenWindow = stops == 0 ? 0 : std::max<std::size_t>(2, 2 * blocks.size() / (stops + 1));
     }
 
     /// The routed half of a mixture of experts: sigmoid router with load-balancing biases, top-k experts evaluated

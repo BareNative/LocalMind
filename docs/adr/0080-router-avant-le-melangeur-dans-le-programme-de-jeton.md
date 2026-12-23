@@ -38,6 +38,10 @@ bloc, le routeur et les experts **avant** le mélangeur.
   son expert partagé, qui ne dépendent pas d'eux.
 - Le programme suivant reprend à l'addition des experts routés. Les flux du bloc restent sur la carte entre les deux.
 
+Un programme n'enregistre plus tous les blocs qui restent. Quand le jeton précédent s'est arrêté, il en prend environ deux fois ce
+qu'un programme a parcouru entre deux arrêts (`2 × blocs / (arrêts + 1)`, deux au moins), et un autre le suit s'il arrive au bout.
+Quand le jeton précédent ne s'est pas arrêté, un programme prend tous les blocs, comme avant.
+
 Sans le fil auxiliaire (`--no-prefetch`), l'ordre d'avant est gardé : c'est la configuration à laquelle celle-ci se compare.
 
 Aucune arithmétique ne change, seul l'ordre d'étapes indépendantes : un scénario vérifie que les deux ordres donnent les mêmes
@@ -49,9 +53,10 @@ logits, bit pour bit, et manquent les mêmes experts.
   fin du programme : rien ne se recouvre.
 - **Calculer les experts absents avant de soumettre la suite**, en un seul programme de reprise. C'est un programme de moins par
   arrêt, mais la carte attend l'hôte comme avant.
-- **Garder la fin du programme enregistrée d'un arrêt à l'autre.** L'enregistrement coûte 0,6 ms par programme, soit un dixième de
-  la génération : c'est le gain qui reste à prendre. Il demande que le périphérique sache reprendre un programme à un bloc donné,
-  ce qu'aucun backend ne sait faire.
+- **Garder la fin du programme enregistrée d'un arrêt à l'autre.** Il faudrait que le périphérique sache reprendre un programme à
+  un bloc donné, ce qu'aucun backend ne sait faire. Enregistrer moins de blocs prend l'essentiel de ce gain sans rien leur demander.
+- **Une fenêtre fixe.** Le nombre d'arrêts d'un jeton va de zéro, quand la carte tient tous les experts, à plus de trente : une
+  fenêtre fixe coûterait des programmes dans le premier cas ou des enregistrements dans le second.
 
 ## Conséquences
 
@@ -59,6 +64,16 @@ Protocole apparié (`docs/inference/mesures.md`), Nano sur la R9700, niveau `qui
 l'ordre d'avant, l'écart médian entre deux jetons est 1,165 fois plus long (intervalle à 95 % : 1,141 à 1,186), le 95e centile
 1,376 fois (1,338 à 1,419), et le temps par jeton, prompt compris, 1,045 fois (1,034 à 1,058). La lecture du prompt ne change pas
 (0,996, de 0,981 à 1,009). Le protocole rejette donc `prefetch=off`.
+
+La fenêtre de blocs, mesurée à part contre le routage seul, six paires de 120 jetons générés, les deux binaires en alternance et
+rien d'autre sur la machine :
+
+| | Jetons par seconde | Écart médian | 95e centile | Programmes |
+|---|---:|---:|---:|---:|
+| Routage avant le mélangeur | 25,4 à 27,1 (moyenne 26,2) | 34,8 à 37,8 ms | 55,6 à 61,2 ms | 1 070 à 1 386 |
+| Avec la fenêtre de blocs | 27,3 à 29,0 (moyenne 28,2) | 33,4 à 34,7 ms | 44,8 à 54,1 ms | 1 185 à 1 566 |
+
+Chacune des six paires va dans le même sens. Ce n'est pas le protocole apparié : aucun réglage ne sépare les deux.
 
 Ce que cela coûte : un programme de plus par arrêt, donc près de deux fois plus de programmes par jeton (17 à 19 contre 9 à 11). Le
 second est petit, mais chacun reste une soumission et une attente.
