@@ -299,8 +299,11 @@ namespace {
         void        feedForwardSublayerOnDevice(Block& b, std::size_t count, float* streamsOf, const float* mixed, const float* routed);
         /// The steps of that sublayer for one token: its residual streams at `stream`, the mixer's output at `mixed`, the routed
         /// experts at `routed` if any, its own working rows at `scratch` (feedForwardRow() floats) and partial sums at `partials`.
+        /// `shared`: all of them, or those before or after the point where the routed experts come in, the shared expert staying
+        /// in `scratch` between the two.
+        enum class Shared { whole, beforeRouted, afterRouted };
         void        appendFeedForward(compute::Program& program, const Block& b, compute::Address stream, compute::Address mixed, std::optional<compute::Address> routed,
-                                      compute::Address scratch, compute::Address partials) const;
+                                      compute::Address scratch, compute::Address partials, Shared shared = Shared::whole) const;
         std::size_t feedForwardRow(const Block& b) const { return 4 * g.dim + 2 * b.w1.rows; }
         /// linear() in a program: the input rounded for a scaled matrix (at `rounded`), the product rounded to BF16.
         void        appendLinear(compute::Program& program, const Matrix& m, compute::Address x, compute::Address rounded, compute::Address y) const;
@@ -434,6 +437,8 @@ namespace {
         };
         /// Routes and starts the experts: on the device those it holds, on the CPU the others, here or (`ahead`) on the helper.
         void beginExperts(Block& b, const float* shortcut, Routed& routed, bool ahead);
+        /// The same for experts already chosen, their order, weights and latent input in `routed`.
+        void startExperts(Block& b, Routed& routed, bool ahead);
         /// Waits for them, admits the missed ones into the device cache and mixes their outputs.
         void endExperts(Block& b, Routed& routed, float* out);
         void routedExperts(Block& b, const float* shortcut, float* out);
@@ -1533,15 +1538,18 @@ namespace {
     }
 
     void NemoChonk::appendFeedForward(compute::Program& program, const Block& b, compute::Address stream, compute::Address mixed, std::optional<compute::Address> routed,
-                                      compute::Address scratch, compute::Address partials) const {
+                                      compute::Address scratch, compute::Address partials, Shared shared) const {
         const auto dim = static_cast<std::uint32_t>(g.dim), hidden = static_cast<std::uint32_t>(b.w1.rows);
         const auto read = scratch, normed = read + dim, quant = normed + dim, out = quant + dim, inner = out + dim, quantInner = inner + hidden;
-        program.writeStreams(mixed, b.attention.write, b.attention.retention, stream, dim);
-        program.mixStreams(stream, b.ffn.read, read, dim);
-        program.rmsNorm(b.ffnGain, read, normed, partials, dim, g.normEpsilon);
-        appendLinear(program, b.w1, normed, quant, inner);
-        program.clampedRelu2(inner, hidden, g.clampScale);
-        appendLinear(program, b.w2, inner, quantInner, out);
+        if (shared != Shared::afterRouted) {
+            program.writeStreams(mixed, b.attention.write, b.attention.retention, stream, dim);
+            program.mixStreams(stream, b.ffn.read, read, dim);
+            program.rmsNorm(b.ffnGain, read, normed, partials, dim, g.normEpsilon);
+            appendLinear(program, b.w1, normed, quant, inner);
+            program.clampedRelu2(inner, hidden, g.clampScale);
+            appendLinear(program, b.w2, inner, quantInner, out);
+        }
+        if (shared == Shared::beforeRouted) return;
         if (routed) program.add(*routed, out, dim);
         program.writeStreams(out, b.ffn.write, b.ffn.retention, stream, dim);
     }
@@ -2114,65 +2122,43 @@ namespace {
                    mixedAt = take(latent), latentNormedAt = take(latent), latentQuantAt = take(latent), latentPartialsAt = take(2 * u((g.latent + 63) / 64)),
                    expertScratchAt = take(compute::Program::routedScratch(k));
 
+        // With the helper, a block routes before its mixer, as the experts only read its input (docs/adr/0015, 0080): an expert
+        // the card lacks is then known before the mixer, which the card computes while the helper computes that expert. Without
+        // it (--no-prefetch) the mixer comes first and the host routes again: the order the other one is compared with.
+        const bool                      ahead   = helper.has_value();
         std::size_t                     next    = 0;
-        bool                            resumed = false;   // block `next` has run its mixer and its routed experts, their outputs on the host
-        std::vector<float>              table(g.experts * blocks.size()), chosen(3 * std::size_t{k} * blocks.size()), flag(1);
+        // Block `next` has run its mixer and its routed experts, their outputs on the host; with `ahead` its shared expert too, which
+        // stayed on the card.
+        bool                            resumed = false;
+        std::vector<float>              table(g.experts * blocks.size()), chosen(3 * std::size_t{k} * blocks.size()), flag(1), logits(ahead ? experts : 0), latentIn(ahead ? latent : 0);
         std::vector<Attending>          attending(blocks.size());
         const float                     lowered = 0;   // the flag
-        while (next < blocks.size()) {
-            compute::Program program;
-            program.upload(&lowered, 0, 1);
-            program.upload(residual.data(), streamsAt, width);
-            if (resumed) {
-                program.upload(update.data(), updateAt, dim);
-                if (blocks[next].feedForward == 2) program.upload(extra.data(), extraAt, dim);
-            }
-            program.stopAtFlag();
-            for (std::size_t i = next; i < blocks.size(); ++i) {
-                Block& b = blocks[i];
-                if (!(resumed && i == next)) {
-                    program.mark(residualPart);
-                    const auto readNormOf = [&](const float* factors, compute::MatrixId gain, compute::Address out) {
-                        program.mixStreams(streamsAt, factors, readAt, dim);
-                        program.rmsNorm(gain, readAt, out, partialsAt, dim, g.normEpsilon);
-                    };
-                    readNormOf(b.attention.read, b.attentionGain, normedAt);
-                    if (b.feedForward == 2) readNormOf(b.shortcutRead, b.shortcutGain, shortcutAt);
-                    program.mark(b.linearAttention ? linearPart : sparsePart);
-                    if (b.linearAttention) appendMixer(program, b, 1, normedAt, updateAt, deviceScratch, keep, chunk);
-                    else appendAttention(program, b, 1, normedAt, updateAt, deviceScratch, attending[i] = {});
-                    if (b.feedForward == 2) {
-                        program.mark(routedPart);
-                        const auto layer = static_cast<std::size_t>(b.moeIndex);
-                        float*     slots = table.data() + i * g.experts;
-                        for (std::size_t e = 0; e < g.experts; ++e) slots[e] = std::bit_cast<float>(static_cast<std::uint32_t>(cache.slotOf(layer, e)));
-                        // As route(): the router and the latent projection read the input as it is.
-                        program.matvec(b.gate.onDevice, shortcutAt, logitsAt);
-                        program.matvec(b.down.onDevice, shortcutAt, latentAt);
-                        program.roundBf16(latentAt, latent);
-                        if (quantize) program.fakeQuantFp8(latentAt, latentAt, latent);
-                        program.upload(slots, tableAt, experts);
-                        program.route(b.biases, logitsAt, experts, k, g.biasOnScores, g.routedScale, tableAt, chosenAt, u(i + 1));
-                        program.routedProducts(chosenAt, k, latentAt, hiddenAt, outputsAt, expertScratchAt);
-                        program.mixExperts(chosenAt, outputsAt, k, latent, mixedAt);
-                        program.rmsNorm(b.latentGain, mixedAt, latentNormedAt, latentPartialsAt, latent, g.normEpsilon);
-                        appendLinear(program, b.up, latentNormedAt, latentQuantAt, extraAt);
-                        program.download(chosenAt, chosen.data() + i * 3 * k, 3 * k);
-                    }
-                }
-                program.mark(b.feedForward != 0 ? sharedPart : residualPart);
-                if (b.feedForward == 0) program.writeStreams(updateAt, b.attention.write, b.attention.retention, streamsAt, dim);
-                else appendFeedForward(program, b, streamsAt, updateAt, b.feedForward == 2 ? std::optional(extraAt) : std::nullopt, deviceScratch, partialsAt);
-            }
-            program.mark(residualPart);
-            program.download(0, flag.data(), 1);
-            program.download(streamsAt, residual.data(), width);
-            // Of the block the program stopped at, if any: the steps after its router left them.
-            program.download(updateAt, update.data(), dim);
-            program.download(shortcutAt, shortcut.data(), dim);
+        const auto mixerOf = [&](compute::Program& program, Block& b, std::size_t i) {
+            program.mark(b.linearAttention ? linearPart : sparsePart);
+            if (b.linearAttention) appendMixer(program, b, 1, normedAt, updateAt, deviceScratch, keep, chunk);
+            else appendAttention(program, b, 1, normedAt, updateAt, deviceScratch, attending[i] = {});
+        };
+        const auto routedOf = [&](compute::Program& program, Block& b, std::size_t i) {
+            program.mark(routedPart);
+            const auto layer = static_cast<std::size_t>(b.moeIndex);
+            float*     slots = table.data() + i * g.experts;
+            for (std::size_t e = 0; e < g.experts; ++e) slots[e] = std::bit_cast<float>(static_cast<std::uint32_t>(cache.slotOf(layer, e)));
+            // As route(): the router and the latent projection read the input as it is.
+            program.matvec(b.gate.onDevice, shortcutAt, logitsAt);
+            program.matvec(b.down.onDevice, shortcutAt, latentAt);
+            program.roundBf16(latentAt, latent);
+            if (quantize) program.fakeQuantFp8(latentAt, latentAt, latent);
+            program.upload(slots, tableAt, experts);
+            program.route(b.biases, logitsAt, experts, k, g.biasOnScores, g.routedScale, tableAt, chosenAt, u(i + 1));
+            program.routedProducts(chosenAt, k, latentAt, hiddenAt, outputsAt, expertScratchAt);
+            program.mixExperts(chosenAt, outputsAt, k, latent, mixedAt);
+            program.rmsNorm(b.latentGain, mixedAt, latentNormedAt, latentPartialsAt, latent, g.normEpsilon);
+            appendLinear(program, b.up, latentNormedAt, latentQuantAt, extraAt);
+            program.download(chosenAt, chosen.data() + i * 3 * k, 3 * k);
+        };
+        const auto ran = [&](const compute::Program& program) {
             const std::uint32_t waited = submit(program);
             ++counters.tokenPrograms;
-
             const auto spent = device->partSeconds();
             probe.device(waited, timeline::Segment::residual, spent[residualPart]);
             probe.device(waited, timeline::Segment::linearAttention, spent[linearPart]);
@@ -2184,11 +2170,57 @@ namespace {
             counters.sparseAttentionSeconds += spent[sparsePart];
             counters.routedExpertSeconds += spent[routedPart];
             counters.sharedExpertSeconds += spent[sharedPart];
+        };
+        while (next < blocks.size()) {
+            compute::Program program;
+            program.upload(&lowered, 0, 1);
+            // After a stop with `ahead`, the streams of the card already hold what the mixer of the block wrote: those of the host,
+            // read before it, must not come back over them.
+            if (!(resumed && ahead)) program.upload(residual.data(), streamsAt, width);
+            if (resumed) {
+                if (!ahead) program.upload(update.data(), updateAt, dim);
+                if (blocks[next].feedForward == 2) program.upload(extra.data(), extraAt, dim);
+            }
+            program.stopAtFlag();
+            for (std::size_t i = next; i < blocks.size(); ++i) {
+                Block&     b    = blocks[i];
+                const bool tail = resumed && i == next;
+                if (!tail) {
+                    program.mark(residualPart);
+                    const auto readNormOf = [&](const float* factors, compute::MatrixId gain, compute::Address out) {
+                        program.mixStreams(streamsAt, factors, readAt, dim);
+                        program.rmsNorm(gain, readAt, out, partialsAt, dim, g.normEpsilon);
+                    };
+                    readNormOf(b.attention.read, b.attentionGain, normedAt);
+                    if (b.feedForward == 2) readNormOf(b.shortcutRead, b.shortcutGain, shortcutAt);
+                    if (ahead && b.feedForward == 2) routedOf(program, b, i);
+                    mixerOf(program, b, i);
+                    if (!ahead && b.feedForward == 2) routedOf(program, b, i);
+                }
+                program.mark(b.feedForward != 0 ? sharedPart : residualPart);
+                if (b.feedForward == 0) program.writeStreams(updateAt, b.attention.write, b.attention.retention, streamsAt, dim);
+                else
+                    appendFeedForward(program, b, streamsAt, updateAt, b.feedForward == 2 ? std::optional(extraAt) : std::nullopt, deviceScratch, partialsAt,
+                                      tail && ahead ? Shared::afterRouted : Shared::whole);
+            }
+            program.mark(residualPart);
+            program.download(0, flag.data(), 1);
+            program.download(streamsAt, residual.data(), width);
+            // Of the block the program stopped at, if any: what its router read and made, which the steps after it left alone.
+            if (ahead) {
+                program.download(logitsAt, logits.data(), experts);
+                program.download(latentAt, latentIn.data(), latent);
+            }
+            else {
+                program.download(updateAt, update.data(), dim);
+                program.download(shortcutAt, shortcut.data(), dim);
+            }
+            ran(program);
 
             const std::uint32_t stoppedAt = std::bit_cast<std::uint32_t>(flag[0]);
             const std::size_t   halted    = stoppedAt == 0 ? blocks.size() : stoppedAt - 1;
-            // What the blocks that ran asked of the host, in their order.
-            for (std::size_t i = next; i < blocks.size() && i <= halted; ++i) {
+            // What the blocks that ran asked of the host, in their order. With `ahead` the block of the stop has only routed.
+            for (std::size_t i = next; i < blocks.size() && (ahead ? i < halted : i <= halted); ++i) {
                 Block& b = blocks[i];
                 if (resumed && i == next) continue;
                 if (!b.linearAttention) finishAttention(b, attending[i]);
@@ -2204,9 +2236,34 @@ namespace {
                 counters.expertBytesVram += k * bytesPerExpert();
             }
             if (halted == blocks.size()) break;
-            const Timer timer(counters.routedExpertSeconds);
-            const auto  span = probe.part(timeline::Segment::routedExperts, static_cast<std::int32_t>(halted));
-            routedExperts(blocks[halted], shortcut.data(), extra.data());
+            Block&     b    = blocks[halted];
+            const auto span = probe.part(timeline::Segment::routedExperts, static_cast<std::int32_t>(halted));
+            if (!ahead) {
+                const Timer timer(counters.routedExpertSeconds);
+                routedExperts(b, shortcut.data(), extra.data());
+            }
+            else {
+                // The choice of the card, with the weights the host gives it and the latent input the card made: what route() gives.
+                Routed routed;
+                routed.order.resize(k);
+                routed.weight.resize(k);
+                for (std::uint32_t j = 0; j < k; ++j) routed.order[j] = std::bit_cast<std::uint32_t>(chosen[halted * 3 * k + j]);
+                kernels::expertWeights(logits.data(), routed.order.data(), k, g.routedScale, routed.weight.data());
+                routed.latent = latentIn;
+                {
+                    const Timer timer(counters.routedExpertSeconds);
+                    startExperts(b, routed, true);
+                }
+                // Beside the helper: the mixer of the block and its shared expert, which need nothing of the routed ones.
+                compute::Program beside;
+                mixerOf(beside, b, halted);
+                beside.mark(sharedPart);
+                appendFeedForward(beside, b, streamsAt, updateAt, std::optional(extraAt), deviceScratch, partialsAt, Shared::beforeRouted);
+                ran(beside);
+                if (!b.linearAttention) finishAttention(b, attending[halted]);
+                const Timer timer(counters.routedExpertSeconds);
+                endExperts(b, routed, extra.data());
+            }
             next    = halted;
             resumed = true;
         }
@@ -2216,6 +2273,10 @@ namespace {
     /// in the 768-dimensional latent space, weighted sum, norm, projection back to the model width.
     void NemoChonk::beginExperts(Block& b, const float* in, Routed& r, bool ahead) {
         route(b, in, r.order, r.weight, r.latent);
+        startExperts(b, r, ahead);
+    }
+
+    void NemoChonk::startExperts(Block& b, Routed& r, bool ahead) {
         r.outputs.assign(g.expertsPerToken * g.latent, 0.0F);
         const bool fromStore = store && !b.drafter;
         if (b.drafter)
