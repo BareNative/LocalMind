@@ -17,7 +17,10 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <filesystem>
+#include <fstream>
 #include <memory>
+#include <numeric>
 #include <random>
 #include <span>
 #include <stdexcept>
@@ -184,7 +187,146 @@ const Scenario metalProducts{"Metal products against the CPU", [] {
 const Scenario metalExperts{"Metal experts against the CPU", [] {
     given("every Metal device LocalMind computes on", [&] {
         then("experts on floats and on int8 activations give the results of the CPU, and a cancelled submission gives nothing", [&] {
-            for (const int index : usable()) routedExperts([&] { return lm::compute::openMetal(index); });
+            for (const int index : usable())
+                for (const bool shared : {false, true}) routedExperts([&] { return lm::compute::openMetal(index, shared); });
+        });
+    });
+}};
+
+constexpr std::size_t latentSize = 768, hiddenSize = 4096, expertCodes = latentSize * hiddenSize / 2, expertScales = expertCodes / 16;
+
+/// The four tensors of an expert, one after the other, as a file holds them.
+std::vector<std::uint8_t> expertBytes(unsigned seed) {
+    std::vector<std::uint8_t> out(2 * (expertCodes + expertScales));
+    std::mt19937              random(seed);
+    for (auto& byte : out) byte = static_cast<std::uint8_t>(random());
+    for (const std::size_t at : {expertCodes, 2 * expertCodes + expertScales}) std::fill_n(out.begin() + static_cast<std::ptrdiff_t>(at), expertScales, std::uint8_t{118});
+    return out;
+}
+lm::compute::Device::ExpertUpload uploadOf(std::uint32_t slot, const std::vector<std::uint8_t>& bytes) {
+    const auto* const at = bytes.data();
+    return {slot, at, at + expertCodes, at + expertCodes + expertScales, at + 2 * expertCodes + expertScales};
+}
+
+const Scenario expertDestinations{"An expert read from a file straight into its slot computes what a stored one does", [] {
+    given("every Metal device LocalMind computes on, and an expert in a file", [&] {
+        then("a slot of shared memory takes the read; private memory has no destination", [&] {
+            const auto            bytes = expertBytes(5);
+            const auto            path  = std::filesystem::temp_directory_path() / "localmind_metal_expert.bin";
+            std::ofstream(path, std::ios::binary).write(reinterpret_cast<const char*>(bytes.data()), static_cast<std::streamsize>(bytes.size()));
+            const std::vector<float> input(latentSize, 0.5F);
+            const std::uint32_t      slots[] = {0, 1};
+            for (const int index : usable()) {
+                const auto alone = lm::compute::openMetal(index, false), device = lm::compute::openMetal(index, true);
+                for (const auto& each : {alone.get(), device.get()}) each->configureExperts(latentSize, hiddenSize, 16.0F, true, 2);
+                expect(alone->expertDestination(0).empty(), "memory of the device alone is reached by storeExperts()");
+                const lm::compute::Device::ExpertUpload stored[] = {uploadOf(0, bytes)};
+                device->storeExperts(stored);
+                const auto to = device->expertDestination(1);
+                expect(to.size() == bytes.size() && reinterpret_cast<std::uintptr_t>(to.data()) % 4096 == 0, "a slot, where a read past the cache of the system can land");
+                std::ifstream(path, std::ios::binary).read(reinterpret_cast<char*>(to.data()), static_cast<std::streamsize>(to.size()));
+                std::vector<float> out(2 * latentSize);
+                device->submitExperts(slots, input.data());
+                device->collectExperts(out.data());
+                expect(std::equal(out.begin(), out.begin() + latentSize, out.begin() + latentSize) && std::ranges::any_of(out, [](float v) { return v != 0; }), "the bits of the stored expert");
+            }
+            std::filesystem::remove(path);
+        });
+    });
+}};
+
+const Scenario storedWhileComputed{"An expert stored while its slot is computed leaves the results of the one before", [] {
+    given("every Metal device LocalMind computes on, with experts in shared memory", [&] {
+        then("each batch has the experts its slots held when it was submitted", [&] {
+            const std::vector<std::vector<std::uint8_t>> experts{expertBytes(1), expertBytes(2)};
+            const std::vector<float>                     input(latentSize, 0.5F);
+            std::array<std::uint32_t, 10>                slots{};
+            std::iota(slots.begin(), slots.end(), 0U);
+            const auto all = [&](std::size_t which) {
+                std::vector<lm::compute::Device::ExpertUpload> out;
+                for (const auto slot : slots) out.push_back(uploadOf(slot, experts[which]));
+                return out;
+            };
+            for (const int index : usable()) {
+                const auto device = lm::compute::openMetal(index, true);
+                device->configureExperts(latentSize, hiddenSize, 16.0F, true, 10);
+                std::array<std::vector<float>, 2> expected;
+                for (std::size_t which : {0, 1}) {
+                    expected[which].resize(slots.size() * latentSize);
+                    device->storeExperts(all(which));
+                    device->submitExperts(slots, input.data());
+                    device->collectExperts(expected[which].data());
+                }
+                expect(expected[0] != expected[1], "two experts that differ");
+                bool kept = true;
+                for (std::size_t round = 0; round < 20; ++round) {   // the slots hold the second when the first is stored over it, and so on
+                    std::vector<float> got(slots.size() * latentSize);
+                    device->submitExperts(slots, input.data());
+                    device->storeExperts(all(round % 2));
+                    device->collectExperts(got.data());
+                    kept = kept && got == expected[1 - round % 2];
+                }
+                expect(kept, "a batch never reads an expert stored after it");
+            }
+        });
+    });
+}};
+
+const Scenario arenaCost{"Cost of private and shared expert arenas on Metal", [] {
+    given("LOCALMIND_TEST_TIMING and every Metal device LocalMind computes on", [&] {
+        then("experts stored, then computed, with the processor idle and with its threads reading memory", [&] {
+            if (std::getenv("LOCALMIND_TEST_TIMING") == nullptr) return skip("give LOCALMIND_TEST_TIMING=1 to measure");
+            using Clock = std::chrono::steady_clock;
+            std::vector<std::vector<std::uint8_t>> experts;
+            for (unsigned e = 0; e < 10; ++e) experts.push_back(expertBytes(e));
+            const std::vector<float> input(latentSize, 0.5F);
+            for (const int index : usable()) {
+                std::array<std::unique_ptr<lm::compute::Device>, 2> devices{lm::compute::openMetal(index, false), lm::compute::openMetal(index, true)};
+                std::array<std::uint32_t, 10> slots{};
+                std::iota(slots.begin(), slots.end(), 0U);
+                for (const auto& device : devices) device->configureExperts(latentSize, hiddenSize, 16.0F, true, 10);
+                for (const unsigned readers : {0U, 4U}) {
+                    std::atomic<bool>        over = false;
+                    std::atomic<std::uint64_t> sum = 0, passes = 0;
+                    std::vector<std::jthread> threads;
+                    for (unsigned t = 0; t < readers; ++t)
+                        threads.emplace_back([&] {   // as the experts the processor computes: 64 MiB, beyond its caches
+                            const std::vector<std::uint64_t> memory(std::size_t{8} << 20, 1);
+                            while (!over) sum += std::accumulate(memory.begin(), memory.end(), std::uint64_t{0}), ++passes;
+                        });
+                    std::array<std::array<std::vector<double>, 3>, 2> took;
+                    const auto began = Clock::now();
+                    for (int round = 0; round < 200; ++round)
+                        for (std::size_t which : {round % 2, 1 - round % 2}) {   // interleaved: both see the same machine
+                            auto&      device = *devices[which];
+                            const auto timed  = [&](std::size_t what, auto&& call) {
+                                const auto start = Clock::now();
+                                call();
+                                took[which][what].push_back(std::chrono::duration<double, std::micro>(Clock::now() - start).count());
+                            };
+                            std::vector<lm::compute::Device::ExpertUpload> uploads;
+                            for (std::uint32_t s = 0; s < 10; ++s) uploads.push_back(uploadOf(s, experts[(s + static_cast<unsigned>(round)) % 10]));
+                            std::vector<float> out(10 * latentSize);
+                            timed(0, [&] { device.storeExperts(std::span(uploads).first(1)); });
+                            timed(1, [&] { device.storeExperts(uploads); });
+                            timed(2, [&] {
+                                device.submitExperts(slots, input.data());
+                                device.collectExperts(out.data());
+                            });
+                        }
+                    const double seconds = std::chrono::duration<double>(Clock::now() - began).count();
+                    over = true;
+                    threads.clear();
+                    for (std::size_t which = 0; which < 2; ++which)
+                        for (std::size_t what = 0; what < 3; ++what) {
+                            auto& all = took[which][what];
+                            std::ranges::sort(all);
+                            std::printf("| %s arenas | %u threads reading | %s | p50 %.0f us | p95 %.0f us |\n", which == 0 ? "private" : "shared", readers,
+                                        std::array{"one expert stored", "ten experts stored", "ten experts computed"}[what], all[all.size() / 2], all[all.size() * 95 / 100]);
+                        }
+                    if (readers != 0) std::printf("the threads read %.1f GB/s meanwhile\n", static_cast<double>(passes) * 67.1e6 / seconds / 1e9);
+                }
+            }
         });
     });
 }};

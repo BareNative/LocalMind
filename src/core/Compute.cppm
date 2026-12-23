@@ -310,6 +310,11 @@ public:
         const std::uint8_t *w1, *scale1, *w2, *scale2;
     };
     virtual void storeExperts(std::span<const ExpertUpload> uploads) = 0;
+    /// Where the four tensors of a slot can be written by the processor, or read from a file, one after the other as ExpertUpload gives
+    /// them; empty when only storeExperts() reaches the slot. Nothing submitted may use the slot until they are.
+    /// Slots follow one another without padding: they start on a page when their size is a whole number of pages, as that of Mistral 5 is. A
+    /// reader that needs an alignment checks the address.
+    virtual std::span<std::uint8_t> expertDestination(std::uint32_t /*slot*/) { return {}; }
     /// Starts the evaluation of the experts in `slots` on `latent` (already quantised when the model asks for it)
     /// and returns at once; collectExperts() waits and gives one output of `latent` floats per slot, in order.
     /// Between the two, run() may be called: the experts share nothing with the products.
@@ -342,7 +347,9 @@ std::unique_ptr<Device> open(int vulkanIndex, std::uint64_t bindingRange = 0, Ho
 /// shares is always coherent, and an address has 64 bits there: neither HostMemory nor a binding range applies.
 std::unique_ptr<Device> openHip(int hipIndex);
 /// The same with the device of that index of lm::metal::runtime().
-std::unique_ptr<Device> openMetal(int metalIndex);
+/// `shareExperts`: the processor writes the experts in place, where the device computes them, rather than staging a copy for the device
+/// (docs/adr/0074).
+std::unique_ptr<Device> openMetal(int metalIndex, bool shareExperts = true);
 /// The API a device is driven by.
 enum class Api { vulkan, hip, metal };
 /// "vulkan", "hip" or "metal", as the settings, the engines and the reports write it.

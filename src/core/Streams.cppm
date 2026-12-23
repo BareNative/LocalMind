@@ -32,6 +32,7 @@ struct Failure : std::runtime_error {
 struct Traits {
     std::uint32_t rowsPerGroup = 64;      // of a matrix, that one workgroup computes: its partial sums must fit the shared memory
     bool          integerDot   = false;   // products of int8 (W4A8 experts)
+    bool          sharedMemory = false;   // allocateShared() gives some
     bool          manyVectors  = false;   // matmatBf16, which the encoder then uses too, and matmatFp8, by tiles of tileRows x tileVectors
 
     static constexpr std::uint32_t tileRows = 8, tileVectors = 4;
@@ -62,6 +63,11 @@ public:
 
     /// Device memory as a kernel that reads its address in a structure or in a table needs it.
     virtual std::uint64_t kernelAddress(const void* device) const { return reinterpret_cast<std::uintptr_t>(device); }
+
+    /// Device memory that the processor reaches too, through hostView(); null when there is not enough left, or none of that kind.
+    virtual void* allocateShared(std::uint64_t /*bytes*/) { return nullptr; }
+    /// Where the processor finds the bytes of allocateShared(); null for other memory.
+    virtual void* hostView(const void* /*device*/) const { return nullptr; }
 
     /// Work given to one stream runs in order; that of two streams runs in any order, but for follow().
     virtual Stream openStream() = 0;

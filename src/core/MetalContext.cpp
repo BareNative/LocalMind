@@ -209,19 +209,19 @@ namespace {
         MetalContext& operator=(const MetalContext&) = delete;
 
         std::string     name() const override { return about.name + " (Metal)"; }
-        streams::Traits traits() const override { return {.rowsPerGroup = rowsPerGroup, .integerDot = true, .manyVectors = true}; }
+        streams::Traits traits() const override { return {.rowsPerGroup = rowsPerGroup, .integerDot = true, .sharedMemory = about.unified, .manyVectors = true}; }
 
-        void* allocate(std::uint64_t bytes) override {
-            const Pool pool;
-            Buffer     buffer = make(bytes, storagePrivate);
-            if (!buffer.object) return nullptr;
-            const auto at = send<unsigned long long>(buffer.object.get(), "gpuAddress") | deviceBit;
-            onDevice.emplace(at, std::move(buffer));
-            return reinterpret_cast<void*>(at);
+        void* allocate(std::uint64_t bytes) override { return allocateAs(storagePrivate, bytes); }
+        void* allocateShared(std::uint64_t bytes) override { return about.unified ? allocateAs(storageShared, bytes) : nullptr; }
+        void* hostView(const void* memory) const override {
+            const Pool  pool;
+            const Place place = placeOf(memory);
+            auto* const at    = send<std::uint8_t*>(place.buffer, "contents");   // null for private memory
+            return at == nullptr ? nullptr : at + place.offset;
         }
         void* allocateHost(std::uint64_t bytes) override {
             const Pool pool;
-            Buffer     buffer = make(bytes, storageShared);
+            Buffer     buffer = make(bytes, storageShared, false);
             if (!buffer.object) return nullptr;
             void* const at = send<void*>(buffer.object.get(), "contents");
             onHost.emplace(reinterpret_cast<std::uintptr_t>(at), std::move(buffer));
@@ -409,10 +409,18 @@ namespace {
             timesRead = false;
         }
 
-        Buffer make(std::uint64_t bytes, unsigned long options) {
+        void* allocateAs(unsigned long options, std::uint64_t bytes) {
+            const Pool pool;
+            Buffer     buffer = make(bytes, options, true);
+            if (!buffer.object) return nullptr;
+            const auto at = send<unsigned long long>(buffer.object.get(), "gpuAddress") | deviceBit;
+            onDevice.emplace(at, std::move(buffer));
+            return reinterpret_cast<void*>(at);
+        }
+        Buffer make(std::uint64_t bytes, unsigned long options, bool forDevice) {
             if (bytes == 0 || bytes > about.largestBufferBytes) return {};
             // Metal gives memory beyond what the device can keep resident, and fails when it computes: refused here instead.
-            if (options == storagePrivate && send<unsigned long>(device.get(), "currentAllocatedSize") + bytes > about.workingSetBytes) return {};
+            if (forDevice && send<unsigned long>(device.get(), "currentAllocatedSize") + bytes > about.workingSetBytes) return {};
             Buffer out{Object(send(device.get(), "newBufferWithLength:options:", static_cast<unsigned long>(bytes), options)), bytes};
             if (out.object) {
                 send<void>(resident.get(), "addAllocation:", out.object.get());

@@ -1,6 +1,7 @@
 # Puces Apple par Metal
 
-[Architecture](README.md) · [Protocole de mesure](mesures.md) · [ADR 0072](../adr/0072-metal-par-le-peripherique-a-flux.md), [ADR 0073](../adr/0073-prompts-metal-par-tuiles.md)
+[Architecture](README.md) · [Protocole de mesure](mesures.md) · [ADR 0072](../adr/0072-metal-par-le-peripherique-a-flux.md), [ADR 0073](../adr/0073-prompts-metal-par-tuiles.md),
+[ADR 0074](../adr/0074-experts-en-memoire-partagee.md)
 
 `localmind --metal` dit ce que Metal montre de la machine. `--device-api metal` demande au moteur de s'en servir ; quand Metal ne peut
 pas, Vulkan calcule et la raison est donnée. Il faut une puce Apple (M1 ou plus récente) et macOS 15. Vulkan reste le défaut.
@@ -47,3 +48,14 @@ rien.
 La vision ne gagne rien à Metal : son attention soumet une tête à la fois et reste à travailler. Pour refaire ces mesures :
 `LOCALMIND_TEST_TIMING=1 build/localmind_tests --exact "Speed of a device through each API that drives it"`, et `"Speed of the vision
 operations through each API that drives a device"`.
+
+## Mémoire
+
+Les experts sont écrits par le processeur là où le GPU les lit ; le tronc est dans une mémoire que le GPU seul atteint (ADR 0074). Ce
+que Metal dit pouvoir garder résident (`workingSetBytes`) borne ces allocations : au-delà, elles sont refusées et le cache
+d'experts est plus petit. `Device::expertDestination()` donne l'adresse d'un emplacement d'expert, où une lecture du
+disque peut arriver sans copie (#174). Les emplacements se suivent sans remplissage : ceux de Mistral 5 font 816 pages de 4096 octets
+et sont donc alignés ; pour une autre géométrie, c'est à celui qui lit de le vérifier.
+
+Pour refaire la comparaison des arènes :
+`LOCALMIND_TEST_TIMING=1 build/localmind_tests --exact "Cost of private and shared expert arenas on Metal"`.
