@@ -261,6 +261,10 @@ const Scenario apiSpeed{"Speed of a device through each API that drives it", [] 
                 timed(("20 FP8 products of " + std::to_string(rows) + " x " + std::to_string(columns)).c_str(), whole);
                 const lm::compute::Operation one[] = {{m, x.data(), y.data()}};
                 timed("the same product alone, from the host and back", [&] { device->run(one); });
+                std::vector<float>                  in(32 * columns, 1.0F), out(32 * rows);   // the chunk of a prompt
+                std::vector<lm::compute::Operation> many;
+                for (std::size_t i = 0; i < 32; ++i) many.push_back({m, in.data() + i * columns, out.data() + i * rows});
+                timed("32 of them, for 32 vectors", [&] { device->run(many); });
             }
             // The matrices of an 8B dense model: a layer reads them once per token, and a prompt sends 32 vectors at a time.
             for (const auto& [rows, columns] : {std::pair<std::size_t, std::size_t>{4096, 4096}, {12288, 4096}, {4096, 12288}}) {
