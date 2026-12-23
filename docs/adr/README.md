@@ -95,3 +95,4 @@ qui suit les choix existants n'en demande pas.
 | [0074](0074-experts-en-memoire-partagee.md) | Écrire les experts là où le GPU Apple les lit | proposée |
 | [0075](0075-une-ligne-par-groupe-sur-les-cartes-amd-dediees.md) | Une ligne par groupe de travail sur les cartes AMD dédiées, 64 ailleurs | proposée |
 | [0077](0077-embarquer-les-noyaux-cuda-compiles.md) | Ouvrir le pilote CUDA à l'exécution, et embarquer ses noyaux déjà compilés | proposée |
+| [0078](0078-rejouer-les-lancements-par-graphes-cuda.md) | Rejouer les lancements CUDA par graphes, reconnus à leur forme | proposée |

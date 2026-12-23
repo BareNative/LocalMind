@@ -172,6 +172,9 @@ std::string scheduleRoutes(const std::string& file);
 /// as JSON ({"error": ...} without an adapter). Needs no model and no start().
 std::string hostImport(unsigned long long arenaMib = 256);
 
+/// Copies this much between the CUDA cards, in both directions, straight and through the host, as JSON.
+std::string cudaCopies(unsigned long long mib = 256);
+
 /// Returns the statistics of the run as JSON ({"error": ...} on failure). `out(text, reasoning)` gets each piece.
 std::string run(const RunOptions& options, const std::function<void(const std::string& text, bool reasoning)>& out,
                 const std::function<void(double fraction, const std::string& stage)>& progress = {});

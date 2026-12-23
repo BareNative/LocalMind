@@ -76,6 +76,24 @@ std::span<const unsigned> architectures();
 /// Opens a device of runtime(). Throws std::runtime_error with the reason when it cannot.
 std::unique_ptr<streams::Context> openContext(int index);
 
+// --- Copies between devices --------------------------------------------------------------------------------------------
+
+/// A copy made from the memory of one device to that of another, and timed.
+struct Copy {
+    int           from = -1, to = -1;   // indices of the driver
+    bool          direct = false;       // card to card, or through pinned memory of the host
+    std::uint64_t bytes = 0;
+    double        seconds = 0;          // median of five
+    bool          exact = false;        // the bytes that arrived are those that left
+    std::string   unavailable;          // why it was not made, in French
+};
+/// Makes the copy. `direct` is refused where the driver gives no access from one card to the other: it is never replaced by a relay.
+Copy copyBetween(int from, int to, bool direct, std::uint64_t bytes);
+/// Both routes in both directions between the cards LocalMind can compute on; with a single one, from its memory to its memory.
+std::vector<Copy> copies(const Runtime& runtime, std::uint64_t bytes);
+/// {built, unavailable, copies}: what `--cuda-copies` prints.
+Json copiesReport(const Runtime& runtime, std::span<const Copy> made);
+
 /// {built, unavailable, version, devices, peers, catalogue}: what `--cuda` prints.
 Json report(const Runtime& runtime, const hw::Inventory& inventory);
 
