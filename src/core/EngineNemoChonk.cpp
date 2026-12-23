@@ -211,7 +211,7 @@ namespace {
         std::uint64_t             contextWindow() const override { return g.maxPositions; }
         Json                      description() const override {
             return Json::object()
-                .set("backend", !device ? "cpu" : deviceApi == compute::Api::hip ? "hip" : "vulkan")
+                .set("backend", !device ? std::string("cpu") : std::string(compute::nameOf(deviceApi)))
                 .set("device", device ? device->name() : std::string("CPU"))
                 .set("deviceFallback", deviceFallback)
                 .set("vramBytes", device ? device->allocatedBytes() : 0)

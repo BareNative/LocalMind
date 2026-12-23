@@ -63,7 +63,7 @@ src/core/            le cœur, en modules C++23 (aucun en-tête propre ; les en-
     EngineMock.cpp                     moteur scripté (vrai tokenizer, réponses fixes) pour les tests
   Compute.cppm         lm.compute    périphérique de calcul GPU
     ComputeVulkan.cpp                  Vulkan : arènes de poids, produits, programmes d'étapes enchaînées (ADR 0018), experts
-    ComputeStreams.cpp                 les mêmes opérations sur des flux (lm.streams) : HIP, par les noyaux de hip/*.hip, qui suivent les shaders
+    ComputeStreams.cpp                 les mêmes opérations sur des flux (lm.streams) : HIP et Metal, par des noyaux qui suivent les shaders
     shaders/*.comp                     noyaux GLSL, compilés en SPIR-V par glslc et embarqués
 src/app/
   Api.hpp / Api.cpp    façade : la seule unité qui importe les modules et que du code à en-têtes peut appeler

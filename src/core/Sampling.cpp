@@ -46,7 +46,7 @@ void apply(const settings::Values& values, LoadOptions& options) {
     };
     if (const auto v = values.get("device"); v.isString()) options.gpu = -1;
     else if (v.isNumber()) options.gpu = static_cast<int>(v.asInt());
-    if (const auto v = values.get("deviceApi"); v.isString()) options.deviceApi = v.str() == "hip" ? compute::Api::hip : compute::Api::vulkan;
+    if (const auto v = values.get("deviceApi"); v.isString()) options.deviceApi = compute::apiNamed(v.str());
     options.threads     = static_cast<unsigned>(values.get("threads").asInt(options.threads));
     options.promptChunk = static_cast<std::size_t>(values.get("promptChunk").asInt(static_cast<std::int64_t>(options.promptChunk)));
     gib("vramGiB", options.vramBudgetBytes);
@@ -68,7 +68,7 @@ Json inUse(const LoadOptions& options) {
     const double gib = static_cast<double>(std::uint64_t{1} << 30);
     return Json::object()
         .set("device", options.gpu < 0 ? Json("cpu") : Json(options.gpu))
-        .set("deviceApi", options.deviceApi == compute::Api::hip ? "hip" : "vulkan")
+        .set("deviceApi", std::string(compute::nameOf(options.deviceApi)))
         .set("threads", options.threads)
         .set("vramGiB", static_cast<double>(options.vramBudgetBytes) / gib)
         .set("expertRamGiB", static_cast<double>(options.expertArenaBytes) / gib)
@@ -83,7 +83,7 @@ Json inUse(const LoadOptions& options) {
 
 Json inUse(const LoadOptions& options, const Engine& engine) {
     LoadOptions actual = options;
-    if (const auto api = engine.description()["backend"].asString(); api == "vulkan" || api == "hip") actual.deviceApi = api == "hip" ? compute::Api::hip : compute::Api::vulkan;
+    if (const auto api = engine.description()["backend"].asString(); compute::nameOf(compute::apiNamed(api)) == api) actual.deviceApi = compute::apiNamed(api);
     return inUse(actual);
 }
 

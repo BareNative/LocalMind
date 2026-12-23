@@ -976,15 +976,30 @@ std::unique_ptr<Device> openMetal(int metalIndex) {
     return std::make_unique<StreamDevice>(metal::openContext(metalIndex));
 }
 
+std::string_view nameOf(Api api) {
+    return api == Api::hip ? "hip" : api == Api::metal ? "metal" : "vulkan";
+}
+Api apiNamed(std::string_view name) {
+    return name == "hip" ? Api::hip : name == "metal" ? Api::metal : Api::vulkan;
+}
+
 Opened openWith(Api wanted, int vulkanIndex, HostMemory hostMemory) {
     std::string instead;
-    if (wanted == Api::hip) {
+    if (wanted != Api::vulkan) {
         try {
-            const auto& runtime = hip::runtime();
-            if (!runtime.unavailable.empty()) throw std::runtime_error(runtime.unavailable);
             const auto  adapters = hw::enumerateVulkan();
             const auto  asked    = std::ranges::find(adapters, vulkanIndex, &hw::Gpu::vulkanIndex);
-            const auto* card     = asked == adapters.end() ? nullptr : hip::at(runtime, asked->pciAddress);
+            const bool  known    = asked != adapters.end();
+            if (wanted == Api::metal) {
+                const auto& runtime = metal::runtime();
+                if (!runtime.unavailable.empty()) throw std::runtime_error(runtime.unavailable);
+                const auto* device = known ? metal::named(runtime, asked->name) : nullptr;
+                if (device == nullptr) throw std::runtime_error("Metal ne montre pas ce GPU, ou LocalMind n'a pas de noyaux pour lui");
+                return {openMetal(device->index), Api::metal, {}};
+            }
+            const auto& runtime = hip::runtime();
+            if (!runtime.unavailable.empty()) throw std::runtime_error(runtime.unavailable);
+            const auto* card = known ? hip::at(runtime, asked->pciAddress) : nullptr;
             if (card == nullptr) throw std::runtime_error("HIP ne montre pas cette carte");
             return {openHip(card->index), Api::hip, {}};
         }

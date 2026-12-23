@@ -37,6 +37,7 @@
 import lm.compute;
 import lm.engine;
 import lm.hip;
+import lm.metal;
 import lm.hw;
 import lm.tokenizer;
 
@@ -208,10 +209,10 @@ const Scenario mixersOnGpu{"The mixers on the GPU read tokens as the CPU engine 
     });
 }};
 
-/// Asked for HIP, the engine runs on it or says why it does not, and computes the same either way.
-const Scenario apiFallback{"An engine asked for HIP where it cannot run computes with Vulkan and says why", [] {
-    given("every Vulkan adapter, and the HIP runtime as this machine has it", [] {});
-    then("the engine answers as with Vulkan, on HIP or with the reason it is not", [] {
+/// Asked for HIP or for Metal, the engine runs on it or says why it does not, and computes the same either way.
+const Scenario apiFallback{"An engine asked for an API that cannot run computes with Vulkan and says why", [] {
+    given("every Vulkan adapter, and HIP and Metal as this machine has them", [] {});
+    then("the engine answers as with Vulkan, on the API asked for or with the reason it is not", [] {
         if (!lm::compute::available()) return skip("built without the GPU engine");
         const bool             softwareGpu = std::getenv("LOCALMIND_TEST_SOFTWARE_GPU") != nullptr;
         const tiny::Checkpoint checkpoint;
@@ -220,25 +221,28 @@ const Scenario apiFallback{"An engine asked for HIP where it cannot run computes
         for (const auto& gpu : lm::hw::enumerateVulkan()) {
             if (gpu.kind == lm::hw::GpuKind::software && !softwareGpu) continue;
             lm::engine::LoadOptions options;
-            options.gpu         = gpu.vulkanIndex;
-            const auto vulkan   = lm::engine::load(info, options);
-            options.deviceApi   = lm::compute::Api::hip;
-            const auto asked    = lm::engine::load(info, options);
-            const auto told     = asked->description();
-            const bool onHip    = told["backend"].asString() == "hip";
-            const auto reason   = told["deviceFallback"].asString();
-            std::printf("HIP asked for on %s: %s\n", gpu.name.c_str(), onHip ? "used" : reason.c_str());
-            expect(onHip == reason.empty() && (onHip || told["backend"].asString() == "vulkan"), "HIP, or Vulkan with a reason");
+            options.gpu       = gpu.vulkanIndex;
+            const auto vulkan = lm::engine::load(info, options);
             expect(vulkan->description()["deviceFallback"].asString().empty(), "nothing to say of an engine asked for Vulkan");
-            expect(lm::engine::inUse(options, *asked)["deviceApi"].asString() == told["backend"].asString(), "the settings in use are what it runs with");
-            const auto ids = asked->tokenizer().encode("A library opens at nine.");
-            const auto one = feed(*vulkan, ids), other = feed(*asked, ids);
-            expect(onHip ? difference(one, other) < 1e-3 : one == other, "the logits of Vulkan");
+            const auto ids = vulkan->tokenizer().encode("A library opens at nine.");
+            const auto one = feed(*vulkan, ids);
+            for (const auto api : {lm::compute::Api::hip, lm::compute::Api::metal}) {
+                options.deviceApi  = api;
+                const auto asked   = lm::engine::load(info, options);
+                const auto told    = asked->description();
+                const bool used    = told["backend"].asString() == lm::compute::nameOf(api);
+                const auto reason  = told["deviceFallback"].asString();
+                std::printf("%s asked for on %s: %s\n", api == lm::compute::Api::hip ? "HIP" : "Metal", gpu.name.c_str(), used ? "used" : reason.c_str());
+                expect(used == reason.empty() && (used || told["backend"].asString() == "vulkan"), "the API asked for, or Vulkan with a reason");
+                expect(lm::engine::inUse(options, *asked)["deviceApi"].asString() == told["backend"].asString(), "the settings in use are what it runs with");
+                const auto other = feed(*asked, ids);
+                expect(used ? difference(one, other) < 1e-3 : one == other, "the logits of Vulkan");
+                fellBack += used ? 0 : 1;
+            }
             ++tested;
-            fellBack += onHip ? 0 : 1;
         }
         if (tested == 0) return skip("no Vulkan adapter other than a software rasteriser");
-        if (softwareGpu) expect(fellBack > 0, "a software adapter is not a card of HIP");
+        if (softwareGpu) expect(fellBack > 0, "a software adapter is a device of neither");
     });
 }};
 

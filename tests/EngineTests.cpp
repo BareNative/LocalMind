@@ -36,6 +36,7 @@
 import lm.compute;
 import lm.engine;
 import lm.hip;
+import lm.metal;
 import lm.hw;
 import lm.tokenizer;
 
@@ -283,7 +284,7 @@ const Scenario tinyOnGpu{"The GPU engine against the CPU on a synthetic checkpoi
                     const auto all         = loadAsAsked(info, options);
                     const auto description = all->description();
                     const auto slots       = description["expertSlots"].asNumber();
-                    expect(description["backend"].asString() == (gpu.api == lm::compute::Api::hip ? "hip" : "vulkan") && description["matricesOnDevice"].asNumber() > 0, "the trunk is on the adapter");
+                    expect(description["backend"].asString() == lm::compute::nameOf(gpu.api) && description["matricesOnDevice"].asNumber() > 0, "the trunk is on the adapter");
                     expect(slots > 0 && slots == description["expertsTotal"].asNumber(), "every expert is cached");
 
                     // A budget that the trunk and a few experts fill: the CPU computes the experts the cache does not hold.
