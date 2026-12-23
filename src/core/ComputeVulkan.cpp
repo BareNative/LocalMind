@@ -282,7 +282,7 @@ namespace {
             pipelineInfo.stage.pName  = "main";
             pipelineInfo.layout       = pipelineLayout;
             // What the shaders are specialised with; one that lacks a constant ignores it. The variants stop at the flag of a program.
-            const Constants            running{0, 0, rowsOfGroup}, stopping{1, 0, rowsOfGroup};
+            const Constants            running{0, 0, rowsOfGroup, columnsInTurn()}, stopping{1, 0, rowsOfGroup, columnsInTurn()};
             const VkSpecializationInfo plainly = specialisation(running), halting = specialisation(stopping);
             pipelineInfo.stage.pSpecializationInfo = &plainly;
             check(vkCreateComputePipelines(device, VK_NULL_HANDLE, 1, &pipelineInfo, nullptr, &pipeline), "vkCreateComputePipelines");
@@ -736,7 +736,7 @@ namespace {
             moduleInfo.pCode    = routedExpertCode;
             check(vkCreateShaderModule(device, &moduleInfo, nullptr, &expertStep.module), "vkCreateShaderModule");
             for (std::uint32_t stops = 0; stops < 2; ++stops) {
-                const Constants             constants{stops, activationAt, rowsOfGroup};
+                const Constants             constants{stops, activationAt, rowsOfGroup, columnsInTurn()};
                 const VkSpecializationInfo  specialised = specialisation(constants);
                 VkComputePipelineCreateInfo info{};
                 info.sType                     = VK_STRUCTURE_TYPE_COMPUTE_PIPELINE_CREATE_INFO;
@@ -1159,14 +1159,18 @@ namespace {
             std::uint8_t  kind;   // 0: BF16, 1: FP8, 2 + BlockFormat: blocks of a GGUF file
             std::uint32_t wholeRows;
         };
-        /// The constants of the shaders, by their constant_id.
+        /// The constants of the shaders, by their constant_id. `inTurn` is part of the arithmetic of a product, since it orders its sums; the
+        /// others are free: they change no bit (docs/adr/0083).
         struct Constants {
-            std::uint32_t stops, activationAt, rows;
+            std::uint32_t stops, activationAt, rows, inTurn;
         };
+        /// How the invocations of a product share its columns: in turn, unless a workgroup computes the 64 rows that ranges were measured with
+        /// (docs/inference/lignes.md). So every count of rows below 64 gives the same bits.
+        std::uint32_t columnsInTurn() const { return rowsOfGroup < maxRowsPerGroup ? 1U : 0U; }
         static VkSpecializationInfo specialisation(const Constants& constants) {   // points at `constants`
-            static constexpr VkSpecializationMapEntry entries[3] = {{0, offsetof(Constants, stops), sizeof(std::uint32_t)}, {1, offsetof(Constants, activationAt), sizeof(std::uint32_t)},
-                                                                    {2, offsetof(Constants, rows), sizeof(std::uint32_t)}};
-            return {3, entries, sizeof constants, &constants};
+            static constexpr VkSpecializationMapEntry entries[4] = {{0, offsetof(Constants, stops), sizeof(std::uint32_t)}, {1, offsetof(Constants, activationAt), sizeof(std::uint32_t)},
+                                                                    {2, offsetof(Constants, rows), sizeof(std::uint32_t)}, {3, offsetof(Constants, inTurn), sizeof(std::uint32_t)}};
+            return {4, entries, sizeof constants, &constants};
         }
         /// Workgroups of a product. Every dispatch of a shader that has the constant ROWS takes its count from here: more groups than its rows
         /// fill would read and write far outside the matrix.

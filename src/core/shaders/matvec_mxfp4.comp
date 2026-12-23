@@ -12,7 +12,8 @@
 // mode 1 applies the activation of the experts to the result: BF16 rounding, then relu(c * tanh(x / c))^2 rounded to BF16, looked up.
 #version 450
 layout(local_size_x = 64) in;
-layout(constant_id = 2) const uint ROWS = 64u;   // of the matrix, that a workgroup computes: at most 64
+layout(constant_id = 2) const uint ROWS = 64u;   // of the matrix, that a workgroup computes: at most 64. Free: it changes no bit
+layout(constant_id = 3) const bool inTurn = false;   // the columns, a group of 32 for each invocation; else a range for each. Part of the arithmetic: the order of the sums (docs/adr/0083)
 layout(std430, set = 0, binding = 0) readonly buffer Weights { uint w[]; };
 layout(std430, set = 0, binding = 0) readonly buffer Blocks { uvec4 w4[]; };   // the same, 32 codes at a time
 layout(std430, set = 0, binding = 1) buffer Scratch { float s[]; };
@@ -50,8 +51,6 @@ float eight(uint word, uint xi) {
     return E2M1[word & 15u] * s[xi] + E2M1[(word >> 4) & 15u] * s[xi + 1u] + E2M1[(word >> 8) & 15u] * s[xi + 2u] + E2M1[(word >> 12) & 15u] * s[xi + 3u] +
            E2M1[(word >> 16) & 15u] * s[xi + 4u] + E2M1[(word >> 20) & 15u] * s[xi + 5u] + E2M1[(word >> 24) & 15u] * s[xi + 6u] + E2M1[(word >> 28) & 15u] * s[xi + 7u];
 }
-
-const bool inTurn = ROWS < 64u;   // the columns, a group of 32 for each invocation; else a range for each (matvec_bf16.comp)
 
 shared float partial[ROWS * 64u];   // [row][invocation]: 16 KiB at most, what every Vulkan device provides
 

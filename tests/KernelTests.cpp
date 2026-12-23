@@ -383,6 +383,59 @@ const Scenario trunkSpeed{"Speed of the trunk products over several vectors", []
 }};
 
 // Times one expert with each arithmetic on one thread. It checks nothing a build could fail: only run when asked.
+/// What the rows a workgroup computes cost, shape by shape, over weights the caches have forgotten: whether one count suits every matrix.
+const Scenario rowsSpeed{"Speed of the Vulkan products by shape and by rows of a workgroup", [] {
+    given("the shapes of the trunk and of the experts of Mistral 5 Nano, and of an 8B dense model, with random weights", [] {});
+    then("the time of each is printed", [] {
+        if (std::getenv("LOCALMIND_TEST_TIMING") == nullptr) return skip("LOCALMIND_TEST_TIMING is not set");
+        if (!lm::compute::available()) return skip("built without the GPU engine");
+        for (const auto& gpu : lm::hw::enumerateVulkan()) {
+            if (gpu.kind == lm::hw::GpuKind::software) continue;
+            for (const std::uint32_t perGroup : {1U, 2U, 3U, 4U, 8U, 16U, 32U, 64U}) {
+                std::mt19937 random(3);
+                const auto   open  = [&] { return lm::compute::open(gpu.vulkanIndex, 0, lm::compute::HostMemory::asFound, perGroup); };
+                const auto   print = [&](const std::string& what, double took) { std::printf("| %s | %u rows | %s | %.1f us |\n", gpu.name.c_str(), perGroup, what.c_str(), took); };
+                std::vector<float> x(12288, 1.0F), y(64);
+                for (const auto& [rows, columns, fp8] : {std::tuple<std::size_t, std::size_t, bool>{768, 3072, true}, {3072, 3072, true}, {8192, 3072, true}, {3072, 8192, true}, {512, 3072, false}, {4096, 4096, false},
+                                                         {12288, 4096, false}, {4096, 12288, false}}) {
+                    const auto                 device = open();
+                    std::vector<std::uint8_t>  codes(fp8 ? rows * columns : 0), exponents(codes.size() / 32, 120);
+                    std::vector<std::uint16_t> weights(fp8 ? 0 : rows * columns);
+                    for (auto& c : codes) c = static_cast<std::uint8_t>(random() % 0x7F);
+                    for (auto& w : weights) w = static_cast<std::uint16_t>(0x3C00 + random() % 0x80);
+                    // Ten products one after the other, each of weights of its own: what a program does.
+                    constexpr std::size_t             together = 10;
+                    const std::size_t                 bytes    = fp8 ? codes.size() + exponents.size() : weights.size() * 2;
+                    std::vector<lm::compute::Program> cold(groupsOutOfCache(together * bytes));
+                    device->reserveWorkingMemory(1 << 16);
+                    for (auto& each : cold) {
+                        each.upload(x.data(), 64, static_cast<std::uint32_t>(columns));
+                        for (std::size_t i = 0; i < together; ++i)
+                            each.matvec(fp8 ? device->addMatrixFp8(codes.data(), exponents.data(), rows, columns) : device->addMatrix(weights.data(), rows, columns), 64, 16384);
+                        each.download(16384, y.data(), 64);
+                    }
+                    print(std::string(fp8 ? "FP8 " : "BF16 ") + std::to_string(rows) + " x " + std::to_string(columns),
+                          fastestOf(60, [&](std::size_t pass) { device->run(cold[pass % cold.size()]); }) / together);
+                }
+                constexpr std::size_t latent = 768, hidden = 4096, together = 10, expertBytes = hidden * latent + hidden * latent / 16;
+                const auto            device = open();
+                device->configureExperts(latent, hidden, 16.0F, true, static_cast<std::uint32_t>(together * groupsOutOfCache(together * expertBytes)));
+                std::vector<std::uint8_t> w(hidden * latent / 2), scales(hidden * latent / 32, 120);
+                for (auto& c : w) c = static_cast<std::uint8_t>(random());
+                std::vector<lm::compute::Device::ExpertUpload> uploads;
+                std::vector<std::uint32_t>                     slots;
+                for (std::uint32_t k = 0; k < device->expertSlots(); ++k) uploads.push_back({k, w.data(), scales.data(), w.data(), scales.data()}), slots.push_back(k);
+                device->storeExperts(uploads);
+                std::vector<float> outputs(together * latent);
+                print("an expert among ten", fastestOf(60, [&](std::size_t pass) {
+                    device->submitExperts(std::span(slots).subspan(pass % (slots.size() / together) * together, together), x.data());
+                    device->collectExperts(outputs.data());
+                }) / together);
+            }
+        }
+    });
+}};
+
 const Scenario integerSpeed{"Speed of the expert products", [] {
     const bool asked = std::getenv("LOCALMIND_TEST_TIMING") != nullptr;
     given("one expert of Mistral 5 Nano with random weights", [&] {
