@@ -24,7 +24,7 @@ namespace {
     const char* nameOf(Program::Kind kind) {
         static constexpr const char* names[] = {"upload", "download", "zero", "copy", "save", "restore", "matvec", "roundBf16", "fakeQuantFp8", "gdpConvolve", "gdpRecur", "gdpGate",
                                                 "mixStreams", "writeStreams", "rmsNorm", "clampedRelu2", "add", "fp8Rows", "layerNorm", "indexerScores", "topK", "sparseAttend",
-                                                "route", "routedProducts", "mixExperts", "mark"};
+                                                "route", "routedProducts", "mixExperts", "mark", "matmat"};
         const auto index = static_cast<std::size_t>(kind);
         return index < std::size(names) ? names[index] : "step";
     }
@@ -89,6 +89,14 @@ Footprint footprint(const Program::Step& step, const Geometry& geometry, bool st
         const auto m = geometry.matrix(step.matrix);
         read(work(at[0], m.columns));
         write(work(at[1], m.rows));
+        break;
+    }
+    case Kind::matmat: {   // the outputs of the tokens, `stride` apart, and what lies between them
+        const auto m = geometry.matrix(step.matrix);
+        const std::uint64_t stride = at[2] != 0 ? at[2] : m.rows, inputStride = at[3] != 0 ? at[3] : m.columns;
+        read(work(at[0], n == 0 ? 0 : inputStride * (n - 1) + m.columns));
+        if (at[4] != 0) write(work(at[4], Program::wovenFloats(n, static_cast<std::uint32_t>(m.columns))));   // the inputs, woven for the tiles
+        write(work(at[1], n == 0 ? 0 : stride * (n - 1) + m.rows));
         break;
     }
     case Kind::roundBf16:
@@ -219,6 +227,10 @@ void verify(const Program::Step& step, const Geometry& geometry, bool stopping) 
     case Kind::route: need(step.gdp.heads != 0 && step.gdp.heads <= n && n <= 1024, "a router chooses between one and all of its experts, at most 1024"); break;
     case Kind::gdpRecur: need(step.gdp.keyDim != 0 && step.gdp.keyDim <= 256 && step.gdp.keyDim % 8 == 0, "a recurrence needs keys of a multiple of 8 values, at most 256"); break;
     case Kind::mark: need(n < Program::parts, "a program marks too many parts"); break;
+    case Kind::matmat:
+        need(at[2] == 0 || at[2] >= geometry.matrix(step.matrix).rows, "the outputs of a product of several tokens overlap");
+        need(at[3] == 0 || at[3] >= geometry.matrix(step.matrix).columns, "the inputs of a product of several tokens overlap");
+        break;
     default: break;
     }
 
@@ -300,9 +312,10 @@ segment::Segment segmentOf(const Program& program, const Geometry& geometry, std
         node.inPlace   = touched[i].inPlace;
         for (const Place& place : touched[i].read()) add(node.reads, place);
         for (const Place& place : touched[i].written()) add(node.writes, place);
-        if (step.kind == Program::Kind::roundBf16 || (step.kind == Program::Kind::matvec && step.at[2] != 0)) node.arithmetic.rounding = segment::Rounding::bf16;
+        if (step.kind == Program::Kind::roundBf16 || (step.kind == Program::Kind::matvec && step.at[2] != 0) || (step.kind == Program::Kind::matmat && step.at[5] != 0)) node.arithmetic.rounding = segment::Rounding::bf16;
         if (step.kind == Program::Kind::fakeQuantFp8 || step.kind == Program::Kind::fp8Rows) node.arithmetic.rounding = segment::Rounding::fp8;
         if (step.kind == Program::Kind::matvec) node.arithmetic.sumsMayReorder = geometry.matrix(step.matrix).sumsMayReorder;
+        if (step.kind == Program::Kind::matmat) node.arithmetic.sumsMayReorder = geometry.matrix(step.matrix).sumsMayReorder;   // the sums of matvec
         out.nodes.push_back(std::move(node));
     }
     return out;

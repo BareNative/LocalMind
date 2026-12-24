@@ -282,6 +282,8 @@ namespace {
         }
 
         bool          integerDotProduct() const override { return context->traits().integerDot; }
+        bool          productTiles() const override { return context->traits().manyVectors; }
+        std::uint32_t tilesFrom(bool) const override { return context->traits().manyVectors ? 2 : 0; }   // as products() does
         std::uint32_t expertSlots() const override { return slotCount; }
 
         void configureExperts(std::size_t latentSize, std::size_t hiddenSize, float clamp, bool quantizeActivation, std::uint32_t slots, bool integer) override {
@@ -724,7 +726,7 @@ namespace {
             std::size_t    uploaded = 0, downloaded = 0;
             for (const auto& step : program.steps()) {
                 verify(step, shapes, program.stops());
-                if (step.kind == Kind::matvec && matrices.at(step.matrix.value).kind == MatrixKind::data) throw std::runtime_error("constants are not a matrix");
+                if ((step.kind == Kind::matvec || step.kind == Kind::matmat) && matrices.at(step.matrix.value).kind == MatrixKind::data) throw std::runtime_error("constants are not a matrix");
                 if (step.kind == Kind::routedProducts && (expertArenas.empty() || integerExperts || step.count > maxBatch)) throw std::runtime_error("a program computes float experts of a configured cache");
                 if (step.kind == Kind::upload) uploaded += step.count;
                 if (step.kind == Kind::download) downloaded += step.count;
@@ -849,6 +851,19 @@ namespace {
             case Kind::save: copyWords(main, stores.at(step.store.value).memory.as<float>(std::uint64_t{at[1]} * sizeof(float)), in(at[0]), n); return;
             case Kind::restore: copyWords(main, in(at[1]), stores.at(step.store.value).memory.as<float>(std::uint64_t{at[0]} * sizeof(float)), n); return;
             case Kind::matvec: product(main, matrices.at(step.matrix.value), flag, in(at[0]), in(at[1]), at[2]); return;
+            case Kind::matmat: {
+                const Matrix& m = matrices.at(step.matrix.value);
+                const std::uint64_t stride = at[2] != 0 ? at[2] : m.rows, inputStride = at[3] != 0 ? at[3] : m.columns;
+                // Tokens that follow one another go to the tiles of a context that has them, which keep the bits of a product alone;
+                // those kernels read no flag, so a program that stops takes a product per token, as do strides.
+                if (flag == nullptr && stride == m.rows && inputStride == m.columns) {
+                    products(m, in(at[0]), in(at[1]), n);
+                    if (at[5] != 0) each("roundValues", n * m.rows, in(at[1]), n * m.rows);   // the tiles do not round: the step a rounded product spares
+                }
+                else
+                    for (std::uint32_t t = 0; t < n; ++t) product(main, m, flag, in(at[0] + t * inputStride), in(at[1] + t * stride), at[5]);
+                return;
+            }
             case Kind::roundBf16: each("roundValues", n, in(at[0]), n); return;
             case Kind::fakeQuantFp8: each("fakeQuantFp8", n / at[2], in(at[0]), in(at[1]), n / at[2], at[2]); return;
             case Kind::clampedRelu2: each("clampedRelu2", n, in(at[0]), n, activationTable(step.epsilon)); return;

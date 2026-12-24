@@ -141,7 +141,7 @@ target_link_libraries(localmind_core PUBLIC Threads::Threads)
 if(LOCALMIND_VULKAN)
     target_link_libraries(localmind_core PRIVATE Vulkan::Vulkan)
     target_compile_definitions(localmind_core PRIVATE LOCALMIND_VULKAN=1)
-    localmind_add_shaders(localmind_core src/core/shaders/matvec_bf16.comp src/core/shaders/matvec_fp8.comp src/core/shaders/matvec_q8_0.comp src/core/shaders/matvec_q6_k.comp src/core/shaders/matvec_q4_k.comp src/core/shaders/matvec_mxfp4.comp src/core/shaders/fake_quant_fp8.comp
+    localmind_add_shaders(localmind_core src/core/shaders/matvec_bf16.comp src/core/shaders/matvec_fp8.comp src/core/shaders/matmat_bf16.comp src/core/shaders/matmat_fp8.comp src/core/shaders/weave_tokens.comp src/core/shaders/matvec_q8_0.comp src/core/shaders/matvec_q6_k.comp src/core/shaders/matvec_q4_k.comp src/core/shaders/matvec_mxfp4.comp src/core/shaders/fake_quant_fp8.comp
         src/core/shaders/matvec_w4a8.comp src/core/shaders/quantize_int8.comp src/core/shaders/round_bf16.comp src/core/shaders/gdp_convolve.comp src/core/shaders/gdp_recur.comp
         src/core/shaders/gdp_gate.comp src/core/shaders/mix_streams.comp src/core/shaders/write_streams.comp
         src/core/shaders/rms_norm.comp src/core/shaders/clamped_relu2.comp src/core/shaders/add.comp

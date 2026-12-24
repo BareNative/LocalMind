@@ -70,7 +70,7 @@ struct GdpSizes {
 /// (Device::reserveWorkingMemory). The pointers given to upload() and download() must stay valid until run() returns.
 class Program {
 public:
-    enum class Kind { upload, download, zero, copy, save, restore, matvec, roundBf16, fakeQuantFp8, gdpConvolve, gdpRecur, gdpGate, mixStreams, writeStreams, rmsNorm, clampedRelu2, add, fp8Rows, layerNorm, indexerScores, topK, sparseAttend, route, routedProducts, mixExperts, mark };
+    enum class Kind { upload, download, zero, copy, save, restore, matvec, roundBf16, fakeQuantFp8, gdpConvolve, gdpRecur, gdpGate, mixStreams, writeStreams, rmsNorm, clampedRelu2, add, fp8Rows, layerNorm, indexerScores, topK, sparseAttend, route, routedProducts, mixExperts, mark, matmat };
     struct Step {
         Kind          kind{};
         MatrixId      matrix{};   // of a product, or the constants of a step
@@ -94,6 +94,18 @@ public:
     /// y = W x, both in the working memory. `rounded`: each result to BF16, the bits of a roundBf16 step that would follow, without
     /// its dispatch and the barrier before it.
     void matvec(MatrixId matrix, Address x, Address y, bool rounded = false) { add({.kind = Kind::matvec, .matrix = matrix, .at = {x, y, rounded ? 1U : 0U}}); }
+    /// The product of `tokens` inputs from x, `inputStride` floats apart (0: columns), into as many outputs from y, `stride` floats
+    /// apart (0: rows): the bits that as many matvec steps give, the weights read once for 32 tokens where the device can
+    /// (Device::productTiles(), docs/adr/0076). It needs room for that: wovenFloats() floats at `woven`, which the step writes over
+    /// (0: none, and a product per token). `rounded`: as for matvec.
+    void matmat(MatrixId matrix, Address x, Address y, std::uint32_t tokens, std::uint32_t stride = 0, std::uint32_t inputStride = 0, Address woven = 0, bool rounded = false) {
+        add({.kind = Kind::matmat, .matrix = matrix, .at = {x, y, stride, inputStride, woven, rounded ? 1U : 0U}, .count = tokens});
+    }
+    /// The room a matmat of `tokens` inputs of `columns` floats asks for: its inputs by groups of 32 tokens, column after column.
+    static constexpr std::uint32_t wovenFloats(std::uint32_t tokens, std::uint32_t columns) { return (tokens + 31) / 32 * 32 * columns; }
+    /// The fewest tokens for which a device takes a tile, and so for which room is worth giving: a tile computes 32 sums whatever it
+    /// is given, and a device starts later where its products per token are faster.
+    static constexpr std::uint32_t tilesFrom = 8;
     /// lm::kernels::roundBf16 on each value, in place.
     void roundBf16(Address at, std::uint32_t count) { add({.kind = Kind::roundBf16, .at = {at}, .count = count}); }
     /// lm::kernels::fakeQuantFp8 by blocks of `block` values: `count` is a multiple of it.
@@ -305,6 +317,11 @@ public:
     virtual void          configureExperts(std::size_t latent, std::size_t hidden, float clampScale, bool quantize, std::uint32_t slots, bool integer = false) = 0;
     /// True when the driver exposes packed integer dot products in compute shaders, accelerated or not.
     virtual bool          integerDotProduct() const = 0;
+    /// True when a matmat step of several tokens reads the weights once for all of them. The bits are those of matvec either way.
+    virtual bool          productTiles() const = 0;
+    /// The fewest tokens of a matmat that this device computes on tiles, for BF16 or FP8 rows; 0: never. A device measures it or
+    /// knows it, and it is at least Program::tilesFrom for the room to be there.
+    virtual std::uint32_t tilesFrom(bool /*fp8*/) const { return 0; }
     virtual std::uint32_t expertSlots() const = 0;
     /// Copies experts into slots, in one transfer. Each expert is given as its four tensors.
     struct ExpertUpload {
