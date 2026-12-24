@@ -141,7 +141,17 @@ namespace {
         const std::uint8_t *w1 = nullptr, *s1 = nullptr, *w2 = nullptr, *s2 = nullptr;
     };
 
+    /// What a program does for a block, one move after the other: read the residual for a sublayer, run its kernel, add an output to the
+    /// update of the sublayer that follows, write an update back. Made from the list of the sublayers (movesOf()).
+    struct Move {
+        enum class Kind : std::uint8_t { read, compute, join, write };
+        Kind        kind     = Kind::read;
+        std::size_t sublayer = 0;   // its place in the list
+        std::size_t into     = 0;   // of a join: the sublayer whose update receives the output
+    };
+
     struct Block {
+        static constexpr std::size_t mostSublayers = 3;
         std::vector<Sublayer> sublayers;   // the mixer, then the routed experts if any, then the feed-forward or the shared expert if any
         int  moeIndex        = -1;   // of a mixture of experts of the trunk; -1: none, or the drafter's (kept off the device)
         bool drafter         = false;
@@ -154,6 +164,8 @@ namespace {
         bool            recurrent() const { return sublayers.front().state == Sublayer::State::recurrent; }
         bool            mixture() const { return find(Sublayer::Kind::routedExperts) != nullptr; }
 
+        /// `early`: the experts right after what they read, before the mixer (docs/adr/0080); else each sublayer at its turn.
+        std::vector<Move>    movesEarly, movesInTurn;
         compute::MatrixId    latentGain, biases;   // on the device, for tokenOnDevice()
         // GDP
         Matrix               wq, wk, wv, woGate, wo, wDecay, wBeta;
@@ -323,16 +335,21 @@ namespace {
         /// `mixed` (count x dim), then the feed-forward sublayer, its shared expert added to the routed ones (`routed`, or
         /// null), as programs on the device. `streamsOf` receives the streams written back.
         void        feedForwardSublayerOnDevice(Block& b, std::size_t count, float* streamsOf, const float* mixed, const float* routed);
-        /// The steps of that sublayer for one token: its residual streams at `stream`, the mixer's output at `mixed`, the routed
-        /// experts at `routed` if any, its own working rows at `scratch` (feedForwardRow() floats) and partial sums at `partials`.
-        /// `shared`: all of them, or those before or after the point where the routed experts come in, the shared expert staying
-        /// in `scratch` between the two.
-        enum class Shared { whole, beforeRouted, afterRouted };
-        void        appendFeedForward(compute::Program& program, const Block& b, compute::Address stream, compute::Address mixed, std::optional<compute::Address> routed,
-                                      compute::Address scratch, compute::Address partials, Shared shared = Shared::whole) const;
-        void        appendFeedForwards(compute::Program& program, const Block& b, std::uint32_t n, compute::Address streamsAt, compute::Address mixedAt,
-                                       std::optional<compute::Address> routedAt, compute::Address rowsAt, compute::Address partials, compute::Address woven) const;
-        std::size_t feedForwardRow(const Block& b) const { return 4 * g.dim + 2 * b.w1.rows; }
+        /// Where a program keeps `n` tokens: their residual streams, one token after the other, a row per token for what is read of
+        /// them, for the input and the update of each sublayer, and room for the partial sums of a norm.
+        struct Places {
+            std::uint32_t    n       = 1;
+            compute::Address streams = 0, read = 0, in[Block::mostSublayers]{}, out[Block::mostSublayers]{}, partials = 0;
+        };
+        static std::vector<Move> movesOf(const Block& b, bool early);
+        /// The steps of a move; `compute` records those of a kernel, given the place of its sublayer in the list.
+        template <class Compute> void appendMove(compute::Program& program, const Block& b, const Move& move, const Places& places, const Compute& compute) const;
+        /// The feed-forward of `n` tokens, from the rows at `in` to those at `out`: feedForwardFloats() floats at `scratch`.
+        void        appendFeedForward(compute::Program& program, const Block& b, std::uint32_t n, compute::Address in, compute::Address out, compute::Address scratch) const;
+        std::size_t feedForwardFloats(const Block& b, std::size_t n) const {
+            const std::size_t woven = n >= compute::Program::tilesFrom ? compute::Program::wovenFloats(static_cast<std::uint32_t>(n), static_cast<std::uint32_t>(std::max(g.dim, b.w1.rows))) : 0;
+            return n * (g.dim + 2 * b.w1.rows) + woven;
+        }
         /// linear() in a program: the input rounded for a scaled matrix (at `rounded`), the product rounded to BF16.
         void        appendLinear(compute::Program& program, const Matrix& m, compute::Address x, compute::Address rounded, compute::Address y) const;
         /// The steps of a mixer over `count` tokens whose inputs are at `x`; their outputs go to `out`.
@@ -481,7 +498,7 @@ namespace {
         /// What goes through the blocks with the tokens of a pass on the host: their residual (`state`, one token after the other), an
         /// input and an output for each sublayer of a block, and how far the journal of the recurrent states is written.
         struct Walk {
-            static constexpr std::size_t most = 3;   // sublayers of a block
+            static constexpr std::size_t most = Block::mostSublayers;
             Walk(const NemoChonk& engine, std::size_t count, float* state, bool journaled)
                 : count(count), state(state), journaled(journaled), inputs(most * count * engine.g.dim), outputs(most * count * engine.g.dim) {}
             std::size_t           count = 1;
@@ -620,7 +637,7 @@ namespace {
 
         std::vector<float>                      residual;   // streams x dim, BF16 values
         std::vector<float>                      logits;
-        std::vector<float>                      scratch, normed, shortcut, update, extra, quantized;
+        std::vector<float>                      scratch, normed, shortcut, extra, quantized;
         /// The temporaries of the sublayers, for the thread that runs the trunk. The largest prompt chunk (settings::maxPromptChunk)
         /// asks about a hundred MiB of it for the linear attention of Mistral 5 Nano; the limit grows with the width of the model.
         scratch::Arena                          temporaries{std::size_t{256} << 20};
@@ -1215,7 +1232,6 @@ namespace {
         logits.resize(g.vocabulary);
         normed.resize(g.dim);
         shortcut.resize(g.dim);
-        update.resize(g.dim);
         extra.resize(g.dim);
         reset();
         if (progress) progress(1.0, "ready");
@@ -1549,8 +1565,9 @@ namespace {
             if (b.find(Sublayer::Kind::feedForward) && there({&b.w1, &b.w2}) && rounds(b.w1) && rounds(b.w2)) {
                 feedForwards.push_back(&b);
                 constants += g.dim * 2;
-                // As many rows as feedForwardSublayerOnDevice takes, and its widest input woven for the tiles of matmat.
-                piece = std::max(piece, devicePiece * ((streams + 6) * g.dim + 2 * b.w1.rows + std::max(g.dim, b.w1.rows)) + partials);
+                // What feedForwardSublayerOnDevice takes: the streams, the two updates that come from the host, what is read, the input
+                // and the update, then the room of the kernel.
+                piece = std::max(piece, devicePiece * (streams + 5) * g.dim + feedForwardFloats(b, devicePiece) + partials);
             }
         }
         if (mixers.empty() && feedForwards.empty() && attentions.empty()) return;
@@ -1637,6 +1654,7 @@ namespace {
             b->cacheOnDevice = true;
         }
         for (Block* b : feedForwards) b->feedForwardOnDevice = true;
+        for (Block& b : blocks) b.movesEarly = movesOf(b, true), b.movesInTurn = movesOf(b, false);
         mixersOnDevice       = mixers.size();
         feedForwardsOnDevice = feedForwards.size();
         attentionsOnDevice   = attentions.size();
@@ -1657,74 +1675,88 @@ namespace {
         program.matvec(m.onDevice, x, y, true);
     }
 
-    void NemoChonk::appendFeedForward(compute::Program& program, const Block& b, compute::Address stream, compute::Address mixed, std::optional<compute::Address> routed,
-                                      compute::Address scratch, compute::Address partials, Shared shared) const {
-        const Sublayer& own   = *b.find(Sublayer::Kind::feedForward);
-        const Write&    mixer = *b.sublayers.front().write;
-        const auto dim = static_cast<std::uint32_t>(g.dim), hidden = static_cast<std::uint32_t>(b.w1.rows);
-        const auto read = scratch, normed = read + dim, quant = normed + dim, out = quant + dim, inner = out + dim, quantInner = inner + hidden;
-        if (shared != Shared::afterRouted) {
-            program.writeStreams(mixed, mixer.factors, mixer.retention, stream, dim);
-            program.mixStreams(stream, own.read.factors, read, dim);
-            program.rmsNorm(own.read.onDevice, read, normed, partials, dim, g.normEpsilon);
-            appendLinear(program, b.w1, normed, quant, inner);
-            program.clampedRelu2(inner, hidden, g.clampScale);
-            appendLinear(program, b.w2, inner, quantInner, out);
+    std::vector<Move> NemoChonk::movesOf(const Block& b, bool early) {
+        std::vector<Move>          moves;
+        std::size_t                writes = 0;
+        std::optional<std::size_t> joined;
+        const auto readDue = [&] {
+            for (std::size_t s = 0; s < b.sublayers.size(); ++s)
+                if (b.sublayers[s].after == writes) moves.push_back({Move::Kind::read, s});
+        };
+        const auto isEarly = [&](const Sublayer& sublayer) { return early && !sublayer.write && sublayer.after == 0; };
+        readDue();
+        for (std::size_t s = 0; s < b.sublayers.size(); ++s)
+            if (isEarly(b.sublayers[s])) moves.push_back({Move::Kind::compute, s});
+        for (std::size_t s = 0; s < b.sublayers.size(); ++s) {
+            if (!isEarly(b.sublayers[s])) moves.push_back({Move::Kind::compute, s});
+            if (!b.sublayers[s].write) {
+                joined = s;
+                continue;
+            }
+            if (joined) moves.push_back({Move::Kind::join, *joined, s});
+            joined.reset();
+            moves.push_back({Move::Kind::write, s});
+            ++writes;
+            readDue();
         }
-        if (shared == Shared::beforeRouted) return;
-        if (routed) program.add(*routed, out, dim);
-        program.writeStreams(out, own.write->factors, own.write->retention, stream, dim);
+        return moves;
     }
 
-    /// appendFeedForward for the `n` tokens of a piece, one after the other from each address (feedForwardRow() floats of scratch each): the
-    /// steps of a token alone go token by token, the two products take all the tokens at once, with room at `woven` for the tiles
-    /// (0: none).
-    void NemoChonk::appendFeedForwards(compute::Program& program, const Block& b, std::uint32_t n, compute::Address streamsAt, compute::Address mixedAt,
-                                       std::optional<compute::Address> routedAt, compute::Address rowsAt, compute::Address partials, compute::Address woven) const {
-        const auto dim = static_cast<std::uint32_t>(g.dim), hidden = static_cast<std::uint32_t>(b.w1.rows), width = static_cast<std::uint32_t>(streams * g.dim);
-        if (n == 1) return appendFeedForward(program, b, streamsAt, mixedAt, routedAt, rowsAt, partials);
-        const Sublayer& own   = *b.find(Sublayer::Kind::feedForward);
-        const Write&    mixer = *b.sublayers.front().write;
-        // The n rows of scratch, laid out step after step rather than token after token, so that the products read and write
-        // whole runs: n reads, n normed, n quant, n out (dim each), then n inner and n quantInner (hidden each), which is n times
-        // feedForwardRow().
-        const compute::Address normed = rowsAt + n * dim, quant = normed + n * dim, out = quant + n * dim, inner = out + n * dim, quantInner = inner + n * hidden;
-        const bool             scaled1 = b.w1.scaled && quantize, scaled2 = b.w2.scaled && quantize;
-        for (std::uint32_t t = 0; t < n; ++t) {
-            const compute::Address stream = streamsAt + t * width, read = rowsAt + t * dim;
-            program.writeStreams(mixedAt + t * dim, mixer.factors, mixer.retention, stream, dim);
-            program.mixStreams(stream, own.read.factors, read, dim);
-            program.rmsNorm(own.read.onDevice, read, normed + t * dim, partials, dim, g.normEpsilon);
+    template <class Compute> void NemoChonk::appendMove(compute::Program& program, const Block& b, const Move& move, const Places& places, const Compute& compute) const {
+        const auto      dim = static_cast<std::uint32_t>(g.dim), width = static_cast<std::uint32_t>(streams * g.dim);
+        const Sublayer& sublayer = b.sublayers[move.sublayer];
+        switch (move.kind) {
+        case Move::Kind::read:
+            for (std::uint32_t t = 0; t < places.n; ++t) program.mixStreams(places.streams + t * width, sublayer.read.factors, places.read + t * dim, dim);
+            for (std::uint32_t t = 0; t < places.n; ++t)
+                program.rmsNorm(sublayer.read.onDevice, places.read + t * dim, places.in[move.sublayer] + t * dim, places.partials, dim, g.normEpsilon);
+            return;
+        case Move::Kind::compute: return compute(move.sublayer);
+        case Move::Kind::join: return program.add(places.out[move.sublayer], places.out[move.into], places.n * dim);
+        case Move::Kind::write:
+            for (std::uint32_t t = 0; t < places.n; ++t)
+                program.writeStreams(places.out[move.sublayer] + t * dim, sublayer.write->factors, sublayer.write->retention, places.streams + t * width, dim);
+            return;
         }
-        if (scaled1) program.fakeQuantFp8(normed, quant, n * dim);
-        program.matmat(b.w1.onDevice, scaled1 ? quant : normed, inner, n, 0, 0, woven, true);
+    }
+
+    void NemoChonk::appendFeedForward(compute::Program& program, const Block& b, std::uint32_t n, compute::Address in, compute::Address out, compute::Address scratch) const {
+        const auto dim = static_cast<std::uint32_t>(g.dim), hidden = static_cast<std::uint32_t>(b.w1.rows);
+        // Laid out step after step rather than token after token, so that the products read and write whole runs.
+        const compute::Address quant = scratch, inner = quant + n * dim, quantInner = inner + n * hidden, woven = n >= compute::Program::tilesFrom ? quantInner + n * hidden : 0;
+        const bool             scaled1 = b.w1.scaled && quantize, scaled2 = b.w2.scaled && quantize;
+        if (scaled1) program.fakeQuantFp8(in, quant, n * dim);
+        program.matmat(b.w1.onDevice, scaled1 ? quant : in, inner, n, 0, 0, woven, true);
         program.clampedRelu2(inner, n * hidden, g.clampScale);
         if (scaled2) program.fakeQuantFp8(inner, quantInner, n * hidden);
         program.matmat(b.w2.onDevice, scaled2 ? quantInner : inner, out, n, 0, 0, woven, true);
-        if (routedAt) program.add(*routedAt, out, n * dim);
-        for (std::uint32_t t = 0; t < n; ++t) program.writeStreams(out + t * dim, own.write->factors, own.write->retention, streamsAt + t * width, dim);
     }
 
     void NemoChonk::feedForwardSublayerOnDevice(Block& b, std::size_t count, float* streamsOf, const float* mixed, const float* routed) {
-        const auto u = [](std::size_t v) { return static_cast<std::uint32_t>(v); };
-        const auto dim = u(g.dim), width = u(streams * g.dim), row = u(feedForwardRow(b));
+        const auto        u = [](std::size_t v) { return static_cast<std::uint32_t>(v); };
+        const std::size_t width = streams * g.dim, own = b.sublayers.size() - 1;
+        // The mixer and the experts are done, on the host or on the device: what is left of the block starts with the first write.
+        const auto left = std::ranges::find(b.movesEarly, Move::Kind::write, &Move::kind);
         for (std::size_t first = 0; first < count; first += devicePiece) {
-            const std::uint32_t n  = u(std::min(devicePiece, count - first));
-            compute::Address    at = deviceScratch;
-            const auto          take = [&](std::uint32_t floats) {
+            const std::size_t n    = std::min(devicePiece, count - first);
+            compute::Address  at   = deviceScratch;
+            const auto        take = [&](std::size_t floats) {
                 const compute::Address here = at;
-                at += floats;
+                at += u(floats);
                 return here;
             };
-            const auto streamsAt = take(n * width), mixedAt = take(n * dim), routedAt = take(n * dim), rowsAt = take(n * row), partialsAt = take(u((g.dim + 63) / 64)),
-                                wovenAt = n >= compute::Program::tilesFrom ? take(compute::Program::wovenFloats(n, std::max(dim, u(b.w1.rows)))) : 0;
+            Places places{.n = u(n), .streams = take(n * width), .read = take(n * g.dim)};
+            for (std::size_t s = 0; s < b.sublayers.size(); ++s) places.out[s] = take(n * g.dim);
+            places.in[own]  = take(n * g.dim);
+            places.partials = take((g.dim + 63) / 64);
 
             compute::Program program;
-            program.upload(streamsOf + first * width, streamsAt, n * width);
-            program.upload(mixed + first * g.dim, mixedAt, n * dim);
-            if (routed != nullptr) program.upload(routed + first * g.dim, routedAt, n * dim);
-            appendFeedForwards(program, b, n, streamsAt, mixedAt, routed != nullptr ? std::optional(routedAt) : std::nullopt, rowsAt, partialsAt, wovenAt);
-            program.download(streamsAt, streamsOf + first * width, n * width);
+            program.upload(streamsOf + first * width, places.streams, u(n * width));
+            program.upload(mixed + first * g.dim, places.out[0], u(n * g.dim));
+            if (routed != nullptr) program.upload(routed + first * g.dim, places.out[1], u(n * g.dim));
+            for (auto move = left; move != b.movesEarly.end(); ++move)
+                appendMove(program, b, *move, places, [&](std::size_t s) { appendFeedForward(program, b, u(n), places.in[s], places.out[s], at); });
+            program.download(places.streams, streamsOf + first * width, u(n * width));
             submit(program);
         }
     }
@@ -2246,7 +2278,7 @@ namespace {
 
     std::size_t NemoChonk::tokenFloats() const {
         const std::size_t k = g.expertsPerToken;
-        return streams * g.dim + 5 * g.dim + (g.dim + 63) / 64 + 2 * g.experts + 3 * k + k * (g.expertHidden + g.latent) + 4 * g.latent + 2 * ((g.latent + 63) / 64) + compute::Program::routedScratch(static_cast<std::uint32_t>(k));
+        return streams * g.dim + (1 + 2 * Block::mostSublayers) * g.dim + (g.dim + 63) / 64 + 2 * g.experts + 3 * k + k * (g.expertHidden + g.latent) + 4 * g.latent + 2 * ((g.latent + 63) / 64) + compute::Program::routedScratch(static_cast<std::uint32_t>(k));
     }
 
     bool NemoChonk::deviceHoldsEveryExpert() const { return cache.slots() >= usage.size() * g.experts; }
@@ -2263,6 +2295,15 @@ namespace {
 
     void NemoChonk::tokenOnDevice(std::optional<std::size_t> keep, std::size_t chunk) {
         enum Part : std::uint32_t { residualPart, linearPart, sparsePart, routedPart, sharedPart };
+        const auto partOf = [](Sublayer::Kind kind) {
+            switch (kind) {
+            case Sublayer::Kind::linearAttention: return linearPart;
+            case Sublayer::Kind::sparseAttention: return sparsePart;
+            case Sublayer::Kind::routedExperts: return routedPart;
+            case Sublayer::Kind::feedForward: break;
+            }
+            return sharedPart;
+        };
         const auto u   = [](std::size_t v) { return static_cast<std::uint32_t>(v); };
         const auto dim = u(g.dim), width = u(streams * g.dim), experts = u(g.experts), k = u(g.expertsPerToken), latent = u(g.latent), hidden = u(g.expertHidden);
         compute::Address at = deviceToken;
@@ -2271,8 +2312,10 @@ namespace {
             at += floats;
             return here;
         };
-        const auto streamsAt = take(width), readAt = take(dim), normedAt = take(dim), shortcutAt = take(dim), updateAt = take(dim), extraAt = take(dim), partialsAt = take(u((g.dim + 63) / 64)),
-                   logitsAt = take(experts), tableAt = take(experts), chosenAt = take(3 * k), hiddenAt = take(k * hidden), outputsAt = take(k * latent), latentAt = take(latent),
+        Places places{.streams = take(width), .read = take(dim)};
+        for (std::size_t s = 0; s < Block::mostSublayers; ++s) places.in[s] = take(dim), places.out[s] = take(dim);
+        places.partials = take(u((g.dim + 63) / 64));
+        const auto logitsAt = take(experts), tableAt = take(experts), chosenAt = take(3 * k), hiddenAt = take(k * hidden), outputsAt = take(k * latent), latentAt = take(latent),
                    mixedAt = take(latent), latentNormedAt = take(latent), latentQuantAt = take(latent), latentPartialsAt = take(2 * u((g.latent + 63) / 64)),
                    expertScratchAt = take(compute::Program::routedScratch(k));
 
@@ -2280,10 +2323,10 @@ namespace {
         // the card lacks is then known before the mixer, which the card computes while the helper computes that expert. Without
         // it (--no-prefetch) the mixer comes first and the host routes again: the order the other one is compared with.
         const bool                      ahead   = helper.has_value();
-        std::size_t                     next    = 0;
-        // Block `next` has run its mixer and its routed experts, their outputs on the host; with `ahead` its shared expert too, which
-        // stayed on the card.
-        bool                            resumed = false;
+        const auto movesOfBlock = [&](const Block& b) -> const std::vector<Move>& { return ahead ? b.movesEarly : b.movesInTurn; };
+        // Where the next program starts: a block, and a move of it. Past the first one, that block stopped the program before at its
+        // experts: their output is on the host, and what its other moves made stayed on the card.
+        std::size_t                     next = 0, from = 0;
         std::vector<float>              table(g.experts * blocks.size()), chosen(3 * std::size_t{k} * blocks.size()), flag(1), logits(ahead ? experts : 0), latentIn(ahead ? latent : 0);
         std::vector<float>              seen(insight ? blocks.size() * width : 0);   // the streams after each block
         std::vector<Attending>          attending(blocks.size());
@@ -2293,19 +2336,13 @@ namespace {
         const std::size_t               window  = tokenWindow == 0 ? blocks.size() : tokenWindow;
         std::size_t                     stops   = 0;
         bool                            first   = true;   // no program of this token has run yet: the streams are on the host
-        const auto mixerOf = [&](compute::Program& program, Block& b, std::size_t i) {
-            program.mark(b.recurrent() ? linearPart : sparsePart);
-            if (b.recurrent()) appendMixer(program, b, 1, normedAt, updateAt, deviceScratch, keep, chunk);
-            else appendAttention(program, b, 1, normedAt, updateAt, deviceScratch, attending[i] = {});
-        };
-        const auto routedOf = [&](compute::Program& program, Block& b, std::size_t i) {
-            program.mark(routedPart);
+        const auto routedOf = [&](compute::Program& program, Block& b, std::size_t i, compute::Address in, compute::Address out) {
             const auto layer = static_cast<std::size_t>(b.moeIndex);
             float*     slots = table.data() + i * g.experts;
             for (std::size_t e = 0; e < g.experts; ++e) slots[e] = std::bit_cast<float>(static_cast<std::uint32_t>(cache.slotOf(layer, e)));
             // As route(): the router and the latent projection read the input as it is.
-            program.matvec(b.gate.onDevice, shortcutAt, logitsAt);
-            program.matvec(b.down.onDevice, shortcutAt, latentAt);
+            program.matvec(b.gate.onDevice, in, logitsAt);
+            program.matvec(b.down.onDevice, in, latentAt);
             program.roundBf16(latentAt, latent);
             if (quantize) program.fakeQuantFp8(latentAt, latentAt, latent);
             program.upload(slots, tableAt, experts);
@@ -2313,8 +2350,29 @@ namespace {
             program.routedProducts(chosenAt, k, latentAt, hiddenAt, outputsAt, expertScratchAt);
             program.mixExperts(chosenAt, outputsAt, k, latent, mixedAt);
             program.rmsNorm(b.latentGain, mixedAt, latentNormedAt, latentPartialsAt, latent, g.normEpsilon);
-            appendLinear(program, b.up, latentNormedAt, latentQuantAt, extraAt);
+            appendLinear(program, b.up, latentNormedAt, latentQuantAt, out);
             program.download(chosenAt, chosen.data() + i * 3 * k, 3 * k);
+        };
+        /// The moves [first, last) of block `i`. Its time goes to its sublayers, and what moves the residual apart from them.
+        const auto append = [&](compute::Program& program, std::size_t i, std::size_t first, std::size_t last) {
+            Block&     b     = blocks[i];
+            const auto steps = [&](std::size_t s) {
+                const compute::Address in = places.in[s], out = places.out[s];
+                switch (b.sublayers[s].kind) {
+                case Sublayer::Kind::linearAttention: return appendMixer(program, b, 1, in, out, deviceScratch, keep, chunk);
+                case Sublayer::Kind::sparseAttention: return appendAttention(program, b, 1, in, out, deviceScratch, attending[i] = {});
+                case Sublayer::Kind::routedExperts: return routedOf(program, b, i, in, out);
+                case Sublayer::Kind::feedForward: return appendFeedForward(program, b, 1, in, out, deviceScratch);
+                }
+            };
+            std::optional<Part> marked;
+            for (std::size_t m = first; m < last; ++m) {
+                const Move& move = movesOfBlock(b)[m];
+                const Part  part = move.kind != Move::Kind::compute ? residualPart : partOf(b.sublayers[move.sublayer].kind);
+                if (marked != part) program.mark(part);
+                marked = part;
+                appendMove(program, b, move, places, steps);
+            }
         };
         const auto ran = [&](const compute::Program& program) {
             const std::uint32_t waited = submit(program);
@@ -2334,50 +2392,25 @@ namespace {
         while (next < blocks.size()) {
             compute::Program program;
             program.upload(&lowered, 0, 1);
-            // After a stop with `ahead`, the streams of the card already hold what the mixer of the block wrote: those of the host,
-            // read before it, must not come back over them. After a program that ran to its end, they hold its streams.
-            if (first) program.upload(residual.data(), streamsAt, width);
+            // The streams of the host only go there once: after a program, those of the card are ahead of them.
+            if (first) program.upload(residual.data(), places.streams, width);
             first = false;
-            if (resumed) {
-                if (!ahead) program.upload(update.data(), updateAt, dim);
-                if (blocks[next].mixture()) program.upload(extra.data(), extraAt, dim);
-            }
+            if (from != 0) program.upload(extra.data(), places.out[1], dim);
             program.stopAtFlag();
             const std::size_t end = std::min(blocks.size(), next + window);
             for (std::size_t i = next; i < end; ++i) {
-                Block&     b    = blocks[i];
-                const bool tail = resumed && i == next;
-                if (!tail) {
-                    program.mark(residualPart);
-                    const auto readNormOf = [&](const float* factors, compute::MatrixId gain, compute::Address out) {
-                        program.mixStreams(streamsAt, factors, readAt, dim);
-                        program.rmsNorm(gain, readAt, out, partialsAt, dim, g.normEpsilon);
-                    };
-                    readNormOf(b.sublayers.front().read.factors, b.sublayers.front().read.onDevice, normedAt);
-                    if (const Sublayer* routed = b.find(Sublayer::Kind::routedExperts)) readNormOf(routed->read.factors, routed->read.onDevice, shortcutAt);
-                    if (ahead && b.mixture()) routedOf(program, b, i);
-                    mixerOf(program, b, i);
-                    if (!ahead && b.mixture()) routedOf(program, b, i);
-                }
-                program.mark(b.find(Sublayer::Kind::feedForward) ? sharedPart : residualPart);
-                if (!b.find(Sublayer::Kind::feedForward)) program.writeStreams(updateAt, b.sublayers.front().write->factors, b.sublayers.front().write->retention, streamsAt, dim);
-                else
-                    appendFeedForward(program, b, streamsAt, updateAt, b.mixture() ? std::optional(extraAt) : std::nullopt, deviceScratch, partialsAt,
-                                      tail && ahead ? Shared::afterRouted : Shared::whole);
-                if (insight) program.download(streamsAt, seen.data() + i * width, width);
+                append(program, i, i == next ? from : 0, movesOfBlock(blocks[i]).size());
+                if (insight) program.download(places.streams, seen.data() + i * width, width);
             }
             program.mark(residualPart);
             program.download(0, flag.data(), 1);
-            program.download(streamsAt, residual.data(), width);
+            program.download(places.streams, residual.data(), width);
             // Of the block the program stopped at, if any: what its router read and made, which the steps after it left alone.
             if (ahead) {
                 program.download(logitsAt, logits.data(), experts);
                 program.download(latentAt, latentIn.data(), latent);
             }
-            else {
-                program.download(updateAt, update.data(), dim);
-                program.download(shortcutAt, shortcut.data(), dim);
-            }
+            else program.download(places.in[1], shortcut.data(), dim);
             ran(program);
 
             const std::uint32_t stoppedAt = std::bit_cast<std::uint32_t>(flag[0]);
@@ -2386,7 +2419,7 @@ namespace {
             // What the blocks that ran asked of the host, in their order. With `ahead` the block of the stop has only routed.
             for (std::size_t i = next; i < end && (ahead ? i < halted : i <= halted); ++i) {
                 Block& b = blocks[i];
-                if (resumed && i == next) continue;
+                if (from != 0 && i == next) continue;
                 if (!b.recurrent()) finishAttention(b, attending[i]);
                 if (!b.mixture() || i == halted) continue;
                 const auto layer = static_cast<std::size_t>(b.moeIndex);
@@ -2401,13 +2434,16 @@ namespace {
                 counters.expertBytesVram += k * bytesPerExpert();
             }
             if (halted == end) {   // it ran to its end: the next blocks, if any
-                next    = end;
-                resumed = false;
+                next = end;
+                from = 0;
                 continue;
             }
             ++stops;
-            Block&     b    = blocks[halted];
-            const auto span = probe.part(timeline::Segment::routedExperts, static_cast<std::int32_t>(halted));
+            Block&      b     = blocks[halted];
+            const auto& moves = movesOfBlock(b);
+            const auto  after = static_cast<std::size_t>(std::ranges::find_if(moves, [&](const Move& m) { return m.kind == Move::Kind::compute && b.sublayers[m.sublayer].kind == Sublayer::Kind::routedExperts; }) - moves.begin()) + 1;
+            const auto  join  = static_cast<std::size_t>(std::ranges::find(moves, Move::Kind::join, &Move::kind) - moves.begin());
+            const auto  span  = probe.part(timeline::Segment::routedExperts, static_cast<std::int32_t>(halted));
             if (!ahead) {
                 const Timer timer(counters.routedExpertSeconds);
                 routedExperts(b, shortcut.data(), extra.data());
@@ -2424,18 +2460,16 @@ namespace {
                     const Timer timer(counters.routedExpertSeconds);
                     startExperts(b, routed, true);
                 }
-                // Beside the helper: the mixer of the block and its shared expert, which need nothing of the routed ones.
+                // Beside the helper: what the block does until the output of the experts joins it, its mixer and its shared expert.
                 compute::Program beside;
-                mixerOf(beside, b, halted);
-                beside.mark(sharedPart);
-                appendFeedForward(beside, b, streamsAt, updateAt, std::optional(extraAt), deviceScratch, partialsAt, Shared::beforeRouted);
+                append(beside, halted, after, join);
                 ran(beside);
                 if (!b.recurrent()) finishAttention(b, attending[halted]);
                 const Timer timer(counters.routedExpertSeconds);
                 endExperts(b, routed, extra.data());
             }
-            next    = halted;
-            resumed = true;
+            next = halted;
+            from = ahead ? join : after;
         }
         tokenWindow = stops == 0 ? 0 : std::max<std::size_t>(2, 2 * blocks.size() / (stops + 1));
     }
