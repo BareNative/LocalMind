@@ -39,10 +39,10 @@ float dot(const float* a, const float* b, std::size_t count) {
 
 /// The largest eigenvalue of a symmetric matrix that has no negative one, and its unit vector, by repeated products.
 double leading(const std::vector<double>& matrix, std::size_t n, std::vector<double>& vector) {
-    std::size_t widest = 0;
-    for (std::size_t i = 1; i < n; ++i)
-        if (matrix[i * n + i] > matrix[widest * n + widest]) widest = i;
-    vector.assign(matrix.begin() + static_cast<std::ptrdiff_t>(widest * n), matrix.begin() + static_cast<std::ptrdiff_t>((widest + 1) * n));
+    // Always the same start, drawn at random: one taken from the matrix can be orthogonal to the vector that is looked for.
+    vector.resize(n);
+    std::uint32_t draw = 1;
+    for (double& v : vector) v = static_cast<double>((draw = draw * 1664525U + 1013904223U) >> 8) / (1U << 23) - 1;
     std::vector<double> next(n);
     double              value = 0;
     for (int turn = 0; turn < 300; ++turn) {

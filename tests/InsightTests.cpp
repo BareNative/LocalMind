@@ -269,6 +269,10 @@ const Scenario plane{"The cloud of the states is seen from the plane that spread
             for (float& value : rows) value = draw(random);
             insight::project(rows, count, x, y, share);
             expect(share > 0 && share < 0.5F, "of points spread in every direction, a plane shows little");
+            std::vector<float> cross(42 * width);   // one pair far away on a line, twenty pairs less far on another: these weigh more
+            for (std::size_t i = 0; i < 42; ++i) cross[i * width + (i < 2 ? 1 : 0)] = (i % 2 == 0 ? 1.0F : -1.0F) * (i < 2 ? 3.0F : 1.0F);
+            insight::project(cross, 42, x, y, share);
+            expect(std::fabs(std::ranges::max(x) - 1) < 1e-3 && std::fabs(std::ranges::max(y) - 3) < 1e-3 && share > 0.999F, "the first direction is the one of the greatest variance, not the one of the farthest point");
             insight::project(std::vector<float>(3 * width, 2.0F), 3, x, y, share);
             expect(x == std::vector<float>(3, 0.0F) && share == 0, "points that are all the same have no plane");
             insight::project({}, 0, x, y, share);
