@@ -196,9 +196,16 @@ void everyReading(const lm::model::ModelInfo& info, const Adapter& gpu) {
                 static_cast<unsigned long long>(scarce->stats().tokenPrograms), ids.size());
     expect(missed < 1e-3, "reads the same");
     expect(scarce->stats().tokenPrograms > ids.size() && scarce->stats().expertMisses > 0 && scarce->stats().expertHits > 0, "stopping where experts are missing");
+    const auto misses = scarce->stats().expertMisses;
+    // Read together, longer than one program takes: the experts of the device go in programs, those it lacks are computed beside them.
+    scarce->reset();
+    const auto   sentBefore = scarce->deviceActivity();
+    const double grouped    = difference(reference, scarce->forwardMany(ids));
+    const auto   sentAfter  = scarce->deviceActivity();
+    expect(grouped < 1e-3, "and so does a chunk whose experts are partly on the device");
+    expect(sentAfter.expertBatches == sentBefore.expertBatches && sentAfter.programs > sentBefore.programs, "whose tokens do not submit their experts one after the other");
     // A block routes before its mixer, and the host takes the choice of the card; without the helper the mixer comes first and the
     // host routes again. Only the order of independent steps differs: the same bits, and the same experts asked of the host.
-    const auto            misses      = scarce->stats().expertMisses;
     lm::engine::LoadOptions inOrder   = few;
     inOrder.prefetch                  = false;
     const auto mixerFirst             = loadAsAsked(info, inOrder);

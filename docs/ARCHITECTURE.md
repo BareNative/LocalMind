@@ -209,8 +209,11 @@ couche : les projections de chaque couche sont des produits de tous les tokens d
 token après token à l'intérieur de la couche, et les experts routés sont traités expert par expert : chacun est décodé une
 fois pour tous les tokens du bloc qui l'ont choisi (`matmulMxfp4`). Chaque token reçoit exactement ce que lui donne la
 lecture token par token (mêmes opérations dans le même ordre : tests bit à bit sur les noyaux, mêmes ids générés sur le
-vrai modèle). Mesuré sur CPU, prompt de 81 tokens : 21,6 s token par token, 5,5 s par blocs (3,9 fois plus vite). Le
-cache d'experts du GPU reste décidé token par token ; les produits du tronc sur GPU restent des produits par token.
+vrai modèle). Mesuré sur CPU, prompt de 81 tokens : 21,6 s token par token, 5,5 s par blocs (3,9 fois plus vite). Sur
+GPU, une couche d'experts envoie son bloc en trois soumissions (routeur, experts présents sur la carte, projection de
+sortie), et le processeur calcule les experts absents pendant la deuxième (ADR 0091) ; les remplacements du cache d'experts
+restent décidés token par token. Les produits du tronc lisent les poids une fois pour le bloc là où la carte y gagne
+(ADR 0076).
 
 **Préfixes gardés.** Ce que toutes les conversations d'un client ont en commun (prompt système, outils, réglages : tout ce
 qui précède le premier `[INST]`) est conservé à part, avec les mémoires GDP et les caches d'attention, pour quatre

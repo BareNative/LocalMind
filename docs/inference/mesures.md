@@ -107,6 +107,17 @@ l'enregistrement fait pendant que rien n'était en file.
 Le bras tracé rapporte aussi le chemin critique de sa dernière course (`criticalPath`) : le temps des attentes exposées par
 file, et les segments.
 
+## Avoir deux fois le même texte
+
+Quand la carte ne tient pas tous les experts, le texte de Mistral 5 Nano change d'une course à l'autre, même à température 0 : un expert calculé par le
+processeur n'a pas les bits de la carte, et ce qui décide du partage bouge entre deux courses. Deux choses le font bouger :
+
+- le nombre d'emplacements d'experts, qui suit la mémoire libre de la carte (de 7 195 à 7 221 en quelques minutes sur une R9700) : `--vram <Gio>` le fixe ;
+- le profil d'experts, enregistré à chaque course : repartir d'une copie du même dossier de données (`XDG_DATA_HOME` sous Linux).
+
+Avec les deux, deux binaires qui ne changent aucun bit rendent le même texte et manquent les mêmes experts. C'est le contrôle à faire pour une reprise du
+moteur qui prétend ne rien changer.
+
 ## Mesurer un noyau : poids dans le cache, et hors du cache
 
 Un modèle lit chaque matrice une fois par jeton, bien après que les caches l'ont oubliée. Une sonde qui répète le même produit lit au

@@ -109,3 +109,4 @@ qui suit les choix existants n'en demande pas.
 | [0088](0088-decrire-une-sous-couche-une-fois.md) | Décrire une sous-couche une fois, et la parcourir de deux façons | proposée |
 | [0089](0089-mesurer-les-liens-pendant-que-la-carte-calcule.md) | Mesurer les liens d'une carte pendant qu'elle calcule | proposée |
 | [0090](0090-essayer-hip-et-cuda-dans-la-recherche-automatique.md) | Essayer HIP, CUDA et Metal dans la recherche automatique des réglages | proposée |
+| [0091](0091-envoyer-les-experts-d-un-morceau-en-une-fois.md) | Envoyer en une fois les experts d'un morceau de prompt | proposée |
