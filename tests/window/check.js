@@ -96,8 +96,11 @@ else try {
     const bridge = webFront.cppFunction;
     let asked = 0;
     webFront.cppFunction = function (name, ...rest) { asked += name === "lm.modelCloud" ? 1 : 0; return bridge.call(this, name, ...rest); };
+    const hovered = model.querySelector(".cloud svg"), place = hovered.getBoundingClientRect(), point = hovered.querySelector("circle");
+    hovered.dispatchEvent(new PointerEvent("pointermove", { clientX: place.left + Number(point.getAttribute("cx")), clientY: place.top + Number(point.getAttribute("cy")) }));
+    const told = model.querySelector(".model-tip").textContent.length > 0;
     element("latent-on").click();
-    const forgotten = !model.querySelector(".cloud svg") && !model.querySelector(".lens");
+    const forgotten = told && !model.querySelector(".model-tip").textContent && !model.querySelector(".cloud svg") && !model.querySelector(".lens");
     await sleep(100);
     element("latent-on").click();
     asked = 0;

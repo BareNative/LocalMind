@@ -110,7 +110,7 @@ definePanel({
             tip: h("div", { class: "model-tip", hidden: true }),
         };
         e.on.checked = observed();
-        const latentViews = latent.build({ choose: position => { view.selected = position === view.tokens.at(-1)?.position ? null : position; paint(); }, tip, hideTip: () => { e.tip.hidden = true; }, repaint: paint });
+        const latentViews = latent.build({ choose: position => { view.selected = position === view.tokens.at(-1)?.position ? null : position; paint(); }, tip, hideTip: () => { e.tip.hidden = true; e.tip.replaceChildren(); }, repaint: paint });
         e.details.append(e.table);
         e.grid.addEventListener("pointermove", hoverGrid);
         e.grid.addEventListener("pointerleave", () => { e.tip.hidden = true; });

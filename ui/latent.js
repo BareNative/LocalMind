@@ -85,6 +85,7 @@ function forget() {
     view.cloud = view.reading = null;
     ++view.closings;
     for (const element of [e.cloud, e.share, e.reading]) element.replaceChildren();
+    view.panel.hideTip();
     view.table?.remove();
     view.table = null;
 }
