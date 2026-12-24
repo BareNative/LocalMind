@@ -114,3 +114,4 @@ qui suit les choix existants n'en demande pas.
 | [0093](0093-mesurer-le-rejeu-et-la-preparation-des-programmes-vulkan.md) | Préparer le programme Vulkan suivant pendant que la carte calcule, sans rejouer les commandes | proposée |
 | [0094](0094-un-panneau-pour-ce-que-le-modele-calcule.md) | Montrer ce que le modèle calcule dans un panneau détachable, qui interroge les services | proposée |
 | [0095](0095-garder-les-etats-caches-le-temps-d-une-vue.md) | Garder les états cachés le temps d'une vue, et les lire avec la tête du modèle | proposée |
+| [0096](0096-mistral-small-4-dans-le-moteur-dense.md) | Lire Mistral Small 4 dans le moteur dense, et garder en cache ses vecteurs latents | proposée |

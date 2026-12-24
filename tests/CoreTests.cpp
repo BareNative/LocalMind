@@ -125,6 +125,42 @@ const Scenario densePlacement{"A dense model puts its head and layers in VRAM an
     });
 }};
 
+const Scenario mixturePlacement{"A model with latent attention fills the card with its layers, then with its experts", [] {
+    given("the published parameters of Mistral Small 4, on a card of 32 GiB beside 96 GiB of memory", [] {});
+    then("the layers are on the card, every expert is placed once, and the cache counts what the engine keeps", [] {
+        constexpr std::uint64_t GiB = std::uint64_t{1} << 30;
+        lm::model::ModelInfo    info;
+        info.parameters   = lm::Json::parse(R"({"dim":4096,"n_layers":36,"head_dim":128,"hidden_dim":12288,"n_heads":32,"n_kv_heads":32,"rope_theta":10000.0,"norm_eps":1e-06,"vocab_size":131072,
+            "tied_embeddings":false,"max_position_embeddings":1048576,"llama_4_scaling":{"original_max_position_embeddings":8192,"beta":0.1},"q_lora_rank":1024,"qk_rope_head_dim":64,
+            "qk_nope_head_dim":64,"kv_lora_rank":256,"v_head_dim":128,"quantization":{"qformat_weight":"fp8_e4m3","qscheme_act":"TENSOR"},
+            "yarn":{"original_max_position_embeddings":8192,"factor":128,"apply_scale":false,"beta":32,"alpha":1},
+            "moe":{"route_every_n":1,"first_k_dense_replace":0,"num_experts":128,"num_experts_per_tok":4,"num_expert_groups":1,"num_expert_groups_per_tok":1,"routed_scale":1.0,"expert_hidden_dim":2048,"num_shared_experts":1}})");
+        info.files        = {{"consolidated.safetensors", 120'922'788'992}, {"tekken.json", 1}};
+        info.architecture = lm::model::detectArchitecture(info.parameters, info.files);
+        info.weights      = lm::model::estimate(info.architecture, info.parameters, info.files);
+        expect(info.architecture.family == lm::model::Family::mistralMixture && info.architecture.engineSupported, "the model is offered to the engine");
+        expect(info.weights.expertCount == 36 * 128 && info.weights.bytesPerExpert == 3ULL * 2048 * 4096, "its experts are counted");
+        lm::plan::Machine machine;
+        machine.hasGpu = true, machine.vramBytes = 32 * GiB, machine.ramBytes = 96 * GiB;
+        machine.ramGBps = 50, machine.gpuGBps = 500, machine.ssdGBps = 3;
+        const auto    plan  = lm::plan::place(info, machine, {.contextTokens = 8192});
+        std::uint64_t cache = 0;
+        for (const auto& a : plan.allocations)
+            if (a.what.starts_with("Cache d'attention") && a.tier == lm::plan::Tier::ram) cache = a.bytes;
+        expect(cache == 8192ULL * 36 * (256 * 2 + 64 * 4) + 36ULL * 32 * (64 + 128) * 256 * 2, "the latent vectors, the turned components, and the matrices the attention reads");
+        expect(plan.fits && plan.expertsVram > 0 && plan.expertsVram + plan.expertsRam + plan.expertsSsd == info.weights.expertCount, "every expert is placed once, some on the card");
+        expect(std::fabs(plan.hitVram + plan.hitRam + plan.hitSsd - 1.0) < 1e-9 && plan.vramBytes <= plan.vramBudget && plan.ramBytes <= plan.ramBudget, "within the budgets, their shares summing to one");
+        lm::plan::Request profiled{.contextTokens = 8192};
+        for (std::uint32_t i = 1; i <= info.weights.expertCount; ++i) profiled.expertShare.push_back(std::min(1.0F, static_cast<float>(i) / 1000));
+        expect(lm::plan::place(info, machine, profiled).tokensPerSecond > plan.tokensPerSecond, "a profile that favours some experts makes the plan faster");
+        machine.vramBytes = 3 * GiB;
+        const auto small  = lm::plan::place(info, machine, {.contextTokens = 8192});
+        expect(small.expertsVram == 0 && small.expertsRam + small.expertsSsd == info.weights.expertCount, "a card that lacks room for the layers gets no expert");
+        machine.hasGpu = false;
+        expect(lm::plan::place(info, machine, {.contextTokens = 8192}).fits, "the processor alone runs it");
+    });
+}};
+
 const Scenario visionPlacement{"The weights of the vision encoder stay off the graphics card, which only gets room to work", [] {
     given("Mistral 5 Nano and a machine whose card has room to spare, the encoder asked for", [] {});
     then("it is placed in memory with its BF16 weights, and in storage when memory cannot hold it", [] {

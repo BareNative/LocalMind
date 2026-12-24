@@ -5,7 +5,7 @@
 // LocalMind — core
 // Role: Engine of the Mistral decoders (7B, Nemo, Small, Ministral, Ministral 3, Small 4): RoPE, grouped-query or latent attention, SwiGLU or routed experts beside a shared one, read from the Mistral or the Hugging Face layout, in BF16, in FP8 or from a GGUF file (Q8_0, Q6_K, Q4_K).
 // Thread: single (one generation at a time); the kernels and the attention use the pool of lm.kernels | Alloc: heap (the attention cache grows with the conversation),
-//         weight matrices of the layers that fit in VRAM copied there at load, as BF16 or as the blocks of the file
+//         weight matrices of the layers, then of the experts, that fit in VRAM copied there at load, as BF16, FP8 or the blocks of the file
 // LLM: The CPU path is the reference (docs/adr/0004); it is compared with transformers on the checkpoints of tests/data/dense. Reading tokens in chunks must give the same bits as one by
 //      one; with some layers on the device the logits are only close (another order of the sums), the greedy text the same
 
