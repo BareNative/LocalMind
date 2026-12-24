@@ -69,6 +69,7 @@ target_sources(localmind_core
         src/core/Timeline.cppm
         src/core/ExpertCache.cppm
         src/core/Routes.cppm
+        src/core/Insight.cppm
         src/core/Paired.cppm
         src/core/Layout.cppm
         src/core/Scratch.cppm
@@ -130,6 +131,7 @@ target_sources(localmind_core
         src/core/EngineNemoChonk.cpp
         src/core/EngineDense.cpp
         src/core/EngineMock.cpp
+        src/core/Insight.cpp
         src/core/Sampling.cpp
         src/core/ComputeProgram.cpp
         src/core/ComputeVulkan.cpp
@@ -255,6 +257,7 @@ if(LOCALMIND_BUILD_TESTS)
         tests/TraceTests.cpp
         tests/TimelineTests.cpp
         tests/RoutesTests.cpp
+        tests/InsightTests.cpp
         tests/ReadBenchTests.cpp
         tests/ReadCapsTests.cpp
         tests/ReadRouteTests.cpp

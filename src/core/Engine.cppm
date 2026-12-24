@@ -23,6 +23,7 @@ export module lm.engine;
 import lm.compute;
 import lm.json;
 import lm.model;
+import lm.insight;
 import lm.routes;
 import lm.settings;
 import lm.timeline;
@@ -228,6 +229,12 @@ public:
     /// To call while nothing is generated; the routes outlive their use.
     virtual void             setFixedRoutes(routes::FixedRoutes* routes) {
         if (routes != nullptr) throw std::runtime_error("this model has no routed experts to follow recorded routes");
+    }
+    /// Fills `probe` with what each token goes through (lm.insight), until the engine is given another or none; null: none, the
+    /// default, which costs nothing. What is computed does not change. Throws std::runtime_error for an engine that has no such view.
+    /// To call while nothing is generated; the probe outlives its use.
+    virtual void             setProbe(insight::Probe* probe) {
+        if (probe != nullptr) throw std::runtime_error("what this model computes cannot be looked at yet");
     }
     virtual const Tokenizer& tokenizer() const = 0;
     /// Whether generate() takes messages that show images; it throws for one otherwise.

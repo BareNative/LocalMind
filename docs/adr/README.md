@@ -102,3 +102,4 @@ qui suit les choix existants n'en demande pas.
 | [0083](0083-reglages-libres-et-arithmetique-des-shaders.md) | Séparer les réglages libres d'un shader de son arithmétique | proposée |
 | [0084](0084-lire-avant-d-additionner.md) | Dans un shader, lire les valeurs avant de les additionner | proposée |
 | [0085](0085-mtp-sur-gpu-remesuree.md) | MTP sur GPU, remesurée : rien à reprendre du fork | proposée |
+| [0086](0086-regarder-ce-que-le-modele-calcule.md) | Regarder ce que le modèle calcule, sans y toucher | proposée |
