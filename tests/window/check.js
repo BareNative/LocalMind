@@ -91,7 +91,7 @@ else try {
     const layers = model.querySelector(".latent input[type=range]");
     layers.value = "3";
     layers.dispatchEvent(new Event("input"));
-    await until(() => /après la couche 3,/.test(model.querySelector(".cloud svg").getAttribute("aria-label")));
+    await until(() => /après la couche 3,/.test(model.querySelector(".cloud svg").getAttribute("aria-label")) && !model.querySelector(".cloud.waiting"));
     // Switched off and on again, the view goes on asking: that is what keeps the states alive.
     const bridge = webFront.cppFunction;
     let asked = 0;

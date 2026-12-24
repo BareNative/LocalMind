@@ -171,7 +171,7 @@ function paintCloud() {
     const chosen = cloud.positions.indexOf(view.shown.token.position), count = cloud.positions.length;
     const dots = Array.from(cloud.positions, (_, i) => svg("circle", { cx: px(i).toFixed(1), cy: py(i).toFixed(1), r: 4, "fill-opacity": (0.3 + 0.55 * (count > 1 ? i / (count - 1) : 1)).toFixed(2) }));
     const drawing = svg("svg", { width, height, viewBox: `0 0 ${width} ${height}`, role: "img",
-        "aria-label": `${count} tokens après la couche ${layerShown() + 1}, dans le plan de leurs deux premières composantes principales, qui montre ${percent(cloud.share)} de leur variance. Leurs places sont dans « Valeurs de ce token ».` }, ...dots);
+        "aria-label": `${count} tokens après la couche ${cloud.layer + 1}, dans le plan de leurs deux premières composantes principales, qui montre ${percent(cloud.share)} de leur variance. Leurs places sont dans « Valeurs de ce token ».` }, ...dots);
     if (chosen >= 0) {
         const atRight = px(chosen) > width * 0.7;
         drawing.append(svg("circle", { class: "ring", cx: px(chosen), cy: py(chosen), r: 7 }),
@@ -193,6 +193,7 @@ function paintCloud() {
     drawing.addEventListener("pointerleave", () => view.panel.hideTip());
     drawing.addEventListener("click", event => { const i = nearest(event); if (i >= 0) view.panel.choose(cloud.positions[i]); });
     e.cloud.replaceChildren(drawing);
+    e.cloud.classList.toggle("waiting", cloud.layer !== layerShown());   // still the one of another layer
     e.share.textContent = `${fr0.format(count)} tokens. Ce plan montre ${percent(cloud.share)} de ce qui distingue leurs états : deux points proches ici peuvent être loin ailleurs.`;
 }
 
