@@ -60,10 +60,13 @@ logits, bit pour bit, et manquent les mêmes experts.
 
 ## Conséquences
 
-Protocole apparié (`docs/inference/mesures.md`), Nano sur la R9700, niveau `quick`, dix paires, `--against prefetch=off` : avec
-l'ordre d'avant, l'écart médian entre deux jetons est 1,165 fois plus long (intervalle à 95 % : 1,141 à 1,186), le 95e centile
-1,376 fois (1,338 à 1,419), et le temps par jeton, prompt compris, 1,045 fois (1,034 à 1,058). La lecture du prompt ne change pas
-(0,996, de 0,981 à 1,009). Le protocole rejette donc `prefetch=off`.
+Protocole apparié (`docs/inference/mesures.md`), Nano sur la R9700, niveau `quick`, dix paires, `--against prefetch=off`, sur les
+noyaux des ADR 0081, 0082 et 0084 : avec l'ordre d'avant, l'écart médian entre deux jetons est 1,252 fois plus long (intervalle à
+95 % : 1,217 à 1,282), le 95e centile 1,207 fois (1,171 à 1,243), et le temps par jeton, prompt compris, 1,043 fois (1,033 à 1,056).
+La lecture du prompt ne change pas (0,998, de 0,987 à 1,005). Le protocole rejette donc `prefetch=off`.
+
+Avant ces trois ADR, la même mesure donnait 1,165 (1,141 à 1,186) pour l'écart médian et 1,376 (1,338 à 1,419) pour le 95e centile :
+la fenêtre de blocs ci-dessous a été mesurée sur cette base-là, et pas reprise depuis.
 
 La fenêtre de blocs, mesurée à part contre le routage seul, six paires de 120 jetons générés, les deux binaires en alternance et
 rien d'autre sur la machine :
