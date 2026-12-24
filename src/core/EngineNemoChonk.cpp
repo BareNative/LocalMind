@@ -514,9 +514,9 @@ namespace {
         void beginExperts(Block& b, const float* shortcut, Routed& routed, bool ahead);
         /// The same for experts already chosen, their order, weights and latent input in `routed`.
         void startExperts(Block& b, Routed& routed, bool ahead);
-        /// Waits for them, admits the missed ones into the device cache and mixes their outputs.
-        void endExperts(Block& b, Routed& routed, float* out);
-        void routedExperts(Block& b, const float* shortcut, float* out);
+        /// Waits for them, admits the missed ones into the device cache and mixes their outputs: `normed` receives what the projection
+        /// back to the model width reads (g.latent values).
+        void endExperts(Block& b, Routed& routed, float* normed);
         void route(Block& b, const float* in, std::vector<std::uint32_t>& order, std::vector<float>& weight, std::vector<float>& latent);
         /// The choice route() makes from the logits of its products, whose latent input is in `latent`.
         void choose(Block& b, const float* routerLogits, std::vector<std::uint32_t>& order, std::vector<float>& weight, std::vector<float>& latent);
@@ -527,9 +527,8 @@ namespace {
         void collectCached(const std::vector<std::uint32_t>& cached, std::vector<float>& outputs);
         /// With `held`: the experts of `missing`, in its order, as the store holds them; else they are asked for again.
         void admit(Block& b, std::size_t layer, const std::vector<std::uint32_t>& order, const std::vector<std::uint32_t>& missing, const experts::Store::Batch* held);
-        void mixExperts(Block& b, const std::vector<std::uint32_t>& order, const std::vector<float>& weight, const std::vector<float>& outputs, float* out);
-        /// The same up to the projection back to the model width, whose input is `normed` (g.latent values).
-        void mixLatent(Block& b, const std::vector<std::uint32_t>& order, const std::vector<float>& weight, const std::vector<float>& outputs, float* normed);
+        /// The weighted sum of the outputs of the experts and its norm: the input of the projection back to the model width.
+        void mixExperts(Block& b, const std::vector<std::uint32_t>& order, const std::vector<float>& weight, const std::vector<float>& outputs, float* normed);
         /// Floats of the working memory that a token of a chunk takes for its experts on the device.
         std::size_t expertRow() const { return g.latent + g.expertsPerToken * (3 + g.expertHidden + g.latent) + compute::Program::routedScratch(static_cast<std::uint32_t>(g.expertsPerToken)); }
         void routedExpertsChunk(Block& b, std::size_t count, const float* in, float* out);
@@ -637,7 +636,7 @@ namespace {
 
         std::vector<float>                      residual;   // streams x dim, BF16 values
         std::vector<float>                      logits;
-        std::vector<float>                      scratch, normed, shortcut, extra, quantized;
+        std::vector<float>                      scratch, normed, shortcut, quantized;
         /// The temporaries of the sublayers, for the thread that runs the trunk. The largest prompt chunk (settings::maxPromptChunk)
         /// asks about a hundred MiB of it for the linear attention of Mistral 5 Nano; the limit grows with the width of the model.
         scratch::Arena                          temporaries{std::size_t{256} << 20};
@@ -1232,7 +1231,6 @@ namespace {
         logits.resize(g.vocabulary);
         normed.resize(g.dim);
         shortcut.resize(g.dim);
-        extra.resize(g.dim);
         reset();
         if (progress) progress(1.0, "ready");
     }
@@ -2252,15 +2250,7 @@ namespace {
         counters.cacheUsed  = static_cast<std::uint32_t>(cache.used());
     }
 
-    /// The weighted sum of the experts' outputs, the norm and the projection back to the model width.
-    void NemoChonk::mixExperts(Block& b, const std::vector<std::uint32_t>& order, const std::vector<float>& weight, const std::vector<float>& outputs, float* out) {
-        scratch::Arena::Frame frame(temporaries);
-        const auto            normed = frame.floats(g.latent);
-        mixLatent(b, order, weight, outputs, normed.data());
-        linear(b.up, normed.data(), out);
-    }
-
-    void NemoChonk::mixLatent(Block& b, const std::vector<std::uint32_t>& order, const std::vector<float>& weight, const std::vector<float>& outputs, float* normed) {
+    void NemoChonk::mixExperts(Block& b, const std::vector<std::uint32_t>& order, const std::vector<float>& weight, const std::vector<float>& outputs, float* normed) {
         scratch::Arena::Frame frame(temporaries);
         const auto            mixed = frame.floats(g.latent);
         if (!b.drafter) {
@@ -2325,9 +2315,9 @@ namespace {
         const bool                      ahead   = helper.has_value();
         const auto movesOfBlock = [&](const Block& b) -> const std::vector<Move>& { return ahead ? b.movesEarly : b.movesInTurn; };
         // Where the next program starts: a block, and a move of it. Past the first one, that block stopped the program before at its
-        // experts: their output is on the host, and what its other moves made stayed on the card.
+        // experts: what the host mixed of them is in `mixedHere`, and what its other moves made stayed on the card.
         std::size_t                     next = 0, from = 0;
-        std::vector<float>              table(g.experts * blocks.size()), chosen(3 * std::size_t{k} * blocks.size()), flag(1), logits(ahead ? experts : 0), latentIn(ahead ? latent : 0);
+        std::vector<float>              table(g.experts * blocks.size()), chosen(3 * std::size_t{k} * blocks.size()), flag(1), logits(ahead ? experts : 0), latentIn(ahead ? latent : 0), mixedHere(latent);
         std::vector<float>              seen(insight ? blocks.size() * width : 0);   // the streams after each block
         std::vector<Attending>          attending(blocks.size());
         const float                     lowered = 0;   // the flag
@@ -2395,7 +2385,11 @@ namespace {
             // The streams of the host only go there once: after a program, those of the card are ahead of them.
             if (first) program.upload(residual.data(), places.streams, width);
             first = false;
-            if (from != 0) program.upload(extra.data(), places.out[1], dim);
+            if (from != 0) {   // the experts of the host: their projection goes with what follows rather than in a submission of its own
+                program.mark(routedPart);
+                program.upload(mixedHere.data(), latentNormedAt, latent);
+                appendLinear(program, blocks[next].up, latentNormedAt, latentQuantAt, places.out[1]);
+            }
             program.stopAtFlag();
             const std::size_t end = std::min(blocks.size(), next + window);
             for (std::size_t i = next; i < end; ++i) {
@@ -2446,7 +2440,9 @@ namespace {
             const auto  span  = probe.part(timeline::Segment::routedExperts, static_cast<std::int32_t>(halted));
             if (!ahead) {
                 const Timer timer(counters.routedExpertSeconds);
-                routedExperts(b, shortcut.data(), extra.data());
+                Routed      routed;
+                beginExperts(b, shortcut.data(), routed, false);
+                endExperts(b, routed, mixedHere.data());
             }
             else {
                 // The choice of the card, with the weights the host gives it and the latent input the card made: what route() gives.
@@ -2466,7 +2462,7 @@ namespace {
                 ran(beside);
                 if (!b.recurrent()) finishAttention(b, attending[halted]);
                 const Timer timer(counters.routedExpertSeconds);
-                endExperts(b, routed, extra.data());
+                endExperts(b, routed, mixedHere.data());
             }
             next = halted;
             from = ahead ? join : after;
@@ -2525,7 +2521,7 @@ namespace {
         helper->start(compute);
     }
 
-    void NemoChonk::endExperts(Block& b, Routed& r, float* out) {
+    void NemoChonk::endExperts(Block& b, Routed& r, float* normed) {
         if (r.helper != nullptr) {
             {
                 const auto join = probe.wait(timeline::Queue::helper);   // the mixer is done, the experts it started before are not
@@ -2541,13 +2537,7 @@ namespace {
             admit(b, layer, r.order, r.missing, store ? &r.held : nullptr);
             countStorageReads();
         }
-        mixExperts(b, r.order, r.weight, r.outputs, out);
-    }
-
-    void NemoChonk::routedExperts(Block& b, const float* in, float* out) {
-        Routed routed;
-        beginExperts(b, in, routed, false);
-        endExperts(b, routed, out);
+        mixExperts(b, r.order, r.weight, r.outputs, normed);
     }
 
     void NemoChonk::DeviceExperts::add(const std::vector<std::uint32_t>& slots, const std::vector<float>& latent, std::vector<std::uint32_t> cached, std::vector<float>& outputs) {
@@ -2705,7 +2695,7 @@ namespace {
             routing          = fed.size() + t;
             admit(b, layer, routes[t].order, routes[t].missing, nullptr);
             allowance[t] = replacementsLeft;
-            mixLatent(b, routes[t].order, routes[t].weight, routes[t].outputs, normed.data() + t * g.latent);
+            mixExperts(b, routes[t].order, routes[t].weight, routes[t].outputs, normed.data() + t * g.latent);
         }
         linearChunk(b.up, count, normed.data(), out);
         countStorageReads();
@@ -2845,7 +2835,12 @@ namespace {
         case Sublayer::Kind::routedExperts:
             if (!one) return routedExpertsChunk(b, count, in, out);
             if (!walk.routed) beginExperts(b, in, walk.routed.emplace(), false);
-            endExperts(b, *walk.routed, out);
+            {
+                scratch::Arena::Frame frame(temporaries);
+                const auto            mixed = frame.floats(g.latent);
+                endExperts(b, *walk.routed, mixed.data());
+                linear(b.up, mixed.data(), out);
+            }
             return;
         case Sublayer::Kind::feedForward:
             if (b.feedForwardOnDevice) return feedForwardSublayerOnDevice(b, count, walk.state, walk.pending, walk.joined);
