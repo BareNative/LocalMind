@@ -93,17 +93,18 @@ export function createSettingsPanel(root, call, { reload, models, loaded }) {
 
     /** What the last search measured of a setting alone: the gain or the loss of each value tried, memory included. */
     function measuredEffect(setting) {
-        const rows = setting.effects ?? [];
-        if (!rows.length && !setting.why) return h("p", { class: "dim small" }, "Pas encore mesuré sur cette machine : lancez un benchmark avec recherche (--benchmark --optimise).");
+        const rows = setting.effects ?? [], unmeasured = setting.unmeasured ?? [];
+        if (!rows.length && !unmeasured.length && !setting.why) return h("p", { class: "dim small" }, "Pas encore mesuré sur cette machine : lancez un benchmark avec recherche (--benchmark --optimise).");
         return h("div", { class: "effects" },
             setting.why ? h("p", { class: "gain" }, setting.why.reason) : null,
             rows.length ? h("table", {},
                 h("caption", { class: "dim small" }, `Essais isolés, mesurés le ${state.measuredOn ?? ""}`.trim()),
-                h("thead", {}, h("tr", {}, ...["Valeur", "Lecture du prompt", "Génération", "RAM", "VRAM", ""].map(t => h("th", { scope: "col" }, t)))),
+                h("thead", {}, h("tr", {}, ...["Valeur", "Lecture du prompt", "Génération", "RAM", "VRAM", "Verdict"].map(t => h("th", { scope: "col" }, t)))),
                 h("tbody", {}, ...rows.map(r => h("tr", { class: (r.prompt != null && r.prompt < .98) || (r.generation != null && r.generation < .98) ? "loss" : "" },
                     h("td", {}, shown(setting, r.value)), h("td", { class: "num" }, ratio(r.prompt)), h("td", { class: "num" }, ratio(r.generation)),
                     h("td", { class: "num" }, signedGiB(r.ramBytes)), h("td", { class: "num" }, signedGiB(r.vramBytes)),
-                    h("td", {}, r.diverged ? "réponse différente" : ""))))) : null);
+                    h("td", {}, [r.kept ? `Gardée. ${r.reason}` : r.reason, r.diverged ? "Réponse différente." : ""].filter(Boolean).join(" ")))))) : null,
+            ...unmeasured.map(r => h("p", { class: "dim" }, `${shown(setting, r.value)}, pas mesurée. ${r.reason}`)));
     }
 
     function settingView(setting) {

@@ -51,6 +51,26 @@ bool clearlyFaster(const Json& candidate, const Json& current, settings::Use use
     return a.known() && b.known() && a.worst < b.best && a.median < b.median * (1 - leastGain);
 }
 
+const char* nameOf(settings::Use use) {
+    return use == settings::Use::prompt ? "Lecture du prompt" : use == settings::Use::generation ? "Génération" : "Échange type";
+}
+
+/// Why `candidate`, measured against `current` whose value is `over`, was not kept: what clearlyFaster() found missing.
+std::string whyNot(const Json& candidate, const Json& current, settings::Use use, const std::string& over) {
+    const Time a = timeOf(candidate, use), b = timeOf(current, use);
+    if (!a.known() || !b.known()) return "Pas de vitesse à comparer.";
+    char         text[200];
+    const double gain = b.median / a.median - 1;   // of speed
+    const char*  what = nameOf(use);
+    if (a.median > b.median * (1 + leastGain))
+        std::snprintf(text, sizeof text, "%s %.0f %% plus %s qu'avec %s%s.", what, -100 * gain, use == settings::Use::both ? "lent" : "lente", over.c_str(), candidate["dropped"].asBool(false) ? ", à en juger par une seule course" : "");
+    else if (a.median >= b.median * (1 - leastGain))
+        std::snprintf(text, sizeof text, "%s : moins de %.0f %% d'écart avec %s.", what, 100 * leastGain, over.c_str());
+    else
+        std::snprintf(text, sizeof text, "%s %.0f %% plus rapide qu'avec %s, mais les courses des deux se recouvrent.", what, 100 * gain, over.c_str());
+    return text;
+}
+
 /// The settings a measured choice holds for: a load that asks for another of one of them is not what was measured.
 inline constexpr const char* conditions[] = {"device", "deviceApi", "contextTokens", "vramGiB", "expertRamGiB", "fp8Emulation", "integerExperts"};
 
@@ -88,11 +108,12 @@ settings::Values applied(const Json& measured, const settings::Values& asked, bo
 /// each one that is clearly faster than what was kept so far; a fixed setting is not tried. `configurations` receives every
 /// result. Returns the choice:
 /// {values: {id: value}, why: {id: {value, over, use, gain, reason}}, effects: {id: [{value, over, prompt, generation
-/// (speed ratios), ramBytes, vramBytes (differences), diverged}]}, under: {id: value, fixed: {id: value}}}, or null when nothing could be
+/// (speed ratios), ramBytes, vramBytes (differences), diverged, kept, reason}]}, unmeasured: {id: [{value, reason}]} (what failed or
+/// could not run), under: {id: value, fixed: {id: value}}}, or null when nothing could be
 /// measured or the search was cancelled.
 Json search(bench::Session& session, const settings::Context& context, const settings::Values& fixed, Json& configurations) {
     settings::Values chosen = fixed, found;
-    Json             why = Json::object(), effects = Json::object();
+    Json             why = Json::object(), effects = Json::object(), unmeasured = Json::object();
     Json             best = session.measure(chosen);
     if (best.isNull()) return {};
     configurations.push(best);
@@ -124,10 +145,31 @@ Json search(bench::Session& session, const settings::Context& context, const set
             });
             if (result.isNull()) return {};
             configurations.push(result);
+            const auto without = [&](const std::string& reason) {
+                Json list = unmeasured.contains(id) ? unmeasured[id] : Json::array();
+                list.push(Json::object().set("value", candidate).set("reason", reason));
+                unmeasured.set(id, std::move(list));
+            };
+            if (result.contains("error")) {
+                without("Échec : " + result["error"].asString());
+                continue;
+            }
             // An API that could not drive the device left it to Vulkan: that is not a measurement of this value.
-            if (id == "deviceApi" && !result.contains("error") && result["inUse"]["deviceApi"].dump() != candidate.dump()) continue;
+            if (id == "deviceApi" && result["inUse"]["deviceApi"].dump() != candidate.dump()) {
+                const auto said = result["engine"]["deviceFallback"].asString();
+                without("Vulkan a calculé à sa place" + (said.empty() ? std::string(".") : " : " + said));
+                continue;
+            }
+            const bool        kept   = !result["dropped"].asBool(false) && clearlyFaster(result, best, setting.use);
+            const double      gain   = kept ? before.median / timeOf(result, setting.use).median - 1 : 0;
+            const std::string reason = [&] {
+                if (!kept) return whyNot(result, best, setting.use, current.dump());
+                char text[160];
+                std::snprintf(text, sizeof text, "%s %.0f %% plus rapide qu'avec %s.", nameOf(setting.use), 100 * gain, current.dump().c_str());
+                return std::string(text);
+            }();
             // What this value alone changed, gains and losses both, against what was kept when it was tried.
-            if (!result.contains("error")) {
+            {
                 const auto ratio = [&](const char* figure) {
                     const double now = result[figure]["median"].asNumber(), then = best[figure]["median"].asNumber();
                     return now > 0 && then > 0 ? Json(now / then) : Json();
@@ -140,21 +182,18 @@ Json search(bench::Session& session, const settings::Context& context, const set
                               .set("generation", ratio("tokensPerSecond"))
                               .set("ramBytes", result["peakRamBytes"].asNumber() - best["peakRamBytes"].asNumber())
                               .set("vramBytes", result["vramBytes"].asNumber() - best["vramBytes"].asNumber())
-                              .set("diverged", result["divergences"].isArray() && !result["divergences"].items().empty()));
+                              .set("diverged", result["divergences"].isArray() && !result["divergences"].items().empty())
+                              .set("kept", kept)
+                              .set("reason", reason));
                 effects.set(id, std::move(list));
             }
-            if (result.contains("error") || result["dropped"].asBool(false) || !clearlyFaster(result, best, setting.use)) continue;
-            const Time   after = timeOf(result, setting.use);
-            const double gain  = before.median / after.median - 1;
-            char         text[160];
-            const char*  what = setting.use == settings::Use::prompt ? "Lecture du prompt" : setting.use == settings::Use::generation ? "Génération" : "Échange type";
-            std::snprintf(text, sizeof text, "%s %.0f %% plus rapide qu'avec %s.", what, 100 * gain, current.dump().c_str());
+            if (!kept) continue;
             why.set(id, Json::object()
                             .set("value", candidate)
                             .set("over", current)
                             .set("use", setting.use == settings::Use::prompt ? "prompt" : setting.use == settings::Use::generation ? "generation" : "both")
                             .set("gain", gain)
-                            .set("reason", std::string(text)));
+                            .set("reason", reason));
             chosen = std::move(trial);
             found.set(id, candidate);
             best   = std::move(result);
@@ -164,7 +203,7 @@ Json search(bench::Session& session, const settings::Context& context, const set
     for (const char* id : conditions) under.set(id, chosen.has(id) ? chosen.get(id) : best["inUse"].contains(id) ? best["inUse"][id] : settings::find(id)->fallback);
     // The planner decides the device memory and the arena: a load that names one is another condition.
     under.set("vramGiB", chosen.has("vramGiB") ? chosen.get("vramGiB") : Json(0)).set("expertRamGiB", chosen.get("expertRamGiB")).set("fixed", fixed.toJson());
-    return Json::object().set("values", found.toJson()).set("why", std::move(why)).set("effects", std::move(effects)).set("under", std::move(under));
+    return Json::object().set("values", found.toJson()).set("why", std::move(why)).set("effects", std::move(effects)).set("unmeasured", std::move(unmeasured)).set("under", std::move(under));
 }
 
 }   // namespace lm::optimise

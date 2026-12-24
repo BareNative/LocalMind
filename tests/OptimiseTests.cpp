@@ -130,6 +130,16 @@ const Scenario searching{"The automatic choice keeps the values that are clearly
             expect(!choice["values"].contains("prefetch") && !choice["values"].contains("device") && !choice["values"].contains("threads"), "nothing for a gain within the margin");
             expect(!choice["why"]["mtp"]["reason"].asString().empty() && choice["why"]["promptChunk"]["gain"].asNumber() > 1, "each value says what it gained");
             expect(choice["why"]["promptChunk"]["use"].asString() == "prompt", "and for which use");
+            // Each value tried says why it was kept or not.
+            const auto tried = [&](const char* id, const Json& value) {
+                for (const auto& e : choice["effects"][id].items())
+                    if (e["value"].dump() == value.dump()) return e;
+                return Json();
+            };
+            const auto says = [](const Json& e, const char* what) { return e["reason"].asString().find(what) != std::string::npos; };
+            expect(tried("promptChunk", 128)["kept"].asBool(false) && says(tried("promptChunk", 128), "plus rapide"), "the value kept says what it gained");
+            expect(!tried("promptChunk", 8)["kept"].asBool(true) && says(tried("promptChunk", 8), "plus lente") && says(tried("promptChunk", 8), "une seule course"), "a slower one, and that it was given up");
+            expect(!tried("prefetch", false)["kept"].asBool(true) && says(tried("prefetch", false), "moins de 2 %"), "one that changes nothing");
             expect(choice["under"]["device"].asInt() == 0 && !choice["under"]["integerExperts"].asBool(true), "under which conditions");
             bool neverDifferent = true, dropped = false;
             for (const auto& c : measured.items()) {
@@ -178,6 +188,7 @@ const Scenario searchingApis{"The automatic choice tries the APIs that drive the
             Json       tried  = Json::array();
             const Json choice = searched(1, true, tried);
             expect(asksHip(tried) && !choice["values"].contains("deviceApi") && !choice["effects"].contains("deviceApi"), "a fallback is no measurement of HIP");
+            expect(choice["unmeasured"]["deviceApi"].items().size() == 1 && choice["unmeasured"]["deviceApi"].items()[0]["reason"].asString().find("Vulkan") != std::string::npos, "but the search says why it has none");
             Json none = Json::array();
             (void)searched(0, false, none);
             expect(!asksHip(none), "HIP drives another adapter than the one in use");

@@ -61,7 +61,8 @@ try {
 
     // The effect of each setting alone, losses shown as much as gains.
     charts.at(-1).scrollIntoView();
-    await report("effects", { rows: charts.at(-1).querySelectorAll(".crow").length, gains: charts.at(-1).querySelectorAll(".dfill.gain").length, losses: charts.at(-1).querySelectorAll(".dfill.loss").length, ...layout() });
+    await report("effects", { rows: charts.at(-1).querySelectorAll(".crow").length, gains: charts.at(-1).querySelectorAll(".dfill.gain").length, losses: charts.at(-1).querySelectorAll(".dfill.loss").length,
+        verdicts: [...charts.at(-1).querySelectorAll("tbody tr td:last-child")].filter(c => /plus (lente|rapide)/.test(c.textContent)).length, unmeasured: charts.at(-1).querySelectorAll(".unmeasured").length, ...layout() });
 
     let pending = 0;
     addEventListener("resize", () => {

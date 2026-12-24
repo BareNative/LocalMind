@@ -521,6 +521,7 @@ namespace {
                           .set("source", named.has(id) ? "request" : manual.has(id) ? "manual" : measuredInUse["values"].contains(id) ? "measured" : "automatic")
                           .set("why", search["why"][id])
                           .set("effects", search["effects"][id])
+                          .set("unmeasured", search["unmeasured"][id])
                           .set("pendingReload", waits));
         }
         Json devices = Json::array();
