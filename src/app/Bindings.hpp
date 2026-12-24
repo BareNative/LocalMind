@@ -13,6 +13,7 @@
 
 #include <AppUI.hpp>
 #include <webfront/WebFront.hpp>
+#include <webfront/services/window/WindowService.hpp>
 
 #include <atomic>
 #include <algorithm>
@@ -23,8 +24,21 @@
 #include <mutex>
 #include <span>
 #include <string>
+#include <string_view>
 #include <thread>
+#include <tuple>
 #include <vector>
+
+/// What the page takes as an array of these fields, in this order (ui/model.js).
+template <>
+struct webfront::bridge::Struct<lm::api::ModelNews> {
+    using N = lm::api::ModelNews;
+    static constexpr std::string_view name   = "ModelNews";
+    static constexpr auto             fields = std::tuple{
+        field("state", &N::state), field("opened", &N::opened), field("serial", &N::serial), field("more", &N::more), field("first", &N::first), field("end", &N::end), field("layers", &N::layers),
+        field("streams", &N::streams), field("routedLayers", &N::routedLayers), field("expertsPerToken", &N::expertsPerToken), field("experts", &N::experts), field("positions", &N::positions),
+        field("norms", &N::norms), field("chosen", &N::chosen), field("weights", &N::weights)};
+};
 
 namespace lm::app {
 
@@ -50,7 +64,30 @@ void bind(A& app) {
     auto onTelemetry = std::make_shared<decltype(app.broadcast("lmui.onTelemetry"))>(app.broadcast("lmui.onTelemetry", {.maxPendingWrites = 2}));
     lm::api::onTelemetry([onTelemetry](const std::string& json) { (*onTelemetry)(json); });
     auto onGeneration = std::make_shared<decltype(app.broadcast("lmui.onGeneration"))>(app.broadcast("lmui.onGeneration"));
-    lm::api::onGeneration([onGeneration](const std::string& json) { (*onGeneration)(json); });
+    // Numbered, so that a window opened in the middle of a request can join what it is told of the past to what it hears (ui/panels.js).
+    struct Numbering {
+        std::mutex mutex;
+        double     last = 0;
+    };
+    lm::api::onGeneration([onGeneration, numbering = std::make_shared<Numbering>()](const std::string& json) {
+        const std::scoped_lock lock(numbering->mutex);
+        (*onGeneration)(json, ++numbering->last);
+    });
+    app.cppFunction("lm.modelNews", [](double opened, double serial) { return lm::api::modelNews(opened, serial); });
+    // A detached panel asks the page it left for its state: the windows cannot see each other, and one of a native window need not
+    // share the BroadcastChannel of another.
+    auto onRelay = std::make_shared<decltype(app.broadcast("lmui.onRelay"))>(app.broadcast("lmui.onRelay"));
+    app.cppFunction("lm.relay", [onRelay](const std::string& json) {
+        (*onRelay)(json);
+        return true;
+    });
+}
+
+/// Lets the page of a native window open its panels in windows of their own (ui/windows.js), where window.open is blocked. To call
+/// before show() and to keep until the application ends. Any other connection is refused by the service and keeps window.open.
+template <typename A>
+[[nodiscard]] auto bindWindows(A& app) {
+    return webfront::services::Window<A>(app);
 }
 
 /// A request of the OpenAI-compatible API in flight: the services answer on a thread of their own and the server pulls the

@@ -38,6 +38,7 @@ import lm.hub;
 import lm.compute;
 import lm.hw;
 import lm.image;
+import lm.insight;
 import lm.json;
 import lm.model;
 import lm.openai;
@@ -77,6 +78,11 @@ namespace {
 
         // Engine: one model, one generation at a time.
         std::mutex                      engineMutex;        // held while loading or generating
+        // What the engine computes, while a view of the interface asks for it. Declared before the engine, which writes in it.
+        insight::Probe                  probe;
+        std::atomic<double>             probeUntil{0};      // the view counts as gone after that, in util::seconds()
+        std::atomic<bool>               probed{false};      // the loaded engine fills the probe; written with engineMutex held
+        std::atomic<bool>               probeRefused{false};   // the loaded engine cannot
         std::unique_ptr<engine::Engine> engine;
         std::string                     engineRepository;   // guarded by `mutex`
         // A copy of the tokenizer and the context window of the loaded model, to refuse a prompt that is too long before a request
@@ -595,6 +601,20 @@ namespace {
         s.history.add(recorder.record(stats, false), recorder.record(stats, true));
     }
 
+    /// Gives the engine the probe while a view asks for what it computes, and takes it back once none does: it costs a little of the
+    /// speed. `engineMutex` held, before a generation.
+    void followModel(Services& s) {
+        const bool wanted = util::seconds() < s.probeUntil && !s.probeRefused;
+        if (wanted == s.probed) return;
+        try {
+            s.engine->setProbe(wanted ? &s.probe : nullptr);
+            s.probed = wanted;
+        }
+        catch (const std::runtime_error&) {   // an engine without this view answers all the same
+            s.probeRefused = true;
+        }
+    }
+
     /// Runs one generation on the loaded model, one at a time, and hands `sink` the events with whole characters only
     /// (a token may end in the middle of a UTF-8 character; control tokens arrive with an empty text). `sink` returns
     /// false to stop. Throws when no model is loaded.
@@ -644,6 +664,7 @@ namespace {
             const std::scoped_lock lock(s.mutex);
             engine::apply(s.engineValues, sampling);
         }
+        followModel(s);
         // The phases and figures of the request go to the panels of the interface, whoever asked (the interface or a client of the API).
         std::function<void(const std::string&)> events;
         {
@@ -782,6 +803,9 @@ namespace {
             s.promptWindow = 0;
         }
         s.engine.reset();
+        s.probe.open({});   // what it holds is of this model: a view must not show it for the next one
+        s.probed       = false;
+        s.probeRefused = false;
     }
 
     /// Makes `engine` the model the requests are answered with. `engineMutex` held.
@@ -1801,6 +1825,39 @@ void call(const std::string& method, const std::string& arguments, std::function
         services->queue.emplace_back([method, arguments, done = std::move(done)] { done(execute(*services, method, arguments)); });
     }
     services->queued.notify_one();
+}
+
+ModelNews modelNews(double opened, double serial) {
+    ModelNews out;
+    out.state = "none";
+    if (!services) return out;
+    constexpr double      lease = 10;    // seconds: a page hidden by the system may ask only once per second
+    constexpr std::size_t limit = 128;   // tokens per answer, about half a megabyte
+    auto&                 s     = *services;
+    s.probeUntil                = util::seconds() + lease;
+    {
+        const std::scoped_lock lock(s.mutex);
+        if (!s.engineRepository.empty()) out.state = s.probed ? "following" : s.probeRefused ? "unsupported" : "waiting";
+    }
+    const auto known = [](double value) { return value > 0 ? static_cast<std::uint64_t>(value) : 0; };   // a page sends any number
+    const auto news  = s.probe.since(known(opened), known(serial), limit);
+    out.opened       = static_cast<double>(news.opened);
+    out.serial       = static_cast<double>(news.serial);
+    out.more         = news.more;
+    out.first        = static_cast<double>(news.first);
+    out.end          = static_cast<double>(news.end);
+    out.layers       = static_cast<std::uint32_t>(news.shape.layers);
+    out.streams      = static_cast<std::uint32_t>(news.shape.streams);
+    out.routedLayers = static_cast<std::uint32_t>(news.shape.routedLayers);
+    out.expertsPerToken = static_cast<std::uint32_t>(news.shape.expertsPerToken);
+    out.experts         = static_cast<std::uint32_t>(news.shape.experts);
+    for (const auto& token : news.tokens) {
+        out.positions.push_back(static_cast<double>(token.position));
+        out.norms.insert(out.norms.end(), token.norms.begin(), token.norms.end());
+        out.chosen.insert(out.chosen.end(), token.experts.begin(), token.experts.end());
+        out.weights.insert(out.weights.end(), token.weights.begin(), token.weights.end());
+    }
+    return out;
 }
 
 std::string callNow(const std::string& method, const std::string& arguments) {

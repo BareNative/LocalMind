@@ -16,6 +16,7 @@
 #include <deque>
 #include <filesystem>
 #include <fstream>
+#include <functional>
 #include <mutex>
 #include <string>
 #include <string_view>
@@ -127,9 +128,10 @@ bool isTrue(const std::string& json, const std::string& key) { return json.find(
 bool laidOut(const std::string& json) { return number(json, "overflow") == 0 && isTrue(json, "composerInside"); }
 
 struct Check {
-    Reports& reports;
-    fs::path out;
-    bool     passed = true;
+    Reports&              reports;
+    fs::path              out;
+    std::function<void()> detachPanel = {};   // asks the page to send a panel to its own window and back
+    bool                  passed      = true;
 
     void expect(bool condition, const std::string& what) {
         std::printf("  [%s] %s\n", condition ? "ok" : "FAILED", what.c_str());
@@ -165,6 +167,13 @@ struct Check {
         expect(number(chat, "updates") > 3, "the answer was drawn as it came (" + std::to_string(number(chat, "updates")) + " changes of the page)");
         expect(laidOut(chat), "nothing overflows the window at its first size");
         capture("conversation");
+
+        const auto model = reports.next("model", 30s);
+        std::printf("  model: %s\n", model.c_str());
+        expect(number(model, "tokens") > 20 && number(model, "marked") > 100 && number(model, "streams") >= 1, "what the model computed is drawn: the experts of a token, and the norm of its streams");
+        expect(number(model, "rows") > 10 && isTrue(model, "labelled") && isTrue(model, "moved"), "with the same values as text, and another token can be chosen");
+        expect(number(model, "overflow") == 0, "nothing overflows");
+        capture("model");
 
         const auto panel = reports.next("settings", 30s);
         std::printf("  settings: %s\n", panel.c_str());
@@ -204,6 +213,19 @@ struct Check {
             capture(name);
             previous = now;
         }
+
+        // A panel in a window of its own: that window shows it alone, and the page it left says so until it comes back.
+        detachPanel();
+        const auto detached = reports.next("detached", 30s);
+        std::printf("  detached: %s\n", detached.c_str());
+        expect(isTrue(detached, "alone") && isTrue(detached, "embedded") && number(detached, "overflow") == 0, "a panel detached opens in a native window, alone in it");
+        expect(isTrue(detached, "knowsPast"), "and shows what it knew of the request that ended before");
+        const auto figures = reports.next("detached", 30s);
+        std::printf("  detached: %s\n", figures.c_str());
+        expect(figures.find("\"panel\":\"model\"") != std::string::npos && number(figures, "drawn") >= 1, "the model panel draws its figures in a window of its own");
+        const auto docked = reports.next("docked", 30s);
+        std::printf("  docked: %s\n", docked.c_str());
+        expect(isTrue(docked, "saidAway") && isTrue(docked, "back"), "its place says where it went, and it comes back when its window is closed from the page");
     }
 };
 
@@ -298,11 +320,14 @@ int main(int argc, char** argv) {
         config.documentRoot = root;
         lm::app::App<Frontend> app{config};
         lm::app::bind(app);
-        const auto api = lm::app::bindApi(app);
+        const auto windows = lm::app::bindWindows(app);
+        const auto api     = lm::app::bindApi(app);
         app.cppFunction("check.report", [&reports](const std::string& name, const std::string& data) {
             reports.add(name, data);
             return true;
         });
+
+        check.detachPanel = [ask = app.broadcast("check.detach")]() mutable { ask(); };
 
         std::thread driver([&] {
             try {

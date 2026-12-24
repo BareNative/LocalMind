@@ -112,3 +112,4 @@ qui suit les choix existants n'en demande pas.
 | [0091](0091-envoyer-les-experts-d-un-morceau-en-une-fois.md) | Envoyer en une fois les experts d'un morceau de prompt | proposée |
 | [0092](0092-reprendre-un-jeton-avec-la-projection-des-experts.md) | Reprendre un jeton avec la projection de ses experts, et ne pas rejouer les programmes Vulkan | proposée |
 | [0093](0093-mesurer-le-rejeu-et-la-preparation-des-programmes-vulkan.md) | Préparer le programme Vulkan suivant pendant que la carte calcule, sans rejouer les commandes | proposée |
+| [0094](0094-un-panneau-pour-ce-que-le-modele-calcule.md) | Montrer ce que le modèle calcule dans un panneau détachable, qui interroge les services | proposée |

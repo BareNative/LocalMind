@@ -54,6 +54,8 @@ la répartition sur trois niveaux de stockage praticable. Il exécute aussi les 
 
 ![Panneaux de suivi d'une requête : raisonnement, moteur et outils](images/live.png)
 
+**Dans le modèle** : à la demande, les experts que chaque token emploie, où ils ont été calculés, et la force de chaque flux du résiduel le long des couches. Chacun de ces panneaux peut passer dans sa propre fenêtre.
+
 ## État
 
 | Partie | État |

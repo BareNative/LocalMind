@@ -108,6 +108,48 @@ const Scenario keeping{"A probe keeps the last tokens and forgets those taken ba
     });
 }};
 
+const Scenario telling{"A view of a probe hears of each token once, and of those that changed", [] {
+    given("a probe of four tokens and a view that knows nothing", [] {
+        then("it gets the complete tokens a few at a time, those read again once more, and starts again with another opening", [] {
+            insight::Probe       probe(4);
+            const insight::Shape shape{.layers = 1, .streams = 1, .routedLayers = 1, .expertsPerToken = 1, .experts = 8};
+            probe.open(shape);
+            const auto read = [&](std::uint64_t position, std::size_t count) {
+                probe.begin(position, count);
+                probe.end();
+            };
+            read(0, 3);
+            auto news = probe.since(0, 0, 2);
+            expect(news.tokens.size() == 2 && news.more && news.shape == shape && news.tokens[1].position == 1, "two at most, and it is told that others wait");
+            const auto opened = news.opened;
+            news              = probe.since(opened, news.serial, 2);
+            expect(news.tokens.size() == 1 && !news.more && news.first == 0 && news.end == 3, "then the last, and the positions that are kept");
+            auto known = news.serial;
+            expect(probe.since(opened, known, 2).tokens.empty() && probe.since(opened, known, 2).serial == known, "nothing new is nothing to read");
+
+            probe.begin(3, 1);
+            news = probe.since(opened, known, 8);
+            expect(news.tokens.empty() && !news.more && news.end == 3, "a token being read is not told");
+            probe.end();
+            read(1, 1);
+            news = probe.since(opened, known, 8);
+            expect(news.tokens.size() == 1 && news.tokens[0].position == 1 && news.end == 2, "a position read again is new, and what followed it is gone");
+            known = news.serial;
+            probe.truncate(1);
+            news = probe.since(opened, known, 8);
+            expect(news.tokens.empty() && news.end == 1, "a token taken back is told by the end alone");
+            read(1, 6);
+            news = probe.since(opened, known, 8);
+            expect(news.tokens.size() == 4 && news.first == 3 && news.end == 7, "a view that comes late gets what is still kept");
+
+            probe.open(shape);
+            read(0, 1);
+            news = probe.since(opened, news.serial, 8);
+            expect(news.opened != opened && news.tokens.size() == 1, "after another opening, everything is new");
+        });
+    });
+}};
+
 const Scenario onCpu{"A probe on the CPU shows the same token by token and in one pass, and changes no logit", [] {
     given("a synthetic NemoChonk checkpoint", [] {
         then("the norms and the experts of every layer are there, and the bits are those of a generation without it", [] {

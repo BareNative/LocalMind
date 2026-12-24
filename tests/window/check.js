@@ -22,10 +22,27 @@ function layout() {
         composerInside: send.width > 0 && send.left >= 0 && send.right <= innerWidth };
 }
 
-try {
+// The page of a detached panel is this one with its panel named: it only tells what it shows.
+const alone = new URLSearchParams(location.search).get("panel");
+if (alone) {
+    await webFront.ready;
+    await until(() => document.querySelector(".panel"));
+    const text = () => document.querySelector(".panel .stream")?.textContent ?? "";
+    for (let waited = 0; alone === "reasoning" && !text() && waited < 100; ++waited) await sleep(20);
+    const shown = [...document.querySelectorAll(".panel, main > section, header.top")].filter(e => e.getClientRects().length > 0);
+    // Only the connection of a native window is answered by the window service.
+    const embedded = await webFront.cppFunction("webfront.services.window.features")().then(() => true, () => false);
+    for (let waited = 0; alone === "model" && !document.querySelector(".streams polyline") && waited < 100; ++waited) await sleep(20);
+    await report("detached", { panel: alone, drawn: document.querySelectorAll(".streams polyline").length, alone: shown.length === 2 && !!element(`panel-${alone}`), embedded, knowsPast: text().includes("Looking at"), ...layout() });
+}
+
+else try {
     await webFront.ready;
     report("ready", layout());
     await until(() => !element("send").disabled);
+
+    element("model-on").click();   // what the model computes is only recorded once asked for, from the next request on
+    await until(() => /prochaine requête/.test(element("panel-model").textContent));
 
     const messages = element("messages");
     let updates = 0, seen = "";
@@ -42,6 +59,26 @@ try {
     element("chat-form").requestSubmit();
     await until(() => /tokens\/s|Erreur/.test(messages.textContent));
     await report("chat", { updates, text: messages.textContent.slice(-600), failed: messages.textContent.includes("Erreur"), ...layout() });
+
+    // The model panel: a token of the request, its experts drawn on the grid, the norms of each stream, and the same as text.
+    const model = element("panel-model"), marked = () => {
+        const grid = model.querySelector("canvas"), pixels = grid.getContext("2d").getImageData(0, 0, grid.width, grid.height).data;
+        let found = 0;
+        for (let i = 0; i < pixels.length; i += 4) if (Math.max(pixels[i], pixels[i + 1], pixels[i + 2]) - Math.min(pixels[i], pixels[i + 1], pixels[i + 2]) > 90) ++found;
+        return found;
+    };
+    model.scrollIntoView();
+    await until(() => model.querySelectorAll(".streams polyline").length > 0);
+    await sleep(1500);   // the last tokens
+    model.querySelector("details").open = true;
+    await until(() => model.querySelectorAll("tbody tr").length > 0);
+    const slider = model.querySelector("input[type=range]"), latest = model.querySelector("output").textContent;
+    slider.value = "0";
+    slider.dispatchEvent(new Event("input"));
+    await report("model", { tokens: Number(slider.max) + 1, marked: marked(), streams: model.querySelectorAll(".streams polyline").length, rows: model.querySelectorAll("tbody tr").length,
+        labelled: !!model.querySelector("canvas[aria-label]"), moved: latest !== model.querySelector("output").textContent, ...layout() });
+    await sleep(300);
+    model.querySelector("details").open = false;
 
     // The settings panel shows every setting the services declare, each with its mode, and nothing overflows.
     element("settings").scrollIntoView();
@@ -63,6 +100,28 @@ try {
     charts.at(-1).scrollIntoView();
     await report("effects", { rows: charts.at(-1).querySelectorAll(".crow").length, gains: charts.at(-1).querySelectorAll(".dfill.gain").length, losses: charts.at(-1).querySelectorAll(".dfill.loss").length,
         verdicts: [...charts.at(-1).querySelectorAll("tbody tr td:last-child")].filter(c => /plus (lente|rapide)/.test(c.textContent)).length, unmeasured: charts.at(-1).querySelectorAll(".unmeasured").length, ...layout() });
+
+    // A panel goes to its own window, then comes back; the driver asks for it last, since it takes seconds: without a window manager
+    // (Xvfb), GTK 4.22 takes the first window for hidden after two or three, and its page hears of no resize any more. A refusal is
+    // told by a dialog, which nobody would answer here.
+    globalThis.alert = message => report("error", { message });
+    globalThis.check = { async detach() {
+        const panelHere = element("panel-reasoning");
+        panelHere.scrollIntoView();
+        panelHere.querySelector(".detach").click();
+        await until(() => panelHere.classList.contains("is-away"));
+        const saidAway = panelHere.querySelector(".away").getClientRects().length > 0 && panelHere.querySelector(".panel-body").getClientRects().length === 0;
+        await sleep(2500);   // its page loads, asks for what was said and reports
+        panelHere.querySelector(".attach").click();
+        await until(() => !panelHere.classList.contains("is-away"));
+        // The model panel reads its figures from the services, in the window it goes to as in the page.
+        element("panel-model").querySelector(".detach").click();
+        await until(() => element("panel-model").classList.contains("is-away"));
+        await sleep(2500);
+        element("panel-model").querySelector(".attach").click();
+        await until(() => !element("panel-model").classList.contains("is-away"));
+        await report("docked", { saidAway, back: panelHere.querySelector(".panel-body").getClientRects().length > 0, ...layout() });
+    } };
 
     let pending = 0;
     addEventListener("resize", () => {
