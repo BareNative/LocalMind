@@ -19,6 +19,8 @@ let relay = () => {};   // says something to the other windows of the interface
 
 /** Gives the panels the way to call the services, and to reach the other windows (app.js owns the bridge). */
 export function connect(call, tell) { service = call; relay = tell; }
+/** A call to the services, for the panels that live in a file of their own. */
+export const askServices = (method, args) => service(method, args);
 
 /** Registers a panel: `build()` returns its body, `onEvent(event)` updates it, `save()` gives what it knows as JSON and `restore(state)`
     takes it in the window it is detached into, whose size `width` and `height` are. `onShown(shown)`, if any, hears of the panel leaving this

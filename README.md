@@ -56,7 +56,7 @@ The interface is currently in French.
 
 ![Panels following a request: reasoning, engine and tools](docs/images/live.png)
 
-**Inside the model**: on request, the experts each token goes through, where they were computed, and the strength of each residual stream along the layers. Any of these panels can move to a window of its own.
+**Inside the model**: on request, the experts each token goes through, where they were computed, and the strength of each residual stream along the layers. A second switch adds the latent space: a cloud of the tokens from their hidden states, and what the model would answer if it stopped at each layer. It shows the text of the tokens; the states stay in memory and are forgotten when the view closes. Any of these panels can move to a window of its own.
 
 ## Status
 

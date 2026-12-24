@@ -56,7 +56,7 @@ Die Oberfläche ist derzeit auf Französisch.
 
 ![Bereiche zur Verfolgung einer Anfrage: Gedankengang, Engine und Werkzeuge](images/live.png)
 
-**Im Modell**: auf Wunsch die Experten, die jedes Token durchläuft, wo sie berechnet wurden, und die Stärke jedes Residualstroms entlang der Schichten. Jeder dieser Bereiche lässt sich in ein eigenes Fenster verschieben.
+**Im Modell**: auf Wunsch die Experten, die jedes Token durchläuft, wo sie berechnet wurden, und die Stärke jedes Residualstroms entlang der Schichten. Ein zweiter Schalter fügt den latenten Raum hinzu: eine Punktwolke der Tokens aus ihren verborgenen Zuständen und das, was das Modell antworten würde, wenn es nach jeder Schicht anhielte. Er zeigt den Text der Tokens; die Zustände bleiben im Arbeitsspeicher und werden vergessen, wenn die Ansicht geschlossen wird. Jeder dieser Bereiche lässt sich in ein eigenes Fenster verschieben.
 
 ## Stand
 

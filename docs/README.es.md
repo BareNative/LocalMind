@@ -56,7 +56,7 @@ La interfaz está por ahora en francés.
 
 ![Paneles de seguimiento de una petición: razonamiento, motor y herramientas](images/live.png)
 
-**Dentro del modelo**: a petición, los expertos por los que pasa cada token, dónde se calcularon y la intensidad de cada flujo residual a lo largo de las capas. Cada uno de estos paneles puede pasar a su propia ventana.
+**Dentro del modelo**: a petición, los expertos por los que pasa cada token, dónde se calcularon y la intensidad de cada flujo residual a lo largo de las capas. Un segundo interruptor añade el espacio latente: una nube de los tokens según sus estados ocultos, y lo que el modelo respondería si se detuviera en cada capa. Muestra el texto de los tokens; los estados se quedan en memoria y se olvidan al cerrar la vista. Cada uno de estos paneles puede pasar a su propia ventana.
 
 ## Estado
 

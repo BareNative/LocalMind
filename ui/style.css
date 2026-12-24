@@ -345,3 +345,19 @@ canvas.routes { width: 100%; display: block; flex: none; }
 .model-table caption { text-align: left; padding: 4px 0; }
 .model-table th, .model-table td { text-align: left; padding: 3px 8px 3px 0; border-bottom: 1px solid var(--line); vertical-align: top; }
 .model-table .num { font-variant-numeric: tabular-nums; }
+.latent { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(100%, 380px), 1fr)); gap: 18px; margin-top: 8px; }
+.latent[hidden] { display: none; }
+.latent figure { margin: 0; min-width: 0; display: flex; flex-direction: column; gap: 8px; }
+.latent figcaption { font-size: 12.5px; }
+.cloud svg { display: block; max-width: 100%; background: var(--panel2); border-radius: 8px; }
+.cloud circle { fill: var(--text); }
+.cloud .ring { fill: none; stroke: var(--text); stroke-width: 2; }
+.cloud .name { fill: var(--text); font-size: 12px; font-weight: 600; paint-order: stroke; stroke: var(--panel2); stroke-width: 3; }
+.cloud .tick { fill: var(--dim); font-size: 10px; }
+.sw.ringed { background: none; border: 2px solid var(--text); border-radius: 50%; }
+.reading { max-height: 520px; overflow: auto; }
+.lens td { background: color-mix(in srgb, var(--text) var(--sure, 0%), transparent); padding-left: 6px; white-space: nowrap; max-width: 130px; overflow: hidden; text-overflow: ellipsis; }
+.lens td.final .word { text-decoration: underline; text-underline-offset: 3px; font-weight: 600; }
+.lens td .dim { font-variant-numeric: tabular-nums; color: var(--text); }
+.lens tr.chosen th { box-shadow: inset 3px 0 var(--text); padding-left: 8px; }
+.lens thead th { position: sticky; top: 0; background: var(--panel); }

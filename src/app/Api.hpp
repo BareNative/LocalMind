@@ -71,6 +71,23 @@ struct ModelNews {
 /// the next request on, and stops with the first one that comes ten seconds after the last call. Never blocks.
 ModelNews modelNews(double opened, double serial);
 
+/// The tokens whose hidden states are kept, seen from the plane that spreads them most (docs/adr/0095). Unlike ModelNews, it holds the text
+/// of these tokens: a page only asks for it when its user wants to see it.
+struct ModelCloud {
+    std::string   state;                    // as ModelNews; "unsupported" also for a model whose states cannot be read
+    double        opened = 0, serial = 0;   // of the probe (ModelNews), and of the last token of the cloud
+    bool          same   = false;           // the cloud the view has is still right: the arrays are left empty
+    std::uint32_t capacity = 0;             // tokens whose states are kept at most
+    double        share = 0;                // of the variance of the states, what the plane shows: 0 to 1
+    std::vector<double> positions;          // oldest first
+    std::vector<float>  x, y;
+    std::string         words;              // JSON: the text of each token, in the same order
+};
+
+/// The cloud after `layer`, from 0 on; `opened` and `serial` are those of the cloud the view has for this layer, or 0. Asking is what makes the engine keep the states, in memory only, from the next token on; ten
+/// seconds without a call and they are forgotten. Never waits for the engine.
+ModelCloud modelCloud(double layer, double opened, double serial);
+
 /// Runs `method` with its JSON `arguments` on a worker thread and hands the JSON result to `done`
 /// ({"error": "..."} on failure). Never blocks the caller: network and disk work happen on the worker.
 ///
@@ -101,6 +118,10 @@ ModelNews modelNews(double opened, double serial);
 ///   timeline  {enabled}                        while enabled, the engine records the spans of each generation and its record in the history
 ///                                              carries `criticalPath`: what the engine waited for, by queue, and the segments
 ///                                              (lm.timeline). It holds no word of the request
+///   modelReading {opened, position}            what the head of the model reads of a token after each layer, while modelCloud() is asked for:
+///                                              {layers: [[{text, probability}]]}, the likeliest first; {gone: true} when its states are
+///                                              no longer kept, {busy: true} when the engine cannot answer now. Between two tokens of a
+///                                              generation when there is one
 ///   history   {includeText}                   the last requests (timeline, prompt tokens reused, cache samples, result), oldest first;
 ///                                              the conversations are left out unless includeText is true
 ///   exportHistory {includeText}                the same as JSON lines: {jsonl, count}. Memory only, never written to disk by LocalMind
