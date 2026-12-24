@@ -811,6 +811,38 @@ void rowsOfWorkgroups(int vulkanIndex) {
         device->run(std::span(&one, 1));
         expect(difference(expectedTall.data(), givenTall.data(), many) < 1e-4, "and that of a very tall matrix");
     }
+    // The rows of a workgroup are free: below the 64 that take the columns by ranges, no count changes a bit.
+    const auto bits = [&](std::uint32_t rowsPerGroup) {
+        const auto                 device = opened(rowsPerGroup);
+        std::mt19937               random(71);
+        constexpr std::size_t      rows = 131, columns = 1824, latent = 96, hidden = 224;   // no whole number of turns, nor of workgroups
+        const auto                 x       = drawn(random, columns, 1.0F);
+        const auto                 weights = halves(random, rows * columns, 0.5F);
+        const auto                 bytes   = [&](std::size_t count, unsigned low, unsigned range) {
+            std::vector<std::uint8_t> out(count);
+            for (auto& b : out) b = static_cast<std::uint8_t>(low + random() % range);
+            return out;
+        };
+        const auto codes = bytes(rows * columns, 0, 0x7F), exponents = bytes(rows * columns / 32, 115, 10);
+        const auto w1 = bytes(hidden * latent / 2, 0, 256), s1 = bytes(hidden * latent / 32, 118, 6), w2 = bytes(latent * hidden / 2, 0, 256), s2 = bytes(latent * hidden / 32, 116, 6);
+        std::vector<float> out(2 * rows + latent);
+        const lm::compute::Operation products[] = {{device->addMatrix(weights.data(), rows, columns), x.data(), out.data()},
+                                                   {device->addMatrixFp8(codes.data(), exponents.data(), rows, columns), x.data(), out.data() + rows}};
+        device->run(products);
+        device->configureExperts(latent, hidden, 16.0F, true, 1);
+        const lm::compute::Device::ExpertUpload upload[] = {{0, w1.data(), s1.data(), w2.data(), s2.data()}};
+        device->storeExperts(upload);
+        const std::uint32_t slot[] = {0};
+        device->submitExperts(slot, x.data());
+        device->collectExperts(out.data() + 2 * rows);
+        return out;
+    };
+    const auto one = bits(1);
+    for (const std::uint32_t rowsPerGroup : {2U, 7U, 32U, 63U}) {
+        const auto context = info(std::to_string(rowsPerGroup).c_str());
+        const auto other   = bits(rowsPerGroup);
+        expect(std::memcmp(one.data(), other.data(), one.size() * sizeof(float)) == 0, "the bits of one row per workgroup, for the trunk and for the experts");
+    }
     const std::uint32_t chosen = opened(0)->rowsPerGroup();
     expect(chosen == 1 || chosen == 64, "without a choice, one of the counts that were measured");
     bool refused = false;

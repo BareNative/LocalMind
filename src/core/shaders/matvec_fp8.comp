@@ -11,7 +11,8 @@
 // workgroups share the rows and the columns as in matvec_bf16.comp.
 #version 450
 layout(local_size_x = 64) in;
-layout(constant_id = 2) const uint ROWS = 64u;   // of the matrix, that a workgroup computes: at most 64
+layout(constant_id = 2) const uint ROWS = 64u;   // of the matrix, that a workgroup computes: at most 64. Free: it changes no bit
+layout(constant_id = 3) const bool inTurn = false;   // the columns, sixteen for each invocation; else a range for each. Part of the arithmetic: the order of the sums (docs/adr/0083)
 layout(constant_id = 0) const uint HALTABLE = 0u;   // of a program that stops at its flag
 layout(std430, set = 0, binding = 0) readonly buffer Weights { uint w[]; };
 layout(std430, set = 0, binding = 0) readonly buffer Blocks { uvec4 w4[]; };   // the same, sixteen codes at a time
@@ -37,8 +38,6 @@ float value(uint code) {
 
 /// The scale of a block of 32 weights.
 float scaleOf(uint scaleBase, uint block) { return uintBitsToFloat(((w[scaleBase + block / 4u] >> ((block % 4u) * 8u)) & 0xFFu) << 23u); }
-
-const bool inTurn = ROWS < 64u;   // the columns, sixteen for each invocation; else a range for each
 
 /// lm::kernels::roundBf16, when the program asks for it (Program::matvec): what a step of its own would do, without its barrier.
 float stored(float value) {

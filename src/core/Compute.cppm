@@ -348,8 +348,8 @@ inline constexpr std::uint32_t maxRowsPerGroup = 64;
 /// Opens the adapter of that Vulkan index (see lm.hw); throws std::runtime_error with the reason when it cannot.
 /// `bindingRange`, when not zero, lowers the bytes one binding of the weights or of the working memory may take below what the
 /// adapter reports, for the tests of adapters that bind little. `rowsPerGroup`, from 1 to maxRowsPerGroup, is the rows of a matrix one
-/// workgroup computes (0: what LocalMind chooses): few keep more of a large card busy, many read less memory at a time. The order of
-/// the sums depends on it, so the last bits of the results do too.
+/// workgroup computes (0: what LocalMind chooses): few keep more of a large card busy, many read less memory at a time. Every
+/// count below 64 gives the same bits; at 64 the invocations share the columns another way, and the last bits differ (docs/adr/0083).
 std::unique_ptr<Device> open(int vulkanIndex, std::uint64_t bindingRange = 0, HostMemory hostMemory = HostMemory::asFound, std::uint32_t rowsPerGroup = 0);
 /// Opens the device of that index of lm::hip::runtime(); throws std::runtime_error with the reason when it cannot. The host memory it
 /// shares is always coherent, and an address has 64 bits there: neither HostMemory nor a binding range applies.
