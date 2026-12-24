@@ -151,10 +151,11 @@ const Scenario denseOnDevice{"A dense model split between the device and the CPU
     bool       any         = false;
     for (const auto& gpu : adapters()) any = any || gpu.kind != lm::hw::GpuKind::software || softwareGpu;
     if (!any) skip("no Vulkan device (LOCALMIND_TEST_SOFTWARE_GPU=1 runs it on a software one)");
-    given("a dense checkpoint in BF16, then one in FP8, all of the layers on the device, then all but one", [] {});
+    given("a dense checkpoint in BF16, one in FP8, and one with routed experts, whole on the device, then short of a byte", [] {});
     then("the logits are close to those of the CPU and the greedy text is the same", [] {
         const bool softwareGpu = std::getenv("LOCALMIND_TEST_SOFTWARE_GPU") != nullptr;
-        for (const std::string path : {"window/hf", "fp8/mistral"}) {
+        for (const std::string path : {"window/hf", "fp8/mistral", "mixture/mistral"}) {
+            const bool mixture     = path.starts_with("mixture");
             const auto info        = lm::model::inspectDirectory(std::string(LOCALMIND_TEST_DATA) + "/dense/" + path);
             const auto reference   = referenceOf(path.substr(0, path.find('/')));
             const auto greedy      = [](lm::engine::Engine& engine) {
@@ -186,10 +187,21 @@ const Scenario denseOnDevice{"A dense model split between the device and the CPU
                 onGpu.deviceApi        = gpu.api;
                 const auto all         = loadAsAsked(info, onGpu);
                 const auto description = all->description();
-                expect(description["layersOnDevice"].asInt() == 3, "every layer is on the device");
+                expect(description["layersOnDevice"].asInt() == 3 && description["expertsOnDevice"].asInt() == (mixture ? 24 : 0), "every layer is on the device, with its experts");
                 onGpu.vramBudgetBytes = static_cast<std::uint64_t>(description["matrixBytes"].asNumber()) - 1;
                 const auto some       = loadAsAsked(info, onGpu);
-                expect(some->description()["layersOnDevice"].asInt() == 2, "one layer stays on the CPU when the budget lacks a byte");
+                if (mixture) expect(some->description()["layersOnDevice"].asInt() == 3 && some->description()["expertsOnDevice"].asInt() == 23, "one expert stays on the CPU when the budget lacks a byte");
+                else expect(some->description()["layersOnDevice"].asInt() == 2, "one layer stays on the CPU when the budget lacks a byte");
+                if (mixture) {   // the experts the profile ranks first are those the device holds
+                    onGpu.vramBudgetBytes = 0;
+                    onGpu.deviceExperts   = 2;
+                    onGpu.expertProfile.assign(24, 0.0F);
+                    onGpu.expertProfile[1 * 8 + 5] = 3, onGpu.expertProfile[2 * 8 + 1] = 2;
+                    const auto ranked = loadAsAsked(info, onGpu);
+                    expect(ranked->description()["expertsOnDevice"].asInt() == 2 && greedy(*ranked) == text, "two experts of a profile on the device, the same text");
+                    onGpu.expertProfile.clear();
+                    onGpu.deviceExperts = static_cast<std::size_t>(-1);
+                }
                 // The device adds the terms of a product in another order than the CPU: close, not the same bits.
                 float largest = 0, worst = 0;
                 for (auto* engine : {all.get(), some.get()}) {
@@ -247,6 +259,16 @@ const Scenario denseRefusals{"The dense engine refuses a model it would compute 
             for (const auto& [key, value] : lm::Json::parse(other).members()) info.parameters.set(key, value);
             expect(refused(info) && !offered(info), "another quantisation, or a latent attention, is not");
         }
+        const auto mixture = lm::model::inspectDirectory(std::string(LOCALMIND_TEST_DATA) + "/dense/mixture/mistral");
+        expect(!refused(mixture) && offered(mixture), "latent attention and routed experts are read together");
+        for (const char* other : {R"({"moe":null})", R"({"kv_lora_rank":null})", R"({"n_kv_heads":2})"}) {
+            auto info = mixture;
+            for (const auto& [key, value] : lm::Json::parse(other).members()) info.parameters.set(key, value);
+            expect(refused(info), "one without the other, or grouped with it, is not");
+        }
+        auto grouped = mixture;
+        grouped.parameters.set("moe", lm::Json(mixture.parameters["moe"]).set("num_expert_groups", 2));
+        expect(refused(grouped), "nor experts chosen by groups");
         auto unscaled = eight;
         std::erase_if(unscaled.tensors, [](const lm::model::Tensor& t) { return t.name == "layers.1.attention.wk.qscale_act"; });
         expect(refused(unscaled), "nor FP8 weights without a scale");

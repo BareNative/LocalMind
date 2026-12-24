@@ -494,12 +494,17 @@ namespace {
             if (!(g.latentRank > 0 ? placeWhole({&l.wqDown, &l.wqUp, &l.wkvDown, &l.wo, &l.w1, &l.w2, &l.w3}) : placeWhole({&l.wq, &l.wk, &l.wv, &l.wo, &l.w1, &l.w2, &l.w3}))) break;
             ++layersOnDevice;
         }
-        // What is left holds experts, the same number in every layer as far as it goes: a token goes through all the layers.
-        for (std::size_t e = 0; layersOnDevice == layers.size() && e < g.experts; ++e)
-            for (auto& l : layers) {
-                if (expertsOnDevice >= options.deviceExperts || !placeWhole({&l.experts[e].w1, &l.experts[e].w2, &l.experts[e].w3})) return;
-                ++expertsOnDevice;
-            }
+        if (g.experts == 0 || layersOnDevice < layers.size()) return;
+        // What is left holds experts, and they stay: those the profile of earlier sessions ranks first or, without one, the same number in
+        // every layer, for a token goes through all of them.
+        std::vector<std::size_t> order(layers.size() * g.experts);   // layer * experts + expert
+        for (std::size_t i = 0; i < order.size(); ++i) order[i] = i % layers.size() * g.experts + i / layers.size();
+        if (options.expertProfile.size() == order.size()) std::ranges::stable_sort(order, std::greater{}, [&](std::size_t key) { return options.expertProfile[key]; });
+        for (const std::size_t key : order) {
+            DenseExpert& expert = layers[key / g.experts].experts[key % g.experts];
+            if (expertsOnDevice >= options.deviceExperts || !placeWhole({&expert.w1, &expert.w2, &expert.w3})) break;
+            ++expertsOnDevice;
+        }
     }
 
     void Dense::products(std::size_t all, std::span<const DenseProduct> batch) {

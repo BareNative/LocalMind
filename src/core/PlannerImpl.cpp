@@ -420,6 +420,57 @@ Plan place(const model::ModelInfo& model, const Machine& machine, const Request&
         if (plan.profiled) plan.notes.push_back("Parts des lectures d'experts tirées du profil d'usage mesuré sur ce modèle.");
         if (plan.drafter && seconds > 0) seconds /= 1.1;   // measured on a Ryzen 9 3900X (README)
     }
+    else if (a.family == model::Family::mistralMixture && w.expertCount > 0 && w.bytesPerExpert > 0) {
+        // What EngineDense.cpp does: the head, the layers without their experts, then experts fill the card at load; the attention caches and
+        // the matrices of the latent vectors are read by the CPU; the experts that are not on the card stay in the mapped files.
+        const Json&         p      = model.parameters;
+        const auto          size   = [&](const char* name) { return static_cast<std::uint64_t>(std::clamp<std::int64_t>(p[name].asInt(0), 0, 1 << 20)); };
+        const std::uint64_t rank   = size("kv_lora_rank"), turned = size("qk_rope_head_dim");
+        const std::uint64_t latent = a.layers * size("n_heads") * (size("qk_nope_head_dim") + size("v_head_dim")) * rank * 2;
+        const std::uint64_t cache  = request.contextTokens * a.layers * (rank * 2 + turned * 4) + latent;
+        const auto          held   = [](std::uint64_t bytes) { return bytes + bytes / 32; };   // with the exponents the FP8 kernels read
+        const bool          head   = machine.hasGpu && take(vram, w.headBytes);
+        const bool          trunk  = head && take(vram, held(w.trunkBytes));
+        if (head) add("Tête de sortie", Tier::vram, w.headBytes, "lue à chaque token");
+        if (trunk) add("Couches sans leurs experts routés", Tier::vram, held(w.trunkBytes), "attention, expert partagé, routeurs ; lues à chaque token");
+        const std::uint64_t onHost = cache + (head ? 0 : w.headBytes) + (trunk ? 0 : w.trunkBytes);
+        if (machine.hasGpu && !trunk) plan.notes.push_back("Les couches (" + gib(held(w.trunkBytes)) + ") ne tiennent pas toutes dans la mémoire du GPU : le CPU calcule le reste.");
+        if (take(ram, onHost)) add(trunk ? "Cache d'attention (" + std::to_string(request.contextTokens) + " tokens)" : "Couches, tête et cache d'attention", Tier::ram, onHost, "lu par le CPU");
+        else {
+            plan.fits = false;
+            plan.notes.push_back("Le cache d'attention de ce contexte et ce que le CPU calcule (" + gib(onHost) + ") ne tiennent pas en mémoire.");
+        }
+        if (take(ram, w.embeddingBytes)) add("Table d'embeddings", Tier::ram, w.embeddingBytes, "une ligne par token");
+        else add("Table d'embeddings", Tier::ssd, w.embeddingBytes, "une ligne par token");
+        if (w.visionBytes > 0) add("Encodeur vision", Tier::ssd, w.visionBytes, "non chargé : ce modèle ne lit que du texte ici");
+
+        const std::uint64_t per = w.bytesPerExpert;
+        plan.expertsVram        = trunk ? static_cast<std::uint32_t>(std::min<std::uint64_t>(w.expertCount, vram / held(per))) : 0;
+        take(vram, std::uint64_t{plan.expertsVram} * held(per));
+        plan.expertsRam = static_cast<std::uint32_t>(std::min<std::uint64_t>(w.expertCount - plan.expertsVram, ram / per));
+        take(ram, std::uint64_t{plan.expertsRam} * per);
+        plan.expertsSsd = w.expertCount - plan.expertsVram - plan.expertsRam;
+        plan.profiled   = request.expertShare.size() == w.expertCount;
+        add("Experts routés sur le GPU", Tier::vram, std::uint64_t{plan.expertsVram} * held(per), std::to_string(plan.expertsVram) + (plan.profiled ? " experts, les plus sollicités" : " experts, autant dans chaque couche"));
+        add("Experts routés · cache de fichiers", Tier::ram, std::uint64_t{plan.expertsRam} * per, std::to_string(plan.expertsRam) + " experts, calculés par le CPU");
+        add("Experts routés · SSD", Tier::ssd, std::uint64_t{plan.expertsSsd} * per, std::to_string(plan.expertsSsd) + " experts, relus à la demande");
+
+        // Without a profile the experts of the card are any of them, and serve their share; the file cache keeps the last ones read.
+        const auto   share = [&](std::uint32_t experts) { return experts == 0 ? 0.0 : experts >= w.expertCount ? 1.0 : static_cast<double>(request.expertShare[experts - 1]); };
+        const double rest  = static_cast<double>(w.expertCount - plan.expertsVram);
+        plan.hitVram       = plan.profiled ? share(plan.expertsVram) : static_cast<double>(plan.expertsVram) / w.expertCount;
+        plan.hitRam        = plan.profiled ? share(plan.expertsVram + plan.expertsRam) - plan.hitVram : rest > 0 ? (1 - plan.hitVram) * hitRate(plan.expertsRam / rest) : 0;
+        plan.hitSsd        = std::max(0.0, 1.0 - plan.hitVram - plan.hitRam);
+        const double reads = static_cast<double>(a.moeLayers) * a.expertsPerToken * static_cast<double>(per);
+        plan.bytesPerTokenVram = static_cast<double>((head ? w.headBytes : 0) + (trunk ? w.trunkBytes : 0)) + reads * plan.hitVram;
+        plan.bytesPerTokenRam  = static_cast<double>((head ? 0 : w.headBytes) + (trunk ? 0 : w.trunkBytes)) + reads * (plan.hitRam + plan.hitSsd);
+        plan.bytesPerTokenSsd  = reads * plan.hitSsd;
+        if (plan.bytesPerTokenVram > 0) seconds += plan.bytesPerTokenVram / gpuRate;
+        seconds += plan.bytesPerTokenRam / expertRate + plan.bytesPerTokenSsd / ssdRate;
+        if (plan.expertsSsd > 0)
+            plan.notes.push_back(std::to_string(plan.expertsSsd) + " experts restent sur le SSD : environ " + std::to_string(static_cast<int>(plan.hitSsd * 100)) + " % des lectures d'experts y passent.");
+        if (plan.profiled) plan.notes.push_back("Parts des lectures d'experts tirées du profil d'usage mesuré sur ce modèle.");
+    }
     else if (!w.layerBytes.empty()) {
         std::uint64_t gpuBytes = 0, cpuBytes = 0, ssdBytes = 0;
         unsigned      gpuLayers = 0, cpuLayers = 0;

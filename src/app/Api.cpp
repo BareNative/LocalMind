@@ -257,7 +257,7 @@ namespace {
 
     /// The memory of the expert arena: none while every routed expert fits in memory, else what the plan leaves for them.
     std::uint64_t arenaOf(const plan::Plan& plan, const model::ModelInfo& info) {
-        if (plan.expertsSsd == 0) return 0;
+        if (plan.expertsSsd == 0 || info.architecture.family == model::Family::mistralMixture) return 0;   // its engine reads the mapped files
         return std::max<std::uint64_t>(std::uint64_t{plan.expertsRam} * info.weights.bytesPerExpert, 1);
     }
 
@@ -468,7 +468,8 @@ namespace {
         context.cores   = s.inventory.cpu.physicalCores;
         context.threads = s.inventory.cpu.logicalCores;
         if (info) {
-            context.experts = info->architecture.moeLayers > 0;
+            context.placed  = info->architecture.family == model::Family::mistralMixture;
+            context.experts = info->architecture.moeLayers > 0 && !context.placed;
             context.drafter = info->architecture.drafter;
         }
         return context;
