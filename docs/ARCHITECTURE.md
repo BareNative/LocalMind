@@ -66,7 +66,7 @@ src/core/            le cœur, en modules C++23 (aucun en-tête propre ; les en-
   Tools.cppm           lm.tools      outils intégrés (date, lecture d'un dossier) et appels en attente d'approbation (ADR 0012)
   Engine.cppm          lm.engine     interface du moteur
     EngineNemoChonk.cpp                Mistral 5 : passage avant, cache d'experts
-    EngineDense.cpp                    Mistral denses (7B, Nemo, Small, Ministral, Ministral 3) : décodeur, dispositions Mistral et Hugging Face
+    EngineDense.cpp                    Mistral denses (7B, Nemo, Small, Ministral, Ministral 3) et Mistral Small 4 : décodeur, dispositions Mistral et Hugging Face
     EngineMock.cpp                     moteur scripté (vrai tokenizer, réponses fixes) pour les tests
   Compute.cppm         lm.compute    périphérique de calcul GPU
     ComputeVulkan.cpp                  Vulkan : arènes de poids, produits, programmes d'étapes enchaînées (ADR 0018), experts
@@ -251,6 +251,11 @@ tokens. La référence est `MistralForCausalLM` (`MinistralForCausalLM` pour la 
 
 **Ministral 3.** Dans la disposition Mistral, le moteur lit aussi des poids FP8 à une échelle par matrice, avec des activations arrondies en FP8, une RoPE
 étendue par YaRN et des requêtes qui grandissent avec la position (`llama_4_scaling`). La référence est `Ministral3ForCausalLM` (ADR 0087).
+
+**Mistral Small 4.** Le même moteur lit l'attention latente et les experts routés de Small 4 (ADR 0096). Les clés et les valeurs d'une position viennent d'un vecteur de 256
+composantes, commun aux têtes : le cache garde ce vecteur, tel que les produits le lisent, avec les 64 composantes de clé que la RoPE tourne, soit 768 octets par position et par couche. La partie
+routée est la somme de 4 experts sur 128, ajoutée à celle d'un expert partagé. La carte reçoit d'abord la tête et les couches sans leurs experts, puis des experts tant qu'il
+reste de la place, dans l'ordre du profil d'usage ; ils n'en bougent plus. Les autres sont lus par le processeur dans les fichiers projetés. La référence est `Mistral4ForCausalLM`.
 
 **Fichiers GGUF.** Un répertoire qui ne contient qu'un fichier GGUF d'architecture `llama` (celle des Mistral denses dans
 llama.cpp) se lit comme les deux autres dispositions : `inspectDirectory` lit l'en-tête du fichier (`lm.gguf`), donne aux

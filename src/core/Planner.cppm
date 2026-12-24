@@ -97,6 +97,9 @@ Machine describe(const hw::Inventory& inventory, const hw::Sample& now, const Js
 std::vector<Machine> presets();
 
 Plan place(const model::ModelInfo& model, const Machine& machine, const Request& request = {});
+/// What a plan keeps in the memory of the host whatever else is read: all of it but the experts, for a model whose engine leaves them in
+/// the file cache. On a unified memory the device must not take it.
+std::uint64_t reservedOnHost(const Plan& plan, const model::ModelInfo& model);
 
 /// Which candidate computes a model, and what each would do with it.
 struct Choice {

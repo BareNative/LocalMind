@@ -470,6 +470,16 @@ WeightSummary estimate(const Architecture& a, const Json& p, const std::vector<F
         s.trunkBytes              = s.totalBytes > known ? s.totalBytes - known : 0;
         s.trunkCompactBytes       = s.trunkBytes * 3 / 4;   // only a part of the trunk carries FP8 scales
     }
+    else if (a.family == Family::mistralMixture) {
+        s.bytesPerExpert = 3 * static_cast<std::uint64_t>(p["moe"]["expert_hidden_dim"].asInt()) * a.dim;   // w1, w2 and w3 in FP8
+        s.expertCount    = a.moeLayers * a.expertsPerLayer;
+        s.expertBytes    = s.bytesPerExpert * s.expertCount;
+        s.headBytes      = embedding;
+        s.embeddingBytes = embedding;
+        const std::uint64_t known = s.expertBytes + 2 * embedding;   // the vision encoder, a hundredth of the rest, counts with the trunk
+        s.trunkBytes              = s.totalBytes > known ? s.totalBytes - known : 0;
+        s.trunkCompactBytes       = s.trunkBytes;
+    }
     else if (a.layers > 0) {
         s.headBytes      = embedding;
         s.embeddingBytes = embedding;

@@ -20,7 +20,7 @@ faire (débits mémoire, PCIe, SSD), répartit les poids entre VRAM, RAM et SSD 
 
 La cible principale est **Mistral 5 Nano** (`mistralai/NemoChonk-Nano-95B-A7B-Preview` : 95 milliards de paramètres dont
 6,7 actifs par token, 59 Gio). C'est un mélange d'experts dont chaque token ne lit que 280 des 14 336 experts, ce qui rend
-la répartition sur trois niveaux de stockage praticable. Il exécute aussi les modèles Mistral denses (7B v0.3, Nemo, Small, Ministral, Ministral 3).
+la répartition sur trois niveaux de stockage praticable. Il exécute aussi les modèles Mistral denses (7B v0.3, Nemo, Small, Ministral, Ministral 3) et Mistral Small 4.
 
 Écrit en C++23 (modules), avec [WebFront](https://github.com/ambroise-leclerc/WebFront) pour l'interface et
 [cppmcache](https://github.com/ambroise-leclerc/cppmcache) comme cache de compilation.
@@ -75,7 +75,8 @@ la répartition sur trois niveaux de stockage praticable. Il exécute aussi les 
 | Profil d'usage des experts gardé d'une session à l'autre utilisé par le planificateur et pour remplir les caches d'experts au chargement ([ADR 0014](adr/0014-profil-d-usage-des-experts.md)) | fonctionne |
 | Experts routés d'un bloc lancés avant son mélangeur, pendant la génération ([ADR 0015](adr/0015-experts-lances-avant-le-melangeur.md)) | fonctionne ; 8 à 14 % de tokens/s en plus avec un GPU, aucun gain sans |
 | Images (PNG, JPEG) avec Mistral 5 Nano, dans l'interface, l'API et `--run --image` | fonctionne ; pour une image de 1024×768 sur la machine de développement, la réponse commence après environ 75 s, dont 12 dans l'encodeur vision sur le GPU ; sur le CPU, l'encodeur seul prend environ deux minutes et demie |
-| Modèles Mistral denses (7B v0.3, Nemo, Small, Ministral) | s'exécutent sur le CPU, les couches qui tiennent en VRAM sur le GPU ; logits comparés à `transformers`. les fichiers GGUF de ces modèles (Q8_0, Q6_K, Q4_K, [ADR 0019](adr/0019-lire-les-gguf-des-modeles-denses.md)) s'exécutent aussi, désignés par `dépôt:quantification` ; Mistral 7B Instruct v0.3 en Q4_K_M donne les mêmes mots sur le CPU et sur le GPU. Ministral 3 s'exécute à partir de ses poids FP8 publiés ([ADR 0087](adr/0087-lire-ministral-3-en-fp8.md)), en texte seulement. Pas encore Mistral Small 4 |
+| Modèles Mistral denses (7B v0.3, Nemo, Small, Ministral) | s'exécutent sur le CPU, les couches qui tiennent en VRAM sur le GPU ; logits comparés à `transformers`. les fichiers GGUF de ces modèles (Q8_0, Q6_K, Q4_K, [ADR 0019](adr/0019-lire-les-gguf-des-modeles-denses.md)) s'exécutent aussi, désignés par `dépôt:quantification` ; Mistral 7B Instruct v0.3 en Q4_K_M donne les mêmes mots sur le CPU et sur le GPU. Ministral 3 s'exécute à partir de ses poids FP8 publiés ([ADR 0087](adr/0087-lire-ministral-3-en-fp8.md)), en texte seulement |
+| Mistral Small 4 (119B, 128 experts par couche) | en texte seulement ; comparé à `transformers` sur un petit modèle aléatoire, pas encore exécuté avec ses poids publiés (121 Go) ; les experts qui ne tiennent pas en VRAM sont calculés par le CPU ([ADR 0096](adr/0096-mistral-small-4-dans-le-moteur-dense.md)) |
 
 ## Performances
 

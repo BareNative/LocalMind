@@ -260,7 +260,8 @@ struct Context {
     bool     hip      = false;   // LocalMind was built with HIP
     bool     metal    = false;   // the same with Metal
     bool     cuda     = false;   // the same with CUDA
-    bool     experts  = true;    // the model is a mixture of experts
+    bool     experts  = true;    // the model is a mixture of experts, whose engine moves them between the memories
+    bool     placed   = false;   // it is one, and its engine places them once, at load
     bool     drafter  = true;    // the model has a multi-token prediction head
     int      adapter  = -1;      // Vulkan index of the one the planner computes on
     unsigned cores    = 0;       // physical
@@ -296,6 +297,7 @@ std::vector<Json> candidates(const Setting& setting, const Context& context, con
 std::string unavailable(const Setting& setting, const Context& context, const Values& values = {}) {
     if (setting.needsGpu && !context.gpu) return "Aucun GPU utilisable par Vulkan sur cette machine.";
     if (setting.id == "deviceApi" && !context.hip && !context.metal && !context.cuda) return "LocalMind a été construit sans CUDA, HIP ni Metal : Vulkan pilote le GPU.";
+    if (setting.needsExperts && context.placed) return "Le moteur de ce modèle place ses experts une fois, au chargement.";
     if (setting.needsExperts && !context.experts) return "Ce modèle n'est pas un mélange d'experts.";
     if (setting.needsDrafter && !context.drafter) return "Ce modèle n'a pas de tête de prédiction multi-tokens.";
     if (!setting.dependsOn.empty() && values.get(setting.dependsOn).dump() == setting.dependsOff.dump())
