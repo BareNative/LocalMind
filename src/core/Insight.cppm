@@ -54,7 +54,7 @@ struct News {
 /// The tokens whose states are kept, seen from the plane that spreads them most: the first two principal components of what the head
 /// would read after a layer.
 struct Cloud {
-    std::uint64_t              opened = 0, serial = 0;   // of the probe, and of the last token
+    std::uint64_t              opened = 0, serial = 0;   // of the probe, and of the states it keeps: another one each time they change
     bool                       same   = false;           // nothing changed since the cloud the view knows: the rest is left empty
     std::vector<std::uint64_t> positions;                // oldest first
     std::vector<std::string>   words;                    // the text of each token
@@ -126,6 +126,7 @@ private:
     Shape              form;
     std::deque<Kept>   kept;
     std::size_t        holding = 0;   // of `kept`, those with their states
+    std::uint64_t      changes = 0;   // of the states a view can see
     std::atomic<std::uint64_t> stateBytes{0};
     std::uint64_t      openings = 0, begun = 0, complete = 0;   // serials: the last one begun, the last one whose figures are all there
 };

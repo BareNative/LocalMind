@@ -111,7 +111,7 @@ void Probe::open(const Shape& of) {
 void Probe::begin(std::uint64_t position, std::size_t count) {
     const std::scoped_lock lock(mutex);
     cut(position);
-    if (!kept.empty() && kept.back().token.position + 1 != position) kept.clear(), holding = 0;   // the engine started from a state kept earlier: positions follow each other
+    if (!kept.empty() && kept.back().token.position + 1 != position) kept.clear(), holding = 0, ++changes;   // the engine started from a state kept earlier: positions follow each other
     for (std::size_t t = 0; t < count; ++t) {
         Token token;
         token.position = position + t;
@@ -157,6 +157,7 @@ void Probe::end() {
         kept.pop_front();
     }
     complete = begun;
+    ++changes;
 }
 
 std::vector<Token> Probe::tokens(std::uint64_t position) const {
@@ -205,6 +206,7 @@ void Probe::makeRoom(std::size_t most) {
         of->word   = {};
         of->states = {};
         --holding;
+        ++changes;
     }
 }
 
@@ -248,18 +250,13 @@ Cloud Probe::cloud(std::size_t layer, std::uint64_t opened, std::uint64_t serial
         const std::scoped_lock lock(mutex);
         out.opened       = openings;
         const auto shown = [&](const Kept& of) { return !of.states.empty() && of.token.serial <= complete && layer < form.layers; };
-        // A token only leaves for another that comes, or with the last one: the same last token is the same cloud.
-        const auto last = std::find_if(kept.rbegin(), kept.rend(), shown);
-        if (last != kept.rend() && opened == openings && last->token.serial == serial) {
-            out.serial = serial;
-            out.same   = true;
-            return out;
-        }
+        out.serial       = changes;
+        out.same         = opened == openings && serial == changes;
+        if (out.same) return out;
         for (const auto& of : kept) {
             if (!shown(of)) continue;
             out.positions.push_back(of.token.position);
             out.words.push_back(of.word);
-            out.serial      = of.token.serial;
             const auto from = of.states.begin() + static_cast<std::ptrdiff_t>(layer * form.width);
             rows.insert(rows.end(), from, from + static_cast<std::ptrdiff_t>(form.width));
         }
@@ -272,6 +269,7 @@ void Probe::cut(std::uint64_t position) {
     while (!kept.empty() && kept.back().token.position >= position) {
         holding -= kept.back().states.empty() ? 0 : 1;
         kept.pop_back();
+        ++changes;
     }
 }
 

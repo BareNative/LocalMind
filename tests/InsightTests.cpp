@@ -221,11 +221,16 @@ const Scenario states{"A probe keeps the states of the last tokens within the me
             read(4);
             expect(probe.states(opened, 4).empty() && probe.cloud(0).positions == std::vector<std::uint64_t>{3}, "a token being read is not told");
             probe.end();
+            const auto five = probe.cloud(0);
+            probe.truncate(4);
+            expect(!probe.cloud(0, five.opened, five.serial).same, "nor does a view miss that one was taken back");
             probe.truncate(3);
             read(3), read(4), read(5);
             probe.end();
             expect(probe.cloud(0).positions == std::vector<std::uint64_t>{4, 5}, "after a token was taken back, the count is still right");
+            const auto before = probe.cloud(0);
             probe.keepStates(2 * 3 * sizeof(float));
+            expect(!probe.cloud(0, before.opened, before.serial).same, "a view hears that some left");
             expect(probe.cloud(0).positions == std::vector<std::uint64_t>{5}, "with less memory, the oldest leave at once");
             read(6);
             probe.end();
