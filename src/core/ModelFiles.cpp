@@ -163,6 +163,7 @@ std::string denseRefusal(const Json& p) {
     const bool mixture = given("moe") && given("kv_lora_rank") && p.contains("n_layers");
     for (const char* key : {"moe", "q_lora_rank", "kv_lora_rank", "qk_rope_head_dim", "qk_nope_head_dim", "v_head_dim"})
         if (given(key) != mixture) return key;
+    if (mixture && given("sliding_window")) return "sliding_window";   // the latent attention reads every position
     const Json& quantization = p["quantization"];
     if (!quantization.isNull() && (quantization["qformat_weight"].asString() != "fp8_e4m3" || quantization["qscheme_act"].asString() != "TENSOR")) return "quantization";
     return {};
