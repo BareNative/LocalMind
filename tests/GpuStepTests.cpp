@@ -847,6 +847,114 @@ void splitMatrices(lm::compute::Device& device) {
     }
 }
 
+/// The products of several tokens in one step (matmat): the bits of as many matvec steps on the same device, and the products of
+/// the CPU, for rows and tokens that end inside a tile, with strides between the tokens, below and above the tokens a tile takes,
+/// with and without room to weave the inputs, in a program that stops at its flag, and for matrices tall enough to be cut in runs
+/// of rows by an adapter with small bindings.
+void productsOfSeveralTokens(lm::compute::Device& device) {
+    using namespace lm::kernels;
+    using lm::compute::Program;
+    constexpr std::uint32_t rows = 201, columns = 192, inputStride = columns + 8, outputStride = rows + 5, most = 40;
+    constexpr std::uint32_t tallRows[2] = {3000, 6000}, tallTokens = 33;   // 1.1 MiB of BF16 rows, and of FP8 ones
+    // What the CI looks for; the thresholds are those the adapter measured for itself.
+    if (device.productTiles()) std::printf("GPU tiles on %s, from %u tokens (BF16) and %u (FP8), 0: never\n", device.name().c_str(), device.tilesFrom(false), device.tilesFrom(true));
+    std::mt19937 random(61);
+    const auto   weights = halves(random, std::size_t{rows} * columns, 0.5F);
+    const auto   draw    = [&](std::size_t rowsOf) {
+        std::pair<std::vector<std::uint8_t>, std::vector<std::uint8_t>> out{std::vector<std::uint8_t>(rowsOf * columns), std::vector<std::uint8_t>(rowsOf * columns / 32)};
+        for (auto& c : out.first) c = static_cast<std::uint8_t>(random());
+        for (auto& c : out.first)
+            if ((c & 0x7F) == 0x7F) c &= 0xF0;   // no NaN of E4M3
+        for (auto& e : out.second) e = static_cast<std::uint8_t>(random() % 7 == 0 ? 0 : 118 + random() % 10);   // and blocks of zeros
+        return out;
+    };
+    const auto [codes, exponents]         = draw(rows);
+    const auto tallWeights                = halves(random, std::size_t{tallRows[0]} * columns, 0.5F);
+    const auto [tallCodes, tallExponents] = draw(tallRows[1]);
+    const lm::compute::MatrixId ids[2]  = {device.addMatrix(weights.data(), rows, columns), device.addMatrixFp8(codes.data(), exponents.data(), rows, columns)};
+    const lm::compute::MatrixId tall[2] = {device.addMatrix(tallWeights.data(), tallRows[0], columns), device.addMatrixFp8(tallCodes.data(), tallExponents.data(), tallRows[1], columns)};
+    std::vector<float> x(std::size_t{inputStride} * most);   // every bit of a float, not the eight of drawn()
+    for (auto& v : x) v = std::uniform_real_distribution<float>(-2.0F, 2.0F)(random);
+    // Float 0 is the flag of a program that stops; then the inputs, the room to weave them, and the outputs.
+    const std::uint32_t xAt = 8, wovenAt = xAt + inputStride * most, yAt = wovenAt + Program::wovenFloats(most, columns);
+    device.reserveWorkingMemory(yAt + std::max(outputStride * most, tallRows[1] * tallTokens));
+
+    // What a product per token gives on this device, token after token `out` floats apart, and what the CPU gives.
+    const auto perToken = [&](lm::compute::MatrixId id, std::uint32_t n, std::uint32_t in, std::uint32_t out, bool rounded = false) {
+        std::vector<float> given(std::size_t{out} * n, 0.0F);
+        Program            program;
+        program.upload(x.data(), xAt, in * n);
+        program.zero(yAt, out * n);
+        for (std::uint32_t t = 0; t < n; ++t) program.matvec(id, xAt + t * in, yAt + t * out, rounded);
+        program.download(yAt, given.data(), out * n);
+        device.run(program);
+        return given;
+    };
+    const auto same = [](const std::vector<float>& a, const std::vector<float>& b) { return a.size() == b.size() && std::memcmp(a.data(), b.data(), a.size() * sizeof(float)) == 0; };
+
+    for (const std::uint32_t n : {1U, 2U, Program::tilesFrom - 1, Program::tilesFrom, 31U, 32U, 33U, most})
+        for (int k = 0; k < 2; ++k)
+            for (const bool strided : {false, true})
+                for (const bool room : {true, false}) {
+                    const std::uint32_t in = strided ? inputStride : columns, out = strided ? outputStride : rows;
+                    std::vector<float>  expected(std::size_t{out} * n, 0.0F), given(std::size_t{out} * n, 1.0F);
+                    for (std::uint32_t t = 0; t < n; ++t) {
+                        if (k == 0) matvecBf16(weights.data(), rows, columns, x.data() + t * in, expected.data() + t * out);
+                        else matvecFp8(codes.data(), exponents.data(), rows, columns, x.data() + t * in, expected.data() + t * out);
+                    }
+                    const auto one = perToken(ids[k], n, in, out);
+                    Program    program;
+                    program.upload(x.data(), xAt, in * n);
+                    program.zero(yAt, out * n);
+                    program.matmat(ids[k], xAt, yAt, n, strided ? out : 0, strided ? in : 0, room ? wovenAt : 0);
+                    program.download(yAt, given.data(), out * n);
+                    device.run(program);
+                    // What lies between the outputs of two tokens was zeroed in both programs: the comparison covers it.
+                    expect(same(one, given), k == 0 ? "the bits of a BF16 product per token, and nothing between two outputs" : "the bits of an FP8 product per token, and nothing between two outputs");
+                    expect(difference(expected.data(), given.data(), expected.size()) < 1e-5, k == 0 ? "the products of BF16 rows for every token" : "the products of FP8 rows for every token");
+                    // Rounded in the product, as the engine asks for them.
+                    Program rounding;
+                    rounding.upload(x.data(), xAt, in * n);
+                    rounding.zero(yAt, out * n);
+                    rounding.matmat(ids[k], xAt, yAt, n, strided ? out : 0, strided ? in : 0, room ? wovenAt : 0, true);
+                    rounding.download(yAt, given.data(), out * n);
+                    device.run(rounding);
+                    expect(same(perToken(ids[k], n, in, out, true), given), "the bits of a rounded product per token");
+                    expect(!same(one, given), "a rounded product is not the product itself");
+                }
+
+    // In a program that stops at its flag: computed while the flag is zero, left alone once it is set.
+    for (const float flag : {0.0F, 1.0F})
+        for (int k = 0; k < 2; ++k) {
+            const auto         one = perToken(ids[k], most, columns, rows);
+            std::vector<float> given(one.size(), 1.0F);
+            Program            clear, program, read;
+            clear.zero(yAt, rows * most);
+            device.run(clear);
+            program.upload(&flag, 0, 1);
+            program.upload(x.data(), xAt, columns * most);
+            program.stopAtFlag();
+            program.matmat(ids[k], xAt, yAt, most, 0, 0, wovenAt);
+            device.run(program);
+            read.download(yAt, given.data(), rows * most);
+            device.run(read);
+            if (flag == 0.0F) expect(same(one, given), "a program that stops computes the products while its flag is zero");
+            else expect(std::ranges::all_of(given, [](float v) { return v == 0.0F; }), "and none once its flag is set");
+        }
+
+    // Matrices of more than a mebibyte: an adapter limited to bindings of that size holds them in several runs of rows.
+    for (int k = 0; k < 2; ++k) {
+        const auto         one = perToken(tall[k], tallTokens, columns, tallRows[k]);
+        std::vector<float> given(one.size(), 1.0F);
+        Program            program;
+        program.upload(x.data(), xAt, columns * tallTokens);
+        program.matmat(tall[k], xAt, yAt, tallTokens, 0, 0, wovenAt);
+        program.download(yAt, given.data(), tallRows[k] * tallTokens);
+        device.run(program);
+        expect(same(one, given), k == 0 ? "the bits of a product per token for a tall BF16 matrix" : "the bits of a product per token for a tall FP8 matrix");
+    }
+}
+
 /// Every product a workgroup computes by rows, on an adapter opened with several counts of them, against the CPU.
 void rowsOfWorkgroups(int vulkanIndex) {
     const auto opened = [&](std::uint32_t rows) { return lm::compute::open(vulkanIndex, 0, lm::compute::HostMemory::asFound, rows); };
@@ -857,6 +965,7 @@ void rowsOfWorkgroups(int vulkanIndex) {
         denseProducts(*device);
         routedExperts([&] { return opened(rowsPerGroup); });
         routedSublayer(*opened(rowsPerGroup));   // whose dispatches are written by the device
+        if (rowsPerGroup == 1 || rowsPerGroup == 64) productsOfSeveralTokens(*opened(rowsPerGroup));   // the tiles follow either order of the sums
 
         // A last workgroup that is partial, and what follows the output, which a workgroup too many would write.
         std::mt19937          random(67);
@@ -979,6 +1088,15 @@ void littleBinding(lm::compute::Device& device) {
 }   // namespace
 
 namespace {
+
+const Scenario gpuSeveralTokens{"The products of several tokens in one GPU step are those of the CPU for each token", [] {
+    given("every adapter, BF16 and FP8 matrices whose rows end inside a tile, and up to 40 tokens", [] {
+        then("each token gets the product of the CPU kernel, with or without strides between the tokens", [] { onEveryAdapter(productsOfSeveralTokens); });
+    });
+    given("adapters limited to bindings of one mebibyte", [] {
+        then("matrices held in several runs of rows give the same products", [] { onEveryAdapter(productsOfSeveralTokens, std::uint64_t{1} << 20); });
+    });
+}};
 
 const Scenario bindingLimits{"A GPU device refuses what a binding or a 32-bit address cannot hold", [] {
     given("adapters limited to bindings of one mebibyte", [] {

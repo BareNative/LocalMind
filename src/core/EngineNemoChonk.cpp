@@ -303,6 +303,8 @@ namespace {
         /// experts at `routed` if any, its own working rows at `scratch` (feedForwardRow() floats) and partial sums at `partials`.
         void        appendFeedForward(compute::Program& program, const Block& b, compute::Address stream, compute::Address mixed, std::optional<compute::Address> routed,
                                       compute::Address scratch, compute::Address partials) const;
+        void        appendFeedForwards(compute::Program& program, const Block& b, std::uint32_t n, compute::Address streamsAt, compute::Address mixedAt,
+                                       std::optional<compute::Address> routedAt, compute::Address rowsAt, compute::Address partials, compute::Address woven) const;
         std::size_t feedForwardRow(const Block& b) const { return 4 * g.dim + 2 * b.w1.rows; }
         /// linear() in a program: the input rounded for a scaled matrix (at `rounded`), the product rounded to BF16.
         void        appendLinear(compute::Program& program, const Matrix& m, compute::Address x, compute::Address rounded, compute::Address y) const;
@@ -1442,14 +1444,15 @@ namespace {
                 mixers.push_back(&b);
                 states += stateSize(b);
                 constants += channels(b) * 8 + g.heads * (g.valueDim * 2 + 8);
-                // x, the projections, the two logits and the gated reads of every token; the convolution and the read.
-                piece = std::max(piece, devicePiece * (g.dim + channels(b) + outDim + g.heads * (1 + g.updates) + 2 * outDim + g.dim) + channels(b) + outDim);
+                // x, the projections, the two logits and the gated reads of every token, and the widest input woven for the tiles of
+                // matmat; the convolution and the read.
+                piece = std::max(piece, devicePiece * (g.dim + channels(b) + outDim + g.heads * (1 + g.updates) + 2 * outDim + g.dim + std::max(g.dim, outDim)) + channels(b) + outDim);
             }
             if (b.feedForward != 0 && there({&b.w1, &b.w2}) && rounds(b.w1) && rounds(b.w2)) {
                 feedForwards.push_back(&b);
                 constants += g.dim * 2;
-                // As many rows as feedForwardSublayerOnDevice takes.
-                piece = std::max(piece, devicePiece * ((streams + 6) * g.dim + 2 * b.w1.rows) + partials);
+                // As many rows as feedForwardSublayerOnDevice takes, and its widest input woven for the tiles of matmat.
+                piece = std::max(piece, devicePiece * ((streams + 6) * g.dim + 2 * b.w1.rows + std::max(g.dim, b.w1.rows)) + partials);
             }
         }
         if (mixers.empty() && feedForwards.empty() && attentions.empty()) return;
@@ -1561,6 +1564,33 @@ namespace {
         program.writeStreams(out, b.ffn.write, b.ffn.retention, stream, dim);
     }
 
+    /// appendFeedForward for the `n` tokens of a piece, one after the other from each address (feedForwardRow() floats of scratch each): the
+    /// steps of a token alone go token by token, the two products take all the tokens at once, with room at `woven` for the tiles
+    /// (0: none).
+    void NemoChonk::appendFeedForwards(compute::Program& program, const Block& b, std::uint32_t n, compute::Address streamsAt, compute::Address mixedAt,
+                                       std::optional<compute::Address> routedAt, compute::Address rowsAt, compute::Address partials, compute::Address woven) const {
+        const auto dim = static_cast<std::uint32_t>(g.dim), hidden = static_cast<std::uint32_t>(b.w1.rows), width = static_cast<std::uint32_t>(streams * g.dim);
+        if (n == 1) return appendFeedForward(program, b, streamsAt, mixedAt, routedAt, rowsAt, partials);
+        // The n rows of scratch, laid out step after step rather than token after token, so that the products read and write
+        // whole runs: n reads, n normed, n quant, n out (dim each), then n inner and n quantInner (hidden each), which is n times
+        // feedForwardRow().
+        const compute::Address normed = rowsAt + n * dim, quant = normed + n * dim, out = quant + n * dim, inner = out + n * dim, quantInner = inner + n * hidden;
+        const bool             scaled1 = b.w1.scaled && quantize, scaled2 = b.w2.scaled && quantize;
+        for (std::uint32_t t = 0; t < n; ++t) {
+            const compute::Address stream = streamsAt + t * width, read = rowsAt + t * dim;
+            program.writeStreams(mixedAt + t * dim, b.attention.write, b.attention.retention, stream, dim);
+            program.mixStreams(stream, b.ffn.read, read, dim);
+            program.rmsNorm(b.ffnGain, read, normed + t * dim, partials, dim, g.normEpsilon);
+        }
+        if (scaled1) program.fakeQuantFp8(normed, quant, n * dim);
+        program.matmat(b.w1.onDevice, scaled1 ? quant : normed, inner, n, 0, 0, woven, true);
+        program.clampedRelu2(inner, n * hidden, g.clampScale);
+        if (scaled2) program.fakeQuantFp8(inner, quantInner, n * hidden);
+        program.matmat(b.w2.onDevice, scaled2 ? quantInner : inner, out, n, 0, 0, woven, true);
+        if (routedAt) program.add(*routedAt, out, n * dim);
+        for (std::uint32_t t = 0; t < n; ++t) program.writeStreams(out + t * dim, b.ffn.write, b.ffn.retention, streamsAt + t * width, dim);
+    }
+
     void NemoChonk::feedForwardSublayerOnDevice(Block& b, std::size_t count, float* streamsOf, const float* mixed, const float* routed) {
         const auto u = [](std::size_t v) { return static_cast<std::uint32_t>(v); };
         const auto dim = u(g.dim), width = u(streams * g.dim), row = u(feedForwardRow(b));
@@ -1572,14 +1602,14 @@ namespace {
                 at += floats;
                 return here;
             };
-            const auto streamsAt = take(n * width), mixedAt = take(n * dim), routedAt = take(n * dim), rowsAt = take(n * row), partialsAt = take(u((g.dim + 63) / 64));
+            const auto streamsAt = take(n * width), mixedAt = take(n * dim), routedAt = take(n * dim), rowsAt = take(n * row), partialsAt = take(u((g.dim + 63) / 64)),
+                                wovenAt = n >= compute::Program::tilesFrom ? take(compute::Program::wovenFloats(n, std::max(dim, u(b.w1.rows)))) : 0;
 
             compute::Program program;
             program.upload(streamsOf + first * width, streamsAt, n * width);
             program.upload(mixed + first * g.dim, mixedAt, n * dim);
             if (routed != nullptr) program.upload(routed + first * g.dim, routedAt, n * dim);
-            for (std::uint32_t t = 0; t < n; ++t)
-                appendFeedForward(program, b, streamsAt + t * width, mixedAt + t * dim, routed != nullptr ? std::optional(routedAt + t * dim) : std::nullopt, rowsAt + t * row, partialsAt);
+            appendFeedForwards(program, b, n, streamsAt, mixedAt, routed != nullptr ? std::optional(routedAt) : std::nullopt, rowsAt, partialsAt, wovenAt);
             program.download(streamsAt, streamsOf + first * width, n * width);
             submit(program);
         }
@@ -1588,7 +1618,8 @@ namespace {
     std::size_t NemoChonk::attentionPiece(std::size_t capacity) const {
         const std::size_t queryDim = g.queryHeads * g.headDim, partials = 2 * ((g.dim + 63) / 64) + 2 * ((g.indexDim + 63) / 64);
         // As many as sparseAttentionOnDevice takes: what each token of the piece keeps, then what one token at a time needs.
-        const std::size_t row = 3 * g.dim + 3 * queryDim + 2 * g.headDim + 2 * g.indexDim + g.indexHeads + g.topK;
+        // The last term is the widest input of a product, woven for the tiles of matmat.
+        const std::size_t row = 3 * g.dim + 3 * queryDim + 2 * g.headDim + 2 * g.indexDim + g.indexHeads + g.topK + std::max(g.dim, queryDim);
         return devicePiece * row + partials + 2 * g.dim + g.indexHeads * g.indexDim + capacity + compute::Program::topKScratch(static_cast<std::uint32_t>(capacity)) + g.queryHeads * (g.topK + 1);
     }
 
@@ -1619,6 +1650,8 @@ namespace {
                    normedAt = take(n * indexDim), attendedAt = take(n * queryDim), roundedAt = take(n * queryDim), pickedAt = take(n * topK),
                    partialsAt = take(2 * ((g.dim + 63) / 64) + 2 * ((g.indexDim + 63) / 64)), queryInAt = take(dim), queryQuantAt = take(dim), indexQueryAt = take(indexHeads * indexDim),
                    scoresAt = take(deviceCapacity), topScratchAt = take(compute::Program::topKScratch(u(deviceCapacity))), attendAt = take(g.queryHeads * (g.topK + 1));
+        // Room for the tiles of matmat to weave the inputs of a product, when the piece has tokens enough for them.
+        const compute::Address woven = n >= compute::Program::tilesFrom ? take(compute::Program::wovenFloats(n, std::max(dim, queryDim))) : 0;
 
         // A column of a cache: the codes (four per float) and the scales (one float each, the host keeping their exponents).
         struct Column {
@@ -1654,13 +1687,12 @@ namespace {
             program.fakeQuantFp8(xAt, quantizedAt, n * dim);
             input = quantizedAt;
         }
-        for (std::uint32_t t = 0; t < n; ++t) {
-            program.matvec(b.wq.onDevice, input + t * dim, queryAt + t * queryDim, true);
-            program.matvec(b.wk.onDevice, input + t * dim, keyAt + t * d, true);
-            program.matvec(b.wv.onDevice, input + t * dim, valueAt + t * d, true);
-            program.matvec(b.indexKey.onDevice, xAt + t * dim, indexKeyAt + t * indexDim, true);
-            program.matvec(b.indexHeadWeights.onDevice, xAt + t * dim, headAt + t * indexHeads, true);
-        }
+        // The tokens of the piece together: each matrix is read once for all of them where the device has tiles.
+        program.matmat(b.wq.onDevice, input, queryAt, n, 0, 0, woven, true);
+        program.matmat(b.wk.onDevice, input, keyAt, n, 0, 0, woven, true);
+        program.matmat(b.wv.onDevice, input, valueAt, n, 0, 0, woven, true);
+        program.matmat(b.indexKey.onDevice, xAt, indexKeyAt, n, 0, 0, woven, true);
+        program.matmat(b.indexHeadWeights.onDevice, xAt, headAt, n, 0, 0, woven, true);
         for (std::uint32_t t = 0; t < n; ++t) program.layerNorm(b.indexKeyNorm, indexKeyAt + t * indexDim, normedAt + t * indexDim, partialsAt, indexDim, g.indexEpsilon);
         const compute::Address sources[] = {keyAt, valueAt, normedAt};
         for (std::size_t c = 0; c < 3; ++c) {
@@ -1695,7 +1727,7 @@ namespace {
             program.fakeQuantFp8(attendedAt, roundedAt, n * queryDim);
             woIn = roundedAt;
         }
-        for (std::uint32_t t = 0; t < n; ++t) program.matvec(b.wo.onDevice, woIn + t * queryDim, outAt + t * dim, true);
+        program.matmat(b.wo.onDevice, woIn, outAt, n, 0, 0, woven, true);
         for (std::size_t c = 0; c < 3; ++c) {
             const Column& column = columns[c];
             fresh[2 * c].resize(std::size_t{n} * column.codes);
@@ -1767,17 +1799,17 @@ namespace {
         };
         const auto mixedAt = take(n * all), gateAt = take(n * outDim), logitsAt = take(n * logits), gatedAt = take(n * outDim), quantAt = take(n * outDim),
                    convAt = take(all), readAt = take(outDim);
+        // Room for the tiles of matmat to weave the inputs of a product, when the piece has tokens enough for them.
+        const compute::Address woven = n >= compute::Program::tilesFrom ? take(compute::Program::wovenFloats(n, std::max(dim, outDim))) : 0;
         const compute::Address convState = b.stateAt + u(memorySize());
 
-        for (std::uint32_t t = 0; t < n; ++t) {
-            const compute::Address input = xAt + t * dim, mixed = mixedAt + t * all, decays = logitsAt + t * logits;
-            program.matvec(b.wq.onDevice, input, mixed, true);
-            program.matvec(b.wk.onDevice, input, mixed + qDim, true);
-            program.matvec(b.wv.onDevice, input, mixed + qDim + kDim, true);
-            program.matvec(b.woGate.onDevice, input, gateAt + t * outDim, true);
-            program.matvec(b.wDecay.onDevice, input, decays, true);
-            program.matvec(b.wBeta.onDevice, input, decays + u(g.heads), true);
-        }
+        // The tokens of the piece together, q, k and v of a token side by side.
+        program.matmat(b.wq.onDevice, xAt, mixedAt, n, all, 0, woven, true);
+        program.matmat(b.wk.onDevice, xAt, mixedAt + qDim, n, all, 0, woven, true);
+        program.matmat(b.wv.onDevice, xAt, mixedAt + qDim + kDim, n, all, 0, woven, true);
+        program.matmat(b.woGate.onDevice, xAt, gateAt, n, 0, 0, woven, true);
+        program.matmat(b.wDecay.onDevice, xAt, logitsAt, n, logits, 0, woven, true);
+        program.matmat(b.wBeta.onDevice, xAt, logitsAt + u(g.heads), n, logits, 0, woven, true);
         for (std::uint32_t t = 0; t < n; ++t) {   // the recurrence, token after token
             program.gdpConvolve(b.convFilters, mixedAt + t * all, convState, convAt, all);
             program.gdpRecur(b.decayParameters, sizes, b.stateAt, convAt, convAt + qDim, convAt + qDim + kDim, logitsAt + t * logits, readAt);
@@ -1792,7 +1824,7 @@ namespace {
             program.fakeQuantFp8(gatedAt, quantAt, n * outDim);
             woIn = quantAt;
         }
-        for (std::uint32_t t = 0; t < n; ++t) program.matvec(b.wo.onDevice, woIn + t * outDim, outAt + t * dim, true);
+        program.matmat(b.wo.onDevice, woIn, outAt, n, 0, 0, woven, true);
     }
 
     void NemoChonk::linearAttention(Block& b, const float* x, float* out) {
