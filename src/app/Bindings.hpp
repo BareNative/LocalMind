@@ -13,6 +13,7 @@
 
 #include <AppUI.hpp>
 #include <webfront/WebFront.hpp>
+#include <webfront/services/window/WindowService.hpp>
 
 #include <atomic>
 #include <algorithm>
@@ -51,6 +52,13 @@ void bind(A& app) {
     lm::api::onTelemetry([onTelemetry](const std::string& json) { (*onTelemetry)(json); });
     auto onGeneration = std::make_shared<decltype(app.broadcast("lmui.onGeneration"))>(app.broadcast("lmui.onGeneration"));
     lm::api::onGeneration([onGeneration](const std::string& json) { (*onGeneration)(json); });
+}
+
+/// Lets the page of a native window open its panels in windows of their own (ui/windows.js), where window.open is blocked. To call
+/// before show() and to keep until the application ends. Any other connection is refused by the service and keeps window.open.
+template <typename A>
+[[nodiscard]] auto bindWindows(A& app) {
+    return webfront::services::Window<A>(app);
 }
 
 /// A request of the OpenAI-compatible API in flight: the services answer on a thread of their own and the server pulls the

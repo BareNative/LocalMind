@@ -14,6 +14,7 @@ import { attachedImages, clearImages, mountAttachments, offerImages, preparingIm
 import { createMachineView, loadIcons } from "/machine.js";
 import { createSettingsPanel } from "/settings.js";
 import { createBenchmarkPanel } from "/benchmark.js";
+import { findWindows } from "/windows.js";
 
 const GiB = 2 ** 30;
 const gio = bytes => `${fr.format(bytes / GiB)} Gio`;
@@ -488,6 +489,7 @@ webFront.onConnectionChange?.(() => {
 connect(call);
 mountAttachments(document.querySelector("#chat .talk"), updateSend);
 mountPanels($("panel-grid"));
+findWindows();
 loadTools();
 
 try {

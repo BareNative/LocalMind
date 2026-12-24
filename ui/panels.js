@@ -9,6 +9,7 @@
 
 import { fr, fr0, h, visible } from "/dom.js";
 import { icon } from "/machine.js";
+import { closeWindow, openWindow } from "/windows.js";
 
 const gio = bytes => `${fr.format(bytes / 2 ** 30)} Gio`;
 
@@ -18,7 +19,7 @@ let service = async () => { throw new Error("services not connected"); };
 /** Gives the panels the way to call the services (app.js owns the bridge). */
 export function connect(call) { service = call; }
 
-/** Registers a panel: `build()` returns its body, `onEvent(event)` updates it. */
+/** Registers a panel: `build()` returns its body, `onEvent(event)` updates it, `width` and `height` are those of its window. */
 export function definePanel(panel) {
     panels.push(panel);
     return panel;
@@ -39,17 +40,35 @@ export function mountPanels(container) {
     for (const panel of panels) {
         if (detached && detached !== panel.id) continue;
         const body = panel.build();
-        const detach = detached ? null : h("button", { type: "button", class: "detach", title: "Ouvrir ce panneau dans sa propre fenêtre", onclick: () => detachPanel(panel.id) }, "Détacher");
-        container.append(h("article", { class: `card panel panel-${panel.id}`, id: `panel-${panel.id}`, "aria-labelledby": `panel-${panel.id}-title` },
-            h("header", {}, h("h3", { id: `panel-${panel.id}-title` }, panel.title), detach), body));
+        const article = h("article", { class: `card panel panel-${panel.id}`, id: `panel-${panel.id}`, "aria-labelledby": `panel-${panel.id}-title` },
+            h("header", {}, h("h3", { id: `panel-${panel.id}-title` }, panel.title)), body);
+        if (detached) document.title = `${panel.title} – LocalMind`;
+        else makeDetachable(article, panel);
+        container.append(article);
     }
 }
 
-function detachPanel(id) {
-    const url = `${location.pathname}?panel=${encodeURIComponent(id)}`;
-    // Where the window cannot be opened (a native window may refuse), the panel stays docked.
-    const opened = window.open(url, `localmind-${id}`, "popup,width=640,height=720");
-    if (!opened) alert("Cette fenêtre ne peut pas ouvrir de nouvelle fenêtre : le panneau reste dans la page.");
+/** Gives a docked panel its "Détacher" button. While its window is open the page says so in its place; the panel goes on following the requests, hidden, so that it comes back up to date. */
+function makeDetachable(article, panel) {
+    const page   = `/?panel=${encodeURIComponent(panel.id)}`;
+    const detach = h("button", { type: "button", class: "detach", title: "Ouvrir ce panneau dans sa propre fenêtre" }, "Détacher");
+    const attach = h("button", { type: "button", class: "attach" }, "Ramener ici");
+    const away   = h("div", { class: "away", role: "status" });
+    const show   = isAway => {
+        const focused = article.contains(document.activeElement);
+        article.classList.toggle("is-away", isAway);
+        away.replaceChildren(...(isAway ? [h("p", { class: "dim" }, "Ce panneau est dans sa propre fenêtre."), attach] : []));
+        if (focused) (isAway ? attach : detach).focus();
+    };
+    detach.addEventListener("click", async () => {
+        try {
+            await openWindow(page, { title: `${panel.title} – LocalMind`, name: `localmind-${panel.id}`, width: panel.width ?? 640, height: panel.height ?? 720, onClosed: () => show(false) });
+            show(true);
+        } catch (error) { alert(`Le panneau reste dans la page : ${error.message}`); }
+    });
+    attach.addEventListener("click", () => closeWindow(page));
+    article.querySelector("header").append(detach);
+    article.append(away);
 }
 
 const seconds = value => `${fr.format(value)} s`;

@@ -46,6 +46,7 @@ struct HeadlessFrontend {
 
 using lm::app::App;
 using lm::app::bind;
+using lm::app::bindWindows;
 using lm::app::bindApi;
 using lm::app::exchangesClosing;
 using lm::app::WindowFrontend;
@@ -395,7 +396,8 @@ int main(int argc, char** argv) {
         try {
             App<WindowFrontend> app{config};
             bind(app);
-            const auto api = bindApi(app);
+            const auto windows = bindWindows(app);
+            const auto api     = bindApi(app);
             try {
                 app.show();   // returns when the window is closed
             }

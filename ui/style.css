@@ -159,7 +159,10 @@ html.detached body > header.top, html.detached main > section:not(#panels), html
 html.detached main { padding: 8px; max-width: none; }
 html.detached #panels { margin-top: 0; }
 html.detached .panel { height: calc(100vh - 24px); }
-html.detached .panel .detach { display: none; }
+/* A docked panel whose window is open keeps its place and says where it went. */
+.panel.is-away > :not(header, .away), .panel.is-away .detach { display: none; }
+.panel .away { display: none; }
+.panel.is-away .away { display: flex; flex-direction: column; gap: 10px; align-items: center; justify-content: center; flex: 1; border: 1px dashed var(--line); border-radius: 8px; }
 @media (prefers-reduced-motion: reduce) { .bar i { transition: none; } * { scroll-behavior: auto; } }
 
 /* Engine panel */
