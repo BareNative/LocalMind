@@ -407,6 +407,26 @@ const Scenario linksBesideProducts{"The links of an adapter are measured beside 
     if (tested == 0) webfront::bdd::skip("no Vulkan adapter other than a software rasteriser");
 }};
 
+const Scenario nativeApis{"The APIs said to drive an adapter beside Vulkan do open it", [] {
+    const bool softwareGpu = std::getenv("LOCALMIND_TEST_SOFTWARE_GPU") != nullptr;
+    int        tested      = 0;
+    given("every Vulkan adapter of the machine", [&] {
+        then("each of those APIs opens it without falling back, and an adapter that is not there has none", [&] {
+            for (const auto& gpu : lm::compute::available() ? lm::hw::enumerateVulkan() : std::vector<lm::hw::Gpu>{}) {
+                if (gpu.kind == lm::hw::GpuKind::software && !softwareGpu) continue;
+                for (const auto api : lm::compute::nativeApis(gpu.vulkanIndex)) {
+                    const auto opened = lm::compute::openWith(api, gpu.vulkanIndex);
+                    expect(static_cast<bool>(opened.device) && opened.api == api && opened.instead.empty(), "opened by the API that was named");
+                    std::printf("%s is also driven by %s\n", gpu.name.c_str(), std::string(lm::compute::nameOf(api)).c_str());
+                }
+                ++tested;
+            }
+            expect(lm::compute::nativeApis(1000).empty(), "none for an adapter that is not there");
+        });
+    });
+    if (tested == 0) webfront::bdd::skip("no Vulkan adapter other than a software rasteriser");
+}};
+
 const Scenario directedLinks{"A link has a direction and a load, and what was not measured is unknown", [] {
     given("a card faster one way than the other", [&] {
         using lm::hw::LinkLoad;

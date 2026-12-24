@@ -210,6 +210,7 @@ die [Berichte](inference/rapports.md) sind auf Französisch.
 wenn er über die Streuung der Läufe hinaus schneller ist. Spätere Ladevorgänge wenden diese Wahl an, unter dem, was Sie selbst
 festlegen, und nur solange Rechner, Treiber, Modell und Version die der Messung sind. Einstellungen, die die Antworten
 verändern, werden nie für Sie gewählt.
+Die Suche probiert auch HIP, CUDA oder Metal, wenn LocalMind damit gebaut wurde und sie die gewählte GPU ansteuern.
 
 Der Abschnitt Einstellungen der Oberfläche zeigt jede Einstellung an dem Teil des Rechners, auf den sie wirkt (Prozessor,
 Speicher, GPU, Massenspeicher), mit einer Zeichnung dessen, was sie tut, ob sie die Antworten verändern kann, dem verwendeten

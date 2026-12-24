@@ -367,6 +367,9 @@ enum class Api { vulkan, hip, metal, cuda };
 std::string_view nameOf(Api api);
 /// The API of that name; Vulkan for any other.
 Api apiNamed(std::string_view name);
+/// The APIs beside Vulkan whose runtime, on this machine, shows the adapter of that Vulkan index to kernels LocalMind has. It opens the
+/// runtimes LocalMind was built with, which takes up to a second the first time.
+std::vector<Api> nativeApis(int vulkanIndex);
 /// Products of a matrix on this adapter, one submission after the other, to measure its links beside (hw::benchGpuTransfer). It has its own
 /// logical device and its own matrix of 32 MiB. Without a device to open, it gives up and nothing is measured beside it.
 hw::BackgroundLoad deviceLoad(int vulkanIndex);

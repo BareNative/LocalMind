@@ -1068,32 +1068,47 @@ hw::BackgroundLoad deviceLoad(int vulkanIndex) {
     }};
 }
 
+namespace {
+    /// The index the runtime of `api` gives to that adapter; throws std::runtime_error with the reason when it cannot compute on it.
+    int nativeIndex(Api api, int vulkanIndex) {
+        const auto adapters = hw::enumerateVulkan();
+        const auto asked    = std::ranges::find(adapters, vulkanIndex, &hw::Gpu::vulkanIndex);
+        const bool known    = asked != adapters.end();
+        const auto indexIn  = [](const auto& runtime, const auto& find, const char* absent) {
+            if (!runtime.unavailable.empty()) throw std::runtime_error(runtime.unavailable);
+            const auto* device = find(runtime);
+            if (device == nullptr) throw std::runtime_error(absent);
+            return device->index;
+        };
+        if (api == Api::metal)
+            return indexIn(metal::runtime(), [&](const auto& runtime) { return known ? metal::named(runtime, asked->name) : nullptr; },
+                           "Metal ne montre pas ce GPU, ou LocalMind n'a pas de noyaux pour lui");
+        if (api == Api::cuda)
+            return indexIn(cuda::runtime(), [&](const auto& runtime) { return known ? cuda::at(runtime, asked->pciAddress) : nullptr; }, "CUDA ne montre pas cette carte");
+        return indexIn(hip::runtime(), [&](const auto& runtime) { return known ? hip::at(runtime, asked->pciAddress) : nullptr; }, "HIP ne montre pas cette carte");
+    }
+}   // namespace
+
+std::vector<Api> nativeApis(int vulkanIndex) {
+    std::vector<Api> out;
+    for (const auto& [api, built] : {std::pair{Api::cuda, cuda::built()}, std::pair{Api::hip, hip::built()}, std::pair{Api::metal, metal::built()}}) {
+        if (!built) continue;
+        try {
+            (void)nativeIndex(api, vulkanIndex);
+            out.push_back(api);
+        }
+        catch (const std::exception&) {   // that runtime does not drive this adapter
+        }
+    }
+    return out;
+}
+
 Opened openWith(Api wanted, int vulkanIndex, HostMemory hostMemory, std::uint32_t rowsPerGroup) {
     std::string instead;
     if (wanted != Api::vulkan) {
         try {
-            const auto  adapters = hw::enumerateVulkan();
-            const auto  asked    = std::ranges::find(adapters, vulkanIndex, &hw::Gpu::vulkanIndex);
-            const bool  known    = asked != adapters.end();
-            if (wanted == Api::metal) {
-                const auto& runtime = metal::runtime();
-                if (!runtime.unavailable.empty()) throw std::runtime_error(runtime.unavailable);
-                const auto* device = known ? metal::named(runtime, asked->name) : nullptr;
-                if (device == nullptr) throw std::runtime_error("Metal ne montre pas ce GPU, ou LocalMind n'a pas de noyaux pour lui");
-                return {openMetal(device->index), Api::metal, {}};
-            }
-            if (wanted == Api::cuda) {
-                const auto& runtime = cuda::runtime();
-                if (!runtime.unavailable.empty()) throw std::runtime_error(runtime.unavailable);
-                const auto* card = known ? cuda::at(runtime, asked->pciAddress) : nullptr;
-                if (card == nullptr) throw std::runtime_error("CUDA ne montre pas cette carte");
-                return {openCuda(card->index), Api::cuda, {}};
-            }
-            const auto& runtime = hip::runtime();
-            if (!runtime.unavailable.empty()) throw std::runtime_error(runtime.unavailable);
-            const auto* card = known ? hip::at(runtime, asked->pciAddress) : nullptr;
-            if (card == nullptr) throw std::runtime_error("HIP ne montre pas cette carte");
-            return {openHip(card->index), Api::hip, {}};
+            const int index = nativeIndex(wanted, vulkanIndex);
+            return {wanted == Api::metal ? openMetal(index) : wanted == Api::cuda ? openCuda(index) : openHip(index), wanted, {}};
         }
         catch (const std::exception& error) {
             instead = error.what();

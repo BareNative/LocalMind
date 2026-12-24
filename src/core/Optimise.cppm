@@ -52,7 +52,7 @@ bool clearlyFaster(const Json& candidate, const Json& current, settings::Use use
 }
 
 /// The settings a measured choice holds for: a load that asks for another of one of them is not what was measured.
-inline constexpr const char* conditions[] = {"device", "contextTokens", "vramGiB", "expertRamGiB", "fp8Emulation", "integerExperts"};
+inline constexpr const char* conditions[] = {"device", "deviceApi", "contextTokens", "vramGiB", "expertRamGiB", "fp8Emulation", "integerExperts"};
 
 /// What a load uses: `measured` (the `choice` of a search, or null), over which what was asked wins. The measured values are
 /// left out altogether when what was asked changes a condition they were measured under. `used` says whether they were.
@@ -61,7 +61,8 @@ settings::Values applied(const Json& measured, const settings::Values& asked, bo
     if (measured.isNull()) return asked;
     for (const char* id : conditions) {
         const Json value = asked.get(id);
-        if (!value.isNull() && value.dump() != measured["under"][id].dump()) return asked;
+        const Json under = measured["under"][id];   // null: that of a search older than the condition
+        if (!value.isNull() && value.dump() != (under.isNull() ? settings::find(id)->fallback : under).dump()) return asked;
     }
     // What the search itself was given to measure under has to be asked of the load too.
     for (const auto& [id, fixed] : measured["under"]["fixed"].members()) {
@@ -99,7 +100,7 @@ Json search(bench::Session& session, const settings::Context& context, const set
     for (const auto& setting : settings::all()) {
         const std::string id(setting.id);
         if (fixed.has(id)) continue;
-        for (const auto& candidate : settings::candidates(setting, context)) {
+        for (const auto& candidate : settings::candidates(setting, context, best["inUse"]["device"])) {
             // What the engine runs with now, or what the list says when the load does not tell.
             const Json current = chosen.has(id) ? chosen.get(id) : best["inUse"].contains(id) ? best["inUse"][id] : setting.fallback;
             if (current.dump() == candidate.dump()) continue;
@@ -123,6 +124,8 @@ Json search(bench::Session& session, const settings::Context& context, const set
             });
             if (result.isNull()) return {};
             configurations.push(result);
+            // An API that could not drive the device left it to Vulkan: that is not a measurement of this value.
+            if (id == "deviceApi" && !result.contains("error") && result["inUse"]["deviceApi"].dump() != candidate.dump()) continue;
             // What this value alone changed, gains and losses both, against what was kept when it was tried.
             if (!result.contains("error")) {
                 const auto ratio = [&](const char* figure) {
