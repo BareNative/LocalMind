@@ -11,9 +11,11 @@
 // workgroups share the rows and the columns as in matvec_bf16.comp.
 #version 450
 layout(local_size_x = 64) in;
-layout(constant_id = 2) const uint ROWS = 64u;   // of the matrix, that a workgroup computes: at most 64
+layout(constant_id = 2) const uint ROWS = 64u;   // of the matrix, that a workgroup computes: at most 64. Free: it changes no bit
+layout(constant_id = 3) const bool inTurn = false;   // the columns, sixteen for each invocation; else a range for each. Part of the arithmetic: the order of the sums (docs/adr/0083)
 layout(constant_id = 0) const uint HALTABLE = 0u;   // of a program that stops at its flag
 layout(std430, set = 0, binding = 0) readonly buffer Weights { uint w[]; };
+layout(std430, set = 0, binding = 0) readonly buffer Blocks { uvec4 w4[]; };   // the same, sixteen codes at a time
 layout(std430, set = 0, binding = 1) readonly buffer Input { float x[]; };
 layout(std430, set = 0, binding = 2) writeonly buffer Output { float y[]; };
 layout(push_constant) uniform Parameters {
@@ -22,6 +24,7 @@ layout(push_constant) uniform Parameters {
     uint weightOffset;   // in words, of the first row
     uint inputOffset;    // in floats
     uint outputOffset;   // in floats
+    uint rounded;        // 1: the results to BF16
 } p;
 
 shared float partial[ROWS * 64u];   // [row][invocation]: 16 KiB at most, what every Vulkan device provides
@@ -33,7 +36,16 @@ float value(uint code) {
     return uintBitsToFloat(bits | ((code & 0x80u) << 24u));
 }
 
-const bool inTurn = ROWS < 64u;   // the columns, a pair for each invocation; else a range for each
+/// The scale of a block of 32 weights.
+float scaleOf(uint scaleBase, uint block) { return uintBitsToFloat(((w[scaleBase + block / 4u] >> ((block % 4u) * 8u)) & 0xFFu) << 23u); }
+
+/// lm::kernels::roundBf16, when the program asks for it (Program::matvec): what a step of its own would do, without its barrier.
+float stored(float value) {
+    uint bits = floatBitsToUint(value);
+    if (p.rounded == 0u || (bits & 0x7F800000u) == 0x7F800000u) return value;
+    bits += 0x7FFFu + ((bits >> 16) & 1u);
+    return uintBitsToFloat(bits & 0xFFFF0000u);
+}
 
 void main() {
     if (HALTABLE != 0u && floatBitsToUint(x[0]) != 0u) return;
@@ -49,18 +61,28 @@ void main() {
         const uint base  = p.weightOffset + (firstRow + r) * (p.columns / 4u);
         const uint first = (firstRow + r) * blocks;   // the scale byte of the row's first block
         precise float sum = 0.0;
-        for (uint i = inTurn ? me : begin; i < (inTurn ? pairs : end); i += inTurn ? 64u : 1u) {
-            const uint  codes = w[base + i / 2u] >> ((i & 1u) * 16u);
-            const uint  block = first + i / 16u;
-            const float scale = uintBitsToFloat(((w[scaleBase + block / 4u] >> ((block % 4u) * 8u)) & 0xFFu) << 23u);
-            const uint  xi    = p.inputOffset + 2u * i;
-            sum += (value(codes & 0xFFu) * scale) * x[xi] + (value((codes >> 8u) & 0xFFu) * scale) * x[xi + 1u];
-        }
+        if (inTurn)
+            for (uint i = me; i < p.columns / 16u; i += 64u) {
+                const uvec4 sixteen = w4[base / 4u + i];
+                const float scale   = scaleOf(scaleBase, first + i / 2u);
+                const uint  xi      = p.inputOffset + 16u * i;
+                for (uint k = 0u; k < 8u; ++k) {
+                    const uint codes = sixteen[k / 2u] >> ((k & 1u) * 16u);
+                    sum += (value(codes & 0xFFu) * scale) * x[xi + 2u * k] + (value((codes >> 8u) & 0xFFu) * scale) * x[xi + 2u * k + 1u];
+                }
+            }
+        else
+            for (uint i = begin; i < end; ++i) {
+                const uint  codes = w[base + i / 2u] >> ((i & 1u) * 16u);
+                const float scale = scaleOf(scaleBase, first + i / 16u);
+                const uint  xi    = p.inputOffset + 2u * i;
+                sum += (value(codes & 0xFFu) * scale) * x[xi] + (value((codes >> 8u) & 0xFFu) * scale) * x[xi + 1u];
+            }
         partial[r * 64u + me] = sum;
     }
     barrier();
     if (me >= rows) return;
     precise float total = 0.0;
     for (uint i = 0u; i < 64u; ++i) total += partial[me * 64u + i];
-    y[p.outputOffset + firstRow + me] = total;
+    y[p.outputOffset + firstRow + me] = stored(total);
 }

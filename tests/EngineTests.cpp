@@ -333,7 +333,7 @@ const Scenario tinyOnGpu{"The GPU engine against the CPU on a synthetic checkpoi
 
 const Scenario tinySpeculationOnGpu{"A device that holds only some experts judges one proposal at a time, layer by layer", [] {
     given("every Vulkan adapter of the machine and a NemoChonk checkpoint with its drafter", [&] {
-        then("the whole cache takes three proposals, a partial one takes one and computes what the CPU does", [&] {
+        then("the whole cache takes three proposals, a partial one takes one and computes what the CPU does, and judged tokens are those of the plain generation", [&] {
             const bool softwareGpu = std::getenv("LOCALMIND_TEST_SOFTWARE_GPU") != nullptr;
             int        tested      = 0;
             if (lm::compute::available()) {
@@ -376,6 +376,36 @@ const Scenario tinySpeculationOnGpu{"A device that holds only some experts judge
                     expect(some->stats().tokenPrograms == before, "the tokens of a pass go layer by layer");
                     expect(logits.size() == oneByOne.size(), "a pass gives the logits of each token");
                     expect(difference(oneByOne, logits) < 1e-3, "they are those of the CPU engine");
+
+                    // Without an expert on the adapter the arithmetic is the same with and without proposals, and so are the tokens.
+                    options.vramBudgetBytes = 0;
+                    options.deviceExperts   = 0;
+                    const auto none         = loadAsAsked(info, options);
+                    const auto greedy       = [&](std::uint32_t draftTokens, const auto& revise) {
+                        lm::engine::SamplingOptions sampling;
+                        sampling.temperature = 0;
+                        sampling.maxTokens   = 16;
+                        sampling.draftTokens = draftTokens;
+                        sampling.reviseDraft = revise;
+                        std::vector<std::int32_t> ids;
+                        none->reset();
+                        const auto stats = none->generate({{"user", "When is the library open?"}}, sampling, [&](const lm::engine::TokenEvent& event) {
+                            ids.push_back(event.id);
+                            return true;
+                        });
+                        return std::make_pair(ids, stats);
+                    };
+                    const auto alone = greedy(0, [](std::vector<std::int32_t>&) {});
+                    for (const bool right : {true, false}) {   // each proposal is the token that comes, or never is
+                        std::size_t at      = 1;   // where the proposal goes: a pass keeps the token it knows, and a right proposal
+                        const auto  drafted = greedy(1, [&](std::vector<std::int32_t>& proposed) {
+                            const std::int32_t coming = at < alone.first.size() ? alone.first[at] : 0;
+                            proposed.front()          = right ? coming : (coming == 20 ? 21 : 20);
+                            at += right ? 2 : 1;
+                        });
+                        expect(drafted.first == alone.first, right ? "the tokens after a proposal that is right are those of the plain generation" : "and so are those after a wrong one");
+                        expect(drafted.second.draftedTokens > 0 && (drafted.second.acceptedTokens > 0) == right, "every proposal was judged as it was made");
+                    }
                     ++tested;
                 }
             }

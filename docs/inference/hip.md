@@ -97,9 +97,80 @@ processeur reste du même ordre, et FP8 donne toujours les bits de BF16 sur les 
 Le repli est montré par le scénario « An engine asked for HIP where it cannot run computes with Vulkan and says why », que la CI
 exécute avec le vrai runtime et sans carte AMD. Les autres jobs de la CI construisent et testent LocalMind sans HIP.
 
+## Depuis que le périphérique est partagé avec Metal
+
+La PR #337 a mis le périphérique écrit pour HIP derrière un contexte abstrait (`lm.streams`), que Metal et CUDA prennent aussi. La
+CI n'a pas de carte AMD : elle compile ce code sans l'exécuter. Il a été repris sur la R9700 le 23 décembre 2026, depuis `develop` à 1586473
+(Linux 7.0, HIP 7.1.52801, GCC 16).
+
+- **La suite passe** : 257 scénarios, aucun échec ; ceux qui demandent un modèle, un tokenizer ou une autre API sont sautés. Ceux de HIP, de `GpuStepTests.cpp` et de `GpuEngineTests.cpp` ont bien calculé sur la carte.
+- **La vitesse n'a pas bougé** depuis 588d74b, le commit d'avant #337. Temps médians, deux courses alternées de chaque version :
+
+| Travail | 588d74b | 1586473 |
+|---|---:|---:|
+| Aller-retour de 64 flottants | 33 µs | 33 µs |
+| 20 produits FP8, 768 × 3072 | 238 µs | 238 µs |
+| 20 produits FP8, 8192 × 3072 | 1,31 ms | 1,31 ms |
+| 32 produits BF16, 4096 × 4096 | 1,31 ms | 1,29 ms |
+| 32 produits BF16, 12288 × 4096 | 5,66 ms | 5,66 ms |
+| 32 produits BF16, 4096 × 12288 | 5,77 ms | 5,77 ms |
+| Un expert rangé | 257 µs | 255 µs |
+| Dix experts, aller et retour | 157 µs | 157 µs |
+
+  Une première paire, prise pendant qu'un autre programme se servait de la carte, est écartée. Vingt produits FP8 de 3072 × 3072 prennent 720 µs dans les
+  deux versions, sauf une course de l'ancienne à 992 µs.
+- **Un prompt répond** avec Mistral 5 Nano et la moitié des experts sur la carte (7152 sur 14336) : 120 jetons, 2398 experts manquants, dont 636
+  rangés pendant que d'autres calculaient. 84 ms entre deux jetons en médiane, contre 55 ms par Vulkan juste après : l'écart que donnent les mesures appariées
+  ci-dessous. Les deux réponses diffèrent après quelques phrases, comme deux réponses de Vulkan entre elles
+  ([ADR 0035](../adr/0035-generation-gloutonne-et-etat-du-cache-d-experts.md)).
+
 ## Mesures appariées contre RADV
 
-Dix paires, niveau `quick`, selon le [protocole](mesures.md), le 22 décembre 2026. Ryzen 9 3900X, 92 Gio de RAM, Radeon AI PRO
+Dix paires, niveau `quick`, selon le [protocole](mesures.md), le 24 décembre 2026, avec les noyaux des PR #359 à #363. Ryzen 9 3900X, 92 Gio de RAM, Radeon AI PRO R9700, Linux 7.0,
+Mesa 26.2.4, HIP 7.1.52801, GCC 16. Un rapport sous 1 est à l'avantage de HIP pour les durées, au-dessus de 1 pour les vitesses.
+
+**HIP est rejeté sur les trois modèles.** Rapports HIP/Vulkan, avec leur intervalle à 95 % :
+
+| Métrique | Mistral 5 Nano | Ministral 8B 2410 (BF16) | Ministral 3 8B (FP8) |
+|---|---|---|---|
+| Écart entre jetons, p50 (principale) | 1,289 (1,255 à 1,309) | 0,959 (0,921 à 0,972) | 1,125 (1,089 à 1,142) |
+| Écart entre jetons, p95 | 1,194 (1,177 à 1,273) | 0,946 (0,913 à 0,966) | 1,232 (1,173 à 1,343) |
+| Premier jeton, à chaud | 1,170 (1,163 à 1,192) | 1,191 (1,187 à 1,195) | 1,375 (1,345 à 1,388) |
+| Secondes par jeton, réponse entière | 1,205 (1,192 à 1,214) | 1,135 (1,130 à 1,137) | 1,325 (1,301 à 1,338) |
+| Lecture du prompt | 0,856 (0,840 à 0,861) | 0,840 (0,837 à 0,842) | 0,727 (0,721 à 0,744) |
+| Jetons utiles par seconde | 0,830 (0,823 à 0,839) | 0,881 (0,879 à 0,885) | 0,755 (0,748 à 0,769) |
+| Verdict | `reject` | `reject` | `reject` |
+
+Avec Ministral 8B, HIP reste un peu plus rapide entre deux jetons, mais lit le prompt plus lentement : le garde-fou du premier jeton décide. La recherche automatique
+([ADR 0090](../adr/0090-essayer-hip-et-cuda-dans-la-recherche-automatique.md)) essaie HIP sur ce modèle et garde Vulkan.
+
+Médianes de chaque bras :
+
+| Métrique | Nano, Vulkan | Nano, HIP | Ministral 8B, Vulkan | Ministral 8B, HIP | Ministral 3, Vulkan | Ministral 3, HIP |
+|---|---:|---:|---:|---:|---:|---:|
+| Écart entre jetons, p50 | 65,7 ms | 85,0 ms | 39,3 ms | 37,4 ms | 37,4 ms | 42,0 ms |
+| Premier jeton, à chaud | 6,16 s | 7,23 s | 3,86 s | 4,60 s | 4,04 s | 5,52 s |
+| Lecture du prompt (jetons/s) | 28,7 | 24,5 | 44,5 | 37,4 | 42,6 | 31,2 |
+| Durée des courses | 164,0 s | 197,2 s | 101,7 s | 115,3 s | 104,1 s | 138,0 s |
+| Attente des programmes | 64,3 s | 84,8 s | – | – | – | – |
+| Attente des experts | 10,5 s | 13,2 s | – | – | – | – |
+| Attente des soumissions immédiates | 25,1 s | 18,2 s | 83,0 s | 97,1 s | 59,2 s | 93,4 s |
+| Enregistrement et lancement | 34,7 s | 51,5 s | 2,4 s | 2,3 s | 2,3 s | 2,3 s |
+| Carte sans travail connu (borne inférieure) | 55,9 s | 73,1 s | 18,7 s | 18,2 s | 44,9 s | 44,6 s |
+| RAM, pic échantillonné | 40,6 Go | 40,6 Go | 15,4 Go | 15,4 Go | 8,9 Go | 9,0 Go |
+| VRAM allouée (comptée) | 31,4 Go | 31,2 Go | 15,0 Go | 15,0 Go | 8,7 Go | 8,7 Go |
+
+Les durées et les attentes sont des sommes sur les courses mesurées ; elles ne s'additionnent pas ([détail](mesures.md#ce-que-coûtent-les-soumissions-au-périphérique)). Les deux bras écrivent les mêmes
+jetons avec Nano et Ministral 8B. Avec Ministral 3, un des deux prompts diffère dès le premier jeton : l'arrondi des activations en FP8 amplifie les derniers bits
+([ADR 0087](../adr/0087-lire-ministral-3-en-fp8.md)).
+
+## Mesures du 22 décembre 2026, avant ces noyaux
+
+Elles sont gardées parce que l'[ADR 0070](../adr/0070-hip-reste-au-choix-de-l-utilisateur.md) s'appuie sur elles. D'une série à l'autre, HIP lit le prompt de Ministral 8B à la même vitesse (37,0 puis
+37,4 jetons/s), et Vulkan passe de 35,4 à 44,5 jetons/s. L'avance de HIP a donc disparu parce que Vulkan a accéléré. Le choix de l'ADR, Vulkan par défaut, tient toujours ; son conseil de demander HIP pour un
+modèle dense ne vaut plus sur cette carte.
+
+Dix paires, niveau `quick`, selon le [protocole](mesures.md). Ryzen 9 3900X, 92 Gio de RAM, Radeon AI PRO
 R9700, Linux 7.0, Mesa 26.2.4, HIP 7.1.52801, GCC 16.1. Un rapport sous 1 est à l'avantage de HIP pour les durées, au-dessus de
 1 pour les vitesses. Vulkan calcule une ligne par groupe, son réglage sur cette carte ([mesures](lignes.md)).
 

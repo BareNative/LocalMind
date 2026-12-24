@@ -13,6 +13,7 @@ module;
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
+#include <functional>
 #include <optional>
 #include <stdexcept>
 #include <string>
@@ -264,11 +265,13 @@ struct Context {
     int      adapter  = -1;      // Vulkan index of the one the planner computes on
     unsigned cores    = 0;       // physical
     unsigned threads  = 0;       // logical
+    /// What drives the adapter of a Vulkan index beside Vulkan (lm.compute); only given to a search, which tries them.
+    std::function<std::vector<std::string>(int adapter)> nativeApis;
 };
 
 /// The values the automatic search compares with the one in use: those the setting declares, and for the device and the
-/// threads those of this machine. None for a setting an automatic choice may not change (docs/adr/0028).
-std::vector<Json> candidates(const Setting& setting, const Context& context) {
+/// threads those of this machine. Those of the API are what drives `device`, the one in use (null: the planner's). None for a setting an automatic choice may not change (docs/adr/0028).
+std::vector<Json> candidates(const Setting& setting, const Context& context, const Json& device = {}) {
     if (setting.results == Results::different) return {};
     if (setting.type == Type::device) {
         if (context.adapter < 0) return {};
@@ -279,6 +282,12 @@ std::vector<Json> candidates(const Setting& setting, const Context& context) {
         for (const unsigned n : {context.cores / 2, context.cores, context.threads})
             if (n > 0 && std::ranges::none_of(out, [&](const Json& v) { return v.asInt() == n; })) out.emplace_back(n);
         return out;
+    }
+    if (setting.id == "deviceApi") {
+        const int adapter = device.isNumber() ? static_cast<int>(device.asInt()) : device.isNull() ? context.adapter : -1;
+        if (!context.nativeApis || adapter < 0) return {};
+        const auto apis = context.nativeApis(adapter);
+        return std::vector<Json>(apis.begin(), apis.end());
     }
     return setting.tries;
 }

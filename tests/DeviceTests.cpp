@@ -10,6 +10,8 @@
 #include <algorithm>
 #include <atomic>
 #include <cstdint>
+#include <cstdio>
+#include <cstdlib>
 #include <string>
 #include <utility>
 #include <vector>
@@ -380,6 +382,49 @@ const Scenario percentiles{"The percentiles of a transfer are times that were me
             expect(lm::hw::linkPoint(4096, {1, 2, 3, 4}).p50Us == 2.0, "nearest rank");
         });
     });
+}};
+
+const Scenario linksBesideProducts{"The links of an adapter are measured beside its own products", [] {
+    const bool softwareGpu = std::getenv("LOCALMIND_TEST_SOFTWARE_GPU") != nullptr;
+    int        tested      = 0;
+    given("every Vulkan adapter of the machine, computing products", [&] {
+        then("both ways have figures under that load, and an adapter that is not there gives up", [&] {
+            for (const auto& gpu : lm::compute::available() ? lm::hw::enumerateVulkan() : std::vector<lm::hw::Gpu>{}) {
+                if (gpu.kind == lm::hw::GpuKind::software && !softwareGpu) continue;
+                const auto bench = lm::hw::benchGpuTransfer(gpu.vulkanIndex, {}, {lm::compute::deviceLoad(gpu.vulkanIndex)});
+                for (const std::string from : {"host", ""}) {
+                    const auto idle   = lm::hw::route(bench.links, from, from.empty() ? "host" : "", 3456 << 10);
+                    const auto beside = lm::hw::route(bench.links, from, from.empty() ? "host" : "", 3456 << 10, lm::hw::LinkLoad::deviceCompute);
+                    expect(idle.known && beside.known && beside.p50Us > 0, "the transfer of an expert is timed beside products");
+                    std::printf("%s, 3456 KiB %s the adapter: %.0f us at rest, %.0f beside products (p95 %.0f and %.0f)\n", gpu.name.c_str(), from.empty() ? "from" : "to", idle.p50Us, beside.p50Us, idle.p95Us, beside.p95Us);
+                }
+                ++tested;
+            }
+            std::atomic<bool> stop{false}, ready{false};
+            expect(!lm::compute::deviceLoad(1000).run(stop, ready) && !ready, "nothing is measured beside a load that did not start");
+        });
+    });
+    if (tested == 0) webfront::bdd::skip("no Vulkan adapter other than a software rasteriser");
+}};
+
+const Scenario nativeApis{"The APIs said to drive an adapter beside Vulkan do open it", [] {
+    const bool softwareGpu = std::getenv("LOCALMIND_TEST_SOFTWARE_GPU") != nullptr;
+    int        tested      = 0;
+    given("every Vulkan adapter of the machine", [&] {
+        then("each of those APIs opens it without falling back, and an adapter that is not there has none", [&] {
+            for (const auto& gpu : lm::compute::available() ? lm::hw::enumerateVulkan() : std::vector<lm::hw::Gpu>{}) {
+                if (gpu.kind == lm::hw::GpuKind::software && !softwareGpu) continue;
+                for (const auto api : lm::compute::nativeApis(gpu.vulkanIndex)) {
+                    const auto opened = lm::compute::openWith(api, gpu.vulkanIndex);
+                    expect(static_cast<bool>(opened.device) && opened.api == api && opened.instead.empty(), "opened by the API that was named");
+                    std::printf("%s is also driven by %s\n", gpu.name.c_str(), std::string(lm::compute::nameOf(api)).c_str());
+                }
+                ++tested;
+            }
+            expect(lm::compute::nativeApis(1000).empty(), "none for an adapter that is not there");
+        });
+    });
+    if (tested == 0) webfront::bdd::skip("no Vulkan adapter other than a software rasteriser");
 }};
 
 const Scenario directedLinks{"A link has a direction and a load, and what was not measured is unknown", [] {

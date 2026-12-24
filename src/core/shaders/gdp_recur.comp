@@ -5,10 +5,11 @@
 // LocalMind — shaders
 // Role: The recurrence of a GDP mixer for one token: decay, delta-rule updates and read of the associative memory, one invocation per row of a head.
 // Thread: GPU invocations (64 per workgroup) | Alloc: none
-// LLM: The arithmetic of lm::kernels::gdpRecur. A value row only depends on itself, so no invocation waits for another
+// LLM: The arithmetic of lm::kernels::gdpRecur. A value row only depends on itself, so no invocation waits for another.
+// The loads of a loop come before its sums, which keep their order: no bit may change (docs/adr/0084)
 
-// Each invocation owns one row (keyDim floats) of one head's memory: it decays it, applies the updates in order and
-// reads it with the query. The unit keys are computed by every invocation, which costs less than sharing them.
+// Each invocation owns one row (keyDim floats, a multiple of 8) of one head's memory: it decays it, applies the updates in order and
+// reads it with the query. The norms of the keys are computed by every invocation, which costs less than sharing them.
 #version 450
 layout(local_size_x = 64) in;
 layout(constant_id = 0) const uint HALTABLE = 0u;   // of a program that stops at its flag
@@ -44,15 +45,18 @@ float logOnePlus(float x) {
     return log(u) * (x / d);
 }
 
+// A sum in order waits for each of its terms: the loads go eight at a time before it, so that it waits once for them all.
+const uint ahead = 8u;
+
 float inverseNorm(uint at) {
     float sum = 0.0;
-    for (uint i = 0u; i < p.keyDim; ++i) sum += s[at + i] * s[at + i];
+    for (uint first = 0u; first < p.keyDim; first += ahead) {
+        float x[ahead];
+        for (uint i = 0u; i < ahead; ++i) x[i] = s[at + first + i];
+        for (uint i = 0u; i < ahead; ++i) sum += x[i] * x[i];
+    }
     return inversesqrt(sum + 1e-6);
 }
-
-// The widest key a row can have: the row lives in private memory while it is updated.
-const uint maxKey = 256u;
-float row[maxKey];
 
 void main() {
     if (HALTABLE != 0u && floatBitsToUint(s[0]) != 0u) return;
@@ -64,25 +68,34 @@ void main() {
     const float t     = s[p.decayAt + head] + uintBitsToFloat(w[p.parameterOffset + p.heads + head]);
     const float plus  = t <= 20.0 ? logOnePlus(exp(t)) : t;
     const float decay = exp(-exp(uintBitsToFloat(w[p.parameterOffset + head])) * plus);
-    for (uint k = 0u; k < p.keyDim; ++k) row[k] = s[rowAt + k] * decay;
 
-    for (uint j = 0u; j < p.updates; ++j) {
-        const uint  keyAt = p.keyAt + (head * p.updates + j) * p.keyDim;
-        const float inverse = inverseNorm(keyAt);
+    // One pass over the row per update, and one for the query: each makes the row what the update before it asks, and reads it with
+    // the key of the next.
+    uint  keyAt = 0u;
+    float inverse = 0.0, residue = 0.0, read = 0.0;
+    for (uint j = 0u; j <= p.updates; ++j) {
+        const uint  nextAt      = j < p.updates ? p.keyAt + (head * p.updates + j) * p.keyDim : p.queryAt + head * p.keyDim;
+        const float nextInverse = inverseNorm(nextAt);
+        read = 0.0;
+        for (uint first = 0u; first < p.keyDim; first += ahead) {
+            float row[ahead], key[ahead], next[ahead];
+            for (uint i = 0u; i < ahead; ++i) row[i] = s[rowAt + first + i];
+            for (uint i = 0u; i < ahead; ++i) next[i] = s[nextAt + first + i];
+            if (j == 0u)
+                for (uint i = 0u; i < ahead; ++i) row[i] = row[i] * decay;
+            else {
+                for (uint i = 0u; i < ahead; ++i) key[i] = s[keyAt + first + i];
+                for (uint i = 0u; i < ahead; ++i) row[i] += residue * (key[i] * inverse);
+            }
+            for (uint i = 0u; i < ahead; ++i) read += row[i] * (next[i] * nextInverse);
+            for (uint i = 0u; i < ahead; ++i) s[rowAt + first + i] = row[i];
+        }
+        if (j == p.updates) break;
         const float value = s[p.valueAt + (head * p.updates + j) * p.valueDim + v];
         const float beta  = 1.0 / (1.0 + exp(-s[p.betaAt + head * p.updates + j]));
-        float read = 0.0;
-        for (uint k = 0u; k < p.keyDim; ++k) read += row[k] * (s[keyAt + k] * inverse);
-        const float residue = beta * (value - read);
-        for (uint k = 0u; k < p.keyDim; ++k) row[k] += residue * (s[keyAt + k] * inverse);
-    }
-
-    const uint  queryAt = p.queryAt + head * p.keyDim;
-    const float inverse = inverseNorm(queryAt);
-    float read = 0.0;
-    for (uint k = 0u; k < p.keyDim; ++k) {
-        s[rowAt + k] = row[k];
-        read += row[k] * (s[queryAt + k] * inverse);
+        residue = beta * (value - read);
+        keyAt   = nextAt;
+        inverse = nextInverse;
     }
     s[p.readAt + index] = roundBf16(read * inversesqrt(float(p.keyDim)));
 }

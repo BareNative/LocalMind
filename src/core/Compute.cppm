@@ -19,6 +19,7 @@ module;
 #include <string_view>
 #include <vector>
 export module lm.compute;
+import lm.hw;
 import lm.segment;
 import lm.execution;
 import lm.timeline;
@@ -90,14 +91,15 @@ public:
     void copy(Address from, Address to, std::uint32_t count) { add({.kind = Kind::copy, .at = {from, to}, .count = count}); }
     void save(Address from, StoreId store, std::uint32_t offset, std::uint32_t count) { add({.kind = Kind::save, .store = store, .at = {from, offset}, .count = count}); }
     void restore(StoreId store, std::uint32_t offset, Address to, std::uint32_t count) { add({.kind = Kind::restore, .store = store, .at = {offset, to}, .count = count}); }
-    /// y = W x, both in the working memory.
-    void matvec(MatrixId matrix, Address x, Address y) { add({.kind = Kind::matvec, .matrix = matrix, .at = {x, y}}); }
+    /// y = W x, both in the working memory. `rounded`: each result to BF16, the bits of a roundBf16 step that would follow, without
+    /// its dispatch and the barrier before it.
+    void matvec(MatrixId matrix, Address x, Address y, bool rounded = false) { add({.kind = Kind::matvec, .matrix = matrix, .at = {x, y, rounded ? 1U : 0U}}); }
     /// The product of `tokens` inputs from x, `inputStride` floats apart (0: columns), into as many outputs from y, `stride` floats
     /// apart (0: rows): the bits that as many matvec steps give, the weights read once for 32 tokens where the device can
     /// (Device::productTiles(), docs/adr/0076). It needs room for that: wovenFloats() floats at `woven`, which the step writes over
-    /// (0: none, and a product per token).
-    void matmat(MatrixId matrix, Address x, Address y, std::uint32_t tokens, std::uint32_t stride = 0, std::uint32_t inputStride = 0, Address woven = 0) {
-        add({.kind = Kind::matmat, .matrix = matrix, .at = {x, y, stride, inputStride, woven}, .count = tokens});
+    /// (0: none, and a product per token). `rounded`: as for matvec.
+    void matmat(MatrixId matrix, Address x, Address y, std::uint32_t tokens, std::uint32_t stride = 0, std::uint32_t inputStride = 0, Address woven = 0, bool rounded = false) {
+        add({.kind = Kind::matmat, .matrix = matrix, .at = {x, y, stride, inputStride, woven, rounded ? 1U : 0U}, .count = tokens});
     }
     /// The room a matmat of `tokens` inputs of `columns` floats asks for: its inputs by groups of 32 tokens, column after column.
     static constexpr std::uint32_t wovenFloats(std::uint32_t tokens, std::uint32_t columns) { return (tokens + 31) / 32 * 32 * columns; }
@@ -364,8 +366,8 @@ inline constexpr std::uint32_t maxRowsPerGroup = 64;
 /// Opens the adapter of that Vulkan index (see lm.hw); throws std::runtime_error with the reason when it cannot.
 /// `bindingRange`, when not zero, lowers the bytes one binding of the weights or of the working memory may take below what the
 /// adapter reports, for the tests of adapters that bind little. `rowsPerGroup`, from 1 to maxRowsPerGroup, is the rows of a matrix one
-/// workgroup computes (0: what LocalMind chooses): few keep more of a large card busy, many read less memory at a time. The order of
-/// the sums depends on it, so the last bits of the results do too.
+/// workgroup computes (0: what LocalMind chooses): few keep more of a large card busy, many read less memory at a time. Every
+/// count below 64 gives the same bits; at 64 the invocations share the columns another way, and the last bits differ (docs/adr/0083).
 std::unique_ptr<Device> open(int vulkanIndex, std::uint64_t bindingRange = 0, HostMemory hostMemory = HostMemory::asFound, std::uint32_t rowsPerGroup = 0);
 /// Opens the device of that index of lm::hip::runtime(); throws std::runtime_error with the reason when it cannot. The host memory it
 /// shares is always coherent, and an address has 64 bits there: neither HostMemory nor a binding range applies.
@@ -382,6 +384,13 @@ enum class Api { vulkan, hip, metal, cuda };
 std::string_view nameOf(Api api);
 /// The API of that name; Vulkan for any other.
 Api apiNamed(std::string_view name);
+/// The APIs beside Vulkan whose runtime, on this machine, shows the adapter of that Vulkan index to kernels LocalMind has. It opens the
+/// runtimes LocalMind was built with, which takes up to a second the first time.
+std::vector<Api> nativeApis(int vulkanIndex);
+/// Products of a matrix on this adapter, one submission after the other, to measure its links beside (hw::benchGpuTransfer). It has its own
+/// logical device and its own matrix of 32 MiB. Without a device to open, it gives up and nothing is measured beside it.
+hw::BackgroundLoad deviceLoad(int vulkanIndex);
+
 /// What openWith() gave: the device, the API it runs on, and why it is not the one asked for (in French; empty when it is).
 struct Opened {
     std::unique_ptr<Device> device;

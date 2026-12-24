@@ -19,7 +19,10 @@ __device__ __forceinline__ float gather(const float* partial, uint me) {
     return total;
 }
 
-KERNEL matvecBf16(const uint* flag, const uint* w, const float* x, float* y, uint rows, uint columns) {
+// What a product writes: `rounded`, to BF16, as roundValues would after it.
+__device__ __forceinline__ float stored(float value, uint rounded) { return rounded != 0u ? roundBf16(value) : value; }
+
+KERNEL matvecBf16(const uint* flag, const uint* w, const float* x, float* y, uint rows, uint columns, uint rounded) {
     __shared__ float partial[ROWS * GROUP];
     if (stopped(flag)) return;
     const uint firstRow = blockIdx.x * ROWS, mine = least(ROWS, rows - firstRow), words = columns / 2u, me = threadIdx.x;
@@ -33,11 +36,11 @@ KERNEL matvecBf16(const uint* flag, const uint* w, const float* x, float* y, uin
         partial[r * GROUP + me] = sum;
     }
     __syncthreads();
-    if (me < mine) y[firstRow + me] = gather(partial, me);
+    if (me < mine) y[firstRow + me] = stored(gather(partial, me), rounded);
 }
 
 // The codes of the rows, then their scales, one byte each: the exponent field of the float, 0 for a block of zeros.
-KERNEL matvecFp8(const uint* flag, const uint* w, const float* x, float* y, uint rows, uint columns) {
+KERNEL matvecFp8(const uint* flag, const uint* w, const float* x, float* y, uint rows, uint columns, uint rounded) {
     __shared__ float partial[ROWS * GROUP];
     if (stopped(flag)) return;
     const uint firstRow = blockIdx.x * ROWS, mine = least(ROWS, rows - firstRow), pairs = columns / 2u, blocks = columns / 32u, me = threadIdx.x;
@@ -54,7 +57,7 @@ KERNEL matvecFp8(const uint* flag, const uint* w, const float* x, float* y, uint
         partial[r * GROUP + me] = sum;
     }
     __syncthreads();
-    if (me < mine) y[firstRow + me] = gather(partial, me);
+    if (me < mine) y[firstRow + me] = stored(gather(partial, me), rounded);
 }
 
 // --- Blocks of a GGUF file: one invocation per row, the sums of a block in the order of its shader --------------------
@@ -133,15 +136,15 @@ struct BlockQ4 {
 };
 
 template <class Block>
-__device__ __forceinline__ void matvecBlocks(const uint* flag, const byte* w, const float* x, float* y, uint rows, uint columns) {
+__device__ __forceinline__ void matvecBlocks(const uint* flag, const byte* w, const float* x, float* y, uint rows, uint columns, uint rounded) {
     const uint row = itemIndex();
     if (row >= rows || stopped(flag)) return;
     const uint  blocks = columns / Block::weights;
     const byte* at     = w + static_cast<size_t>(row) * blocks * Block::bytes;
     float       sum    = 0.0f;
     for (uint b = 0u; b < blocks; ++b, at += Block::bytes) sum += Block::sum(at, x + b * Block::weights);
-    y[row] = sum;
+    y[row] = stored(sum, rounded);
 }
-KERNEL matvecQ8(const uint* flag, const byte* w, const float* x, float* y, uint rows, uint columns) { matvecBlocks<BlockQ8>(flag, w, x, y, rows, columns); }
-KERNEL matvecQ6(const uint* flag, const byte* w, const float* x, float* y, uint rows, uint columns) { matvecBlocks<BlockQ6>(flag, w, x, y, rows, columns); }
-KERNEL matvecQ4(const uint* flag, const byte* w, const float* x, float* y, uint rows, uint columns) { matvecBlocks<BlockQ4>(flag, w, x, y, rows, columns); }
+KERNEL matvecQ8(const uint* flag, const byte* w, const float* x, float* y, uint rows, uint columns, uint rounded) { matvecBlocks<BlockQ8>(flag, w, x, y, rows, columns, rounded); }
+KERNEL matvecQ6(const uint* flag, const byte* w, const float* x, float* y, uint rows, uint columns, uint rounded) { matvecBlocks<BlockQ6>(flag, w, x, y, rows, columns, rounded); }
+KERNEL matvecQ4(const uint* flag, const byte* w, const float* x, float* y, uint rows, uint columns, uint rounded) { matvecBlocks<BlockQ4>(flag, w, x, y, rows, columns, rounded); }

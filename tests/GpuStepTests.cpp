@@ -35,6 +35,7 @@ import lm.hip;
 import lm.metal;
 import lm.hw;
 import lm.kernels;
+import lm.util;
 
 using namespace webfront::bdd;
 
@@ -684,6 +685,80 @@ void tickets(lm::compute::Device& device) {
     expect(refused && gotSecond == std::vector<float>({5, 6, 7, 8}), "a refused program leaves the device usable");
 }
 
+/// What each step of a token costs at the sizes of Mistral 5 Nano, a hundred times in order, and a digest of the bits it gave: two versions of a
+/// shader that make the same sums print the same digest.
+void stepSpeed(lm::compute::Device& device) {
+    constexpr std::uint32_t dim = 3072, heads = 24, keyDim = 128, valueDim = 64, updates = 3, times = 100;
+    constexpr std::uint32_t q = heads * keyDim, k = q * updates, v = heads * valueDim * updates, channels = q + k + v, out = heads * valueDim, decays = heads * (1 + updates);
+    constexpr std::uint32_t positions = 2048, width = 256, indexWidth = 128, indexHeads = 4, queryHeads = 16;
+    std::mt19937            random(17);
+    const auto              filter = halves(random, std::size_t{channels} * 4, 0.5F), gain = halves(random, dim, 0.2F, 1.0F);
+    std::vector<std::uint16_t> normed = halves(random, 2 * std::size_t{indexWidth}, 0.2F, 1.0F);
+    std::vector<float>         parameters(2 * heads, -1.0F);
+    const auto filterId = device.addData(filter.data(), filter.size() * 2), gainId = device.addData(gain.data(), gain.size() * 2), parametersId = device.addData(parameters.data(), parameters.size() * 4),
+               layerId = device.addData(normed.data(), normed.size() * 2);
+    lm::compute::Address at   = 0;
+    const auto           take = [&](std::uint32_t floats) {
+        const auto here = at;
+        at += (floats + 63) / 64 * 64;
+        return here;
+    };
+    const auto rowsAt = take(positions * width), streamsAt = take(3 * dim), valuesAt = take(dim), otherAt = take(dim), partialsAt = take(dim), rawAt = take(channels), stateAt = take(channels * 3),
+               convAt = take(channels), logitsAt = take(decays), memoryAt = take(heads * valueDim * keyDim), readAt = take(out), gateAt = take(out), queriesAt = take(queryHeads * width), weightsAt = take(indexHeads);
+    const auto inputs = at;
+    const lm::compute::CacheAt keyRows{take(positions * width / 4), take(positions * 2)}, indexRows{take(positions * indexWidth / 4), take(positions)};
+    const auto scoresAt = take(positions), attendAt = take(queryHeads * (positions + 1)), attendedAt = take(queryHeads * width);
+    device.reserveWorkingMemory(at);
+    const auto               values = drawn(random, inputs, 1.0F);
+    const float              factors[3] = {0.7F, 0.2F, 0.4F}, retention[3] = {0.8F, 0.6F, 0.9F};
+    const lm::compute::GdpSizes sizes{heads, keyDim, valueDim, updates};
+    lm::compute::Program     fill;
+    fill.upload(values.data(), 0, inputs);
+    fill.fp8Rows(rowsAt, keyRows, positions * 2, width / 2);
+    fill.fp8Rows(rowsAt, indexRows, positions, indexWidth);
+
+    const auto measure = [&](const char* name, lm::compute::Address gives, std::uint32_t count, const auto& step) {
+        std::vector<float>   got(count);
+        lm::compute::Program once, many;
+        step(once);
+        once.download(gives, got.data(), count);
+        for (std::uint32_t i = 0; i < times; ++i) step(many);
+        device.run(fill);
+        device.run(once);
+        std::uint64_t digest = 14695981039346656037ULL;
+        for (const float f : got) digest = (digest ^ std::bit_cast<std::uint32_t>(f)) * 1099511628211ULL;
+        double best = INFINITY;
+        for (int round = 0; round < 20; ++round) {
+            const double start = lm::util::seconds();
+            device.run(many);
+            best = std::min(best, lm::util::seconds() - start);
+        }
+        std::printf("  %-24s %7.2f us, digest %016llx\n", name, 1e6 * best / times, static_cast<unsigned long long>(digest));
+        expect(std::ranges::all_of(got, [](float f) { return std::isfinite(f); }), "the values are finite");
+    };
+    measure("mixStreams", otherAt, dim, [&](auto& p) { p.mixStreams(streamsAt, factors, otherAt, dim); });
+    measure("writeStreams", streamsAt, 3 * dim, [&](auto& p) { p.writeStreams(valuesAt, factors, retention, streamsAt, dim); });
+    measure("rmsNorm", otherAt, dim, [&](auto& p) { p.rmsNorm(gainId, valuesAt, otherAt, partialsAt, dim, 1e-5F); });
+    measure("layerNorm", otherAt, indexWidth, [&](auto& p) { p.layerNorm(layerId, valuesAt, otherAt, partialsAt, indexWidth, 1e-5F); });
+    measure("fakeQuantFp8", otherAt, dim, [&](auto& p) { p.fakeQuantFp8(valuesAt, otherAt, dim); });
+    measure("gdpConvolve", convAt, channels, [&](auto& p) { p.gdpConvolve(filterId, rawAt, stateAt, convAt, channels); });
+    measure("gdpRecur", readAt, out, [&](auto& p) { p.gdpRecur(parametersId, sizes, memoryAt, rawAt, rawAt + q, rawAt + q + k, logitsAt, readAt); });
+    measure("gdpRecur, its memory", memoryAt, heads * valueDim * keyDim, [&](auto& p) { p.gdpRecur(parametersId, sizes, memoryAt, rawAt, rawAt + q, rawAt + q + k, logitsAt, readAt); });
+    measure("gdpGate", otherAt, out, [&](auto& p) { p.gdpGate(gainId, sizes, 1e-5F, readAt, gateAt, otherAt); });
+    measure("fp8Rows", keyRows.scales, positions * 2, [&](auto& p) { p.fp8Rows(rowsAt, keyRows, positions * 2, width / 2); });
+    measure("indexerScores", scoresAt, positions, [&](auto& p) { p.indexerScores(indexRows, positions, queriesAt, weightsAt, indexHeads, indexWidth, 0.125F, scoresAt); });
+    measure("sparseAttend", attendedAt, queryHeads * width, [&](auto& p) { p.sparseAttend(queriesAt, keyRows, keyRows, lm::compute::Program::everyPosition, positions, positions, queryHeads, width, attendAt, attendedAt); });
+}
+
+const Scenario gpuStepSpeed{"Speed of the steps of a GPU program", [] {
+    given("every GPU device, at the sizes of Mistral 5 Nano", [] {
+        then("each step runs a hundred times in order", [] {
+            if (std::getenv("LOCALMIND_TEST_TIMING") == nullptr) return skip("LOCALMIND_TEST_TIMING is not set");
+            onEveryAdapter(stepSpeed);
+        });
+    });
+}};
+
 const Scenario gpuTickets{"Programs submitted without waiting give their downloads when their ticket is waited for", [] {
     given("an adapter", [] {
         then("results are kept apart, a cancelled one is never written and a refused program changes nothing", [&] { onEveryAdapter(tickets); });
@@ -805,12 +880,12 @@ void productsOfSeveralTokens(lm::compute::Device& device) {
     device.reserveWorkingMemory(yAt + std::max(outputStride * most, tallRows[1] * tallTokens));
 
     // What a product per token gives on this device, token after token `out` floats apart, and what the CPU gives.
-    const auto perToken = [&](lm::compute::MatrixId id, std::uint32_t n, std::uint32_t in, std::uint32_t out) {
+    const auto perToken = [&](lm::compute::MatrixId id, std::uint32_t n, std::uint32_t in, std::uint32_t out, bool rounded = false) {
         std::vector<float> given(std::size_t{out} * n, 0.0F);
         Program            program;
         program.upload(x.data(), xAt, in * n);
         program.zero(yAt, out * n);
-        for (std::uint32_t t = 0; t < n; ++t) program.matvec(id, xAt + t * in, yAt + t * out);
+        for (std::uint32_t t = 0; t < n; ++t) program.matvec(id, xAt + t * in, yAt + t * out, rounded);
         program.download(yAt, given.data(), out * n);
         device.run(program);
         return given;
@@ -837,6 +912,15 @@ void productsOfSeveralTokens(lm::compute::Device& device) {
                     // What lies between the outputs of two tokens was zeroed in both programs: the comparison covers it.
                     expect(same(one, given), k == 0 ? "the bits of a BF16 product per token, and nothing between two outputs" : "the bits of an FP8 product per token, and nothing between two outputs");
                     expect(difference(expected.data(), given.data(), expected.size()) < 1e-5, k == 0 ? "the products of BF16 rows for every token" : "the products of FP8 rows for every token");
+                    // Rounded in the product, as the engine asks for them.
+                    Program rounding;
+                    rounding.upload(x.data(), xAt, in * n);
+                    rounding.zero(yAt, out * n);
+                    rounding.matmat(ids[k], xAt, yAt, n, strided ? out : 0, strided ? in : 0, room ? wovenAt : 0, true);
+                    rounding.download(yAt, given.data(), out * n);
+                    device.run(rounding);
+                    expect(same(perToken(ids[k], n, in, out, true), given), "the bits of a rounded product per token");
+                    expect(!same(one, given), "a rounded product is not the product itself");
                 }
 
     // In a program that stops at its flag: computed while the flag is zero, left alone once it is set.
@@ -910,6 +994,38 @@ void rowsOfWorkgroups(int vulkanIndex) {
         const lm::compute::Operation one{device->addMatrix(tall.data(), many, 8), x.data(), givenTall.data()};
         device->run(std::span(&one, 1));
         expect(difference(expectedTall.data(), givenTall.data(), many) < 1e-4, "and that of a very tall matrix");
+    }
+    // The rows of a workgroup are free: below the 64 that take the columns by ranges, no count changes a bit.
+    const auto bits = [&](std::uint32_t rowsPerGroup) {
+        const auto                 device = opened(rowsPerGroup);
+        std::mt19937               random(71);
+        constexpr std::size_t      rows = 131, columns = 1824, latent = 96, hidden = 224;   // no whole number of turns, nor of workgroups
+        const auto                 x       = drawn(random, columns, 1.0F);
+        const auto                 weights = halves(random, rows * columns, 0.5F);
+        const auto                 bytes   = [&](std::size_t count, unsigned low, unsigned range) {
+            std::vector<std::uint8_t> out(count);
+            for (auto& b : out) b = static_cast<std::uint8_t>(low + random() % range);
+            return out;
+        };
+        const auto codes = bytes(rows * columns, 0, 0x7F), exponents = bytes(rows * columns / 32, 115, 10);
+        const auto w1 = bytes(hidden * latent / 2, 0, 256), s1 = bytes(hidden * latent / 32, 118, 6), w2 = bytes(latent * hidden / 2, 0, 256), s2 = bytes(latent * hidden / 32, 116, 6);
+        std::vector<float> out(2 * rows + latent);
+        const lm::compute::Operation products[] = {{device->addMatrix(weights.data(), rows, columns), x.data(), out.data()},
+                                                   {device->addMatrixFp8(codes.data(), exponents.data(), rows, columns), x.data(), out.data() + rows}};
+        device->run(products);
+        device->configureExperts(latent, hidden, 16.0F, true, 1);
+        const lm::compute::Device::ExpertUpload upload[] = {{0, w1.data(), s1.data(), w2.data(), s2.data()}};
+        device->storeExperts(upload);
+        const std::uint32_t slot[] = {0};
+        device->submitExperts(slot, x.data());
+        device->collectExperts(out.data() + 2 * rows);
+        return out;
+    };
+    const auto one = bits(1);
+    for (const std::uint32_t rowsPerGroup : {2U, 7U, 32U, 63U}) {
+        const auto context = info(std::to_string(rowsPerGroup).c_str());
+        const auto other   = bits(rowsPerGroup);
+        expect(std::memcmp(one.data(), other.data(), one.size() * sizeof(float)) == 0, "the bits of one row per workgroup, for the trunk and for the experts");
     }
     const std::uint32_t chosen = opened(0)->rowsPerGroup();
     expect(chosen == 1 || chosen == 64, "without a choice, one of the counts that were measured");

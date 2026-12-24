@@ -81,40 +81,43 @@ float farthest(const std::vector<float>& a, const std::vector<float>& b) {
 const Scenario denseReference{"The dense engine computes the logits of the reference implementation, in both layouts", [] {
     given("tiny checkpoints with the logits transformers gives them", [] {});
     then("every position has the same logits, whichever layout is read", [] {
-        for (const std::string checkpoint : {"window", "tied"}) {
+        for (const std::string checkpoint : {"window", "tied", "fp8"}) {   // the last: FP8, YaRN and scaled queries, in the layout Mistral gives them
             const auto reference = referenceOf(checkpoint);
-            for (const std::string layout : {"mistral", "hf"})
+            for (const std::string layout : checkpoint == "fp8" ? std::vector<std::string>{"mistral"} : std::vector<std::string>{"mistral", "hf"})
                 for (const bool served : {false, true}) {
                     const auto engine = denseEngine(checkpoint, layout, served);
                     float      worst  = 0;
                     for (std::size_t i = 0; i < reference.tokens.size(); ++i) worst = std::max(worst, farthest(*engine->forward(reference.tokens[i], true), reference.logits[i]));
                     std::printf("dense %s/%s, %s cache: farthest logit %g\n", checkpoint.c_str(), layout.c_str(), served ? "BF16" : "FP32", worst);
                     // The reference keeps its attention cache in FP32. In BF16, the random weights of these checkpoints make
-                    // the attention sharp enough for the rounding to show in logits of the order of 10.
-                    expect(worst < (served ? 0.5F : 0.002F), "the logits are those of the reference");
+                    // the attention sharp enough for the rounding to show in logits of the order of 10. In FP8 a value that
+                    // the cache moves may go to the next code, one part in eight away: more of it shows.
+                    expect(worst < (!served ? 0.002F : checkpoint == "fp8" ? 1.5F : 0.5F), "the logits are those of the reference");
                 }
         }
     });
 }};
 
 const Scenario denseChunks{"The dense engine reads tokens in chunks and takes them back without changing a bit", [] {
-    given("a checkpoint with a sliding window", [] {});
+    given("a checkpoint with a sliding window, and one in FP8", [] {});
     then("chunks, and a chunk partly taken back, give what reading one by one gives", [] {
-        const auto reference = referenceOf("window");
-        const auto one       = denseEngine("window", "mistral");
-        std::vector<std::vector<float>> expected;
-        for (const auto token : reference.tokens) expected.push_back(*one->forward(token, true));
+        for (const std::string checkpoint : {"window", "fp8"}) {
+            const auto reference = referenceOf(checkpoint);
+            const auto one       = denseEngine(checkpoint, "mistral");
+            std::vector<std::vector<float>> expected;
+            for (const auto token : reference.tokens) expected.push_back(*one->forward(token, true));
 
-        const auto chunked = denseEngine("window", "mistral");
-        const std::size_t half = reference.tokens.size() / 2;
-        const auto first = chunked->forwardMany({reference.tokens.data(), half});
-        for (std::size_t i = 0; i < half; ++i) expect(first[i] == expected[i], "a token of the first chunk");
-        std::vector<std::int32_t> guessed(reference.tokens.begin() + static_cast<std::ptrdiff_t>(half), reference.tokens.end());
-        guessed.back() = 5;
-        chunked->forwardMany(guessed);
-        chunked->rollBack(guessed.size() - 1);
-        expect(chunked->position() == reference.tokens.size() - 1, "the wrong guess was taken back");
-        expect(*chunked->forward(reference.tokens.back(), true) == expected.back(), "the token that follows");
+            const auto chunked = denseEngine(checkpoint, "mistral");
+            const std::size_t half = reference.tokens.size() / 2;
+            const auto first = chunked->forwardMany({reference.tokens.data(), half});
+            for (std::size_t i = 0; i < half; ++i) expect(first[i] == expected[i], "a token of the first chunk");
+            std::vector<std::int32_t> guessed(reference.tokens.begin() + static_cast<std::ptrdiff_t>(half), reference.tokens.end());
+            guessed.back() = 5;
+            chunked->forwardMany(guessed);
+            chunked->rollBack(guessed.size() - 1);
+            expect(chunked->position() == reference.tokens.size() - 1, "the wrong guess was taken back");
+            expect(*chunked->forward(reference.tokens.back(), true) == expected.back(), "the token that follows");
+        }
     });
 }};
 
@@ -147,61 +150,63 @@ const Scenario denseOnDevice{"A dense model split between the device and the CPU
     bool       any         = false;
     for (const auto& gpu : adapters()) any = any || gpu.kind != lm::hw::GpuKind::software || softwareGpu;
     if (!any) skip("no Vulkan device (LOCALMIND_TEST_SOFTWARE_GPU=1 runs it on a software one)");
-    given("a dense checkpoint, all of its layers on the device, then all but one", [] {});
+    given("a dense checkpoint in BF16, then one in FP8, all of the layers on the device, then all but one", [] {});
     then("the logits are close to those of the CPU and the greedy text is the same", [] {
         const bool softwareGpu = std::getenv("LOCALMIND_TEST_SOFTWARE_GPU") != nullptr;
-        const auto info        = lm::model::inspectDirectory(std::string(LOCALMIND_TEST_DATA) + "/dense/window/hf");
-        const auto reference   = referenceOf("window");
-        const auto greedy      = [](lm::engine::Engine& engine) {
-            engine.reset();
-            lm::engine::SamplingOptions options;
-            options.temperature = 0;
-            options.maxTokens   = 12;
-            std::string text;
-            (void)engine.generate({{"user", "Hello", {}, {}}}, options, [&](const lm::engine::TokenEvent& event) {
-                text += std::to_string(event.id) + " ";
-                return true;
-            });
-            return text;
-        };
-        const auto readAll = [&](lm::engine::Engine& engine) {
-            engine.reset();
-            std::vector<std::vector<float>> logits = engine.forwardMany(std::span(reference.tokens).first(reference.tokens.size() / 2));
-            for (std::size_t i = reference.tokens.size() / 2; i < reference.tokens.size(); ++i) logits.push_back(*engine.forward(reference.tokens[i], true));
-            return logits;
-        };
-        const auto cpu      = loadAsAsked(info);
-        const auto expected = readAll(*cpu);
-        const auto text     = greedy(*cpu);
-        std::size_t devices = 0;
-        for (const auto& gpu : adapters()) {
-            if (gpu.kind == lm::hw::GpuKind::software && !softwareGpu) continue;
-            lm::engine::LoadOptions onGpu;
-            onGpu.gpu              = gpu.vulkanIndex;
-            onGpu.deviceApi        = gpu.api;
-            const auto all         = loadAsAsked(info, onGpu);
-            const auto description = all->description();
-            expect(description["layersOnDevice"].asInt() == 3, "every layer is on the device");
-            onGpu.vramBudgetBytes = static_cast<std::uint64_t>(description["matrixBytes"].asNumber()) - 1;
-            const auto some       = loadAsAsked(info, onGpu);
-            expect(some->description()["layersOnDevice"].asInt() == 2, "one layer stays on the CPU when the budget lacks a byte");
-            // The device adds the terms of a product in another order than the CPU: close, not the same bits.
-            float largest = 0, worst = 0;
-            for (auto* engine : {all.get(), some.get()}) {
-                const auto logits = readAll(*engine);
-                for (std::size_t t = 0; t < expected.size(); ++t)
-                    for (std::size_t i = 0; i < expected[t].size(); ++i) {
-                        largest = std::max(largest, std::fabs(expected[t][i]));
-                        worst   = std::max(worst, std::fabs(logits[t][i] - expected[t][i]));
-                    }
+        for (const std::string path : {"window/hf", "fp8/mistral"}) {
+            const auto info        = lm::model::inspectDirectory(std::string(LOCALMIND_TEST_DATA) + "/dense/" + path);
+            const auto reference   = referenceOf(path.substr(0, path.find('/')));
+            const auto greedy      = [](lm::engine::Engine& engine) {
+                engine.reset();
+                lm::engine::SamplingOptions options;
+                options.temperature = 0;
+                options.maxTokens   = 12;
+                std::string text;
+                (void)engine.generate({{"user", "Hello", {}, {}}}, options, [&](const lm::engine::TokenEvent& event) {
+                    text += std::to_string(event.id) + " ";
+                    return true;
+                });
+                return text;
+            };
+            const auto readAll = [&](lm::engine::Engine& engine) {
+                engine.reset();
+                std::vector<std::vector<float>> logits = engine.forwardMany(std::span(reference.tokens).first(reference.tokens.size() / 2));
+                for (std::size_t i = reference.tokens.size() / 2; i < reference.tokens.size(); ++i) logits.push_back(*engine.forward(reference.tokens[i], true));
+                return logits;
+            };
+            const auto cpu      = loadAsAsked(info);
+            const auto expected = readAll(*cpu);
+            const auto text     = greedy(*cpu);
+            std::size_t devices = 0;
+            for (const auto& gpu : adapters()) {
+                if (gpu.kind == lm::hw::GpuKind::software && !softwareGpu) continue;
+                lm::engine::LoadOptions onGpu;
+                onGpu.gpu              = gpu.vulkanIndex;
+                onGpu.deviceApi        = gpu.api;
+                const auto all         = loadAsAsked(info, onGpu);
+                const auto description = all->description();
+                expect(description["layersOnDevice"].asInt() == 3, "every layer is on the device");
+                onGpu.vramBudgetBytes = static_cast<std::uint64_t>(description["matrixBytes"].asNumber()) - 1;
+                const auto some       = loadAsAsked(info, onGpu);
+                expect(some->description()["layersOnDevice"].asInt() == 2, "one layer stays on the CPU when the budget lacks a byte");
+                // The device adds the terms of a product in another order than the CPU: close, not the same bits.
+                float largest = 0, worst = 0;
+                for (auto* engine : {all.get(), some.get()}) {
+                    const auto logits = readAll(*engine);
+                    for (std::size_t t = 0; t < expected.size(); ++t)
+                        for (std::size_t i = 0; i < expected[t].size(); ++i) {
+                            largest = std::max(largest, std::fabs(expected[t][i]));
+                            worst   = std::max(worst, std::fabs(logits[t][i] - expected[t][i]));
+                        }
+                }
+                std::printf("dense logits on the device differ from the CPU by %.2e, the largest logit being %.2e\n", worst, largest);
+                expect(largest > 0 && worst / largest < 1e-3F, "the logits are those of the CPU");
+                expect(greedy(*all) == text && greedy(*some) == text, "the same greedy text");
+                std::printf("GPU dense on %s: the greedy text of the CPU\n", gpu.name.c_str());
+                ++devices;
             }
-            std::printf("dense logits on the device differ from the CPU by %.2e, the largest logit being %.2e\n", worst, largest);
-            expect(largest > 0 && worst / largest < 1e-3F, "the logits are those of the CPU");
-            expect(greedy(*all) == text && greedy(*some) == text, "the same greedy text");
-            std::printf("GPU dense on %s: the greedy text of the CPU\n", gpu.name.c_str());
-            ++devices;
+            expect(devices > 0, "a device was compared");
         }
-        expect(devices > 0, "a device was compared");
     });
 }};
 
@@ -234,6 +239,16 @@ const Scenario denseRefusals{"The dense engine refuses a model it would compute 
         expect(offered(gguf), "a model with GGUF weights only is offered (tests/GgufEngineTests.cpp runs them)");
         std::erase_if(gguf.files, [](const lm::model::File& f) { return f.name == "tekken.json"; });
         expect(!offered(gguf), "and not without a tokeniser to read");
+        const auto eight = lm::model::inspectDirectory(std::string(LOCALMIND_TEST_DATA) + "/dense/fp8/mistral");
+        expect(!refused(eight) && offered(eight), "FP8 weights and YaRN are read in the Mistral layout");
+        for (const char* other : {R"({"quantization":{"qformat_weight":"fp8_e4m3","qscheme_act":"BLOCK"}})", R"({"quantization":{"qformat_weight":"nvfp4","qscheme_act":"TENSOR"}})", R"({"q_lora_rank":1024})"}) {
+            auto info = eight;
+            for (const auto& [key, value] : lm::Json::parse(other).members()) info.parameters.set(key, value);
+            expect(refused(info) && !offered(info), "another quantisation, or a latent attention, is not");
+        }
+        auto unscaled = eight;
+        std::erase_if(unscaled.tensors, [](const lm::model::Tensor& t) { return t.name == "layers.1.attention.wk.qscale_act"; });
+        expect(refused(unscaled), "nor FP8 weights without a scale");
         auto headless = whole;
         std::erase_if(headless.tensors, [](const lm::model::Tensor& t) { return t.name == "lm_head.weight"; });
         expect(refused(headless), "a missing head is not replaced by the embeddings");

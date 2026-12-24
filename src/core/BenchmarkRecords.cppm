@@ -15,6 +15,7 @@ module;
 #include <cstdio>
 #include <filesystem>
 #include <fstream>
+#include <functional>
 #include <random>
 #include <stdexcept>
 #include <string>
@@ -88,7 +89,8 @@ Json context(const hw::Inventory& inventory, const model::ModelInfo& model, cons
 }
 
 /// Why a record measured in `then` no longer applies now: "machine", "driver", "model", "version", "build", "prompts";
-/// empty: it does. A record that does not say how it was built no longer applies.
+/// empty: it does. A record that does not say how it was built no longer applies. A record that names `runtimes` (HIP, CUDA) was measured
+/// through them: another version of one, or none, is another driver. `now` has to give those (runtimesOf()).
 std::vector<std::string> stale(const Json& then, const Json& now) {
     std::vector<std::string> reasons;
     const auto differs = [](const Json& a, const Json& b) { return a.dump() != b.dump(); };
@@ -100,6 +102,8 @@ std::vector<std::string> stale(const Json& then, const Json& now) {
     const auto &a = then["machine"], &b = now["machine"];
     if (differs(a["cpu"], b["cpu"]) || differs(a["cores"], b["cores"]) || differs(a["memoryGiB"], b["memoryGiB"]) || names(a, "name") != names(b, "name")) reasons.emplace_back("machine");
     else if (names(a, "driver") != names(b, "driver")) reasons.emplace_back("driver");
+    if (reasons.empty() && std::ranges::any_of(then["runtimes"].members(), [&](const auto& runtime) { return differs(runtime.second, now["runtimes"][runtime.first]); }))
+        reasons.emplace_back("driver");
     if (differs(then["model"], now["model"])) reasons.emplace_back("model");
     if (differs(then["version"], now["version"])) reasons.emplace_back("version");
     if (differs(then["build"], now["build"])) reasons.emplace_back("build");
@@ -214,6 +218,16 @@ settings::Values loadManual(const std::filesystem::path& path) {
 }
 
 bool saveManual(const std::filesystem::path& path, const settings::Values& values) { return write(path, values.toJson()); }
+
+/// The runtimes these records name, each with the version `versionOf` gives it now: what stale() compares. A runtime none names is not
+/// asked, since opening one takes time.
+Json runtimesOf(const std::vector<Json>& records, const std::function<std::string(const std::string&)>& versionOf) {
+    Json out = Json::object();
+    for (const auto& record : records)
+        for (const auto& [name, version] : record["context"]["runtimes"].members())
+            if (!out.contains(name)) out.set(name, versionOf(name));
+    return out;
+}
 
 /// The records, each with `stale`: the reasons why it no longer applies to `now`.
 Json withStaleness(const std::vector<Json>& records, const Json& now) {

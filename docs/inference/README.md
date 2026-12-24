@@ -15,6 +15,7 @@
 | Que fait le backend des cartes AMD ? | [HIP](hip.md) |
 | Que fait le backend des cartes NVIDIA ? | [CUDA](cuda.md) |
 | Combien de lignes un groupe de travail Vulkan calcule-t-il ? | [Lignes par groupe](lignes.md) |
+| Comment un produit Vulkan lit-il ses poids ? | [Blocs de 16 octets](blocs.md) |
 | Que fait le backend des puces Apple ? | [Metal](metal.md) |
 | Comment comparer deux configurations, et qu'a-t-on mesuré ? | [Protocole apparié](mesures.md), [rapports](rapports.md) |
 | Comment lire les experts plus vite, et comment le mesurer ? | [Lectures des experts](lectures.md) |

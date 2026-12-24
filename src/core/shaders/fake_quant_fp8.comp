@@ -5,7 +5,7 @@
 // LocalMind — shaders
 // Role: Rounds a region of the scratch buffer to FP8 E4M3 with one power-of-two scale per 32 values: the activation quantisation of the MXFP8 / W4A8 layers.
 // Thread: GPU invocations (64 per workgroup) | Alloc: none
-// LLM: Must round exactly as lm::kernels::fakeQuantFp8 does
+// LLM: Must round exactly as lm::kernels::fakeQuantFp8 does. The loads come before the maximum, which waits once (docs/adr/0084)
 
 #version 450
 layout(local_size_x = 64) in;
@@ -37,9 +37,11 @@ void main() {
     const uint block = gl_GlobalInvocationID.x;
     if (block >= p.blocks) return;
     const uint source = p.inputOffset + block * 32u, target = p.outputOffset + block * 32u;
+    float x[32];
+    for (uint i = 0u; i < 32u; ++i) x[i] = s[source + i];
     float amax = 0.0;
-    for (uint i = 0u; i < 32u; ++i) amax = max(amax, abs(s[source + i]));
+    for (uint i = 0u; i < 32u; ++i) amax = max(amax, abs(x[i]));
     const float scale   = uintBitsToFloat((floatBitsToUint(amax * (1.0 / 448.0)) + 0x007FFFFFu) & 0x7F800000u);
     const float inverse = scale == 0.0 ? 0.0 : 1.0 / scale;
-    for (uint i = 0u; i < 32u; ++i) s[target + i] = roundE4M3(s[source + i] * inverse) * scale;
+    for (uint i = 0u; i < 32u; ++i) s[target + i] = roundE4M3(x[i] * inverse) * scale;
 }

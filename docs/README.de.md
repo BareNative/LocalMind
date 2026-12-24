@@ -20,7 +20,7 @@ Speicher, PCIe und SSD), verteilt die Gewichte anhand dieser Messungen auf VRAM,
 
 Hauptziel ist **Mistral 5 Nano** (`mistralai/NemoChonk-Nano-95B-A7B-Preview`: 95 Milliarden Parameter, davon 6,7 Milliarden
 je Token aktiv, 59 GiB). Es ist ein Mixture-of-Experts-Modell, bei dem jedes Token nur 280 der 14.336 Experten liest; erst
-das macht drei Speicherebenen praktikabel. Auch die dichten Mistral-Modelle (7B v0.3, Nemo, Small, Ministral) laufen damit.
+das macht drei Speicherebenen praktikabel. Auch die dichten Mistral-Modelle (7B v0.3, Nemo, Small, Ministral, Ministral 3) laufen damit.
 
 Geschrieben in C++23 (Module), mit [WebFront](https://github.com/ambroise-leclerc/WebFront) für die Oberfläche und
 [cppmcache](https://github.com/ambroise-leclerc/cppmcache) als Compiler-Cache.
@@ -75,7 +75,7 @@ Die Oberfläche ist derzeit auf Französisch.
 | Nutzungsprofil der Experten, von Sitzung zu Sitzung gespeichert vom Planer und zum Füllen der Experten-Caches beim Laden verwendet ([ADR 0014](adr/0014-profil-d-usage-des-experts.md)) | funktioniert |
 | Geroutete Experten eines Blocks werden beim Generieren vor seinem Mixer gestartet ([ADR 0015](adr/0015-experts-lances-avant-le-melangeur.md)) | funktioniert; mit GPU 8 bis 14 % mehr Tokens/s, ohne kein Gewinn |
 | Bilder (PNG, JPEG) mit Mistral 5 Nano, in der Oberfläche, der API und mit `--run --image` | funktioniert; bei einem Bild von 1024×768 auf dem Entwicklungsrechner beginnt die Antwort nach etwa 75 s, davon 12 im Bildencoder auf der GPU; auf der CPU braucht allein der Encoder etwa zweieinhalb Minuten |
-| Dichte Mistral-Modelle (7B v0.3, Nemo, Small, Ministral) | laufen auf der CPU, die Schichten, die ins VRAM passen, auf der GPU; Logits mit `transformers` verglichen. GGUF-Dateien dieser Modelle (Q8_0, Q6_K, Q4_K, [ADR 0019](adr/0019-lire-les-gguf-des-modeles-denses.md)) laufen ebenfalls, gewählt als `Repository:Quantisierung`; Mistral 7B Instruct v0.3 in Q4_K_M liefert auf CPU und GPU dieselben Wörter. Ministral 3 und Mistral Small 4 noch nicht |
+| Dichte Mistral-Modelle (7B v0.3, Nemo, Small, Ministral) | laufen auf der CPU, die Schichten, die ins VRAM passen, auf der GPU; Logits mit `transformers` verglichen. GGUF-Dateien dieser Modelle (Q8_0, Q6_K, Q4_K, [ADR 0019](adr/0019-lire-les-gguf-des-modeles-denses.md)) laufen ebenfalls, gewählt als `Repository:Quantisierung`; Mistral 7B Instruct v0.3 in Q4_K_M liefert auf CPU und GPU dieselben Wörter. Ministral 3 läuft mit seinen veröffentlichten FP8-Gewichten ([ADR 0087](adr/0087-lire-ministral-3-en-fp8.md)), nur mit Text. Mistral Small 4 noch nicht |
 
 ## Leistung
 
@@ -210,6 +210,7 @@ die [Berichte](inference/rapports.md) sind auf Französisch.
 wenn er über die Streuung der Läufe hinaus schneller ist. Spätere Ladevorgänge wenden diese Wahl an, unter dem, was Sie selbst
 festlegen, und nur solange Rechner, Treiber, Modell und Version die der Messung sind. Einstellungen, die die Antworten
 verändern, werden nie für Sie gewählt.
+Die Suche probiert auch HIP, CUDA oder Metal, wenn LocalMind damit gebaut wurde und sie die gewählte GPU ansteuern.
 
 Der Abschnitt Einstellungen der Oberfläche zeigt jede Einstellung an dem Teil des Rechners, auf den sie wirkt (Prozessor,
 Speicher, GPU, Massenspeicher), mit einer Zeichnung dessen, was sie tut, ob sie die Antworten verändern kann, dem verwendeten

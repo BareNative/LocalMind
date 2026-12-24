@@ -167,6 +167,7 @@ const Scenario cudaProducts{"CUDA products against the CPU", [] {
                 const auto device = lm::compute::openCuda(index);
                 denseProducts(*device);
                 blockProducts(*device);
+                roundedProducts(*device);
             });
         });
     });

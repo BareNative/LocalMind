@@ -26,12 +26,14 @@
 import lm.compute;
 import lm.engine;
 import lm.hub;
+import lm.insight;
 import lm.hw;
 import lm.json;
 import lm.kernels;
 import lm.model;
 import lm.openai;
 import lm.plan;
+import lm.timeline;
 import lm.tokenizer;
 import lm.util;
 
@@ -301,6 +303,7 @@ const Scenario verificationPass{"Several tokens in one pass of the real model, a
             if (!info.complete) return;
             lm::engine::LoadOptions load = realModelOptions();
             load.gpu          = gpu ? std::atoi(gpu) : -1;
+            load.drafter      = true;   // the pass exists to judge its proposals: what they cost counts too (ADR 0036)
             const auto engine = lm::engine::load(info, load);
             const auto prompt = engine->tokenizer().encodeChat({{"user", "Name the planets of the solar system, from the closest to the Sun."}}, "low", {});
             const auto tail   = engine->tokenizer().encode(" Mercury, Venus, Earth, Mars and Jupiter");
@@ -347,6 +350,11 @@ const Scenario verificationPass{"Several tokens in one pass of the real model, a
                                 (unsigned long long)(after.expertHits - middle.expertHits), (unsigned long long)(after.expertMisses - middle.expertMisses), (unsigned long long)(after.expertUploads - middle.expertUploads),
                                 (unsigned long long)(after.tokenPrograms - middle.tokenPrograms));
             }
+            std::size_t proposals = 0;
+            double      drafting  = 0;
+            engine->draft(tail.front());   // its experts, once before timing
+            for (int round = 0; round < 3; ++round) drafting += timed([&] { proposals += engine->draft(tail.front()).size(); });
+            if (proposals > 0) std::printf("  drafting: %.1f ms per proposal\n", 1000 * drafting / static_cast<double>(proposals));
             const auto show = [](const char* name, const Parts& p, double each) {
                 std::printf("  %s (ms): linear attention %.0f, sparse attention %.0f, routed experts %.0f, shared experts %.0f, head %.0f, residual %.0f\n", name, 1000 * p.linear / each, 1000 * p.sparse / each,
                             1000 * p.routed / each, 1000 * p.shared / each, 1000 * p.head / each, 1000 * p.residual / each);
@@ -433,15 +441,19 @@ const Scenario timePerPart{"Time per token of each part of the real model", [] {
             load.devicePrograms = !programs || std::atoi(programs) != 0;
             if (const char* cache = std::getenv("LOCALMIND_TEST_DEVICE_EXPERTS")) load.deviceExperts = static_cast<std::size_t>(std::atoll(cache));   // a fixed cache: timings that can be compared
             const auto engine   = lm::engine::load(info, load);
+            lm::insight::Probe insight;
+            if (std::getenv("LOCALMIND_TEST_PROBE")) engine->setProbe(&insight);   // what looking at the model costs
             lm::engine::SamplingOptions options;
             options.temperature     = 0;
             options.maxTokens       = static_cast<std::uint32_t>(count ? std::atoi(count) : 128);
             options.reasoningEffort = "low";
             std::vector<std::int32_t> ids;
             lm::engine::Stats         stats;
+            lm::timeline::DeviceActivity spent;
             for (int run = 0; run < 2; ++run) {
                 ids.clear();
                 engine->reset();
+                spent = engine->deviceActivity();
                 stats = engine->generate({{"user", "Explain in a short paragraph why the sky is blue."}}, options, [&](const lm::engine::TokenEvent& event) {
                     ids.push_back(event.id);
                     return true;
@@ -449,6 +461,9 @@ const Scenario timePerPart{"Time per token of each part of the real model", [] {
             }
             const auto   read = static_cast<double>(stats.promptTokens - stats.reusedTokens + stats.generatedTokens);
             const double each = 1000 / read;
+            auto         now  = engine->deviceActivity();
+            now -= spent;
+            std::printf("%.1f steps and %.1f barriers per token\n", static_cast<double>(now.steps) / read, static_cast<double>(now.barriers) / read);
             std::printf("time per token (%.0f tokens, %s): linear attention %.2f ms, sparse attention %.2f, routed experts %.2f, shared experts and FFN %.2f, residual %.2f, head %.2f; %.2f tokens/s in generation; "
                         "%llu experts read from VRAM, %llu computed by the CPU; %llu token programs\nids:",
                         read, engine->description().dump().c_str(), stats.linearAttentionSeconds * each, stats.sparseAttentionSeconds * each, stats.routedExpertSeconds * each, stats.sharedExpertSeconds * each,

@@ -55,6 +55,7 @@ module;
 module lm.engine;
 import lm.compute;
 import lm.expertcache;
+import lm.insight;
 import lm.routes;
 import lm.experts;
 import lm.io;
@@ -199,6 +200,7 @@ namespace {
         timeline::DeviceActivity  deviceActivity() override { return device ? device->activity() : timeline::DeviceActivity{}; }
         void                      setRouteRecorder(routes::Recorder* to) override;
         void                      setFixedRoutes(routes::FixedRoutes* to) override;
+        void                      setProbe(insight::Probe* to) override;
         void                      restartCaches() override;
         bool                      acceptsImages() const override { return seesImages; }
         std::vector<std::int32_t> draft(std::int32_t next) override;
@@ -345,6 +347,10 @@ namespace {
         /// Brings the state to the longest usable prefix of `prompt` and returns its length.
         std::size_t resume(const std::vector<std::int32_t>& prompt);
         void        saveCheckpoint();
+        /// The blocks on the host path, for one token or several: each sublayer for all of them, then the next. `state` holds their
+        /// residual streams, one token after the other. One token goes through the kernels of a token, which are the reference
+        /// (ADR 0004), and its experts may start before the mixer. With `journaled`, what rollBack() needs is kept.
+        void        layerByLayer(std::size_t count, float* state, bool journaled);
         /// With `logitsOut`: the logits after each token too, and what rollBack() needs is kept.
         void        forwardChunk(std::span<const std::int32_t> chunk, std::vector<std::vector<float>>* logitsOut = nullptr);
         /// Copies the recurrent state (memory then convState of every GDP block, in order) to `into`.
@@ -360,8 +366,9 @@ namespace {
 
         /// y = bf16(W x~): the activation is quantised first when the matrix carries scales.
         void linear(const Matrix& m, const float* x, float* y, bool round = true);
-        void readNorm(const float* factors, const std::uint16_t* gain, float* out);
-        void write(const Connection& c, const float* update);
+        /// Of the residual streams of one token, at `of` or `to`: the mix a sublayer reads, normed, and what it writes back.
+        void readNorm(const float* of, const float* factors, const std::uint16_t* gain, float* out);
+        void write(const Connection& c, const float* update, float* to);
         void feedForward(const Matrix& w1, const Matrix& w2, const float* in, float* out);
         void linearAttention(Block& b, const float* x, float* out);
         void sparseAttention(Block& b, const float* x, float* out);
@@ -448,7 +455,7 @@ namespace {
         void mixExperts(Block& b, const std::vector<std::uint32_t>& order, const std::vector<float>& weight, const std::vector<float>& outputs, float* out);
         void routedExpertsChunk(Block& b, std::size_t count, const float* in, float* out);
         /// The hidden state the trunk's head reads, from the residual streams: what the drafter is fed.
-        void readOut(float* out);
+        void readOut(const float* of, float* out);
         /// The input of the drafter at a position: what its mixer reads (`normed`) and its residual stream (`stream`).
         void drafterInput(std::int32_t following, const float* hidden, std::vector<float>& stream, std::vector<float>& normed);
         /// Writes the drafter's attention cache at a position, without computing what it would propose there.
@@ -496,6 +503,7 @@ namespace {
         experts::Traffic                                  storeSpanned;   // what the timeline already holds of the reads
         routes::Recorder*                                 recorder = nullptr;
         routes::FixedRoutes*                              fixed    = nullptr;
+        insight::Probe*                                   insight  = nullptr;   // reads what is computed, for a view
         /// The index of a block of the trunk, or noLayer for the drafter's.
         std::int32_t layerOf(const Block& b) const { return b.drafter ? timeline::noLayer : static_cast<std::int32_t>(&b - blocks.data()); }
         /// A program on the device: the engine waits for it. The id of that wait, for the device's own figures.
@@ -785,6 +793,11 @@ namespace {
         if (to != nullptr && (to->layers() != usage.size() || to->experts() != g.experts || to->expertsPerToken() != g.expertsPerToken))
             throw std::runtime_error("the recorded routes are those of a model of another shape");
         fixed = to;
+    }
+
+    void NemoChonk::setProbe(insight::Probe* to) {
+        insight = to;
+        if (insight != nullptr) insight->open({.layers = blocks.size(), .streams = streams, .routedLayers = usage.size(), .expertsPerToken = g.expertsPerToken});
     }
 
     void NemoChonk::setRouteRecorder(routes::Recorder* to) {
@@ -1112,6 +1125,7 @@ namespace {
 
     void NemoChonk::clearState() {
         fed.clear();
+        if (insight) insight->truncate(0);
         midToken            = false;
         checkpoint.position = 0;
         journal.tokens      = 0;
@@ -1230,6 +1244,8 @@ namespace {
 
     std::size_t NemoChonk::resume(const std::vector<std::int32_t>& prompt) {
         std::size_t from = midToken ? 0 : resumePoint(fed, checkpoint.position, prompt);
+        // What the prompt does not share with the conversation is no longer looked at, wherever the state comes from.
+        if (insight) insight->truncate(static_cast<std::uint64_t>(std::ranges::mismatch(fed, prompt).in1 - fed.begin()));
         // A kept prefix that the prompt starts with, longer than what the live state offers (the last token is always fed).
         Snapshot* best = nullptr;
         for (auto& snap : snapshots) {
@@ -1365,13 +1381,13 @@ namespace {
         linearChunk(w2, count, hidden.data(), out);
     }
 
-    void NemoChonk::readNorm(const float* factors, const std::uint16_t* gain, float* out) {
+    void NemoChonk::readNorm(const float* of, const float* factors, const std::uint16_t* gain, float* out) {
         scratch.resize(g.dim);
-        kernels::mixStreams(factors, residual.data(), g.dim, scratch.data());
+        kernels::mixStreams(factors, of, g.dim, scratch.data());
         kernels::rmsNorm(scratch.data(), gain, g.dim, g.normEpsilon, out);
     }
 
-    void NemoChonk::write(const Connection& c, const float* u) { kernels::writeStreams(u, c.write, c.retention, g.dim, residual.data()); }
+    void NemoChonk::write(const Connection& c, const float* u, float* to) { kernels::writeStreams(u, c.write, c.retention, g.dim, to); }
 
     void NemoChonk::feedForward(const Matrix& w1, const Matrix& w2, const float* in, float* out) {
         scratch::Arena::Frame frame(temporaries);
@@ -1424,7 +1440,7 @@ namespace {
                 states += capacity * cacheRowFloats();
                 piece = std::max(piece, attentionPiece(capacity));
             }
-            if (b.linearAttention && g.keyDim <= 256 && there({&b.wq, &b.wk, &b.wv, &b.woGate, &b.wDecay, &b.wBeta, &b.wo})) {
+            if (b.linearAttention && g.keyDim <= 256 && g.keyDim % 8 == 0 && there({&b.wq, &b.wk, &b.wv, &b.woGate, &b.wDecay, &b.wBeta, &b.wo})) {
                 mixers.push_back(&b);
                 states += stateSize(b);
                 constants += channels(b) * 8 + g.heads * (g.valueDim * 2 + 8);
@@ -1531,8 +1547,7 @@ namespace {
             program.fakeQuantFp8(x, rounded, static_cast<std::uint32_t>(m.columns));
             x = rounded;
         }
-        program.matvec(m.onDevice, x, y);
-        program.roundBf16(y, static_cast<std::uint32_t>(m.rows));
+        program.matvec(m.onDevice, x, y, true);
     }
 
     void NemoChonk::appendFeedForward(compute::Program& program, const Block& b, compute::Address stream, compute::Address mixed, std::optional<compute::Address> routed,
@@ -1568,12 +1583,10 @@ namespace {
             program.rmsNorm(b.ffnGain, read, normed + t * dim, partials, dim, g.normEpsilon);
         }
         if (scaled1) program.fakeQuantFp8(normed, quant, n * dim);
-        program.matmat(b.w1.onDevice, scaled1 ? quant : normed, inner, n, 0, 0, woven);
-        program.roundBf16(inner, n * hidden);
+        program.matmat(b.w1.onDevice, scaled1 ? quant : normed, inner, n, 0, 0, woven, true);
         program.clampedRelu2(inner, n * hidden, g.clampScale);
         if (scaled2) program.fakeQuantFp8(inner, quantInner, n * hidden);
-        program.matmat(b.w2.onDevice, scaled2 ? quantInner : inner, out, n, 0, 0, woven);
-        program.roundBf16(out, n * dim);
+        program.matmat(b.w2.onDevice, scaled2 ? quantInner : inner, out, n, 0, 0, woven, true);
         if (routedAt) program.add(*routedAt, out, n * dim);
         for (std::uint32_t t = 0; t < n; ++t) program.writeStreams(out + t * dim, b.ffn.write, b.ffn.retention, streamsAt + t * width, dim);
     }
@@ -1675,16 +1688,11 @@ namespace {
             input = quantizedAt;
         }
         // The tokens of the piece together: each matrix is read once for all of them where the device has tiles.
-        program.matmat(b.wq.onDevice, input, queryAt, n, 0, 0, woven);
-        program.matmat(b.wk.onDevice, input, keyAt, n, 0, 0, woven);
-        program.matmat(b.wv.onDevice, input, valueAt, n, 0, 0, woven);
-        program.matmat(b.indexKey.onDevice, xAt, indexKeyAt, n, 0, 0, woven);
-        program.matmat(b.indexHeadWeights.onDevice, xAt, headAt, n, 0, 0, woven);
-        program.roundBf16(queryAt, n * queryDim);
-        program.roundBf16(keyAt, n * d);
-        program.roundBf16(valueAt, n * d);
-        program.roundBf16(indexKeyAt, n * indexDim);
-        program.roundBf16(headAt, n * indexHeads);
+        program.matmat(b.wq.onDevice, input, queryAt, n, 0, 0, woven, true);
+        program.matmat(b.wk.onDevice, input, keyAt, n, 0, 0, woven, true);
+        program.matmat(b.wv.onDevice, input, valueAt, n, 0, 0, woven, true);
+        program.matmat(b.indexKey.onDevice, xAt, indexKeyAt, n, 0, 0, woven, true);
+        program.matmat(b.indexHeadWeights.onDevice, xAt, headAt, n, 0, 0, woven, true);
         for (std::uint32_t t = 0; t < n; ++t) program.layerNorm(b.indexKeyNorm, indexKeyAt + t * indexDim, normedAt + t * indexDim, partialsAt, indexDim, g.indexEpsilon);
         const compute::Address sources[] = {keyAt, valueAt, normedAt};
         for (std::size_t c = 0; c < 3; ++c) {
@@ -1704,8 +1712,7 @@ namespace {
                     program.fakeQuantFp8(queryInAt, queryQuantAt, dim);
                     normed = queryQuantAt;
                 }
-                program.matvec(b.indexQuery.onDevice, normed, indexQueryAt);
-                program.roundBf16(indexQueryAt, indexHeads * indexDim);
+                program.matvec(b.indexQuery.onDevice, normed, indexQueryAt, true);
                 program.fakeQuantFp8(indexQueryAt, indexQueryAt, indexHeads * indexDim, indexDim);
                 program.indexerScores(b.indexAt, positions, indexQueryAt, headAt + t * indexHeads, indexHeads, indexDim, headScale, scoresAt);
                 program.topK(scoresAt, positions, topK, topScratchAt, pickedAt + t * topK);
@@ -1720,8 +1727,7 @@ namespace {
             program.fakeQuantFp8(attendedAt, roundedAt, n * queryDim);
             woIn = roundedAt;
         }
-        program.matmat(b.wo.onDevice, woIn, outAt, n, 0, 0, woven);
-        program.roundBf16(outAt, n * dim);
+        program.matmat(b.wo.onDevice, woIn, outAt, n, 0, 0, woven, true);
         for (std::size_t c = 0; c < 3; ++c) {
             const Column& column = columns[c];
             fresh[2 * c].resize(std::size_t{n} * column.codes);
@@ -1798,15 +1804,12 @@ namespace {
         const compute::Address convState = b.stateAt + u(memorySize());
 
         // The tokens of the piece together, q, k and v of a token side by side.
-        program.matmat(b.wq.onDevice, xAt, mixedAt, n, all, 0, woven);
-        program.matmat(b.wk.onDevice, xAt, mixedAt + qDim, n, all, 0, woven);
-        program.matmat(b.wv.onDevice, xAt, mixedAt + qDim + kDim, n, all, 0, woven);
-        program.matmat(b.woGate.onDevice, xAt, gateAt, n, 0, 0, woven);
-        program.matmat(b.wDecay.onDevice, xAt, logitsAt, n, logits, 0, woven);
-        program.matmat(b.wBeta.onDevice, xAt, logitsAt + u(g.heads), n, logits, 0, woven);
-        program.roundBf16(mixedAt, n * all);
-        program.roundBf16(gateAt, n * outDim);
-        program.roundBf16(logitsAt, n * logits);
+        program.matmat(b.wq.onDevice, xAt, mixedAt, n, all, 0, woven, true);
+        program.matmat(b.wk.onDevice, xAt, mixedAt + qDim, n, all, 0, woven, true);
+        program.matmat(b.wv.onDevice, xAt, mixedAt + qDim + kDim, n, all, 0, woven, true);
+        program.matmat(b.woGate.onDevice, xAt, gateAt, n, 0, 0, woven, true);
+        program.matmat(b.wDecay.onDevice, xAt, logitsAt, n, logits, 0, woven, true);
+        program.matmat(b.wBeta.onDevice, xAt, logitsAt + u(g.heads), n, logits, 0, woven, true);
         for (std::uint32_t t = 0; t < n; ++t) {   // the recurrence, token after token
             program.gdpConvolve(b.convFilters, mixedAt + t * all, convState, convAt, all);
             program.gdpRecur(b.decayParameters, sizes, b.stateAt, convAt, convAt + qDim, convAt + qDim + kDim, logitsAt + t * logits, readAt);
@@ -1821,8 +1824,7 @@ namespace {
             program.fakeQuantFp8(gatedAt, quantAt, n * outDim);
             woIn = quantAt;
         }
-        program.matmat(b.wo.onDevice, woIn, outAt, n, 0, 0, woven);
-        program.roundBf16(outAt, n * dim);
+        program.matmat(b.wo.onDevice, woIn, outAt, n, 0, 0, woven, true);
     }
 
     void NemoChonk::linearAttention(Block& b, const float* x, float* out) {
@@ -2150,6 +2152,7 @@ namespace {
 
         std::size_t                     next    = 0;
         bool                            resumed = false;   // block `next` has run its mixer and its routed experts, their outputs on the host
+        std::vector<float>              seen(insight ? blocks.size() * width : 0);   // the streams after each block
         std::vector<float>              table(g.experts * blocks.size()), chosen(3 * std::size_t{k} * blocks.size()), flag(1);
         std::vector<Attending>          attending(blocks.size());
         const float                     lowered = 0;   // the flag
@@ -2197,6 +2200,7 @@ namespace {
                 program.mark(b.feedForward != 0 ? sharedPart : residualPart);
                 if (b.feedForward == 0) program.writeStreams(updateAt, b.attention.write, b.attention.retention, streamsAt, dim);
                 else appendFeedForward(program, b, streamsAt, updateAt, b.feedForward == 2 ? std::optional(extraAt) : std::nullopt, deviceScratch, partialsAt);
+                if (insight) program.download(streamsAt, seen.data() + i * width, width);
             }
             program.mark(residualPart);
             program.download(0, flag.data(), 1);
@@ -2221,6 +2225,7 @@ namespace {
 
             const std::uint32_t stoppedAt = std::bit_cast<std::uint32_t>(flag[0]);
             const std::size_t   halted    = stoppedAt == 0 ? blocks.size() : stoppedAt - 1;
+            for (std::size_t i = next; insight && i < halted; ++i) insight->streams(routing, i, std::span<const float>(seen).subspan(i * width, width));
             // What the blocks that ran asked of the host, in their order.
             for (std::size_t i = next; i < blocks.size() && i <= halted; ++i) {
                 Block& b = blocks[i];
@@ -2232,6 +2237,7 @@ namespace {
                 for (std::uint32_t j = 0; j < k; ++j) order[j] = std::bit_cast<std::uint32_t>(chosen[i * 3 * k + j]), every[j] = j;
                 for (const auto e : order) ++usage[layer][e];
                 if (recorder) recorder->lookup(routing, layer, order, every), recorder->use(layer, order);
+                if (insight) insight->experts(routing, layer, order, std::span<const float>(chosen).subspan((i * 3 + 2) * k, k), every);
                 counters.expertHits += k;
                 counters.expertReads += k;
                 counters.expertBytes += k * (g.expertHidden * g.latent + g.expertHidden * g.latent / 16);
@@ -2256,6 +2262,7 @@ namespace {
             for (std::uint32_t k = 0; k < g.expertsPerToken; ++k) r.missing.push_back(k);
         else
             submitCached(static_cast<std::size_t>(b.moeIndex), r.order, r.latent.data(), r.cached, r.missing);
+        if (insight && !b.drafter) insight->experts(routing, static_cast<std::size_t>(b.moeIndex), r.order, r.weight, r.cached);
         if (r.missing.empty()) return;
         // Touches nothing that the mixer or its products use: the store, the weights and `r`.
         // Without the helper the engine waits for this fan-out, and with the arena its reads cannot be told apart from its
@@ -2333,6 +2340,7 @@ namespace {
             r.outputs.assign(g.expertsPerToken * g.latent, 0.0F);
             std::vector<std::uint32_t> cached;
             submitCached(layer, r.order, r.latent.data(), cached, r.missing);
+            if (insight) insight->experts(routing, layer, r.order, r.weight, cached);
             collectCached(cached, r.outputs);
         }
         // Expert by expert: (token, position among its experts) of every use of an expert the device does not hold.
@@ -2434,78 +2442,13 @@ namespace {
         // The token that follows the previous position is now known: the drafter caches it.
         if (drafter && !fed.empty()) drafterCommit(token, drafter->hidden.data());
 
+        if (insight) insight->begin(fed.size(), 1);
+
         const bool whole = wholeTokenOnDevice(1);
         if (whole) tokenOnDevice(keep, chunk);
-        for (std::size_t i = 0; i < blocks.size() && !whole; ++i) {
-            Block& b = blocks[i];
-            const auto layer = static_cast<std::int32_t>(i);
-            {
-                const Timer timer(counters.residualSeconds);
-                const auto  span = probe.part(timeline::Segment::residual, layer);
-                readNorm(b.attention.read, b.attentionNorm, normed.data());
-                if (b.feedForward == 2) readNorm(b.shortcutRead, b.shortcutNorm, shortcut.data());   // before the mixer writes
-            }
-            // The router reads the input of the block, not what the mixer makes of it: the experts can start before the mixer.
-            std::optional<Routed> routed;
-            if (helper && b.feedForward == 2) {
-                const Timer timer(counters.routedExpertSeconds);
-                const auto  span = probe.part(timeline::Segment::routedExperts, layer);
-                beginExperts(b, shortcut.data(), routed.emplace(), true);
-            }
-            if (b.linearAttention) {
-                const Timer timer(counters.linearAttentionSeconds);
-                const auto  span = probe.part(timeline::Segment::linearAttention, layer);
-                linearAttention(b, normed.data(), update.data());
-            }
-            else {
-                const Timer timer(counters.sparseAttentionSeconds);
-                const auto  span = probe.part(timeline::Segment::sparseAttention, layer);
-                sparseAttention(b, normed.data(), update.data());
-            }
-            {
-                const Timer timer(counters.residualSeconds);
-                const auto  span = probe.part(timeline::Segment::residual, layer);
-                if (!b.feedForwardOnDevice) {
-                    write(b.attention, update.data());
-                    if (b.feedForward != 0) readNorm(b.ffn.read, b.ffnNorm, normed.data());
-                }
-            }
-            if (b.feedForwardOnDevice) {
-                if (b.feedForward == 2) {
-                    const Timer timer(counters.routedExpertSeconds);
-                    const auto  span = probe.part(timeline::Segment::routedExperts, layer);
-                    if (!routed) beginExperts(b, shortcut.data(), routed.emplace(), false);
-                    endExperts(b, *routed, extra.data());
-                }
-                const Timer timer(counters.sharedExpertSeconds);
-                const auto  span = probe.part(timeline::Segment::sharedExpert, layer);
-                feedForwardSublayerOnDevice(b, 1, residual.data(), update.data(), b.feedForward == 2 ? extra.data() : nullptr);
-                continue;
-            }
-            if (b.feedForward == 1) {
-                const Timer timer(counters.sharedExpertSeconds);
-                const auto  span = probe.part(timeline::Segment::sharedExpert, layer);
-                feedForward(b.w1, b.w2, normed.data(), update.data());
-            }
-            else if (b.feedForward == 2) {
-                {
-                    const Timer timer(counters.routedExpertSeconds);
-                    const auto  span = probe.part(timeline::Segment::routedExperts, layer);
-                    if (!routed) beginExperts(b, shortcut.data(), routed.emplace(), false);
-                    endExperts(b, *routed, extra.data());
-                }
-                const Timer timer(counters.sharedExpertSeconds);
-                const auto  span = probe.part(timeline::Segment::sharedExpert, layer);
-                feedForward(b.w1, b.w2, normed.data(), update.data());
-                for (std::size_t i = 0; i < g.dim; ++i) update[i] += extra[i];
-            }
-            if (b.feedForward != 0) {
-                const Timer timer(counters.residualSeconds);
-                const auto  span = probe.part(timeline::Segment::residual, layer);
-                write(b.ffn, update.data());
-            }
-        }
-        if (drafter) readOut(drafter->hidden.data());
+        else layerByLayer(1, residual.data(), false);
+        if (insight) insight->end();
+        if (drafter) readOut(residual.data(), drafter->hidden.data());
         fed.push_back(token);
         midToken = false;
         counters.attentionCacheBytes = 0;
@@ -2513,7 +2456,7 @@ namespace {
         if (!wantLogits) return nullptr;
         const Timer timer(counters.headSeconds);
         const auto  span = probe.part(timeline::Segment::head);
-        readOut(normed.data());
+        readOut(residual.data(), normed.data());
         products({{&head, normed.data(), logits.data()}});   // the head works in FP32
         return &logits;
     }
@@ -2521,6 +2464,73 @@ namespace {
     /// Feeds several tokens of a prompt (no logits wanted) layer by layer: the recurrence of the linear attention and the causal
     /// sparse attention still go token by token inside a layer, so the result is the one of feeding them one at a time, but the
     /// routed experts the chunk needs are read once for all its tokens.
+    void NemoChonk::layerByLayer(std::size_t count, float* state, bool journaled) {
+        const std::size_t  width = streams * g.dim;
+        const bool         one   = count == 1;
+        std::vector<float> inputs(count * g.dim), shortcuts(count * g.dim), updates(count * g.dim), extras(count * g.dim);
+        std::size_t        recurrentOffset = 0;
+        // The residual is timed apart from the sublayers it feeds.
+        const auto residualOf = [&](std::int32_t layer, const auto& work) {
+            const Timer timer(counters.residualSeconds);
+            const auto  span = probe.part(timeline::Segment::residual, layer);
+            for (std::size_t t = 0; t < count; ++t) work(state + t * width, t * g.dim);
+        };
+        for (std::size_t i = 0; i < blocks.size(); ++i) {
+            Block&     b     = blocks[i];
+            const auto layer = static_cast<std::int32_t>(i);
+            residualOf(layer, [&](const float* from, std::size_t at) {
+                readNorm(from, b.attention.read, b.attentionNorm, inputs.data() + at);
+                if (b.feedForward == 2) readNorm(from, b.shortcutRead, b.shortcutNorm, shortcuts.data() + at);   // before the mixer writes
+            });
+            // The router reads the input of the block, not what the mixer makes of it: the experts can start before the mixer.
+            std::optional<Routed> routed;
+            if (one && helper && b.feedForward == 2) {
+                const Timer timer(counters.routedExpertSeconds);
+                const auto  span = probe.part(timeline::Segment::routedExperts, layer);
+                beginExperts(b, shortcuts.data(), routed.emplace(), true);
+            }
+            if (b.linearAttention) {
+                const Timer timer(counters.linearAttentionSeconds);
+                const auto  span = probe.part(timeline::Segment::linearAttention, layer);
+                if (one) linearAttention(b, inputs.data(), updates.data());
+                else linearAttentionChunk(b, count, inputs.data(), updates.data(), journaled ? &journal.recurrent : nullptr, recurrentOffset);
+                if (!b.onDevice) recurrentOffset += stateSize(b);
+            }
+            else {
+                const Timer timer(counters.sparseAttentionSeconds);
+                const auto  span = probe.part(timeline::Segment::sparseAttention, layer);
+                if (one) sparseAttention(b, inputs.data(), updates.data());
+                else sparseAttentionChunk(b, count, inputs.data(), updates.data());
+            }
+            if (!b.feedForwardOnDevice)
+                residualOf(layer, [&](float* to, std::size_t at) {
+                    write(b.attention, updates.data() + at, to);
+                    if (b.feedForward != 0) readNorm(to, b.ffn.read, b.ffnNorm, inputs.data() + at);
+                });
+            if (b.feedForward == 2) {
+                const Timer timer(counters.routedExpertSeconds);
+                const auto  span = probe.part(timeline::Segment::routedExperts, layer);
+                if (one) {
+                    if (!routed) beginExperts(b, shortcuts.data(), routed.emplace(), false);
+                    endExperts(b, *routed, extras.data());
+                }
+                else routedExpertsChunk(b, count, shortcuts.data(), extras.data());
+            }
+            if (b.feedForward != 0) {
+                const Timer timer(counters.sharedExpertSeconds);
+                const auto  span = probe.part(timeline::Segment::sharedExpert, layer);
+                if (b.feedForwardOnDevice) feedForwardSublayerOnDevice(b, count, state, updates.data(), b.feedForward == 2 ? extras.data() : nullptr);
+                else {
+                    if (one) feedForward(b.w1, b.w2, inputs.data(), updates.data());
+                    else feedForwardChunk(b.w1, b.w2, count, inputs.data(), updates.data());
+                    for (std::size_t k = 0; b.feedForward == 2 && k < updates.size(); ++k) updates[k] += extras[k];
+                }
+            }
+            if (b.feedForward != 0 && !b.feedForwardOnDevice) residualOf(layer, [&](float* to, std::size_t at) { write(b.ffn, updates.data() + at, to); });
+            for (std::size_t t = 0; insight && t < count; ++t) insight->streams(fed.size() + t, i, {state + t * width, width});
+        }
+    }
+
     void NemoChonk::forwardChunk(std::span<const std::int32_t> chunk, std::vector<std::vector<float>>* logitsOut) {
         const std::size_t count = chunk.size();
         if (fed.size() + count > g.maxPositions) throw std::runtime_error("the context window of " + std::to_string(g.maxPositions) + " tokens is full");
@@ -2542,6 +2552,8 @@ namespace {
         const auto part          = probe.part(timeline::Segment::chunk, timeline::noLayer, fed.size());
         midToken                 = true;
         allowance.assign(count, 24);   // experts that may replace cached ones while each token is computed
+        replacementsLeft         = 24;
+        routing                  = fed.size();
         // Tokens whose logits are wanted are few (multi-token prediction): each goes in its own program when no expert can stop
         // it, with the arithmetic of forward(). Otherwise they go layer by layer like a prompt, the experts that the CPU computes
         // read once for all of them: a program per token stops at almost every layer, and a pass cost more than its tokens.
@@ -2557,85 +2569,20 @@ namespace {
             return;
         }
         const std::size_t   width = streams * g.dim;
-        std::vector<float>  state(count * width), shortcuts(count * g.dim), mixes(count * g.dim), updates(count * g.dim), extras(count * g.dim);
+        std::vector<float>  state(count * width);
         for (std::size_t t = 0; t < count; ++t) {
             const std::uint16_t* row = embeddingOf(chunk[t]);
             for (std::size_t s = 0; s < streams; ++s)
                 for (std::size_t i = 0; i < g.dim; ++i) state[t * width + s * g.dim + i] = bf16ToFloat(row[i]);
         }
-        const auto load  = [&](std::size_t t) { std::copy_n(state.data() + t * width, width, residual.data()); };
-        const auto store = [&](std::size_t t) { std::copy_n(residual.data(), width, state.data() + t * width); };
-
-        std::vector<float> inputs(count * g.dim);
-        std::size_t        recurrentOffset = 0;
-        for (auto& b : blocks) {
-            const auto layer = layerOf(b);
-            for (std::size_t t = 0; t < count; ++t) {   // what the mixer reads
-                load(t);
-                const Timer timer(counters.residualSeconds);
-                const auto  span = probe.part(timeline::Segment::residual, layer);
-                readNorm(b.attention.read, b.attentionNorm, normed.data());
-                std::copy_n(normed.data(), g.dim, inputs.data() + t * g.dim);
-                if (b.feedForward == 2) {
-                    readNorm(b.shortcutRead, b.shortcutNorm, shortcut.data());   // before the mixer writes
-                    std::copy_n(shortcut.data(), g.dim, shortcuts.data() + t * g.dim);
-                }
-            }
-            if (b.linearAttention) {
-                const Timer timer(counters.linearAttentionSeconds);
-                const auto  span = probe.part(timeline::Segment::linearAttention, layer);
-                linearAttentionChunk(b, count, inputs.data(), updates.data(), logitsOut != nullptr ? &journal.recurrent : nullptr, recurrentOffset);
-                if (!b.onDevice) recurrentOffset += stateSize(b);
-            }
-            else {
-                const Timer timer(counters.sparseAttentionSeconds);
-                const auto  span = probe.part(timeline::Segment::sparseAttention, layer);
-                sparseAttentionChunk(b, count, inputs.data(), updates.data());
-            }
-            for (std::size_t t = 0; t < count && !b.feedForwardOnDevice; ++t) {
-                load(t);
-                const Timer timer(counters.residualSeconds);
-                const auto  span = probe.part(timeline::Segment::residual, layer);
-                write(b.attention, updates.data() + t * g.dim);
-                if (b.feedForward != 0) {
-                    readNorm(b.ffn.read, b.ffnNorm, normed.data());
-                    std::copy_n(normed.data(), g.dim, mixes.data() + t * g.dim);   // what the feed-forward reads
-                }
-                store(t);
-            }
-            if (b.feedForward == 0) continue;
-            if (b.feedForward == 2) {
-                const Timer timer(counters.routedExpertSeconds);
-                const auto  span = probe.part(timeline::Segment::routedExperts, layer);
-                routedExpertsChunk(b, count, shortcuts.data(), extras.data());
-            }
-            if (b.feedForwardOnDevice) {
-                const Timer timer(counters.sharedExpertSeconds);
-                const auto  span = probe.part(timeline::Segment::sharedExpert, layer);
-                feedForwardSublayerOnDevice(b, count, state.data(), updates.data(), b.feedForward == 2 ? extras.data() : nullptr);
-                continue;
-            }
-            {
-                const Timer timer(counters.sharedExpertSeconds);
-                const auto  span = probe.part(timeline::Segment::sharedExpert, layer);
-                feedForwardChunk(b.w1, b.w2, count, mixes.data(), updates.data());
-                if (b.feedForward == 2)
-                    for (std::size_t i = 0; i < count * g.dim; ++i) updates[i] += extras[i];
-            }
-            for (std::size_t t = 0; t < count; ++t) {
-                load(t);
-                const Timer timer(counters.residualSeconds);
-                const auto  span = probe.part(timeline::Segment::residual, layer);
-                write(b.ffn, updates.data() + t * g.dim);
-                store(t);
-            }
-        }
+        if (insight) insight->begin(fed.size(), count);
+        layerByLayer(count, state.data(), logitsOut != nullptr);
+        if (insight) insight->end();
         if (drafter) {
             journal.hidden.resize(count);
             for (std::size_t t = 0; t < count; ++t) {
                 if (!fed.empty() || t > 0) drafterCommit(chunk[t], drafter->hidden.data());
-                load(t);
-                readOut(drafter->hidden.data());
+                readOut(state.data() + t * width, drafter->hidden.data());
                 journal.hidden[t] = drafter->hidden;
             }
         }
@@ -2648,10 +2595,7 @@ namespace {
         const Timer        timer(counters.headSeconds);
         const auto         head_ = probe.part(timeline::Segment::head);
         std::vector<float> read(count * g.dim), all(count * g.vocabulary);
-        for (std::size_t t = 0; t < count; ++t) {
-            load(t);
-            readOut(read.data() + t * g.dim);
-        }
+        for (std::size_t t = 0; t < count; ++t) readOut(state.data() + t * width, read.data() + t * g.dim);
         productsChunk(count, {{&head, read.data(), all.data()}});
         logitsOut->resize(count);
         for (std::size_t t = 0; t < count; ++t)
@@ -2674,6 +2618,7 @@ namespace {
         // is enough. What the expert cache holds and how often experts were chosen are not state of the model, and stay.
         restoreJournal(kept - 1);
         fed.resize(fed.size() - (read - kept));
+        if (insight) insight->truncate(fed.size());
         truncateCaches(fed.size());
         if (drafter) drafter->hidden = journal.hidden[kept - 1];
         if (checkpoint.position > fed.size()) checkpoint.position = 0;
@@ -2683,8 +2628,8 @@ namespace {
 
     // --- Drafter ----------------------------------------------------------------------------------------------------
 
-    void NemoChonk::readOut(float* out) {
-        readNorm(readout, finalNorm, out);
+    void NemoChonk::readOut(const float* of, float* out) {
+        readNorm(of, readout, finalNorm, out);
     }
 
     void NemoChonk::drafterInput(std::int32_t following, const float* hidden, std::vector<float>& stream, std::vector<float>& mixerInput) {

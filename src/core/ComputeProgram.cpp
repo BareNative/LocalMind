@@ -225,7 +225,7 @@ void verify(const Program::Step& step, const Geometry& geometry, bool stopping) 
         need(at[5] == Program::everyPosition ? n == step.gdp.updates : n <= step.gdp.updates, "sparse attention over more positions than the cache holds");
         break;
     case Kind::route: need(step.gdp.heads != 0 && step.gdp.heads <= n && n <= 1024, "a router chooses between one and all of its experts, at most 1024"); break;
-    case Kind::gdpRecur: need(step.gdp.keyDim <= 256, "keys wider than the recurrence holds"); break;
+    case Kind::gdpRecur: need(step.gdp.keyDim != 0 && step.gdp.keyDim <= 256 && step.gdp.keyDim % 8 == 0, "a recurrence needs keys of a multiple of 8 values, at most 256"); break;
     case Kind::mark: need(n < Program::parts, "a program marks too many parts"); break;
     case Kind::matmat:
         need(at[2] == 0 || at[2] >= geometry.matrix(step.matrix).rows, "the outputs of a product of several tokens overlap");
@@ -312,7 +312,7 @@ segment::Segment segmentOf(const Program& program, const Geometry& geometry, std
         node.inPlace   = touched[i].inPlace;
         for (const Place& place : touched[i].read()) add(node.reads, place);
         for (const Place& place : touched[i].written()) add(node.writes, place);
-        if (step.kind == Program::Kind::roundBf16) node.arithmetic.rounding = segment::Rounding::bf16;
+        if (step.kind == Program::Kind::roundBf16 || (step.kind == Program::Kind::matvec && step.at[2] != 0) || (step.kind == Program::Kind::matmat && step.at[5] != 0)) node.arithmetic.rounding = segment::Rounding::bf16;
         if (step.kind == Program::Kind::fakeQuantFp8 || step.kind == Program::Kind::fp8Rows) node.arithmetic.rounding = segment::Rounding::fp8;
         if (step.kind == Program::Kind::matvec) node.arithmetic.sumsMayReorder = geometry.matrix(step.matrix).sumsMayReorder;
         if (step.kind == Program::Kind::matmat) node.arithmetic.sumsMayReorder = geometry.matrix(step.matrix).sumsMayReorder;   // the sums of matvec

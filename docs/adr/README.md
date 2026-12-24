@@ -98,3 +98,13 @@ qui suit les choix existants n'en demande pas.
 | [0077](0077-embarquer-les-noyaux-cuda-compiles.md) | Ouvrir le pilote CUDA à l'exécution, et embarquer ses noyaux déjà compilés | proposée |
 | [0078](0078-rejouer-les-lancements-par-graphes-cuda.md) | Rejouer les lancements CUDA par graphes, reconnus à leur forme | proposée |
 | [0079](0079-cuda-reste-au-choix-de-l-utilisateur.md) | CUDA reste au choix de l'utilisateur, tant que le protocole ne l'a pas départagé de Vulkan | proposée |
+| [0081](0081-lire-les-poids-vulkan-par-blocs-de-16-octets.md) | Lire les poids des produits Vulkan par blocs de 16 octets | proposée |
+| [0082](0082-arrondir-dans-le-produit.md) | Arrondir en BF16 dans le produit | proposée |
+| [0083](0083-reglages-libres-et-arithmetique-des-shaders.md) | Séparer les réglages libres d'un shader de son arithmétique | proposée |
+| [0084](0084-lire-avant-d-additionner.md) | Dans un shader, lire les valeurs avant de les additionner | proposée |
+| [0085](0085-mtp-sur-gpu-remesuree.md) | MTP sur GPU, remesurée : rien à reprendre du fork | proposée |
+| [0086](0086-regarder-ce-que-le-modele-calcule.md) | Regarder ce que le modèle calcule, sans y toucher | proposée |
+| [0087](0087-lire-ministral-3-en-fp8.md) | Lire Ministral 3 dans ses poids FP8, avec les noyaux FP8 existants | proposée |
+| [0088](0088-decrire-une-sous-couche-une-fois.md) | Décrire une sous-couche une fois, et la parcourir de deux façons | proposée |
+| [0089](0089-mesurer-les-liens-pendant-que-la-carte-calcule.md) | Mesurer les liens d'une carte pendant qu'elle calcule | proposée |
+| [0090](0090-essayer-hip-et-cuda-dans-la-recherche-automatique.md) | Essayer HIP, CUDA et Metal dans la recherche automatique des réglages | proposée |

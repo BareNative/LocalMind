@@ -3,7 +3,7 @@
 // Created: 2026-12-19
 //
 // LocalMind — core
-// Role: Dense Mistral engine (7B, Nemo, Small, Ministral): a decoder with RoPE, grouped-query attention and SwiGLU, read from the Mistral or the Hugging Face layout, in BF16 or from a GGUF file (Q8_0, Q6_K, Q4_K).
+// Role: Dense Mistral engine (7B, Nemo, Small, Ministral, Ministral 3): a decoder with RoPE, grouped-query attention and SwiGLU, read from the Mistral or the Hugging Face layout, in BF16, in FP8 or from a GGUF file (Q8_0, Q6_K, Q4_K).
 // Thread: single (one generation at a time); the kernels and the attention use the pool of lm.kernels | Alloc: heap (the attention cache grows with the conversation),
 //         weight matrices of the layers that fit in VRAM copied there at load, as BF16 or as the blocks of the file
 // LLM: The CPU path is the reference (docs/adr/0004); it is compared with transformers on the checkpoints of tests/data/dense. Reading tokens in chunks must give the same bits as one by
@@ -60,7 +60,7 @@ namespace {
     };
 
     /// How the weights of a matrix are stored: BF16 in safetensors files, blocks of a GGUF format (docs/adr/0019).
-    enum class Storage { bf16, q8_0, q6_k, q4_k };
+    enum class Storage { bf16, q8_0, q6_k, q4_k, fp8 };
 
     kernels::QuantFormat quantFormat(Storage storage) {
         return storage == Storage::q8_0 ? kernels::QuantFormat::q8_0 : storage == Storage::q6_k ? kernels::QuantFormat::q6_k : kernels::QuantFormat::q4_k;
@@ -72,8 +72,12 @@ namespace {
         Storage              storage = Storage::bf16;
         std::size_t          rows = 0, columns = 0;
         compute::MatrixId    onDevice{};   // valid when the device holds a copy
+        // FP8 (ADR 0087): the weights are `codes * weightScale`, and the product reads its activation rounded to `FP8 * inputScale`.
+        const std::uint8_t*  exponents  = nullptr;   // of the blocks of 32 codes, as the FP8 kernels take them: all 1
+        float                inputScale = 1, weightScale = 1;
         std::uint64_t        rowBytes() const {
             if (storage == Storage::bf16) return std::uint64_t{columns} * 2;
+            if (storage == Storage::fp8) return std::uint64_t{columns} + columns / 32;   // with its exponents, as the device keeps them
             const auto format = quantFormat(storage);
             return std::uint64_t{columns} / kernels::quantBlockWeights(format) * kernels::quantBlockBytes(format);
         }
@@ -103,7 +107,29 @@ namespace {
         std::size_t dim = 0, layers = 0, vocabulary = 0, heads = 0, kvHeads = 0, headDim = 0, hidden = 0, maxPositions = 0;
         float       normEpsilon = 1e-5F;
         double      ropeTheta   = 10000;
+        // `llama_4_scaling`: the queries grow with the logarithm of how many times the trained context the position is at. 0: they do not.
+        double      queryBeta     = 0;
+        std::size_t queryPositions = 0;
     };
+
+    /// The angle by which each pair of a head turns from a position to the next.
+    std::vector<double> turnsOf(const DenseGeometry& g) {
+        std::vector<double> turns(g.headDim / 2);
+        for (std::size_t i = 0; i < turns.size(); ++i) turns[i] = std::pow(g.ropeTheta, -2.0 * static_cast<double>(i) / static_cast<double>(g.headDim));
+        return turns;
+    }
+
+    /// YaRN: the pairs that turn fast enough to have made `beta` turns in the trained context keep their speed, those that made less than
+    /// `alpha` are slowed by `factor`, and those between are mixed linearly by their index.
+    void applyYarn(std::vector<double>& turns, const DenseGeometry& g, double factor, double beta, double alpha, double trained) {
+        const double width = static_cast<double>(g.headDim);
+        const auto   pairAt = [&](double rotations) { return width * std::log(trained / (rotations * 2 * 3.14159265358979323846)) / (2 * std::log(g.ropeTheta)); };
+        const double low = std::max(std::floor(pairAt(beta)), 0.0), high = std::min(std::ceil(pairAt(alpha)), width - 1), span = high > low ? high - low : 0.001;
+        for (std::size_t i = 0; i < turns.size(); ++i) {
+            const double slowed = std::clamp((static_cast<double>(i) - low) / span, 0.0, 1.0);
+            turns[i] *= slowed / factor + (1 - slowed);
+        }
+    }
 
     class Dense final : public Engine {
     public:
@@ -164,6 +190,8 @@ namespace {
         std::vector<float> gains(const std::string& name, std::size_t count) const;
         const std::uint8_t* bytesOf(const model::Tensor& t) const;
         DenseMatrix        matrix(const std::string& name, std::size_t rows, std::size_t columns) const;
+        /// The scale of a matrix in FP8, `<layer>.qscale_weight` or `<layer>.qscale_act` beside `<layer>.weight`.
+        float              scaleOf(const std::string& weight, const char* which) const;
 
         /// Copies the head, then as many whole layers as the budget holds, into the memory of the device.
         void placeOnDevice(const LoadOptions& options, const std::function<void(double, const std::string&)>& progress);
@@ -196,6 +224,9 @@ namespace {
         std::vector<DenseLayer>                     layers;
         DenseMatrix                                 embedding, head;   // the rows of the table are what the tokens are; the head is a product
         std::vector<float>                          finalNorm;
+        std::vector<double>                         turns;               // of the pairs of a head (RoPE), per position
+        float                                       turnScale = 1;       // of the turned components, with YaRN
+        std::vector<std::uint8_t>                   ones;                // the exponents of the FP8 matrices, for the largest of them
 
         std::vector<std::int32_t>       fed;
         std::size_t                     chunkStart = 0, chunkSize = 0;   // of the last forwardMany()
@@ -242,10 +273,19 @@ namespace {
         case model::DType::q8_0: m.storage = Storage::q8_0; break;
         case model::DType::q6_k: m.storage = Storage::q6_k; break;
         case model::DType::q4_k: m.storage = Storage::q4_k; break;
-        default: throw std::runtime_error(std::string("this engine reads BF16, Q8_0, Q6_K and Q4_K weights: ") + name + " is " + model::dtypeName(t.dtype));
+        case model::DType::f8e4m3: m.storage = Storage::fp8; break;
+        default: throw std::runtime_error(std::string("this engine reads BF16, FP8, Q8_0, Q6_K and Q4_K weights: ") + name + " is " + model::dtypeName(t.dtype));
         }
         std::uint64_t n = 1;
         for (const auto d : t.shape) n *= d;
+        if (m.storage == Storage::fp8) {
+            if (n != std::uint64_t{rows} * columns || t.size != n || columns % 32 != 0 || n / 32 > ones.size()) throw std::runtime_error("unexpected shape of " + name);
+            m.data        = bytesOf(t);
+            m.exponents   = ones.data();
+            m.weightScale = scaleOf(name, "qscale_weight");
+            m.inputScale  = scaleOf(name, "qscale_act");
+            return m;
+        }
         if (n != std::uint64_t{rows} * columns || t.size != m.bytes() || (m.storage != Storage::bf16 && columns % kernels::quantBlockWeights(quantFormat(m.storage)) != 0))
             throw std::runtime_error("unexpected shape of " + name);
         // BF16 is read as 16-bit words; the blocks of a GGUF file byte by byte.
@@ -253,11 +293,17 @@ namespace {
         return m;
     }
 
+    float Dense::scaleOf(const std::string& weight, const char* which) const {
+        const auto  name  = weight.substr(0, weight.rfind('.') + 1) + which;
+        const float scale = gains(name, 1).front();
+        if (!(scale > 0) || !std::isfinite(scale)) throw std::runtime_error("unexpected value of " + name);
+        return scale;
+    }
+
     Dense::Dense(const model::ModelInfo& info, const LoadOptions& options, const std::function<void(double, const std::string&)>& progress) {
         if (!info.complete || info.tensors.empty()) throw std::runtime_error("the model is not completely present on this machine");
         const Json& p = info.parameters;
-        for (const char* key : {"quantization", "quantization_config", "yarn", "llama_4_scaling", "moe"})
-            if (p.contains(key) && !p[key].isNull()) throw std::runtime_error(std::string("this engine does not read models with `") + key + "`");
+        if (const auto refused = model::denseRefusal(p); !refused.empty()) throw std::runtime_error("this engine does not read models with `" + refused + "`");
         kernels::setThreads(options.threads);
         promptChunk = options.promptChunk;
         fullCache = !options.trainedQuantization;
@@ -297,6 +343,20 @@ namespace {
         if (g.dim == 0 || g.layers == 0 || g.vocabulary == 0 || g.heads == 0 || g.kvHeads == 0 || g.heads % g.kvHeads != 0 || g.headDim == 0 || g.headDim % 2 != 0 || g.hidden == 0)
             throw std::runtime_error("unsupported geometry in the configuration of the model");
 
+        turns = turnsOf(g);
+        if (const Json& yarn = p["yarn"]; !yarn.isNull()) {
+            const double factor = yarn["factor"].asNumber(1), trained = yarn["original_max_position_embeddings"].asNumber(0);
+            if (!(factor >= 1) || !(trained > 0)) throw std::runtime_error("unsupported YaRN parameters in the configuration of the model");
+            applyYarn(turns, g, factor, yarn["beta"].asNumber(32), yarn["alpha"].asNumber(1), trained);
+            if (yarn["apply_scale"].asBool(true) && factor > 1) turnScale = static_cast<float>(0.1 * std::log(factor) + 1);
+        }
+        if (const Json& scaling = p["llama_4_scaling"]; !scaling.isNull()) {
+            g.queryBeta      = scaling["beta"].asNumber(0);
+            g.queryPositions = static_cast<std::size_t>(scaling["original_max_position_embeddings"].asInt(0));
+            if (g.queryPositions == 0) throw std::runtime_error("unsupported `llama_4_scaling` in the configuration of the model");
+        }
+        if (!p["quantization"].isNull()) ones.assign(std::max(g.hidden, g.heads * g.headDim) * g.dim / 32, 127);
+
         interleaved = byName.contains("tok_embeddings.weight");
         const auto&       window = p["sliding_window"];
         const std::size_t inner  = g.heads * g.headDim, kv = g.kvHeads * g.headDim;
@@ -322,6 +382,7 @@ namespace {
                 layer.window = static_cast<std::size_t>(window.asInt());
         }
         embedding = matrix(interleaved ? "tok_embeddings.weight" : "model.embed_tokens.weight", g.vocabulary, g.dim);
+        if (embedding.storage == Storage::fp8) throw std::runtime_error("this engine does not read embeddings in FP8");
         finalNorm = gains(interleaved ? "norm.weight" : "model.norm.weight", g.dim);
         const std::string output = interleaved ? "output.weight" : "lm_head.weight";
         const bool        tied   = p["tie_word_embeddings"].asBool(false) || p["tied_embeddings"].asBool(false);
@@ -346,6 +407,7 @@ namespace {
             if (m.bytes() > budget || m.columns % 8 != 0) return false;
             try {
                 if (m.storage == Storage::bf16) m.onDevice = device->addMatrix(m.halves(), m.rows, m.columns);
+                else if (m.storage == Storage::fp8) m.onDevice = device->addMatrixFp8(m.data, m.exponents, m.rows, m.columns);
                 else
                     m.onDevice = device->addMatrixBlocks(m.storage == Storage::q8_0 ? compute::BlockFormat::q8_0 : m.storage == Storage::q6_k ? compute::BlockFormat::q6_k : compute::BlockFormat::q4_k,
                                                          m.data, m.rows, m.columns);
@@ -378,7 +440,24 @@ namespace {
         std::vector<compute::Operation> operations;
         std::vector<const float*>       sent;   // inputs shared by operations are sent once
         std::size_t                     inputs = 0, outputs = 0;
-        const auto                      flush = [&] {
+        // The activations of the FP8 products, rounded: matrices with the same scale share them, as they share the input.
+        struct Rounded {
+            const float*       of;
+            float              scale;
+            std::vector<float> values;
+        };
+        std::vector<Rounded> rounded;
+        rounded.reserve(batch.size());
+        const auto inputOf = [&](const DenseProduct& p) -> const float* {
+            const DenseMatrix& m = *p.matrix;
+            if (m.storage != Storage::fp8) return p.x;
+            const auto known = std::ranges::find_if(rounded, [&](const Rounded& r) { return r.of == p.x && r.scale == m.inputScale; });
+            if (known != rounded.end()) return known->values.data();
+            auto& made = rounded.emplace_back(Rounded{p.x, m.inputScale, std::vector<float>(count * m.columns)});
+            for (std::size_t i = 0; i < made.values.size(); ++i) made.values[i] = kernels::roundE4M3(p.x[i] / m.inputScale);
+            return made.values.data();
+        };
+        const auto flush = [&] {
             if (!operations.empty()) {
                 const auto wait = probe.wait(timeline::Queue::deviceCompute);
                 device->run(operations);
@@ -388,14 +467,16 @@ namespace {
             inputs = outputs = 0;
         };
         for (const auto& p : batch) {
-            const DenseMatrix& m = *p.matrix;
+            const DenseMatrix& m  = *p.matrix;
+            const float* const in = inputOf(p);
             if (!m.onDevice.valid()) {
                 if (m.storage == Storage::bf16) kernels::matmulBf16(m.halves(), m.rows, m.columns, p.x, count, p.y);
+                else if (m.storage == Storage::fp8) kernels::matmulFp8(m.data, m.exponents, m.rows, m.columns, in, count, p.y);
                 else kernels::matmulQuant(quantFormat(m.storage), m.data, m.rows, m.columns, p.x, count, p.y);
                 continue;
             }
             for (std::size_t t = 0; t < count; ++t) {
-                const float* x     = p.x + t * m.columns;
+                const float* x     = in + t * m.columns;
                 bool         fresh = std::ranges::find(sent, x) == sent.end();
                 if (inputs + (fresh ? m.columns : 0) > capacity || outputs + m.rows > capacity) flush(), fresh = true;
                 if (fresh) sent.push_back(x), inputs += m.columns;
@@ -404,6 +485,12 @@ namespace {
             }
         }
         flush();
+        for (const auto& p : batch) {
+            const DenseMatrix& m = *p.matrix;
+            if (m.storage != Storage::fp8) continue;
+            const float scale = m.inputScale * m.weightScale;
+            for (std::size_t i = 0; i < count * m.rows; ++i) p.y[i] *= scale;
+        }
     }
 
     void Dense::normalize(const std::vector<float>& gain, std::size_t count, const float* in, float* out) const {
@@ -420,9 +507,9 @@ namespace {
         std::vector<float> cosines(half), sines(half);
         for (std::size_t t = 0; t < count; ++t) {
             for (std::size_t i = 0; i < half; ++i) {
-                const double angle = static_cast<double>(first + t) * std::pow(g.ropeTheta, -2.0 * static_cast<double>(i) / static_cast<double>(g.headDim));
-                cosines[i]         = static_cast<float>(std::cos(angle));
-                sines[i]           = static_cast<float>(std::sin(angle));
+                const double angle = static_cast<double>(first + t) * turns[i];
+                cosines[i]         = static_cast<float>(std::cos(angle)) * turnScale;
+                sines[i]           = static_cast<float>(std::sin(angle)) * turnScale;
             }
             for (std::size_t h = 0; h < heads; ++h) {
                 float* x = rows.data() + (t * heads + h) * g.headDim;
@@ -444,6 +531,10 @@ namespace {
         products(count, {{&layer.wq, h.data(), q.data()}, {&layer.wk, h.data(), k.data()}, {&layer.wv, h.data(), v.data()}});
         rotate(q, count, g.heads, first);
         rotate(k, count, g.kvHeads, first);
+        for (std::size_t t = 0; g.queryBeta != 0 && t < count; ++t) {
+            const auto grown = static_cast<float>(1 + g.queryBeta * std::log(1 + static_cast<double>((first + t) / g.queryPositions)));
+            for (std::size_t i = 0; i < inner; ++i) q[t * inner + i] *= grown;
+        }
         if (fullCache) {
             layer.fullKeys.insert(layer.fullKeys.end(), k.begin(), k.end());
             layer.fullValues.insert(layer.fullValues.end(), v.begin(), v.end());

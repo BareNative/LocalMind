@@ -11,7 +11,7 @@
 // chunk does not have: an invocation follows two streams of memory, its weights and its inputs, as matvec_fp8.comp does.
 #version 450
 layout(local_size_x = 64) in;
-layout(constant_id = 2) const uint ROWS = 64u;      // of the matrix, that a workgroup of matvec_fp8.comp computes: it sets the order of its sums
+layout(constant_id = 3) const bool inTurn = false;   // the columns, sixteen weights for each invocation; else a range for each: the order of the sums of matvec_fp8.comp (docs/adr/0083)
 layout(constant_id = 0) const uint HALTABLE = 0u;   // of a program that stops at its flag
 layout(std430, set = 0, binding = 0) readonly buffer Weights { uint w[]; };
 layout(std430, set = 0, binding = 1) readonly buffer Input { float x[]; };
@@ -24,10 +24,10 @@ layout(push_constant) uniform Parameters {
     uint outputOffset;   // of row 0 of the segment for token 0; token t at t * outputStride
     uint tokens;
     uint outputStride;
+    uint rounded;        // 1: the results to BF16
 } p;
 
 const uint R = 2u, T = 32u;
-const bool inTurn = ROWS < 64u;   // the columns, a pair for each invocation; else a range for each (as matvec_fp8.comp does)
 shared float partial[R * T * 64u];   // [row][token][invocation]: 16 KiB, what every Vulkan device provides
 
 // The value of an E4M3 code in the low byte (as in matvec_fp8.comp).
@@ -35,6 +35,14 @@ float value(uint code) {
     const uint magnitude = code & 0x7Fu;
     const uint bits = magnitude < 8u ? floatBitsToUint(float(magnitude) * 0.001953125) : (magnitude << 20u) + (120u << 23u);
     return uintBitsToFloat(bits | ((code & 0x80u) << 24u));
+}
+
+/// lm::kernels::roundBf16, when the program asks for it (Program::matmat), as matvec_fp8.comp does.
+float stored(float value) {
+    uint bits = floatBitsToUint(value);
+    if (p.rounded == 0u || (bits & 0x7F800000u) == 0x7F800000u) return value;
+    bits += 0x7FFFu + ((bits >> 16) & 1u);
+    return uintBitsToFloat(bits & 0xFFFF0000u);
 }
 
 void main() {
@@ -48,12 +56,15 @@ void main() {
     const uint begin = min(pairs, me * share), end = min(pairs, begin + share);
     const uint blocks    = p.columns / 32u;
     const uint scaleBase = p.weightOffset + p.rows * (p.columns / 4u);
+    const uint last = inTurn ? (p.columns / 16u) * 8u : end;   // the pairs an invocation stops before
     for (uint r = 0u; r < rows; ++r) {
         const uint base  = p.weightOffset + (firstRow + r) * (p.columns / 4u);
         const uint first = (firstRow + r) * blocks;   // the scale byte of the row's first block
         precise float sum[T];
         for (uint t = 0u; t < T; ++t) sum[t] = 0.0;
-        for (uint i = inTurn ? me : begin; i < (inTurn ? pairs : end); i += inTurn ? 64u : 1u) {
+        // In turn: eight pairs from 8 * me, then every 512 pairs, the sixteen weights matvec_fp8.comp reads together.
+        for (uint from = inTurn ? 8u * me : begin; from < last; from += inTurn ? 512u : 1u)
+        for (uint i = from; i < min(last, from + (inTurn ? 8u : 1u)); ++i) {
             const uint  codes = w[base + i / 2u] >> ((i & 1u) * 16u);
             const uint  block = first + i / 16u;
             const float scale = uintBitsToFloat(((w[scaleBase + block / 4u] >> ((block % 4u) * 8u)) & 0xFFu) << 23u);
@@ -68,5 +79,5 @@ void main() {
     if (r >= rows || token >= p.tokens) return;
     precise float total = 0.0;
     for (uint i = 0u; i < 64u; ++i) total += partial[me * 64u + i];
-    y[p.outputOffset + token * p.outputStride + firstRow + r] = total;
+    y[p.outputOffset + token * p.outputStride + firstRow + r] = stored(total);
 }
