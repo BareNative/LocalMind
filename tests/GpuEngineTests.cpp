@@ -190,11 +190,20 @@ void everyReading(const lm::model::ModelInfo& info, const Adapter& gpu) {
     few.vramBudgetBytes            = static_cast<std::uint64_t>(description["vramBytes"].asNumber() - (description["expertSlots"].asNumber() - 5) * expertBytes);
     const auto         scarce      = loadAsAsked(info, few);
     expect(scarce->description()["wholeTokenOnDevice"].asBool(false) && scarce->description()["expertSlots"].asNumber() < description["expertSlots"].asNumber(), "a cache of a few experts");
-    const double missed = difference(reference, feed(*scarce, ids));
+    const auto   routedFirst = feed(*scarce, ids);
+    const double missed      = difference(reference, routedFirst);
     std::printf("GPU token programs with %d expert slots: %.2e, %llu programs for %zu tokens\n", static_cast<int>(scarce->description()["expertSlots"].asNumber()), missed,
                 static_cast<unsigned long long>(scarce->stats().tokenPrograms), ids.size());
     expect(missed < 1e-3, "reads the same");
     expect(scarce->stats().tokenPrograms > ids.size() && scarce->stats().expertMisses > 0 && scarce->stats().expertHits > 0, "stopping where experts are missing");
+    // A block routes before its mixer, and the host takes the choice of the card; without the helper the mixer comes first and the
+    // host routes again. Only the order of independent steps differs: the same bits, and the same experts asked of the host.
+    const auto            misses      = scarce->stats().expertMisses;
+    lm::engine::LoadOptions inOrder   = few;
+    inOrder.prefetch                  = false;
+    const auto mixerFirst             = loadAsAsked(info, inOrder);
+    expect(feed(*mixerFirst, ids) == routedFirst, "routing before the mixer or after it gives the same logits, bit for bit");
+    expect(mixerFirst->stats().expertMisses == misses, "and misses the same experts");
 
     // The rows of a workgroup are a choice of speed; HIP has its own.
     lm::engine::LoadOptions narrow = options;
