@@ -10,10 +10,13 @@
 module;
 #include <algorithm>
 #include <chrono>
+#include <cmath>
+#include <cstddef>
 #include <cstdint>
 #include <cstdlib>
 #include <functional>
 #include <memory>
+#include <span>
 #include <string>
 #include <thread>
 #include <vector>
@@ -40,6 +43,19 @@ namespace {
             if (probe != nullptr) probe->open(shape);
         }
 
+        /// Made up too: always the same few words, the surer the later the layer.
+        std::vector<std::vector<Guess>> readStates(std::span<const float> states, std::size_t top) override {
+            const auto                      words = tokens.encode(" the keel of a boat keeps it upright");
+            std::vector<std::vector<Guess>> out(states.size() / shape.width);
+            for (std::size_t n = 0; n < out.size(); ++n) {
+                const float layer = states[n * shape.width + 2];
+                float       left  = (layer + 1) / static_cast<float>(shape.layers + 1);
+                const auto  from  = layer < 8 ? static_cast<std::size_t>(layer) : 1;
+                for (std::size_t k = 0; k < std::min(top, words.size()); ++k, left *= 0.3F) out[n].push_back({words[(from + k) % words.size()], left * 0.7F});
+            }
+            return out;
+        }
+
         void                      reset() override { fed = 0; }
         const std::vector<float>* forward(std::int32_t, bool) override {
             ++fed;
@@ -58,7 +74,7 @@ namespace {
             counters               = Stats{};
             const auto prompt      = tokens.encodeChat(messages, options.reasoningEffort, options.tools);
             counters.promptTokens  = static_cast<std::uint32_t>(prompt.size());
-            look(0, prompt.size());
+            look(0, prompt);
             fed                    = prompt.size();
             counters.stopReason    = "eos";
             if (options.cancelled && options.cancelled()) {
@@ -89,7 +105,7 @@ namespace {
                     }
                     if (pause.count() > 0) std::this_thread::sleep_for(pause);
                     ++counters.generatedTokens;
-                    look(fed++, 1);
+                    look(fed++, {&id, 1});
                     if (onToken && !onToken({id, tokens.piece(id), reasoning})) {
                         counters.stopReason = "cancelled";
                         open                = false;
@@ -113,7 +129,7 @@ namespace {
                         return;
                     }
                     ++counters.generatedTokens;
-                    look(fed++, 1);
+                    look(fed++, {&id, 1});
                     if (onToken && !onToken({id, {}, false})) open = false;
                     if (open && !text.empty()) say(text, false);
                 };
@@ -126,10 +142,21 @@ namespace {
 
     private:
         /// Figures for the view of the model: made up, always the same, each expert of a layer named once.
-        void look(std::uint64_t position, std::size_t count) {
+        void look(std::uint64_t position, std::span<const std::int32_t> ids) {
             if (probe == nullptr) return;
-            probe->begin(position, count);
-            for (std::uint64_t p = position; p < position + count; ++p) {
+            probe->begin(position, ids.size());
+            for (std::uint64_t p = position; p < position + ids.size(); ++p) {
+                if (probe->wantsStates()) {   // a spiral that opens with the layers, so that the cloud has a form to recognise
+                    probe->word(p, tokens.piece(ids[p - position], true));
+                    for (std::size_t l = 0; l < shape.layers; ++l) {
+                        const float        angle = 0.35F * static_cast<float>(p % 64), reach = static_cast<float>(l + 1) * (1 + 0.05F * static_cast<float>(p % 64));
+                        std::vector<float> state(shape.width, 0.1F * static_cast<float>(p % 5));
+                        state[0] = reach * std::cos(angle);
+                        state[1] = reach * std::sin(angle);
+                        state[2] = static_cast<float>(l);   // the layer, for readStates()
+                        probe->state(p, l, state);
+                    }
+                }
                 for (std::size_t l = 0; l < shape.layers; ++l) {
                     const float grown = static_cast<float>(l + 1) * (1.0F + 0.1F * static_cast<float>(p % 7));
                     probe->streams(p, l, std::vector<float>{20 * grown, 9 * grown, 4 * grown});
@@ -143,7 +170,7 @@ namespace {
             probe->end();
         }
 
-        static constexpr insight::Shape         shape{.layers = 12, .streams = 3, .routedLayers = 10, .expertsPerToken = 4, .experts = 64};
+        static constexpr insight::Shape         shape{.layers = 12, .streams = 3, .routedLayers = 10, .expertsPerToken = 4, .experts = 64, .width = 16};
         insight::Probe*                         probe = nullptr;
         Tokenizer                               tokens;
         std::chrono::milliseconds               pause{0};

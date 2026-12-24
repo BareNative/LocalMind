@@ -65,6 +65,30 @@ bool sameTokens(const std::vector<insight::Token>& a, const std::vector<insight:
     return std::ranges::equal(a, b, [](const auto& x, const auto& y) { return x.position == y.position && x.norms == y.norms && x.experts == y.experts && x.weights == y.weights; });
 }
 
+/// The token a softmax of the logits finds the most likely, and its probability.
+std::pair<std::int32_t, double> likeliest(const std::vector<float>& logits) {
+    const auto best = std::ranges::max_element(logits);
+    double     sum  = 0;
+    for (const float v : logits) sum += std::exp(static_cast<double>(v) - *best);
+    return {static_cast<std::int32_t>(best - logits.begin()), 1 / sum};
+}
+
+/// Whether what the head reads after the last layer of each token is what the engine answered: the same first token, a close probability.
+bool readsTheAnswers(lm::engine::Engine& engine, const insight::Probe& probe, const std::vector<std::vector<float>>& logits) {
+    const auto shape  = probe.shape();
+    const auto opened = probe.since(0, 0, 0).opened;
+    for (std::size_t t = 0; t < logits.size(); ++t) {
+        const auto states = probe.states(opened, t);
+        if (states.size() != shape.layers * shape.width) return false;
+        const auto read         = engine.readStates(states, 3);
+        const auto [token, sure] = likeliest(logits[t]);
+        if (read.size() != shape.layers || read.back().size() != 3 || read.back()[0].token != token || std::fabs(read.back()[0].probability - sure) > 1e-3) return false;
+        for (const auto& layer : read)
+            if (!(layer[0].probability >= layer[1].probability && layer[1].probability >= layer[2].probability && layer[2].probability > 0)) return false;
+    }
+    return true;
+}
+
 /// Every figure of a token is there: a norm is positive, the weights of a layer are in (0, 1] and its experts differ.
 bool filled(const std::vector<insight::Token>& tokens, const insight::Shape& shape) {
     return std::ranges::all_of(tokens, [&](const auto& token) {
@@ -150,6 +174,72 @@ const Scenario telling{"A view of a probe hears of each token once, and of those
     });
 }};
 
+const Scenario states{"A probe keeps the states of the last tokens within the memory it is given, and only when asked", [] {
+    given("two layers of three values and room for two tokens", [] {
+        then("the oldest states give way, a token read again starts afresh, and the end of the view forgets them all", [] {
+            insight::Probe probe(8);
+            probe.open({.layers = 2, .streams = 1, .routedLayers = 0, .expertsPerToken = 0, .experts = 0, .width = 3});
+            const auto opened = probe.since(0, 0, 0).opened;
+            const auto read   = [&](std::uint64_t position) {
+                probe.begin(position, 1);
+                probe.word(position, "word " + std::to_string(position));
+                for (std::size_t l = 0; l < 2; ++l) probe.state(position, l, std::vector<float>{static_cast<float>(position), static_cast<float>(l), 1});
+            };
+            read(0);
+            probe.end();
+            expect(!probe.wantsStates() && probe.states(opened, 0).empty() && probe.cloud(0).positions.empty(), "nothing is kept that was not asked for");
+            probe.keepStates(2 * 2 * 3 * sizeof(float) + 5);
+            expect(probe.wantsStates() && probe.stateCapacity() == 2, "the memory says how many tokens");
+            for (std::uint64_t p = 1; p < 4; ++p) read(p), probe.end();
+            const auto cloud = probe.cloud(1);
+            expect(cloud.positions == std::vector<std::uint64_t>{2, 3} && cloud.words == std::vector<std::string>{"word 2", "word 3"}, "the last two, with their text");
+            expect(probe.states(opened, 3) == std::vector<float>{3, 0, 1, 3, 1, 1} && probe.states(opened, 1).empty(), "layer after layer");
+            expect(probe.states(opened + 1, 3).empty() && probe.cloud(7).positions.empty(), "nothing for another model, nor for a layer it does not have");
+            read(4);
+            expect(probe.states(opened, 4).empty() && probe.cloud(0).positions == std::vector<std::uint64_t>{3}, "a token being read is not told");
+            probe.end();
+            probe.truncate(3);
+            read(3), read(4), read(5);
+            probe.end();
+            expect(probe.cloud(0).positions == std::vector<std::uint64_t>{4, 5}, "after a token was taken back, the count is still right");
+            probe.keepStates(0);
+            expect(probe.states(opened, 5).empty() && probe.cloud(0).words.empty() && probe.tokens().size() == 6, "without a view the states and the words are forgotten, the figures stay");
+        });
+    });
+}};
+
+const Scenario plane{"The cloud of the states is seen from the plane that spreads it most", [] {
+    given("points of a plane laid in a space of sixty values", [] {
+        then("their distances are kept, the widest direction comes first, and the share says what is lost", [] {
+            constexpr std::size_t count = 40, width = 60;
+            std::mt19937                    random(7);
+            std::normal_distribution<float> draw;
+            std::vector<float>              rows(count * width), u(count), v(count), x, y;
+            float                           share = 0;
+            for (std::size_t i = 0; i < count; ++i) {
+                u[i] = 5 * draw(random), v[i] = draw(random);
+                for (std::size_t c = 0; c < width; ++c) rows[i * width + c] = 100 + (c % 2 == 0 ? u[i] : v[i]);
+            }
+            insight::project(rows, count, x, y, share);
+            double worst = 0, spreadX = 0, spreadY = 0;
+            for (std::size_t i = 0; i < count; ++i) {
+                spreadX += x[i] * x[i], spreadY += y[i] * y[i];
+                for (std::size_t j = 0; j < i; ++j) worst = std::max(worst, std::fabs(std::hypot(x[i] - x[j], y[i] - y[j]) - std::sqrt(30.0) * std::hypot(u[i] - u[j], v[i] - v[j])));
+            }
+            expect(worst < 0.02 && spreadX > spreadY, "the points are where they are in their plane");
+            expect(share > 0.999F && share <= 1, "nothing is lost");
+            expect(-std::ranges::min(x) <= std::ranges::max(x) && -std::ranges::min(y) <= std::ranges::max(y), "the sign of an axis is always chosen the same way");
+            for (float& value : rows) value = draw(random);
+            insight::project(rows, count, x, y, share);
+            expect(share > 0 && share < 0.5F, "of points spread in every direction, a plane shows little");
+            insight::project(std::vector<float>(3 * width, 2.0F), 3, x, y, share);
+            expect(x == std::vector<float>(3, 0.0F) && share == 0, "points that are all the same have no plane");
+            insight::project({}, 0, x, y, share);
+            expect(x.empty(), "nor does nothing");
+        });
+    });
+}};
+
 const Scenario onCpu{"A probe on the CPU shows the same token by token and in one pass, and changes no logit", [] {
     given("a synthetic NemoChonk checkpoint", [] {
         then("the norms and the experts of every layer are there, and the bits are those of a generation without it", [] {
@@ -167,6 +257,18 @@ const Scenario onCpu{"A probe on the CPU shows the same token by token and in on
             expect(sameTokens(probe.tokens(), alone), "and the same figures");
             engine->rollBack(2);
             expect(probe.tokens().size() == 2, "what is taken back is no longer shown");
+            probe.keepStates(1U << 24);
+            expect(oneByOne(*engine, ids) == plain, "with the states too, the same logits");
+            const auto cloud = probe.cloud(0);
+            std::string text;
+            for (const auto& word : cloud.words) text += word;
+            expect(cloud.positions.size() == ids.size() && text == "When is the library open?", "each token comes with its text");
+            expect(readsTheAnswers(*engine, probe, plain), "what the head reads after the last layer is what the engine answers");
+            const auto opened = probe.since(0, 0, 0).opened;
+            const auto last   = probe.states(opened, ids.size() - 1);
+            engine->restartCaches();
+            expect(engine->forwardMany(ids) == plain && probe.states(opened, ids.size() - 1) == last, "and the states are the same in one pass");
+            engine->rollBack(2);
             engine->setProbe(nullptr);
             (void)engine->forward(ids[2], true);
             expect(probe.tokens().size() == 2, "without a probe nothing is recorded");
@@ -215,6 +317,9 @@ const Scenario onDevice{"A probe on a device shows what the CPU computes, and ch
                         }
                         expect(worst < 1e-3 && routed, "the norms are close to those of the CPU, and the experts are the same");
                         expect((held > 0) == (experts != 0), "the experts the device computed are told apart");
+                        probe.keepStates(1U << 24);
+                        expect(oneByOne(*engine, ids) == plain, "with the states too, the same logits");
+                        expect(readsTheAnswers(*engine, probe, plain), "what the head reads after the last layer is what the engine answers");
                         ++tested;
                     }
                 }

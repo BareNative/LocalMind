@@ -236,6 +236,14 @@ public:
     virtual void             setProbe(insight::Probe* probe) {
         if (probe != nullptr) throw std::runtime_error("what this model computes cannot be looked at yet");
     }
+    /// What the head reads in hidden states, those lm.insight keeps after each layer, one after the other: for each, the `top` tokens
+    /// it finds the most likely next, best first. Throws std::runtime_error for an engine without them. Between two tokens or while
+    /// nothing is generated, from the thread that generates or holds the engine; the generation does not change.
+    struct Guess {
+        std::int32_t token       = 0;
+        float        probability = 0;   // of the whole vocabulary, at temperature 1
+    };
+    virtual std::vector<std::vector<Guess>> readStates(std::span<const float> /*states*/, std::size_t /*top*/) { throw std::runtime_error("the states of this model cannot be read"); }
     virtual const Tokenizer& tokenizer() const = 0;
     /// Whether generate() takes messages that show images; it throws for one otherwise.
     virtual bool             acceptsImages() const { return false; }
