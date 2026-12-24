@@ -122,14 +122,12 @@ namespace {
             if (want >= size) return std::nullopt;
         }
     }
-    /// Whether the dense engine runs this model: its weights as they are trained (no quantisation, no scaled RoPE) and a
-    /// tokeniser it reads.
+    /// Whether the dense engine runs this model: weights and a RoPE it reads (denseRefusal), and a tokeniser.
     void supportDense(Architecture& a, const Json& p, const std::vector<File>& files) {
-        for (const char* key : {"quantization", "quantization_config", "yarn", "llama_4_scaling"})
-            if (p.contains(key) && !p[key].isNull()) {
-                a.supportNote = "les modèles denses quantifiés en FP8 ou à RoPE étendue (Ministral 3) ne sont pas encore pris en charge";
-                return;
-            }
+        if (const auto refused = denseRefusal(p); !refused.empty()) {
+            a.supportNote = "les modèles denses avec « " + refused + " » ne sont pas encore pris en charge";
+            return;
+        }
         // The same two forms of scaling the engine refuses (EngineDense.cpp).
         for (const char* key : {"rope_scaling", "rope_parameters"}) {
             if (!p.contains(key) || p[key].isNull()) continue;
@@ -157,6 +155,14 @@ namespace {
         a.supportNote.clear();
     }
 }   // namespace
+
+std::string denseRefusal(const Json& p) {
+    for (const char* key : {"quantization_config", "moe", "q_lora_rank", "kv_lora_rank", "qk_rope_head_dim", "qk_nope_head_dim", "v_head_dim"})
+        if (p.contains(key) && !p[key].isNull()) return key;
+    const Json& quantization = p["quantization"];
+    if (!quantization.isNull() && (quantization["qformat_weight"].asString() != "fp8_e4m3" || quantization["qscheme_act"].asString() != "TENSOR")) return "quantization";
+    return {};
+}
 
 const char* dtypeName(DType dtype) {
     switch (dtype) {
@@ -415,7 +421,7 @@ WeightSummary summarize(const std::vector<Tensor>& tensors, const Architecture& 
         case WeightClass::layer: {
             int index = indexAfter(t.name, "layers.");
             if (index < 0) index = indexAfter(t.name, "model.layers.");
-            if (index >= 0 && static_cast<std::size_t>(index) < s.layerBytes.size()) s.layerBytes[static_cast<std::size_t>(index)] += t.size;
+            if (index >= 0 && static_cast<std::size_t>(index) < s.layerBytes.size()) s.layerBytes[static_cast<std::size_t>(index)] += t.size + (t.dtype == DType::f8e4m3 ? t.size / 32 : 0);   // with the exponents the FP8 kernels read
             else s.trunkBytes += t.size, s.trunkCompactBytes += t.size;
             break;
         }
