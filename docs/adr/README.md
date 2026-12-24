@@ -97,3 +97,4 @@ qui suit les choix existants n'en demande pas.
 | [0077](0077-embarquer-les-noyaux-cuda-compiles.md) | Ouvrir le pilote CUDA à l'exécution, et embarquer ses noyaux déjà compilés | proposée |
 | [0078](0078-rejouer-les-lancements-par-graphes-cuda.md) | Rejouer les lancements CUDA par graphes, reconnus à leur forme | proposée |
 | [0079](0079-cuda-reste-au-choix-de-l-utilisateur.md) | CUDA reste au choix de l'utilisateur, tant que le protocole ne l'a pas départagé de Vulkan | proposée |
+| [0081](0081-lire-les-poids-vulkan-par-blocs-de-16-octets.md) | Lire les poids des produits Vulkan par blocs de 16 octets | proposée |

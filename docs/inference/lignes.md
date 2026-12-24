@@ -20,7 +20,8 @@ lignes, l'une après l'autre. `--rows-per-group` choisit ce nombre, de 1 à 64 ;
 - **Les derniers bits**, puisque l'ordre des sommes change. L'écart avec le processeur reste au plus de 2,3e-5 dans les tests, sur
   la R9700, et FP8 donne toujours les bits de BF16 sur les mêmes poids.
 
-Les produits des experts gardent leurs plages de colonnes : l'autre ordre n'y a rien apporté.
+Depuis l'[ADR 0081](../adr/0081-lire-les-poids-vulkan-par-blocs-de-16-octets.md), une invocation prend à son tour un bloc entier, et les produits des
+experts font de même ([mesures](blocs.md)). Les essais de cette page sont d'avant.
 
 ## Essais qui ont mené là
 
