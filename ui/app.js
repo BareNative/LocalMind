@@ -15,6 +15,7 @@ import { createMachineView, loadIcons } from "/machine.js";
 import { createSettingsPanel } from "/settings.js";
 import { createBenchmarkPanel } from "/benchmark.js";
 import { findWindows } from "/windows.js";
+import "/model.js";   // defines its panel
 
 const GiB = 2 ** 30;
 const gio = bytes => `${fr.format(bytes / GiB)} Gio`;

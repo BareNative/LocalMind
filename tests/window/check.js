@@ -28,17 +28,21 @@ if (alone) {
     await webFront.ready;
     await until(() => document.querySelector(".panel"));
     const text = () => document.querySelector(".panel .stream")?.textContent ?? "";
-    for (let waited = 0; !text() && waited < 100; ++waited) await sleep(20);
+    for (let waited = 0; alone === "reasoning" && !text() && waited < 100; ++waited) await sleep(20);
     const shown = [...document.querySelectorAll(".panel, main > section, header.top")].filter(e => e.getClientRects().length > 0);
     // Only the connection of a native window is answered by the window service.
     const embedded = await webFront.cppFunction("webfront.services.window.features")().then(() => true, () => false);
-    await report("detached", { panel: alone, alone: shown.length === 2 && !!element(`panel-${alone}`), embedded, knowsPast: text().includes("Looking at"), ...layout() });
+    for (let waited = 0; alone === "model" && !document.querySelector(".streams polyline") && waited < 100; ++waited) await sleep(20);
+    await report("detached", { panel: alone, drawn: document.querySelectorAll(".streams polyline").length, alone: shown.length === 2 && !!element(`panel-${alone}`), embedded, knowsPast: text().includes("Looking at"), ...layout() });
 }
 
 else try {
     await webFront.ready;
     report("ready", layout());
     await until(() => !element("send").disabled);
+
+    element("model-on").click();   // what the model computes is only recorded once asked for, from the next request on
+    await until(() => /prochaine requête/.test(element("panel-model").textContent));
 
     const messages = element("messages");
     let updates = 0, seen = "";
@@ -55,6 +59,26 @@ else try {
     element("chat-form").requestSubmit();
     await until(() => /tokens\/s|Erreur/.test(messages.textContent));
     await report("chat", { updates, text: messages.textContent.slice(-600), failed: messages.textContent.includes("Erreur"), ...layout() });
+
+    // The model panel: a token of the request, its experts drawn on the grid, the norms of each stream, and the same as text.
+    const model = element("panel-model"), marked = () => {
+        const grid = model.querySelector("canvas"), pixels = grid.getContext("2d").getImageData(0, 0, grid.width, grid.height).data;
+        let found = 0;
+        for (let i = 0; i < pixels.length; i += 4) if (Math.max(pixels[i], pixels[i + 1], pixels[i + 2]) - Math.min(pixels[i], pixels[i + 1], pixels[i + 2]) > 90) ++found;
+        return found;
+    };
+    model.scrollIntoView();
+    await until(() => model.querySelectorAll(".streams polyline").length > 0);
+    await sleep(1500);   // the last tokens
+    model.querySelector("details").open = true;
+    await until(() => model.querySelectorAll("tbody tr").length > 0);
+    const slider = model.querySelector("input[type=range]"), latest = model.querySelector("output").textContent;
+    slider.value = "0";
+    slider.dispatchEvent(new Event("input"));
+    await report("model", { tokens: Number(slider.max) + 1, marked: marked(), streams: model.querySelectorAll(".streams polyline").length, rows: model.querySelectorAll("tbody tr").length,
+        labelled: !!model.querySelector("canvas[aria-label]"), moved: latest !== model.querySelector("output").textContent, ...layout() });
+    await sleep(300);
+    model.querySelector("details").open = false;
 
     // The settings panel shows every setting the services declare, each with its mode, and nothing overflows.
     element("settings").scrollIntoView();
@@ -90,6 +114,12 @@ else try {
         await sleep(2500);   // its page loads, asks for what was said and reports
         panelHere.querySelector(".attach").click();
         await until(() => !panelHere.classList.contains("is-away"));
+        // The model panel reads its figures from the services, in the window it goes to as in the page.
+        element("panel-model").querySelector(".detach").click();
+        await until(() => element("panel-model").classList.contains("is-away"));
+        await sleep(2500);
+        element("panel-model").querySelector(".attach").click();
+        await until(() => !element("panel-model").classList.contains("is-away"));
         await report("docked", { saidAway, back: panelHere.querySelector(".panel-body").getClientRects().length > 0, ...layout() });
     } };
 

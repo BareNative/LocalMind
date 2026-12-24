@@ -9,6 +9,7 @@
 
 #pragma once
 
+#include <cstdint>
 #include <functional>
 #include <memory>
 #include <string>
@@ -48,6 +49,27 @@ void onTelemetry(std::function<void(const std::string& json)> sink);
 /// "callId","state":"running"} and the {"type":"tool_result","callId","content","state":"done|failed|refused","duration",
 /// "truncated"} of a decision.
 void onGeneration(std::function<void(const std::string& json)> sink);
+
+/// What the loaded model computes, for a view that asks (lm.insight): the only answer that is not JSON, since its figures are arrays a
+/// page takes as they are (docs/adr/0094). It holds no word of the request.
+struct ModelNews {
+    /// "none": no model; "unsupported": this one cannot be looked at; "waiting": the figures start with the next request;
+    /// "following": they are recorded.
+    std::string   state;
+    double        opened = 0, serial = 0;   // to give back with the next call
+    bool          more   = false;           // others wait: ask again at once
+    double        first = 0, end = 0;       // the positions that are kept, [first, end)
+    std::uint32_t layers = 0, streams = 0, routedLayers = 0, expertsPerToken = 0, experts = 0;
+    // One entry per token, oldest first; a token replaces what was known of its position and of what follows it.
+    std::vector<double>        positions;
+    std::vector<float>         norms;     // [token][layer][stream]
+    std::vector<std::uint32_t> chosen;    // [token][routed layer][rank]: the expert, with the high bit set when the processor computed it
+    std::vector<float>         weights;   // [token][routed layer][rank]
+};
+
+/// What changed since the call that gave `opened` and `serial` (0 and 0 at first). Asking is what makes the engine record: it does from
+/// the next request on, and stops with the first one that comes ten seconds after the last call. Never blocks.
+ModelNews modelNews(double opened, double serial);
 
 /// Runs `method` with its JSON `arguments` on a worker thread and hands the JSON result to `done`
 /// ({"error": "..."} on failure). Never blocks the caller: network and disk work happen on the worker.

@@ -912,7 +912,7 @@ namespace {
 
     void NemoChonk::setProbe(insight::Probe* to) {
         insight = to;
-        if (insight != nullptr) insight->open({.layers = blocks.size(), .streams = streams, .routedLayers = usage.size(), .expertsPerToken = g.expertsPerToken});
+        if (insight != nullptr) insight->open({.layers = blocks.size(), .streams = streams, .routedLayers = usage.size(), .expertsPerToken = g.expertsPerToken, .experts = g.experts});
     }
 
     void NemoChonk::setRouteRecorder(routes::Recorder* to) {

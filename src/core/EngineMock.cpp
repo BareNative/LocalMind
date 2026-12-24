@@ -21,6 +21,7 @@ module lm.engine;
 import lm.json;
 import lm.tokenizer;
 import lm.image;
+import lm.insight;
 
 namespace lm::engine {
 
@@ -32,6 +33,11 @@ namespace {
         explicit Mock(const std::string& tekkenPath) : tokens(tekkenPath) {
             if (const char* delay = std::getenv("LOCALMIND_MOCK_DELAY_MS")) pause = std::chrono::milliseconds(std::atoi(delay));
             if (const char* window = std::getenv("LOCALMIND_MOCK_CONTEXT")) context = static_cast<std::uint64_t>(std::atoll(window));
+        }
+
+        void setProbe(insight::Probe* to) override {
+            probe = to;
+            if (probe != nullptr) probe->open(shape);
         }
 
         void                      reset() override { fed = 0; }
@@ -52,6 +58,7 @@ namespace {
             counters               = Stats{};
             const auto prompt      = tokens.encodeChat(messages, options.reasoningEffort, options.tools);
             counters.promptTokens  = static_cast<std::uint32_t>(prompt.size());
+            look(0, prompt.size());
             fed                    = prompt.size();
             counters.stopReason    = "eos";
             if (options.cancelled && options.cancelled()) {
@@ -82,7 +89,7 @@ namespace {
                     }
                     if (pause.count() > 0) std::this_thread::sleep_for(pause);
                     ++counters.generatedTokens;
-                    ++fed;
+                    look(fed++, 1);
                     if (onToken && !onToken({id, tokens.piece(id), reasoning})) {
                         counters.stopReason = "cancelled";
                         open                = false;
@@ -106,7 +113,7 @@ namespace {
                         return;
                     }
                     ++counters.generatedTokens;
-                    ++fed;
+                    look(fed++, 1);
                     if (onToken && !onToken({id, {}, false})) open = false;
                     if (open && !text.empty()) say(text, false);
                 };
@@ -118,6 +125,26 @@ namespace {
         }
 
     private:
+        /// Figures for the view of the model: made up, always the same, each expert of a layer named once.
+        void look(std::uint64_t position, std::size_t count) {
+            if (probe == nullptr) return;
+            probe->begin(position, count);
+            for (std::uint64_t p = position; p < position + count; ++p) {
+                for (std::size_t l = 0; l < shape.layers; ++l) {
+                    const float grown = static_cast<float>(l + 1) * (1.0F + 0.1F * static_cast<float>(p % 7));
+                    probe->streams(p, l, std::vector<float>{20 * grown, 9 * grown, 4 * grown});
+                }
+                for (std::size_t l = 0; l < shape.routedLayers; ++l) {
+                    const auto                       from = static_cast<std::uint32_t>((p * p * 7 + l * 13) % shape.experts);
+                    const std::vector<std::uint32_t> order{from, (from + 11) % 64, (from + 24) % 64, (from + 41) % 64}, held{0, 1, 3};
+                    probe->experts(p, l, order, std::vector<float>{0.5F, 0.25F, 0.15F, 0.1F}, held);
+                }
+            }
+            probe->end();
+        }
+
+        static constexpr insight::Shape         shape{.layers = 12, .streams = 3, .routedLayers = 10, .expertsPerToken = 4, .experts = 64};
+        insight::Probe*                         probe = nullptr;
         Tokenizer                               tokens;
         std::chrono::milliseconds               pause{0};
         std::uint64_t                           context = 0;   // LOCALMIND_MOCK_CONTEXT: a context window, to play a model that has one

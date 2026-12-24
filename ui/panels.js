@@ -21,7 +21,8 @@ let relay = () => {};   // says something to the other windows of the interface
 export function connect(call, tell) { service = call; relay = tell; }
 
 /** Registers a panel: `build()` returns its body, `onEvent(event)` updates it, `save()` gives what it knows as JSON and `restore(state)`
-    takes it in the window it is detached into, `width` and `height` are those of that window. */
+    takes it in the window it is detached into, whose size `width` and `height` are. `onShown(shown)`, if any, hears of the panel leaving this
+    page and coming back. */
 export function definePanel(panel) {
     panels.push(panel);
     return panel;
@@ -91,6 +92,7 @@ function makeDetachable(article, panel) {
     const show   = isAway => {
         const focused = article.contains(document.activeElement);
         article.classList.toggle("is-away", isAway);
+        panel.onShown?.(!isAway);
         notice.replaceChildren(...(isAway ? [h("p", { class: "dim" }, "Ce panneau est dans sa propre fenêtre."), attach] : []));
         if (focused) (isAway ? attach : detach).focus();
     };

@@ -168,6 +168,13 @@ struct Check {
         expect(laidOut(chat), "nothing overflows the window at its first size");
         capture("conversation");
 
+        const auto model = reports.next("model", 30s);
+        std::printf("  model: %s\n", model.c_str());
+        expect(number(model, "tokens") > 20 && number(model, "marked") > 100 && number(model, "streams") >= 1, "what the model computed is drawn: the experts of a token, and the norm of its streams");
+        expect(number(model, "rows") > 10 && isTrue(model, "labelled") && isTrue(model, "moved"), "with the same values as text, and another token can be chosen");
+        expect(number(model, "overflow") == 0, "nothing overflows");
+        capture("model");
+
         const auto panel = reports.next("settings", 30s);
         std::printf("  settings: %s\n", panel.c_str());
         expect(number(panel, "fieldsets") >= 14 && number(panel, "fieldsets") == number(panel, "modes") + number(panel, "off"), "every setting is in the panel, with its automatic mode or the reason it is unavailable");
@@ -213,6 +220,9 @@ struct Check {
         std::printf("  detached: %s\n", detached.c_str());
         expect(isTrue(detached, "alone") && isTrue(detached, "embedded") && number(detached, "overflow") == 0, "a panel detached opens in a native window, alone in it");
         expect(isTrue(detached, "knowsPast"), "and shows what it knew of the request that ended before");
+        const auto figures = reports.next("detached", 30s);
+        std::printf("  detached: %s\n", figures.c_str());
+        expect(figures.find("\"panel\":\"model\"") != std::string::npos && number(figures, "drawn") >= 1, "the model panel draws its figures in a window of its own");
         const auto docked = reports.next("docked", 30s);
         std::printf("  docked: %s\n", docked.c_str());
         expect(isTrue(docked, "saidAway") && isTrue(docked, "back"), "its place says where it went, and it comes back when its window is closed from the page");

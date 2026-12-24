@@ -56,6 +56,8 @@ Die Oberfläche ist derzeit auf Französisch.
 
 ![Bereiche zur Verfolgung einer Anfrage: Gedankengang, Engine und Werkzeuge](images/live.png)
 
+**Im Modell**: auf Wunsch die Experten, die jedes Token durchläuft, wo sie berechnet wurden, und die Stärke jedes Residualstroms entlang der Schichten. Jeder dieser Bereiche lässt sich in ein eigenes Fenster verschieben.
+
 ## Stand
 
 | Teil | Stand |

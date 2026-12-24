@@ -111,3 +111,4 @@ qui suit les choix existants n'en demande pas.
 | [0090](0090-essayer-hip-et-cuda-dans-la-recherche-automatique.md) | Essayer HIP, CUDA et Metal dans la recherche automatique des réglages | proposée |
 | [0091](0091-envoyer-les-experts-d-un-morceau-en-une-fois.md) | Envoyer en une fois les experts d'un morceau de prompt | proposée |
 | [0092](0092-reprendre-un-jeton-avec-la-projection-des-experts.md) | Reprendre un jeton avec la projection de ses experts, et ne pas rejouer les programmes Vulkan | proposée |
+| [0094](0094-un-panneau-pour-ce-que-le-modele-calcule.md) | Montrer ce que le modèle calcule dans un panneau détachable, qui interroge les services | proposée |
