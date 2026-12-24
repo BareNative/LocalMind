@@ -90,7 +90,7 @@ namespace {
         std::atomic<double>             probeUntil{0};      // the view counts as gone after that, in util::seconds()
         std::atomic<bool>               probed{false};      // the loaded engine fills the probe; written with engineMutex held
         std::atomic<bool>               probeRefused{false};   // the loaded engine cannot
-        std::atomic<double>             statesUntil{0};     // as probeUntil, for the hidden states
+        double                          statesUntil = 0;    // as probeUntil, for the hidden states; guarded by `mutex`
         std::vector<std::shared_ptr<Reading>> readings;     // those a view waits for, guarded by `mutex`
         std::atomic<bool>               readingWanted{false};
         std::condition_variable         readingDone;
@@ -1357,7 +1357,10 @@ namespace {
                 std::unique_lock lock(s.mutex);
                 if (s.wake.wait_for(lock, std::chrono::milliseconds(500), [&] { return s.stopping; })) return;
             }
-            if (util::seconds() > s.statesUntil) s.probe.keepStates(0);   // nobody looks at them any more
+            {   // nobody looks at them any more; under the lock a view renews with, not to forget what it has just asked for
+                const std::scoped_lock lock(s.mutex);
+                if (util::seconds() > s.statesUntil) s.probe.keepStates(0);
+            }
             const auto sample = s.sampler->sample();
             Json       document = Json::object();
             document.set("sample", hw::toJson(sample));
@@ -1954,10 +1957,10 @@ ModelCloud modelCloud(double layer, double opened, double serial) {
     constexpr double        lease = 10;                          // seconds, as modelNews()
     constexpr std::uint64_t bytes = std::uint64_t{128} << 20;    // 273 tokens of Mistral 5 Nano
     auto&                   s     = *services;
-    s.statesUntil                 = util::seconds() + lease;
-    s.probe.keepStates(bytes);
     {
         const std::scoped_lock lock(s.mutex);
+        s.statesUntil = util::seconds() + lease;
+        s.probe.keepStates(bytes);
         if (!s.engineRepository.empty()) out.state = s.probed ? "following" : s.probeRefused ? "unsupported" : "waiting";
     }
     out.capacity = static_cast<std::uint32_t>(s.probe.stateCapacity());
