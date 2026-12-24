@@ -19,6 +19,7 @@ layout(push_constant) uniform Parameters {
     uint weightOffset;   // in words, of the first row
     uint inputOffset;    // in floats
     uint outputOffset;   // in floats
+    uint rounded;        // 1: the results to BF16
 } p;
 
 // The blocks of a GGUF file do not start on a word (34 bytes for Q8_0): bytes are read through their word.
@@ -35,6 +36,14 @@ float block(uint at, uint xi) {
     return d * sum;
 }
 
+/// lm::kernels::roundBf16, when the program asks for it (Program::matvec): what a step of its own would do, without its barrier.
+float stored(float value) {
+    uint bits = floatBitsToUint(value);
+    if (p.rounded == 0u || (bits & 0x7F800000u) == 0x7F800000u) return value;
+    bits += 0x7FFFu + ((bits >> 16) & 1u);
+    return uintBitsToFloat(bits & 0xFFFF0000u);
+}
+
 void main() {
     if (HALTABLE != 0u && floatBitsToUint(x[0]) != 0u) return;
     const uint row = gl_GlobalInvocationID.x;
@@ -43,5 +52,5 @@ void main() {
     uint at = p.weightOffset * 4u + row * blocks * BYTES;
     precise float sum = 0.0;
     for (uint b = 0u; b < blocks; ++b, at += BYTES) sum += block(at, p.inputOffset + b * WEIGHTS);
-    y[p.outputOffset + row] = sum;
+    y[p.outputOffset + row] = stored(sum);
 }

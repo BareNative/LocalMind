@@ -231,8 +231,8 @@ struct ExpertBench {
 // --- Links between memory domains, implemented in Links.cpp -------------------------------------------------------
 
 /// What runs beside a measured transfer: nothing, the threads of the processor moving memory as computing experts does,
-/// reads from the model storage, or transfers the other way.
-enum class LinkLoad { idle, compute, storage, reverse };
+/// products on the adapter itself, reads from the model storage, or transfers the other way.
+enum class LinkLoad { idle, compute, deviceCompute, storage, reverse };
 const char* name(LinkLoad load);
 
 struct LinkPoint {

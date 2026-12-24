@@ -20,7 +20,7 @@ throughput), spreads the weights across VRAM, RAM and SSD from those measurement
 
 The primary target is **Mistral 5 Nano** (`mistralai/NemoChonk-Nano-95B-A7B-Preview`: 95 billion parameters, of which
 6.7 billion are active for each token, 59 GiB). It is a mixture of experts in which each token reads only 280 of the
-14,336 experts, which is what makes three storage tiers practical. It also runs the dense Mistral models (7B v0.3, Nemo, Small, Ministral).
+14,336 experts, which is what makes three storage tiers practical. It also runs the dense Mistral models (7B v0.3, Nemo, Small, Ministral, Ministral 3).
 
 Written in C++23 (modules), with [WebFront](https://github.com/ambroise-leclerc/WebFront) for the interface and
 [cppmcache](https://github.com/ambroise-leclerc/cppmcache) as compiler cache.
@@ -75,7 +75,7 @@ The interface is currently in French.
 | Expert usage profile kept from one session to the next used by the planner and to fill the expert caches at load ([ADR 0014](docs/adr/0014-profil-d-usage-des-experts.md)) | works |
 | Routed experts of a block started before its mixer, while generating ([ADR 0015](docs/adr/0015-experts-lances-avant-le-melangeur.md)) | works; 8 to 14 % more tokens/s with a GPU, no gain without |
 | Images (PNG, JPEG) with Mistral 5 Nano, in the interface, the API and `--run --image` | works; for a 1024×768 image on the development machine, the answer starts after about 75 s, 12 of them in the vision encoder on the GPU; on the CPU the encoder alone takes about two and a half minutes |
-| Dense Mistral models (7B v0.3, Nemo, Small, Ministral) | run on the CPU, the layers that fit in VRAM on the GPU; logits compared with `transformers`. GGUF files of these models (Q8_0, Q6_K, Q4_K, [ADR 0019](docs/adr/0019-lire-les-gguf-des-modeles-denses.md)) run too, picked as `repository:quantisation`; Mistral 7B Instruct v0.3 in Q4_K_M gives the same words on the CPU and on the GPU. Ministral 3 and Mistral Small 4 not yet |
+| Dense Mistral models (7B v0.3, Nemo, Small, Ministral) | run on the CPU, the layers that fit in VRAM on the GPU; logits compared with `transformers`. GGUF files of these models (Q8_0, Q6_K, Q4_K, [ADR 0019](docs/adr/0019-lire-les-gguf-des-modeles-denses.md)) run too, picked as `repository:quantisation`; Mistral 7B Instruct v0.3 in Q4_K_M gives the same words on the CPU and on the GPU. Ministral 3 runs from its published FP8 weights ([ADR 0087](docs/adr/0087-lire-ministral-3-en-fp8.md)), text only. Mistral Small 4 not yet |
 
 ## Performance
 
@@ -208,6 +208,7 @@ those has changed. Nothing leaves the machine.
 `--benchmark <owner/name> --optimise` searches the fastest settings, one at a time, and keeps a value only when it is faster
 beyond the spread of the runs. Later loads apply that choice, under whatever you set yourself, and only while the machine, the
 drivers, the model and the version are those it was measured with. Settings that change the answers are never chosen for you.
+The search also tries HIP, CUDA or Metal where LocalMind was built with them and they drive the chosen GPU.
 
 The Settings section of the interface shows every setting on the part of the machine it acts on (processor, memory, GPU,
 storage), with a drawing of what it does, whether it can change the answers, the value in use, and what the last search

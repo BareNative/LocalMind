@@ -91,6 +91,19 @@ const Scenario state{"The session bytes a program writes are those below the scr
     });
 }};
 
+const Scenario foldedRounding{"The segment tells a product that rounds from one that does not", [] {
+    given("the same product twice, the second to BF16", [] {
+        compute::Program program;
+        program.matvec({0}, 100, 200);
+        program.matvec({0}, 100, 300, true);
+        then("only the second has the rounding", [&] {
+            const auto s = compute::segmentOf(program, geometry(), 0);
+            expect(s.nodes[0].arithmetic.rounding == segment::Rounding::exact, "the first keeps its sums");
+            expect(s.nodes[1].arithmetic.rounding == segment::Rounding::bf16, "the second rounds them");
+        });
+    });
+}};
+
 const Scenario stopping{"Every computing step of a stopping program waits for who sets its flag", [] {
     given("a router that may halt, then a rounding and a copy of unrelated floats", [] {
         compute::Program program;

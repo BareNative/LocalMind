@@ -276,10 +276,14 @@ namespace {
         return options;
     }
 
+    /// The version of the runtime of an API beside Vulkan, opened when it was not; empty when there is none, or none that says.
+    std::string runtimeVersion(const std::string& api) { return api == "hip" ? hip::runtime().version : api == "cuda" ? cuda::runtime().version : std::string(); }
+
     /// The choice of the last search on this model that still applies to this machine, with its date; null when there is none.
     Json measuredChoice(Services& s, const model::ModelInfo& info) {
         const auto kept = records::load(records::pathOf(util::dataDirectory(), info.repository));
-        const auto now  = records::context(s.inventory, info, version(), bench::promptSet);
+        auto       now  = records::context(s.inventory, info, version(), bench::promptSet);
+        now.set("runtimes", records::runtimesOf(kept, runtimeVersion));
         for (auto record = kept.rbegin(); record != kept.rend(); ++record)
             if (const auto& choice = (*record)["result"]["choice"]; !choice.isNull() && records::stale((*record)["context"], now).empty())
                 return Json(choice).set("date", (*record)["date"]);
@@ -398,7 +402,9 @@ namespace {
         double                       done     = 0;
         for (const auto& machine : machines) {
             if (machine.vulkanIndex < 0) continue;
-            auto       transfers = hw::benchGpuTransfer(machine.vulkanIndex, progress(0.25 + 0.25 * done++ / cards, 0.25 / cards), loads);
+            auto       beside    = loads;
+            beside.push_back(compute::deviceLoad(machine.vulkanIndex));
+            auto       transfers = hw::benchGpuTransfer(machine.vulkanIndex, progress(0.25 + 0.25 * done++ / cards, 0.25 / cards), beside);
             const auto domain    = domainOf(s, machine.accelerator);
             // An adapter on the memory of the processor has no link: its copies stay there.
             if (domain != "host")
@@ -873,20 +879,17 @@ namespace {
         const std::vector<settings::Values> what = asked.empty() ? std::vector<settings::Values>{withMeasured(s, info, askedOf(repository, {})).first} : asked;
         for (const auto& values : what)
             if (!optimising && (configurations.empty() || configurations.front().toJson().dump() != values.toJson().dump())) configurations.push_back(values);
-        settings::Context context;
-        for (const auto& g : s.inventory.gpus) context.gpu = context.gpu || g.vulkanIndex >= 0;
-        context.hip     = hip::built();
-        context.metal   = metal::built();
-        context.cuda    = cuda::built();
-        context.adapter = s.defaultGpu();
-        context.cores   = s.inventory.cpu.physicalCores;
-        context.threads = s.inventory.cpu.logicalCores;
-        context.experts = mock || info.architecture.moeLayers > 0;
-        context.drafter = mock || info.architecture.drafter;
+        settings::Context context = contextOf(s, mock ? nullptr : &info);
+        if (optimising && !mock)
+            context.nativeApis = [](int adapter) {
+                std::vector<std::string> names;
+                for (const auto api : compute::nativeApis(adapter)) names.emplace_back(compute::nameOf(api));
+                return names;
+            };
         // A search tries about one configuration for each value it may compare: what the progress is counted against.
         std::size_t searched = 1;
         for (const auto& setting : settings::all())
-            if (settings::unavailable(setting, context).empty()) searched += settings::candidates(setting, context).size();
+            if (settings::unavailable(setting, context).empty()) searched += settings::candidates(setting, context, asked.empty() ? Json() : asked.front().get("device")).size();
 
         // Announced before anything is loaded, from what the placement plan expects of each: an estimate, and said to be one.
         double expected = 0;
@@ -960,12 +963,18 @@ namespace {
             }
         }};
 
-        const bench::Loader load = [&](const settings::Values& values) {
+        Json                runtimes = Json::object();   // those that drove a device here, for the record
+        const bench::Loader load     = [&](const settings::Values& values) {
             if (mock) return bench::Loaded{engine::loadMock(s.mockTokenizer), Json::object()};
             const auto options = loadOptions(s, info, values, {});
             auto       loaded  = engine::load(info, options);
             auto       running = engine::inUse(options, *loaded);
+            if (const auto api = running["deviceApi"].asString(); !runtimeVersion(api).empty()) runtimes.set(api, runtimeVersion(api));
             return bench::Loaded{std::move(loaded), std::move(running)};
+        };
+        const auto measuredIn = [&] {
+            auto context = records::context(s.inventory, info, version(), bench::promptSet);
+            return runtimes.members().empty() ? context : context.set("runtimes", runtimes);
         };
         const auto stop   = [&] { return s.stopBenchmark.load() || s.shuttingDown.load() || (cancelled && cancelled()); };
         Json       result;
@@ -983,7 +992,7 @@ namespace {
             if (!mock && result["measuredPairs"].asInt() > 0) {
                 const auto date = records::timestamp();
                 const auto kept = records::append(pairedPath(repository),
-                                                  Json::object().set("date", date).set("context", records::context(s.inventory, info, version(), bench::promptSet)).set("result", result));
+                                                  Json::object().set("date", date).set("context", measuredIn()).set("result", result));
                 result.set("date", date).set("saved", kept);
             }
             restore.now();
@@ -1010,7 +1019,7 @@ namespace {
         if (!mock && std::ranges::any_of(measured, [](const Json& c) { return !c.contains("error"); })) {
             const auto date = records::timestamp();
             const auto kept = records::append(records::pathOf(util::dataDirectory(), repository),
-                                              Json::object().set("date", date).set("context", records::context(s.inventory, info, version(), bench::promptSet)).set("result", result));
+                                              Json::object().set("date", date).set("context", measuredIn()).set("result", result));
             result.set("date", date).set("saved", kept);
         }
 
@@ -1113,11 +1122,13 @@ namespace {
             model::ModelInfo info;
             // A model that is gone keeps its results, all of them out of date.
             if (!s.hub->findLocal(repository, info)) info.repository = repository;
-            const auto now = records::context(s.inventory, info, version(), bench::promptSet);
-            return Json::object()
-                .set("repository", repository)
-                .set("records", records::withStaleness(records::load(records::pathOf(util::dataDirectory(), repository)), now))
-                .set("paired", records::withStaleness(records::load(pairedPath(repository)), now));
+            auto       now    = records::context(s.inventory, info, version(), bench::promptSet);
+            const auto kept   = records::load(records::pathOf(util::dataDirectory(), repository));
+            const auto paired = records::load(pairedPath(repository));
+            auto       all    = kept;
+            all.insert(all.end(), paired.begin(), paired.end());
+            now.set("runtimes", records::runtimesOf(all, runtimeVersion));
+            return Json::object().set("repository", repository).set("records", records::withStaleness(kept, now)).set("paired", records::withStaleness(paired, now));
         }
         if (method == "cancelBenchmark") {
             s.stopBenchmark = true;

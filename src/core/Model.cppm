@@ -145,6 +145,9 @@ std::string applyGguf(ModelInfo& info, const gguf::Header& header, const std::st
 ModelInfo inspectDirectory(const std::string& directory, const std::string& repository = {});
 
 Json toJson(const ModelInfo& info);
+/// The member of a dense model's configuration that asks for something the dense engine does not compute; empty when there is none.
+/// FP8 weights with one scale per matrix, YaRN and `llama_4_scaling` are read in the Mistral layout.
+std::string denseRefusal(const Json& parameters);
 const char* dtypeName(DType dtype);
 std::uint32_t dtypeBytes(DType dtype);
 

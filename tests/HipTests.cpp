@@ -27,6 +27,7 @@
 #include <webfront/testing/bdd/Core.hpp>
 
 #include "Support.hpp"
+#include "Timing.hpp"
 
 import lm.compute;
 import lm.cuda;
@@ -186,6 +187,7 @@ const Scenario hipProducts{"HIP products against the CPU", [] {
             onEveryDevice([](lm::compute::Device& device) {
                 denseProducts(device);
                 blockProducts(device);
+                roundedProducts(device);
             });
         });
     });
@@ -260,6 +262,14 @@ const Scenario apiSpeed{"Speed of a device through each API that drives it", [] 
                 for (int i = 0; i < 20; ++i) program.matvec(m, 64, 16384);
                 program.download(16384, y.data(), 64);
                 timed(("20 FP8 products of " + std::to_string(rows) + " x " + std::to_string(columns)).c_str(), whole);
+                std::vector<lm::compute::Program> cold(groupsOutOfCache(20 * (codes.size() + exponents.size())));
+                for (auto& each : cold) {
+                    each.upload(x.data(), 64, 64);
+                    for (int i = 0; i < 20; ++i) each.matvec(device->addMatrixFp8(codes.data(), exponents.data(), rows, columns), 64, 16384);
+                    each.download(16384, y.data(), 64);
+                }
+                std::size_t turn = 0;
+                timed("as many, their weights out of the cache", [&] { device->run(cold[turn++ % cold.size()]); });
                 const lm::compute::Operation one[] = {{m, x.data(), y.data()}};
                 timed("the same product alone, from the host and back", [&] { device->run(one); });
                 std::vector<float>                  in(32 * columns, 1.0F), out(32 * rows);   // the chunk of a prompt
@@ -277,10 +287,18 @@ const Scenario apiSpeed{"Speed of a device through each API that drives it", [] 
                 for (std::size_t i = 0; i < 32; ++i) many.push_back({m, in.data() + i * columns, out.data() + i * rows});
                 const auto shape = std::to_string(rows) + " x " + std::to_string(columns);
                 timed(("a BF16 product of " + shape).c_str(), [&] { device->run(std::span(many).first(1)); });
+                std::vector<lm::compute::MatrixId> copies{m};
+                while (copies.size() < groupsOutOfCache(rows * columns * sizeof(std::uint16_t))) copies.push_back(device->addMatrix(weights.data(), rows, columns));
+                std::size_t turn = 0;
+                timed("the same, its weights out of the cache", [&] {
+                    const lm::compute::Operation one[] = {{copies[turn++ % copies.size()], in.data(), out.data()}};
+                    device->run(one);
+                });
                 timed(("32 BF16 products of " + shape).c_str(), [&] { device->run(many); });
             }
             constexpr std::size_t latent = 768, hidden = 4096;
-            device->configureExperts(latent, hidden, 16.0F, true, 10);
+            constexpr std::size_t together = 10, expertBytes = hidden * latent + hidden * latent / 16;
+            device->configureExperts(latent, hidden, 16.0F, true, static_cast<std::uint32_t>(together * groupsOutOfCache(together * expertBytes)));
             std::vector<std::uint8_t> w(hidden * latent / 2), scales(hidden * latent / 32, 120);
             for (auto& c : w) c = static_cast<std::uint8_t>(random());
             std::vector<lm::compute::Device::ExpertUpload> uploads;
@@ -288,11 +306,17 @@ const Scenario apiSpeed{"Speed of a device through each API that drives it", [] 
             for (std::uint32_t k = 0; k < device->expertSlots(); ++k) uploads.push_back({k, w.data(), scales.data(), w.data(), scales.data()}), slots.push_back(k);
             timed("one expert stored", [&] { device->storeExperts(std::span(uploads).first(1)); });
             device->storeExperts(uploads);
-            std::vector<float> outputs(slots.size() * latent);
-            timed("ten experts, from the host and back", [&] {
-                device->submitExperts(slots, x.data());
+            std::vector<float> outputs(together * latent);
+            const auto         ten = [&](std::size_t group) {
+                device->submitExperts(std::span(slots).subspan(group * together, together), x.data());
                 device->collectExperts(outputs.data());
-            });
+            };
+            const std::size_t groups = slots.size() / together;
+            if (groups == 0) continue;
+            timed("ten experts, from the host and back", [&] { ten(0); });
+            std::size_t turn = 0;
+            // Fewer slots than asked for, on a small card: too few groups for the caches to forget one.
+            if (groups == groupsOutOfCache(together * expertBytes)) timed("the same, their weights out of the cache", [&] { ten(turn++ % groups); });
         }
     });
 }};

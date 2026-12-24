@@ -49,6 +49,7 @@ src/core/            le cœur, en modules C++23 (aucun en-tête propre ; les en-
   Timeline.cppm        lm.timeline   spans d'une génération tracée : segments, files, domaines mémoire, attentes exposées (ADR 0039)
   ExpertCache.cppm     lm.expertcache politique du cache d'experts de la carte et choix de l'emplacement cédé dans l'arène
   Routes.cppm          lm.routes     routes d'experts enregistrées, et leur rejeu contre la politique de cache (ADR 0040)
+  Insight.cppm/.cpp    lm.insight    ce que le modèle calcule, gardé pour une vue : normes du résiduel et experts choisis (ADR 0086)
   Benchmark.cppm       lm.bench      mesure des configurations de réglages : vitesses, mémoire, divergences (ADR 0029)
   Paired.cppm          lm.paired    rapports par paire, intervalle et verdict d'une comparaison A/B (docs/inference/mesures.md)
   Optimise.cppm        lm.optimise  recherche des réglages les plus rapides, un à la fois ; quand un choix mesuré s'applique (ADR 0032)
@@ -65,7 +66,7 @@ src/core/            le cœur, en modules C++23 (aucun en-tête propre ; les en-
   Tools.cppm           lm.tools      outils intégrés (date, lecture d'un dossier) et appels en attente d'approbation (ADR 0012)
   Engine.cppm          lm.engine     interface du moteur
     EngineNemoChonk.cpp                Mistral 5 : passage avant, cache d'experts
-    EngineDense.cpp                    Mistral denses (7B, Nemo, Small, Ministral) : décodeur, dispositions Mistral et Hugging Face
+    EngineDense.cpp                    Mistral denses (7B, Nemo, Small, Ministral, Ministral 3) : décodeur, dispositions Mistral et Hugging Face
     EngineMock.cpp                     moteur scripté (vrai tokenizer, réponses fixes) pour les tests
   Compute.cppm         lm.compute    périphérique de calcul GPU
     ComputeVulkan.cpp                  Vulkan : arènes de poids, produits, programmes d'étapes enchaînées (ADR 0018), experts
@@ -241,6 +242,9 @@ y compris celles qu'une fenêtre glissante ne lit plus : la reprise d'une conver
 tokens. La référence est `MistralForCausalLM` (`MinistralForCausalLM` pour la fenêtre glissante) de `transformers` :
 `tools/gen_dense_reference.py` écrit de petits checkpoints aléatoires dans les deux dispositions, avec leurs logits
 (`tests/data/dense`), que les tests comparent à ceux du moteur.
+
+**Ministral 3.** Dans la disposition Mistral, le moteur lit aussi des poids FP8 à une échelle par matrice, avec des activations arrondies en FP8, une RoPE
+étendue par YaRN et des requêtes qui grandissent avec la position (`llama_4_scaling`). La référence est `Ministral3ForCausalLM` (ADR 0087).
 
 **Fichiers GGUF.** Un répertoire qui ne contient qu'un fichier GGUF d'architecture `llama` (celle des Mistral denses dans
 llama.cpp) se lit comme les deux autres dispositions : `inspectDirectory` lit l'en-tête du fichier (`lm.gguf`), donne aux

@@ -7,6 +7,10 @@
 // Thread: GPU invocations, 64 per workgroup | Alloc: none
 // LLM: One kernel per step, or per pass of a step, with the arithmetic and the order of the sums of the shader of the same name; each reads its flag first (a stopped program computes nothing). What each touches is what footprint() declares
 
+// A sum in order waits for each of its terms: the loads go AHEAD at a time before it, so that it waits once for them all
+// (docs/adr/0084). The order of the sums stays, and so do the bits.
+constexpr uint AHEAD = 16u;
+
 KERNEL roundValues(const uint* flag, float* x, uint count) {
     const uint i = itemIndex();
     if (i < count && !stopped(flag)) x[i] = roundBf16(x[i]);
@@ -54,16 +58,30 @@ KERNEL writeStreams(const uint* flag, const float* update, float* streams, uint 
 KERNEL rmsNormSums(const uint* flag, const float* x, float* partials, uint count) {
     const uint b = itemIndex();
     if (b * 64u >= count || stopped(flag)) return;
-    float sum = 0.0f;
-    for (uint v = b * 64u; v < least(count, b * 64u + 64u); ++v) sum += x[v] * x[v];
+    float      sum = 0.0f;
+    const uint end = least(count, b * 64u + 64u);
+    uint       v   = b * 64u;
+    for (; v + AHEAD <= end; v += AHEAD) {
+        float each[AHEAD];
+        for (uint k = 0u; k < AHEAD; ++k) each[k] = x[v + k];
+        for (uint k = 0u; k < AHEAD; ++k) sum += each[k] * each[k];
+    }
+    for (; v < end; ++v) sum += x[v] * x[v];
     partials[b] = sum;
 }
 
 KERNEL rmsNorm(const uint* flag, const uint* gain, const float* x, float* y, const float* partials, uint count, float epsilon) {
     const uint i = itemIndex();
     if (i >= count || stopped(flag)) return;
-    float sum = 0.0f;
-    for (uint b = 0u; b * 64u < count; ++b) sum += partials[b];
+    float      sum    = 0.0f;
+    const uint blocks = (count + 63u) / 64u;
+    uint       b      = 0u;
+    for (; b + AHEAD <= blocks; b += AHEAD) {
+        float each[AHEAD];
+        for (uint k = 0u; k < AHEAD; ++k) each[k] = partials[b + k];
+        for (uint k = 0u; k < AHEAD; ++k) sum += each[k];
+    }
+    for (; b < blocks; ++b) sum += partials[b];
     const float inverse = rsqrtf(sum / static_cast<float>(count) + epsilon);
     y[i]                = roundBf16(x[i] * inverse * halfAt(gain, i));
 }
@@ -128,7 +146,11 @@ __device__ __forceinline__ float logOnePlus(float x) {
 }
 __device__ __forceinline__ float inverseNorm(const float* at, uint count) {
     float sum = 0.0f;
-    for (uint i = 0u; i < count; ++i) sum += at[i] * at[i];
+    for (uint first = 0u; first < count; first += 8u) {
+        float each[8];
+        for (uint i = 0u; i < 8u; ++i) each[i] = at[first + i];
+        for (uint i = 0u; i < 8u; ++i) sum += each[i] * each[i];
+    }
     return rsqrtf(sum + 1e-6f);
 }
 
@@ -141,25 +163,35 @@ KERNEL gdpRecur(const uint* flag, const float* parameters, float* memory, const 
     const float  t     = logits[head] + parameters[z.heads + head];
     const float  plus  = t <= 20.0f ? logOnePlus(expf(t)) : t;
     const float  decay = expf(-expf(parameters[head]) * plus);
-    float        row[256];   // the widest key a row can have
-    for (uint k = 0u; k < z.keyDim; ++k) row[k] = kept[k] * decay;
-    for (uint j = 0u; j < z.updates; ++j) {
-        const uint         update  = head * z.updates + j;
-        const float* const key     = keys + static_cast<size_t>(update) * z.keyDim;
-        const float        inverse = inverseNorm(key, z.keyDim);
-        const float        value   = values[static_cast<size_t>(update) * z.valueDim + v];
-        const float        beta    = 1.0f / (1.0f + expf(-logits[z.heads + update]));
-        float              read    = 0.0f;
-        for (uint k = 0u; k < z.keyDim; ++k) read += row[k] * (key[k] * inverse);
-        const float residue = beta * (value - read);
-        for (uint k = 0u; k < z.keyDim; ++k) row[k] += residue * (key[k] * inverse);
-    }
-    const float* const asked   = query + static_cast<size_t>(head) * z.keyDim;
-    const float        inverse = inverseNorm(asked, z.keyDim);
-    float              read    = 0.0f;
-    for (uint k = 0u; k < z.keyDim; ++k) {
-        kept[k] = row[k];
-        read += row[k] * (asked[k] * inverse);
+    // One pass over the row per update, and one for the query: each makes the row what the update before it asks, and reads it
+    // with the key of the next. Keys are a multiple of 8 values.
+    const float* key     = nullptr;
+    float        inverse = 0.0f, residue = 0.0f, read = 0.0f;
+    for (uint j = 0u; j <= z.updates; ++j) {
+        const uint         update      = head * z.updates + j;
+        const float* const next        = j < z.updates ? keys + static_cast<size_t>(update) * z.keyDim : query + static_cast<size_t>(head) * z.keyDim;
+        const float        nextInverse = inverseNorm(next, z.keyDim);
+        read                           = 0.0f;
+        for (uint first = 0u; first < z.keyDim; first += 8u) {
+            float row[8], coming[8];
+            for (uint i = 0u; i < 8u; ++i) row[i] = kept[first + i];
+            for (uint i = 0u; i < 8u; ++i) coming[i] = next[first + i];
+            if (j == 0u)
+                for (uint i = 0u; i < 8u; ++i) row[i] = row[i] * decay;
+            else {
+                float done[8];
+                for (uint i = 0u; i < 8u; ++i) done[i] = key[first + i];
+                for (uint i = 0u; i < 8u; ++i) row[i] += residue * (done[i] * inverse);
+            }
+            for (uint i = 0u; i < 8u; ++i) read += row[i] * (coming[i] * nextInverse);
+            for (uint i = 0u; i < 8u; ++i) kept[first + i] = row[i];
+        }
+        if (j == z.updates) break;
+        const float value = values[static_cast<size_t>(update) * z.valueDim + v];
+        const float beta  = 1.0f / (1.0f + expf(-logits[z.heads + update]));
+        residue           = beta * (value - read);
+        key               = next;
+        inverse           = nextInverse;
     }
     y[index] = roundBf16(read * rsqrtf(static_cast<float>(z.keyDim)));
 }
@@ -216,7 +248,13 @@ KERNEL indexerScores(const uint* flag, const byte* codes, const float* scales, c
     float             score = 0.0f;
     for (uint h = 0u; h < heads; ++h) {
         float dot = 0.0f;
-        for (uint i = 0u; i < width; ++i) dot += queries[h * width + i] * (e4m3(key[i]) * scale);
+        for (uint first = 0u; first < width; first += 4u) {
+            float q[4];
+            byte  codes_[4];
+            for (uint i = 0u; i < 4u; ++i) codes_[i] = key[first + i];
+            for (uint i = 0u; i < 4u; ++i) q[i] = queries[h * width + first + i];
+            for (uint i = 0u; i < 4u; ++i) dot += q[i] * (e4m3(codes_[i]) * scale);
+        }
         score += (weights[h] * headScale) * fmaxf(0.0f, dot);
     }
     y[j] = score;
@@ -304,7 +342,14 @@ KERNEL sparseScores(const uint* flag, const float* queries, const byte* codes, c
     const float* const query = queries + static_cast<size_t>(h) * z.width;
     const byte* const  key   = codes + static_cast<size_t>(j) * z.width;
     float              dot   = 0.0f;
-    for (uint i = 0u; i < z.width; ++i) dot += query[i] * (e4m3(key[i]) * scales[2u * j + (i >= z.width / 2u ? 1u : 0u)]);
+    const float        halves[2] = {scales[2u * j], scales[2u * j + 1u]};
+    for (uint first = 0u; first < z.width; first += 8u) {
+        float q[8];
+        byte  code[8];
+        for (uint i = 0u; i < 8u; ++i) code[i] = key[first + i];
+        for (uint i = 0u; i < 8u; ++i) q[i] = query[first + i];
+        for (uint i = 0u; i < 8u; ++i) dot += q[i] * (e4m3(code[i]) * halves[first + i >= z.width / 2u ? 1u : 0u]);
+    }
     scratch[index] = dot * (1.0f / sqrtf(static_cast<float>(z.width)));
 }
 KERNEL sparseWeights(const uint* flag, float* scratch, AttendSizes z) {
@@ -312,11 +357,19 @@ KERNEL sparseWeights(const uint* flag, float* scratch, AttendSizes z) {
     if (h >= z.heads || stopped(flag)) return;
     float* const row     = scratch + static_cast<size_t>(h) * z.count;
     float        highest = row[0], total = 0.0f;
-    for (uint n = 1u; n < z.count; ++n) highest = fmaxf(highest, row[n]);
-    for (uint n = 0u; n < z.count; ++n) {
-        const float weight = expf(row[n] - highest);
-        total += weight;
-        row[n] = roundBf16(weight);
+    for (uint first = 0u; first < z.count; first += AHEAD) {
+        float each[AHEAD];
+        for (uint n = 0u; n < AHEAD; ++n) each[n] = row[least(first + n, z.count - 1u)];
+        for (uint n = 0u; n < AHEAD; ++n) highest = fmaxf(highest, each[n]);
+    }
+    for (uint first = 0u; first < z.count; first += AHEAD) {
+        float each[AHEAD];
+        for (uint n = 0u; n < AHEAD; ++n) each[n] = row[least(first + n, z.count - 1u)];
+        for (uint n = 0u; n < AHEAD && first + n < z.count; ++n) {
+            const float weight = expf(each[n] - highest);
+            total += weight;
+            row[first + n] = roundBf16(weight);
+        }
     }
     scratch[static_cast<size_t>(z.heads) * z.count + h] = total;
 }
@@ -325,11 +378,16 @@ KERNEL sparseSums(const uint* flag, const byte* codes, const float* scales, cons
     if (index >= z.heads * z.width || stopped(flag)) return;
     const uint h = index / z.width, i = index % z.width, half = i >= z.width / 2u ? 1u : 0u;
     float      sum = 0.0f;
-    for (uint n = 0u; n < z.count; ++n) {
-        const float weight = scratch[static_cast<size_t>(h) * z.count + n];
-        if (weight == 0.0f) continue;
-        const uint j = positionOf(selected, n);
-        sum += weight * (e4m3(codes[static_cast<size_t>(j) * z.width + i]) * scales[2u * j + half]);
+    for (uint first = 0u; first < z.count; first += AHEAD) {
+        float weight[AHEAD], scale[AHEAD];
+        uint  at[AHEAD];
+        byte  code[AHEAD];
+        for (uint n = 0u; n < AHEAD; ++n) weight[n] = scratch[static_cast<size_t>(h) * z.count + least(first + n, z.count - 1u)];
+        for (uint n = 0u; n < AHEAD; ++n) at[n] = positionOf(selected, least(first + n, z.count - 1u));
+        for (uint n = 0u; n < AHEAD; ++n) code[n] = codes[static_cast<size_t>(at[n]) * z.width + i];
+        for (uint n = 0u; n < AHEAD; ++n) scale[n] = scales[2u * at[n] + half];
+        for (uint n = 0u; n < AHEAD; ++n)
+            if (weight[n] != 0.0f && first + n < z.count) sum += weight[n] * (e4m3(code[n]) * scale[n]);
     }
     y[index] = roundBf16(sum * (1.0f / scratch[static_cast<size_t>(z.heads) * z.count + h]));
 }

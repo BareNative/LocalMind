@@ -6,19 +6,22 @@
 // Role: y = W x for a BF16 matrix stored row-major, two weights per 32-bit word (low half first).
 // Thread: GPU invocations (64 per workgroup) | Alloc: none
 // LLM: A workgroup computes ROWS rows one after the other so that the weights are read in order (#35); the result must match matvecBf16, and
-// matvec_fp8.comp must give its bits: change the two together (`precise` keeps the driver from reordering either)
+// matvec_fp8.comp must give its bits: change the two together (`precise` keeps the driver from reordering either). Which weights an
+// invocation takes is part of the arithmetic: it is the order of the sums
 
 // A workgroup computes ROWS rows one after the other, its 64 invocations sharing the columns, so that it reads the
 // weights in order. With one row per invocation, the rows read at the same time by the whole GPU outgrow the L2 cache
 // of an integrated adapter, and each cache line is fetched several times.
 // With 64 rows each invocation reads a range of the columns: few workgroups run at once, held back by the 16 KiB each
 // takes. With fewer rows many more run, and those ranges would be as many distant lines: the invocations take the columns in turn
-// instead, so that they read neighbouring words together (docs/inference/lignes.md).
+// instead, sixteen weights each, so that they read neighbouring blocks of 16 bytes together (docs/inference/lignes.md, blocs.md).
 #version 450
 layout(local_size_x = 64) in;
-layout(constant_id = 2) const uint ROWS = 64u;   // of the matrix, that a workgroup computes: at most 64
+layout(constant_id = 2) const uint ROWS = 64u;   // of the matrix, that a workgroup computes: at most 64. Free: it changes no bit
+layout(constant_id = 3) const bool inTurn = false;   // the columns, sixteen for each invocation; else a range for each. Part of the arithmetic: the order of the sums (docs/adr/0083)
 layout(constant_id = 0) const uint HALTABLE = 0u;   // of a program that stops at its flag
 layout(std430, set = 0, binding = 0) readonly buffer Weights { uint w[]; };
+layout(std430, set = 0, binding = 0) readonly buffer Blocks { uvec4 w4[]; };   // the same, eight weights at a time
 layout(std430, set = 0, binding = 1) readonly buffer Input { float x[]; };
 layout(std430, set = 0, binding = 2) writeonly buffer Output { float y[]; };
 layout(push_constant) uniform Parameters {
@@ -27,11 +30,23 @@ layout(push_constant) uniform Parameters {
     uint weightOffset;   // in words, of the first row
     uint inputOffset;    // in floats
     uint outputOffset;   // in floats
+    uint rounded;        // 1: the results to BF16
 } p;
 
 shared float partial[ROWS * 64u];   // [row][invocation]: 16 KiB at most, what every Vulkan device provides
 
-const bool inTurn = ROWS < 64u;   // the columns, a pair for each invocation; else a range for each
+/// Eight weights by the eight inputs from `xi` on, pair after pair.
+void add(inout precise float sum, uvec4 block, uint xi) {
+    for (uint k = 0u; k < 4u; ++k) sum += uintBitsToFloat(block[k] << 16) * x[xi + 2u * k] + uintBitsToFloat(block[k] & 0xFFFF0000u) * x[xi + 2u * k + 1u];
+}
+
+/// lm::kernels::roundBf16, when the program asks for it (Program::matvec): what a step of its own would do, without its barrier.
+float stored(float value) {
+    uint bits = floatBitsToUint(value);
+    if (p.rounded == 0u || (bits & 0x7F800000u) == 0x7F800000u) return value;
+    bits += 0x7FFFu + ((bits >> 16) & 1u);
+    return uintBitsToFloat(bits & 0xFFFF0000u);
+}
 
 void main() {
     if (HALTABLE != 0u && floatBitsToUint(x[0]) != 0u) return;
@@ -44,16 +59,25 @@ void main() {
     for (uint r = 0u; r < rows; ++r) {
         const uint base = p.weightOffset + (firstRow + r) * words;
         precise float sum = 0.0;
-        for (uint i = inTurn ? me : begin; i < (inTurn ? words : end); i += inTurn ? 64u : 1u) {
-            const uint pair = w[base + i];
-            const uint xi   = p.inputOffset + 2u * i;
-            sum += uintBitsToFloat(pair << 16) * x[xi] + uintBitsToFloat(pair & 0xFFFF0000u) * x[xi + 1u];
+        if (inTurn) {
+            const uint blocks = p.columns / 8u, start = base / 4u;
+            for (uint i = 2u * me; i < blocks; i += 128u) {
+                const uint xi = p.inputOffset + 8u * i;
+                add(sum, w4[start + i], xi);
+                if (i + 1u < blocks) add(sum, w4[start + i + 1u], xi + 8u);
+            }
         }
+        else
+            for (uint i = begin; i < end; ++i) {
+                const uint pair = w[base + i];
+                const uint xi   = p.inputOffset + 2u * i;
+                sum += uintBitsToFloat(pair << 16) * x[xi] + uintBitsToFloat(pair & 0xFFFF0000u) * x[xi + 1u];
+            }
         partial[r * 64u + me] = sum;
     }
     barrier();
     if (me >= rows) return;
     precise float total = 0.0;
     for (uint i = 0u; i < 64u; ++i) total += partial[me * 64u + i];
-    y[p.outputOffset + firstRow + me] = total;
+    y[p.outputOffset + firstRow + me] = stored(total);
 }
