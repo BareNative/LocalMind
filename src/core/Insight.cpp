@@ -231,14 +231,22 @@ std::vector<float> Probe::states(std::uint64_t opened, std::uint64_t position) c
     return of != nullptr && of->token.serial <= complete ? of->states : std::vector<float>{};
 }
 
-Cloud Probe::cloud(std::size_t layer) const {
+Cloud Probe::cloud(std::size_t layer, std::uint64_t opened, std::uint64_t serial) const {
     Cloud              out;
     std::vector<float> rows;
     {
         const std::scoped_lock lock(mutex);
-        out.opened = openings;
+        out.opened       = openings;
+        const auto shown = [&](const Kept& of) { return !of.states.empty() && of.token.serial <= complete && layer < form.layers; };
+        // A token only leaves for another that comes, or with the last one: the same last token is the same cloud.
+        const auto last = std::find_if(kept.rbegin(), kept.rend(), shown);
+        if (last != kept.rend() && opened == openings && last->token.serial == serial) {
+            out.serial = serial;
+            out.same   = true;
+            return out;
+        }
         for (const auto& of : kept) {
-            if (of.states.empty() || of.token.serial > complete || layer >= form.layers) continue;
+            if (!shown(of)) continue;
             out.positions.push_back(of.token.position);
             out.words.push_back(of.word);
             out.serial      = of.token.serial;

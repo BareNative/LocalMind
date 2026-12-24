@@ -193,6 +193,7 @@ const Scenario states{"A probe keeps the states of the last tokens within the me
             for (std::uint64_t p = 1; p < 4; ++p) read(p), probe.end();
             const auto cloud = probe.cloud(1);
             expect(cloud.positions == std::vector<std::uint64_t>{2, 3} && cloud.words == std::vector<std::string>{"word 2", "word 3"}, "the last two, with their text");
+            expect(probe.cloud(1, cloud.opened, cloud.serial).same && !probe.cloud(1, cloud.opened, cloud.serial - 1).same, "a view that has it is told so");
             expect(probe.states(opened, 3) == std::vector<float>{3, 0, 1, 3, 1, 1} && probe.states(opened, 1).empty(), "layer after layer");
             expect(probe.states(opened + 1, 3).empty() && probe.cloud(7).positions.empty(), "nothing for another model, nor for a layer it does not have");
             read(4);

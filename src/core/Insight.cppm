@@ -55,6 +55,7 @@ struct News {
 /// would read after a layer.
 struct Cloud {
     std::uint64_t              opened = 0, serial = 0;   // of the probe, and of the last token
+    bool                       same   = false;           // nothing changed since the cloud the view knows: the rest is left empty
     std::vector<std::uint64_t> positions;                // oldest first
     std::vector<std::string>   words;                    // the text of each token
     std::vector<float>         x, y;
@@ -105,8 +106,8 @@ public:
     std::size_t stateCapacity() const;
     /// [layer][width] of a token of the opening `opened`; empty when they are not kept, or not whole yet.
     std::vector<float> states(std::uint64_t opened, std::uint64_t position) const;
-    /// The tokens whose states are kept, after `layer`.
-    Cloud cloud(std::size_t layer) const;
+    /// The tokens whose states are kept, after `layer`. `opened` and `serial` are those of the cloud the view has for this layer.
+    Cloud cloud(std::size_t layer, std::uint64_t opened = 0, std::uint64_t serial = 0) const;
 
 private:
     struct Kept {
