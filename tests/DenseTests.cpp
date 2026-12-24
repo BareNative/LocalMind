@@ -81,9 +81,9 @@ float farthest(const std::vector<float>& a, const std::vector<float>& b) {
 const Scenario denseReference{"The dense engine computes the logits of the reference implementation, in both layouts", [] {
     given("tiny checkpoints with the logits transformers gives them", [] {});
     then("every position has the same logits, whichever layout is read", [] {
-        for (const std::string checkpoint : {"window", "tied", "fp8"}) {   // the last: FP8, YaRN and scaled queries, in the layout Mistral gives them
+        for (const std::string checkpoint : {"window", "tied", "fp8", "mixture"}) {   // the last two, in the layout Mistral gives them: FP8, YaRN and scaled queries, then latent attention and routed experts too
             const auto reference = referenceOf(checkpoint);
-            for (const std::string layout : checkpoint == "fp8" ? std::vector<std::string>{"mistral"} : std::vector<std::string>{"mistral", "hf"})
+            for (const std::string layout : checkpoint == "fp8" || checkpoint == "mixture" ? std::vector<std::string>{"mistral"} : std::vector<std::string>{"mistral", "hf"})
                 for (const bool served : {false, true}) {
                     const auto engine = denseEngine(checkpoint, layout, served);
                     float      worst  = 0;
@@ -92,16 +92,17 @@ const Scenario denseReference{"The dense engine computes the logits of the refer
                     // The reference keeps its attention cache in FP32. In BF16, the random weights of these checkpoints make
                     // the attention sharp enough for the rounding to show in logits of the order of 10. In FP8 a value that
                     // the cache moves may go to the next code, one part in eight away: more of it shows.
-                    expect(worst < (!served ? 0.002F : checkpoint == "fp8" ? 1.5F : 0.5F), "the logits are those of the reference");
+                    // Latent attention caches what its products read, already rounded: its cache loses nothing.
+                    expect(worst < (!served || checkpoint == "mixture" ? 0.002F : checkpoint == "fp8" ? 1.5F : 0.5F), "the logits are those of the reference");
                 }
         }
     });
 }};
 
 const Scenario denseChunks{"The dense engine reads tokens in chunks and takes them back without changing a bit", [] {
-    given("a checkpoint with a sliding window, and one in FP8", [] {});
+    given("a checkpoint with a sliding window, one in FP8, and one with latent attention and routed experts", [] {});
     then("chunks, and a chunk partly taken back, give what reading one by one gives", [] {
-        for (const std::string checkpoint : {"window", "fp8"}) {
+        for (const std::string checkpoint : {"window", "fp8", "mixture"}) {
             const auto reference = referenceOf(checkpoint);
             const auto one       = denseEngine(checkpoint, "mistral");
             std::vector<std::vector<float>> expected;

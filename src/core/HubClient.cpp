@@ -365,7 +365,7 @@ std::vector<model::ModelInfo> Hub::localModels() {
                 }
             }
         const auto architecture = model::detectArchitecture(parameters, {});
-        if (architecture.family != model::Family::nemochonk && architecture.family != model::Family::mistralDense) return;
+        if (architecture.family != model::Family::nemochonk && architecture.family != model::Family::mistralDense && architecture.family != model::Family::mistralMixture) return;
         if (std::any_of(models.begin(), models.end(), [&](const model::ModelInfo& m) { return m.repository == repository; })) return;
         try {
             models.push_back(model::inspectDirectory(directory.string(), repository));

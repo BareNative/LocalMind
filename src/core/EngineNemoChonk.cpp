@@ -3243,7 +3243,7 @@ namespace {
 
 std::unique_ptr<Engine> load(const model::ModelInfo& model, const LoadOptions& options, const std::function<void(double, const std::string&)>& progress) {
     if (model.architecture.family == model::Family::nemochonk) return std::make_unique<NemoChonk>(model, options, progress);
-    if (model.architecture.family == model::Family::mistralDense) return loadDense(model, options, progress);
+    if (model.architecture.family == model::Family::mistralDense || model.architecture.family == model::Family::mistralMixture) return loadDense(model, options, progress);
     throw std::runtime_error("LocalMind has no engine for this architecture yet: " + model.architecture.familyName);
 }
 
