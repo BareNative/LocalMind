@@ -31,6 +31,7 @@
 #include <webfront/testing/bdd/Core.hpp>
 
 #include "Support.hpp"
+#include "Timing.hpp"
 
 import lm.compute;
 import lm.engine;
@@ -349,30 +350,32 @@ const Scenario trunkSpeed{"Speed of the trunk products over several vectors", []
             for (auto& w : halves) w = static_cast<std::uint16_t>(std::bit_cast<std::uint32_t>(normal(random)) >> 16);
             for (auto& c : codes) c = static_cast<std::uint8_t>(random() % 0x7F);
             for (auto& v : x) v = normal(random);
-            const auto best = [](const auto& pass) {
-                double fastest = 1e9;
-                for (int i = 0; i < 15; ++i) {
-                    const auto start = std::chrono::steady_clock::now();
-                    pass();
-                    fastest = std::min(fastest, std::chrono::duration<double>(std::chrono::steady_clock::now() - start).count());
-                }
-                return fastest * 1e6;
-            };
+            // Fifteen passes over the same weights, then over as many copies of them as the caches cannot hold.
+            const std::size_t          copies = groupsOutOfCache(rows * columns);
+            std::vector<std::uint16_t> manyHalves;
+            std::vector<std::uint8_t>  manyCodes;
+            for (std::size_t c = 0; c < copies; ++c) manyHalves.insert(manyHalves.end(), halves.begin(), halves.end()), manyCodes.insert(manyCodes.end(), codes.begin(), codes.end());
+            const auto halvesOf = [&](std::size_t copy) { return manyHalves.data() + copy % copies * halves.size(); };
+            const auto codesOf  = [&](std::size_t copy) { return manyCodes.data() + copy % copies * codes.size(); };
             setThreads(1);
             for (const std::size_t count : {std::size_t{2}, std::size_t{3}, std::size_t{4}, std::size_t{8}, std::size_t{16}, std::size_t{32}}) {
-                const double n        = static_cast<double>(count);
-                const double bf16Each = best([&] {
-                    for (std::size_t t = 0; t < count; ++t) matvecBf16(halves.data(), rows, columns, x.data() + t * columns, alone.data() + t * rows);
-                });
-                const double bf16All = best([&] { matmulBf16(halves.data(), rows, columns, x.data(), count, together.data()); });
-                expect(std::memcmp(alone.data(), together.data(), count * rows * sizeof(float)) == 0, "the BF16 products agree");
-                const double fp8Each = best([&] {
-                    for (std::size_t t = 0; t < count; ++t) matvecFp8(codes.data(), exponents.data(), rows, columns, x.data() + t * columns, alone.data() + t * rows);
-                });
-                const double fp8All = best([&] { matmulFp8(codes.data(), exponents.data(), rows, columns, x.data(), count, together.data()); });
-                expect(std::memcmp(alone.data(), together.data(), count * rows * sizeof(float)) == 0, "the FP8 products agree");
-                std::printf("trunk products, %2zu vectors, us per vector: BF16 %.0f alone, %.0f together (x%.2f); FP8 %.0f alone, %.0f together (x%.2f)\n", count,
-                            bf16Each / n, bf16All / n, bf16Each / bf16All, fp8Each / n, fp8All / n, fp8Each / fp8All);
+                const double n = static_cast<double>(count);
+                for (const bool cold : {false, true}) {
+                    std::size_t  next = 0;   // the copy a pass reads
+                    const auto   copy = [&] { return cold ? next++ : 0; };
+                    const double bf16Each = fastestOf(15, [&](std::size_t) {
+                        for (std::size_t t = 0; t < count; ++t) matvecBf16(halvesOf(copy()), rows, columns, x.data() + t * columns, alone.data() + t * rows);
+                    });
+                    const double bf16All = fastestOf(15, [&](std::size_t) { matmulBf16(halvesOf(copy()), rows, columns, x.data(), count, together.data()); });
+                    expect(std::memcmp(alone.data(), together.data(), count * rows * sizeof(float)) == 0, "the BF16 products agree");
+                    const double fp8Each = fastestOf(15, [&](std::size_t) {
+                        for (std::size_t t = 0; t < count; ++t) matvecFp8(codesOf(copy()), exponents.data(), rows, columns, x.data() + t * columns, alone.data() + t * rows);
+                    });
+                    const double fp8All = fastestOf(15, [&](std::size_t) { matmulFp8(codesOf(copy()), exponents.data(), rows, columns, x.data(), count, together.data()); });
+                    expect(std::memcmp(alone.data(), together.data(), count * rows * sizeof(float)) == 0, "the FP8 products agree");
+                    std::printf("trunk products, %2zu vectors, weights %s, us per vector: BF16 %.0f alone, %.0f together (x%.2f); FP8 %.0f alone, %.0f together (x%.2f)\n", count,
+                                cold ? "out of the cache" : "in the cache", bf16Each / n, bf16All / n, bf16Each / bf16All, fp8Each / n, fp8All / n, fp8Each / fp8All);
+                }
             }
             setThreads(0);
         });
@@ -398,16 +401,19 @@ const Scenario integerSpeed{"Speed of the expert products", [] {
             std::vector<std::int8_t> in8(latent), mid8(hidden);
             for (auto& v : in) v = normal(random);
 
-            // The best of several passes: a disturbance can only slow one down.
-            const auto best = [](const auto& pass) {
-                double fastest = 1e9;
-                for (int i = 0; i < 40; ++i) {
-                    const auto start = std::chrono::steady_clock::now();
-                    pass();
-                    fastest = std::min(fastest, std::chrono::duration<double>(std::chrono::steady_clock::now() - start).count());
-                }
-                return fastest * 1e6;
+            // The best of forty passes, over the same weights and over copies of them that the caches cannot hold, as those of a model.
+            const std::size_t         copies = groupsOutOfCache(2 * (w1.size() + s1.size()));
+            std::vector<std::uint8_t> many;
+            for (std::size_t c = 0; c < copies; ++c)
+                for (const auto* part : {&w1, &s1, &w2, &s2}) many.insert(many.end(), part->begin(), part->end());
+            struct Weights {
+                const std::uint8_t *w1, *s1, *w2, *s2;
             };
+            const auto weightsOf = [&](std::size_t copy) {
+                const std::uint8_t* at = many.data() + copy % copies * 2 * (w1.size() + s1.size());
+                return Weights{at, at + w1.size(), at + w1.size() + s1.size(), at + 2 * w1.size() + s1.size()};
+            };
+            const auto best = [](const auto& pass) { return fastestOf(40, [&](std::size_t) { pass(); }); };
             const ActivationTable table(16.0F);
             const auto            activation = [&] { table.apply(mid.data(), hidden); };
             std::vector<float>    products(hidden);   // what the first product gives
@@ -422,27 +428,31 @@ const Scenario integerSpeed{"Speed of the expert products", [] {
                 activation();
             });
             std::printf("activation of an expert: computed %.1f us, read from its table %.1f us\n", computed, read);
-            const double inFloats = best([&] {
+            const auto floats = [&](const Weights& w) {
                 std::vector<float> rounded = in;
                 fakeQuantFp8(rounded.data(), latent, 32);
-                matvecMxfp4(w1.data(), s1.data(), hidden, latent, rounded.data(), mid.data());
+                matvecMxfp4(w.w1, w.s1, hidden, latent, rounded.data(), mid.data());
                 activation();
                 fakeQuantFp8(mid.data(), hidden, 32);
-                matvecMxfp4(w2.data(), s2.data(), latent, hidden, mid.data(), out.data());
-            });
+                matvecMxfp4(w.w2, w.s2, latent, hidden, mid.data(), out.data());
+            };
+            const double inFloats = fastestOf(40, [&](std::size_t) { floats(weightsOf(0)); });
+            const double farFloats = fastestOf(40, [&](std::size_t pass) { floats(weightsOf(pass)); });
             const double first = out[0];
-            const auto integers = [&] {
+            const auto   integers = [&](const Weights& w) {
                 quantizeInt8(in.data(), latent, in8.data(), scalesIn.data());
-                matvecW4A8(w1.data(), s1.data(), hidden, latent, in8.data(), scalesIn.data(), mid.data());
+                matvecW4A8(w.w1, w.s1, hidden, latent, in8.data(), scalesIn.data(), mid.data());
                 activation();
                 quantizeInt8(mid.data(), hidden, mid8.data(), scalesMid.data());
-                matvecW4A8(w2.data(), s2.data(), latent, hidden, mid8.data(), scalesMid.data(), out.data());
+                matvecW4A8(w.w2, w.s2, latent, hidden, mid8.data(), scalesMid.data(), out.data());
             };
-            std::printf("expert on one thread: float %s %.0f us\n", mxfp4KernelName(), inFloats);
+            std::printf("expert on one thread: float %s %.0f us, %.0f us with its weights out of the cache\n", mxfp4KernelName(), inFloats, farFloats);
             for (const auto path : integerPaths()) {
                 setIntegerPath(path);
-                const double took = best(integers);
-                std::printf("expert on one thread: W4A8 %s %.0f us (%.2f times as fast as float)\n", integerPathName(path), took, inFloats / took);
+                const double took = fastestOf(40, [&](std::size_t) { integers(weightsOf(0)); });
+                const double far  = fastestOf(40, [&](std::size_t pass) { integers(weightsOf(pass)); });
+                std::printf("expert on one thread: W4A8 %s %.0f us (%.2f times as fast as float), %.0f us with its weights out of the cache (%.2f times)\n", integerPathName(path), took, inFloats / took,
+                            far, farFloats / far);
                 expect(std::isfinite(out[0]), "the path ran");
             }
             setIntegerPath(integerPaths().back());
@@ -456,20 +466,27 @@ const Scenario integerSpeed{"Speed of the expert products", [] {
                 for (const bool integer : {false, true}) {
                     const auto device = lm::compute::open(gpu.vulkanIndex);
                     if (integer && !device->integerDotProduct()) continue;
-                    device->configureExperts(latent, hidden, 16.0F, true, 10, integer);
+                    constexpr std::size_t together = 10;
+                    const std::size_t     groups   = groupsOutOfCache(together * 2 * (w1.size() + s1.size()));
+                    device->configureExperts(latent, hidden, 16.0F, true, static_cast<std::uint32_t>(together * groups), integer);
                     std::vector<lm::compute::Device::ExpertUpload> uploads;
                     std::vector<std::uint32_t>                     slots;
                     for (std::uint32_t k = 0; k < device->expertSlots(); ++k) {
                         uploads.push_back({k, w1.data(), s1.data(), w2.data(), s2.data()});
                         slots.push_back(k);
                     }
+                    if (slots.size() < together) continue;
                     device->storeExperts(uploads);
-                    std::vector<float> outputs(slots.size() * latent);
-                    const double       took = best([&] {
-                        device->submitExperts(slots, in.data());
+                    std::vector<float> outputs(together * latent);
+                    const auto         ten = [&](std::size_t group) {
+                        device->submitExperts(std::span(slots).subspan(group * together, together), in.data());
                         device->collectExperts(outputs.data());
-                    });
-                    std::printf("%zu experts on %s: %s %.0f us\n", slots.size(), device->name().c_str(), integer ? "W4A8" : "float", took);
+                    };
+                    const double took = fastestOf(40, [&](std::size_t) { ten(0); });
+                    std::printf("%zu experts on %s: %s %.0f us", together, device->name().c_str(), integer ? "W4A8" : "float", took);
+                    // Fewer slots than asked for, on a small card: too few groups for the caches to forget one.
+                    if (slots.size() == together * groups) std::printf(", %.0f us with their weights out of the cache", fastestOf(40, [&](std::size_t pass) { ten(pass % groups); }));
+                    std::printf("\n");
                 }
             }
         });
