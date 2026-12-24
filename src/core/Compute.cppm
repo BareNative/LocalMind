@@ -19,6 +19,7 @@ module;
 #include <string_view>
 #include <vector>
 export module lm.compute;
+import lm.hw;
 import lm.segment;
 import lm.execution;
 import lm.timeline;
@@ -366,6 +367,10 @@ enum class Api { vulkan, hip, metal, cuda };
 std::string_view nameOf(Api api);
 /// The API of that name; Vulkan for any other.
 Api apiNamed(std::string_view name);
+/// Products of a matrix on this adapter, one submission after the other, to measure its links beside (hw::benchGpuTransfer). It has its own
+/// logical device and its own matrix of 32 MiB. Without a device to open, it gives up and nothing is measured beside it.
+hw::BackgroundLoad deviceLoad(int vulkanIndex);
+
 /// What openWith() gave: the device, the API it runs on, and why it is not the one asked for (in French; empty when it is).
 struct Opened {
     std::unique_ptr<Device> device;

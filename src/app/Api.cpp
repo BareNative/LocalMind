@@ -398,7 +398,9 @@ namespace {
         double                       done     = 0;
         for (const auto& machine : machines) {
             if (machine.vulkanIndex < 0) continue;
-            auto       transfers = hw::benchGpuTransfer(machine.vulkanIndex, progress(0.25 + 0.25 * done++ / cards, 0.25 / cards), loads);
+            auto       beside    = loads;
+            beside.push_back(compute::deviceLoad(machine.vulkanIndex));
+            auto       transfers = hw::benchGpuTransfer(machine.vulkanIndex, progress(0.25 + 0.25 * done++ / cards, 0.25 / cards), beside);
             const auto domain    = domainOf(s, machine.accelerator);
             // An adapter on the memory of the processor has no link: its copies stay there.
             if (domain != "host")

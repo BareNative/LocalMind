@@ -10,6 +10,7 @@
 module;
 #include <algorithm>
 #include <array>
+#include <atomic>
 #include <bit>
 #include <chrono>
 #include <cmath>
@@ -1040,6 +1041,31 @@ std::string_view nameOf(Api api) {
 }
 Api apiNamed(std::string_view name) {
     return name == "hip" ? Api::hip : name == "cuda" ? Api::cuda : name == "metal" ? Api::metal : Api::vulkan;
+}
+
+hw::BackgroundLoad deviceLoad(int vulkanIndex) {
+    return {hw::LinkLoad::deviceCompute, [vulkanIndex](const std::atomic<bool>& stop, std::atomic<bool>& ready) {
+        try {
+            constexpr std::size_t            side = 4096;
+            const auto                       device = open(vulkanIndex);
+            const std::vector<std::uint16_t> weights(side * side, std::uint16_t{0x3C00});   // 2^-7
+            const auto                       matrix = device->addMatrix(weights.data(), side, side);
+            const std::vector<float>         x(side, 1.0F);
+            // Enough products in a submission for the way back to the host to be a small part of the time.
+            constexpr std::size_t   products = 32;
+            std::vector<float>      y(side * products);
+            std::vector<Operation>  batch;
+            for (std::size_t i = 0; i < products; ++i) batch.push_back({matrix, x.data(), y.data() + i * side});
+            do {
+                device->run(batch);
+                ready = true;
+            } while (!stop);
+            return true;
+        }
+        catch (const std::exception&) {
+            return false;
+        }
+    }};
 }
 
 Opened openWith(Api wanted, int vulkanIndex, HostMemory hostMemory, std::uint32_t rowsPerGroup) {

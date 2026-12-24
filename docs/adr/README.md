@@ -105,3 +105,4 @@ qui suit les choix existants n'en demande pas.
 | [0086](0086-regarder-ce-que-le-modele-calcule.md) | Regarder ce que le modèle calcule, sans y toucher | proposée |
 | [0087](0087-lire-ministral-3-en-fp8.md) | Lire Ministral 3 dans ses poids FP8, avec les noyaux FP8 existants | proposée |
 | [0088](0088-decrire-une-sous-couche-une-fois.md) | Décrire une sous-couche une fois, et la parcourir de deux façons | proposée |
+| [0089](0089-mesurer-les-liens-pendant-que-la-carte-calcule.md) | Mesurer les liens d'une carte pendant qu'elle calcule | proposée |
