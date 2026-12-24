@@ -27,10 +27,12 @@ const alone = new URLSearchParams(location.search).get("panel");
 if (alone) {
     await webFront.ready;
     await until(() => document.querySelector(".panel"));
+    const text = () => document.querySelector(".panel .stream")?.textContent ?? "";
+    for (let waited = 0; !text() && waited < 100; ++waited) await sleep(20);
     const shown = [...document.querySelectorAll(".panel, main > section, header.top")].filter(e => e.getClientRects().length > 0);
     // Only the connection of a native window is answered by the window service.
     const embedded = await webFront.cppFunction("webfront.services.window.features")().then(() => true, () => false);
-    await report("detached", { panel: alone, alone: shown.length === 2 && !!element(`panel-${alone}`), embedded, ...layout() });
+    await report("detached", { panel: alone, alone: shown.length === 2 && !!element(`panel-${alone}`), embedded, knowsPast: text().includes("Looking at"), ...layout() });
 }
 
 else try {
@@ -84,7 +86,7 @@ else try {
         panelHere.querySelector(".detach").click();
         await until(() => panelHere.classList.contains("is-away"));
         const saidAway = panelHere.querySelector(".away").getClientRects().length > 0 && panelHere.querySelector(".panel-body").getClientRects().length === 0;
-        await sleep(1500);   // its page loads and reports
+        await sleep(2500);   // its page loads, asks for what was said and reports
         panelHere.querySelector(".attach").click();
         await until(() => !panelHere.classList.contains("is-away"));
         await report("docked", { saidAway, back: panelHere.querySelector(".panel-body").getClientRects().length > 0, ...layout() });

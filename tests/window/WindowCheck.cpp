@@ -212,6 +212,7 @@ struct Check {
         const auto detached = reports.next("detached", 30s);
         std::printf("  detached: %s\n", detached.c_str());
         expect(isTrue(detached, "alone") && isTrue(detached, "embedded") && number(detached, "overflow") == 0, "a panel detached opens in a native window, alone in it");
+        expect(isTrue(detached, "knowsPast"), "and shows what it knew of the request that ended before");
         const auto docked = reports.next("docked", 30s);
         std::printf("  docked: %s\n", docked.c_str());
         expect(isTrue(docked, "saidAway") && isTrue(docked, "back"), "its place says where it went, and it comes back when its window is closed from the page");

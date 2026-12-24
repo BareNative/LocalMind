@@ -11,7 +11,7 @@ const service = "webfront.services.window.";
 const ask = (name, ...values) => webFront.cppFunction(service + name)(...values);
 
 const opened = new Map();   // page -> { onClosed, popup, timer }
-let native = false;         // until the service answers: a browser
+let native = false, found = null;   // found: settled once the service has said whether this page is in a native window
 
 function closed(page) {
     const window_ = opened.get(page);
@@ -22,7 +22,9 @@ function closed(page) {
 }
 
 /** Finds out which windows this page can open. A browser is refused by the service, and keeps window.open. */
-export async function findWindows() {
+export function findWindows() { return found ??= find(); }
+
+async function find() {
     try {
         await webFront.ready;
         await ask("features");
@@ -37,6 +39,7 @@ export async function findWindows() {
 /** Opens `page` (a reference such as "/?panel=x") in its own window, or shows the one it has; throws when it cannot. */
 export async function openWindow(page, { title, name, width, height, onClosed }) {
     let popup = null;
+    await findWindows();
     if (native) await ask("openWindow", page, title, width, height, name);
     else {
         popup = window.open(page, name, `popup,width=${width},height=${height}`);
@@ -47,11 +50,11 @@ export async function openWindow(page, { title, name, width, height, onClosed })
     opened.set(page, { onClosed, popup, timer: popup ? setInterval(() => { if (popup.closed) closed(page); }, 500) : 0 });
 }
 
-/** Closes the window of `page`; `onClosed` is called whether or not it was still open. */
+/** Closes the window of `page`, or finds it gone: `onClosed` is called either way. Throws when it stays open. */
 export async function closeWindow(page) {
     const window_ = opened.get(page);
     if (!window_) return;
     if (window_.popup) window_.popup.close();
-    else await ask("closeWindow", page).catch(console.error);
+    else await ask("closeWindow", page);
     closed(page);
 }

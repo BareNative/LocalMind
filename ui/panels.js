@@ -15,24 +15,57 @@ const gio = bytes => `${fr.format(bytes / 2 ** 30)} Gio`;
 
 const panels = [];
 let service = async () => { throw new Error("services not connected"); };
+let relay = () => {};   // says something to the other windows of the interface
 
-/** Gives the panels the way to call the services (app.js owns the bridge). */
-export function connect(call) { service = call; }
+/** Gives the panels the way to call the services, and to reach the other windows (app.js owns the bridge). */
+export function connect(call, tell) { service = call; relay = tell; }
 
-/** Registers a panel: `build()` returns its body, `onEvent(event)` updates it, `width` and `height` are those of its window. */
+/** Registers a panel: `build()` returns its body, `onEvent(event)` updates it, `save()` gives what it knows as JSON and `restore(state)`
+    takes it in the window it is detached into, `width` and `height` are those of that window. */
 export function definePanel(panel) {
     panels.push(panel);
     return panel;
 }
 
-export function publish(event) {
+const detached = new URLSearchParams(location.search).get("panel");
+if (detached) document.documentElement.classList.add("detached");
+
+// A detached window opens in the middle of things: it asks the page it left for what its panel knows, and holds the events until the
+// answer. Events are numbered by the services, so that none is lost nor told twice.
+const self = Math.random().toString(36).slice(2);
+let held = detached ? [] : null, last = 0;
+
+export function publish(event, serial = 0) {
+    if (held) { held.push([event, serial]); return; }
+    last = serial;
     for (const panel of panels) {
         try { panel.onEvent(event); } catch (error) { console.error(error); }
     }
 }
 
-const detached = new URLSearchParams(location.search).get("panel");
-if (detached) document.documentElement.classList.add("detached");
+function release(from) {
+    const waiting = held ?? [];
+    held = null;
+    for (const [event, serial] of waiting) if (serial > from) publish(event, serial);
+}
+
+/** Once connected: a detached window asks for the state of its panel. Nobody may answer: its page was closed or loaded again. */
+export function askState() {
+    if (!detached) return;
+    relay({ ask: detached, by: self });
+    setTimeout(() => { if (held) release(0); }, 3000);
+}
+
+/** What another window of the interface says. */
+export function onRelay(message) {
+    if (message.ask && !detached) {
+        const panel = panels.find(p => p.id === message.ask);
+        if (panel) relay({ to: message.by, state: panel.save(), serial: last });
+    } else if (message.to === self && held) {
+        try { panels.find(p => p.id === detached)?.restore(message.state); } catch (error) { console.error(error); }
+        release(message.serial);
+    }
+}
 
 /** Draws the panels in the container: all of them docked, or only the one a detached window was opened for. */
 export function mountPanels(container) {
@@ -66,7 +99,9 @@ function makeDetachable(article, panel) {
             show(true);
         } catch (error) { alert(`Le panneau reste dans la page : ${error.message}`); }
     });
-    attach.addEventListener("click", () => closeWindow(page));
+    attach.addEventListener("click", async () => {
+        try { await closeWindow(page); } catch (error) { alert(`La fenêtre du panneau ne s'est pas fermée : ${error.message}`); }
+    });
     article.querySelector("header").append(detach);
     article.append(away);
 }
@@ -112,6 +147,8 @@ definePanel({
         else if (event.type === "token" && event.reasoning) reasoning.text += event.text;
         paintReasoning();
     },
+    save: () => ({ ...reasoning, elements: undefined }),
+    restore(state) { Object.assign(reasoning, state); paintReasoning(); },
 });
 
 function paintReasoning() {
@@ -215,6 +252,8 @@ definePanel({
         paintEngine();
         if (event.type === "phase" && event.phase === "done") refreshHistory();   // the record is kept before this event leaves
     },
+    save: () => ({ live: engineView.live, selected: engineView.selected }),   // the history is read from the services
+    restore(state) { Object.assign(engineView, state); paintEngine(); },
 });
 
 async function refreshHistory() {
@@ -327,7 +366,7 @@ export async function loadTools() {
         for (const waiting of (await service("pendingTools")).calls) {
             if (decided.has(waiting.callId)) continue;   // another window decided it since the list was made
             let call = tools.calls.find(c => c.callId === waiting.callId);
-            if (!call) tools.calls.push(call = { ...waiting, seen: performance.now(), result: null });
+            if (!call) tools.calls.push(call = { ...waiting, seen: Date.now(), result: null });
             Object.assign(call, { state: "waiting", waiting: true });
         }
     } catch (error) { console.error(error); }
@@ -371,15 +410,15 @@ definePanel({
         if (event.type === "tool_state" || event.type === "tool_result") decided.add(event.callId);
         if (event.type === "tool_call") {
             let call = tools.calls.find(c => c.callId === event.callId);
-            if (!call) tools.calls.push(call = { callId: event.callId, requestId: event.requestId, seen: performance.now(), result: null });
+            if (!call) tools.calls.push(call = { callId: event.callId, requestId: event.requestId, seen: Date.now(), result: null });
             Object.assign(call, { name: event.name, arguments: event.arguments, complete: event.complete, state: event.complete ? event.state : "streaming", error: event.error });
-            if (event.complete) call.completedAt = performance.now();
+            if (event.complete) call.completedAt = Date.now();
             if (tools.calls.length > 200) tools.calls.shift();
         } else if (event.type === "tool_approval") {
             for (const asked of event.calls) {
                 const call = tools.calls.find(c => c.callId === asked.callId);
                 if (call) Object.assign(call, { state: "waiting", waiting: true });
-                else tools.calls.push({ ...asked, requestId: event.requestId, seen: performance.now(), result: null, state: "waiting", waiting: true });
+                else tools.calls.push({ ...asked, requestId: event.requestId, seen: Date.now(), result: null, state: "waiting", waiting: true });
             }
         } else if (event.type === "tool_state") {
             const call = tools.calls.find(c => c.callId === event.callId);
@@ -389,8 +428,15 @@ definePanel({
             // The first result stands: the next request brings it back, cut shorter.
             if (!call || call.result != null) return;
             Object.assign(call, { result: event.content, truncated: event.truncated, waiting: false, state: event.state ?? (call.state === "failed" ? "failed" : "done"),
-                duration: event.duration ?? (performance.now() - (call.completedAt ?? call.seen)) / 1000 });
+                duration: event.duration ?? (Date.now() - (call.completedAt ?? call.seen)) / 1000 });
         } else return;
+        paintTools();
+    },
+    save: () => ({ calls: tools.calls, decided: [...decided] }),
+    restore(state) {
+        for (const id of state.decided) decided.add(id);
+        // loadTools() may have listed the calls that wait before this came.
+        tools.calls = [...state.calls, ...tools.calls.filter(c => !decided.has(c.callId) && !state.calls.some(s => s.callId === c.callId))];
         paintTools();
     },
 });

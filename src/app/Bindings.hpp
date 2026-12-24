@@ -51,7 +51,22 @@ void bind(A& app) {
     auto onTelemetry = std::make_shared<decltype(app.broadcast("lmui.onTelemetry"))>(app.broadcast("lmui.onTelemetry", {.maxPendingWrites = 2}));
     lm::api::onTelemetry([onTelemetry](const std::string& json) { (*onTelemetry)(json); });
     auto onGeneration = std::make_shared<decltype(app.broadcast("lmui.onGeneration"))>(app.broadcast("lmui.onGeneration"));
-    lm::api::onGeneration([onGeneration](const std::string& json) { (*onGeneration)(json); });
+    // Numbered, so that a window opened in the middle of a request can join what it is told of the past to what it hears (ui/panels.js).
+    struct Numbering {
+        std::mutex mutex;
+        double     last = 0;
+    };
+    lm::api::onGeneration([onGeneration, numbering = std::make_shared<Numbering>()](const std::string& json) {
+        const std::scoped_lock lock(numbering->mutex);
+        (*onGeneration)(json, ++numbering->last);
+    });
+    // A detached panel asks the page it left for its state: the windows cannot see each other, and one of a native window need not
+    // share the BroadcastChannel of another.
+    auto onRelay = std::make_shared<decltype(app.broadcast("lmui.onRelay"))>(app.broadcast("lmui.onRelay"));
+    app.cppFunction("lm.relay", [onRelay](const std::string& json) {
+        (*onRelay)(json);
+        return true;
+    });
 }
 
 /// Lets the page of a native window open its panels in windows of their own (ui/windows.js), where window.open is blocked. To call
