@@ -37,33 +37,97 @@ float dot(const float* a, const float* b, std::size_t count) {
     return sum;
 }
 
-/// The largest eigenvalue of a symmetric matrix that has no negative one, and its unit vector, by repeated products.
-double leading(const std::vector<double>& matrix, std::size_t n, std::vector<double>& vector) {
-    // Always the same start, drawn at random: one taken from the matrix can be orthogonal to the vector that is looked for.
-    vector.resize(n);
-    std::uint32_t draw = 1;
-    for (double& v : vector) v = static_cast<double>((draw = draw * 1664525U + 1013904223U) >> 8) / (1U << 23) - 1;
-    std::vector<double> next(n);
-    double              value = 0;
-    for (int turn = 0; turn < 300; ++turn) {
-        double size = 0;
-        for (const double v : vector) size += v * v;
-        size = std::sqrt(size);
-        if (size <= 0) return 0;
-        for (double& v : vector) v /= size;
-        for (std::size_t i = 0; i < n; ++i) {
-            double sum = 0;
-            for (std::size_t j = 0; j < n; ++j) sum += matrix[i * n + j] * vector[j];
-            next[i] = sum;
-        }
-        double now = 0;
-        for (std::size_t i = 0; i < n; ++i) now += next[i] * vector[i];
-        const bool settled = turn > 0 && std::fabs(now - value) <= 1e-9 * std::fabs(now);
-        value              = now;
-        if (settled) break;
-        vector.swap(next);
+/// The eigenvectors of a small symmetric matrix, as the columns of `vectors`, by Jacobi rotations; `matrix` ends with the values on its diagonal.
+template <std::size_t N>
+void diagonalise(std::array<std::array<double, N>, N>& matrix, std::array<std::array<double, N>, N>& vectors) {
+    for (std::size_t i = 0; i < N; ++i)
+        for (std::size_t j = 0; j < N; ++j) vectors[i][j] = i == j ? 1 : 0;
+    for (int sweep = 0; sweep < 30; ++sweep) {
+        double off = 0, on = 0;
+        for (std::size_t i = 0; i < N; ++i)
+            for (std::size_t j = 0; j < N; ++j) (i == j ? on : off) += matrix[i][j] * matrix[i][j];
+        if (off <= 1e-28 * on) return;
+        for (std::size_t p = 0; p < N; ++p)
+            for (std::size_t q = p + 1; q < N; ++q) {
+                if (matrix[p][q] == 0) continue;
+                const double angle = 0.5 * std::atan2(2 * matrix[p][q], matrix[q][q] - matrix[p][p]), c = std::cos(angle), s = std::sin(angle);
+                const auto   turn  = [&](double& a, double& b) {
+                    const double was = a;
+                    a = c * was - s * b;
+                    b = s * was + c * b;
+                };
+                for (std::size_t k = 0; k < N; ++k) turn(matrix[k][p], matrix[k][q]);
+                for (std::size_t k = 0; k < N; ++k) turn(matrix[p][k], matrix[q][k]);
+                for (std::size_t k = 0; k < N; ++k) turn(vectors[k][p], vectors[k][q]);
+            }
     }
-    return std::max(value, 0.0);
+}
+
+struct Component {
+    double              value = 0;
+    std::vector<double> vector;   // of length 1; all zeros when the value is 0
+};
+
+/// The two largest eigenvalues of a symmetric matrix that has no negative one, largest first, with their vectors. Eight directions are
+/// followed at once: the first two can be close to each other, or to the third, without slowing the search.
+std::array<Component, 2> leading(const std::vector<double>& matrix, std::size_t n) {
+    constexpr std::size_t width = 8;
+    using Small                 = std::array<std::array<double, width>, width>;
+    std::array<std::vector<double>, width> basis, image;
+    // Always the same start, drawn at random: one taken from the matrix can be orthogonal to the vectors that are looked for.
+    std::uint32_t draw = 1;
+    for (auto& direction : basis) {
+        direction.resize(n);
+        for (double& v : direction) v = static_cast<double>((draw = draw * 1664525U + 1013904223U) >> 8) / (1U << 23) - 1;
+    }
+    const auto product = [n](const std::vector<double>& a, const std::vector<double>& b) {
+        double sum = 0;
+        for (std::size_t i = 0; i < n; ++i) sum += a[i] * b[i];
+        return sum;
+    };
+    std::array<Component, 2> found;
+    for (int turn = 0; turn < 200; ++turn) {
+        for (std::size_t d = 0; d < width; ++d) {
+            const double before = std::sqrt(product(basis[d], basis[d]));
+            for (int again = 0; again < 2; ++again)   // once leaves the rounding of what was taken away
+                for (std::size_t e = 0; e < d; ++e) {
+                    const double along = product(basis[d], basis[e]);
+                    for (std::size_t i = 0; i < n; ++i) basis[d][i] -= along * basis[e][i];
+                }
+            const double size = std::sqrt(product(basis[d], basis[d]));
+            for (double& v : basis[d]) v = size > 1e-10 * before ? v / size : 0;   // the matrix may have fewer directions than are followed
+            image[d].assign(n, 0);
+            for (std::size_t i = 0; i < n; ++i)
+                for (std::size_t j = 0; j < n; ++j) image[d][j] += matrix[i * n + j] * basis[d][i];
+        }
+        Small small{}, turned{};
+        for (std::size_t d = 0; d < width; ++d)
+            for (std::size_t e = 0; e <= d; ++e) small[d][e] = small[e][d] = product(basis[d], image[e]);
+        diagonalise(small, turned);
+        std::array<std::size_t, width> order{};
+        for (std::size_t d = 0; d < width; ++d) order[d] = d;
+        std::ranges::sort(order, [&](std::size_t a, std::size_t b) { return small[a][a] > small[b][b]; });
+        const auto combined = [&](const std::array<std::vector<double>, width>& of, std::size_t rank) {
+            std::vector<double> out(n);
+            for (std::size_t d = 0; d < width; ++d)
+                for (std::size_t i = 0; i < n; ++i) out[i] += of[d][i] * turned[d][order[rank]];
+            return out;
+        };
+        bool settled = turn > 0;
+        for (std::size_t rank = 0; rank < found.size(); ++rank) {
+            const double value = std::max(small[order[rank]][order[rank]], 0.0);
+            settled            = settled && std::fabs(value - found[rank].value) <= 1e-12 * found[0].value;
+            found[rank].value  = value;
+        }
+        if (settled || turn == 199) {
+            for (std::size_t rank = 0; rank < found.size(); ++rank) found[rank].vector = combined(basis, rank);
+            break;
+        }
+        std::array<std::vector<double>, width> next;
+        for (std::size_t rank = 0; rank < width; ++rank) next[rank] = combined(image, rank);
+        basis = std::move(next);
+    }
+    return found;
 }
 
 }   // namespace
@@ -80,21 +144,21 @@ void project(std::span<const float> rows, std::size_t count, std::vector<float>&
     for (std::size_t r = 0; r < count; ++r)
         for (std::size_t c = 0; c < width; ++c) centred[r * width + c] -= mean[c];
     // There are fewer tokens than values in a state: the products of the rows have the same components as the covariance, in a smaller matrix.
-    std::vector<double> products(count * count), vector;
+    std::vector<double> products(count * count);
     double              total = 0, shown = 0;
     for (std::size_t i = 0; i < count; ++i)
         for (std::size_t j = 0; j <= i; ++j) products[i * count + j] = products[j * count + i] = dot(&centred[i * width], &centred[j * width], width);
     for (std::size_t i = 0; i < count; ++i) total += products[i * count + i];
     if (total <= 0) return;
-    for (std::vector<float>* axis : {&x, &y}) {
-        const double value = leading(products, count, vector);
+    const auto components = leading(products, count);
+    for (std::size_t c = 0; c < components.size(); ++c) {
+        const auto& [value, vector] = components[c];
         if (value <= 1e-9 * total) break;   // the points are on a line
         shown += value;
         const double farthest = *std::ranges::max_element(vector, {}, [](double v) { return std::fabs(v); });
         const double scale    = std::sqrt(value) * (farthest < 0 ? -1 : 1);
-        for (std::size_t i = 0; i < count; ++i) (*axis)[i] = static_cast<float>(vector[i] * scale);
-        for (std::size_t i = 0; i < count; ++i)
-            for (std::size_t j = 0; j < count; ++j) products[i * count + j] -= value * vector[i] * vector[j];
+        auto&        axis     = c == 0 ? x : y;
+        for (std::size_t i = 0; i < count; ++i) axis[i] = static_cast<float>(vector[i] * scale);
     }
     share = static_cast<float>(std::min(shown / total, 1.0));
 }

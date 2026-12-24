@@ -21,6 +21,7 @@
 #include <iterator>
 #include <limits>
 #include <memory>
+#include <numbers>
 #include <random>
 #include <stdexcept>
 #include <string>
@@ -274,6 +275,19 @@ const Scenario plane{"The cloud of the states is seen from the plane that spread
             for (std::size_t i = 0; i < 42; ++i) cross[i * width + (i < 2 ? 1 : 0)] = (i % 2 == 0 ? 1.0F : -1.0F) * (i < 2 ? 3.0F : 1.0F);
             insight::project(cross, 42, x, y, share);
             expect(std::fabs(std::ranges::max(x) - 1) < 1e-3 && std::fabs(std::ranges::max(y) - 3) < 1e-3 && share > 0.999F, "the first direction is the one of the greatest variance, not the one of the farthest point");
+            // Directions known beforehand, orthogonal and centred: the first two weigh almost the same, the third a little less.
+            constexpr std::size_t many = 200;
+            const auto wave = [](std::size_t k, std::size_t i) { return std::sqrt(2.0 / many) * std::cos(std::numbers::pi * (static_cast<double>(i) + 0.5) * static_cast<double>(k) / many); };
+            const auto weight = [](std::size_t k) { return k == 1 ? 10.01 : k == 2 ? 10.0 : k == 3 ? 9.9 : 9.0 / std::sqrt(static_cast<double>(k)); };
+            std::vector<float> close(many * width);
+            double             all = 0, off = 0;
+            for (std::size_t k = 1; k <= width; ++k) {
+                all += weight(k) * weight(k);
+                for (std::size_t i = 0; i < many; ++i) close[i * width + k - 1] = static_cast<float>(weight(k) * wave(k, i));
+            }
+            insight::project(close, many, x, y, share);
+            for (std::size_t i = 0; i < many; ++i) off = std::max({off, std::fabs(std::fabs(x[i]) - std::fabs(weight(1) * wave(1, i))), std::fabs(std::fabs(y[i]) - std::fabs(weight(2) * wave(2, i)))});
+            expect(off < 0.01 && std::fabs(share - (weight(1) * weight(1) + weight(2) * weight(2)) / all) < 1e-4, "directions of almost the same weight are told apart");
             insight::project(std::vector<float>(3 * width, 2.0F), 3, x, y, share);
             expect(x == std::vector<float>(3, 0.0F) && share == 0, "points that are all the same have no plane");
             insight::project({}, 0, x, y, share);

@@ -23,12 +23,15 @@ montre aucun texte pour la même raison.
 
 Avec Nano, sur une machine occupée par ailleurs (Radeon AI PRO R9700, 24 Gio pour le modèle, 130 tokens lus deux fois dans chaque mode) : garder les états ralentit la génération de 3,5 %
 (intervalle à 95 % : 0,1 à 7,1 %), en plus de la sonde. La lecture d'un token après ses 40 couches prend 0,18 s sur la carte et 0,33 s sur le processeur, le nuage de 273 tokens
-0,02 s. Ce plan montre alors 29 % de la variance.
+0,02 s. Pour une réponse de 273 tokens, ce plan montre 14 à 17 % de la variance selon la couche : la vue le dit, et n'est qu'un aperçu. À chacune des 40 couches, la projection a été
+comparée à celle de numpy sur les mêmes états.
 
 ## Alternatives écartées
 
 - **Garder les flux séparément** : trois fois la mémoire, et la tête ne lit que leur mélange.
 - **Lire chaque token de la réponse** : 0,18 s par token, contre 0,03 s pour le calculer.
+- **Chercher une composante après l'autre** par produits répétés : quand deux composantes pèsent presque autant (9,8 et 9,6 % à la couche 12), la recherche n'aboutit pas. Huit directions
+  sont suivies ensemble.
 - **UMAP ou t-SNE** : ils séparent mieux les groupes, mais leurs distances ne se lisent pas, et le dessin change d'un calcul à l'autre.
 - **Calculer la projection dans la page** : il faudrait lui envoyer les états, 3 Mio par couche avec Nano.
 - **Une lecture corrigée par couche (*tuned lens*)** : elle demande d'entraîner une matrice par couche. Les premières couches restent donc peu lisibles.
