@@ -54,7 +54,7 @@ la répartition sur trois niveaux de stockage praticable. Il exécute aussi les 
 
 ![Panneaux de suivi d'une requête : raisonnement, moteur et outils](images/live.png)
 
-**Dans le modèle** : à la demande, les experts que chaque token emploie, où ils ont été calculés, et la force de chaque flux du résiduel le long des couches. Chacun de ces panneaux peut passer dans sa propre fenêtre.
+**Dans le modèle** : à la demande, les experts que chaque token emploie, où ils ont été calculés, et la force de chaque flux du résiduel le long des couches. Un second interrupteur ajoute l'espace latent : un nuage des tokens d'après leurs états cachés, et ce que le modèle répondrait s'il s'arrêtait à chaque couche. Il montre le texte des tokens ; les états restent en mémoire et sont oubliés quand la vue se ferme. Chacun de ces panneaux peut passer dans sa propre fenêtre.
 
 ## État
 

@@ -61,6 +61,13 @@ namespace lm::api {
 
 namespace {
 
+    /// What the head reads of a token after each layer, asked while a generation may hold the engine.
+    struct Reading {
+        std::uint64_t opened = 0, position = 0;
+        bool          done   = false;   // guarded by the mutex of the services, as the answer
+        Json          answer;
+    };
+
     struct Services {
         hw::Inventory                 inventory;
         std::unique_ptr<hw::Sampler>  sampler;
@@ -83,6 +90,10 @@ namespace {
         std::atomic<double>             probeUntil{0};      // the view counts as gone after that, in util::seconds()
         std::atomic<bool>               probed{false};      // the loaded engine fills the probe; written with engineMutex held
         std::atomic<bool>               probeRefused{false};   // the loaded engine cannot
+        double                          statesUntil = 0;    // as probeUntil, for the hidden states; guarded by `mutex`
+        std::vector<std::shared_ptr<Reading>> readings;     // those a view waits for, guarded by `mutex`
+        std::atomic<bool>               readingWanted{false};
+        std::condition_variable         readingDone;
         std::unique_ptr<engine::Engine> engine;
         std::string                     engineRepository;   // guarded by `mutex`
         // A copy of the tokenizer and the context window of the loaded model, to refuse a prompt that is too long before a request
@@ -615,6 +626,56 @@ namespace {
         }
     }
 
+    /// The text of a token as JSON can carry it: a token may hold a part of a character, whose bytes are then shown as U+FFFD.
+    std::string shownText(std::string_view text) {
+        std::string out;
+        for (std::size_t at = 0; at < text.size();) {
+            const auto length = tools::utf8Length(text, at);
+            if (length == 0) out += "\xEF\xBF\xBD";
+            else out += text.substr(at, length);
+            at += std::max<std::size_t>(length, 1);
+        }
+        return out;
+    }
+
+    /// `engineMutex` held, or called by the generation that holds it, between two tokens.
+    Json readToken(Services& s, std::uint64_t opened, std::uint64_t position) {
+        constexpr std::size_t guesses = 5;
+        const auto            states  = s.probe.states(opened, position);
+        if (states.empty() || !s.engine) return Json::object().set("gone", true);
+        Json layers = Json::array();
+        for (const auto& layer : s.engine->readStates(states, guesses)) {
+            Json row = Json::array();
+            for (const auto& guess : layer) row.push(Json::object().set("text", shownText(s.engine->tokenizer().piece(guess.token, true))).set("probability", guess.probability));
+            layers.push(std::move(row));
+        }
+        return Json::object().set("layers", std::move(layers));
+    }
+
+    /// Answers the views that wait, as readToken(). A reading that fails only fails for the view.
+    void answerReadings(Services& s) {
+        if (!s.readingWanted) return;
+        std::vector<std::shared_ptr<Reading>> waiting;
+        {
+            const std::scoped_lock lock(s.mutex);
+            waiting.swap(s.readings);
+            s.readingWanted = false;
+        }
+        for (const auto& reading : waiting) {
+            Json answer;
+            try {
+                answer = readToken(s, reading->opened, reading->position);
+            }
+            catch (const std::exception& e) {
+                answer = Json::object().set("error", e.what());
+            }
+            const std::scoped_lock lock(s.mutex);
+            reading->answer = std::move(answer);
+            reading->done   = true;
+        }
+        s.readingDone.notify_all();
+    }
+
     /// Runs one generation on the loaded model, one at a time, and hands `sink` the events with whole characters only
     /// (a token may end in the middle of a UTF-8 character; control tokens arrive with an empty text). `sink` returns
     /// false to stop. Throws when no model is loaded.
@@ -700,6 +761,7 @@ namespace {
         }
         try {
             stats = s.engine->generate(messages, sampling, [&](const engine::TokenEvent& event) {
+                answerReadings(s);
                 recorder.observe(s.engine->stats());
                 publish(recorder.feed(event, s.engine->tokenizer()));
                 pending += event.text;
@@ -1163,6 +1225,30 @@ namespace {
             s.tracing = arguments["enabled"].asBool(false);
             return Json::object().set("enabled", s.tracing.load());
         }
+        if (method == "modelReading") {   // {opened, position}
+            const auto number  = [&](const char* name) { return static_cast<std::uint64_t>(std::max(arguments[name].asNumber(), 0.0)); };
+            auto       reading = std::make_shared<Reading>();
+            reading->opened = number("opened"), reading->position = number("position");
+            const double until = util::seconds() + 3;   // a prompt being read answers nobody: the view asks again
+            while (util::seconds() < until && !s.shuttingDown) {
+                if (std::unique_lock engineLock(s.engineMutex, std::try_to_lock); engineLock) {
+                    {   // the engine became free while the reading was in the queue: no later generation is to answer it
+                        const std::scoped_lock lock(s.mutex);
+                        std::erase(s.readings, reading);
+                        if (reading->done) return reading->answer;
+                    }
+                    return readToken(s, reading->opened, reading->position);
+                }
+                std::unique_lock lock(s.mutex);
+                if (std::ranges::find(s.readings, reading) == s.readings.end()) s.readings.push_back(reading);
+                s.readingWanted = true;
+                s.readingDone.wait_for(lock, std::chrono::milliseconds(50), [&] { return reading->done; });
+                if (reading->done) return reading->answer;
+            }
+            const std::scoped_lock lock(s.mutex);
+            std::erase(s.readings, reading);
+            return reading->done ? reading->answer : Json::object().set("busy", true);
+        }
         if (method == "history") {   // {includeText}: the last requests, oldest first
             return Json::object().set("records", s.history.list(arguments["includeText"].asBool(false)));
         }
@@ -1270,6 +1356,10 @@ namespace {
             {
                 std::unique_lock lock(s.mutex);
                 if (s.wake.wait_for(lock, std::chrono::milliseconds(500), [&] { return s.stopping; })) return;
+            }
+            {   // nobody looks at them any more; under the lock a view renews with, not to forget what it has just asked for
+                const std::scoped_lock lock(s.mutex);
+                if (util::seconds() > s.statesUntil) s.probe.keepStates(0);
             }
             const auto sample = s.sampler->sample();
             Json       document = Json::object();
@@ -1857,6 +1947,36 @@ ModelNews modelNews(double opened, double serial) {
         out.chosen.insert(out.chosen.end(), token.experts.begin(), token.experts.end());
         out.weights.insert(out.weights.end(), token.weights.begin(), token.weights.end());
     }
+    return out;
+}
+
+ModelCloud modelCloud(double layer, double opened, double serial) {
+    ModelCloud out;
+    out.state = "none";
+    if (!services) return out;
+    constexpr double        lease = 10;                          // seconds, as modelNews()
+    constexpr std::uint64_t bytes = std::uint64_t{128} << 20;    // 273 tokens of Mistral 5 Nano
+    auto&                   s     = *services;
+    {
+        const std::scoped_lock lock(s.mutex);
+        s.statesUntil = util::seconds() + lease;
+        s.probe.keepStates(bytes);
+        if (!s.engineRepository.empty()) out.state = s.probed ? "following" : s.probeRefused ? "unsupported" : "waiting";
+    }
+    out.capacity = static_cast<std::uint32_t>(s.probe.stateCapacity());
+    if (s.probed && out.capacity == 0) out.state = "unsupported";
+    const auto whole = [](double value) { return value > 0 && value < 1e15 ? static_cast<std::uint64_t>(value) : 0; };   // a page sends any number
+    auto       cloud = s.probe.cloud(static_cast<std::size_t>(whole(layer)), whole(opened), whole(serial));
+    out.same         = cloud.same;
+    out.opened   = static_cast<double>(cloud.opened);
+    out.serial   = static_cast<double>(cloud.serial);
+    out.share    = cloud.share;
+    out.positions.assign(cloud.positions.begin(), cloud.positions.end());
+    out.x        = std::move(cloud.x);
+    out.y        = std::move(cloud.y);
+    Json words   = Json::array();
+    for (const auto& word : cloud.words) words.push(shownText(word));
+    out.words    = words.dump();
     return out;
 }
 

@@ -174,6 +174,14 @@ struct Check {
         expect(number(model, "rows") > 10 && isTrue(model, "labelled") && isTrue(model, "moved"), "with the same values as text, and another token can be chosen");
         expect(number(model, "overflow") == 0, "nothing overflows");
         capture("model");
+        const auto latent = reports.next("latent", 30s);
+        std::printf("  latent: %s\n", latent.c_str());
+        expect(number(latent, "points") > 20 && isTrue(latent, "named"), "the tokens are a cloud, each with its text");
+        expect(number(latent, "layers") >= 12 && number(latent, "guesses") == 5 * number(latent, "layers") && number(latent, "sure") > 0 && isTrue(latent, "chosen"), "the head reads the chosen token after each layer");
+        expect(isTrue(latent, "forgotten"), "no text stays in the page once the view is closed");
+        expect(isTrue(latent, "again"), "a view opened again goes on asking for the states");
+        expect(number(latent, "overflow") == 0, "nothing overflows");
+        capture("latent");
 
         const auto panel = reports.next("settings", 30s);
         std::printf("  settings: %s\n", panel.c_str());

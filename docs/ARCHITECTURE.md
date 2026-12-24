@@ -81,6 +81,7 @@ ui/                  interface (HTML, CSS, JavaScript sans dépendance), embarqu
   machine.js, icons.svg  vue illustrée de la machine : composants, bus, chiffres en direct (les illustrations servent aussi aux panneaux)
   panels.js              panneaux de suivi d'une requête (raisonnement, moteur, outils), détachables dans leur fenêtre
   model.js               panneau « Modèle » : experts employés par chaque token, couche par couche, et norme de chaque flux du résiduel (ADR 0094)
+  latent.js              espace latent dans ce panneau : nuage des tokens et lecture par la tête après chaque couche (ADR 0095)
   windows.js             ouverture d'un panneau dans sa propre fenêtre : par WebFront dans la fenêtre native, par le navigateur ailleurs
   attachments.js         images jointes au message : sélecteur, glisser-déposer, collage, vignettes
 tests/               tests unitaires

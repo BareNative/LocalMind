@@ -42,6 +42,7 @@ else try {
     await until(() => !element("send").disabled);
 
     element("model-on").click();   // what the model computes is only recorded once asked for, from the next request on
+    element("latent-on").click();
     await until(() => /prochaine requête/.test(element("panel-model").textContent));
 
     const messages = element("messages");
@@ -77,8 +78,40 @@ else try {
     slider.dispatchEvent(new Event("input"));
     await report("model", { tokens: Number(slider.max) + 1, marked: marked(), streams: model.querySelectorAll(".streams polyline").length, rows: model.querySelectorAll("tbody tr").length,
         labelled: !!model.querySelector("canvas[aria-label]"), moved: latest !== model.querySelector("output").textContent, ...layout() });
-    await sleep(300);
+    // The latent views: the cloud of the tokens with their text, and what the head reads of the chosen one after each layer.
     model.querySelector("details").open = false;
+    await until(() => model.querySelectorAll(".cloud circle").length > 20 && model.querySelectorAll(".lens tbody tr").length > 0);
+    const caption = () => model.querySelector(".lens caption")?.textContent ?? "", first = caption(), cloud = model.querySelector(".cloud svg"), box = () => cloud.getBoundingClientRect();
+    model.querySelector(".latent").scrollIntoView({ behavior: "instant", block: "center" });
+    const dot = model.querySelectorAll(".cloud circle")[12];
+    cloud.dispatchEvent(new PointerEvent("pointermove", { clientX: box().left + Number(dot.getAttribute("cx")), clientY: box().top + Number(dot.getAttribute("cy")) }));
+    const named = model.querySelector(".model-tip").textContent;
+    cloud.dispatchEvent(new MouseEvent("click", { clientX: box().left + Number(dot.getAttribute("cx")), clientY: box().top + Number(dot.getAttribute("cy")) }));
+    await until(() => caption() && caption() !== first);
+    const layers = model.querySelector(".latent input[type=range]");
+    layers.value = "3";
+    layers.dispatchEvent(new Event("input"));
+    await until(() => /après la couche 3,/.test(model.querySelector(".cloud svg").getAttribute("aria-label")) && !model.querySelector(".cloud.waiting"));
+    // Switched off and on again, the view goes on asking: that is what keeps the states alive.
+    const bridge = webFront.cppFunction;
+    let asked = 0;
+    webFront.cppFunction = function (name, ...rest) { asked += name === "lm.modelCloud" ? 1 : 0; return bridge.call(this, name, ...rest); };
+    const hovered = model.querySelector(".cloud svg"), place = hovered.getBoundingClientRect(), point = hovered.querySelector("circle");
+    hovered.dispatchEvent(new PointerEvent("pointermove", { clientX: place.left + Number(point.getAttribute("cx")), clientY: place.top + Number(point.getAttribute("cy")) }));
+    const told = model.querySelector(".model-tip").textContent.length > 0;
+    element("latent-on").click();
+    const forgotten = told && !model.querySelector(".model-tip").textContent && !model.querySelector(".cloud svg") && !model.querySelector(".lens");
+    await sleep(100);
+    element("latent-on").click();
+    asked = 0;
+    await until(() => asked >= 2);
+    webFront.cppFunction = bridge;
+    const again = asked >= 2;
+    await until(() => model.querySelectorAll(".lens tbody tr").length > 0 && model.querySelector(".cloud .ring"));
+    model.querySelector(".latent").scrollIntoView({ behavior: "instant", block: "center" });
+    await report("latent", { again, forgotten, points: model.querySelectorAll(".cloud circle").length, layers: model.querySelectorAll(".lens tbody tr").length, guesses: model.querySelectorAll(".lens tbody td").length,
+        sure: model.querySelectorAll(".lens td.final").length, named: named.includes("token n°"), chosen: model.querySelectorAll(".lens tr.chosen").length === 1 && !!model.querySelector(".cloud .ring"), ...layout() });
+    await sleep(300);
 
     // The settings panel shows every setting the services declare, each with its mode, and nothing overflows.
     element("settings").scrollIntoView();

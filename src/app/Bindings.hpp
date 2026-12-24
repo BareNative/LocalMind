@@ -40,6 +40,14 @@ struct webfront::bridge::Struct<lm::api::ModelNews> {
         field("norms", &N::norms), field("chosen", &N::chosen), field("weights", &N::weights)};
 };
 
+template <>
+struct webfront::bridge::Struct<lm::api::ModelCloud> {
+    using C = lm::api::ModelCloud;
+    static constexpr std::string_view name   = "ModelCloud";
+    static constexpr auto             fields = std::tuple{field("state", &C::state), field("opened", &C::opened), field("serial", &C::serial), field("same", &C::same), field("capacity", &C::capacity), field("share", &C::share),
+                                                          field("positions", &C::positions), field("x", &C::x), field("y", &C::y), field("words", &C::words)};
+};
+
 namespace lm::app {
 
 #if defined(WEBFRONT_NATIVE_WINDOW)
@@ -74,6 +82,7 @@ void bind(A& app) {
         (*onGeneration)(json, ++numbering->last);
     });
     app.cppFunction("lm.modelNews", [](double opened, double serial) { return lm::api::modelNews(opened, serial); });
+    app.cppFunction("lm.modelCloud", [](double layer, double opened, double serial) { return lm::api::modelCloud(layer, opened, serial); });
     // A detached panel asks the page it left for its state: the windows cannot see each other, and one of a native window need not
     // share the BroadcastChannel of another.
     auto onRelay = std::make_shared<decltype(app.broadcast("lmui.onRelay"))>(app.broadcast("lmui.onRelay"));

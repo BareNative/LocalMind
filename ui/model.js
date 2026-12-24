@@ -3,12 +3,13 @@
 // Created: 2026-12-24
 //
 // LocalMind — ui
-// Role: The model panel: which experts each token goes through at each layer, where they were computed, and the norm of each residual stream along the layers.
+// Role: The model panel: which experts each token goes through at each layer, where they were computed, the norm of each residual stream along the layers, and the latent views (latent.js).
 // Thread: browser main thread | Alloc: heap
-// LLM: The figures are the arrays of ModelNews (Api.hpp), read by polling only while the panel is on and shown: asking is what makes the engine record. No word of the request is there, and none is to be added
+// LLM: The figures are the arrays of ModelNews (Api.hpp), read by polling only while the panel is on and shown: asking is what makes the engine record. No word of the request is in them: the text of the tokens only comes with the latent views, which have a switch of their own
 
 import { fr, fr0, h } from "/dom.js";
 import { definePanel } from "/panels.js";
+import * as latent from "/latent.js";
 
 const onKey = "localmind.model.observed";   // shared by the windows of the interface: the choice follows a panel that is detached
 const processorBit = 0x80000000;
@@ -109,6 +110,7 @@ definePanel({
             tip: h("div", { class: "model-tip", hidden: true }),
         };
         e.on.checked = observed();
+        const latentViews = latent.build({ choose: position => { view.selected = position === view.tokens.at(-1)?.position ? null : position; paint(); }, tip, hideTip: () => { e.tip.hidden = true; e.tip.replaceChildren(); }, repaint: paint });
         e.details.append(e.table);
         e.grid.addEventListener("pointermove", hoverGrid);
         e.grid.addEventListener("pointerleave", () => { e.tip.hidden = true; });
@@ -120,19 +122,21 @@ definePanel({
                 h("span", {}, h("i", { class: "sw ramp" }), "part des tokens gardés qui l'emploient")),
             e.grid,
             h("h4", {}, "Norme de chaque flux du résiduel, le long des couches"),
-            e.streams, e.details);
+            e.streams,
+            latentViews.section,
+            e.details);
         new ResizeObserver(paintSoon).observe(e.content);
         matchMedia("(prefers-color-scheme: light)").addEventListener("change", paintSoon);
         addEventListener("storage", event => { if (event.key === onKey) { e.on.checked = observed(); paint(); ask(); } });
         paint();
         ask();
-        return h("div", { class: "panel-body" }, h("label", { class: "inline", for: "model-on", title: "La génération est un peu plus lente tant que le modèle est observé" }, e.on, " Observer ce que le modèle calcule"), e.status, e.content, e.tip);
+        return h("div", { class: "panel-body" }, h("label", { class: "inline", for: "model-on", title: "La génération est un peu plus lente tant que le modèle est observé" }, e.on, " Observer ce que le modèle calcule"), latentViews.toggle, e.status, e.content, e.tip);
     },
     onEvent() {},   // the figures are asked for: the events of a request say nothing of them
     // The window it is detached into reads the figures from the services, which keep them; this one stops meanwhile.
-    save: () => ({ selected: view.selected }),
-    restore(state) { view.selected = state.selected; paint(); },
-    onShown(shown) { view.visible = shown; if (shown) { view.elements.on.checked = observed(); paint(); ask(); } },
+    save: () => ({ selected: view.selected, latent: latent.save() }),
+    restore(state) { view.selected = state.selected; latent.restore(state.latent); paint(); },
+    onShown(shown) { view.visible = shown; if (shown) view.elements.on.checked = observed(); paint(); ask(); },
 });
 
 function choose(index) {
@@ -156,13 +160,15 @@ const messages = {
 
 function paint() {
     const e = view.elements;
-    if (!e || !view.visible) return;
+    if (!e) return;
+    if (!view.visible) { latent.show(null); return; }
     const on = observed(), token = shownToken();
-    e.status.textContent = !on ? "Quels experts chaque token emploie, où ils sont calculés, et la force de chaque flux. L'observation ralentit un peu la génération ; elle ne change pas la réponse et n'enregistre aucun texte."
+    e.status.textContent = !on ? "Quels experts chaque token emploie, où ils sont calculés, et la force de chaque flux. L'observation ralentit un peu la génération ; elle ne change pas la réponse et n'écrit rien sur le disque."
         : messages[view.state] || (token ? "" : "En attente du premier token.");
     e.status.hidden = !e.status.textContent;
     e.content.hidden = !on || !token;
     e.tip.hidden = true;
+    latent.show(on ? { token, last: view.selected === null, layers: view.shape?.layers ?? 0, opened: view.opened } : null);
     if (!on || !token) return;
     const { routedLayers, expertsPerToken, experts } = view.shape;
     const index = view.tokens.indexOf(token);
@@ -309,5 +315,5 @@ function paintTable(token) {
         table("Experts choisis, du plus fort au plus faible, avec leur poids. « P » : calculé par le processeur.", ["Couche à experts", "Experts"], Array.from({ length: routedLayers }, (_, l) => h("tr", {}, h("th", { scope: "row" }, l + 1),
             h("td", {}, Array.from({ length: expertsPerToken }, (_, k) => { const i = l * expertsPerToken + k, value = token.chosen[i]; return `${expertOf(value)}${onProcessor(value) ? " P" : ""} (${fr0.format(token.weights[i] * 100)} %)`; }).join(", "))))),
         table("Norme de chaque flux après chaque couche", ["Couche", ...Array.from({ length: streams }, (_, s) => `Flux ${s + 1}`)], Array.from({ length: layers }, (_, l) => h("tr", {}, h("th", { scope: "row" }, l + 1),
-            ...Array.from({ length: streams }, (_, s) => h("td", { class: "num" }, norm(token.norms[l * streams + s])))))));
+            ...Array.from({ length: streams }, (_, s) => h("td", { class: "num" }, norm(token.norms[l * streams + s])))))), ...latent.tables());
 }
