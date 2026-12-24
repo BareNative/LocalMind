@@ -49,7 +49,8 @@ Un Mac du projet surveille la file et prend le job quand il attend depuis trois 
   peut déjà pousser sur le dépôt et dont le propriétaire enverrait ensuite le commit. Le code déjà fusionné dans `develop` est
   accepté, quel que soit son auteur.
 - Les pull requests des autres contributeurs restent dans la file de GitHub.
-- Il utilise les paquets Homebrew du Mac sans les mettre à jour, et le contrôle de la fenêtre native en ouvre une à l'écran.
+- Il utilise les paquets Homebrew du Mac sans les mettre à jour, et le contrôle de la fenêtre native en ouvre une, transparente
+  et sans prendre le clavier (`LOCALMIND_TEST_DISCREET_WINDOW`).
 - Un Mac éteint ou en veille ne prend rien : le job reste dans la file de GitHub, comme avant.
 - Une exécution dont le workflow date d'avant cette décision n'est pas prise.
 - Un seul job à la fois.

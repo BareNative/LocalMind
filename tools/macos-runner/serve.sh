@@ -198,7 +198,7 @@ HOOK
     set -m   # a process group of its own, so that finish() can stop all of it
     (cd "$here/runner" && exec env -i HOME="$here/home" USER="$USER" LOGNAME="$USER" SHELL=/bin/bash LANG=en_US.UTF-8 TMPDIR="${TMPDIR:-/tmp}" \
         PATH=/opt/homebrew/bin:/opt/homebrew/sbin:/usr/bin:/bin:/usr/sbin:/sbin \
-        ACTIONS_RUNNER_HOOK_JOB_STARTED="$here/accept.sh" \
+        ACTIONS_RUNNER_HOOK_JOB_STARTED="$here/accept.sh" LOCALMIND_TEST_DISCREET_WINDOW=1 \
         HOMEBREW_NO_AUTO_UPDATE=1 HOMEBREW_NO_INSTALL_UPGRADE=1 HOMEBREW_NO_INSTALL_CLEANUP=1 HOMEBREW_NO_ENV_HINTS=1 \
         ./run.sh --jitconfig "$config") >"$here/runner.log" 2>&1 &
     runner_pid=$!

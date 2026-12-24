@@ -39,7 +39,42 @@ namespace {
 
 namespace fs = std::filesystem;
 using namespace std::chrono_literals;
-using Frontend = lm::app::WindowFrontend;
+
+/// LOCALMIND_TEST_DISCREET_WINDOW=1: the window is drawn but transparent, and leaves the keyboard and the front to the person using
+/// the machine. Only WKWebView has such a mode (ViewOptions::discreet of WebFront); elsewhere the window shows as usual.
+bool discreetWindow() {
+    const char* value = std::getenv("LOCALMIND_TEST_DISCREET_WINDOW");
+    return value && std::string_view(value) == "1";
+}
+
+/// The window of the application, opened as the application opens it unless it was asked to be discreet.
+struct Frontend : lm::app::WindowFrontend {
+    using Base = lm::app::WindowFrontend;
+    using Base::open;
+    static void open(std::string_view address, std::string_view port, std::string_view page, const webfront::ContentPolicy& policy,
+                     const webfront::WindowOptions& window, const webfront::ViewLaunch& launch) {
+        openWith<Base>(address, port, page, policy, window, launch);
+    }
+
+private:
+    // A template, so that a WebFront without this option still compiles.
+    template <typename Native>
+    static void openWith(std::string_view address, std::string_view port, std::string_view page, const webfront::ContentPolicy& policy,
+                         const webfront::WindowOptions& window, const webfront::ViewLaunch& launch) {
+        if (discreetWindow()) {
+            if constexpr (requires { Native::startingOptions().discreet; }) {
+                auto options          = Native::startingOptions();
+                options.contentPolicy = policy;
+                options.window        = window;
+                options.launch        = launch;
+                options.discreet      = true;
+                return Native::open(address, port, page, options);
+            }
+            std::puts("window check: this WebFront has no discreet window, it will show");
+        }
+        Native::open(address, port, page, policy, window, launch);
+    }
+};
 
 /// Keeps the display on until this process ends. An answer of a real model takes many minutes without any input, and WebKit
 /// sends no resize event to a page that is not drawn.

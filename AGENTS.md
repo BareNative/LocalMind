@@ -27,7 +27,8 @@ ctest --test-dir build --output-on-failure
   de Kio aux poids aléatoires. Ses scénarios comparent les chemins du moteur entre eux, jamais une réponse à un texte attendu.
 - La fenêtre native se vérifie à part, avec un écran et un moteur web : `build/localmind_window_check --mock-model <tekken.json>`
   (ou `--model <owner/name>`) l'ouvre, y tient une conversation, la redimensionne, la capture dans `window-check/` et la ferme.
-  La CI le fait sur les trois systèmes (sous Linux avec `xvfb-run`).
+  La CI le fait sur les trois systèmes (sous Linux avec `xvfb-run`). Sous macOS, `LOCALMIND_TEST_DISCREET_WINDOW=1` la rend
+  invisible et laisse le clavier à qui utilise la machine : le runner local le demande.
 - Aucun test ne doit exiger un GPU : sans périphérique Vulkan, ce qui en dépend est ignoré. `LOCALMIND_TEST_SOFTWARE_GPU=1` les fait
   tourner sur lavapipe (`VK_DRIVER_FILES=/usr/share/vulkan/icd.d/lvp_icd.json`, paquet `mesa-vulkan-drivers`) et échoue s'il n'en trouve pas ; la CI le fait sous Linux.
 
