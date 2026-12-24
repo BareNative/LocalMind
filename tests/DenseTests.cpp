@@ -261,10 +261,10 @@ const Scenario denseRefusals{"The dense engine refuses a model it would compute 
         }
         const auto mixture = lm::model::inspectDirectory(std::string(LOCALMIND_TEST_DATA) + "/dense/mixture/mistral");
         expect(!refused(mixture) && offered(mixture), "latent attention and routed experts are read together");
-        for (const char* other : {R"({"moe":null})", R"({"kv_lora_rank":null})", R"({"n_kv_heads":2})"}) {
+        for (const char* other : {R"({"moe":null})", R"({"kv_lora_rank":null})", R"({"n_kv_heads":2})", R"({"sliding_window":8})"}) {
             auto info = mixture;
             for (const auto& [key, value] : lm::Json::parse(other).members()) info.parameters.set(key, value);
-            expect(refused(info), "one without the other, or grouped with it, is not");
+            expect(refused(info), "one without the other, or with grouped queries or a window, is not");
         }
         auto grouped = mixture;
         grouped.parameters.set("moe", lm::Json(mixture.parameters["moe"]).set("num_expert_groups", 2));

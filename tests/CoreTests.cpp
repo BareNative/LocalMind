@@ -153,6 +153,11 @@ const Scenario mixturePlacement{"A model with latent attention fills the card wi
         lm::plan::Request profiled{.contextTokens = 8192};
         for (std::uint32_t i = 1; i <= info.weights.expertCount; ++i) profiled.expertShare.push_back(std::min(1.0F, static_cast<float>(i) / 1000));
         expect(lm::plan::place(info, machine, profiled).tokensPerSecond > plan.tokensPerSecond, "a profile that favours some experts makes the plan faster");
+        auto shared    = machine;
+        shared.unified = true, shared.vramBytes = 48 * GiB, shared.ramBytes = 64 * GiB;
+        const auto pool = lm::plan::place(info, shared, {.contextTokens = 131072});
+        expect(pool.fits && pool.expertsVram > 0 && lm::plan::reservedOnHost(pool, info) == info.weights.embeddingBytes + 131072ULL * 36 * 768 + 36ULL * 32 * 192 * 512,
+               "on a unified memory, the cache and the embeddings are what the device leaves to the processor");
         machine.vramBytes = 3 * GiB;
         const auto small  = lm::plan::place(info, machine, {.contextTokens = 8192});
         expect(small.expertsVram == 0 && small.expertsRam + small.expertsSsd == info.weights.expertCount, "a card that lacks room for the layers gets no expert");

@@ -526,6 +526,11 @@ Plan place(const model::ModelInfo& model, const Machine& machine, const Request&
     return plan;
 }
 
+std::uint64_t reservedOnHost(const Plan& plan, const model::ModelInfo& model) {
+    const std::uint64_t pages = std::uint64_t{plan.expertsRam} * model.weights.bytesPerExpert;
+    return plan.ramBytes > pages ? plan.ramBytes - pages : 0;
+}
+
 Json toJson(const Machine& m) {
     return Json::object()
         .set("name", m.name)
