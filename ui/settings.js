@@ -47,7 +47,7 @@ function shown(setting, value) {
 }
 
 export function createSettingsPanel(root, call, { reload, models, loaded }) {
-    let repository = null, state = null, busy = false, token = 0;
+    let repository = null, picked = false, state = null, busy = false, token = 0;
     const status = h("p", { class: "dim small", role: "status", "aria-live": "polite" });
 
     async function refresh() {
@@ -58,6 +58,12 @@ export function createSettingsPanel(root, call, { reload, models, loaded }) {
             const result = await call("settings", { repository: wanted });
             if (mine === token) { state = result; render(); }
         } catch (error) { if (mine === token) { state = null; render(error.message); } }
+    }
+
+    /** Shows the settings of a model. Those of another leave first: a control still there would set a value of one model for the other. */
+    function show(name) {
+        if (name !== repository) { repository = name; state = null; render(); }
+        refresh();
     }
 
     async function choose(arguments_) {
@@ -136,7 +142,7 @@ export function createSettingsPanel(root, call, { reload, models, loaded }) {
     function render(problem) {
         const children = [];
         const names = models();
-        const select = h("select", { id: "settings-model", "aria-label": "Modèle dont les réglages sont affichés", onchange: event => { repository = event.target.value; refresh(); } },
+        const select = h("select", { id: "settings-model", "aria-label": "Modèle dont les réglages sont affichés", onchange: event => { picked = true; show(event.target.value); } },
             ...names.map(name => h("option", { value: name, selected: name === repository }, name)));
         const hasManual = state?.settings.some(s => s.manual != null);
         children.push(h("div", { class: "settings-bar" },
@@ -165,10 +171,11 @@ export function createSettingsPanel(root, call, { reload, models, loaded }) {
     return {
         /** The models to choose from changed, or the loaded one did. */
         update() {
-            const names = models(), current = loaded();
-            if (!repository || !names.includes(repository)) repository = current ?? names[0] ?? null;
-            refresh();
+            const names = models(), known = repository && names.includes(repository);
+            // A model picked by hand stays; otherwise the loaded one, which may be known after the list of the models.
+            if (!known) picked = false;
+            show(picked ? repository : loaded() ?? (known ? repository : names[0] ?? null));
         },
-        select(name) { repository = name; refresh(); },
+        select(name) { picked = true; show(name); },
     };
 }
