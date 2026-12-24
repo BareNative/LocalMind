@@ -203,8 +203,17 @@ const Scenario states{"A probe keeps the states of the last tokens within the me
             read(3), read(4), read(5);
             probe.end();
             expect(probe.cloud(0).positions == std::vector<std::uint64_t>{4, 5}, "after a token was taken back, the count is still right");
+            probe.keepStates(2 * 3 * sizeof(float));
+            expect(probe.cloud(0).positions == std::vector<std::uint64_t>{5}, "with less memory, the oldest leave at once");
+            read(6);
+            probe.end();
+            expect(probe.cloud(0).positions == std::vector<std::uint64_t>{6}, "and the new limit holds");
+            probe.keepStates(5);
+            read(7);
+            probe.end();
+            expect(probe.stateCapacity() == 0 && probe.cloud(0).words.empty() && probe.states(opened, 7).empty(), "memory for no token keeps none, nor its text");
             probe.keepStates(0);
-            expect(probe.states(opened, 5).empty() && probe.cloud(0).words.empty() && probe.tokens().size() == 6, "without a view the states and the words are forgotten, the figures stay");
+            expect(probe.states(opened, 5).empty() && probe.cloud(0).words.empty() && probe.tokens().size() == 8, "without a view the states and the words are forgotten, the figures stay");
         });
     });
 }};

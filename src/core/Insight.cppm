@@ -99,8 +99,8 @@ public:
     /// What changed for a view that knows the tokens up to `serial` of the opening `opened`: `limit` tokens at most, all complete.
     News since(std::uint64_t opened, std::uint64_t serial, std::size_t limit) const;
 
-    /// By a view: the states of the last tokens are kept from the next one on, as many as `bytes` hold. 0, the default: none, and
-    /// those that were kept are forgotten.
+    /// By a view: the states of the last tokens are kept from the next one on, as many as `bytes` hold; those that no longer fit
+    /// are forgotten at once. 0, the default: none.
     void keepStates(std::uint64_t bytes);
     /// How many tokens keep their states at most, with this model.
     std::size_t stateCapacity() const;
@@ -119,6 +119,7 @@ private:
     Kept*       find(std::uint64_t position);
     const Kept* find(std::uint64_t position) const;
     std::size_t holdable() const;
+    void        makeRoom(std::size_t most);
 
     mutable std::mutex mutex;
     std::size_t        limit;

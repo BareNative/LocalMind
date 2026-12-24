@@ -192,9 +192,20 @@ void Probe::keepStates(std::uint64_t bytes) {
     if (stateBytes.load() == bytes) return;
     const std::scoped_lock lock(mutex);
     stateBytes = bytes;
-    if (bytes > 0) return;
-    for (auto& of : kept) of.word = {}, of.states = {};
-    holding = 0;
+    makeRoom(holdable());
+    // A token being read may have its text and no state yet.
+    for (auto& of : kept)
+        if (of.states.empty()) of.word = {};
+}
+
+/// Forgets the states of the oldest tokens until `most` of them have some.
+void Probe::makeRoom(std::size_t most) {
+    for (auto of = kept.begin(); holding > most && of != kept.end(); ++of) {
+        if (of->states.empty()) continue;
+        of->word   = {};
+        of->states = {};
+        --holding;
+    }
 }
 
 std::size_t Probe::holdable() const {
@@ -209,7 +220,7 @@ std::size_t Probe::stateCapacity() const {
 
 void Probe::word(std::uint64_t position, std::string text) {
     const std::scoped_lock lock(mutex);
-    if (Kept* of = find(position); of != nullptr && wantsStates()) of->word = std::move(text);
+    if (Kept* of = find(position); of != nullptr && holdable() > 0) of->word = std::move(text);
 }
 
 void Probe::state(std::uint64_t position, std::size_t layer, std::span<const float> values) {
@@ -217,8 +228,7 @@ void Probe::state(std::uint64_t position, std::size_t layer, std::span<const flo
     Kept*                  of = find(position);
     if (of == nullptr || values.size() != form.width || holdable() == 0) return;
     if (layer == 0 && of->states.empty()) {   // a token that was being read when the view came has no first layer: it stays without
-        if (holding == holdable())
-            if (const auto oldest = std::ranges::find_if(kept, [](const Kept& k) { return !k.states.empty(); }); oldest != kept.end()) oldest->word = {}, oldest->states = {}, --holding;
+        makeRoom(holdable() - 1);
         of->states.resize(form.layers * form.width);
         ++holding;
     }
