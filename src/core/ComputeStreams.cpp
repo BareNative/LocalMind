@@ -280,6 +280,14 @@ namespace {
             run->program = &program;
             return dispatchTicket(programQueue, std::move(run));
         }
+        /// The launches go to the stream one by one as they are made: nothing of them can be ready before the values they take.
+        void              prepare(Program program) override { ready = std::move(program); }
+        execution::Ticket submitPrepared() override {
+            if (!ready) throw std::runtime_error("no program was prepared");
+            const auto ticket = submit(*ready);
+            ready.reset();
+            return ticket;
+        }
 
         bool          integerDotProduct() const override { return context->traits().integerDot; }
         bool          productTiles() const override { return context->traits().manyVectors; }
@@ -1025,6 +1033,7 @@ namespace {
         std::uint32_t                                    latent = 0, hidden = 0, codeWords = 0, scaleWords = 0, slotCount = 0, slotsPerArena = 1, pendingExperts = 0;
         bool                                             integerExperts = false, quantize = false, expertsOut = false;
         execution::Ticket                                expertTicket;      // of the outputs collectExperts() will give
+        std::optional<Program>                           ready;             // what submitPrepared() sends
         std::optional<execution::Ticket>                 expertsRunning;    // until its event has been seen
         // Programs
         Memory                                           work;
