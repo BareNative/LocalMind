@@ -54,6 +54,7 @@ module;
 #endif
 module lm.engine;
 import lm.compute;
+import lm.execution;
 import lm.expertcache;
 import lm.insight;
 import lm.routes;
@@ -452,13 +453,52 @@ namespace {
         void endExperts(Block& b, Routed& routed, float* out);
         void routedExperts(Block& b, const float* shortcut, float* out);
         void route(Block& b, const float* in, std::vector<std::uint32_t>& order, std::vector<float>& weight, std::vector<float>& latent);
+        /// The choice route() makes from the logits of its products, whose latent input is in `latent`.
+        void choose(Block& b, const float* routerLogits, std::vector<std::uint32_t>& order, std::vector<float>& weight, std::vector<float>& latent);
         void computeExpert(const Expert& expert, const float* latent, float* hidden, float* out);
+        /// Tells the experts of a token that the device cache holds, and their slots, from the others, and counts both.
+        std::vector<std::uint32_t> findCached(std::size_t layer, const std::vector<std::uint32_t>& order, std::vector<std::uint32_t>& cached, std::vector<std::uint32_t>& missing);
         void submitCached(std::size_t layer, const std::vector<std::uint32_t>& order, const float* latent, std::vector<std::uint32_t>& cached, std::vector<std::uint32_t>& missing);
         void collectCached(const std::vector<std::uint32_t>& cached, std::vector<float>& outputs);
         /// With `held`: the experts of `missing`, in its order, as the store holds them; else they are asked for again.
         void admit(Block& b, std::size_t layer, const std::vector<std::uint32_t>& order, const std::vector<std::uint32_t>& missing, const experts::Store::Batch* held);
         void mixExperts(Block& b, const std::vector<std::uint32_t>& order, const std::vector<float>& weight, const std::vector<float>& outputs, float* out);
+        /// The same up to the projection back to the model width, whose input is `normed` (g.latent values).
+        void mixLatent(Block& b, const std::vector<std::uint32_t>& order, const std::vector<float>& weight, const std::vector<float>& outputs, float* normed);
+        /// Floats of the working memory that a token of a chunk takes for its experts on the device.
+        std::size_t expertRow() const { return g.latent + g.expertsPerToken * (3 + g.expertHidden + g.latent) + compute::Program::routedScratch(static_cast<std::uint32_t>(g.expertsPerToken)); }
         void routedExpertsChunk(Block& b, std::size_t count, const float* in, float* out);
+        /// The experts the device holds for the tokens of a chunk, one program for up to devicePiece tokens. The last one is not
+        /// waited for until collect(), so that the host computes the other experts beside it.
+        class DeviceExperts {
+        public:
+            explicit DeviceExperts(NemoChonk& engine) : engine(engine) {}
+            ~DeviceExperts() {   // left before collect(): nobody wants the outputs
+                if (sent) engine.device->cancel(ticket);
+            }
+            DeviceExperts(const DeviceExperts&)            = delete;
+            DeviceExperts& operator=(const DeviceExperts&) = delete;
+
+            /// The experts in `slots`, on `latent`; `cached` says where each output goes among those of the token (`outputs`). Both
+            /// vectors of the token must stay as they are until collect().
+            void add(const std::vector<std::uint32_t>& slots, const std::vector<float>& latent, std::vector<std::uint32_t> cached, std::vector<float>& outputs);
+            void send();
+            void collect();
+
+        private:
+            struct Token {
+                std::vector<float>         slots, made;
+                std::vector<std::uint32_t> cached;
+                const std::vector<float>*  latent  = nullptr;
+                std::vector<float>*        outputs = nullptr;
+            };
+            NemoChonk&         engine;
+            std::vector<Token> tokens;
+            execution::Ticket  ticket;
+            bool               sent = false;
+        };
+        /// Whether the device can take the experts of a chunk in programs: float experts, with room for a piece of tokens.
+        bool expertsInPrograms() const { return cache.enabled() && !integerExperts && deviceScratchFloats >= devicePiece * expertRow(); }
         /// The hidden state the trunk's head reads, from the residual streams: what the drafter is fed.
         void readOut(const float* of, float* out);
         /// The input of the drafter at a position: what its mixer reads (`normed`) and its residual stream (`stream`).
@@ -494,6 +534,7 @@ namespace {
         compute::Address                                  deviceScratch = 0;   // of the working memory, after the states
         compute::Address                                  deviceToken = 0;     // what tokenOnDevice() keeps there, before the scratch
         bool                                              tokenPrograms = false;
+        std::size_t                                       deviceScratchFloats = 0;   // of the working memory, from deviceScratch on
         std::size_t                                       tokenWindow   = 0;   // blocks a program of tokenOnDevice records ahead; 0: all of them
         std::vector<compute::StoreId>                     journalStores;       // reserved at load: the journal of multi-token prediction
         std::unique_ptr<experts::Store>                   store;   // none: the experts are read from the mapped files
@@ -1474,7 +1515,12 @@ namespace {
         std::size_t recurrent = 0;
         for (const Block* b : mixers) recurrent += stateSize(*b);
         const std::size_t   kept  = drafter ? draftDepth : 0;   // journal stores of multi-token prediction
-        const std::uint64_t bytes = (states + recurrent * (kept) + resident + piece) * sizeof(float) + constants;
+        const auto          total = [&] { return (states + recurrent * (kept) + resident + piece) * sizeof(float) + constants; };
+        // Room for the experts of a chunk (DeviceExperts), if the budget has it: on Nano a little less than the sublayers above take.
+        const std::size_t   alone = piece;
+        if (!integerExperts && std::ranges::any_of(blocks, [](const Block& b) { return b.feedForward == 2; })) piece = std::max(piece, devicePiece * expertRow());
+        if (total() > budget) piece = alone;
+        const std::uint64_t bytes = total();
         if (bytes > budget) {
             // The caches are what takes room: shorter ones first, then none, rather than leave the other sublayers on the host.
             if (!attentions.empty()) placePrograms(budget, capacity > 1024 ? capacity / 2 : 0);
@@ -1544,6 +1590,7 @@ namespace {
         deviceStateSize      = 1 + recurrent;
         deviceToken          = at;
         deviceScratch        = at + static_cast<compute::Address>(resident);
+        deviceScratchFloats  = piece;
         tokenPrograms        = whole;
         budget -= bytes;
     }
@@ -1997,14 +2044,18 @@ namespace {
         const auto            routerLogits = frame.floats(g.experts);
         latent.resize(g.latent);
         products({{&b.gate, in, routerLogits.data()}, {&b.down, in, latent.data()}});   // router logits stay FP32
+        choose(b, routerLogits.data(), order, weight, latent);
+    }
+
+    void NemoChonk::choose(Block& b, const float* routerLogits, std::vector<std::uint32_t>& order, std::vector<float>& weight, std::vector<float>& latent) {
         for (auto& e : latent) e = roundBf16(e);
         order.resize(g.expertsPerToken);
         weight.resize(g.expertsPerToken);
-        kernels::routeExperts(routerLogits.data(), b.routerBias, g.experts, g.expertsPerToken, g.biasOnScores, g.routedScale, order.data(), weight.data());
+        kernels::routeExperts(routerLogits, b.routerBias, g.experts, g.expertsPerToken, g.biasOnScores, g.routedScale, order.data(), weight.data());
         if (fixed && !b.drafter)
             if (const auto* wanted = fixed->take(routing, static_cast<std::size_t>(b.moeIndex), order)) {
                 order = *wanted;
-                kernels::expertWeights(routerLogits.data(), order.data(), order.size(), g.routedScale, weight.data());
+                kernels::expertWeights(routerLogits, order.data(), order.size(), g.routedScale, weight.data());
             }
         // The experts read an FP8 activation, unless they quantise it to int8 themselves: not both roundings in a row.
         if (quantize && !integerExperts) kernels::fakeQuantFp8(latent.data(), g.latent, 32);
@@ -2035,8 +2086,7 @@ namespace {
         kernels::matvecMxfp4(expert.w2, expert.s2, g.latent, g.expertHidden, hidden, out);
     }
 
-    /// Experts of the token present in the device cache are started there; `cached` and `missing` are indices into `order`.
-    void NemoChonk::submitCached(std::size_t layer, const std::vector<std::uint32_t>& order, const float* latent, std::vector<std::uint32_t>& cached, std::vector<std::uint32_t>& missing) {
+    std::vector<std::uint32_t> NemoChonk::findCached(std::size_t layer, const std::vector<std::uint32_t>& order, std::vector<std::uint32_t>& cached, std::vector<std::uint32_t>& missing) {
         std::vector<std::uint32_t> slots;
         for (std::size_t k = 0; k < g.expertsPerToken; ++k) {
             if (const auto slot = cache.slotOf(layer, order[k]); slot >= 0) {
@@ -2046,14 +2096,19 @@ namespace {
             else
                 missing.push_back(static_cast<std::uint32_t>(k));
         }
-        if (!slots.empty()) {
-            const auto sent = probe.transfer(timeline::Queue::deviceExperts, timeline::Domain::ram, timeline::Domain::vram, g.latent * sizeof(float));
-            device->submitExperts(slots, latent);
-        }
         counters.expertHits += slots.size();
         counters.expertBytesVram += slots.size() * bytesPerExpert();
         counters.expertMisses += cache.enabled() ? missing.size() : 0;
         if (recorder) recorder->lookup(routing, layer, order, cached);
+        return slots;
+    }
+
+    /// Experts of the token present in the device cache are started there; `cached` and `missing` are indices into `order`.
+    void NemoChonk::submitCached(std::size_t layer, const std::vector<std::uint32_t>& order, const float* latent, std::vector<std::uint32_t>& cached, std::vector<std::uint32_t>& missing) {
+        const auto slots = findCached(layer, order, cached, missing);
+        if (slots.empty()) return;
+        const auto sent = probe.transfer(timeline::Queue::deviceExperts, timeline::Domain::ram, timeline::Domain::vram, g.latent * sizeof(float));
+        device->submitExperts(slots, latent);
     }
 
     void NemoChonk::collectCached(const std::vector<std::uint32_t>& cached, std::vector<float>& outputs) {
@@ -2110,6 +2165,13 @@ namespace {
     /// The weighted sum of the experts' outputs, the norm and the projection back to the model width.
     void NemoChonk::mixExperts(Block& b, const std::vector<std::uint32_t>& order, const std::vector<float>& weight, const std::vector<float>& outputs, float* out) {
         scratch::Arena::Frame frame(temporaries);
+        const auto            normed = frame.floats(g.latent);
+        mixLatent(b, order, weight, outputs, normed.data());
+        linear(b.up, normed.data(), out);
+    }
+
+    void NemoChonk::mixLatent(Block& b, const std::vector<std::uint32_t>& order, const std::vector<float>& weight, const std::vector<float>& outputs, float* normed) {
+        scratch::Arena::Frame frame(temporaries);
         const auto            mixed = frame.floats(g.latent);
         if (!b.drafter) {
             for (std::size_t k = 0; k < g.expertsPerToken; ++k) ++usage[static_cast<std::size_t>(b.moeIndex)][order[k]];
@@ -2120,10 +2182,7 @@ namespace {
             counters.expertReads += g.expertsPerToken;
             counters.expertBytes += g.expertsPerToken * (g.expertHidden * g.latent + g.expertHidden * g.latent / 16);
         }
-
-        const auto         normedLatent = frame.floats(g.latent);
-        kernels::rmsNorm(mixed.data(), b.latentNorm, g.latent, g.normEpsilon, normedLatent.data());
-        linear(b.up, normedLatent.data(), out);
+        kernels::rmsNorm(mixed.data(), b.latentNorm, g.latent, g.normEpsilon, normed);
     }
 
 
@@ -2399,25 +2458,86 @@ namespace {
         endExperts(b, routed, out);
     }
 
+    void NemoChonk::DeviceExperts::add(const std::vector<std::uint32_t>& slots, const std::vector<float>& latent, std::vector<std::uint32_t> cached, std::vector<float>& outputs) {
+        if (slots.empty()) return;
+        if (tokens.size() == devicePiece) {   // the working memory holds no more
+            send();
+            collect();
+        }
+        Token& token = tokens.emplace_back();
+        for (const auto slot : slots) token.slots.push_back(std::bit_cast<float>(slot));
+        token.made.resize(slots.size() * engine.g.latent);
+        token.cached  = std::move(cached);
+        token.latent  = &latent;
+        token.outputs = &outputs;
+    }
+
+    void NemoChonk::DeviceExperts::send() {
+        if (tokens.empty()) return;
+        const auto       latent = static_cast<std::uint32_t>(engine.g.latent), hidden = static_cast<std::uint32_t>(engine.g.expertHidden);
+        compute::Program program;
+        compute::Address at = engine.deviceScratch;
+        for (auto& token : tokens) {
+            const auto k = static_cast<std::uint32_t>(token.slots.size());
+            // Each token has its own rows: its steps wait for none of another token's.
+            const compute::Address latentAt = at, chosenAt = latentAt + latent, hiddenAt = chosenAt + 3 * k, outputsAt = hiddenAt + k * hidden, scratchAt = outputsAt + k * latent;
+            at += static_cast<compute::Address>(engine.expertRow());
+            program.upload(token.latent->data(), latentAt, latent);
+            program.upload(token.slots.data(), chosenAt + k, k);   // of what route() would leave there, the products only read the slots
+            program.routedProducts(chosenAt, k, latentAt, hiddenAt, outputsAt, scratchAt);
+            program.download(outputsAt, token.made.data(), k * latent);
+        }
+        const auto span = engine.probe.transfer(timeline::Queue::deviceExperts, timeline::Domain::ram, timeline::Domain::vram, tokens.size() * latent * sizeof(float));
+        ticket = engine.device->submit(program);
+        sent   = true;
+    }
+
+    void NemoChonk::DeviceExperts::collect() {
+        if (!sent) return;
+        std::size_t made = 0;
+        for (const auto& token : tokens) made += token.made.size();
+        {
+            const auto wait = engine.probe.wait(timeline::Queue::deviceExperts, made * sizeof(float), timeline::Domain::vram, timeline::Domain::ram);
+            sent            = false;
+            engine.device->wait(ticket);
+        }
+        const std::size_t latent = engine.g.latent;
+        for (const auto& token : tokens)
+            for (std::size_t i = 0; i < token.cached.size(); ++i) std::copy_n(token.made.data() + i * latent, latent, token.outputs->data() + token.cached[i] * latent);
+        tokens.clear();
+    }
+
     /// The routed experts of a chunk of tokens at once: every expert the chunk needs is read once and applied to all the tokens that
-    /// chose it, instead of once per token. Each token gets exactly what routedExperts gives it.
+    /// chose it, instead of once per token. The products of the router, the experts of the device and the projection back each take
+    /// all the tokens in one submission (docs/adr/0091). Each token gets exactly what routedExperts gives it.
     void NemoChonk::routedExpertsChunk(Block& b, std::size_t count, const float* in, float* out) {
         struct Route {
             std::vector<std::uint32_t> order, missing;
             std::vector<float>         weight, latent, outputs;
         };
-        std::vector<Route> routes(count);
-        const auto         layer = static_cast<std::size_t>(b.moeIndex);
+        std::vector<Route>    routes(count);
+        const auto            layer = static_cast<std::size_t>(b.moeIndex);
+        scratch::Arena::Frame frame(temporaries);
+        const auto            routerLogits = frame.floats(count * g.experts), latentsIn = frame.floats(count * g.latent);
+        productsChunk(count, {{&b.gate, in, routerLogits.data()}, {&b.down, in, latentsIn.data()}});
+        const bool    together = expertsInPrograms();
+        DeviceExperts onDevice(*this);
         for (std::size_t t = 0; t < count; ++t) {
             auto& r = routes[t];
             routing = fed.size() + t;
-            route(b, in + t * g.dim, r.order, r.weight, r.latent);
+            r.latent.assign(latentsIn.data() + t * g.latent, latentsIn.data() + (t + 1) * g.latent);
+            choose(b, routerLogits.data() + t * g.experts, r.order, r.weight, r.latent);
             r.outputs.assign(g.expertsPerToken * g.latent, 0.0F);
             std::vector<std::uint32_t> cached;
-            submitCached(layer, r.order, r.latent.data(), cached, r.missing);
+            if (together) {
+                const auto slots = findCached(layer, r.order, cached, r.missing);
+                onDevice.add(slots, r.latent, cached, r.outputs);
+            }
+            else submitCached(layer, r.order, r.latent.data(), cached, r.missing);
             if (insight) insight->experts(routing, layer, r.order, r.weight, cached);
-            collectCached(cached, r.outputs);
+            if (!together) collectCached(cached, r.outputs);
         }
+        onDevice.send();   // the experts it lacks are computed here meanwhile
         // Expert by expert: (token, position among its experts) of every use of an expert the device does not hold.
         std::map<std::uint32_t, std::vector<std::pair<std::uint32_t, std::uint32_t>>> uses;
         for (std::size_t t = 0; t < count; ++t)
@@ -2425,9 +2545,9 @@ namespace {
         std::vector<const std::pair<const std::uint32_t, std::vector<std::pair<std::uint32_t, std::uint32_t>>>*> jobs;
         for (const auto& use : uses) jobs.push_back(&use);
         // Through the store, as many experts at a time as its arena holds.
-        const std::size_t together = store ? store->capacity() : std::max<std::size_t>(jobs.size(), 1);
-        for (std::size_t first = 0; first < jobs.size(); first += together) {
-            const std::size_t     some = std::min(together, jobs.size() - first);
+        const std::size_t batch = store ? store->capacity() : std::max<std::size_t>(jobs.size(), 1);
+        for (std::size_t first = 0; first < jobs.size(); first += batch) {
+            const std::size_t     some = std::min(batch, jobs.size() - first);
             experts::Store::Batch held;
             if (store) {
                 std::vector<std::uint32_t> keys;
@@ -2485,14 +2605,17 @@ namespace {
             });
             checkRead(lost);
         }
+        onDevice.collect();
         counters.expertBytesRam += jobs.size() * bytesPerExpert();   // each expert is read once for the tokens that chose it
+        const auto normed = frame.floats(count * g.latent);
         for (std::size_t t = 0; t < count; ++t) {
             replacementsLeft = allowance[t];   // the allowance of a token is for all its layers, as when it is read alone
             routing          = fed.size() + t;
             admit(b, layer, routes[t].order, routes[t].missing, nullptr);
             allowance[t] = replacementsLeft;
-            mixExperts(b, routes[t].order, routes[t].weight, routes[t].outputs, out + t * g.dim);
+            mixLatent(b, routes[t].order, routes[t].weight, routes[t].outputs, normed.data() + t * g.latent);
         }
+        linearChunk(b.up, count, normed.data(), out);
         countStorageReads();
     }
 
