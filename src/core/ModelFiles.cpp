@@ -157,8 +157,13 @@ namespace {
 }   // namespace
 
 std::string denseRefusal(const Json& p) {
-    for (const char* key : {"quantization_config", "moe", "q_lora_rank", "kv_lora_rank", "qk_rope_head_dim", "qk_nope_head_dim", "v_head_dim"})
-        if (p.contains(key) && !p[key].isNull()) return key;
+    const auto given = [&](const char* key) { return p.contains(key) && !p[key].isNull(); };
+    if (given("quantization_config")) return "quantization_config";
+    // Latent attention and routed experts come together, in the Mistral layout: one without the other is another model.
+    const bool mixture = given("moe") && given("kv_lora_rank") && p.contains("n_layers");
+    for (const char* key : {"moe", "q_lora_rank", "kv_lora_rank", "qk_rope_head_dim", "qk_nope_head_dim", "v_head_dim"})
+        if (given(key) != mixture) return key;
+    if (mixture && given("sliding_window")) return "sliding_window";   // the latent attention reads every position
     const Json& quantization = p["quantization"];
     if (!quantization.isNull() && (quantization["qformat_weight"].asString() != "fp8_e4m3" || quantization["qscheme_act"].asString() != "TENSOR")) return "quantization";
     return {};
@@ -328,11 +333,19 @@ Architecture detectArchitecture(const Json& p, const std::vector<File>& files) {
         a.contextLength = static_cast<std::uint64_t>(p["max_position_embeddings"].asInt(p["max_seq_len"].asInt(32768)));
         a.multimodal    = p.contains("vision_encoder") && !p["vision_encoder"].isNull();
         if (p.contains("moe") && !p["moe"].isNull()) {
-            a.family          = Family::unknown;
-            a.familyName      = "Mistral MoE (non pris en charge)";
+            const bool latent = denseRefusal(p).empty();
+            a.family          = latent ? Family::mistralMixture : Family::unknown;
+            a.familyName      = latent ? "Mistral Small 4" : "Mistral MoE (non pris en charge)";
             a.expertsPerLayer = static_cast<std::uint32_t>(p["moe"]["num_experts"].asInt());
             a.expertsPerToken = static_cast<std::uint32_t>(p["moe"]["num_experts_per_tok"].asInt());
             a.supportNote     = "cette architecture à mélange d'experts n'est pas encore prise en charge";
+            if (latent) {
+                a.moeLayers     = a.layers;
+                a.sharedExperts = static_cast<std::uint32_t>(p["moe"]["num_shared_experts"].asInt());
+                a.description   = std::to_string(a.layers) + " couches à attention latente, largeur " + std::to_string(a.dim) + ", " + std::to_string(a.expertsPerLayer) + " experts par couche (" +
+                                std::to_string(a.expertsPerToken) + " routés + " + std::to_string(a.sharedExperts) + " partagé par token)";
+                supportDense(a, p, files);
+            }
         }
         else {
             a.family      = Family::mistralDense;
@@ -386,13 +399,14 @@ WeightClass classify(const Tensor& tensor, Family family) {
         if (startsWith(name, "layers.") && name.find(".experts.") != std::string_view::npos) return WeightClass::expert;
         return WeightClass::trunk;
     }
+    if (family == Family::mistralMixture) return startsWith(name, "layers.") && name.find(".experts.") != std::string_view::npos ? WeightClass::expert : WeightClass::trunk;
     if (indexAfter(name, "layers.") >= 0 || indexAfter(name, "model.layers.") >= 0) return WeightClass::layer;
     return WeightClass::trunk;
 }
 
 WeightSummary summarize(const std::vector<Tensor>& tensors, const Architecture& architecture) {
     WeightSummary s;
-    if (architecture.family != Family::nemochonk) s.layerBytes.assign(architecture.layers, 0);
+    if (architecture.family != Family::nemochonk && architecture.family != Family::mistralMixture) s.layerBytes.assign(architecture.layers, 0);
     // A matrix stored in BF16 beside a `qscale_weight` is fake-quantised: it packs losslessly to FP8 with block scales,
     // which is how it is kept in VRAM. Matrices without scales (the linear-attention projections, the head) stay BF16.
     std::set<std::string_view> scaled;

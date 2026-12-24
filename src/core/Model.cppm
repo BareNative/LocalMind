@@ -50,6 +50,7 @@ enum class WeightClass {
 enum class Family {
     nemochonk,      // Mistral 5 Nano / Flash: hybrid GDP + sparse attention, latent MXFP4 MoE, wide residual, MTP
     mistralDense,   // Mistral 7B, Nemo, Small 3.x, Ministral: dense decoder, Mistral or Hugging Face layout
+    mistralMixture, // Mistral Small 4: latent attention, routed experts beside a shared one, FP8 (Mistral layout)
     gguf,           // a GGUF file of any architecture
     unknown,
 };
@@ -146,7 +147,7 @@ ModelInfo inspectDirectory(const std::string& directory, const std::string& repo
 
 Json toJson(const ModelInfo& info);
 /// The member of a dense model's configuration that asks for something the dense engine does not compute; empty when there is none.
-/// FP8 weights with one scale per matrix, YaRN and `llama_4_scaling` are read in the Mistral layout.
+/// FP8 weights with one scale per matrix, YaRN, `llama_4_scaling`, and latent attention with routed experts are read in the Mistral layout.
 std::string denseRefusal(const Json& parameters);
 const char* dtypeName(DType dtype);
 std::uint32_t dtypeBytes(DType dtype);
