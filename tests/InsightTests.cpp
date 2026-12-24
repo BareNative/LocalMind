@@ -89,6 +89,28 @@ bool readsTheAnswers(lm::engine::Engine& engine, const insight::Probe& probe, co
     return true;
 }
 
+/// Whether an answer stays the same when a view reads the states of a token after each one that comes. The probe keeps the states.
+bool answersWhileRead(lm::engine::Engine& engine, const insight::Probe& probe) {
+    lm::engine::SamplingOptions options;
+    options.maxTokens   = 12;
+    options.temperature = 0;
+    const auto answer   = [&](bool reading) {
+        std::vector<std::int32_t> ids;
+        bool                      whole = true;
+        engine.restartCaches();
+        engine.generate({{"user", "When is the library open?"}}, options, [&](const lm::engine::TokenEvent& event) {
+            ids.push_back(event.id);
+            const auto kept = probe.since(0, 0, 1U << 12);
+            if (reading) whole = whole && !kept.tokens.empty() && engine.readStates(probe.states(kept.opened, kept.tokens.back().position), 3).size() == probe.shape().layers;
+            return true;
+        });
+        return std::pair{ids, whole};
+    };
+    (void)answer(false);   // the counts of use the cache reads are then the same for the two that follow
+    const auto alone = answer(false), read = answer(true);
+    return alone.first.size() > 1 && read.first == alone.first && read.second;
+}
+
 /// Every figure of a token is there: a norm is positive, the weights of a layer are in (0, 1] and its experts differ.
 bool filled(const std::vector<insight::Token>& tokens, const insight::Shape& shape) {
     return std::ranges::all_of(tokens, [&](const auto& token) {
@@ -274,6 +296,8 @@ const Scenario onCpu{"A probe on the CPU shows the same token by token and in on
             for (const auto& word : cloud.words) text += word;
             expect(cloud.positions.size() == ids.size() && text == "When is the library open?", "each token comes with its text");
             expect(readsTheAnswers(*engine, probe, plain), "what the head reads after the last layer is what the engine answers");
+            expect(answersWhileRead(*engine, probe), "an answer is the same when its states are read as it comes");
+            (void)oneByOne(*engine, ids);
             const auto opened = probe.since(0, 0, 0).opened;
             const auto last   = probe.states(opened, ids.size() - 1);
             engine->restartCaches();
@@ -330,6 +354,7 @@ const Scenario onDevice{"A probe on a device shows what the CPU computes, and ch
                         probe.keepStates(1U << 24);
                         expect(oneByOne(*engine, ids) == plain, "with the states too, the same logits");
                         expect(readsTheAnswers(*engine, probe, plain), "what the head reads after the last layer is what the engine answers");
+                        expect(answersWhileRead(*engine, probe), "an answer is the same when its states are read as it comes");
                         ++tested;
                     }
                 }
