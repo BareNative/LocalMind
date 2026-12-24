@@ -242,6 +242,13 @@ const Scenario states{"A probe keeps the states of the last tokens within the me
             probe.end();
             expect(probe.stateCapacity() == 0 && probe.cloud(0).words.empty() && probe.states(opened, 7).empty(), "memory for no token keeps none, nor its text");
             probe.keepStates(0);
+            probe.begin(8, 1);
+            probe.word(8, "word 8");
+            probe.keepStates(2 * 2 * 3 * sizeof(float));   // between the text of a token and its layers
+            for (std::size_t l = 0; l < 2; ++l) probe.state(8, l, std::vector<float>{8, 0, 1});
+            probe.end();
+            expect(probe.states(opened, 8).empty() && probe.cloud(0).words.empty(), "a view that comes while a token is read does not see it without its text");
+            probe.keepStates(0);
             expect(probe.states(opened, 5).empty() && probe.cloud(0).words.empty() && probe.tokens().size() == 8, "without a view the states and the words are forgotten, the figures stay");
         });
     });

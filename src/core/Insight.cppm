@@ -112,8 +112,9 @@ public:
 private:
     struct Kept {
         Token              token;
+        bool               named = false;   // its text was given: states are only kept with it
         std::string        word;
-        std::vector<float> states;   // empty when they are not kept
+        std::vector<float> states;          // empty when they are not kept
     };
     void        cut(std::uint64_t position);
     Kept*       find(std::uint64_t position);
