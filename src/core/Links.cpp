@@ -43,6 +43,7 @@ const char* name(LinkLoad load) {
     switch (load) {
     case LinkLoad::idle: return "idle";
     case LinkLoad::compute: return "compute";
+    case LinkLoad::deviceCompute: return "deviceCompute";
     case LinkLoad::storage: return "storage";
     case LinkLoad::reverse: return "reverse";
     }
