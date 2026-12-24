@@ -200,6 +200,7 @@ const Scenario states{"A probe keeps the states of the last tokens within the me
     given("two layers of three values and room for two tokens", [] {
         then("the oldest states give way, a token read again starts afresh, and the end of the view forgets them all", [] {
             insight::Probe probe(8);
+            expect(!probe.cloud(0).same, "a view that knows nothing is never told that nothing changed");
             probe.open({.layers = 2, .streams = 1, .routedLayers = 0, .expertsPerToken = 0, .experts = 0, .width = 3});
             const auto opened = probe.since(0, 0, 0).opened;
             const auto read   = [&](std::uint64_t position) {

@@ -126,7 +126,7 @@ private:
     Shape              form;
     std::deque<Kept>   kept;
     std::size_t        holding = 0;   // of `kept`, those with their states
-    std::uint64_t      changes = 0;   // of the states a view can see
+    std::uint64_t      changes = 1;   // of the states a view can see; 0 is a view that knows none
     std::atomic<std::uint64_t> stateBytes{0};
     std::uint64_t      openings = 0, begun = 0, complete = 0;   // serials: the last one begun, the last one whose figures are all there
 };
