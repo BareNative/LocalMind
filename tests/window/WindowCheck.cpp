@@ -185,6 +185,7 @@ struct Check {
         std::printf("  effects: %s\n", effectsSection.c_str());
         expect(number(effectsSection, "rows") >= 2 && number(effectsSection, "gains") >= 1 && number(effectsSection, "losses") == 1,
                "the effect of each setting alone shows its gains and its losses");
+        expect(number(effectsSection, "verdicts") == 2 && number(effectsSection, "unmeasured") == 1, "and says why each value was kept or not, or could not be measured");
         capture("effects");
 
         if (reports.next("listening", 10s).empty()) {
@@ -231,12 +232,12 @@ void writeBenchmarkFixture(const fs::path& home) {
                ",\"peakRamBytes\":" + std::to_string(ram) + ",\"vramBytes\":" + std::to_string(vram) + ",\"stable\":true}";
     };
     const std::string context = R"({"machine":{"cpu":"Another processor","cores":4,"memoryGiB":16,"gpus":[]},"model":{"repository":"localmind/mock","revision":"","bytes":0},"version":"0.0.0","promptSet":1})";
-    const std::string effects = R"({"promptChunk":[{"value":8,"over":32,"prompt":1.2,"generation":1.0,"ramBytes":0,"vramBytes":0,"diverged":false},)"
-                                R"({"value":128,"over":32,"prompt":0.8,"generation":0.99,"ramBytes":1073741824,"vramBytes":0,"diverged":false}]})";
+    const std::string effects = R"({"promptChunk":[{"value":8,"over":32,"prompt":1.2,"generation":1.0,"ramBytes":0,"vramBytes":0,"diverged":false,"kept":true,"reason":"Lecture du prompt 20 % plus rapide qu'avec 32."},)"
+                                R"({"value":128,"over":32,"prompt":0.8,"generation":0.99,"ramBytes":1073741824,"vramBytes":0,"diverged":false,"kept":false,"reason":"Lecture du prompt 20 % plus lente qu'avec 32."}]})";
     const std::string search = R"({"level":"quick","promptSet":1,"reference":true,"cancelled":false,"configurations":[)" + config(R"({"device":"cpu","mtp":"off"})", 4, 2, 6LL << 30, 0) + "," +
                                config("{}", 14, 11, 7LL << 30, 14LL << 30) + "," + config(R"({"promptChunk":8})", 16.8, 11, 7LL << 30, 14LL << 30) + "," + config(R"({"promptChunk":128})", 11.2, 10.9, 8LL << 30, 14LL << 30) +
                                R"(],"choice":{"values":{"promptChunk":8},"why":{"promptChunk":{"value":8,"over":32,"use":"prompt","gain":0.2,"reason":"Lecture du prompt 20 % plus rapide qu'avec 32."}},"effects":)" + effects +
-                               R"(,"under":{"device":0,"fixed":{}}}})";
+                               R"(,"unmeasured":{"deviceApi":[{"value":"hip","reason":"Vulkan a calculé à sa place."}]},"under":{"device":0,"fixed":{}}}})";
     const std::string plain  = R"({"level":"quick","promptSet":1,"reference":false,"cancelled":false,"configurations":[)" + config("{}", 13.5, 10.8, 7LL << 30, 14LL << 30) + "]}";
     const auto        record = [&](const std::string& date, const std::string& result) { return "{\"date\":\"" + date + "\",\"context\":" + context + ",\"result\":" + result + "}"; };
     fs::create_directories(home / "results");

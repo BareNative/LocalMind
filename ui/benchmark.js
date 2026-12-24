@@ -250,6 +250,8 @@ export function createBenchmarkPanel(root, call, { models, loaded, changed }) {
     function effects(record) {
         const choice = record.result.choice;
         const rows = Object.entries(choice?.effects ?? {}).flatMap(([id, list]) => list.map(e => ({ id, ...e })));
+        const unmeasured = Object.entries(choice?.unmeasured ?? {}).flatMap(([id, list]) => list.map(e => h("p", { class: "dim small unmeasured" }, `${labels[id] ?? id} = ${valueText(e.value)}, pas mesurée. ${e.reason}`)));
+        if (!rows.length && unmeasured.length) return h("div", {}, ...unmeasured);
         if (!rows.length) return h("p", { class: "dim small" }, record.result.choice ? "Cette mesure n'a gardé aucun essai isolé." : "Cette mesure n'est pas une recherche : lancez « Chercher les réglages les plus rapides » pour voir l'effet de chaque réglage seul.");
         const worst = Math.max(1.05, ...rows.flatMap(r => [r.prompt ?? 1, r.generation ?? 1]), 1 / Math.min(1, ...rows.flatMap(r => [r.prompt ?? 1, r.generation ?? 1])));
         const side = value => {
@@ -260,16 +262,16 @@ export function createBenchmarkPanel(root, call, { models, loaded, changed }) {
                 h("span", { class: "dvalue" }, `${ratio(value)}${loss ? " — perte" : gain ? " — gain" : ""}`));
         };
         const table = h("table", {}, h("caption", { class: "dim small" }, "Valeurs de « Effet de chaque réglage seul »"),
-            h("thead", {}, h("tr", {}, ...["Réglage", "Valeur", "Lecture du prompt", "Génération", "RAM", "VRAM", "Réponse"].map(c => h("th", { scope: "col" }, c)))),
+            h("thead", {}, h("tr", {}, ...["Réglage", "Valeur", "Lecture du prompt", "Génération", "RAM", "VRAM", "Réponse", "Verdict"].map(c => h("th", { scope: "col" }, c)))),
             h("tbody", {}, ...rows.map(r => h("tr", { class: (r.prompt != null && r.prompt < .98) || (r.generation != null && r.generation < .98) ? "loss" : "" },
                 h("th", { scope: "row" }, labels[r.id] ?? r.id), h("td", {}, valueText(r.value)), h("td", { class: "num" }, ratio(r.prompt)), h("td", { class: "num" }, ratio(r.generation)),
-                h("td", { class: "num" }, signedGio(r.ramBytes)), h("td", { class: "num" }, signedGio(r.vramBytes)), h("td", {}, r.diverged ? "différente" : "identique")))));
+                h("td", { class: "num" }, signedGio(r.ramBytes)), h("td", { class: "num" }, signedGio(r.vramBytes)), h("td", {}, r.diverged ? "différente" : "identique"), h("td", {}, r.kept ? `Gardée. ${r.reason}` : r.reason ?? "–")))));
         return h("figure", { class: "chart" }, h("figcaption", {}, h("b", {}, "Effet de chaque réglage seul"),
                 h("span", { class: "dim small" }, "Vitesse de chaque valeur essayée par rapport à ce qui était gardé quand elle l'a été (×1 : aucun effet). Les pertes sont montrées comme les gains.")),
             h("div", { class: "chart-body", role: "img", "aria-label": `Effet de chaque réglage seul : ${rows.length} essais, ${rows.filter(r => (r.generation ?? 1) < .98 || (r.prompt ?? 1) < .98).length} avec une perte.` },
                 ...rows.map(r => h("div", { class: "crow" }, h("div", { class: "clabel" }, `${labels[r.id] ?? r.id} = ${valueText(r.value)}`),
                     h("div", { class: "ctracks" }, h("div", { class: "dlabel dim small" }, "prompt"), side(r.prompt), h("div", { class: "dlabel dim small" }, "génération"), side(r.generation))))),
-            h("details", { open: true }, h("summary", {}, "Tableau des valeurs"), table));
+            h("details", { open: true }, h("summary", {}, "Tableau des valeurs"), table), ...unmeasured);
     }
 
     function exportRecords() {

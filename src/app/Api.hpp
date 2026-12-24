@@ -61,7 +61,7 @@ void onGeneration(std::function<void(const std::string& json)> sink);
 ///   download  {repository}   /   cancel {repository}
 ///   settings  {repository}                     every setting of speed and memory: {settings: [{id, label, type, results, default,
 ///                                              choices, reload, ..., unavailable, manual, value, source, why, effects,
-///                                              pendingReload}], inUse: {id: value}, loaded, devices, memory, warnings}
+///                                              unmeasured, pendingReload}], inUse: {id: value}, loaded, devices, memory, warnings}
 ///   setSetting {repository, id, value | assignment: "id=value"}   chooses a setting by hand for a model, kept in the data directory; "auto" or
 ///                                              null goes back to automatic, {repository, reset: true} does for all. Those that
 ///                                              need no load apply at once. Returns what `settings` does
