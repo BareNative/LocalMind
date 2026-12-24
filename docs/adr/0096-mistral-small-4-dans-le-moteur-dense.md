@@ -26,6 +26,18 @@ Le moteur de Mistral 5 connaît les experts routés, mais ses mixers, ses format
 La référence est `Mistral4ForCausalLM`, que `tools/gen_dense_reference.py` fait tourner sur un petit modèle aléatoire de trois couches et huit experts. Sur ses 16 tokens, l'écart au plus grand des logits
 est de 6·10⁻⁶ pour des valeurs qui montent à 5,8. La carte (Vulkan et HIP) s'écarte du processeur de 10⁻⁶.
 
+Un second modèle aléatoire a les dimensions publiées, mais deux couches seulement (8,7 Go, non conservé). Sur 40 tokens, lire par blocs de 32 donne les bits de la lecture un à un. La carte s'écarte du
+processeur de 0,74 en moyenne quadratique pour des logits de 81, et choisit le même premier token 40 fois sur 40, avec 256 ou 100 experts sur elle. Temps par couche et par token (Ryzen 9 3900X, Radeon AI
+PRO R9700, une génération de 100 tokens par carte et de 48 sur le processeur, machine partagée) :
+
+| Partie | Vulkan | HIP | Processeur |
+|---|---:|---:|---:|
+| Attention | 0,46 ms | 0,45 ms | 1,3 ms |
+| Quatre experts routés | 0,53 ms | 0,83 ms | 4,9 ms |
+| Expert partagé | 0,27 ms | 0,29 ms | 1,1 ms |
+
+Un expert coûte donc neuf fois plus sur le processeur que sur la carte : le débit du vrai modèle dépendra surtout de la part des experts qu'elle garde.
+
 **Les vrais poids n'ont pas été essayés** : la machine de développement n'a pas la place de les recevoir. Leurs en-têtes ont été lus. Tous les tenseurs que le moteur demande y sont, et ceux qu'il ne lit
 pas sont ceux des images. Un point reste à confirmer avec eux : `params.json` dit `apply_scale: false`, mais la référence multiplie les scores de l'attention par (0,1·ln 128 + 1)² ≈ 2,2. Le moteur suit la référence.
 
