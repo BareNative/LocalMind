@@ -236,6 +236,7 @@ namespace {
         void                      setRouteRecorder(routes::Recorder* to) override;
         void                      setFixedRoutes(routes::FixedRoutes* to) override;
         void                      setProbe(insight::Probe* to) override;
+        std::vector<std::vector<Guess>> readStates(std::span<const float> states, std::size_t top) override;
         void                      restartCaches() override;
         bool                      acceptsImages() const override { return seesImages; }
         std::vector<std::int32_t> draft(std::int32_t next) override;
@@ -563,6 +564,9 @@ namespace {
         };
         /// Whether the device can take the experts of a chunk in programs: float experts, with room for a piece of tokens.
         bool expertsInPrograms() const { return cache.enabled() && !integerExperts && deviceScratchFloats >= devicePiece * expertRow(); }
+        /// To the probe: the tokens about to be read, then the residual streams of one of them after a layer.
+        void showTokens(std::span<const std::int32_t> read);
+        void show(std::uint64_t position, std::size_t layer, const float* of);
         /// The hidden state the trunk's head reads, from the residual streams: what the drafter is fed.
         void readOut(const float* of, float* out);
         /// The input of the drafter at a position: what its mixer reads (`normed`) and its residual stream (`stream`).
@@ -919,7 +923,47 @@ namespace {
 
     void NemoChonk::setProbe(insight::Probe* to) {
         insight = to;
-        if (insight != nullptr) insight->open({.layers = blocks.size(), .streams = streams, .routedLayers = usage.size(), .expertsPerToken = g.expertsPerToken, .experts = g.experts});
+        if (insight != nullptr) insight->open({.layers = blocks.size(), .streams = streams, .routedLayers = usage.size(), .expertsPerToken = g.expertsPerToken, .experts = g.experts, .width = g.dim});
+    }
+
+    void NemoChonk::showTokens(std::span<const std::int32_t> read) {
+        insight->begin(fed.size(), read.size());
+        for (std::size_t t = 0; insight->wantsStates() && t < read.size(); ++t) insight->word(fed.size() + t, tokens->piece(read[t], true));
+    }
+
+    void NemoChonk::show(std::uint64_t position, std::size_t layer, const float* of) {
+        insight->streams(position, layer, {of, streams * g.dim});
+        if (!insight->wantsStates()) return;
+        scratch::Arena::Frame frame(temporaries);
+        const auto            read = frame.floats(g.dim);
+        readOut(of, read.data());
+        insight->state(position, layer, read);
+    }
+
+    /// The `top` highest of the logits, with their share of the softmax.
+    static std::vector<Engine::Guess> likeliest(std::span<const float> logits, std::size_t top) {
+        std::vector<Engine::Guess> best(std::min(top, logits.size()));
+        std::vector<std::int32_t>  order(logits.size());
+        std::iota(order.begin(), order.end(), 0);
+        std::ranges::partial_sort(order, order.begin() + static_cast<std::ptrdiff_t>(best.size()), std::greater{}, [&](std::int32_t id) { return logits[static_cast<std::size_t>(id)]; });
+        if (best.empty()) return best;
+        const float highest = logits[static_cast<std::size_t>(order.front())];
+        double      sum     = 0;
+        for (const float v : logits) sum += std::exp(static_cast<double>(v - highest));
+        for (std::size_t k = 0; k < best.size(); ++k) best[k] = {order[k], static_cast<float>(std::exp(static_cast<double>(logits[static_cast<std::size_t>(order[k])] - highest)) / sum)};
+        return best;
+    }
+
+    std::vector<std::vector<Engine::Guess>> NemoChonk::readStates(std::span<const float> states, std::size_t top) {
+        if (states.size() % g.dim != 0) throw std::runtime_error("states of another model");
+        const std::size_t  count = states.size() / g.dim;
+        std::vector<float> all(count * g.vocabulary);
+        productsChunk(count, {{&head, states.data(), all.data()}});
+        std::vector<std::vector<Guess>> out(count);
+        kernels::parallelFor(count, 1, [&](std::size_t begin, std::size_t end) {
+            for (std::size_t n = begin; n < end; ++n) out[n] = likeliest(std::span<const float>(all).subspan(n * g.vocabulary, g.vocabulary), top);
+        });
+        return out;
     }
 
     void NemoChonk::setRouteRecorder(routes::Recorder* to) {
@@ -2428,7 +2472,7 @@ namespace {
 
             const std::uint32_t stoppedAt = std::bit_cast<std::uint32_t>(flag[0]);
             const std::size_t   halted    = stoppedAt == 0 ? end : stoppedAt - 1;
-            for (std::size_t i = next; insight && i < halted; ++i) insight->streams(routing, i, std::span<const float>(seen).subspan(i * width, width));
+            for (std::size_t i = next; insight && i < halted; ++i) show(routing, i, seen.data() + i * width);
             // What the blocks that ran asked of the host, in their order. With `ahead` the block of the stop has only routed.
             for (std::size_t i = next; i < end && (ahead ? i < halted : i <= halted); ++i) {
                 Block& b = blocks[i];
@@ -2746,7 +2790,7 @@ namespace {
         // The token that follows the previous position is now known: the drafter caches it.
         if (drafter && !fed.empty()) drafterCommit(token, drafter->hidden.data());
 
-        if (insight) insight->begin(fed.size(), 1);
+        if (insight) showTokens({&token, 1});
 
         const bool whole = wholeTokenOnDevice(1);
         if (whole) tokenOnDevice(keep, chunk);
@@ -2773,7 +2817,7 @@ namespace {
         Walk              walk(*this, count, state, journaled);
         for (std::size_t i = 0; i < blocks.size(); ++i) {
             runBlock(blocks[i], static_cast<std::int32_t>(i), walk);
-            for (std::size_t t = 0; insight && t < count; ++t) insight->streams(fed.size() + t, i, {state + t * width, width});
+            for (std::size_t t = 0; insight && t < count; ++t) show(fed.size() + t, i, state + t * width);
         }
     }
 
@@ -2919,7 +2963,7 @@ namespace {
             for (std::size_t s = 0; s < streams; ++s)
                 for (std::size_t i = 0; i < g.dim; ++i) state[t * width + s * g.dim + i] = bf16ToFloat(row[i]);
         }
-        if (insight) insight->begin(fed.size(), count);
+        if (insight) showTokens(chunk);
         layerByLayer(count, state.data(), logitsOut != nullptr);
         if (insight) insight->end();
         if (drafter) {
