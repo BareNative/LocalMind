@@ -207,6 +207,7 @@ vaut plus quand l'un d'eux a changé. Rien ne quitte la machine.
 l'emporte au-delà de la dispersion des courses. Les chargements suivants appliquent ce choix, sous ce que vous fixez vous-même,
 et seulement tant que la machine, les pilotes, le modèle et la version sont ceux de la mesure. Les réglages qui changent les
 réponses ne sont jamais choisis à votre place.
+La recherche essaie aussi HIP, CUDA ou Metal quand LocalMind a été construit avec eux et qu'ils pilotent le GPU choisi.
 
 La section Réglages de l'interface montre chaque réglage sur la partie de la machine qu'il touche (processeur, mémoire, GPU,
 stockage), avec un dessin de ce qu'il fait, s'il peut changer les réponses, la valeur en usage et ce que la dernière recherche

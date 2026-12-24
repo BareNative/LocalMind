@@ -209,6 +209,7 @@ B A, y `--trace-overhead` mide lo que cuesta registrar una traza. El [protocolo]
 más allá de la dispersión de las pasadas. Las cargas siguientes aplican esa elección, por debajo de lo que usted fije, y solo
 mientras la máquina, los controladores, el modelo y la versión sean los de la medición. Los ajustes que cambian las respuestas
 nunca se eligen por usted.
+La búsqueda prueba también HIP, CUDA o Metal si LocalMind se compiló con ellos y controlan la GPU elegida.
 
 La sección Ajustes de la interfaz muestra cada ajuste sobre la parte de la máquina en la que actúa (procesador, memoria, GPU,
 almacenamiento), con un dibujo de lo que hace, si puede cambiar las respuestas, el valor en uso y lo que la última búsqueda

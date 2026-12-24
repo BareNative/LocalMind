@@ -143,6 +143,48 @@ const Scenario searching{"The automatic choice keeps the values that are clearly
     });
 }};
 
+const Scenario searchingApis{"The automatic choice tries the APIs that drive the adapter beside Vulkan", [] {
+    given("an adapter HIP drives too, faster than Vulkan", [&] {
+        const auto speeds = [](const settings::Values& v, std::size_t) {
+            Speeds s;
+            if (v.get("deviceApi").asString() == "hip") s.generation = 20;
+            return s;
+        };
+        const auto searched = [&](int drivenByHip, bool fallsBack, Json& tried) {   // the adapter in use is 1, not the planner's
+            settings::Context context;
+            context.gpu        = true;
+            context.adapter    = 0;
+            context.cores      = 4;
+            context.hip        = true;   // LocalMind was built with it
+            context.nativeApis = [&](int adapter) { return adapter == drivenByHip ? std::vector<std::string>{"hip"} : std::vector<std::string>{}; };
+            bench::Session session({"tiny", {{"one", "?"}}, 8, 0, 2}, [&](const settings::Values& values) {
+                const bool hip = values.get("deviceApi").asString() == "hip" && !fallsBack;
+                return bench::Loaded{std::make_unique<TimedEngine>(speeds, values), Json::object().set("device", 1).set("deviceApi", hip ? "hip" : "vulkan")};
+            });
+            return optimise::search(session, context, {}, tried);
+        };
+        const auto asksHip = [](const Json& tried) { return std::ranges::any_of(tried.items(), [](const Json& c) { return c["settings"]["deviceApi"].asString() == "hip"; }); };
+        then("HIP is chosen, and what was measured with it is left out of a load that asks for Vulkan", [&] {
+            Json       tried  = Json::array();
+            const Json choice = searched(1, false, tried);
+            expect(choice["values"]["deviceApi"].asString() == "hip" && choice["why"]["deviceApi"]["gain"].asNumber() > 0.02, "chosen, with what it gains");
+            expect(choice["under"]["deviceApi"].asString() == "hip", "the other values were measured under it");
+            settings::Values vulkan;
+            vulkan.parse("deviceApi=vulkan");
+            bool used = true;
+            expect(optimise::applied(choice, vulkan, &used).get("deviceApi").asString() == "vulkan" && !used, "by hand wins");
+        });
+        then("it is not chosen when Vulkan computed in its place, nor tried when its runtime shows another adapter", [&] {
+            Json       tried  = Json::array();
+            const Json choice = searched(1, true, tried);
+            expect(asksHip(tried) && !choice["values"].contains("deviceApi") && !choice["effects"].contains("deviceApi"), "a fallback is no measurement of HIP");
+            Json none = Json::array();
+            (void)searched(0, false, none);
+            expect(!asksHip(none), "HIP drives another adapter than the one in use");
+        });
+    });
+}};
+
 const Scenario applying{"A measured choice applies to a load unless what was asked changes what it was measured under", [] {
     given("a choice made on the GPU", [&] {
         then("what was asked wins over it, and another device or context leaves it out", [&] {

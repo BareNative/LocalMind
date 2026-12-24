@@ -208,6 +208,7 @@ those has changed. Nothing leaves the machine.
 `--benchmark <owner/name> --optimise` searches the fastest settings, one at a time, and keeps a value only when it is faster
 beyond the spread of the runs. Later loads apply that choice, under whatever you set yourself, and only while the machine, the
 drivers, the model and the version are those it was measured with. Settings that change the answers are never chosen for you.
+The search also tries HIP, CUDA or Metal where LocalMind was built with them and they drive the chosen GPU.
 
 The Settings section of the interface shows every setting on the part of the machine it acts on (processor, memory, GPU,
 storage), with a drawing of what it does, whether it can change the answers, the value in use, and what the last search

@@ -195,6 +195,15 @@ const Scenario keptResults{"Benchmark results are kept, and those that no longer
             auto       changed = inventory;
             changed.gpus[0].driver = "driver 2";
             expect(why(lm::records::context(changed, model, "0.2.0", 1)) == std::vector<std::string>{"driver"}, "a new driver");
+            const auto through = [&](const char* version) { return lm::Json(now).set("runtimes", lm::Json::object().set("hip", version)); };
+            expect(lm::records::stale(through("7.1.1"), through("7.1.1")).empty() && lm::records::stale(now, through("7.1.1")).empty(), "the same HIP runtime, or a record made without one");
+            expect(lm::records::stale(through("7.1.1"), through("7.2.0")) == std::vector<std::string>{"driver"} && lm::records::stale(through("7.1.1"), now) == std::vector<std::string>{"driver"},
+                   "another HIP runtime, or none any more");
+            std::size_t asked = 0;
+            const auto  version = [&](const std::string& name) { ++asked; return name + " 8"; };
+            expect(lm::records::runtimesOf({lm::Json::object().set("context", now)}, version).members().empty() && asked == 0, "a runtime no record names is not opened");
+            const auto twice = lm::records::runtimesOf({lm::Json::object().set("context", through("7.1.1")), lm::Json::object().set("context", through("7.2.0"))}, version);
+            expect(twice["hip"].asString() == "hip 8" && asked == 1, "one that several name is asked once");
             auto rebuilt = now;
             rebuilt.set("build", "another compiler");
             expect(!now["build"].asString().empty() && why(rebuilt) == std::vector<std::string>{"build"}, "another build");
