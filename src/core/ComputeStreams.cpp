@@ -569,16 +569,17 @@ namespace {
         void launch(streams::Stream stream, const char* name, std::uint32_t across, std::uint32_t down, Arguments... arguments) {
             const streams::Argument each[] = {{&arguments, static_cast<std::uint32_t>(sizeof(Arguments)), static_cast<std::uint32_t>(alignof(Arguments)), std::is_pointer_v<Arguments>}...};
             context->launch(stream, kernel(name), across, down, each);
+            ++launches;
         }
 
-        /// y = W x. `flag`: null, or float 0 of the working memory, which stops a program (Program::stopAtFlag).
-        void product(streams::Stream stream, const Matrix& m, const void* flag, const float* x, float* y) {
+        /// y = W x, each result to BF16 if `rounded`. `flag`: null, or float 0 of the working memory, which stops a program (Program::stopAtFlag).
+        void product(streams::Stream stream, const Matrix& m, const void* flag, const float* x, float* y, std::uint32_t rounded = 0) {
             switch (m.kind) {
-            case MatrixKind::bf16: launch(stream, "matvecBf16", groups(m.rows, rowsOfGroup), 1, flag, m.at, x, y, m.rows, m.columns); return;
-            case MatrixKind::fp8: launch(stream, "matvecFp8", groups(m.rows, rowsOfGroup), 1, flag, m.at, x, y, m.rows, m.columns); return;
-            case MatrixKind::q8: launch(stream, "matvecQ8", groups(m.rows, 64), 1, flag, m.at, x, y, m.rows, m.columns); return;
-            case MatrixKind::q6: launch(stream, "matvecQ6", groups(m.rows, 64), 1, flag, m.at, x, y, m.rows, m.columns); return;
-            case MatrixKind::q4: launch(stream, "matvecQ4", groups(m.rows, 64), 1, flag, m.at, x, y, m.rows, m.columns); return;
+            case MatrixKind::bf16: launch(stream, "matvecBf16", groups(m.rows, rowsOfGroup), 1, flag, m.at, x, y, m.rows, m.columns, rounded); return;
+            case MatrixKind::fp8: launch(stream, "matvecFp8", groups(m.rows, rowsOfGroup), 1, flag, m.at, x, y, m.rows, m.columns, rounded); return;
+            case MatrixKind::q8: launch(stream, "matvecQ8", groups(m.rows, 64), 1, flag, m.at, x, y, m.rows, m.columns, rounded); return;
+            case MatrixKind::q6: launch(stream, "matvecQ6", groups(m.rows, 64), 1, flag, m.at, x, y, m.rows, m.columns, rounded); return;
+            case MatrixKind::q4: launch(stream, "matvecQ4", groups(m.rows, 64), 1, flag, m.at, x, y, m.rows, m.columns, rounded); return;
             case MatrixKind::data: throw std::runtime_error("constants are not a matrix");
             }
         }
@@ -738,6 +739,7 @@ namespace {
             const double began = util::seconds();
             slot.run.ticket    = ticket;
             std::size_t gone   = 0;
+            const auto  before = launches;
             try {
                 for (const auto& step : program.steps()) start(step, program.stops(), slot, gone);
                 context->record(main, slot.over);
@@ -756,6 +758,7 @@ namespace {
             nextSlot = (nextSlot + 1) % programSlots.size();
             done.recording += util::seconds() - began;
             ++done.programs;
+            done.steps += launches - before;
         }
 
         /// The event of a program has been seen: its figures are read and its ticket is over.
@@ -844,7 +847,7 @@ namespace {
             case Kind::copy: copyWords(main, in(at[1]), in(at[0]), n); return;
             case Kind::save: copyWords(main, stores.at(step.store.value).memory.as<float>(std::uint64_t{at[1]} * sizeof(float)), in(at[0]), n); return;
             case Kind::restore: copyWords(main, in(at[1]), stores.at(step.store.value).memory.as<float>(std::uint64_t{at[0]} * sizeof(float)), n); return;
-            case Kind::matvec: product(main, matrices.at(step.matrix.value), flag, in(at[0]), in(at[1])); return;
+            case Kind::matvec: product(main, matrices.at(step.matrix.value), flag, in(at[0]), in(at[1]), at[2]); return;
             case Kind::roundBf16: each("roundValues", n, in(at[0]), n); return;
             case Kind::fakeQuantFp8: each("fakeQuantFp8", n / at[2], in(at[0]), in(at[1]), n / at[2], at[2]); return;
             case Kind::clampedRelu2: each("clampedRelu2", n, in(at[0]), n, activationTable(step.epsilon)); return;
@@ -992,6 +995,7 @@ namespace {
         std::vector<Matrix>                              matrices;
         std::uint64_t                                    total = 0;
         timeline::DeviceActivity                         done;
+        std::uint64_t launches = 0;   // of kernels since the device was opened
         double                                           recordingSince = 0, idleSince = 0;
         // Experts
         streams::Stream                                      expertStream = nullptr;

@@ -514,7 +514,7 @@ namespace {
                         vkCmdBindDescriptorSets(command, VK_PIPELINE_BIND_POINT_COMPUTE, pipelineLayout, 0, 1, &arenas[m.arena].set, 0, nullptr);
                         bound = m.arena;
                     }
-                    const Push push{m.rows, m.columns, m.wordOffset, inputOffsets[i], at};
+                    const Push push{m.rows, m.columns, m.wordOffset, inputOffsets[i], at, 0};
                     vkCmdPushConstants(command, pipelineLayout, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof push, &push);
                     vkCmdDispatch(command, groupsOf(m), 1, 1);
                     at += m.rows;
@@ -1242,7 +1242,7 @@ namespace {
             std::size_t         bytes;
         };
         struct Push {
-            std::uint32_t rows, columns, weightOffset, inputOffset, outputOffset;
+            std::uint32_t rows, columns, weightOffset, inputOffset, outputOffset, rounded;
         };
         struct ExpertPush {
             std::uint32_t rows, groups, codeOffset, scaleOffset, inputOffset, outputOffset, mode;
@@ -1359,6 +1359,7 @@ namespace {
             }
             if (needed) {
                 barrier();
+                ++done.barriers;
                 recording.read.clear();
                 recording.written.clear();
             }
@@ -1393,6 +1394,7 @@ namespace {
         void dispatchGroups(Recording& recording, VkPipeline wanted, std::uint32_t arena, std::initializer_list<std::uint32_t> values, std::uint64_t groups) {
             if (groups > maxGroups) throw std::runtime_error("a step of the program is larger than the device dispatches at once");
             bind(recording, wanted, arena, values);
+            ++done.steps;
             vkCmdDispatch(command, static_cast<std::uint32_t>(groups), 1, 1);
         }
 
@@ -1455,7 +1457,7 @@ namespace {
                 order(recording, {in(at[0], head.columns)}, {in(at[1], head.wholeRows)});
                 Address out = at[1];
                 for (const Matrix& m : segmentsOf(step.matrix)) {
-                    dispatchGroups(recording, pipelineOf(m), m.arena, {m.rows, m.columns, m.wordOffset, at[0], out}, groupsOf(m));
+                    dispatchGroups(recording, pipelineOf(m), m.arena, {m.rows, m.columns, m.wordOffset, at[0], out, at[2]}, groupsOf(m));
                     out += m.rows;
                 }
                 return;
@@ -1588,6 +1590,7 @@ namespace {
                 dispatch(recording, routeStep.pipeline, m.arena, {n, k, m.wordOffset, at[0], at[1], at[2], step.gdp.keyDim, bits(step.epsilon), step.gdp.valueDim}, 1);
                 if (step.gdp.valueDim != 0) {   // every step after this one reads the flag, whatever else it reads
                     barrier();
+                    ++done.barriers;
                     recording.read.clear();
                     recording.written.clear();
                 }
@@ -1608,6 +1611,7 @@ namespace {
                                           std::uint32_t mode) {
                     for (std::uint32_t a = 0; a < arenaCount; ++a) {
                         bind(recording, expertStep.pipeline, expertArenaBase + a, {rows, columns / 32, listAt + a * n, slotsPerArena, slotWords, codeBase, scaleBase, from, stride, to, at[0] + n, mode});
+                        ++done.steps;
                         vkCmdDispatchIndirect(command, work.buffer, VkDeviceSize{at[4] + 6 * a + 3 * matrix} * sizeof(float));
                     }
                 };

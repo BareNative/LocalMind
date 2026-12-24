@@ -300,7 +300,7 @@ segment::Segment segmentOf(const Program& program, const Geometry& geometry, std
         node.inPlace   = touched[i].inPlace;
         for (const Place& place : touched[i].read()) add(node.reads, place);
         for (const Place& place : touched[i].written()) add(node.writes, place);
-        if (step.kind == Program::Kind::roundBf16) node.arithmetic.rounding = segment::Rounding::bf16;
+        if (step.kind == Program::Kind::roundBf16 || (step.kind == Program::Kind::matvec && step.at[2] != 0)) node.arithmetic.rounding = segment::Rounding::bf16;
         if (step.kind == Program::Kind::fakeQuantFp8 || step.kind == Program::Kind::fp8Rows) node.arithmetic.rounding = segment::Rounding::fp8;
         if (step.kind == Program::Kind::matvec) node.arithmetic.sumsMayReorder = geometry.matrix(step.matrix).sumsMayReorder;
         out.nodes.push_back(std::move(node));

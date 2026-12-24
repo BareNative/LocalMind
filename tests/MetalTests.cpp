@@ -180,6 +180,7 @@ const Scenario metalProducts{"Metal products against the CPU", [] {
                 const auto device = lm::compute::openMetal(index);
                 denseProducts(*device);
                 blockProducts(*device);
+                roundedProducts(*device);
             }
         });
     });

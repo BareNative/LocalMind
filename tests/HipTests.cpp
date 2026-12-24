@@ -187,6 +187,7 @@ const Scenario hipProducts{"HIP products against the CPU", [] {
             onEveryDevice([](lm::compute::Device& device) {
                 denseProducts(device);
                 blockProducts(device);
+                roundedProducts(device);
             });
         });
     });

@@ -52,6 +52,8 @@ inline constexpr std::int32_t noLayer = -1;
 /// What the host saw of the submissions of a device, summed: what a span under a wait does not separate. Host seconds.
 struct DeviceActivity {
     std::uint64_t programs = 0, expertBatches = 0, immediate = 0;   // submissions: programs, experts, those waited for at once
+    std::uint64_t steps = 0, barriers = 0;   // of the programs: dispatches (on HIP and CUDA the copies too, which are launches there), and
+                                             // those that wait for what came before (Vulkan only: a stream runs in order)
     double        recording = 0;       // writing command buffers and what they upload, and handing them to the queue
     double        programWait = 0;     // blocked on the fence of a program
     double        expertWait = 0;      // blocked on the fence of the experts
@@ -65,6 +67,7 @@ struct DeviceActivity {
     DeviceActivity& operator-=(const DeviceActivity& other) { return combine(other, -1); }
     DeviceActivity& combine(const DeviceActivity& o, int sign) {
         programs += sign * o.programs, expertBatches += sign * o.expertBatches, immediate += sign * o.immediate;
+        steps += sign * o.steps, barriers += sign * o.barriers;
         recording += sign * o.recording, programWait += sign * o.programWait, expertWait += sign * o.expertWait;
         immediateWait += sign * o.immediateWait, readback += sign * o.readback, idle += sign * o.idle;
         return *this;

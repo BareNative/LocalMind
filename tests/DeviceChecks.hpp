@@ -116,6 +116,58 @@ inline void blockProducts(lm::compute::Device& device) {
         }
 }
 
+/// A product that rounds its results gives the bits of the same product followed by a rounding step, in each format.
+inline void roundedProducts(lm::compute::Device& device) {
+    using lm::compute::BlockFormat;
+    constexpr std::size_t rows = 131, columns = 768;   // the last workgroup is not full
+    std::mt19937              random(31);
+    std::vector<std::uint8_t> codes(rows * columns), exponents(rows * columns / 32);
+    std::vector<std::uint16_t> halves(rows * columns);
+    for (auto& c : codes) c = static_cast<std::uint8_t>(random() % 0x7F);
+    for (auto& e : exponents) e = static_cast<std::uint8_t>(115 + random() % 10);
+    for (auto& w : halves) w = static_cast<std::uint16_t>((random() & 0x8000U) | (0x3800U + random() % 0x800U));
+    // Blocks of a GGUF file, the half floats of each (at those bytes) from 2^-11 to 2^-9.
+    const auto blocksOf = [&](BlockFormat format, std::size_t weights, std::size_t size, std::initializer_list<std::size_t> scales) {
+        std::vector<std::uint8_t> blocks(rows * columns / weights * size);
+        for (auto& b : blocks) b = static_cast<std::uint8_t>(random());
+        for (std::size_t b = 0; b < blocks.size(); b += size)
+            for (const auto at : scales) blocks[b + at + 1] = static_cast<std::uint8_t>(0x10 + random() % 8);
+        return device.addMatrixBlocks(format, blocks.data(), rows, columns);
+    };
+    std::vector<float> x(columns);
+    for (auto& v : x) v = static_cast<float>(static_cast<int>(random() % 2001) - 1000) / 700.0F;
+    x[5] = 0;
+
+    const lm::compute::MatrixId matrices[] = {device.addMatrix(halves.data(), rows, columns), device.addMatrixFp8(codes.data(), exponents.data(), rows, columns),
+                                              blocksOf(BlockFormat::q8_0, 32, 34, {0}),
+                                              blocksOf(BlockFormat::q6_k, 256, 210, {208}), blocksOf(BlockFormat::q4_k, 256, 144, {0, 2})};
+    constexpr auto at = static_cast<lm::compute::Address>(columns), after = at + static_cast<lm::compute::Address>(rows), end = after + static_cast<lm::compute::Address>(rows);
+    device.reserveWorkingMemory(end);
+    for (const auto matrix : matrices) {
+        std::vector<float> plain(rows), folded(rows), stepped(rows);
+        const auto         stepsOf = [&](const lm::compute::Program& program) {
+            const auto before = device.activity().steps;
+            device.run(program);
+            return device.activity().steps - before;
+        };
+        lm::compute::Program apart, together, bare;
+        apart.upload(x.data(), 0, static_cast<std::uint32_t>(columns));
+        apart.matvec(matrix, 0, at);
+        apart.roundBf16(at, static_cast<std::uint32_t>(rows));
+        apart.download(at, stepped.data(), static_cast<std::uint32_t>(rows));
+        together.upload(x.data(), 0, static_cast<std::uint32_t>(columns));
+        together.matvec(matrix, 0, after, true);
+        together.download(after, folded.data(), static_cast<std::uint32_t>(rows));
+        bare.upload(x.data(), 0, static_cast<std::uint32_t>(columns));
+        bare.matvec(matrix, 0, at);
+        bare.download(at, plain.data(), static_cast<std::uint32_t>(rows));
+        expect(stepsOf(apart) == stepsOf(together) + 1, "a product that rounds saves a step");
+        device.run(bare);
+        expect(plain != stepped, "the products need rounding");
+        expect(std::memcmp(folded.data(), stepped.data(), rows * sizeof(float)) == 0, "a product that rounds gives the bits of a rounding step after it");
+    }
+}
+
 /// Routed experts, on floats then on int8 activations where the device has the products; `open` gives a device of its own each time.
 template <class Open>
 void routedExperts(const Open& open) {

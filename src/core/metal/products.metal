@@ -15,7 +15,7 @@ struct Matvec {
     device const uint*  w;
     device const float* x;
     device float*       y;
-    uint                rows, columns;
+    uint                rows, columns, rounded;   // the last: 1, the results to BF16
 };
 
 // The sum of the partial sums of row `me`.
@@ -24,6 +24,9 @@ inline float gather(threadgroup const float* partial, uint me) {
     for (uint i = 0u; i < GROUP; ++i) total += partial[me * GROUP + i];
     return total;
 }
+
+// What a product writes: `rounded`, to BF16, as roundValues would after it.
+inline float stored(float value, uint rounded) { return rounded != 0u ? roundBf16(value) : value; }
 
 KERNEL(matvecBf16, Matvec) {
     threadgroup float partial[ROWS * GROUP];
@@ -39,7 +42,7 @@ KERNEL(matvecBf16, Matvec) {
         partial[r * GROUP + me] = sum;
     }
     threadgroup_barrier(mem_flags::mem_threadgroup);
-    if (me < mine) a.y[firstRow + me] = gather(partial, me);
+    if (me < mine) a.y[firstRow + me] = stored(gather(partial, me), a.rounded);
 }
 
 // The codes of the rows, then their scales, one byte each: the exponent field of the float, 0 for a block of zeros.
@@ -60,7 +63,7 @@ KERNEL(matvecFp8, Matvec) {
         partial[r * GROUP + me] = sum;
     }
     threadgroup_barrier(mem_flags::mem_threadgroup);
-    if (me < mine) a.y[firstRow + me] = gather(partial, me);
+    if (me < mine) a.y[firstRow + me] = stored(gather(partial, me), a.rounded);
 }
 
 // --- Several vectors by one matrix --------------------------------------------------------------------------------------
@@ -217,7 +220,7 @@ inline void matvecBlocks(constant Matvec& a, uint row) {
     device const byte* at     = reinterpret_cast<device const byte*>(a.w) + ulong(row) * blocks * Block::bytes;
     float              sum    = 0.0f;
     for (uint b = 0u; b < blocks; ++b, at += Block::bytes) sum += Block::sum(at, a.x + b * Block::weights);
-    a.y[row] = sum;
+    a.y[row] = stored(sum, a.rounded);
 }
 KERNEL(matvecQ8, Matvec) { matvecBlocks<BlockQ8>(a, ITEM); }
 KERNEL(matvecQ6, Matvec) { matvecBlocks<BlockQ6>(a, ITEM); }
