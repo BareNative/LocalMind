@@ -314,3 +314,34 @@ label.inline { display: inline-flex; align-items: center; gap: 6px; }
 .chart details { overflow-x: auto; }
 .benchmark-panel :focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
 .dfill.flat { background: var(--dim); }
+
+/* Model panel: the marks of a token take the colours of the memory its experts were computed from */
+.panel-model { grid-column: 1 / -1; height: min(80vh, 760px); }
+.panel-model .panel-body { position: relative; overflow: auto; }
+.panel-model .panel-body > * { flex: none; }
+.model-content { display: flex; flex-direction: column; gap: 8px; }
+.model-content[hidden] { display: none; }
+.model-content h4 { margin: 8px 0 0; }
+.model-bar { display: flex; flex-wrap: wrap; align-items: center; gap: 6px 14px; }
+.model-bar label { flex: 1 1 260px; display: flex; align-items: center; gap: 8px; }
+.model-bar input[type=range] { flex: 1; min-width: 80px; accent-color: var(--accent); }
+.token-text { font-variant-numeric: tabular-nums; min-width: 11ch; }
+canvas.routes { width: 100%; display: block; flex: none; }
+.sw.on-card { background: var(--vram); } .sw.on-processor { background: linear-gradient(to top, var(--ram) 50%, transparent 50%); border-radius: 0; }
+.sw.ramp { width: 34px; background: linear-gradient(to right, color-mix(in srgb, var(--text) 8%, var(--panel2)), color-mix(in srgb, var(--text) 60%, var(--panel2))); }
+.panel-model .legend { flex-wrap: wrap; margin-top: 0; }
+.streams { display: grid; gap: 14px; }
+.streams figure { margin: 0; min-width: 0; }
+.streams svg { display: block; max-width: 100%; }
+.streams .grid { stroke: var(--line); stroke-width: 1; }
+.streams .tick { fill: var(--dim); font-size: 10px; }
+.streams .line { fill: none; stroke: var(--text); stroke-width: 2; stroke-linejoin: round; stroke-linecap: round; }
+.streams .cross { stroke: var(--dim); stroke-width: 1; }
+.streams .dot { fill: var(--text); stroke: var(--panel); stroke-width: 2; }
+.model-tip { position: absolute; z-index: 3; pointer-events: none; display: flex; flex-direction: column; max-width: 260px; padding: 6px 9px; font-size: 12px; background: var(--panel); border: 1px solid var(--line); border-radius: 8px; box-shadow: 0 4px 16px rgb(0 0 0 / .25); }
+.model-tip[hidden] { display: none; }
+.model-tip span { color: var(--dim); }
+.model-table { width: 100%; border-collapse: collapse; margin-top: 8px; font-size: 12px; }
+.model-table caption { text-align: left; padding: 4px 0; }
+.model-table th, .model-table td { text-align: left; padding: 3px 8px 3px 0; border-bottom: 1px solid var(--line); vertical-align: top; }
+.model-table .num { font-variant-numeric: tabular-nums; }

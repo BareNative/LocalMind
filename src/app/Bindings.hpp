@@ -24,8 +24,21 @@
 #include <mutex>
 #include <span>
 #include <string>
+#include <string_view>
 #include <thread>
+#include <tuple>
 #include <vector>
+
+/// What the page takes as an array of these fields, in this order (ui/model.js).
+template <>
+struct webfront::bridge::Struct<lm::api::ModelNews> {
+    using N = lm::api::ModelNews;
+    static constexpr std::string_view name   = "ModelNews";
+    static constexpr auto             fields = std::tuple{
+        field("state", &N::state), field("opened", &N::opened), field("serial", &N::serial), field("more", &N::more), field("first", &N::first), field("end", &N::end), field("layers", &N::layers),
+        field("streams", &N::streams), field("routedLayers", &N::routedLayers), field("expertsPerToken", &N::expertsPerToken), field("experts", &N::experts), field("positions", &N::positions),
+        field("norms", &N::norms), field("chosen", &N::chosen), field("weights", &N::weights)};
+};
 
 namespace lm::app {
 
@@ -60,6 +73,7 @@ void bind(A& app) {
         const std::scoped_lock lock(numbering->mutex);
         (*onGeneration)(json, ++numbering->last);
     });
+    app.cppFunction("lm.modelNews", [](double opened, double serial) { return lm::api::modelNews(opened, serial); });
     // A detached panel asks the page it left for its state: the windows cannot see each other, and one of a native window need not
     // share the BroadcastChannel of another.
     auto onRelay = std::make_shared<decltype(app.broadcast("lmui.onRelay"))>(app.broadcast("lmui.onRelay"));
