@@ -619,6 +619,7 @@ namespace {
         std::int32_t layerOf(const Block& b) const { return b.drafter ? timeline::noLayer : static_cast<std::int32_t>(&b - blocks.data()); }
         /// A program on the device: the engine waits for it. The id of that wait, for the device's own figures.
         std::uint32_t submit(const compute::Program& program) const;
+        std::uint32_t waitFor(const execution::Ticket& ticket) const;
         std::unique_ptr<Tokenizer>                        tokens;
         std::vector<Block>                                blocks;
         std::unique_ptr<Drafter>                          drafter;
@@ -896,6 +897,12 @@ namespace {
     std::uint32_t NemoChonk::submit(const compute::Program& program) const {
         const auto wait = probe.wait(timeline::Queue::deviceCompute);
         device->run(program);
+        return wait.id();
+    }
+
+    std::uint32_t NemoChonk::waitFor(const execution::Ticket& ticket) const {
+        const auto wait = probe.wait(timeline::Queue::deviceCompute);
+        device->wait(ticket);
         return wait.id();
     }
 
@@ -2327,15 +2334,12 @@ namespace {
         std::size_t                     stops   = 0;
         bool                            first   = true;   // no program of this token has run yet: the streams are on the host
         const auto routedOf = [&](compute::Program& program, Block& b, std::size_t i, compute::Address in, compute::Address out) {
-            const auto layer = static_cast<std::size_t>(b.moeIndex);
-            float*     slots = table.data() + i * g.experts;
-            for (std::size_t e = 0; e < g.experts; ++e) slots[e] = std::bit_cast<float>(static_cast<std::uint32_t>(cache.slotOf(layer, e)));
             // As route(): the router and the latent projection read the input as it is.
             program.matvec(b.gate.onDevice, in, logitsAt);
             program.matvec(b.down.onDevice, in, latentAt);
             program.roundBf16(latentAt, latent);
             if (quantize) program.fakeQuantFp8(latentAt, latentAt, latent);
-            program.upload(slots, tableAt, experts);
+            program.upload(table.data() + i * g.experts, tableAt, experts);   // locate() fills it when the program is sent
             program.route(b.biases, logitsAt, experts, k, g.biasOnScores, g.routedScale, tableAt, chosenAt, u(i + 1));
             program.routedProducts(chosenAt, k, latentAt, hiddenAt, outputsAt, expertScratchAt);
             program.mixExperts(chosenAt, outputsAt, k, latent, mixedAt);
@@ -2364,8 +2368,14 @@ namespace {
                 appendMove(program, b, move, places, steps);
             }
         };
-        const auto ran = [&](const compute::Program& program) {
-            const std::uint32_t waited = submit(program);
+        /// Where the cache holds the experts that the blocks [begin, end) may route to: a program finds them there while it runs.
+        const auto locate = [&](std::size_t begin, std::size_t end) {
+            for (std::size_t i = begin; i < end; ++i)
+                for (std::size_t e = 0; blocks[i].mixture() && e < g.experts; ++e)
+                    table[i * g.experts + e] = std::bit_cast<float>(static_cast<std::uint32_t>(cache.slotOf(static_cast<std::size_t>(blocks[i].moeIndex), e)));
+        };
+        /// A program is over: `waited` is the wait for it, on the timeline.
+        const auto ran = [&](std::uint32_t waited) {
             ++counters.tokenPrograms;
             const auto spent = device->partSeconds();
             probe.device(waited, timeline::Segment::residual, spent[residualPart]);
@@ -2379,21 +2389,22 @@ namespace {
             counters.routedExpertSeconds += spent[routedPart];
             counters.sharedExpertSeconds += spent[sharedPart];
         };
-        while (next < blocks.size()) {
+        const auto lastOf = [&](std::size_t begin) { return std::min(blocks.size(), begin + window); };
+        /// The program that takes the token on from move `move` of block `block`.
+        const auto compose = [&](std::size_t block, std::size_t move) {
             compute::Program program;
             program.upload(&lowered, 0, 1);
             // The streams of the host only go there once: after a program, those of the card are ahead of them.
             if (first) program.upload(residual.data(), places.streams, width);
             first = false;
-            if (from != 0) {   // the experts of the host: their projection goes with what follows rather than in a submission of its own
+            if (move != 0) {   // the experts of the host: their projection goes with what follows rather than in a submission of its own
                 program.mark(routedPart);
                 program.upload(mixedHere.data(), latentNormedAt, latent);
-                appendLinear(program, blocks[next].up, latentNormedAt, latentQuantAt, places.out[1]);
+                appendLinear(program, blocks[block].up, latentNormedAt, latentQuantAt, places.out[1]);
             }
             program.stopAtFlag();
-            const std::size_t end = std::min(blocks.size(), next + window);
-            for (std::size_t i = next; i < end; ++i) {
-                append(program, i, i == next ? from : 0, movesOfBlock(blocks[i]).size());
+            for (std::size_t i = block, end = lastOf(block); i < end; ++i) {
+                append(program, i, i == block ? move : 0, movesOfBlock(blocks[i]).size());
                 if (insight) program.download(places.streams, seen.data() + i * width, width);
             }
             program.mark(residualPart);
@@ -2405,7 +2416,15 @@ namespace {
                 program.download(latentAt, latentIn.data(), latent);
             }
             else program.download(places.in[1], shortcut.data(), dim);
-            ran(program);
+            return program;
+        };
+        bool prepared = false;   // the device already has the program that starts at `next`
+        while (next < blocks.size()) {
+            const std::size_t end = lastOf(next);
+            locate(next, end);
+            if (!prepared) ran(submit(compose(next, from)));
+            else ran(waitFor(device->submitPrepared()));
+            prepared = false;
 
             const std::uint32_t stoppedAt = std::bit_cast<std::uint32_t>(flag[0]);
             const std::size_t   halted    = stoppedAt == 0 ? end : stoppedAt - 1;
@@ -2459,7 +2478,12 @@ namespace {
                 // Beside the helper: what the block does until the output of the experts joins it, its mixer and its shared expert.
                 compute::Program beside;
                 append(beside, halted, after, join);
-                ran(beside);
+                const auto ticket = device->submit(beside);
+                // While the card computes that, the program that follows is made ready: it only lacks what the host mixes of the
+                // experts and where they are by then (docs/adr/0093).
+                device->prepare(compose(halted, join));
+                prepared = true;
+                ran(waitFor(ticket));
                 if (!b.recurrent()) finishAttention(b, attending[halted]);
                 const Timer timer(counters.routedExpertSeconds);
                 endExperts(b, routed, mixedHere.data());

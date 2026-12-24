@@ -165,6 +165,12 @@ namespace {
     }
 
     class VulkanDevice final : public Device, private execution::Driver {
+        /// What the commands of a program will leave to read.
+        struct Commands {
+            std::size_t                received = 0;   // floats of its downloads
+            std::vector<std::uint32_t> marked;         // the part of each of its timestamps
+        };
+
     public:
         VulkanDevice(int vulkanIndex, std::uint64_t bindingRange, HostMemory hostMemory, std::uint32_t wantedRows) : flushAlways(hostMemory == HostMemory::flushed) {
             if (wantedRows > maxRowsPerGroup) throw std::runtime_error("a workgroup computes at most 64 rows of a matrix");
@@ -235,6 +241,7 @@ namespace {
                 queryInfo.queryType  = VK_QUERY_TYPE_TIMESTAMP;
                 queryInfo.queryCount = maxMarks;
                 check(vkCreateQueryPool(device, &queryInfo, nullptr, &queryPool), "vkCreateQueryPool");
+                check(vkCreateQueryPool(device, &queryInfo, nullptr, &spare.queryPool), "vkCreateQueryPool");
                 tickSeconds = static_cast<double>(properties.limits.timestampPeriod) * 1e-9;
                 const std::uint32_t valid = families[family].timestampValidBits;
                 tickMask                  = valid >= 64 ? ~std::uint64_t{0} : (std::uint64_t{1} << valid) - 1;
@@ -252,10 +259,12 @@ namespace {
             commandInfo.commandBufferCount = 1;
             check(vkAllocateCommandBuffers(device, &commandInfo, &command), "vkAllocateCommandBuffers");
             check(vkAllocateCommandBuffers(device, &commandInfo, &expertCommand), "vkAllocateCommandBuffers");
+            check(vkAllocateCommandBuffers(device, &commandInfo, &spare.command), "vkAllocateCommandBuffers");
             VkFenceCreateInfo fenceInfo{};
             fenceInfo.sType = VK_STRUCTURE_TYPE_FENCE_CREATE_INFO;
             check(vkCreateFence(device, &fenceInfo, nullptr, &fence), "vkCreateFence");
             check(vkCreateFence(device, &fenceInfo, nullptr, &expertFence), "vkCreateFence");
+            check(vkCreateFence(device, &fenceInfo, nullptr, &spare.fence), "vkCreateFence");
 
             // Pipeline: three storage buffers (weights, inputs, outputs) and the geometry as push constants.
             // A fourth one for the table of the activation, which the shaders that compute one read.
@@ -566,6 +575,8 @@ namespace {
             destroy(work);
             destroy(hostUpload);
             destroy(hostDownload);
+            destroy(spare.hostUpload);
+            destroy(spare.hostDownload);
             for (auto& store : stores) destroy(store.buffer);
             for (const StepShader& step : {weaveStep, tileStep[0], tileStep[1], roundStep, quantStep, convolveStep, recurStep, gateStep, mixStep, writeStep, normStep, activationStep, addStep, rowsStep, layerStep, scoreStep, topStep, attendStep, blockQuantStep, routeStep, mixExpertsStep, expertStep, argsStep, matmulStep, encoderAttendStep}) {
                 if (step.pipeline != VK_NULL_HANDLE) vkDestroyPipeline(device, step.pipeline, nullptr);
@@ -573,7 +584,8 @@ namespace {
             }
             for (auto& arena : expertArenas) destroy(arena.buffer);
             for (const auto& [plain, halting] : haltingOf) vkDestroyPipeline(device, halting, nullptr);
-            if (queryPool != VK_NULL_HANDLE) vkDestroyQueryPool(device, queryPool, nullptr);
+            for (const VkQueryPool pool : {queryPool, spare.queryPool})
+                if (pool != VK_NULL_HANDLE) vkDestroyQueryPool(device, pool, nullptr);
             destroy(scratch);
             for (const VkPipeline p : {expertMatvec, expertQuant, integerMatvec, integerQuant})
                 if (p != VK_NULL_HANDLE) vkDestroyPipeline(device, p, nullptr);
@@ -599,7 +611,8 @@ namespace {
             }
             if (pipelineLayout != VK_NULL_HANDLE) vkDestroyPipelineLayout(device, pipelineLayout, nullptr);
             if (setLayout != VK_NULL_HANDLE) vkDestroyDescriptorSetLayout(device, setLayout, nullptr);
-            if (fence != VK_NULL_HANDLE) vkDestroyFence(device, fence, nullptr);
+            for (const VkFence f : {fence, spare.fence})
+                if (f != VK_NULL_HANDLE) vkDestroyFence(device, f, nullptr);
             if (commandPool != VK_NULL_HANDLE) vkDestroyCommandPool(device, commandPool, nullptr);
             vkDestroyDevice(device, nullptr);
         }
@@ -785,13 +798,36 @@ namespace {
 
         execution::Ticket submit(const Program& program) override {
             if (program.empty()) return {};
-            // Results held for their wait() are bounded: a caller that does not want some says so with cancel().
-            const bool gives = std::ranges::any_of(program.steps(), [](const Program::Step& step) { return step.kind == Program::Kind::download && step.count != 0; });
-            if (gives && unclaimed.size() + (current && !current->to.empty() ? 1 : 0) >= mostUnwaited)
-                throw std::runtime_error("too many programs with downloads are waiting to be waited for");
-            auto run     = std::make_shared<ProgramRun>();
-            run->program = &program;
-            return dispatchTicket(programQueue, std::move(run));
+            holdable(program);
+            return dispatchProgram(program, nullptr);
+        }
+
+        /// Records the program in the spare frame, which nothing in flight uses.
+        void prepare(Program program) override {
+            ready.reset();
+            if (work.buffer == VK_NULL_HANDLE) throw std::runtime_error("the working memory is not allocated");
+            makeTables(program);
+            const double began = util::seconds();
+            swapFrames();
+            Commands commands;
+            try {
+                commands = recorded(program);
+            }
+            catch (...) {
+                swapFrames();
+                throw;
+            }
+            swapFrames();
+            ready.emplace(std::move(program), std::move(commands));
+            done.recording += util::seconds() - began;
+        }
+
+        execution::Ticket submitPrepared() override {
+            if (!ready) throw std::runtime_error("no program was prepared");
+            holdable(ready->program);   // refused, it can be sent later
+            const Prepared taken = std::move(*ready);
+            ready.reset();
+            return taken.program.empty() ? execution::Ticket{} : dispatchProgram(taken.program, &taken.commands);
         }
 
         bool complete(const execution::Ticket& ticket) override {
@@ -995,28 +1031,27 @@ namespace {
             tickets.finished(ticket);
         }
 
-        /// Records a program and hands it to the queue; finishProgram() is what follows its fence.
-        void start(const execution::Ticket& ticket, const Program& program) {
-            keep();   // one command buffer and one buffer of downloads: the program before is over and its results are safe
-            const double began = util::seconds();
-            if (work.buffer == VK_NULL_HANDLE) throw std::runtime_error("the working memory is not allocated");
+        /// Tables of the activation that a program needs and the device lacks: each is a submission of its own, before any recording.
+        void makeTables(const Program& program) {
+            for (const auto& step : program.steps())
+                if (step.kind == Program::Kind::clampedRelu2) activationTable(step.epsilon);
+        }
+
+        /// The commands of a program, in the frame of `command`: ready for the queue, but for the values of its uploads.
+        Commands recorded(const Program& program) {
             std::size_t uploaded = 0, downloaded = 0;
             for (const auto& step : program.steps()) {
                 if (step.kind == Program::Kind::upload) uploaded += step.count;
                 if (step.kind == Program::Kind::download) downloaded += step.count;
             }
-            // Before any recording: a new table of the activation is a submission of its own.
-            for (const auto& step : program.steps())
-                if (step.kind == Program::Kind::clampedRelu2) activationTable(step.epsilon);
             // Before any recording: growing a transfer buffer destroys the previous one.
             grow(hostUpload, uploadData, uploadFloats, uploaded, VK_BUFFER_USAGE_TRANSFER_SRC_BIT, VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT);
             grow(hostDownload, downloadData, downloadFloats, downloaded, VK_BUFFER_USAGE_TRANSFER_DST_BIT,
                  VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT | VK_MEMORY_PROPERTY_HOST_CACHED_BIT);
-            begin();
+            open();
             // What earlier programs wrote in the working memory and the stores: the fence their run waited on made it available,
             // not yet visible to the steps of this one.
             barrier();
-            seconds = {};
             marked.clear();
             if (queryPool != VK_NULL_HANDLE) vkCmdResetQueryPool(command, queryPool, 0, maxMarks);
             Recording recording;
@@ -1033,17 +1068,49 @@ namespace {
                 vkResetCommandBuffer(command, 0);
                 throw;
             }
+            close(command);
+            return {received, marked};
+        }
+
+        /// Hands a program to the queue, recorded now or already in the spare frame; finishProgram() is what follows its fence.
+        void start(const execution::Ticket& ticket, const Program& program, const Commands* prepared) {
+            keep();   // one program in flight: the one before is over and its results are safe
+            if (work.buffer == VK_NULL_HANDLE) throw std::runtime_error("the working memory is not allocated");
+            if (prepared == nullptr) makeTables(program);
+            const double began = util::seconds();
+            Run          run;
+            if (prepared != nullptr) swapFrames();
+            const Commands commands = prepared != nullptr ? *prepared : recorded(program);
+            std::size_t    sent     = 0;
+            for (const auto& step : program.steps()) {
+                if (step.kind == Program::Kind::upload && step.count != 0) {
+                    std::memcpy(uploadData + sent, step.from, std::size_t{step.count} * sizeof(float));
+                    sent += step.count;
+                }
+                if (step.kind == Program::Kind::download && step.count != 0) run.to.emplace_back(step.to, step.count);
+            }
             written(hostUpload, 0, sent * sizeof(float));
-            send(command, fence);
+            seconds = {};
+            enqueue(command, fence);
             done.recording += util::seconds() - began;
             ++done.programs;
-            Run run;
-            run.ticket = ticket;
-            run.marked = marked;
-            for (const auto& step : program.steps())
-                if (step.kind == Program::Kind::download && step.count != 0) run.to.emplace_back(step.to, step.count);
-            run.received = received;
+            run.ticket   = ticket;
+            run.marked   = commands.marked;
+            run.received = commands.received;
             current      = std::move(run);
+        }
+
+        /// The spare frame takes the place of the one the submissions use, and back.
+        void swapFrames() {
+            std::swap(command, spare.command);
+            std::swap(fence, spare.fence);
+            std::swap(queryPool, spare.queryPool);
+            std::swap(hostUpload, spare.hostUpload);
+            std::swap(hostDownload, spare.hostDownload);
+            std::swap(uploadData, spare.uploadData);
+            std::swap(downloadData, spare.downloadData);
+            std::swap(uploadFloats, spare.uploadFloats);
+            std::swap(downloadFloats, spare.downloadFloats);
         }
 
         /// The fence of the current program has been waited for: its figures are read and its ticket is over.
@@ -1118,7 +1185,10 @@ namespace {
 
         execution::Result<void> launch(const execution::Ticket& ticket, const execution::Executable& executable, const execution::Bindings&) override {
             try {
-                if (ticket.queue == programQueue) start(ticket, *static_cast<const ProgramRun&>(executable).program);
+                if (ticket.queue == programQueue) {
+                    const auto& run = static_cast<const ProgramRun&>(executable);
+                    start(ticket, *run.program, run.commands);
+                }
                 else {
                     const auto& run = static_cast<const ExpertRun&>(executable);
                     startExperts(ticket, run.slots, run.latent);
@@ -1177,8 +1247,14 @@ namespace {
             check(result, "vkWaitForFences");
         }
         void send(VkCommandBuffer what, VkFence over) {
+            close(what);
+            enqueue(what, over);
+        }
+        void close(VkCommandBuffer what) {
             if (what == command) toHost(what);
             check(vkEndCommandBuffer(what), "vkEndCommandBuffer");
+        }
+        void enqueue(VkCommandBuffer what, VkFence over) {
             VkSubmitInfo submit{};
             submit.sType              = VK_STRUCTURE_TYPE_SUBMIT_INFO;
             submit.commandBufferCount = 1;
@@ -1195,6 +1271,21 @@ namespace {
         void ended(bool& out) {
             out = false;
             if (!programOut && !expertsOut) idleSince = util::seconds();
+        }
+
+        /// Results held for their wait() are bounded: a caller that does not want some says so with cancel().
+        void holdable(const Program& program) const {
+            const bool gives = std::ranges::any_of(program.steps(), [](const Program::Step& step) { return step.kind == Program::Kind::download && step.count != 0; });
+            if (gives && unclaimed.size() + (current && !current->to.empty() ? 1 : 0) >= mostUnwaited)
+                throw std::runtime_error("too many programs with downloads are waiting to be waited for");
+        }
+
+        /// `commands`: those of the program when they are in the spare frame, or none: it is recorded now.
+        execution::Ticket dispatchProgram(const Program& program, const Commands* commands) {
+            auto run      = std::make_shared<ProgramRun>();
+            run->program  = &program;
+            run->commands = commands;
+            return dispatchTicket(programQueue, std::move(run));
         }
 
         execution::Ticket dispatchTicket(execution::QueueId on, std::shared_ptr<execution::Executable> executable) {
@@ -1358,9 +1449,24 @@ namespace {
         struct StepPush {
             std::uint32_t values[12];
         };
+        /// What a program needs of its own to be recorded while another one is in flight. The members of the same names are those of
+        /// the submissions; the spare one is the other, and swapFrames() exchanges them.
+        struct Frame {
+            VkCommandBuffer command   = VK_NULL_HANDLE;
+            VkFence         fence     = VK_NULL_HANDLE;
+            VkQueryPool     queryPool = VK_NULL_HANDLE;
+            Buffer          hostUpload, hostDownload;
+            float *         uploadData = nullptr, *downloadData = nullptr;
+            std::size_t     uploadFloats = 0, downloadFloats = 0;
+        };
+        struct Prepared {
+            Program  program;
+            Commands commands;
+        };
         /// What a ticket of each queue runs. The pointers are read while submit() launches it, which it does at once.
         struct ProgramRun final : execution::Executable {
-            const Program* program = nullptr;
+            const Program*  program  = nullptr;
+            const Commands* commands = nullptr;   // already in the spare frame
         };
         struct ExpertRun final : execution::Executable {
             std::span<const std::uint32_t> slots;
@@ -1570,8 +1676,7 @@ namespace {
             switch (step.kind) {
             case Kind::upload: {
                 if (n == 0) return;
-                std::memcpy(uploadData + sent, step.from, std::size_t{n} * sizeof(float));
-                order(recording, {}, {in(at[0], n)});
+                order(recording, {}, {in(at[0], n)});   // the values themselves are written by start()
                 const VkBufferCopy region{sent * sizeof(float), VkDeviceSize{at[0]} * sizeof(float), VkDeviceSize{n} * sizeof(float)};
                 vkCmdCopyBuffer(command, hostUpload.buffer, work.buffer, 1, &region);
                 sent += n;
@@ -2076,6 +2181,9 @@ namespace {
         void begin() {
             keep();
             recordingSince = util::seconds();
+            open();
+        }
+        void open() {
             VkCommandBufferBeginInfo info{};
             info.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO;
             info.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
@@ -2143,6 +2251,8 @@ namespace {
         Buffer                           work, hostUpload, hostDownload;
         float *                          uploadData = nullptr, *downloadData = nullptr;
         std::size_t                      workFloats = 0, uploadFloats = 0, downloadFloats = 0;
+        Frame                            spare;
+        std::optional<Prepared>          ready;   // in the spare frame
         VkDescriptorSet                  plainSet = VK_NULL_HANDLE;
         /// Each pipeline a program runs, and its variant that stops at the flag.
         std::vector<std::pair<VkPipeline, VkPipeline>> haltingOf;

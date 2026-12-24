@@ -685,6 +685,83 @@ void tickets(lm::compute::Device& device) {
     expect(refused && gotSecond == std::vector<float>({5, 6, 7, 8}), "a refused program leaves the device usable");
 }
 
+/// A program made ready while another one runs, as the engine does beside the experts of the host: the same results as one submitted at once.
+void preparedPrograms(lm::compute::Device& device) {
+    device.reserveWorkingMemory(1U << 18);
+    std::vector<float> first{1, 2, 3, 4}, later(4, -1), gotFirst(4, -1), gotLater(4, -1), gotBetween(4, -1);
+    const auto throws = [](const auto& call) {
+        try {
+            call();
+        }
+        catch (const std::runtime_error&) {
+            return true;
+        }
+        return false;
+    };
+    expect(throws([&] { (void)device.submitPrepared(); }), "there is nothing to submit before a program is prepared");
+
+    lm::compute::Program one;
+    one.upload(first.data(), 0, 4);
+    one.copy(0, 8, 4);
+    one.download(8, gotFirst.data(), 4);
+    // Adds what the first program leaves at 8 to what the host only knows later.
+    const auto following = [&] {
+        lm::compute::Program p;
+        p.mark(1);
+        p.upload(later.data(), 16, 4);
+        p.add(8, 16, 4);
+        p.download(16, gotLater.data(), 4);
+        return p;
+    };
+    bool same = true, kept = true;
+    for (int round = 0; round < 4; ++round) {   // each of the two sets of buffers takes both parts
+        first.assign(4, static_cast<float>(round));
+        later.assign(4, -1);
+        const auto ticket = device.submit(one);
+        device.prepare(following());
+        device.wait(ticket);
+        kept = kept && gotFirst == first;
+        later.assign(4, 10);
+        device.wait(device.submitPrepared());
+        same = same && gotLater == std::vector<float>(4, 10 + static_cast<float>(round));
+    }
+    expect(kept, "the program in flight gives its results");
+    expect(same, "the prepared one follows it, with the values its uploads have when it is submitted");
+    expect(throws([&] { (void)device.submitPrepared(); }), "it is submitted once");
+
+    // Another program goes first, larger than any before: the buffers it grows are not those of the prepared one.
+    first.assign(4, 5);
+    device.wait(device.submit(one));
+    device.prepare(following());
+    std::vector<float>   large(1U << 17, 3), gotLarge(large.size());
+    lm::compute::Program between;
+    between.upload(large.data(), 1U << 17, static_cast<std::uint32_t>(large.size()));
+    between.download(1U << 17, gotLarge.data(), static_cast<std::uint32_t>(large.size()));
+    device.run(between);
+    const auto prepared = device.submitPrepared();
+    device.run(one);
+    device.wait(prepared);
+    expect(gotLarge == large && gotLater == std::vector<float>(4, 15), "a program submitted in between changes nothing to it");
+
+    device.prepare(one);
+    device.prepare(following());
+    gotFirst.assign(4, -1);
+    device.wait(device.submitPrepared());
+    expect(gotLater == std::vector<float>(4, 15) && gotFirst == std::vector<float>(4, -1), "a program prepared after another takes its place");
+
+    lm::compute::Program faulty;
+    faulty.copy(0, 2, 4);
+    expect(throws([&] {
+               device.prepare(faulty);
+               (void)device.submitPrepared();
+           }),
+           "a refused step is refused");
+    device.prepare(following());
+    gotLater.assign(4, -1);
+    device.wait(device.submitPrepared());
+    expect(gotLater == std::vector<float>(4, 15), "and leaves the device usable");
+}
+
 /// What each step of a token costs at the sizes of Mistral 5 Nano, a hundred times in order, and a digest of the bits it gave: two versions of a
 /// shader that make the same sums print the same digest.
 void stepSpeed(lm::compute::Device& device) {
@@ -762,6 +839,12 @@ const Scenario gpuStepSpeed{"Speed of the steps of a GPU program", [] {
 const Scenario gpuTickets{"Programs submitted without waiting give their downloads when their ticket is waited for", [] {
     given("an adapter", [] {
         then("results are kept apart, a cancelled one is never written and a refused program changes nothing", [&] { onEveryAdapter(tickets); });
+    });
+}};
+
+const Scenario gpuPrepared{"A GPU program prepared while another one runs gives what it gives when submitted at once", [] {
+    given("an adapter", [] {
+        then("it takes the values its uploads have when it is submitted, whatever ran in between", [&] { onEveryAdapter(preparedPrograms); });
     });
 }};
 

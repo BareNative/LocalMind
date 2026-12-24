@@ -1,4 +1,4 @@
-# 0093. Garder un programme Vulkan enregistré à chaque envoi : le rejeu ralentit, la préparation à l'avance rend 3 %
+# 0093. Préparer le programme Vulkan suivant pendant que la carte calcule, sans rejouer les commandes
 
 - **Statut** : proposée
 - **Date** : 2026-12-24
@@ -43,27 +43,41 @@ experts absents et le nombre de programmes sont les mêmes aussi, et la suite de
 - **Le rejeu perd.** Sur 150 jetons, un programme sur trois seulement (1 603 sur 4 592) retrouve ses commandes, et une partie sur deux (4 472 sur
   9 657). Reconnaître un programme et garder ceux qui ne resserviront pas coûte plus que les enregistrements épargnés : 145 à 160 µs par programme
   au lieu de 76 à 90.
-- **La préparation gagne de 1,0 à 1,3 ms par jeton.** L'envoi d'un programme préparé ne prend plus que 22 à 26 µs. Le gain vient de l'enregistrement,
+- **La préparation gagne de 1,0 à 1,3 ms par jeton dans le prototype.** L'envoi d'un programme préparé ne prend plus que 22 à 26 µs. Le gain vient de l'enregistrement,
   puisque composer la liste seule ne rapporte rien.
 - **Soumettre avant d'avoir les données n'ajoute rien** à la préparation. Et les files de calcul seul, qu'il impose sur cette carte, coûtent à elles
   seules une dizaine de millisecondes par jeton.
 
+La préparation, une fois écrite dans le moteur, a été mesurée de la même façon, sur 195 jetons :
+
+| `--vram` | Sans, ms | Avec, ms | Vitesse, médiane | Intervalle |
+|---:|---:|---:|---:|---|
+| 20 | 43,0 | 41,9 | × 1,026 | 1,013 à 1,035 |
+| 26 | 37,7 | 36,0 | × 1,047 | 1,027 à 1,063 |
+| 29 | 33,8 | 32,0 | × 1,047 | 1,030 à 1,066 |
+
 ## Décision
 
-**Nous n'adoptons ni le rejeu, ni l'envoi derrière un sémaphore de timeline** : le premier ralentit, le second ne rapporte rien de plus.
+**Quand un programme s'arrête sur un expert absent, le moteur prépare le suivant pendant que la carte calcule le reste du bloc et l'hôte l'expert.**
 
-**La préparation à l'avance reste hors du moteur pour l'instant.** Son gain est réel, d'environ 3 %. Il demande un second jeu de tampons (commandes,
-transferts, horodatages), une opération de plus dans l'interface des appareils, et de rafraîchir la place des experts dans le programme déjà enregistré.
-Le prototype n'est pas versé dans le dépôt.
+- L'interface des appareils a deux opérations de plus : `prepare()` prend le programme, `submitPrepared()` l'envoie. L'appareil le garde lui-même : rien ne
+  dépend de l'adresse d'un objet de l'appelant.
+- Sous Vulkan, un second jeu de tampons (commandes, barrière, horodatages, transferts) reçoit l'enregistrement. Un seul programme est en vol à la fois.
+- Les données envoyées ne sont lues qu'à l'envoi : la sortie des experts de l'hôte, et la place de chaque expert dans le cache, qui a pu changer entre-temps.
+- HIP, Metal et CUDA lancent leurs noyaux un par un : ils gardent le programme et font tout à l'envoi.
+
+**Nous n'adoptons ni le rejeu, ni l'envoi derrière un sémaphore de timeline** : le premier ralentit, le second ne rapporte rien de plus. Le prototype
+n'est pas versé dans le dépôt.
 
 ## Alternatives écartées
 
-- **Adopter la préparation tout de suite.** C'est le choix à reprendre si 3 % deviennent utiles : la mesure est là et le prototype l'a montrée
-  exacte. Les experts absents, que l'hôte calcule, restent un poste plus gros.
+- **Laisser la préparation hors du moteur**, pour garder l'interface plus petite. Le gain mesuré dépasse son intervalle d'erreur aux trois budgets de mémoire, et le
+  texte ne change pas.
+- **Reconnaître le programme préparé à son adresse**, comme le prototype. Un autre programme peut naître à la même adresse et partir avec les commandes du premier.
 - **Comparer des courses entières.** Leur dispersion cache l'effet : pour la même variante de base, de 24,6 à 29,5 jetons/s.
 
 ## Conséquences
 
-Un seul programme en vol, enregistré à chaque envoi, reste le chemin de Vulkan. Ces mesures portent sur une carte, un pilote et un modèle, en
-génération un jeton à la fois ; elles ne disent rien de la lecture des prompts. À revoir si l'enregistrement coûte nettement plus cher ailleurs, ou si les
-programmes cessent de dépendre de la position.
+Le gain ne vaut que pour les jetons dont un expert manque à la carte, avec le préchargement : `--no-prefetch` et un cache qui tient tous les experts n'en
+tirent rien. Ces mesures portent sur une carte, un pilote et un modèle, en génération un jeton à la fois ; elles ne disent rien de la lecture des
+prompts. Le rejeu est à revoir si l'enregistrement coûte nettement plus cher ailleurs, ou si les programmes cessent de dépendre de la position.
