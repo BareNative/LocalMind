@@ -34,6 +34,7 @@ if (detached) document.documentElement.classList.add("detached");
 // answer. Events are numbered by the services, so that none is lost nor told twice.
 const self = Math.random().toString(36).slice(2);
 let held = detached ? [] : null, last = 0;
+const away = new Set();   // the panels this page has in windows of their own
 
 export function publish(event, serial = 0) {
     if (held) { held.push([event, serial]); return; }
@@ -58,9 +59,9 @@ export function askState() {
 
 /** What another window of the interface says. */
 export function onRelay(message) {
-    if (message.ask && !detached) {
+    if (message.ask && away.has(message.ask)) {   // the page the panel left answers, not another one the services have open
         const panel = panels.find(p => p.id === message.ask);
-        if (panel) relay({ to: message.by, state: panel.save(), serial: last });
+        relay({ to: message.by, state: panel.save(), serial: last });
     } else if (message.to === self && held) {
         try { panels.find(p => p.id === detached)?.restore(message.state); } catch (error) { console.error(error); }
         release(message.serial);
@@ -86,24 +87,26 @@ function makeDetachable(article, panel) {
     const page   = `/?panel=${encodeURIComponent(panel.id)}`;
     const detach = h("button", { type: "button", class: "detach", title: "Ouvrir ce panneau dans sa propre fenêtre" }, "Détacher");
     const attach = h("button", { type: "button", class: "attach" }, "Ramener ici");
-    const away   = h("div", { class: "away", role: "status" });
+    const notice = h("div", { class: "away", role: "status" });
     const show   = isAway => {
         const focused = article.contains(document.activeElement);
         article.classList.toggle("is-away", isAway);
-        away.replaceChildren(...(isAway ? [h("p", { class: "dim" }, "Ce panneau est dans sa propre fenêtre."), attach] : []));
+        notice.replaceChildren(...(isAway ? [h("p", { class: "dim" }, "Ce panneau est dans sa propre fenêtre."), attach] : []));
         if (focused) (isAway ? attach : detach).focus();
     };
     detach.addEventListener("click", async () => {
+        const back = () => { away.delete(panel.id); show(false); };
+        away.add(panel.id);   // before it opens: its window may ask for the state at once
         try {
-            await openWindow(page, { title: `${panel.title} – LocalMind`, name: `localmind-${panel.id}`, width: panel.width ?? 640, height: panel.height ?? 720, onClosed: () => show(false) });
+            await openWindow(page, { title: `${panel.title} – LocalMind`, name: `localmind-${panel.id}`, width: panel.width ?? 640, height: panel.height ?? 720, onClosed: back });
             show(true);
-        } catch (error) { alert(`Le panneau reste dans la page : ${error.message}`); }
+        } catch (error) { back(); alert(`Le panneau reste dans la page : ${error.message}`); }
     });
     attach.addEventListener("click", async () => {
         try { await closeWindow(page); } catch (error) { alert(`La fenêtre du panneau ne s'est pas fermée : ${error.message}`); }
     });
     article.querySelector("header").append(detach);
-    article.append(away);
+    article.append(notice);
 }
 
 const seconds = value => `${fr.format(value)} s`;
