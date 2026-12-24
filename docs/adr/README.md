@@ -100,3 +100,4 @@ qui suit les choix existants n'en demande pas.
 | [0081](0081-lire-les-poids-vulkan-par-blocs-de-16-octets.md) | Lire les poids des produits Vulkan par blocs de 16 octets | proposée |
 | [0082](0082-arrondir-dans-le-produit.md) | Arrondir en BF16 dans le produit | proposée |
 | [0083](0083-reglages-libres-et-arithmetique-des-shaders.md) | Séparer les réglages libres d'un shader de son arithmétique | proposée |
+| [0084](0084-lire-avant-d-additionner.md) | Dans un shader, lire les valeurs avant de les additionner | proposée |

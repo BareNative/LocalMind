@@ -1422,7 +1422,7 @@ namespace {
                 states += capacity * cacheRowFloats();
                 piece = std::max(piece, attentionPiece(capacity));
             }
-            if (b.linearAttention && g.keyDim <= 256 && there({&b.wq, &b.wk, &b.wv, &b.woGate, &b.wDecay, &b.wBeta, &b.wo})) {
+            if (b.linearAttention && g.keyDim <= 256 && g.keyDim % 8 == 0 && there({&b.wq, &b.wk, &b.wv, &b.woGate, &b.wDecay, &b.wBeta, &b.wo})) {
                 mixers.push_back(&b);
                 states += stateSize(b);
                 constants += channels(b) * 8 + g.heads * (g.valueDim * 2 + 8);

@@ -1655,7 +1655,7 @@ namespace {
             case Kind::gdpRecur: {
                 const Matrix&   m = constants(step.matrix);
                 const GdpSizes& z = step.gdp;
-                if (z.keyDim > 256) throw std::runtime_error("keys wider than the recurrence shader holds");
+                if (z.keyDim == 0 || z.keyDim % 8 != 0) throw std::runtime_error("the recurrence shader reads keys of a multiple of 8 values");
                 const Address       decay = at[4], beta = at[4] + z.heads;
                 const std::uint64_t heads = z.heads, keys = heads * z.keyDim, values = heads * z.valueDim;
                 const Range         memory = in(at[0], values * z.keyDim), query = in(at[1], keys), written = in(at[2], keys * z.updates), taken = in(at[3], values * z.updates),
