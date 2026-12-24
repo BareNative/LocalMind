@@ -118,7 +118,21 @@ Les temps de la R9700 du contexte datent d'avant l'ADR 0081, qui a rendu plus ra
 Depuis, la R9700 se donne à une ligne des seuils de 12 à 22 jetons en BF16 et de 17 à 24 en FP8 selon l'ouverture, et toujours 7
 ou 8 avec 64 lignes.
 
-Ce qui n'est pas mesuré : le prompt entier de Nano sur la R9700.
+Sur la R9700, Nano lit un prompt de 440 jetons ainsi, par morceaux de 32 (médianes de six courses par réglage, tuiles et sans
+tuiles alternées, 24 jetons générés) :
+
+| Lignes par groupe | Tuiles | Prompt | Génération |
+|---:|---|---:|---:|
+| 64 | non | 22,4 jetons/s | 14,3 jetons/s |
+| 64 | oui | 35,1 jetons/s | 14,6 jetons/s |
+| 1 | non | 47,9 jetons/s | 22,6 jetons/s |
+| 1 | oui | 46,9 jetons/s | 21,7 jetons/s |
+
+Avec 64 lignes par groupe, les tuiles rendent le prompt 1,56 fois plus rapide, à chaque paire, et les douze textes sont les mêmes.
+Avec une ligne, le réglage de cette carte, elles n'apportent rien : d'une paire à l'autre, de 6 % de moins à 7 % de plus, cinq
+paires sur six contre elles, pendant que les débits des deux bras montaient de 45 à 51 jetons/s au fil de la série. Le seuil mesuré
+à l'ouverture les y met pourtant en service : il compare un produit, pas un prompt. La génération se fait un jeton à la fois, hors
+des tuiles : ses écarts sont le bruit de 24 jetons. À une ligne, deux textes sortent, dans un bras comme dans l'autre (ADR 0075).
 
 Sur la 8060S, une ligne par groupe fait mieux que 64, avec ou sans tuiles, génération comprise (+23 %) : le choix des lignes par
 groupe d'une puce AMD intégrée (ADR 0075) est à reprendre à part.
