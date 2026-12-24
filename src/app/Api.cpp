@@ -803,6 +803,7 @@ namespace {
             s.promptWindow = 0;
         }
         s.engine.reset();
+        s.probe.open({});   // what it holds is of this model: a view must not show it for the next one
         s.probed       = false;
         s.probeRefused = false;
     }
