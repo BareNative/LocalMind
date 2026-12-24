@@ -9,11 +9,12 @@
 
 
 import { $, fr, fr0, css, h, visible } from "/dom.js";
-import { approval, connect, decide, loadTools, mountPanels, offeredTools, offersBuiltins, publish } from "/panels.js";
+import { approval, askState, connect, decide, loadTools, mountPanels, offeredTools, offersBuiltins, onRelay, publish } from "/panels.js";
 import { attachedImages, clearImages, mountAttachments, offerImages, preparingImages } from "/attachments.js";
 import { createMachineView, loadIcons } from "/machine.js";
 import { createSettingsPanel } from "/settings.js";
 import { createBenchmarkPanel } from "/benchmark.js";
+import { findWindows } from "/windows.js";
 
 const GiB = 2 ** 30;
 const gio = bytes => `${fr.format(bytes / GiB)} Gio`;
@@ -45,8 +46,11 @@ globalThis.lmui = {
         if (result && result.error) waiting.reject(new Error(result.error));
         else waiting.resolve(result);
     },
-    onGeneration(json) {
-        try { onGeneration(JSON.parse(json)); } catch (error) { console.error(error); }
+    onGeneration(json, serial) {
+        try { onGeneration(JSON.parse(json), Number(serial)); } catch (error) { console.error(error); }
+    },
+    onRelay(json) {
+        try { onRelay(JSON.parse(json)); } catch (error) { console.error(error); }
     },
     onTelemetry(json) {
         try { onTelemetry(JSON.parse(json)); } catch (error) { console.error(error); }
@@ -398,8 +402,8 @@ function forget() {
     renderConversation();
 }
 
-function onGeneration(event) {
-    publish(event);   // the panels follow every request, whoever made it
+function onGeneration(event, serial) {
+    publish(event, serial);   // the panels follow every request, whoever made it
     if (event.type === "tool_approval" || event.type === "tool_result") onToolEvent(event);
     if (!currentAnswer || event.requestId !== currentRequest) return;
     if (event.type === "tool_call" && event.complete && event.state !== "failed") {   // kept in the conversation: the next request shows the model the call it made
@@ -485,13 +489,15 @@ webFront.reconnect = true;
 webFront.onConnectionChange?.(() => {
     if (webFront.connection !== "connected") { $("link").textContent = "déconnecté"; $("link").className = "pill bad"; }
 });
-connect(call);
+connect(call, message => webFront.cppFunction("lm.relay")(JSON.stringify(message)).catch(console.error));
 mountAttachments(document.querySelector("#chat .talk"), updateSend);
 mountPanels($("panel-grid"));
+findWindows();
 loadTools();
 
 try {
     await webFront.ready;
+    askState();
     await loadIcons();
     hardware = await call("hardware");
     renderHardware();
