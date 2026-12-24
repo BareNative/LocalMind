@@ -25,6 +25,8 @@ void Probe::open(const Shape& of) {
     const std::scoped_lock lock(mutex);
     form = of;
     kept.clear();
+    ++openings;
+    complete = begun;
 }
 
 void Probe::begin(std::uint64_t position, std::size_t count) {
@@ -34,6 +36,7 @@ void Probe::begin(std::uint64_t position, std::size_t count) {
     for (std::size_t t = 0; t < count; ++t) {
         Token token;
         token.position = position + t;
+        token.serial   = ++begun;
         token.norms.resize(form.layers * form.streams);
         token.experts.resize(form.routedLayers * form.expertsPerToken);
         token.weights.resize(form.routedLayers * form.expertsPerToken);
@@ -70,6 +73,7 @@ void Probe::truncate(std::uint64_t position) {
 void Probe::end() {
     const std::scoped_lock lock(mutex);
     while (kept.size() > limit) kept.pop_front();
+    complete = begun;
 }
 
 std::vector<Token> Probe::tokens(std::uint64_t position) const {
@@ -78,6 +82,26 @@ std::vector<Token> Probe::tokens(std::uint64_t position) const {
     for (const auto& token : kept)
         if (token.position >= position) out.push_back(token);
     return out;
+}
+
+News Probe::since(std::uint64_t opened, std::uint64_t serial, std::size_t limit) const {
+    const std::scoped_lock lock(mutex);
+    News                   news;
+    news.opened = openings;
+    news.shape  = form;
+    news.serial = opened == openings ? serial : 0;
+    if (!kept.empty()) {
+        // The serials follow the positions: a token read again leaves with all that followed it.
+        const auto whole = std::ranges::upper_bound(kept, complete, {}, &Token::serial);
+        const auto from  = std::ranges::upper_bound(kept.begin(), whole, news.serial, {}, &Token::serial);
+        const auto to    = from + std::min(static_cast<std::ptrdiff_t>(limit), whole - from);
+        news.first       = kept.front().position;
+        news.end         = whole == kept.begin() ? news.first : std::prev(whole)->position + 1;
+        news.more        = to != whole;
+        news.tokens.assign(from, to);
+        if (!news.tokens.empty()) news.serial = news.tokens.back().serial;
+    }
+    return news;
 }
 
 void Probe::cut(std::uint64_t position) {

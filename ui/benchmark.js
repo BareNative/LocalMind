@@ -30,7 +30,8 @@ function valueText(value) {
 }
 
 export function createBenchmarkPanel(root, call, { models, loaded, changed }) {
-    let repository = null, level = "quick", search = true, reference = true;
+    let repository = null, picked = false;   // picked: chosen here by hand, no longer the model that is loaded
+    let level = "quick", search = true, reference = true;
     let records = [], current = 0, other = -1, labels = {}, planEstimate = null;
     let running = null, startedAt = 0, estimate = null, message = "", token = 0, observed = false, failure = "";
 
@@ -89,7 +90,7 @@ export function createBenchmarkPanel(root, call, { models, loaded, changed }) {
     function renderRun() {
         const names = models();
         const select = h("select", { id: "bench-model", "aria-label": "Modèle à mesurer", disabled: !!running,
-            onchange: event => { repository = event.target.value; current = 0; other = -1; load(); refreshEstimate(); } },
+            onchange: event => { repository = event.target.value; picked = true; current = 0; other = -1; load(); refreshEstimate(); } },
             ...names.map(name => h("option", { value: name, selected: name === repository }, name)));
         const form = h("div", { class: "bench-form" },
             h("label", {}, "Modèle ", select),
@@ -285,9 +286,14 @@ export function createBenchmarkPanel(root, call, { models, loaded, changed }) {
     return {
         /** The models to choose from changed, or the loaded one did. */
         update() {
-            const names = models();
-            if (!repository || !names.includes(repository)) {
-                repository = loaded() ?? names[0] ?? null;
+            const names = models(), known = repository && names.includes(repository);
+            // The list of the models may come before the loaded one is known: the first of them is only shown until then.
+            const wanted = known && picked ? repository : loaded() ?? (known ? repository : names[0] ?? null);
+            if (wanted !== repository || !known) {
+                picked = false;
+                repository = wanted;
+                current = 0;
+                other = -1;
                 load();
                 refreshEstimate();
             } else {

@@ -56,6 +56,8 @@ The interface is currently in French.
 
 ![Panels following a request: reasoning, engine and tools](docs/images/live.png)
 
+**Inside the model**: on request, the experts each token goes through, where they were computed, and the strength of each residual stream along the layers. Any of these panels can move to a window of its own.
+
 ## Status
 
 | Part | Status |
