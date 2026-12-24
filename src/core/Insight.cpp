@@ -183,7 +183,7 @@ void Probe::begin(std::uint64_t position, std::size_t count) {
         token.norms.resize(form.layers * form.streams);
         token.experts.resize(form.routedLayers * form.expertsPerToken);
         token.weights.resize(form.routedLayers * form.expertsPerToken);
-        kept.push_back({std::move(token), {}, {}});
+        kept.push_back({.token = std::move(token)});
     }
 }
 
@@ -260,7 +260,7 @@ void Probe::keepStates(std::uint64_t bytes) {
     makeRoom(holdable());
     // A token being read may have its text and no state yet.
     for (auto& of : kept)
-        if (of.states.empty()) of.word = {};
+        if (of.states.empty()) of.named = false, of.word = {};
 }
 
 /// Forgets the states of the oldest tokens until `most` of them have some.
@@ -286,14 +286,14 @@ std::size_t Probe::stateCapacity() const {
 
 void Probe::word(std::uint64_t position, std::string text) {
     const std::scoped_lock lock(mutex);
-    if (Kept* of = find(position); of != nullptr && holdable() > 0) of->word = std::move(text);
+    if (Kept* of = find(position); of != nullptr && holdable() > 0) of->named = true, of->word = std::move(text);
 }
 
 void Probe::state(std::uint64_t position, std::size_t layer, std::span<const float> values) {
     const std::scoped_lock lock(mutex);
     Kept*                  of = find(position);
     if (of == nullptr || values.size() != form.width || holdable() == 0) return;
-    if (layer == 0 && of->states.empty()) {   // a token that was being read when the view came has no first layer: it stays without
+    if (layer == 0 && of->named && of->states.empty()) {   // a token that was being read when the view came lacks its text or its first layer: it stays without
         makeRoom(holdable() - 1);
         of->states.resize(form.layers * form.width);
         ++holding;
