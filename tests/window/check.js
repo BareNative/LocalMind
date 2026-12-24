@@ -77,8 +77,9 @@ else try {
     await report("effects", { rows: charts.at(-1).querySelectorAll(".crow").length, gains: charts.at(-1).querySelectorAll(".dfill.gain").length, losses: charts.at(-1).querySelectorAll(".dfill.loss").length,
         verdicts: [...charts.at(-1).querySelectorAll("tbody tr td:last-child")].filter(c => /plus (lente|rapide)/.test(c.textContent)).length, unmeasured: charts.at(-1).querySelectorAll(".unmeasured").length, ...layout() });
 
-    // A panel goes to its own window, then comes back; the driver asks for it last: on a display without a window manager (Xvfb),
-    // WebKitGTK takes the first window for hidden from then on. A refusal is told by a dialog, which nobody would answer here.
+    // A panel goes to its own window, then comes back; the driver asks for it last, since it takes seconds: without a window manager
+    // (Xvfb), GTK 4.22 takes the first window for hidden after two or three, and its page hears of no resize any more. A refusal is
+    // told by a dialog, which nobody would answer here.
     globalThis.alert = message => report("error", { message });
     globalThis.check = { async detach() {
         const panelHere = element("panel-reasoning");
