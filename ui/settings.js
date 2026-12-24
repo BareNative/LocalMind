@@ -47,7 +47,7 @@ function shown(setting, value) {
 }
 
 export function createSettingsPanel(root, call, { reload, models, loaded }) {
-    let repository = null, state = null, busy = false, token = 0;
+    let repository = null, picked = false, state = null, busy = false, token = 0;
     const status = h("p", { class: "dim small", role: "status", "aria-live": "polite" });
 
     async function refresh() {
@@ -136,7 +136,7 @@ export function createSettingsPanel(root, call, { reload, models, loaded }) {
     function render(problem) {
         const children = [];
         const names = models();
-        const select = h("select", { id: "settings-model", "aria-label": "Modèle dont les réglages sont affichés", onchange: event => { repository = event.target.value; refresh(); } },
+        const select = h("select", { id: "settings-model", "aria-label": "Modèle dont les réglages sont affichés", onchange: event => { repository = event.target.value; picked = true; refresh(); } },
             ...names.map(name => h("option", { value: name, selected: name === repository }, name)));
         const hasManual = state?.settings.some(s => s.manual != null);
         children.push(h("div", { class: "settings-bar" },
@@ -165,10 +165,12 @@ export function createSettingsPanel(root, call, { reload, models, loaded }) {
     return {
         /** The models to choose from changed, or the loaded one did. */
         update() {
-            const names = models(), current = loaded();
-            if (!repository || !names.includes(repository)) repository = current ?? names[0] ?? null;
+            const names = models(), known = repository && names.includes(repository);
+            // A model picked by hand stays; otherwise the loaded one, which may be known after the list of the models.
+            if (!known) picked = false;
+            if (!picked) repository = loaded() ?? (known ? repository : names[0] ?? null);
             refresh();
         },
-        select(name) { repository = name; refresh(); },
+        select(name) { repository = name; picked = true; refresh(); },
     };
 }
