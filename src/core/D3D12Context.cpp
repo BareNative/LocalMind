@@ -82,7 +82,7 @@ namespace {
         D3D12Context& operator=(const D3D12Context&) = delete;
 
         std::string     name() const override { return about.name + " (Direct3D 12)"; }
-        streams::Traits traits() const override { return {.rowsPerGroup = 32, .integerDot = false, .sharedMemory = false, .manyVectors = false, .mostDown = mostGroups}; }
+        streams::Traits traits() const override { return {.rowsPerGroup = ROWS, .integerDot = false, .sharedMemory = false, .manyVectors = true, .mostDown = mostGroups, .tileRows = TILE_ROWS, .tileVectors = TILE_VECTORS}; }
 
         void* allocate(std::uint64_t bytes) override {
             // Windows gives more than the card holds, then moves buffers out of it while it computes: refused here instead.

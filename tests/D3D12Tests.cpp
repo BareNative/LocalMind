@@ -3,17 +3,24 @@
 // Created: 2026-12-25
 //
 // LocalMind — tests
-// Role: Scenarios of the Direct3D 12 adapters: those LocalMind refuses, libraries that are missing or are something else, a card that Vulkan shows too, linked cards, and the adapters of the machine, and one of them as streams.
+// Role: Scenarios of the Direct3D 12 adapters: those LocalMind refuses, libraries that are missing or are something else, a card that Vulkan shows too, linked cards, and the adapters of the machine, one of them as streams, and what its products give.
 // Thread: main thread | Alloc: heap
 // LLM: Scenarios are capture-less lambdas; the one that needs an adapter is skipped without. None needs a GPU: Windows has a software adapter
 
 #include <algorithm>
 #include <array>
 #include <atomic>
+#include <bit>
 #include <chrono>
+#include <cmath>
 #include <cstdint>
 #include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <initializer_list>
 #include <memory>
+#include <random>
+#include <span>
 #include <stdexcept>
 #include <string>
 #include <thread>
@@ -25,13 +32,17 @@
 
 #include "Support.hpp"
 
+import lm.compute;
 import lm.d3d12;
 import lm.hw;
 import lm.json;
+import lm.kernels;
 import lm.streams;
 
 using namespace webfront::bdd;
 
+#include "DeviceChecks.hpp"
+#include "SpeedChecks.hpp"
 #include "StreamChecks.hpp"
 
 namespace {
@@ -305,6 +316,32 @@ const Scenario d3d12Asked{"What a Direct3D 12 context cannot do is refused with 
                 expect(same, "the context still computes");
                 context->dropEvent(event);
                 context->closeStream(stream);
+            }
+        });
+    });
+}};
+
+const Scenario d3d12Products{"Direct3D 12 products against the CPU", [] {
+    given("every Direct3D 12 adapter LocalMind has kernels for", [&] {
+        then("BF16, FP8 and GGUF products give the results of the CPU, and a vector the same bits alone and among others", [&] {
+            for (const int index : usable()) {
+                const auto device = lm::compute::openD3d12(index);
+                denseProducts(*device);
+                blockProducts(*device);
+                roundedProducts(*device);
+            }
+        });
+    });
+}};
+
+const Scenario d3d12Speed{"Speed of the dense products through Direct3D 12", [] {
+    given("LOCALMIND_TEST_TIMING and every card LocalMind has Direct3D 12 kernels for", [&] {
+        then("the time of each is printed, as the speed of a device through each API gives it", [&] {
+            if (std::getenv("LOCALMIND_TEST_TIMING") == nullptr) return skip("LOCALMIND_TEST_TIMING is not set");
+            for (const int index : usable()) {
+                if (lm::d3d12::runtime().devices[static_cast<std::size_t>(index)].software) continue;
+                std::mt19937 random(3);
+                denseSpeed(*lm::compute::openD3d12(index), random);
             }
         });
     });

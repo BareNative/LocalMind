@@ -206,7 +206,8 @@ jobs:
           for scenario in "Direct3D 12 streams run in order, wait for one another and give their time" \
                           "Memory given back while a Direct3D 12 stream still names it outlives that work" \
                           "Many Direct3D 12 submissions that nobody waits for keep their order" \
-                          "What a Direct3D 12 context cannot do is refused with a reason"; do
+                          "What a Direct3D 12 context cannot do is refused with a reason" \
+                          "Direct3D 12 products against the CPU"; do
             build/localmind_tests --exact "$scenario"   # 4: skipped, a failure here
           done
 
