@@ -156,6 +156,7 @@ if(LOCALMIND_VULKAN)
         src/core/shaders/sparse_attend.comp src/core/shaders/fake_quant_blocks.comp
         src/core/shaders/route.comp src/core/shaders/routed_expert.comp src/core/shaders/mix_experts.comp src/core/shaders/expert_args.comp
         src/core/shaders/encoder_matmul.comp src/core/shaders/encoder_attend.comp)
+    localmind_add_matrix_shaders(localmind_core src/core/shaders/pack_tokens.comp src/core/shaders/coopmat_bf16.comp src/core/shaders/coopmat_fp8.comp)
 endif()
 if(LOCALMIND_HIP)
     # The units that see the SDK, and they alone.

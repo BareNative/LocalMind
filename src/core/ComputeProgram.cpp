@@ -315,7 +315,7 @@ segment::Segment segmentOf(const Program& program, const Geometry& geometry, std
         if (step.kind == Program::Kind::roundBf16 || (step.kind == Program::Kind::matvec && step.at[2] != 0) || (step.kind == Program::Kind::matmat && step.at[5] != 0)) node.arithmetic.rounding = segment::Rounding::bf16;
         if (step.kind == Program::Kind::fakeQuantFp8 || step.kind == Program::Kind::fp8Rows) node.arithmetic.rounding = segment::Rounding::fp8;
         if (step.kind == Program::Kind::matvec) node.arithmetic.sumsMayReorder = geometry.matrix(step.matrix).sumsMayReorder;
-        if (step.kind == Program::Kind::matmat) node.arithmetic.sumsMayReorder = geometry.matrix(step.matrix).sumsMayReorder;   // the sums of matvec
+        if (step.kind == Program::Kind::matmat) node.arithmetic.sumsMayReorder = step.at[6] != 0 || geometry.matrix(step.matrix).sumsMayReorder;   // the sums of matvec, unless told otherwise
         out.nodes.push_back(std::move(node));
     }
     return out;

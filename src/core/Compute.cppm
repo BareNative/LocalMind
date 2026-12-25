@@ -98,8 +98,11 @@ public:
     /// apart (0: rows): the bits that as many matvec steps give, the weights read once for 32 tokens where the device can
     /// (Device::productTiles(), docs/adr/0076). It needs room for that: wovenFloats() floats at `woven`, which the step writes over
     /// (0: none, and a product per token). `rounded`: as for matvec.
-    void matmat(MatrixId matrix, Address x, Address y, std::uint32_t tokens, std::uint32_t stride = 0, std::uint32_t inputStride = 0, Address woven = 0, bool rounded = false) {
-        add({.kind = Kind::matmat, .matrix = matrix, .at = {x, y, stride, inputStride, woven, rounded ? 1U : 0U}, .count = tokens});
+    /// `reordered`: the device may order the sums its own way, when it has faster products that do (Device::reorderedProducts(),
+    /// docs/adr/0099). The inputs are then taken in BF16, and the bits of a token still depend neither on its place nor on the tokens
+    /// beside it, one alone included. It needs the same room; without it, or on another device, nothing changes.
+    void matmat(MatrixId matrix, Address x, Address y, std::uint32_t tokens, std::uint32_t stride = 0, std::uint32_t inputStride = 0, Address woven = 0, bool rounded = false, bool reordered = false) {
+        add({.kind = Kind::matmat, .matrix = matrix, .at = {x, y, stride, inputStride, woven, rounded ? 1U : 0U, reordered ? 1U : 0U}, .count = tokens});
     }
     /// The room a matmat of `tokens` inputs of `columns` floats asks for: its inputs by groups of 32 tokens, column after column.
     static constexpr std::uint32_t wovenFloats(std::uint32_t tokens, std::uint32_t columns) { return (tokens + 31) / 32 * 32 * columns; }
@@ -329,6 +332,9 @@ public:
     /// The fewest tokens of a matmat that this device computes on tiles, for BF16 or FP8 rows; 0: never. A device measures it or
     /// knows it, and it is at least Program::tilesFrom for the room to be there.
     virtual std::uint32_t tilesFrom(bool /*fp8*/) const { return 0; }
+    /// True when the products of a matmat step that asks for `reordered` have an arithmetic of their own on this device, so that every
+    /// token of a prompt has to go through them for its answer not to depend on how it was cut.
+    virtual bool          reorderedProducts() const { return false; }
     virtual std::uint32_t expertSlots() const = 0;
     /// Copies experts into slots, in one transfer. Each expert is given as its four tensors.
     struct ExpertUpload {

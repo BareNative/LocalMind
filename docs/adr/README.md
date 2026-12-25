@@ -117,3 +117,4 @@ qui suit les choix existants n'en demande pas.
 | [0096](0096-mistral-small-4-dans-le-moteur-dense.md) | Lire Mistral Small 4 dans le moteur dense, et garder en cache ses vecteurs latents | proposée |
 | [0097](0097-suivre-apply-scale-pour-l-attention-latente.md) | Suivre `apply_scale` pour les scores de l'attention latente | proposée |
 | [0098](0098-calculer-par-direct3d-12-avec-le-peripherique-a-flux.md) | Calculer par Direct3D 12 avec le périphérique à flux, et compiler ses noyaux à la construction | proposée |
+| [0099](0099-lire-les-prompts-par-matrices-cooperatives.md) | Lire les prompts par les matrices coopératives BF16 et FP8 du pilote | proposée |
