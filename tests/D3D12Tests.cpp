@@ -157,6 +157,10 @@ const Scenario d3d12Views{"A card that Vulkan and Direct3D 12 show is one accele
             const auto* card   = lm::hw::byVulkanIndex(found, 0);
             const bool  paired = card != nullptr && card->views.size() == 2;
             expect(found.accelerators.size() == 2 && paired, "two cards, one of them seen twice");
+            expect(lm::d3d12::at(runtime, "0100000000000000", 2) == &runtime.devices[1] && lm::d3d12::at(runtime, "0100000000000000", 1) == &runtime.devices[0], "each is found by its own node");
+            expect(lm::d3d12::at(runtime, "0300000000000000", 1) == nullptr && lm::d3d12::at(runtime, "", 1) == nullptr, "none for a card that is not there, or that Vulkan does not identify");
+            runtime.devices[0].software = true;
+            expect(lm::d3d12::at(runtime, "0100000000000000", 1) == nullptr, "the software adapter is never a card of Vulkan");
             if (paired) expect(card->views[0].identity.nodeMask == 2 && card->views[1].identity.nodeMask == 2, "by the second node");
         });
     });
@@ -353,7 +357,8 @@ const Scenario d3d12Asked{"What a Direct3D 12 context cannot do is refused with 
                 constexpr std::uint32_t words = 64;
                 expect(context->allocate(std::uint64_t{1} << 50) == nullptr && context->allocate(0) == nullptr && context->allocateHost(0) == nullptr, "memory there is not, and none");
                 expect(refused([&] { (void)context->kernel("noSuchKernel"); }), "a kernel that does not exist");
-                expect(refused([&] { launch(*context, stream, copy, 65536, static_cast<const void*>(host), static_cast<void*>(inside), words); }), "more workgroups than a launch takes");
+                expect(refused([&] { launch(*context, stream, context->kernel("matmatBf16"), 65536, static_cast<const void*>(host), static_cast<const void*>(host), static_cast<void*>(inside), words, words, words); }),
+                       "more workgroups than a launch over two dimensions takes");
                 expect(refused([&] { launch(*context, stream, copy, 1, static_cast<const void*>(host), static_cast<void*>(inside + words), words); }), "a kernel that would write after a buffer");
                 expect(refused([&] { context->copy(stream, inside + 1, inside, 4); }) && refused([&] { context->zero(stream, inside, 3); }), "a copy within a buffer, and part of a word");
                 expect(refused([&] { (void)context->secondsBetween(event, event); }), "the time of events that took none");
@@ -381,6 +386,44 @@ const Scenario d3d12Products{"Direct3D 12 products against the CPU", [] {
                 denseProducts(*device);
                 blockProducts(*device);
                 roundedProducts(*device);
+            }
+        });
+    });
+}};
+
+const Scenario d3d12Tall{"A Direct3D 12 product with more rows than an axis takes workgroups is that of the CPU", [] {
+    given("every Direct3D 12 adapter LocalMind has kernels for, and matrices as tall as a vocabulary", [&] {
+        then("every row is computed, and nothing is written after the last", [&] {
+            constexpr std::size_t rows = 131'100, columns = 32;   // not a whole number of lines of 65535
+            std::mt19937          random(11);
+            std::vector<std::uint16_t> halves(rows * columns);
+            std::vector<std::uint8_t>  codes(rows * columns), exponents(rows, 127);
+            for (auto& v : halves) v = static_cast<std::uint16_t>((random() & 0x8000U) | (0x3E00U + random() % 0x100U));
+            for (auto& v : codes) v = static_cast<std::uint8_t>((random() & 0x80U) | (random() % 0x78U));
+            std::vector<float> x(columns), expected(rows), alone(rows), given(rows), after(64), fp8(rows);
+            for (auto& v : x) v = static_cast<float>(static_cast<int>(random() % 2001) - 1000) / 700.0F;
+            lm::kernels::matvecBf16(halves.data(), rows, columns, x.data(), expected.data());
+            for (const int index : usable()) {
+                const auto device = lm::compute::openD3d12(index);
+                const auto matrix = device->addMatrix(halves.data(), rows, columns), small = device->addMatrixFp8(codes.data(), exponents.data(), rows, columns);
+                const auto last   = device->addMatrixFp8(codes.data() + (rows - 64) * columns, exponents.data(), 64, columns);
+                std::vector<float> ends(64);
+                const lm::compute::Operation each[] = {{matrix, x.data(), alone.data()}, {small, x.data(), fp8.data()}, {last, x.data(), ends.data()}};
+                device->run(each);
+                device->reserveWorkingMemory(256 + rows + 64);
+                const std::vector<float> guard(64, 7.0F);
+                lm::compute::Program     program;
+                program.upload(x.data(), 0, columns);
+                program.upload(guard.data(), 256 + rows, 64);
+                program.matvec(matrix, 0, 256);
+                program.download(256, given.data(), rows);
+                program.download(256 + rows, after.data(), 64);
+                device->run(program);
+                float worst = 0;
+                for (std::size_t i = 0; i < rows; ++i) worst = std::max(worst, std::fabs(expected[i] - alone[i]));
+                expect(worst < 1e-3F, "the product of the CPU");
+                expect(given == alone && after == guard, "the same in a program, and nothing after it");
+                expect(std::equal(ends.begin(), ends.end(), fp8.end() - 64), "the last rows of an FP8 matrix are those of these rows alone");
             }
         });
     });

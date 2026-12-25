@@ -36,6 +36,7 @@
 
 import lm.compute;
 import lm.cuda;
+import lm.d3d12;
 import lm.hip;
 import lm.metal;
 import lm.hw;

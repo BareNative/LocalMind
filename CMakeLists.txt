@@ -27,7 +27,7 @@ if(APPLE)
     option(LOCALMIND_METAL "Build the Metal compute backend for Apple GPUs (macOS)" ON)
 endif()
 if(WIN32)
-    option(LOCALMIND_D3D12 "Build the Direct3D 12 streams for the adapters of Windows, which the engine does not use yet" ON)
+    option(LOCALMIND_D3D12 "Build the Direct3D 12 backend for the adapters of Windows" ON)
 endif()
 option(LOCALMIND_BUILD_TESTS "Build the unit tests" ON)
 

@@ -67,6 +67,9 @@ const Runtime& runtime();
 /// The same with libraries of given names, listed again at each call: for the tests of what a machine may lack.
 Runtime openRuntime(const std::string& dxgi, const std::string& d3d12);
 
+/// The adapter with that LUID and one of those nodes, as Vulkan gives them; null when there is none. The software one is never it.
+const DeviceInfo* at(const Runtime& runtime, const std::string& luid, std::uint32_t nodeMask);
+
 /// Opens an adapter of runtime(), whose kernels were compiled during the build. Throws std::runtime_error with the reason when it cannot.
 /// With LOCALMIND_D3D12_DEBUG=1 the debug layer of Windows watches every call, where it is installed: what it calls an error is thrown.
 std::unique_ptr<streams::Context> openContext(int index);

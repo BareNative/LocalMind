@@ -467,6 +467,7 @@ namespace {
         context.hip     = hip::built();
         context.metal   = metal::built();
         context.cuda    = cuda::built();
+        context.d3d12   = d3d12::hasKernels();
         context.adapter = s.defaultGpu();
         context.cores   = s.inventory.cpu.physicalCores;
         context.threads = s.inventory.cpu.logicalCores;

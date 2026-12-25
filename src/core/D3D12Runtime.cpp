@@ -244,6 +244,13 @@ Opened openDevice(const DeviceInfo& info, bool debug) {
 
 #endif
 
+const DeviceInfo* at(const Runtime& runtime, const std::string& luid, std::uint32_t nodeMask) {
+    if (luid.empty()) return nullptr;
+    for (const auto& d : runtime.devices)
+        if (!d.software && d.luid == luid && (d.nodeMask & nodeMask) != 0) return &d;
+    return nullptr;
+}
+
 std::vector<hw::View> views(const Runtime& runtime) {
     std::vector<hw::View> out;
     for (const auto& d : runtime.devices) {

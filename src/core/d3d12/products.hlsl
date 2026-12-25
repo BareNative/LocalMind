@@ -39,8 +39,9 @@ float gather(uint row) {
 }
 
 KERNEL(matvecBf16) {
-    if (stopped()) return;
-    const uint firstRow = group.x * rowsOfGroup, mine = min(rowsOfGroup, a.rows - firstRow), pairs = a.columns / 2u;
+    const uint firstRow = GROUP_INDEX * rowsOfGroup;
+    if (firstRow >= a.rows || stopped()) return;
+    const uint mine = min(rowsOfGroup, a.rows - firstRow), pairs = a.columns / 2u;
     for (uint r = 0u; r < mine; ++r) {
         const uint    row = (firstRow + r) * pairs;
         precise float sum = 0.0f;
@@ -56,8 +57,9 @@ KERNEL(matvecBf16) {
 
 // The codes of the rows, then their scales, one byte each: the exponent field of the float, 0 for a block of zeros.
 KERNEL(matvecFp8) {
-    if (stopped()) return;
-    const uint firstRow = group.x * rowsOfGroup, mine = min(rowsOfGroup, a.rows - firstRow), pairs = a.columns / 2u, blocks = a.columns / 32u;
+    const uint firstRow = GROUP_INDEX * rowsOfGroup;
+    if (firstRow >= a.rows || stopped()) return;
+    const uint mine = min(rowsOfGroup, a.rows - firstRow), pairs = a.columns / 2u, blocks = a.columns / 32u;
     const uint scales   = a.rows * (a.columns / 4u);   // in words: a matrix may have more bytes than 32 bits count
     for (uint r = 0u; r < mine; ++r) {
         const uint    row = (firstRow + r) * (a.columns / 4u), first = (firstRow + r) * blocks;
