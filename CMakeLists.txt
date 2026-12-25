@@ -183,7 +183,11 @@ if(LOCALMIND_D3D12)
         set_source_files_properties(src/core/D3D12Context.cpp PROPERTIES COMPILE_DEFINITIONS "LOCALMIND_D3D12_KERNELS=1;${d3d12_shapes}")
         localmind_add_d3d12_kernels(localmind_core "${d3d12_shapes}"
             src/core/d3d12/transfers.hlsl copyWords zeroWords
-            src/core/d3d12/products.hlsl matvecBf16 matvecFp8 matmatBf16 matmatFp8 matvecQ8 matvecQ6 matvecQ4 roundValues)
+            src/core/d3d12/products.hlsl matvecBf16 matvecFp8 matmatBf16 matmatFp8 matvecQ8 matvecQ6 matvecQ4 roundValues
+            src/core/d3d12/steps.hlsl clampedRelu2 addTo mixStreams writeStreams rmsNormSums rmsNorm layerNormSums layerNorm gdpConvolve gdpRecur gdpGate
+                fakeQuantFp8 fp8Rows indexerScores topKCount topKPick topKClear topKBlocks topKOffsets topKWrite sparseScores sparseWeights sparseSums routeExperts mixExperts
+            src/core/d3d12/experts.hlsl expertProduct expertProductInt8 quantizeInt8
+            src/core/d3d12/encoder.hlsl encoderAttend)
     endif()
 endif()
 if(LOCALMIND_METAL)

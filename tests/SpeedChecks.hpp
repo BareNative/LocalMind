@@ -3,7 +3,7 @@
 // Created: 2026-12-25
 //
 // LocalMind — tests
-// Role: The time a compute device takes, whatever its API: an empty round trip, steps in order, and the products of the trunk.
+// Role: The time a compute device takes, whatever its API: an empty round trip, steps in order, the products of the trunk and the experts of a layer.
 // Thread: main thread | Alloc: heap
 // LLM: Include it after the imports (lm.compute) and the standard headers it lists. The figures compare APIs on one card: run them on a card that does nothing else
 
@@ -96,4 +96,29 @@ inline void denseSpeed(lm::compute::Device& device, std::mt19937& random) {
         });
         timed(device, ("32 BF16 products of " + shape).c_str(), [&] { device.run(many); });
     }
+}
+
+/// The experts of a layer, at the shapes of Mistral 5 Nano.
+inline void expertSpeed(lm::compute::Device& device, std::mt19937& random) {
+    constexpr std::size_t latent = 768, hidden = 4096;
+    constexpr std::size_t together = 10, expertBytes = hidden * latent + hidden * latent / 16;
+    device.configureExperts(latent, hidden, 16.0F, true, static_cast<std::uint32_t>(together * groupsOutOfCache(together * expertBytes)));
+    std::vector<std::uint8_t> w(hidden * latent / 2), scales(hidden * latent / 32, 120);
+    for (auto& c : w) c = static_cast<std::uint8_t>(random());
+    std::vector<lm::compute::Device::ExpertUpload> uploads;
+    std::vector<std::uint32_t>                     slots;
+    for (std::uint32_t k = 0; k < device.expertSlots(); ++k) uploads.push_back({k, w.data(), scales.data(), w.data(), scales.data()}), slots.push_back(k);
+    timed(device, "one expert stored", [&] { device.storeExperts(std::span(uploads).first(1)); });
+    device.storeExperts(uploads);
+    std::vector<float> x(latent, 1.0F), outputs(together * latent);
+    const auto         ten = [&](std::size_t group) {
+        device.submitExperts(std::span(slots).subspan(group * together, together), x.data());
+        device.collectExperts(outputs.data());
+    };
+    const std::size_t groups = slots.size() / together;
+    if (groups == 0) return;
+    timed(device, "ten experts, from the host and back", [&] { ten(0); });
+    std::size_t turn = 0;
+    // Fewer slots than asked for, on a small card: too few groups for the caches to forget one.
+    if (groups == groupsOutOfCache(together * expertBytes)) timed(device, "the same, their weights out of the cache", [&] { ten(turn++ % groups); });
 }

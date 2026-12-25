@@ -287,6 +287,58 @@ const Scenario d3d12Order{"Many Direct3D 12 submissions that nobody waits for ke
     });
 }};
 
+const Scenario d3d12Tables{"A Direct3D 12 kernel reads the buffer its table names, just written or in the place of another", [] {
+    given("every Direct3D 12 adapter LocalMind has kernels for, and an expert of one row", [&] {
+        then("each buffer is read as the copy before left it, though its descriptor served another one", [&] {
+            struct Slots {
+                std::uint64_t arenas;
+                std::uint32_t count, perArena, slotWords;
+            };
+            struct Matrix {
+                std::uint32_t codes, scales, rows, groups;
+            };
+            for (const int index : usable()) {
+                const auto  context = lm::d3d12::openContext(index);
+                const auto  stream  = context->openStream();
+                const auto  event   = context->makeEvent();
+                const auto  product = context->kernel("expertProduct");
+                auto* const host    = static_cast<std::uint32_t*>(context->allocateHost(1024));
+                auto* const table   = static_cast<std::uint32_t*>(context->allocate(64));
+                auto* const inside  = static_cast<std::uint32_t*>(context->allocate(256));   // the slots, then the input at 32
+                expect(refused([&] { (void)context->kernelAddress(inside + 1); }), "a place inside a buffer has no descriptor");
+                expect(context->kernelAddress(table) == context->kernelAddress(table), "a buffer keeps its descriptor");
+                std::uint64_t before = UINT64_MAX;
+                bool          right = true, again = true;
+                for (std::uint32_t round = 0; round < 4; ++round) {
+                    auto* const   arena = static_cast<std::uint32_t*>(context->allocate(64));
+                    const auto    named = context->kernelAddress(arena);
+                    std::memset(host, 0, 1024);
+                    for (std::uint32_t i = 0; i < 4; ++i) host[i] = 0x22222222U;   // 32 codes of 1.0
+                    host[4] = 127 + round;                                         // times 2^round
+                    std::memcpy(host + 64, &named, sizeof named);
+                    for (std::uint32_t i = 0; i < 32; ++i) host[128 + 32 + i] = std::bit_cast<std::uint32_t>(1.0F);
+                    context->copy(stream, table, host + 64, 64);
+                    context->copy(stream, inside, host + 128, 256);
+                    context->copy(stream, arena, host, 64);   // in the list of the launch, which no argument tells of it
+                    launch(*context, stream, product, 1, static_cast<const void*>(nullptr), Slots{context->kernelAddress(table), 1, 1, 8}, Matrix{0, 4, 1, 1}, static_cast<const void*>(inside),
+                           reinterpret_cast<const float*>(inside + 32), std::uint32_t{0}, reinterpret_cast<float*>(host + 200), static_cast<const float*>(nullptr));
+                    context->copy(stream, host + 220, arena, 4);
+                    context->record(stream, event);
+                    context->wait(event);
+                    right  = right && std::bit_cast<float>(host[200]) == 32.0F * static_cast<float>(1U << round);
+                    again  = again && (before == UINT64_MAX || named == before);
+                    before = named;
+                    context->release(arena);
+                }
+                expect(right, "the product of the weights just copied");
+                expect(again, "the descriptor of a buffer that is gone serves the next one");
+                context->dropEvent(event);
+                context->closeStream(stream);
+            }
+        });
+    });
+}};
+
 const Scenario d3d12Asked{"What a Direct3D 12 context cannot do is refused with a reason", [] {
     given("an adapter that is not there, and every one LocalMind has kernels for", [&] {
         then("neither the device nor the context is lost", [&] {
@@ -334,14 +386,32 @@ const Scenario d3d12Products{"Direct3D 12 products against the CPU", [] {
     });
 }};
 
-const Scenario d3d12Speed{"Speed of the dense products through Direct3D 12", [] {
+const Scenario d3d12Experts{"Direct3D 12 experts against the CPU", [] {
+    given("every Direct3D 12 adapter LocalMind has kernels for", [&] {
+        then("two routed experts give the results of the CPU, with float and int8 activations", [&] {
+            for (const int index : usable()) routedExperts([index] { return lm::compute::openD3d12(index); });
+        });
+    });
+}};
+
+const Scenario d3d12Encoder{"Direct3D 12 products and attention of the vision encoder against the CPU", [] {
+    given("every Direct3D 12 adapter LocalMind has kernels for", [&] {
+        then("matrices with many vectors and full attention give the results of the CPU", [&] {
+            for (const int index : usable()) encoderOperations(*lm::compute::openD3d12(index));
+        });
+    });
+}};
+
+const Scenario d3d12Speed{"Speed of the products and of the experts through Direct3D 12", [] {
     given("LOCALMIND_TEST_TIMING and every card LocalMind has Direct3D 12 kernels for", [&] {
         then("the time of each is printed, as the speed of a device through each API gives it", [&] {
             if (std::getenv("LOCALMIND_TEST_TIMING") == nullptr) return skip("LOCALMIND_TEST_TIMING is not set");
             for (const int index : usable()) {
                 if (lm::d3d12::runtime().devices[static_cast<std::size_t>(index)].software) continue;
                 std::mt19937 random(3);
-                denseSpeed(*lm::compute::openD3d12(index), random);
+                const auto   device = lm::compute::openD3d12(index);
+                denseSpeed(*device, random);
+                expertSpeed(*device, random);
             }
         });
     });

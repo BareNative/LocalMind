@@ -207,8 +207,18 @@ jobs:
                           "Memory given back while a Direct3D 12 stream still names it outlives that work" \
                           "Many Direct3D 12 submissions that nobody waits for keep their order" \
                           "What a Direct3D 12 context cannot do is refused with a reason" \
-                          "Direct3D 12 products against the CPU"; do
-            build/localmind_tests --exact "$scenario"   # 4: skipped, a failure here
+                          "A Direct3D 12 kernel reads the buffer its table names, just written or in the place of another" \
+                          "Direct3D 12 products against the CPU" \
+                          "Direct3D 12 experts against the CPU" \
+                          "Direct3D 12 products and attention of the vision encoder against the CPU" \
+                          "A GDP mixer in one GPU program computes what the CPU computes" \
+                          "The steps of a GPU program see what the steps before them wrote" \
+                          "The activation in a GPU program gives the bits of the CPU for every BF16 value" \
+                          "A feed-forward sublayer in one GPU program computes what the CPU computes" \
+                          "A sparse attention in GPU programs computes what the CPU computes" \
+                          "Routed experts in one GPU program compute what the CPU computes" \
+                          "The products of several tokens in one GPU step are those of the CPU for each token"; do
+            LOCALMIND_TEST_SOFTWARE_GPU=1 build/localmind_tests --exact "$scenario"   # 4: skipped, a failure here
           done
 
       # The experiments of docs/adr/0059 (portable SIMD, C++26 accessors, senders): none is part of the product. They are built

@@ -30,6 +30,7 @@
 
 import lm.compute;
 import lm.cuda;
+import lm.d3d12;
 import lm.execution;
 import lm.hip;
 import lm.metal;
@@ -45,7 +46,7 @@ using namespace webfront::bdd;
 
 namespace {
 
-/// Runs `check` on every Vulkan adapter, software ones only on request, and on every Metal, HIP and CUDA device, and says how it went: the scenario
+/// Runs `check` on every Vulkan adapter, software ones only on request, and on every Metal, HIP, CUDA and Direct3D 12 device, and says how it went: the scenario
 /// is skipped without either, and fails on request without a software adapter. `bindingRange` is a limit of Vulkan alone.
 void onEveryAdapter(void (*check)(lm::compute::Device&), std::uint64_t bindingRange = 0) {
     const bool softwareGpu    = std::getenv("LOCALMIND_TEST_SOFTWARE_GPU") != nullptr;
@@ -84,8 +85,17 @@ void onEveryAdapter(void (*check)(lm::compute::Device&), std::uint64_t bindingRa
             check(*device);
             ++tested;
         }
+    if (bindingRange == 0 && lm::d3d12::hasKernels())
+        for (const auto& adapter : lm::d3d12::runtime().devices) {
+            if (!adapter.unsupported.empty() || (adapter.software && !softwareGpu)) continue;
+            const auto device = lm::compute::openD3d12(adapter.index);
+            std::printf("GPU steps on %s\n", device->name().c_str());
+            check(*device);
+            ++tested;
+            if (adapter.software) ++softwareTested;
+        }
     if (softwareGpu) expect(softwareTested > 0, "a software rasteriser was tested (LOCALMIND_TEST_SOFTWARE_GPU is set)");
-    else if (tested == 0) skip("no HIP, CUDA or Metal device, and no Vulkan adapter other than a software rasteriser");
+    else if (tested == 0) skip("no HIP, CUDA, Metal or Direct3D 12 device, and no Vulkan adapter other than a software rasteriser");
 }
 
 /// The largest difference, relative to the largest value of the reference; infinite when a value is not finite.

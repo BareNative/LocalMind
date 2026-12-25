@@ -227,27 +227,7 @@ const Scenario apiSpeed{"Speed of a device through each API that drives it", [] 
             const auto   device = gpu.open();
             std::mt19937 random(3);
             denseSpeed(*device, random);
-            constexpr std::size_t latent = 768, hidden = 4096;
-            constexpr std::size_t together = 10, expertBytes = hidden * latent + hidden * latent / 16;
-            device->configureExperts(latent, hidden, 16.0F, true, static_cast<std::uint32_t>(together * groupsOutOfCache(together * expertBytes)));
-            std::vector<std::uint8_t> w(hidden * latent / 2), scales(hidden * latent / 32, 120);
-            for (auto& c : w) c = static_cast<std::uint8_t>(random());
-            std::vector<lm::compute::Device::ExpertUpload> uploads;
-            std::vector<std::uint32_t>                     slots;
-            for (std::uint32_t k = 0; k < device->expertSlots(); ++k) uploads.push_back({k, w.data(), scales.data(), w.data(), scales.data()}), slots.push_back(k);
-            timed(*device, "one expert stored", [&] { device->storeExperts(std::span(uploads).first(1)); });
-            device->storeExperts(uploads);
-            std::vector<float> x(latent, 1.0F), outputs(together * latent);
-            const auto         ten = [&](std::size_t group) {
-                device->submitExperts(std::span(slots).subspan(group * together, together), x.data());
-                device->collectExperts(outputs.data());
-            };
-            const std::size_t groups = slots.size() / together;
-            if (groups == 0) continue;
-            timed(*device, "ten experts, from the host and back", [&] { ten(0); });
-            std::size_t turn = 0;
-            // Fewer slots than asked for, on a small card: too few groups for the caches to forget one.
-            if (groups == groupsOutOfCache(together * expertBytes)) timed(*device, "the same, their weights out of the cache", [&] { ten(turn++ % groups); });
+            expertSpeed(*device, random);
         }
     });
 }};

@@ -8,6 +8,7 @@
 // LLM: SIGNATURE is the root signature of every kernel, and D3D12Context.cpp fills it: the addresses of a launch take u0 to u7 in their order, its other arguments follow one another in b0 as C++ aligns them, and b1 says which addresses are not null. Change the three together. Compiled during the build by the dxc of the Windows SDK (cmake/D3D12.cmake), with IEEE rules: a product and a sum are never fused
 
 #define SIGNATURE \
+    "RootFlags(CBV_SRV_UAV_HEAP_DIRECTLY_INDEXED)," \
     "RootConstants(num32BitConstants = 32, b0), RootConstants(num32BitConstants = 1, b1)," \
     "UAV(u0), UAV(u1), UAV(u2), UAV(u3), UAV(u4), UAV(u5), UAV(u6), UAV(u7)"
 
