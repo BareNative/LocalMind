@@ -47,13 +47,13 @@ struct DenseReference {
     std::vector<std::vector<float>> logits;
 };
 
-DenseReference referenceOf(const std::string& checkpoint) {
+DenseReference referenceOf(const std::string& checkpoint, const char* logits = "logits") {
     const auto text = lm::util::readFile(std::string(LOCALMIND_TEST_DATA) + "/dense/" + checkpoint + "/reference.json");
     expect(text.has_value(), "the reference is read");
     const auto     document = lm::Json::parse(*text);
     DenseReference r;
     for (const auto& id : document["tokens"].items()) r.tokens.push_back(static_cast<std::int32_t>(id.asInt()));
-    for (const auto& row : document["logits"].items()) {
+    for (const auto& row : document[logits].items()) {
         r.logits.emplace_back();
         for (const auto& value : row.items()) r.logits.back().push_back(static_cast<float>(value.asNumber()));
     }
@@ -96,6 +96,25 @@ const Scenario denseReference{"The dense engine computes the logits of the refer
                     expect(worst < (!served || checkpoint == "mixture" ? 0.002F : checkpoint == "fp8" ? 1.5F : 0.5F), "the logits are those of the reference");
                 }
         }
+    });
+}};
+
+const Scenario denseScoreScale{"The attention scores of a latent attention follow `apply_scale`", [] {
+    given("the checkpoint with latent attention, whose parameters stretch RoPE and refuse its scale, as those of Mistral Small 4", [] {});
+    then("asking for the scale gives the logits transformers has with it", [] {
+        const auto reference = referenceOf("mixture"), scaled = referenceOf("mixture", "scaled");
+        auto       info      = lm::model::inspectDirectory(std::string(LOCALMIND_TEST_DATA) + "/dense/mixture/mistral");
+        expect(!info.parameters["yarn"]["apply_scale"].asBool(true), "the checkpoint refuses it");
+        info.parameters.set("yarn", lm::Json(info.parameters["yarn"]).set("apply_scale", true));
+        const auto engine = loadAsAsked(info, {});
+        float      worst = 0, apart = 0;
+        for (std::size_t i = 0; i < scaled.tokens.size(); ++i) {
+            worst = std::max(worst, farthest(*engine->forward(scaled.tokens[i], true), scaled.logits[i]));
+            apart = std::max(apart, farthest(reference.logits[i], scaled.logits[i]));
+        }
+        std::printf("dense mixture, scaled scores: farthest logit %g, %g without the scale\n", worst, apart);
+        expect(worst < 0.002F, "the logits are those of the reference with its scale");
+        expect(apart > 0.1F, "which are not those without it");
     });
 }};
 

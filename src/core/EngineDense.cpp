@@ -136,7 +136,7 @@ namespace {
         std::size_t turned = 0;       // components of a head that RoPE turns: all of them, or the last ones with latent attention
         // Latent attention; 0: grouped-query attention.
         std::size_t queryRank = 0, latentRank = 0, valueDim = 0;
-        float       attentionScale = 1;   // of the scores, beside 1 / sqrt(headDim)
+        float       attentionScale = 1;   // of the scores, beside 1 / sqrt(headDim), with YaRN
         // Routed experts; 0: a feed-forward.
         std::size_t experts = 0, expertsPerToken = 0;
         float       routedScale = 1;
@@ -265,7 +265,7 @@ namespace {
         DenseMatrix                                 embedding, head;   // the rows of the table are what the tokens are; the head is a product
         std::vector<float>                          finalNorm;
         std::vector<double>                         turns;               // of the pairs of a head (RoPE), per position
-        float                                       turnScale = 1;       // of the turned components, with YaRN
+        float                                       turnScale = 1;       // of the turned components, with YaRN and grouped queries
         std::vector<std::uint8_t>                   ones;                // the exponents of the FP8 matrices, for the largest of them
 
         std::vector<std::int32_t>       fed;
@@ -390,7 +390,12 @@ namespace {
             const double factor = yarn["factor"].asNumber(1), trained = yarn["original_max_position_embeddings"].asNumber(0);
             if (!(factor >= 1) || !(trained > 0)) throw std::runtime_error("unsupported YaRN parameters in the configuration of the model");
             applyYarn(turns, g, factor, yarn["beta"].asNumber(32), yarn["alpha"].asNumber(1), trained);
-            if (yarn["apply_scale"].asBool(true) && factor > 1) turnScale = static_cast<float>(0.1 * std::log(factor) + 1);
+            // Latent attention turns a part of its keys only: the magnitude of YaRN goes to the scores, squared, and not to that part.
+            if (yarn["apply_scale"].asBool(true) && factor > 1) {
+                const double magnitude = 0.1 * std::log(factor) + 1;
+                if (g.latentRank > 0) g.attentionScale = static_cast<float>(magnitude * magnitude);
+                else turnScale = static_cast<float>(magnitude);
+            }
         }
         if (const Json& scaling = p["llama_4_scaling"]; !scaling.isNull()) {
             g.queryBeta      = scaling["beta"].asNumber(0);
@@ -614,11 +619,6 @@ namespace {
             g.headDim    = g.turned + size("qk_nope_head_dim");
             if (g.latentRank == 0 || g.queryRank == 0 || g.valueDim == 0 || g.turned == 0 || g.turned % 2 != 0 || g.headDim == g.turned || g.kvHeads != g.heads)
                 throw std::runtime_error("unsupported latent attention in the configuration of the model");
-            // The reference scales the scores by the square of the YaRN magnitude, whatever `apply_scale` says of the turned components.
-            if (const double factor = p["yarn"]["factor"].asNumber(1); factor > 1) {
-                const double magnitude = 0.1 * std::log(factor) + 1;
-                g.attentionScale       = static_cast<float>(magnitude * magnitude);
-            }
         }
         if (const Json& moe = p["moe"]; !moe.isNull()) {
             g.experts         = static_cast<std::size_t>(std::max<std::int64_t>(moe["num_experts"].asInt(0), 0));

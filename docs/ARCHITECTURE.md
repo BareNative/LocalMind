@@ -255,7 +255,7 @@ tokens. La référence est `MistralForCausalLM` (`MinistralForCausalLM` pour la 
 **Mistral Small 4.** Le même moteur lit l'attention latente et les experts routés de Small 4 (ADR 0096). Les clés et les valeurs d'une position viennent d'un vecteur de 256
 composantes, commun aux têtes : le cache garde ce vecteur, tel que les produits le lisent, avec les 64 composantes de clé que la RoPE tourne, soit 768 octets par position et par couche. La partie
 routée est la somme de 4 experts sur 128, ajoutée à celle d'un expert partagé. La carte reçoit d'abord la tête et les couches sans leurs experts, puis des experts tant qu'il
-reste de la place, dans l'ordre du profil d'usage ; ils n'en bougent plus. Les autres sont lus par le processeur dans les fichiers projetés. La référence est `Mistral4ForCausalLM`.
+reste de la place, dans l'ordre du profil d'usage ; ils n'en bougent plus. Les autres sont lus par le processeur dans les fichiers projetés. La référence est `Mistral4ForCausalLM`, sauf pour le facteur que YaRN donne aux scores de l'attention : il suit `apply_scale` (ADR 0097).
 
 **Fichiers GGUF.** Un répertoire qui ne contient qu'un fichier GGUF d'architecture `llama` (celle des Mistral denses dans
 llama.cpp) se lit comme les deux autres dispositions : `inspectDirectory` lit l'en-tête du fichier (`lm.gguf`), donne aux
