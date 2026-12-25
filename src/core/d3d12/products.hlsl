@@ -7,13 +7,12 @@
 // Thread: GPU invocations, 64 per workgroup | Alloc: none
 // LLM: matvecBf16, matvecFp8, matmatBf16 and matmatFp8 must give the same bits on the same weights: change them together, with their order of sums (that of metal/products.metal). ROWS, TILE_ROWS and TILE_VECTORS come from CMakeLists.txt, which gives them to the traits of D3D12Context.cpp too
 
-#include "common.hlsl"
+#include "shared.hlsl"
 
 // The shapes, as unsigned numbers.
 static const uint rowsOfGroup = ROWS, tileRows = TILE_ROWS, tileVectors = TILE_VECTORS;
 
-// Of a product by one vector.
-RWStructuredBuffer<uint>  flag : register(u0);   // null in a program that does not stop; otherwise float 0 of the working memory
+// Of a product by one vector, after the flag of its program.
 RWStructuredBuffer<uint>  w : register(u1);
 RWStructuredBuffer<float> x : register(u2);
 RWStructuredBuffer<float> y : register(u3);
@@ -22,22 +21,8 @@ struct Matvec {
 };
 ConstantBuffer<Matvec> a : register(b0);
 
-bool stopped() { return flag[0] != 0u; }   // a null flag reads a zero
-
-// To the nearest, ties to even; infinities and NaN are kept.
-float roundBf16(float value) {
-    uint bits = asuint(value);
-    if ((bits & 0x7F800000u) == 0x7F800000u) return value;
-    bits += 0x7FFFu + ((bits >> 16) & 1u);
-    return asfloat(bits & 0xFFFF0000u);
-}
 float stored(float value) { return a.rounded != 0u ? roundBf16(value) : value; }
 
-float e4m3(uint code) {
-    const uint magnitude = code & 0x7Fu;
-    const uint bits      = magnitude < 8u ? asuint(float(magnitude) * 0.001953125f) : (magnitude << 20) + (120u << 23);
-    return asfloat(bits | ((code & 0x80u) << 24));
-}
 float2 bf16Pair(uint both) { return float2(asfloat(both << 16), asfloat(both & 0xFFFF0000u)); }
 float2 fp8Pair(uint codes, uint exponent) {
     const float scale = asfloat(exponent << 23);

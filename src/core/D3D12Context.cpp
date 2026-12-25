@@ -73,6 +73,8 @@ namespace {
             check(device->CreateRootSignature(about.nodeMask, codes[0].words.data(), codes[0].words.size_bytes(), IID_PPV_ARGS(&signature)), "CreateRootSignature");
             const D3D12_QUERY_HEAP_DESC clocks{D3D12_QUERY_HEAP_TYPE_TIMESTAMP, mostStamps, about.nodeMask};
             check(device->CreateQueryHeap(&clocks, IID_PPV_ARGS(&clock)), "CreateQueryHeap");
+            const D3D12_DESCRIPTOR_HEAP_DESC views{D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV, mostTables, D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE, about.nodeMask};
+            check(device->CreateDescriptorHeap(&views, IID_PPV_ARGS(&tables)), "CreateDescriptorHeap");
             times = make(mostStamps * sizeof(std::uint64_t), D3D12_HEAP_TYPE_READBACK);
             zeros = make(zeroBytes, D3D12_HEAP_TYPE_DEFAULT);
             if (!times.resource || !zeros.resource) throw std::runtime_error("Direct3D 12: no memory left for the context");
@@ -82,7 +84,7 @@ namespace {
         D3D12Context& operator=(const D3D12Context&) = delete;
 
         std::string     name() const override { return about.name + " (Direct3D 12)"; }
-        streams::Traits traits() const override { return {.rowsPerGroup = ROWS, .integerDot = false, .sharedMemory = false, .manyVectors = true, .mostDown = mostGroups, .tileRows = TILE_ROWS, .tileVectors = TILE_VECTORS}; }
+        streams::Traits traits() const override { return {.rowsPerGroup = ROWS, .integerDot = true, .sharedMemory = false, .manyVectors = true, .mostDown = mostGroups, .tileRows = TILE_ROWS, .tileVectors = TILE_VECTORS}; }
 
         void* allocate(std::uint64_t bytes) override {
             // Windows gives more than the card holds, then moves buffers out of it while it computes: refused here instead.
@@ -108,8 +110,27 @@ namespace {
         void release(void* memory) override { drop(onDevice, memory); }
         void releaseHost(void* memory) override { drop(onHost, memory); }
 
-        /// A kernel reads no address: what it finds in a table will be the index of a descriptor (docs/adr/0098).
-        std::uint64_t kernelAddress(const void*) const override { throw std::runtime_error("the Direct3D 12 kernels do not read a table of arenas yet"); }
+        /// A kernel reads no address: what it finds in a table is the index of a descriptor, which views a whole buffer (docs/adr/0098).
+        std::uint64_t kernelAddress(const void* memory) const override {
+            const Place place = placeOf(memory, 4);
+            if (place.offset != 0) throw std::runtime_error("the Direct3D 12 kernels find whole buffers, not what is inside");
+            if (const auto known = std::ranges::find(viewed, place.buffer->resource.Get()); known != viewed.end()) return static_cast<std::uint64_t>(known - viewed.begin());
+            auto free = std::ranges::find(viewed, nullptr);
+            if (free == viewed.end()) {
+                if (viewed.size() == mostTables) throw std::runtime_error("too many buffers for the tables of the Direct3D 12 kernels");
+                free = viewed.insert(viewed.end(), nullptr);
+            }
+            const auto                       index = static_cast<std::size_t>(free - viewed.begin());
+            D3D12_UNORDERED_ACCESS_VIEW_DESC described{};
+            described.ViewDimension              = D3D12_UAV_DIMENSION_BUFFER;
+            described.Buffer.NumElements         = static_cast<UINT>(std::min<std::uint64_t>((place.buffer->bytes + 3) / 4, UINT32_MAX));
+            described.Buffer.StructureByteStride = 4;
+            D3D12_CPU_DESCRIPTOR_HANDLE at       = tables->GetCPUDescriptorHandleForHeapStart();
+            at.ptr += index * device->GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
+            device->CreateUnorderedAccessView(place.buffer->resource.Get(), nullptr, &described, at);
+            *free = place.buffer->resource.Get();
+            return index;
+        }
 
         streams::Stream openStream() override {
             auto                           lane = std::make_unique<Lane>();
@@ -225,7 +246,7 @@ namespace {
             described.NodeMask       = about.nodeMask;
             ComPtr<ID3D12PipelineState> pipeline;
             check(device->CreateComputePipelineState(&described, IID_PPV_ARGS(&pipeline)), name);
-            return pipelines.emplace_back(std::move(pipeline)).Get();
+            return &pipelines.emplace_back(std::move(pipeline), code->name.starts_with("expertProduct"));
         }
         void launch(streams::Stream stream, streams::Kernel kernel, std::uint32_t across, std::uint32_t down, std::span<const streams::Argument> arguments) override {
             if (across > mostGroups || down > mostGroups) throw std::runtime_error("too many workgroups for Direct3D 12");
@@ -257,8 +278,15 @@ namespace {
             for (std::size_t i = count; i < mostAddresses; ++i) addresses[i] = zeros.address;
             Lane&       on   = lane(stream);
             auto* const list = commands(on);
-            ordered(on, std::span(needs).first(needed));
-            list->SetPipelineState(static_cast<ID3D12PipelineState*>(kernel));
+            const auto& asked = *static_cast<const Pipeline*>(kernel);
+            if (asked.readsTables) {   // it may open any of those buffers, which no argument names
+                tabled.assign(needs.begin(), needs.begin() + static_cast<std::ptrdiff_t>(needed));
+                for (auto* const each : viewed)
+                    if (each != nullptr) tabled.push_back({each, D3D12_RESOURCE_STATE_UNORDERED_ACCESS});
+                ordered(on, tabled);
+            }
+            else ordered(on, std::span(needs).first(needed));
+            list->SetPipelineState(asked.state.Get());
             if (end != 0) list->SetComputeRoot32BitConstants(constantsSlot, static_cast<UINT>((end + 3) / 4), constants.data(), 0);
             list->SetComputeRoot32BitConstant(presenceSlot, given, 0);
             for (UINT i = 0; i < mostAddresses; ++i) list->SetComputeRootUnorderedAccessView(firstAddress + i, addresses[i]);
@@ -269,6 +297,7 @@ namespace {
         static constexpr std::uint64_t deviceBit  = std::uint64_t{1} << 63;
         static constexpr UINT          mostStamps = 4096, noStamp = ~0U;
         static constexpr std::uint64_t zeroBytes  = 65536;   // a buffer takes no less
+        static constexpr UINT          mostTables = 1024;    // buffers with a descriptor
 
         struct Buffer {
             ComPtr<ID3D12Resource>    resource;
@@ -283,6 +312,10 @@ namespace {
         struct Need {
             ID3D12Resource*       resource = nullptr;
             D3D12_RESOURCE_STATES state    = D3D12_RESOURCE_STATE_COMMON;
+        };
+        struct Pipeline {
+            ComPtr<ID3D12PipelineState> state;
+            bool                        readsTables = false;   // it finds buffers through the heap of descriptors
         };
         /// A stream: a queue, and the list that takes work until submit() sends it.
         struct Lane {
@@ -334,6 +367,7 @@ namespace {
             const auto known = among.find(reinterpret_cast<std::uintptr_t>(memory));
             if (known == among.end()) return;
             settle();
+            std::ranges::replace(viewed, known->second.resource.Get(), static_cast<ID3D12Resource*>(nullptr));   // its descriptor serves again
             among.erase(known);
         }
         /// The buffer that holds those bytes; a range that leaves it is refused, which Direct3D 12 would not do for a kernel.
@@ -357,6 +391,8 @@ namespace {
             if (on.list) check(on.list->Reset(allocator.Get(), nullptr), "Reset of a list");
             else check(device->CreateCommandList(about.nodeMask, D3D12_COMMAND_LIST_TYPE_COMPUTE, allocator.Get(), nullptr, IID_PPV_ARGS(&on.list)), "CreateCommandList");
             on.allocator = std::move(allocator);
+            ID3D12DescriptorHeap* const heaps[] = {tables.Get()};
+            on.list->SetDescriptorHeaps(1, heaps);   // before the signature, which lets the kernels index it
             on.list->SetComputeRootSignature(signature.Get());
             return on.list.Get();
         }
@@ -468,7 +504,10 @@ namespace {
         std::vector<SpareStamp>                  spareStamps;
         UINT                                     stampsMade = 0;
         Buffers                                  onDevice, onHost;
-        std::vector<ComPtr<ID3D12PipelineState>> pipelines;
+        ComPtr<ID3D12DescriptorHeap>             tables;
+        mutable std::vector<ID3D12Resource*>     viewed;   // by the index of their descriptor; null: the index is free
+        std::vector<Need>                        tabled;
+        std::deque<Pipeline>                     pipelines;
         streams::Kernel                          zeroing = nullptr;
         std::vector<D3D12_RESOURCE_BARRIER>      barriers;
         std::vector<std::unique_ptr<Lane>>       lanes;

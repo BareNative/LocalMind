@@ -5,7 +5,7 @@
 // LocalMind — core
 // Role: Compute device over the streams of lm.streams (HIP, CUDA, Metal, Direct3D 12): weights in device memory, matrix products, programs of steps, routed experts and the operations of the vision encoder.
 // Thread: single (the engine serialises its calls) | Alloc: heap-init (arenas at load)
-// LLM: Nothing here depends on the API: each backend gives a kernel of every name used here (hip/*.hip, which CUDA compiles too, cuda/*.cu, metal/*.metal, and d3d12/*.hlsl for the products alone), which follows the shader of shaders/*.comp, order of sums included except in the BF16 and FP8 products. No type of an SDK comes here, so this unit builds everywhere
+// LLM: Nothing here depends on the API: each backend gives a kernel of every name used here (hip/*.hip, which CUDA compiles too, cuda/*.cu, metal/*.metal and d3d12/*.hlsl), which follows the shader of shaders/*.comp, order of sums included except in the BF16 and FP8 products. No type of an SDK comes here, so this unit builds everywhere
 
 module;
 #include <algorithm>

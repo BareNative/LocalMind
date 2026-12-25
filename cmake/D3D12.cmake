@@ -45,7 +45,7 @@ function(localmind_add_d3d12_kernels target definitions)
             OUTPUT "${include}"
             COMMAND "${LOCALMIND_DXC}" -nologo -T cs_6_6 -E ${item} -HV 2021 -O3 -Gis -denorm preserve -WX ${definitions} -Fo "${code}" "${source}"
             COMMAND "${CMAKE_COMMAND}" -DINPUT=${code} -DOUTPUT=${include} -P "${CMAKE_CURRENT_FUNCTION_LIST_DIR}/EmbedSpirv.cmake"
-            DEPENDS "${source}" "${folder}/common.hlsl" "${CMAKE_CURRENT_FUNCTION_LIST_DIR}/EmbedSpirv.cmake"
+            DEPENDS "${source}" "${folder}/common.hlsl" "${folder}/shared.hlsl" "${CMAKE_CURRENT_FUNCTION_LIST_DIR}/EmbedSpirv.cmake"
             COMMENT "Compiling Direct3D 12 kernel ${item}"
             VERBATIM)
         list(APPEND outputs "${include}")
