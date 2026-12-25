@@ -54,6 +54,10 @@ inline constexpr unsigned lowestBindingTier = 3;
 /// Why LocalMind cannot compute with these capabilities, in French; empty when it can.
 std::string refusalOf(unsigned shaderModel, unsigned bindingTier);
 
+/// Whether an adapter is the software one of Windows (WARP). A machine without a card lists it twice, and flags only one of the two:
+/// the other is known by its identifiers.
+bool isSoftware(bool flagged, std::uint32_t vendorId, std::uint32_t deviceId);
+
 /// True when LocalMind was built with Direct3D 12.
 bool built();
 /// The adapters of this machine, listed at the first call.

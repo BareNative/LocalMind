@@ -194,13 +194,14 @@ jobs:
           python3 -c "import json; r = json.load(open('metal.json')); assert r['built'] and (r['devices'] or r['unavailable'])"
           build/localmind_tests --exact "Metal products against the CPU" || test $? -eq 4   # 4: skipped, no device it takes
 
-      # The runner has no GPU, but Windows always shows its software adapter: it is listed, asked what it can do, and never taken for a card.
+      # The runner has no GPU, but Windows always shows its software adapter, here twice: it is listed, asked what it can do, and never
+      # taken for a card.
       - name: Direct3D 12 adapters
         if: runner.os == 'Windows'
         shell: bash
         run: |
           build/localmind --d3d12 | tee d3d12.json
-          python -c "import json; r = json.load(open('d3d12.json', encoding='utf-8')); assert r['built'] and any(d['software'] and d['shaderModel'] for d in r['devices'])"
+          python -c "import json; r = json.load(open('d3d12.json', encoding='utf-8')); assert r['built'] and r['devices'] and all(d['software'] and d['shaderModel'] for d in r['devices'] if 'Basic Render' in d['name']) and any(d['software'] for d in r['devices'])"
 
       # The experiments of docs/adr/0059 (portable SIMD, C++26 accessors, senders): none is part of the product. They are built
       # here to have the figures of an x86 processor beside those of ARM, and fail when a variant gives other bits.

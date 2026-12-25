@@ -65,6 +65,17 @@ const Scenario d3d12Refusals{"A Direct3D 12 adapter without what the kernels nee
     });
 }};
 
+const Scenario d3d12Software{"The software adapter of Windows is never taken for a card", [] {
+    given("the adapters DXGI describes, one of them listed a second time without its flag", [&] {
+        then("the flag or the identifiers of Microsoft tell it", [&] {
+            expect(lm::d3d12::isSoftware(true, 0x1414, 0x8c), "flagged");
+            expect(lm::d3d12::isSoftware(false, 0x1414, 0x8c), "not flagged, as on a machine without a card");
+            expect(lm::d3d12::isSoftware(true, 0x10de, 0x2803), "the flag is enough");
+            expect(!lm::d3d12::isSoftware(false, 0x10de, 0x2803) && !lm::d3d12::isSoftware(false, 0x1414, 0x2803) && !lm::d3d12::isSoftware(false, 0x10de, 0x8c), "a card is not one");
+        });
+    });
+}};
+
 const Scenario d3d12Missing{"Without Direct3D 12 LocalMind says why and has no such adapter", [] {
     given("a library that is not installed, and one that is something else", [&] {
         then("both give a reason and no adapter", [&] {

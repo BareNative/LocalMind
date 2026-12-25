@@ -42,6 +42,10 @@ std::string refusalOf(unsigned shaderModel, unsigned bindingTier) {
     return {};
 }
 
+bool isSoftware(bool flagged, std::uint32_t vendorId, std::uint32_t deviceId) {
+    return flagged || (vendorId == 0x1414 && deviceId == 0x8c);   // Microsoft Basic Render Driver
+}
+
 #if !defined(LOCALMIND_D3D12)
 
 bool built() {
@@ -137,7 +141,7 @@ namespace {
         common.luid           = hexadecimal(description.AdapterLuid);
         common.dedicatedBytes = description.DedicatedVideoMemory;
         common.sharedBytes    = description.SharedSystemMemory;
-        common.software       = (description.Flags & DXGI_ADAPTER_FLAG_SOFTWARE) != 0;
+        common.software       = isSoftware((description.Flags & DXGI_ADAPTER_FLAG_SOFTWARE) != 0, description.VendorId, description.DeviceId);
         common.driverVersion  = driverVersion(adapter);
 
         ComPtr<ID3D12Device> device;
