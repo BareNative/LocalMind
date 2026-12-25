@@ -10,7 +10,7 @@
 
 """The reference is MistralForCausalLM (MinistralForCausalLM for a sliding window) of transformers, run in float32 on weights stored in BF16.
 For the FP8 weights, YaRN and the scaled queries of Ministral 3 it is Ministral3ForCausalLM, run in float32 on the values the FP8 codes stand for.
-For the latent attention and the routed experts of Mistral Small 4 it is Mistral4ForCausalLM, in the same way.
+For the latent attention and the routed experts of Mistral Small 4 it is Mistral4ForCausalLM, in the same way, with and without the YaRN factor of its attention scores.
 
     python3 tools/gen_dense_reference.py tests/data/dense
 """
@@ -265,6 +265,12 @@ def write_mixture(directory, name, *, dim, heads, q_rank, kv_rank, rope_dim, nop
         for ours in [key[:-len(".qscale_weight")] for key in list(weights) if key.endswith(".qscale_weight")]:
             scale = torch.tensor(largest.get(ours, 4.0) * 0.9 / 448).bfloat16()   # an expert no token of the first run chose still has one
             weights[f"{ours}.qscale_act"], scales[ours] = scale, scale.float()
+        # transformers multiplies the scores by the square of the YaRN magnitude, whatever `apply_scale` says in params.json. Mistral Small 4 says false,
+        # and its published weights predict better without that factor (ADR 0097): both readings are kept.
+        scaled = model(torch.tensor([TOKENS]), use_cache=False).logits[0]
+        for layer in model.model.layers:
+            assert layer.self_attn.scaling > 2 * layer.self_attn.qk_head_dim ** -0.5, "the reference no longer scales the scores"
+            layer.self_attn.scaling = layer.self_attn.qk_head_dim ** -0.5
         logits = model(torch.tensor([TOKENS]), use_cache=False).logits[0]
         state = {k: v.detach() for k, v in model.state_dict().items()}
         for layer in range(layers):
@@ -286,8 +292,8 @@ def write_mixture(directory, name, *, dim, heads, q_rank, kv_rank, rope_dim, nop
                 "num_experts_per_tok": chosen, "num_expert_groups": 1, "num_expert_groups_per_tok": 1, "routed_scale": 1.0,
                 "expert_hidden_dim": hidden, "num_shared_experts": 1}}) + "\n")
     (mistral / "tekken.json").write_text(tekken())
-    values = [[round(float(v), 5) for v in row] for row in logits]
-    (directory / name / "reference.json").write_text(json.dumps({"tokens": TOKENS, "logits": values}, separators=(",", ":")) + "\n")
+    values, scaled_values = ([[round(float(v), 5) for v in row] for row in rows] for rows in (logits, scaled))
+    (directory / name / "reference.json").write_text(json.dumps({"tokens": TOKENS, "logits": values, "scaled": scaled_values}, separators=(",", ":")) + "\n")
 
 
 def main():
