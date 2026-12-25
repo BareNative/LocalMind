@@ -348,7 +348,7 @@ namespace {
         /// The feed-forward of `n` tokens, from the rows at `in` to those at `out`: feedForwardFloats() floats at `scratch`.
         void        appendFeedForward(compute::Program& program, const Block& b, std::uint32_t n, compute::Address in, compute::Address out, compute::Address scratch) const;
         std::size_t feedForwardFloats(const Block& b, std::size_t n) const {
-            const std::size_t woven = n >= compute::Program::tilesFrom ? compute::Program::wovenFloats(static_cast<std::uint32_t>(n), static_cast<std::uint32_t>(std::max(g.dim, b.w1.rows))) : 0;
+            const std::size_t woven = n >= compute::Program::tilesFrom || readingPrompt ? compute::Program::wovenFloats(static_cast<std::uint32_t>(n), static_cast<std::uint32_t>(std::max(g.dim, b.w1.rows))) : 0;
             return n * (g.dim + 2 * b.w1.rows) + woven;
         }
         /// linear() in a program: the input rounded for a scaled matrix (at `rounded`), the product rounded to BF16.
@@ -671,6 +671,10 @@ namespace {
             std::vector<std::vector<float>> hidden;
         };
         Journal                                 journal;
+        /// While tokens of a prompt are read whose logits nobody wants: their products may take the arithmetic the device has for prompts
+        /// (compute::Device::reorderedProducts(), docs/adr/0099). Every one of them does, so that an answer does not depend on how its prompt
+        /// was cut; the last token of a prompt and those generated keep the order of matvec.
+        bool                                    readingPrompt = false;
         std::size_t                             promptChunk = settings::defaultPromptChunk;   // tokens of the prompt processed together; 0 or 1: one by one
         /// The state after a prefix every conversation of a client starts with (the system prompt, the tools, the settings), kept
         /// to come back to when another conversation, or this one again, starts with it.
@@ -1772,13 +1776,13 @@ namespace {
     void NemoChonk::appendFeedForward(compute::Program& program, const Block& b, std::uint32_t n, compute::Address in, compute::Address out, compute::Address scratch) const {
         const auto dim = static_cast<std::uint32_t>(g.dim), hidden = static_cast<std::uint32_t>(b.w1.rows);
         // Laid out step after step rather than token after token, so that the products read and write whole runs.
-        const compute::Address quant = scratch, inner = quant + n * dim, quantInner = inner + n * hidden, woven = n >= compute::Program::tilesFrom ? quantInner + n * hidden : 0;
+        const compute::Address quant = scratch, inner = quant + n * dim, quantInner = inner + n * hidden, woven = n >= compute::Program::tilesFrom || readingPrompt ? quantInner + n * hidden : 0;
         const bool             scaled1 = b.w1.scaled && quantize, scaled2 = b.w2.scaled && quantize;
         if (scaled1) program.fakeQuantFp8(in, quant, n * dim);
-        program.matmat(b.w1.onDevice, scaled1 ? quant : in, inner, n, 0, 0, woven, true);
+        program.matmat(b.w1.onDevice, scaled1 ? quant : in, inner, n, 0, 0, woven, true, readingPrompt);
         program.clampedRelu2(inner, n * hidden, g.clampScale);
         if (scaled2) program.fakeQuantFp8(inner, quantInner, n * hidden);
-        program.matmat(b.w2.onDevice, scaled2 ? quantInner : inner, out, n, 0, 0, woven, true);
+        program.matmat(b.w2.onDevice, scaled2 ? quantInner : inner, out, n, 0, 0, woven, true, readingPrompt);
     }
 
     void NemoChonk::feedForwardSublayerOnDevice(Block& b, std::size_t count, float* streamsOf, const float* mixed, const float* routed) {
@@ -1846,7 +1850,7 @@ namespace {
                    partialsAt = take(2 * ((g.dim + 63) / 64) + 2 * ((g.indexDim + 63) / 64)), queryInAt = take(dim), queryQuantAt = take(dim), indexQueryAt = take(indexHeads * indexDim),
                    scoresAt = take(deviceCapacity), topScratchAt = take(compute::Program::topKScratch(u(deviceCapacity))), attendAt = take(g.queryHeads * (g.topK + 1));
         // Room for the tiles of matmat to weave the inputs of a product, when the piece has tokens enough for them.
-        const compute::Address woven = n >= compute::Program::tilesFrom ? take(compute::Program::wovenFloats(n, std::max(dim, queryDim))) : 0;
+        const compute::Address woven = n >= compute::Program::tilesFrom || readingPrompt ? take(compute::Program::wovenFloats(n, std::max(dim, queryDim))) : 0;
 
         // A column of a cache: the codes (four per float) and the scales (one float each, the host keeping their exponents).
         struct Column {
@@ -1883,11 +1887,11 @@ namespace {
             input = quantizedAt;
         }
         // The tokens of the piece together: each matrix is read once for all of them where the device has tiles.
-        program.matmat(b.wq.onDevice, input, queryAt, n, 0, 0, woven, true);
-        program.matmat(b.wk.onDevice, input, keyAt, n, 0, 0, woven, true);
-        program.matmat(b.wv.onDevice, input, valueAt, n, 0, 0, woven, true);
-        program.matmat(b.indexKey.onDevice, xAt, indexKeyAt, n, 0, 0, woven, true);
-        program.matmat(b.indexHeadWeights.onDevice, xAt, headAt, n, 0, 0, woven, true);
+        program.matmat(b.wq.onDevice, input, queryAt, n, 0, 0, woven, true, readingPrompt);
+        program.matmat(b.wk.onDevice, input, keyAt, n, 0, 0, woven, true, readingPrompt);
+        program.matmat(b.wv.onDevice, input, valueAt, n, 0, 0, woven, true, readingPrompt);
+        program.matmat(b.indexKey.onDevice, xAt, indexKeyAt, n, 0, 0, woven, true, readingPrompt);
+        program.matmat(b.indexHeadWeights.onDevice, xAt, headAt, n, 0, 0, woven, true, readingPrompt);
         for (std::uint32_t t = 0; t < n; ++t) program.layerNorm(b.indexKeyNorm, indexKeyAt + t * indexDim, normedAt + t * indexDim, partialsAt, indexDim, g.indexEpsilon);
         const compute::Address sources[] = {keyAt, valueAt, normedAt};
         for (std::size_t c = 0; c < 3; ++c) {
@@ -1922,7 +1926,7 @@ namespace {
             program.fakeQuantFp8(attendedAt, roundedAt, n * queryDim);
             woIn = roundedAt;
         }
-        program.matmat(b.wo.onDevice, woIn, outAt, n, 0, 0, woven, true);
+        program.matmat(b.wo.onDevice, woIn, outAt, n, 0, 0, woven, true, readingPrompt);
         for (std::size_t c = 0; c < 3; ++c) {
             const Column& column = columns[c];
             fresh[2 * c].resize(std::size_t{n} * column.codes);
@@ -1995,16 +1999,16 @@ namespace {
         const auto mixedAt = take(n * all), gateAt = take(n * outDim), logitsAt = take(n * logits), gatedAt = take(n * outDim), quantAt = take(n * outDim),
                    convAt = take(all), readAt = take(outDim);
         // Room for the tiles of matmat to weave the inputs of a product, when the piece has tokens enough for them.
-        const compute::Address woven = n >= compute::Program::tilesFrom ? take(compute::Program::wovenFloats(n, std::max(dim, outDim))) : 0;
+        const compute::Address woven = n >= compute::Program::tilesFrom || readingPrompt ? take(compute::Program::wovenFloats(n, std::max(dim, outDim))) : 0;
         const compute::Address convState = b.stateAt + u(memorySize());
 
         // The tokens of the piece together, q, k and v of a token side by side.
-        program.matmat(b.wq.onDevice, xAt, mixedAt, n, all, 0, woven, true);
-        program.matmat(b.wk.onDevice, xAt, mixedAt + qDim, n, all, 0, woven, true);
-        program.matmat(b.wv.onDevice, xAt, mixedAt + qDim + kDim, n, all, 0, woven, true);
-        program.matmat(b.woGate.onDevice, xAt, gateAt, n, 0, 0, woven, true);
-        program.matmat(b.wDecay.onDevice, xAt, logitsAt, n, logits, 0, woven, true);
-        program.matmat(b.wBeta.onDevice, xAt, logitsAt + u(g.heads), n, logits, 0, woven, true);
+        program.matmat(b.wq.onDevice, xAt, mixedAt, n, all, 0, woven, true, readingPrompt);
+        program.matmat(b.wk.onDevice, xAt, mixedAt + qDim, n, all, 0, woven, true, readingPrompt);
+        program.matmat(b.wv.onDevice, xAt, mixedAt + qDim + kDim, n, all, 0, woven, true, readingPrompt);
+        program.matmat(b.woGate.onDevice, xAt, gateAt, n, 0, 0, woven, true, readingPrompt);
+        program.matmat(b.wDecay.onDevice, xAt, logitsAt, n, logits, 0, woven, true, readingPrompt);
+        program.matmat(b.wBeta.onDevice, xAt, logitsAt + u(g.heads), n, logits, 0, woven, true, readingPrompt);
         for (std::uint32_t t = 0; t < n; ++t) {   // the recurrence, token after token
             program.gdpConvolve(b.convFilters, mixedAt + t * all, convState, convAt, all);
             program.gdpRecur(b.decayParameters, sizes, b.stateAt, convAt, convAt + qDim, convAt + qDim + kDim, logitsAt + t * logits, readAt);
@@ -2019,7 +2023,7 @@ namespace {
             program.fakeQuantFp8(gatedAt, quantAt, n * outDim);
             woIn = quantAt;
         }
-        program.matmat(b.wo.onDevice, woIn, outAt, n, 0, 0, woven, true);
+        program.matmat(b.wo.onDevice, woIn, outAt, n, 0, 0, woven, true, readingPrompt);
     }
 
     void NemoChonk::linearAttention(Block& b, const float* x, float* out) {
@@ -3109,7 +3113,12 @@ namespace {
             }
         if (boundary < 16 || boundary + 1 >= n) boundary = 0;   // too short to be worth keeping, or nothing follows it
         done = from;
+        const struct Reading {   // also when a chunk throws
+            bool& flag;
+            ~Reading() { flag = false; }
+        } reading{readingPrompt};
         while (done < n) {
+            readingPrompt = device && device->reorderedProducts() && done + 1 < n;
             if (options.cancelled && options.cancelled()) return;
             if (boundary != 0 && done == boundary) takeSnapshot(prompt, boundary);
             if (done + 1 == n) {
@@ -3123,7 +3132,7 @@ namespace {
             // A caller may ask more than the settings offer: the temporaries of a chunk grow with it.
             std::size_t end = std::min<std::size_t>(done + std::clamp<std::size_t>(promptChunk, 1, settings::maxPromptChunk), n - 1);
             if (boundary > done) end = std::min(end, boundary);
-            if (end - done == 1) next = forward(prompt[done], false);
+            if (end - done == 1 && !readingPrompt) next = forward(prompt[done], false);   // a token alone in its chunk still goes through the products of a prompt
             else forwardChunk(std::span<const std::int32_t>(prompt.data() + done, end - done));
             done = end;
         }

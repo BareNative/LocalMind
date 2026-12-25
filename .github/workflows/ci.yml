@@ -260,7 +260,7 @@ jobs:
           grep -q "^GPU tiles on llvmpipe" lavapipe-steps.log
           VK_DRIVER_FILES=/usr/share/vulkan/icd.d/lvp_icd.json LOCALMIND_TEST_SOFTWARE_GPU=1 build/localmind_tests --exact "The mixers on the GPU read tokens as the CPU engine does" | tee lavapipe-programs.log
           grep -q "^GPU programs on llvmpipe" lavapipe-programs.log
-          for scenario in "The products of a prompt on a GPU give a token the same bits in any chunk"; do
+          for scenario in "The products of a prompt on a GPU give a token the same bits in any chunk" "What follows a prompt read on a GPU does not depend on how the prompt was cut"; do
             VK_DRIVER_FILES=/usr/share/vulkan/icd.d/lvp_icd.json LOCALMIND_TEST_SOFTWARE_GPU=1 build/localmind_tests --exact "$scenario" | tee lavapipe-prompts.log
             grep -q "^GPU .* on llvmpipe" lavapipe-prompts.log
           done
