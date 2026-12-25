@@ -115,10 +115,42 @@ NVIDIA, et « A CUDA kernel that fails is told by the wait that follows, and Vul
 
 ## Vitesse et mémoire
 
-**Le [protocole](mesures.md) n'a pas encore été mené à terme** : la machine d'essai servait à autre chose, et la course de trois paires a
-été arrêtée faute de mémoire. Il n'y a donc pas de verdict. Ce qui suit est ce qui a été observé, une course par ligne, sur Mistral 5
-Nano. Core i7-8700, 16 Go de RAM, RTX 4060 Ti 16 Go, Windows 11, 25 jetons de prompt, 40 jetons écrits, arène d'experts de 2 Gio, un
-autre programme sur la carte :
+**Verdict du [protocole](mesures.md) : `inconclusive`.** CUDA est plus rapide, mais les deux bras n'écrivent pas le même texte jusqu'au
+bout, et `adopt` n'est alors jamais donné. Vulkan reste donc le défaut ([ADR 0079](../adr/0079-cuda-reste-au-choix-de-l-utilisateur.md)).
+
+Dix paires, le 25 décembre 2026, sur Mistral 5 Nano : Core i7-8700, 16 Go de RAM, RTX 4060 Ti 16 Go, Windows 11, pilote NVIDIA 617.42,
+kit CUDA 13.5, niveau `quick` (deux prompts, 32 jetons écrits), arène d'experts de 2 Gio, graphes actifs. Médianes de chaque bras, puis
+médiane des rapports CUDA/Vulkan des paires et son intervalle à 95 % :
+
+| Métrique | Vulkan | CUDA | Rapport | Intervalle |
+|---|---:|---:|---:|---:|
+| **Écart entre jetons, p50** (principale) | 308 ms | 284 ms | 0,923 | 0,907 à 0,950 |
+| Écart entre jetons, p95 (garde-fou) | 510 ms | 525 ms | 1,031 | 0,929 à 1,099 |
+| Premier jeton, à chaud (garde-fou) | 40,6 s | 32,9 s | 0,817 | 0,799 à 0,828 |
+| Temps par jeton, réponse entière | 1,63 s | 1,38 s | 0,847 | 0,828 à 0,863 |
+| Lecture du prompt | 4,36 jetons/s | 5,38 jetons/s | 1,225 | 1,205 à 1,252 |
+| Jetons utiles | 0,612 /s | 0,727 /s | 1,180 | 1,159 à 1,208 |
+
+| Hors du verdict | Vulkan | CUDA |
+|---|---:|---:|
+| Chargement à froid, une course | 41,5 s | 37,4 s |
+| Premier jeton à froid, une course | 66,3 s | 56,9 s |
+| RAM, pic échantillonné | 12,4 Go | 12,4 Go |
+| VRAM allouée (comptée) | 14,7 Go | 14,6 Go |
+| Emplacements d'experts sur la carte | 2 181 | 2 146 |
+| Attente des programmes, dix courses | 265 s | 113 s |
+| Durée totale, dix courses | 1 106 s | 943 s |
+
+- **Textes** : chaque bras répète le sien (`stable`), mais CUDA quitte Vulkan au jeton 27 du premier prompt et au jeton 29 du second. La
+  cause n'a pas été cherchée. Les noyaux n'ont pas les mêmes bits, et le nombre d'emplacements d'experts différait, ce qui change aussi
+  [le texte](mesures.md#avoir-deux-fois-le-même-texte) ; `--vram` le fixerait.
+- **p95** : son intervalle contient 1. La mesure ne dit pas si les écarts les plus longs diffèrent.
+- **Mémoire** : il restait environ 0,6 Gio de RAM libre aux deux relevés faits pendant les courses. Le modèle ne tient pas sur cette
+  machine : chaque course a lu près de 85 Go sur le disque, et ces rapports ne valent pas pour une carte qui tiendrait tous les experts.
+
+### Avant le protocole
+
+Une course par ligne, 25 jetons de prompt, 40 jetons écrits, même machine et même arène, un autre programme sur la carte :
 
 | Figure | Vulkan | CUDA, sans graphes |
 |---|---:|---:|
@@ -130,7 +162,7 @@ autre programme sur la carte :
 | VRAM allouée (comptée) | 14,6 Go | 14,6 Go |
 | Chargement | 65 s | 63 s |
 
-Les deux écrivent le même texte. Une course par bras ne départage pas des écarts de cette taille : toujours sans graphes, quatre
+Les deux y ont écrit le même texte. Une course par bras ne départage pas des écarts de cette taille : toujours sans graphes, quatre
 autres courses de CUDA, de 64 jetons, ont donné un écart médian de 592 à 768 ms. Ce que les graphes y ajoutent est dans
 l'[ADR 0078](../adr/0078-rejouer-les-lancements-par-graphes-cuda.md).
 
@@ -145,7 +177,7 @@ Produits seuls, une ligne par groupe, même carte et même quantile que plus hau
 | BF16 12288 × 4096 | 0,375 ms | 0,374 ms |
 | BF16 4096 × 12288 | 0,376 ms | 0,376 ms |
 
-Pour finir la mesure, sur une machine au repos :
+Pour refaire la mesure appariée, sur une machine au repos (deux heures et demie sur celle-ci) :
 
 ```
 localmind --benchmark mistralai/NemoChonk-Nano-95B-A7B-Preview --device-api vulkan --expert-ram 2 --against deviceApi=cuda --pairs 10
@@ -153,7 +185,8 @@ localmind --benchmark mistralai/NemoChonk-Nano-95B-A7B-Preview --device-api vulk
 
 ## Ce qui n'est pas mesuré
 
-- Le verdict apparié contre Vulkan, et la vitesse du processeur seul sur cette machine.
+- La vitesse du processeur seul sur cette machine.
+- Une comparaison appariée où CUDA et Vulkan écrivent le même texte.
 - Le moteur entier sous Linux, faute de carte NVIDIA que Vulkan y montre.
 - Les autres cartes, et plusieurs cartes ensemble.
 - L'énergie et la température ; les horloges n'étaient pas fixées.
