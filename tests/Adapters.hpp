@@ -5,7 +5,7 @@
 // LocalMind — tests
 // Role: The adapters of the machine, once for each API that drives them, for the scenarios that compare a device with the CPU.
 // Thread: main thread | Alloc: heap
-// LLM: Include it after the imports (lm.compute, lm.cuda, lm.hip, lm.metal, lm.hw), the standard headers it lists being included before them. A card HIP or CUDA takes comes twice, Vulkan first; a card Vulkan does not show does not come: the engine names its device by a Vulkan index
+// LLM: Include it after the imports (lm.compute, lm.cuda, lm.d3d12, lm.hip, lm.metal, lm.hw), the standard headers it lists being included before them. A card HIP, CUDA or Direct3D 12 takes comes again for each, Vulkan first; a card Vulkan does not show does not come: the engine names its device by a Vulkan index
 
 #pragma once
 
@@ -46,6 +46,11 @@ inline std::vector<Adapter> adapters() {
         if (const auto* card = nvidia.unavailable.empty() ? lm::cuda::at(nvidia, gpu.pciAddress) : nullptr; card != nullptr && card->unsupported.empty()) {
             out.push_back({gpu, lm::compute::Api::cuda});
             out.back().name += " (CUDA)";
+        }
+        const auto& windows = lm::d3d12::runtime();
+        if (const auto* card = lm::d3d12::hasKernels() ? lm::d3d12::at(windows, gpu.luid, gpu.nodeMask) : nullptr; card != nullptr && card->unsupported.empty()) {
+            out.push_back({gpu, lm::compute::Api::d3d12});
+            out.back().name += " (Direct3D 12)";
         }
         const auto& runtime = lm::hip::runtime();
         const auto* card    = runtime.unavailable.empty() ? lm::hip::at(runtime, gpu.pciAddress) : nullptr;

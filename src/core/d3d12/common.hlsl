@@ -17,8 +17,11 @@
 
 #define KERNEL(name) [RootSignature(SIGNATURE)] [numthreads(64, 1, 1)] void name(uint3 group : SV_GroupID, uint me : SV_GroupIndex)
 
-// The index of the invocation in a dispatch over one dimension.
-#define ITEM (group.x * GROUP + me)
+// The index of the workgroup, then of the invocation, in a launch over one dimension. Direct3D 12 takes 65535 workgroups along an axis:
+// D3D12Context.cpp folds a longer launch into lines of that many. The last line may go past the end, so a kernel checks its index.
+#define LINE_GROUPS 65535u
+#define GROUP_INDEX (group.y * LINE_GROUPS + group.x)
+#define ITEM (GROUP_INDEX * GROUP + me)
 
 struct Presence {
     uint mask;   // bit i: the address of u<i> is not null. A null one reads a buffer of zeros

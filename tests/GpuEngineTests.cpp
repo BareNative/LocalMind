@@ -37,6 +37,7 @@
 import lm.compute;
 import lm.engine;
 import lm.cuda;
+import lm.d3d12;
 import lm.hip;
 import lm.metal;
 import lm.hw;
@@ -236,9 +237,9 @@ const Scenario mixersOnGpu{"The mixers on the GPU read tokens as the CPU engine 
     });
 }};
 
-/// Asked for CUDA, for HIP or for Metal, the engine runs on it or says why it does not, and computes the same either way.
+/// Asked for CUDA, HIP, Metal or Direct3D 12, the engine runs on it or says why it does not, and computes the same either way.
 const Scenario apiFallback{"An engine asked for an API that cannot run computes with Vulkan and says why", [] {
-    given("every Vulkan adapter, and CUDA, HIP and Metal as this machine has them", [] {});
+    given("every Vulkan adapter, and CUDA, HIP, Metal and Direct3D 12 as this machine has them", [] {});
     then("the engine answers as with Vulkan, on the API asked for or with the reason it is not", [] {
         if (!lm::compute::available()) return skip("built without the GPU engine");
         const bool             softwareGpu = std::getenv("LOCALMIND_TEST_SOFTWARE_GPU") != nullptr;
@@ -253,13 +254,13 @@ const Scenario apiFallback{"An engine asked for an API that cannot run computes 
             expect(vulkan->description()["deviceFallback"].asString().empty(), "nothing to say of an engine asked for Vulkan");
             const auto ids = vulkan->tokenizer().encode("A library opens at nine.");
             const auto one = feed(*vulkan, ids);
-            for (const auto api : {lm::compute::Api::hip, lm::compute::Api::metal, lm::compute::Api::cuda}) {
+            for (const auto api : {lm::compute::Api::hip, lm::compute::Api::metal, lm::compute::Api::cuda, lm::compute::Api::d3d12}) {
                 options.deviceApi  = api;
                 const auto asked   = lm::engine::load(info, options);
                 const auto told    = asked->description();
                 const bool used    = told["backend"].asString() == lm::compute::nameOf(api);
                 const auto reason  = told["deviceFallback"].asString();
-                std::printf("%s asked for on %s: %s\n", api == lm::compute::Api::hip ? "HIP" : api == lm::compute::Api::cuda ? "CUDA" : "Metal", gpu.name.c_str(), used ? "used" : reason.c_str());
+                std::printf("%s asked for on %s: %s\n", std::string(lm::compute::nameOf(api)).c_str(), gpu.name.c_str(), used ? "used" : reason.c_str());
                 expect(used == reason.empty() && (used || told["backend"].asString() == "vulkan"), "the API asked for, or Vulkan with a reason");
                 expect(lm::engine::inUse(options, *asked)["deviceApi"].asString() == told["backend"].asString(), "the settings in use are what it runs with");
                 const auto other = feed(*asked, ids);

@@ -29,7 +29,7 @@ const results = {
     different: ["change les résultats", "Ce réglage change ce que le modèle répond : il n'est jamais choisi automatiquement."],
 };
 const sources = { manual: "choisi par vous", request: "demandé au chargement", measured: "mesuré", automatic: "automatique" };
-const choiceNames = { auto: "automatique", on: "oui", off: "non", vulkan: "Vulkan", cuda: "CUDA", hip: "HIP", metal: "Metal" };
+const choiceNames = { auto: "automatique", on: "oui", off: "non", vulkan: "Vulkan", cuda: "CUDA", hip: "HIP", metal: "Metal", d3d12: "Direct3D 12" };
 
 const ratio = x => x == null ? "–" : `×${fr.format(x)}`;
 const signedGiB = bytes => `${bytes >= 0 ? "+" : "−"}${fr.format(Math.abs(bytes) / GiB)} Gio`;

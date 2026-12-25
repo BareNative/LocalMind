@@ -209,6 +209,7 @@ jobs:
                           "What a Direct3D 12 context cannot do is refused with a reason" \
                           "A Direct3D 12 kernel reads the buffer its table names, just written or in the place of another" \
                           "Direct3D 12 products against the CPU" \
+                          "A Direct3D 12 product with more rows than an axis takes workgroups is that of the CPU" \
                           "Direct3D 12 experts against the CPU" \
                           "Direct3D 12 products and attention of the vision encoder against the CPU" \
                           "A GDP mixer in one GPU program computes what the CPU computes" \

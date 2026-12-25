@@ -20,7 +20,7 @@ src/core/            le cœur, en modules C++23 (aucun en-tête propre ; les en-
     HardwareBench.cpp                  débits mémoire et SSD
     Gpu.cpp                            Vulkan : adaptateurs, budget mémoire, débit hôte <-> GPU
     UploadRoutes.cpp                   mesure des voies de l'arène de l'hôte vers la carte : transit, pages verrouillées ou importées
-  Streams.cppm         lm.streams    ce que le calcul demande à une API à flux, à événements et à adresses : le contexte que HIP, Metal et CUDA fournissent
+  Streams.cppm         lm.streams    ce que le calcul demande à une API à flux, à événements et à adresses : le contexte que HIP, Metal, CUDA et Direct3D 12 fournissent
   Hip.cppm             lm.hip        cartes AMD vues par HIP, cibles pour lesquelles les noyaux sont compilés (ADR 0060)
     HipRuntime.cpp                     le runtime HIP, ouvert à l'exécution
     HipContext.cpp                     une carte : mémoire, flux, événements, noyaux de hip/*.hip compilés par hiprtc
@@ -74,7 +74,7 @@ src/core/            le cœur, en modules C++23 (aucun en-tête propre ; les en-
     EngineMock.cpp                     moteur scripté (vrai tokenizer, réponses fixes) pour les tests
   Compute.cppm         lm.compute    périphérique de calcul GPU
     ComputeVulkan.cpp                  Vulkan : arènes de poids, produits, programmes d'étapes enchaînées (ADR 0018), experts
-    ComputeStreams.cpp                 les mêmes opérations sur des flux (lm.streams) : HIP, Metal et CUDA, par des noyaux qui suivent les shaders
+    ComputeStreams.cpp                 les mêmes opérations sur des flux (lm.streams) : HIP, Metal, CUDA et Direct3D 12, par des noyaux qui suivent les shaders
     shaders/*.comp                     noyaux GLSL, compilés en SPIR-V par glslc et embarqués
 src/app/
   Api.hpp / Api.cpp    façade : la seule unité qui importe les modules et que du code à en-têtes peut appeler

@@ -70,6 +70,7 @@ la répartition sur trois niveaux de stockage praticable. Il exécute aussi les 
 | Moteur HIP pour les cartes AMD, choisi par `--device-api hip` ([mesures](inference/hip.md)) | facultatif, sous Linux seulement, construit avec `-DLOCALMIND_HIP=ON` ; essayé sur une seule carte, une Radeon AI PRO R9700 ; revient à Vulkan en disant pourquoi quand il ne peut pas servir |
 | Moteur CUDA pour les cartes NVIDIA, choisi par `--device-api cuda` ([mesures](inference/cuda.md)) | facultatif, sous Linux et Windows, construit avec `-DLOCALMIND_CUDA=ON` ; essayé sur une seule carte, une GeForce RTX 4060 Ti ; revient à Vulkan en disant pourquoi quand il ne peut pas servir |
 | Moteur Metal pour les puces Apple, choisi par `--device-api metal` ([mesures](inference/metal.md)) | construit par défaut, à partir de macOS 15 ; essayé sur une seule puce, un M2 ; revient à Vulkan en disant pourquoi quand il ne peut pas servir |
+| Moteur Direct3D 12 pour Windows, choisi par `--device-api d3d12` ([mesures](inference/d3d12.md)) | construit par défaut sous Windows ; essayé sur une seule carte, une GeForce RTX 4060 Ti ; revient à Vulkan en disant pourquoi quand il ne peut pas servir |
 | Prédiction multi-tokens (MTP) : brouillon de trois tokens jugé par le tronc | fonctionne ; accélère sur CPU, sans gain sur GPU, où elle n'est donc pas chargée ([ADR 0010](adr/0010-charger-le-drafter-la-ou-il-accelere.md), [ADR 0025](adr/0025-mtp-quand-la-carte-ne-garde-qu-une-partie-des-experts.md)) |
 | Niveau SSD : les experts qui ne tiennent pas en RAM sont lus par E/S directes dans une arène en RAM ([ADR 0013](adr/0013-lectures-directes-des-experts.md)) | fonctionne sous Linux, Windows et macOS |
 | Profil d'usage des experts gardé d'une session à l'autre utilisé par le planificateur et pour remplir les caches d'experts au chargement ([ADR 0014](adr/0014-profil-d-usage-des-experts.md)) | fonctionne |
@@ -210,7 +211,7 @@ vaut plus quand l'un d'eux a changé. Rien ne quitte la machine.
 l'emporte au-delà de la dispersion des courses. Les chargements suivants appliquent ce choix, sous ce que vous fixez vous-même,
 et seulement tant que la machine, les pilotes, le modèle et la version sont ceux de la mesure. Les réglages qui changent les
 réponses ne sont jamais choisis à votre place.
-La recherche essaie aussi HIP, CUDA ou Metal quand LocalMind a été construit avec eux et qu'ils pilotent le GPU choisi.
+La recherche essaie aussi HIP, CUDA, Metal ou Direct3D 12 quand LocalMind a été construit avec eux et qu'ils pilotent le GPU choisi.
 
 La section Réglages de l'interface montre chaque réglage sur la partie de la machine qu'il touche (processeur, mémoire, GPU,
 stockage), avec un dessin de ce qu'il fait, s'il peut changer les réponses, la valeur en usage et ce que la dernière recherche

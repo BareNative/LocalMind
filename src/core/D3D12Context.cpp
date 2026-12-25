@@ -246,9 +246,16 @@ namespace {
             described.NodeMask       = about.nodeMask;
             ComPtr<ID3D12PipelineState> pipeline;
             check(device->CreateComputePipelineState(&described, IID_PPV_ARGS(&pipeline)), name);
-            return &pipelines.emplace_back(std::move(pipeline), code->name.starts_with("expertProduct"));
+            // Those of two dimensions, and the attention, whose index does not start at zero, count their workgroups themselves.
+            const bool experts = code->name.starts_with("expertProduct"), folds = !experts && !code->name.starts_with("matmat") && code->name != "encoderAttend";
+            return &pipelines.emplace_back(std::move(pipeline), experts, folds);
         }
         void launch(streams::Stream stream, streams::Kernel kernel, std::uint32_t across, std::uint32_t down, std::span<const streams::Argument> arguments) override {
+            const auto& asked = *static_cast<const Pipeline*>(kernel);
+            if (across > mostGroups && down == 1 && asked.folds) {   // GROUP_INDEX of common.hlsl counts them on
+                down   = (across + mostGroups - 1) / mostGroups;
+                across = mostGroups;
+            }
             if (across > mostGroups || down > mostGroups) throw std::runtime_error("too many workgroups for Direct3D 12");
             alignas(8) std::array<std::byte, mostConstants * 4>         constants{};
             std::array<D3D12_GPU_VIRTUAL_ADDRESS, mostAddresses>        addresses{};
@@ -278,7 +285,6 @@ namespace {
             for (std::size_t i = count; i < mostAddresses; ++i) addresses[i] = zeros.address;
             Lane&       on   = lane(stream);
             auto* const list = commands(on);
-            const auto& asked = *static_cast<const Pipeline*>(kernel);
             if (asked.readsTables) {   // it may open any of those buffers, which no argument names
                 tabled.assign(needs.begin(), needs.begin() + static_cast<std::ptrdiff_t>(needed));
                 for (auto* const each : viewed)
@@ -316,6 +322,7 @@ namespace {
         struct Pipeline {
             ComPtr<ID3D12PipelineState> state;
             bool                        readsTables = false;   // it finds buffers through the heap of descriptors
+            bool                        folds       = false;   // a launch over one dimension may take several lines of workgroups
         };
         /// A stream: a queue, and the list that takes work until submit() sends it.
         struct Lane {

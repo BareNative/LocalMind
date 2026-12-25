@@ -83,10 +83,10 @@ const std::vector<Setting>& all() {
         s.push_back({.id = "device", .label = "Périphérique de calcul", .description = "Le GPU qui garde le tronc et calcule ses produits, ou le processeur seul.",
                      .type = Type::device, .results = Results::tolerance, .part = Part::gpu, .fallback = {}, .needsGpu = true,
                      .flag = "device", .flagHelp = "cpu, or the Vulkan index of the adapter (default: the one the planner chose)"});
-        s.push_back({.id = "deviceApi", .label = "API du GPU", .description = "Ce qui pilote le GPU : Vulkan, CUDA pour une carte NVIDIA, HIP pour une carte AMD avec ROCm, ou Metal pour une puce Apple. Si l'API choisie ne peut pas, Vulkan calcule et la raison est affichée.",
-                     .type = Type::choice, .results = Results::tolerance, .part = Part::gpu, .fallback = "vulkan", .choices = {"vulkan", "cuda", "hip", "metal"}, .needsGpu = true,
+        s.push_back({.id = "deviceApi", .label = "API du GPU", .description = "Ce qui pilote le GPU : Vulkan, CUDA pour une carte NVIDIA, HIP pour une carte AMD avec ROCm, Metal pour une puce Apple, ou Direct3D 12 sous Windows. Si l'API choisie ne peut pas, Vulkan calcule et la raison est affichée.",
+                     .type = Type::choice, .results = Results::tolerance, .part = Part::gpu, .fallback = "vulkan", .choices = {"vulkan", "cuda", "hip", "metal", "d3d12"}, .needsGpu = true,
                      .dependsOn = "device", .dependsOff = "cpu",
-                     .flag = "device-api", .flagHelp = "vulkan, cuda, hip or metal: what drives the adapter (default: vulkan; the others fall back to it, and say why)"});
+                     .flag = "device-api", .flagHelp = "vulkan, cuda, hip, metal or d3d12: what drives the adapter (default: vulkan; the others fall back to it, and say why)"});
         s.push_back({.id = "rowsPerGroup", .label = "Lignes par groupe du GPU", .description = "Lignes d'une matrice que Vulkan confie à un groupe de travail du GPU. Peu de lignes occupent mieux une grande carte, beaucoup ménagent sa mémoire. 0 : le choix de LocalMind.",
                      .type = Type::integer, .results = Results::tolerance, .part = Part::gpu, .fallback = 0, .minimum = 0, .maximum = static_cast<double>(maxRowsPerGroup), .needsGpu = true,
                      .dependsOn = "device", .dependsOff = "cpu",
@@ -260,6 +260,7 @@ struct Context {
     bool     hip      = false;   // LocalMind was built with HIP
     bool     metal    = false;   // the same with Metal
     bool     cuda     = false;   // the same with CUDA
+    bool     d3d12    = false;   // the same with the kernels of Direct3D 12
     bool     experts  = true;    // the model is a mixture of experts, whose engine moves them between the memories
     bool     placed   = false;   // it is one, and its engine places them once, at load
     bool     drafter  = true;    // the model has a multi-token prediction head
@@ -296,7 +297,7 @@ std::vector<Json> candidates(const Setting& setting, const Context& context, con
 /// Why `setting` cannot act here, in French; empty when it can.
 std::string unavailable(const Setting& setting, const Context& context, const Values& values = {}) {
     if (setting.needsGpu && !context.gpu) return "Aucun GPU utilisable par Vulkan sur cette machine.";
-    if (setting.id == "deviceApi" && !context.hip && !context.metal && !context.cuda) return "LocalMind a été construit sans CUDA, HIP ni Metal : Vulkan pilote le GPU.";
+    if (setting.id == "deviceApi" && !context.hip && !context.metal && !context.cuda && !context.d3d12) return "LocalMind a été construit sans CUDA, HIP, Metal ni Direct3D 12 : Vulkan pilote le GPU.";
     if (setting.needsExperts && context.placed) return "Le moteur de ce modèle place ses experts une fois, au chargement.";
     if (setting.needsExperts && !context.experts) return "Ce modèle n'est pas un mélange d'experts.";
     if (setting.needsDrafter && !context.drafter) return "Ce modèle n'a pas de tête de prédiction multi-tokens.";

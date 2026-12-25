@@ -385,11 +385,11 @@ std::unique_ptr<Device> openCuda(int cudaIndex);
 /// `shareExperts`: the processor writes the experts in place, where the device computes them, rather than staging a copy for the device
 /// (docs/adr/0074).
 std::unique_ptr<Device> openMetal(int metalIndex, bool shareExperts = true);
-/// The same with the adapter of that index of lm::d3d12::runtime(). openWith() does not choose it yet.
+/// The same with the adapter of that index of lm::d3d12::runtime().
 std::unique_ptr<Device> openD3d12(int d3d12Index);
 /// The API a device is driven by.
-enum class Api { vulkan, hip, metal, cuda };
-/// "vulkan", "hip", "metal" or "cuda", as the settings, the engines and the reports write it.
+enum class Api { vulkan, hip, metal, cuda, d3d12 };
+/// "vulkan", "hip", "metal", "cuda" or "d3d12", as the settings, the engines and the reports write it.
 std::string_view nameOf(Api api);
 /// The API of that name; Vulkan for any other.
 Api apiNamed(std::string_view name);
@@ -407,7 +407,7 @@ struct Opened {
     std::string             instead;
 };
 /// Opens the adapter of that Vulkan index through the API asked for. HIP and CUDA drive the card at the same place of the machine, Metal the
-/// device of the same name; when they cannot (LocalMind built without them, no runtime, a card they do not take, kernels that do not
+/// device of the same name, Direct3D 12 the adapter of the same LUID and node; when they cannot (LocalMind built without them, no runtime, a card they do not take, kernels that do not
 /// compile), Vulkan does, and `instead` says why. `rowsPerGroup` is that of open(): the others have their own (lm::streams::Traits).
 Opened openWith(Api wanted, int vulkanIndex, HostMemory hostMemory = HostMemory::asFound, std::uint32_t rowsPerGroup = 0);
 

@@ -1066,10 +1066,10 @@ std::unique_ptr<Device> openD3d12(int d3d12Index) {
 }
 
 std::string_view nameOf(Api api) {
-    return api == Api::hip ? "hip" : api == Api::cuda ? "cuda" : api == Api::metal ? "metal" : "vulkan";
+    return api == Api::hip ? "hip" : api == Api::cuda ? "cuda" : api == Api::metal ? "metal" : api == Api::d3d12 ? "d3d12" : "vulkan";
 }
 Api apiNamed(std::string_view name) {
-    return name == "hip" ? Api::hip : name == "cuda" ? Api::cuda : name == "metal" ? Api::metal : Api::vulkan;
+    return name == "hip" ? Api::hip : name == "cuda" ? Api::cuda : name == "metal" ? Api::metal : name == "d3d12" ? Api::d3d12 : Api::vulkan;
 }
 
 hw::BackgroundLoad deviceLoad(int vulkanIndex) {
@@ -1114,13 +1114,19 @@ namespace {
                            "Metal ne montre pas ce GPU, ou LocalMind n'a pas de noyaux pour lui");
         if (api == Api::cuda)
             return indexIn(cuda::runtime(), [&](const auto& runtime) { return known ? cuda::at(runtime, asked->pciAddress) : nullptr; }, "CUDA ne montre pas cette carte");
+        if (api == Api::d3d12) {
+            const auto* card = known ? d3d12::at(d3d12::runtime(), asked->luid, asked->nodeMask) : nullptr;
+            if (card != nullptr && !card->unsupported.empty()) throw std::runtime_error(card->unsupported);
+            if (!d3d12::hasKernels()) throw std::runtime_error("LocalMind a été construit sans les noyaux Direct3D 12.");
+            return indexIn(d3d12::runtime(), [&](const auto&) { return card; }, "Direct3D 12 ne montre pas cette carte");
+        }
         return indexIn(hip::runtime(), [&](const auto& runtime) { return known ? hip::at(runtime, asked->pciAddress) : nullptr; }, "HIP ne montre pas cette carte");
     }
 }   // namespace
 
 std::vector<Api> nativeApis(int vulkanIndex) {
     std::vector<Api> out;
-    for (const auto& [api, built] : {std::pair{Api::cuda, cuda::built()}, std::pair{Api::hip, hip::built()}, std::pair{Api::metal, metal::built()}}) {
+    for (const auto& [api, built] : {std::pair{Api::cuda, cuda::built()}, std::pair{Api::hip, hip::built()}, std::pair{Api::metal, metal::built()}, std::pair{Api::d3d12, d3d12::hasKernels()}}) {
         if (!built) continue;
         try {
             (void)nativeIndex(api, vulkanIndex);
@@ -1137,7 +1143,7 @@ Opened openWith(Api wanted, int vulkanIndex, HostMemory hostMemory, std::uint32_
     if (wanted != Api::vulkan) {
         try {
             const int index = nativeIndex(wanted, vulkanIndex);
-            return {wanted == Api::metal ? openMetal(index) : wanted == Api::cuda ? openCuda(index) : openHip(index), wanted, {}};
+            return {wanted == Api::metal ? openMetal(index) : wanted == Api::cuda ? openCuda(index) : wanted == Api::d3d12 ? openD3d12(index) : openHip(index), wanted, {}};
         }
         catch (const std::exception& error) {
             instead = error.what();
