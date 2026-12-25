@@ -84,7 +84,7 @@ struct Identity {
 
 /// An adapter as one API shows it. A card seen by two drivers, or by the system and by Vulkan, gives two views.
 struct View {
-    std::string   api;          // "vulkan", "system" (the kernel's list), "hip" (lm.hip) or "cuda" (lm.cuda)
+    std::string   api;          // "vulkan", "system" (the kernel's list), "hip" (lm.hip), "cuda" (lm.cuda) or "d3d12" (lm.d3d12)
     int           index = -1;   // index in that API, which holds for this session only; -1: none
     std::string   name, driver;
     GpuKind       kind = GpuKind::other;

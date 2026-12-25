@@ -54,8 +54,8 @@ arènes d'experts, et il les obtient par `Context::kernelAddress()`.
 La découverte des cartes est livrée d'abord ; rien ne calcule encore par Direct3D 12. Un changement du périphérique à flux touchera une
 API de plus, et un changement de noyau une langue de plus. DirectStorage (#174) aura un tampon Direct3D 12 où écrire.
 
-WARP, le rastériseur de Windows, s'arrête au modèle de shader 6.2 sur le Windows 11 d'essai (build 22631). Il n'y remplacera pas lavapipe :
-sans carte, les noyaux n'y seront pas testés. Reste à voir si celui de la machine Windows de la CI va jusqu'à 6.6.
+WARP, le rastériseur de Windows, s'arrête au modèle de shader 6.2 sur le Windows 11 d'essai (build 22631). Celui de la
+machine Windows de la CI (build 26100) va jusqu'à 6.8 : c'est là que les noyaux pourront être testés sans carte, comme avec lavapipe.
 
 Rien ici n'a été mesuré : ni le coût des descripteurs racine, ni celui des barrières. L'essai des produits denses dira si la
 correspondance tient, et cette décision sera remplacée si elle ne tient pas.
