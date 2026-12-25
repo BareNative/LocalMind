@@ -266,7 +266,7 @@ jobs:
           done
           VK_DRIVER_FILES=/usr/share/vulkan/icd.d/lvp_icd.json LOCALMIND_TEST_SOFTWARE_GPU=1 build/localmind_tests --exact "The GPU engine against the CPU on a synthetic checkpoint" | tee lavapipe-engine.log
           grep -q "^GPU engine on llvmpipe" lavapipe-engine.log
-          VK_DRIVER_FILES=/usr/share/vulkan/icd.d/lvp_icd.json LOCALMIND_TEST_SOFTWARE_GPU=1 build/localmind_tests --exact "A device that imports host memory copies what the host wrote after the import" | tee lavapipe-import.log
+          VK_DRIVER_FILES=/usr/share/vulkan/icd.d/lvp_icd.json LOCALMIND_TEST_SOFTWARE_GPU=1 build/localmind_tests --exact "A device copies what the host wrote in the memory it imports or allocates for it" | tee lavapipe-import.log
           grep -q "^host import on llvmpipe" lavapipe-import.log
 
       # The OpenAI client holds conversations with the server and a scripted model (the real tokenizer, canned answers): on the

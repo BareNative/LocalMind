@@ -345,11 +345,13 @@ struct DeviceBudget {
 /// memory is allocated up to `bound` to find out, and given back.
 DeviceBudget deviceBudget(int vulkanIndex, std::uint64_t bound = unknownBudgetBound);
 
-// --- Host memory given to the device (VK_EXT_external_memory_host), implemented in Gpu.cpp --------------------------
+// --- Host memory the device reads, imported (VK_EXT_external_memory_host) or allocated by the driver, in Gpu.cpp -----
 
 struct HostImportPoint {
     std::uint64_t bytes = 0;
-    double        stagedMs = 0, importedMs = 0;   // medians: the copy into the staging buffer and the transfer, the transfer alone
+    // Medians: the copy into the staging buffer and the transfer, then the transfer alone from either memory; 0: not measured. The
+    // staged copy is timed while the driver holds its region and before anything is imported, which every submission would pay for.
+    double        stagedMs = 0, allocatedMs = 0, importedMs = 0;
 };
 struct HostImport {
     int           vulkanIndex = -1;
@@ -360,12 +362,16 @@ struct HostImport {
     std::uint64_t arenaBytes  = 0;
     double        importMs    = 0;       // of the whole region, paid once
     double        submissionMsBefore = 0, submissionMsImported = 0;   // of a 4 KiB staged copy, without and with the region
+    bool          allocated            = false;   // the driver gave as much cached host memory of its own
+    bool          allocatedVerified    = false;   // and the device copies what the host wrote there
+    double        allocateMs           = 0;       // of the whole region, pages written once
+    double        submissionMsAllocated = 0;      // as submissionMsBefore, with that region held
     std::vector<HostImportPoint> points;
     std::string                  error;
 };
-/// Imports a region of `arenaBytes` of host memory into the adapter, as an expert arena would be, and compares the copy to
-/// device memory from it with the copy through a staging buffer. The import borrows the memory: the region outlives the
-/// buffer and the device memory made of it.
+/// Takes `arenaBytes` of host memory as an expert arena would, allocated by the driver and then imported into the adapter, and
+/// compares the copy to device memory from each with the copy through a staging buffer. The two are never held together. The import
+/// borrows the memory: the region outlives the buffer and the device memory made of it.
 HostImport probeHostImport(int vulkanIndex, std::uint64_t arenaBytes = std::uint64_t{256} << 20);
 
 // --- JSON for the interface ------------------------------------------------------------------------------------------

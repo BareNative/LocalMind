@@ -639,18 +639,26 @@ namespace {
         } region;
         VkDevice      device = VK_NULL_HANDLE;
         Buffer        imported, staging, local;
+        std::vector<Buffer> pieces;   // of the region the driver allocates
         VkCommandPool pool  = VK_NULL_HANDLE;
         VkFence       fence = VK_NULL_HANDLE;
+
+        void release(const Buffer& b) const {
+            if (b.buffer != VK_NULL_HANDLE) vkDestroyBuffer(device, b.buffer, nullptr);
+            if (b.memory != VK_NULL_HANDLE) vkFreeMemory(device, b.memory, nullptr);   // which unmaps it
+        }
+        void releasePieces() {
+            for (const auto& piece : pieces) release(piece);
+            pieces.clear();
+        }
 
         ~ImportProbe() {
             if (device == VK_NULL_HANDLE) return;
             vkDeviceWaitIdle(device);
             if (fence != VK_NULL_HANDLE) vkDestroyFence(device, fence, nullptr);
             if (pool != VK_NULL_HANDLE) vkDestroyCommandPool(device, pool, nullptr);
-            for (const Buffer* b : {&imported, &staging, &local}) {
-                if (b->buffer != VK_NULL_HANDLE) vkDestroyBuffer(device, b->buffer, nullptr);
-                if (b->memory != VK_NULL_HANDLE) vkFreeMemory(device, b->memory, nullptr);
-            }
+            releasePieces();
+            for (const Buffer* b : {&imported, &staging, &local}) release(*b);
             vkDestroyDevice(device, nullptr);
         }
     };
@@ -669,15 +677,16 @@ HostImport probeHostImport(int vulkanIndex, std::uint64_t arenaBytes) {
     if (vulkanIndex < 0 || static_cast<std::size_t>(vulkanIndex) >= vk.devices.size()) return failed("no such Vulkan adapter");
     const VkPhysicalDevice physical = vk.devices[static_cast<std::size_t>(vulkanIndex)];
     probe.extension                 = hasExtension(physical, VK_EXT_EXTERNAL_MEMORY_HOST_EXTENSION_NAME);
-    if (!probe.extension) return probe;
-    VkPhysicalDeviceExternalMemoryHostPropertiesEXT host{};
-    host.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_EXTERNAL_MEMORY_HOST_PROPERTIES_EXT;
-    VkPhysicalDeviceProperties2 properties{};
-    properties.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2;
-    properties.pNext = &host;
-    vkGetPhysicalDeviceProperties2(physical, &properties);
-    probe.alignment = host.minImportedHostPointerAlignment;
-    if (probe.alignment == 0) return failed("the driver reports no alignment");
+    if (probe.extension) {
+        VkPhysicalDeviceExternalMemoryHostPropertiesEXT host{};
+        host.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_EXTERNAL_MEMORY_HOST_PROPERTIES_EXT;
+        VkPhysicalDeviceProperties2 properties{};
+        properties.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2;
+        properties.pNext = &host;
+        vkGetPhysicalDeviceProperties2(physical, &properties);
+        probe.alignment = host.minImportedHostPointerAlignment;
+        if (probe.alignment == 0) return failed("the driver reports no alignment");
+    }
 
     std::uint32_t familyCount = 0;
     vkGetPhysicalDeviceQueueFamilyProperties(physical, &familyCount, nullptr);
@@ -694,7 +703,8 @@ HostImport probeHostImport(int vulkanIndex, std::uint64_t arenaBytes) {
     queueInfo.queueFamilyIndex = family;
     queueInfo.queueCount       = 1;
     queueInfo.pQueuePriorities = &priority;
-    std::vector<const char*> extensions{VK_EXT_EXTERNAL_MEMORY_HOST_EXTENSION_NAME};
+    std::vector<const char*> extensions;
+    if (probe.extension) extensions.push_back(VK_EXT_EXTERNAL_MEMORY_HOST_EXTENSION_NAME);
     if (hasExtension(physical, "VK_KHR_portability_subset")) extensions.push_back("VK_KHR_portability_subset");
     VkDeviceCreateInfo deviceInfo{};
     deviceInfo.sType                   = VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO;
@@ -708,17 +718,9 @@ HostImport probeHostImport(int vulkanIndex, std::uint64_t arenaBytes) {
     }
     VkQueue queue = VK_NULL_HANDLE;
     vkGetDeviceQueue(own.device, family, 0, &queue);
-    const auto pointerProperties = reinterpret_cast<PFN_vkGetMemoryHostPointerPropertiesEXT>(vkGetDeviceProcAddr(own.device, "vkGetMemoryHostPointerPropertiesEXT"));
-    if (!pointerProperties) return failed("the driver lacks vkGetMemoryHostPointerPropertiesEXT");
-
     const std::uint64_t alignment = std::max<std::uint64_t>(probe.alignment, 4096);
     const std::uint64_t size      = (std::max<std::uint64_t>(arenaBytes, alignment) + alignment - 1) / alignment * alignment;
-    own.region.alignment          = static_cast<std::size_t>(alignment);
-    own.region.at                 = ::operator new(static_cast<std::size_t>(size), std::align_val_t{own.region.alignment}, std::nothrow);
-    if (!own.region.at) return failed("no memory for the region to import");
-    probe.arenaBytes = size;
-    auto* const bytes = static_cast<std::uint8_t*>(own.region.at);
-    std::memset(bytes, 0, static_cast<std::size_t>(size));   // every page exists before it is imported
+    probe.arenaBytes              = size;
 
     VkPhysicalDeviceMemoryProperties memory{};
     vkGetPhysicalDeviceMemoryProperties(physical, &memory);
@@ -731,9 +733,9 @@ HostImport probeHostImport(int vulkanIndex, std::uint64_t arenaBytes) {
     bufferInfo.sharingMode = VK_SHARING_MODE_EXCLUSIVE;
 
     const std::uint64_t window = std::min<std::uint64_t>(size, std::uint64_t{64} << 20);
-    const auto          make   = [&](VkMemoryPropertyFlags wanted, VkMemoryPropertyFlags avoided, ImportProbe::Buffer& out) {
+    const auto          make   = [&](VkMemoryPropertyFlags wanted, VkMemoryPropertyFlags avoided, std::uint64_t bytes, ImportProbe::Buffer& out) {
         bufferInfo.pNext = nullptr;
-        bufferInfo.size  = window;
+        bufferInfo.size  = bytes;
         if (vkCreateBuffer(own.device, &bufferInfo, nullptr, &out.buffer) != VK_SUCCESS) return false;
         VkMemoryRequirements needed{};
         vkGetBufferMemoryRequirements(own.device, out.buffer, &needed);
@@ -747,8 +749,8 @@ HostImport probeHostImport(int vulkanIndex, std::uint64_t arenaBytes) {
         return vkAllocateMemory(own.device, &plain, nullptr, &out.memory) == VK_SUCCESS && vkBindBufferMemory(own.device, out.buffer, out.memory, 0) == VK_SUCCESS;
     };
     void* mapped = nullptr;
-    if (!make(VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT, own.staging) ||
-        !make(VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT, VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT, own.local) || vkMapMemory(own.device, own.staging.memory, 0, window, 0, &mapped) != VK_SUCCESS)
+    if (!make(VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT, window, own.staging) ||
+        !make(VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT, VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT, window, own.local) || vkMapMemory(own.device, own.staging.memory, 0, window, 0, &mapped) != VK_SUCCESS)
         return failed("cannot allocate the buffers to compare with");
     auto* const staged = static_cast<std::uint8_t*>(mapped);
     std::memset(staged, 0, static_cast<std::size_t>(window));
@@ -807,6 +809,92 @@ HostImport probeHostImport(int vulkanIndex, std::uint64_t arenaBytes) {
     };
     probe.submissionMsBefore = submission();
 
+    // The region as the host and the device see it: one import, or as many pieces as the driver made.
+    struct View {
+        std::uint8_t* host   = nullptr;
+        VkBuffer      buffer = VK_NULL_HANDLE;
+        std::uint64_t bytes  = 0;
+    };
+    // Written twice after the device knows the region: it copies what the region holds now, not what it held then.
+    const auto verify = [&](std::span<const View> views) {
+        for (const std::uint32_t seed : {1U, 77U})
+            for (const View& view : views) {
+                for (std::uint64_t at = 0; at + 4 <= view.bytes; at += 4) {
+                    const std::uint32_t word = static_cast<std::uint32_t>(at / 4) * 2654435761U + seed;
+                    std::memcpy(view.host + at, &word, 4);
+                }
+                for (std::uint64_t at = 0; at < view.bytes; at += window) {
+                    const std::uint64_t count = std::min(window, view.bytes - at);
+                    std::memset(staged, 0, static_cast<std::size_t>(count));
+                    if (copy(view.buffer, at, own.local.buffer, 0, count) < 0 || copy(own.local.buffer, 0, own.staging.buffer, 0, count) < 0 ||
+                        std::memcmp(staged, view.host + at, static_cast<std::size_t>(count)) != 0)
+                        return false;
+                }
+            }
+        return true;
+    };
+    // Median milliseconds to bring `count` bytes of the region to the device, straight or through the staging buffer. Another part of
+    // the region each time, so that the host copy does not come out of the processor's cache.
+    const auto timed = [&](std::span<const View> views, std::uint64_t count, bool through) {
+        std::vector<double> times;
+        std::uint64_t       at = 0;
+        std::size_t         in = 0;
+        for (int round = 0; round < 16; ++round) {
+            if (at + count > views[in].bytes) at = 0, in = (in + 1) % views.size();
+            if (count > views[in].bytes) continue;
+            double copied = 0;
+            if (through) {
+                const double start = util::seconds();
+                std::memcpy(staged, views[in].host + at, static_cast<std::size_t>(count));
+                copied = (util::seconds() - start) * 1000.0;
+            }
+            if (const double sent = copy(through ? own.staging.buffer : views[in].buffer, through ? 0 : at, own.local.buffer, 0, count); sent >= 0) times.push_back(copied + sent);
+            at += count;
+        }
+        std::ranges::sort(times);
+        return times.empty() ? 0.0 : times[times.size() / 2];
+    };
+    // An expert of Mistral 5 Nano, ten of them (one token at one layer), and a slab.
+    for (const std::uint64_t count : {std::uint64_t{3456} << 10, std::uint64_t{34560} << 10, std::uint64_t{64} << 20})
+        if (count <= window) probe.points.push_back({.bytes = count});
+
+    // The memory of the driver, in pieces: an allocation has a bound (maxMemoryAllocationSize, under 4 GiB on some drivers).
+    {
+        constexpr auto    cached = VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT | VK_MEMORY_PROPERTY_HOST_CACHED_BIT;
+        std::vector<View> views;
+        const double      start = util::seconds();
+        probe.allocated         = true;
+        for (std::uint64_t left = size; probe.allocated && left > 0;) {
+            const std::uint64_t bytes = std::min(left, std::uint64_t{1} << 30);
+            void*               at    = nullptr;
+            own.pieces.emplace_back();
+            probe.allocated = make(cached, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT, bytes, own.pieces.back()) && vkMapMemory(own.device, own.pieces.back().memory, 0, bytes, 0, &at) == VK_SUCCESS;
+            if (!probe.allocated) break;
+            std::memset(at, 0, static_cast<std::size_t>(bytes));
+            views.push_back({static_cast<std::uint8_t*>(at), own.pieces.back().buffer, bytes});
+            left -= bytes;
+        }
+        if (probe.allocated) {
+            probe.allocateMs            = (util::seconds() - start) * 1000.0;
+            probe.submissionMsAllocated = submission();
+            probe.allocatedVerified     = verify(views);
+            for (auto& point : probe.points) point.stagedMs = timed(views, point.bytes, true), point.allocatedMs = timed(views, point.bytes, false);
+        }
+        own.releasePieces();
+    }
+    if (!probe.extension) {
+        vkUnmapMemory(own.device, own.staging.memory);
+        return probe;
+    }
+
+    const auto pointerProperties = reinterpret_cast<PFN_vkGetMemoryHostPointerPropertiesEXT>(vkGetDeviceProcAddr(own.device, "vkGetMemoryHostPointerPropertiesEXT"));
+    if (!pointerProperties) return failed("the driver lacks vkGetMemoryHostPointerPropertiesEXT");
+    own.region.alignment = static_cast<std::size_t>(alignment);
+    own.region.at        = ::operator new(static_cast<std::size_t>(size), std::align_val_t{own.region.alignment}, std::nothrow);
+    if (!own.region.at) return failed("no memory for the region to import");
+    auto* const bytes = static_cast<std::uint8_t*>(own.region.at);
+    std::memset(bytes, 0, static_cast<std::size_t>(size));   // every page exists before it is imported
+
     VkMemoryHostPointerPropertiesEXT pointer{};
     pointer.sType = VK_STRUCTURE_TYPE_MEMORY_HOST_POINTER_PROPERTIES_EXT;
     if (pointerProperties(own.device, handle, own.region.at, &pointer) != VK_SUCCESS) return failed("the driver refuses the host pointer");
@@ -837,40 +925,11 @@ HostImport probeHostImport(int vulkanIndex, std::uint64_t arenaBytes) {
     probe.imported             = true;
     probe.submissionMsImported = submission();
 
-    // Written after the import, twice: the device copies what the region holds now, not what it held when imported.
-    probe.verified = true;
-    for (const std::uint32_t seed : {1U, 77U}) {
-        for (std::uint64_t at = 0; at + 4 <= size; at += 4) {
-            const std::uint32_t word = static_cast<std::uint32_t>(at / 4) * 2654435761U + seed;
-            std::memcpy(bytes + at, &word, 4);
-        }
-        for (std::uint64_t at = 0; probe.verified && at < size; at += window) {
-            const std::uint64_t count = std::min(window, size - at);
-            std::memset(staged, 0, static_cast<std::size_t>(count));
-            probe.verified = copy(own.imported.buffer, at, own.local.buffer, 0, count) >= 0 && copy(own.local.buffer, 0, own.staging.buffer, 0, count) >= 0 &&
-                             std::memcmp(staged, bytes + at, static_cast<std::size_t>(count)) == 0;
-        }
-    }
-
-    // An expert of Mistral 5 Nano, ten of them (one token at one layer), and a slab.
-    for (const std::uint64_t count : {std::uint64_t{3456} << 10, std::uint64_t{34560} << 10, std::uint64_t{64} << 20}) {
-        if (count > window) continue;
-        std::vector<double> through, direct;
-        std::uint64_t       at = 0;
-        for (int round = 0; round < 16; ++round) {
-            // Another part of the region each time, so that the host copy does not come out of the processor's cache.
-            at = at + 2 * count <= size ? at + count : 0;
-            const double start = util::seconds();
-            std::memcpy(staged, bytes + at, static_cast<std::size_t>(count));
-            const double copied = (util::seconds() - start) * 1000.0;
-            const double sent   = copy(own.staging.buffer, 0, own.local.buffer, 0, count);
-            const double taken  = copy(own.imported.buffer, at, own.local.buffer, 0, count);
-            if (sent >= 0) through.push_back(copied + sent);
-            if (taken >= 0) direct.push_back(taken);
-        }
-        if (through.empty() || direct.empty()) continue;
-        std::ranges::sort(through), std::ranges::sort(direct);
-        probe.points.push_back({count, through[through.size() / 2], direct[direct.size() / 2]});
+    const View whole[] = {{bytes, own.imported.buffer, size}};
+    probe.verified     = verify(whole);
+    for (auto& point : probe.points) {
+        point.importedMs = timed(whole, point.bytes, false);
+        if (point.stagedMs == 0) point.stagedMs = timed(whole, point.bytes, true);   // the driver had no memory to give
     }
     vkUnmapMemory(own.device, own.staging.memory);
     return probe;
@@ -881,7 +940,7 @@ HostImport probeHostImport(int vulkanIndex, std::uint64_t arenaBytes) {
 Json toJson(const HostImport& probe) {
     Json points = Json::array();
     for (const auto& point : probe.points)
-        points.push(Json::object().set("bytes", point.bytes).set("stagedMs", point.stagedMs).set("importedMs", point.importedMs));
+        points.push(Json::object().set("bytes", point.bytes).set("stagedMs", point.stagedMs).set("allocatedMs", point.allocatedMs).set("importedMs", point.importedMs));
     Json out = Json::object()
                    .set("vulkanIndex", probe.vulkanIndex)
                    .set("externalMemoryHost", probe.extension)
@@ -890,7 +949,10 @@ Json toJson(const HostImport& probe) {
                    .set("verified", probe.verified)
                    .set("bytes", probe.arenaBytes)
                    .set("importMs", probe.importMs)
-                   .set("submissionMs", Json::object().set("before", probe.submissionMsBefore).set("imported", probe.submissionMsImported))
+                   .set("allocated", probe.allocated)
+                   .set("allocatedVerified", probe.allocatedVerified)
+                   .set("allocateMs", probe.allocateMs)
+                   .set("submissionMs", Json::object().set("before", probe.submissionMsBefore).set("allocated", probe.submissionMsAllocated).set("imported", probe.submissionMsImported))
                    .set("points", std::move(points));
     if (!probe.error.empty()) out.set("error", probe.error);
     return out;

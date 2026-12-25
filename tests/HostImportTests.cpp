@@ -21,7 +21,7 @@ using namespace webfront::bdd;
 
 namespace {
 
-const Scenario hostImport{"A device that imports host memory copies what the host wrote after the import", [] {
+const Scenario hostImport{"A device copies what the host wrote in the memory it imports or allocates for it", [] {
     given("every adapter, and a region of host memory of a few MiB", [] {});
     then("those with the extension copy the region as it is, and the others say they lack it", [] {
         const bool softwareGpu    = std::getenv("LOCALMIND_TEST_SOFTWARE_GPU") != nullptr;
@@ -31,6 +31,8 @@ const Scenario hostImport{"A device that imports host memory copies what the hos
             if (gpu.kind == lm::hw::GpuKind::software && !softwareGpu) continue;
             const auto probe = lm::hw::probeHostImport(gpu.vulkanIndex, 8 << 20);
             std::printf("host import on %s: %s\n", gpu.name.c_str(), lm::hw::toJson(probe).dump().c_str());
+            expect(!probe.allocated || (probe.allocatedVerified && probe.submissionMsAllocated > 0), "what the host writes in the memory of the driver reaches the device");
+            if (gpu.kind == lm::hw::GpuKind::software) expect(probe.allocated, "a software rasteriser has cached host memory to give");
             if (!probe.extension) continue;
             if (!probe.error.empty()) std::printf("host import failed: %s\n", probe.error.c_str());
             expect(probe.error.empty(), "the probe runs through");
