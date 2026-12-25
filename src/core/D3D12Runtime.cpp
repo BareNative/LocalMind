@@ -5,13 +5,14 @@
 // LocalMind — core
 // Role: DXGI and Direct3D 12 opened at run time, and the adapters they show.
 // Thread: thread-safe (runtime() lists them once) | Alloc: heap
-// LLM: A device is only made here to be asked what it can do, and released at once. The bytes of a LUID are written in the order Vulkan gives them, or one card becomes two
+// LLM: The device made to ask an adapter what it can do is released at once; openDevice() gives the one that computes. The bytes of a LUID are written in the order Vulkan gives them, or one card becomes two
 
 module;
 #include <cstddef>
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
+#include <stdexcept>
 #include <string>
 #include <utility>
 #include <vector>
@@ -211,6 +212,34 @@ Runtime openRuntime(const std::string& dxgi, const std::string& d3d12) {
 const Runtime& runtime() {
     static const Runtime found = openRuntime("dxgi.dll", "d3d12.dll");
     return found;
+}
+
+Opened openDevice(const DeviceInfo& info, bool debug) {
+    const HMODULE lister = openLibrary("dxgi.dll"), computer = openLibrary("d3d12.dll");
+    using CreateFactory      = HRESULT(WINAPI*)(REFIID, void**);
+    const auto createFactory = lister == nullptr ? nullptr : resolve<CreateFactory>(lister, "CreateDXGIFactory1");
+    const auto createDevice  = computer == nullptr ? nullptr : resolve<PFN_D3D12_CREATE_DEVICE>(computer, "D3D12CreateDevice");
+    if (createFactory == nullptr || createDevice == nullptr) throw std::runtime_error("Windows n'a plus Direct3D 12");
+    if (debug) {
+        const auto                getDebug = resolve<PFN_D3D12_GET_DEBUG_INTERFACE>(computer, "D3D12GetDebugInterface");
+        ComPtr<ID3D12Debug1>      layer;
+        if (getDebug == nullptr || FAILED(getDebug(IID_PPV_ARGS(&layer)))) throw std::runtime_error("the debug layer of Direct3D 12 is not installed (Graphics Tools, an optional feature of Windows)");
+        layer->EnableDebugLayer();
+        layer->SetEnableGPUBasedValidation(TRUE);
+    }
+    ComPtr<IDXGIFactory1> factory;
+    if (const auto result = createFactory(IID_PPV_ARGS(&factory)); FAILED(result)) throw std::runtime_error("DXGI ne démarre pas : " + errorText(result));
+    ComPtr<IDXGIAdapter1> adapter;
+    for (UINT i = 0; SUCCEEDED(factory->EnumAdapters1(i, &adapter)); ++i) {
+        DXGI_ADAPTER_DESC1 description{};
+        if (FAILED(adapter->GetDesc1(&description)) || hexadecimal(description.AdapterLuid) != info.luid) continue;
+        ComPtr<ID3D12Device> device;
+        if (const auto result = createDevice(adapter.Get(), D3D_FEATURE_LEVEL_11_0, IID_PPV_ARGS(&device)); FAILED(result)) throw std::runtime_error("Direct3D 12 n'ouvre pas la carte : " + errorText(result));
+        ComPtr<IDXGIAdapter3> budgets;
+        (void)adapter.As(&budgets);
+        return {device.Detach(), budgets.Detach()};
+    }
+    throw std::runtime_error("Windows ne montre plus cette carte");
 }
 
 #endif

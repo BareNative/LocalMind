@@ -202,6 +202,13 @@ jobs:
         run: |
           build/localmind --d3d12 | tee d3d12.json
           python -c "import json; r = json.load(open('d3d12.json', encoding='utf-8')); assert r['built'] and r['devices'] and all(d['software'] and d['shaderModel'] for d in r['devices'] if 'Basic Render' in d['name']) and any(d['software'] and d['shaderModel'] for d in r['devices'])"
+          # The kernels run on that software adapter: a scenario skipped here would leave them untested everywhere.
+          for scenario in "Direct3D 12 streams run in order, wait for one another and give their time" \
+                          "Memory given back while a Direct3D 12 stream still names it outlives that work" \
+                          "Many Direct3D 12 submissions that nobody waits for keep their order" \
+                          "What a Direct3D 12 context cannot do is refused with a reason"; do
+            build/localmind_tests --exact "$scenario"   # 4: skipped, a failure here
+          done
 
       # The experiments of docs/adr/0059 (portable SIMD, C++26 accessors, senders): none is part of the product. They are built
       # here to have the figures of an x86 processor beside those of ARM, and fail when a variant gives other bits.

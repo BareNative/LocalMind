@@ -3,17 +3,19 @@
 // Created: 2026-12-25
 //
 // LocalMind — core
-// Role: Windows adapters through Direct3D 12: what DXGI lists, their memory budgets, and what LocalMind needs of them.
+// Role: Windows adapters through Direct3D 12: what DXGI lists, their memory budgets, what LocalMind needs of them, and one of them as streams.
 // Thread: thread-safe (the adapters are listed once and kept; budgets are those of that moment) | Alloc: heap
 // LLM: No type of the Windows SDK appears here, and nothing links to its libraries: every other system gets a reason instead of an adapter (docs/adr/0098)
 
 module;
 #include <cstdint>
+#include <memory>
 #include <string>
 #include <vector>
 export module lm.d3d12;
 import lm.hw;
 import lm.json;
+import lm.streams;
 
 export namespace lm::d3d12 {
 
@@ -65,10 +67,28 @@ const Runtime& runtime();
 /// The same with libraries of given names, listed again at each call: for the tests of what a machine may lack.
 Runtime openRuntime(const std::string& dxgi, const std::string& d3d12);
 
+/// Opens an adapter of runtime(), whose kernels were compiled during the build. Throws std::runtime_error with the reason when it cannot.
+/// With LOCALMIND_D3D12_DEBUG=1 the debug layer of Windows watches every call, where it is installed: what it calls an error is thrown.
+std::unique_ptr<streams::Context> openContext(int index);
+/// True when this build has the kernels.
+bool hasKernels();
+
 /// The adapters as the catalogue of lm.hw takes them, so that a card also seen by Vulkan stays one accelerator.
 std::vector<hw::View> views(const Runtime& runtime);
 
 /// {built, unavailable, devices, catalogue}: what `--d3d12` prints.
 Json report(const Runtime& runtime, const hw::Inventory& inventory);
+
+}   // namespace lm::d3d12
+
+namespace lm::d3d12 {
+
+/// What the units of this module share: an ID3D12Device and an IDXGIAdapter3 (null when there is none), each with a reference of the caller.
+struct Opened {
+    void* device  = nullptr;
+    void* adapter = nullptr;
+};
+/// Opens the adapter by its LUID. `debug`: under the debug layer. Throws std::runtime_error with the reason.
+Opened openDevice(const DeviceInfo& info, bool debug);
 
 }   // namespace lm::d3d12

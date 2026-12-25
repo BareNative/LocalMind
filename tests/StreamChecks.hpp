@@ -1,0 +1,107 @@
+// SPDX-License-Identifier: EUPL-1.2
+// Author: Ambroise Leclerc
+// Created: 2026-12-25
+//
+// LocalMind — tests
+// Role: What any context of lm.streams must give, whatever its API: work in order on a stream, streams that wait for one another, times, and refused addresses.
+// Thread: main thread | Alloc: heap
+// LLM: Include it after the imports (lm.streams) and the standard headers it lists. The context must check its addresses, which HIP and CUDA leave to their driver
+
+#pragma once
+
+#include <algorithm>
+#include <array>
+#include <atomic>
+#include <chrono>
+#include <cstdint>
+#include <cstdio>
+#include <stdexcept>
+#include <thread>
+#include <type_traits>
+
+template <class... Arguments>
+inline void launch(lm::streams::Context& context, lm::streams::Stream stream, lm::streams::Kernel kernel, std::uint32_t groups, Arguments... arguments) {
+    const lm::streams::Argument each[] = {{&arguments, static_cast<std::uint32_t>(sizeof(Arguments)), static_cast<std::uint32_t>(alignof(Arguments)), std::is_pointer_v<Arguments>}...};
+    context.launch(stream, kernel, groups, 1, each);
+}
+
+inline void streamsInOrder(lm::streams::Context& context) {
+    constexpr std::uint32_t words   = 1U << 16;
+    constexpr std::size_t   bytes   = words * sizeof(std::uint32_t);
+    auto* const from = static_cast<std::uint32_t*>(context.allocateHost(bytes));
+    auto* const back = static_cast<std::uint32_t*>(context.allocateHost(bytes));
+    auto* const one  = static_cast<std::uint32_t*>(context.allocate(bytes));
+    auto* const two  = static_cast<std::uint32_t*>(context.allocate(bytes));
+    expect(from != nullptr && back != nullptr && one != nullptr && two != nullptr, "memory on both sides");
+    for (std::uint32_t i = 0; i < words; ++i) from[i] = i * 2654435761U;
+    const auto first = context.openStream(), second = context.openStream();
+    const auto copy  = context.kernel("copyWords");
+    std::array<lm::streams::Event, 4> events{};
+    for (auto& event : events) event = context.makeEvent();
+    expect(context.over(events[3]), "an event that was never recorded holds nothing back");
+
+    context.stamp(first, events[0]);
+    context.copy(first, one, from, bytes);                                       // a transfer
+    launch(context, first, copy, words / 64, static_cast<const void*>(one), static_cast<void*>(two), words);   // a kernel, device to device
+    context.zero(first, one, bytes);                                             // over what the kernel has read
+    context.stamp(first, events[1]);
+    context.record(first, events[2]);
+    context.follow(second, events[2]);
+    launch(context, second, copy, words / 64 - 1, static_cast<const void*>(two + 64), static_cast<void*>(back + 64), words - 64);   // inside both, to the host
+    context.copy(second, back, one, 64 * sizeof(std::uint32_t));
+    context.record(second, events[3]);
+    context.wait(events[3]);
+    expect(context.over(events[2]) && context.over(events[3]), "both are over, the first since the second waited for it");
+    expect(std::equal(from + 64, from + words, back + 64), "the words that went through the two streams");
+    expect(std::all_of(back, back + 64, [](std::uint32_t word) { return word == 0; }), "the zeros written after the kernel");
+    try {
+        const double seconds = context.secondsBetween(events[0], events[1]);
+        std::printf("between the stamps: %.1f us\n", seconds * 1e6);
+        expect(seconds > 0 && seconds < 5, "a time between the two stamps");
+    }
+    catch (const std::runtime_error&) {
+        std::printf("no clock on this device\n");
+    }
+    const auto refused = [](auto&& call) {
+        try {
+            call();
+            return false;
+        }
+        catch (const std::runtime_error&) {
+            return true;
+        }
+    };
+    expect(refused([&] { context.copy(first, back, back + words + 1, 4); }), "an address outside the memory of the context is refused");
+    expect(refused([&] { context.copy(first, two, one + 1, bytes); }) && refused([&] { context.zero(first, two + words - 1, 8); }), "so is a range that leaves its buffer");
+
+    const auto third = context.openStream();   // an event outlives the stream that recorded it
+    context.copy(third, two, from, bytes);
+    context.record(third, events[0]);
+    context.zero(third, back, bytes);   // after the end it recorded: done all the same
+    context.closeStream(third);
+    const auto until = std::chrono::steady_clock::now() + std::chrono::seconds(5);
+    const auto wiped = [&] { return std::atomic_ref(back[words - 1]).load() == 0; };
+    while (!wiped() && std::chrono::steady_clock::now() < until) std::this_thread::yield();
+    expect(wiped(), "work whose end nobody recorded is not lost with its stream");
+    context.follow(first, events[0]);
+    context.copy(first, back, two, bytes);
+    context.record(first, events[1]);
+    context.wait(events[1]);
+    expect(std::equal(from, from + words, back), "what a closed stream had been given is done, and followed");
+    launch(context, first, copy, words / 64, static_cast<const void*>(from), static_cast<void*>(two), words);
+    auto* const late = static_cast<std::uint32_t*>(context.allocate(bytes));   // while the stream holds a pass
+    launch(context, first, copy, words / 64, static_cast<const void*>(two), static_cast<void*>(late), words);
+    context.zero(first, two, bytes);
+    launch(context, first, copy, words / 64, static_cast<const void*>(late), static_cast<void*>(back), words);
+    context.record(first, events[2]);
+    context.wait(events[2]);
+    expect(std::equal(from, from + words, back), "memory allocated between two launches is used by the second");
+    context.release(late);
+    for (const auto event : events) context.dropEvent(event);
+    context.closeStream(nullptr);   // of a device that never opened it
+    context.closeStream(second);
+    context.closeStream(first);
+    for (void* memory : {static_cast<void*>(one), static_cast<void*>(two)}) context.release(memory);
+    context.releaseHost(from);
+    context.releaseHost(back);
+}
