@@ -1186,6 +1186,9 @@ const Scenario gpuSeveralTokens{"The products of several tokens in one GPU step 
     given("every adapter, BF16 and FP8 matrices whose rows end inside a tile, and up to 40 tokens", [] {
         then("each token gets the product of the CPU kernel, with or without strides between the tokens", [] { onEveryAdapter(productsOfSeveralTokens); });
     });
+}};
+
+const Scenario gpuSplitTokens{"The products of several tokens are the same when a matrix larger than a binding is held in runs of rows", [] {
     given("adapters limited to bindings of one mebibyte", [] {
         then("matrices held in several runs of rows give the same products", [] { onEveryAdapter(productsOfSeveralTokens, std::uint64_t{1} << 20); });
     });
