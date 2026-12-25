@@ -17,6 +17,7 @@
 | Combien de lignes un groupe de travail Vulkan calcule-t-il ? | [Lignes par groupe](lignes.md) |
 | Comment un produit Vulkan lit-il ses poids ? | [Blocs de 16 octets](blocs.md) |
 | Que fait le backend des puces Apple ? | [Metal](metal.md) |
+| Que montre Direct3D 12 des cartes de Windows ? | [Direct3D 12](d3d12.md) |
 | Comment comparer deux configurations, et qu'a-t-on mesuré ? | [Protocole apparié](mesures.md), [rapports](rapports.md) |
 | Comment lire les experts plus vite, et comment le mesurer ? | [Lectures des experts](lectures.md) |
 | Qu'a-t-on mesuré des lectures, et qu'a-t-on écarté ? | [Références et pistes](lectures-bilan.md) |

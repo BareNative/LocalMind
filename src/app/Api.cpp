@@ -32,6 +32,7 @@ import lm.bench;
 import lm.timeline;
 import lm.engine;
 import lm.cuda;
+import lm.d3d12;
 import lm.hip;
 import lm.metal;
 import lm.hub;
@@ -1130,6 +1131,7 @@ namespace {
         }
         if (method == "hip") return hip::report(hip::runtime(), s.inventory);
         if (method == "cuda") return cuda::report(cuda::runtime(), s.inventory);
+        if (method == "d3d12") return d3d12::report(d3d12::runtime(), s.inventory);
         if (method == "metal") return metal::report(metal::runtime());
         if (method == "bench") {
             {

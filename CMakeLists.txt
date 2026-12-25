@@ -25,6 +25,9 @@ option(LOCALMIND_CUDA "Build the CUDA compute backend for NVIDIA GPUs (Linux and
 if(APPLE)
     option(LOCALMIND_METAL "Build the Metal compute backend for Apple GPUs (macOS)" ON)
 endif()
+if(WIN32)
+    option(LOCALMIND_D3D12 "List the adapters of Windows through Direct3D 12, which does not compute yet" ON)
+endif()
 option(LOCALMIND_BUILD_TESTS "Build the unit tests" ON)
 
 find_package(Threads REQUIRED)
@@ -85,6 +88,7 @@ target_sources(localmind_core
         src/core/Hardware.cppm
         src/core/Hip.cppm
         src/core/Cuda.cppm
+        src/core/D3D12.cppm
         src/core/Hub.cppm
         src/core/Image.cppm
         src/core/Vision.cppm
@@ -121,6 +125,7 @@ target_sources(localmind_core
         src/core/CudaRuntime.cpp
         src/core/CudaContext.cpp
         src/core/CudaCopies.cpp
+        src/core/D3D12Runtime.cpp
         src/core/MetalContext.cpp
         src/core/HubClient.cpp
         src/core/ImagePng.cpp
@@ -165,6 +170,10 @@ if(LOCALMIND_CUDA)
     target_link_libraries(localmind_core PRIVATE ${CMAKE_DL_LIBS})
     # All but the platform is shared with HIP.
     localmind_add_cuda_kernels(localmind_core ${cuda_rows} src/core/cuda/platform.cu src/core/hip/common.hip src/core/hip/products.hip src/core/hip/encoder.hip src/core/hip/experts.hip src/core/hip/steps.hip src/core/cuda/tiles.cu)
+endif()
+if(LOCALMIND_D3D12)
+    # The unit that sees the Windows SDK. Its libraries are opened at run time: nothing is linked (docs/adr/0098).
+    set_source_files_properties(src/core/D3D12Runtime.cpp PROPERTIES COMPILE_DEFINITIONS "LOCALMIND_D3D12=1")
 endif()
 if(LOCALMIND_METAL)
     set_source_files_properties(src/core/MetalContext.cpp PROPERTIES COMPILE_DEFINITIONS "LOCALMIND_METAL=1")
@@ -239,6 +248,7 @@ if(LOCALMIND_BUILD_TESTS)
         tests/DeviceTests.cpp
         tests/HipTests.cpp
         tests/CudaTests.cpp
+        tests/D3D12Tests.cpp
         tests/MetalTests.cpp
         tests/LayoutTests.cpp
         tests/ScratchTests.cpp

@@ -29,6 +29,8 @@ src/core/            le cœur, en modules C++23 (aucun en-tête propre ; les en-
     CudaContext.cpp                    une carte : mémoire, flux, événements, noyaux de hip/*.hip et cuda/*.cu
     CudaCopies.cpp                     copies entre deux cartes, directes et par l'hôte, vérifiées et chronométrées
     cuda/CudaKernels.cpp               outil de construction : compile ces noyaux par nvrtc, une fois par génération de cartes
+  D3D12.cppm           lm.d3d12      cartes vues par Direct3D 12 sous Windows, leurs budgets mémoire et ce qui leur manque (ADR 0098)
+    D3D12Runtime.cpp                   DXGI et Direct3D 12, ouverts à l'exécution
   Metal.cppm           lm.metal      GPU des puces Apple vus par Metal, ce que LocalMind leur demande (ADR 0072)
     MetalContext.cpp                   un GPU : mémoire, files, événements, noyaux de metal/*.metal compilés par Metal
   Layout.cppm          lm.layout     tailles vérifiées, tranches, fenêtres de fichier et plans des matrices de poids (ADR 0042)
