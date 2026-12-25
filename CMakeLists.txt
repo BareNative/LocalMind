@@ -17,6 +17,7 @@ include(Shaders)
 include(Hip)
 include(Cuda)
 include(Metal)
+include(D3D12)
 
 option(LOCALMIND_NATIVE "Tune the CPU kernels for the build machine (-march=native, /arch:AVX2 with MSVC)" ON)
 option(LOCALMIND_VULKAN "Build the Vulkan compute backend and the GPU probes" ON)
@@ -26,7 +27,7 @@ if(APPLE)
     option(LOCALMIND_METAL "Build the Metal compute backend for Apple GPUs (macOS)" ON)
 endif()
 if(WIN32)
-    option(LOCALMIND_D3D12 "List the adapters of Windows through Direct3D 12, which does not compute yet" ON)
+    option(LOCALMIND_D3D12 "Build the Direct3D 12 streams for the adapters of Windows, which the engine does not use yet" ON)
 endif()
 option(LOCALMIND_BUILD_TESTS "Build the unit tests" ON)
 
@@ -126,6 +127,7 @@ target_sources(localmind_core
         src/core/CudaContext.cpp
         src/core/CudaCopies.cpp
         src/core/D3D12Runtime.cpp
+        src/core/D3D12Context.cpp
         src/core/MetalContext.cpp
         src/core/HubClient.cpp
         src/core/ImagePng.cpp
@@ -172,8 +174,13 @@ if(LOCALMIND_CUDA)
     localmind_add_cuda_kernels(localmind_core ${cuda_rows} src/core/cuda/platform.cu src/core/hip/common.hip src/core/hip/products.hip src/core/hip/encoder.hip src/core/hip/experts.hip src/core/hip/steps.hip src/core/cuda/tiles.cu)
 endif()
 if(LOCALMIND_D3D12)
-    # The unit that sees the Windows SDK. Its libraries are opened at run time: nothing is linked (docs/adr/0098).
+    # The units that see the Windows SDK. Its libraries are opened at run time: nothing is linked (docs/adr/0098).
     set_source_files_properties(src/core/D3D12Runtime.cpp PROPERTIES COMPILE_DEFINITIONS "LOCALMIND_D3D12=1")
+    localmind_find_dxc(dxc)
+    if(dxc)
+        set_source_files_properties(src/core/D3D12Context.cpp PROPERTIES COMPILE_DEFINITIONS "LOCALMIND_D3D12_KERNELS=1")
+        localmind_add_d3d12_kernels(localmind_core src/core/d3d12/transfers.hlsl copyWords zeroWords)
+    endif()
 endif()
 if(LOCALMIND_METAL)
     set_source_files_properties(src/core/MetalContext.cpp PROPERTIES COMPILE_DEFINITIONS "LOCALMIND_METAL=1")

@@ -3,13 +3,21 @@
 // Created: 2026-12-25
 //
 // LocalMind — tests
-// Role: Scenarios of the Direct3D 12 adapters: those LocalMind refuses, libraries that are missing or are something else, a card that Vulkan shows too, linked cards, and the adapters of the machine.
+// Role: Scenarios of the Direct3D 12 adapters: those LocalMind refuses, libraries that are missing or are something else, a card that Vulkan shows too, linked cards, and the adapters of the machine, and one of them as streams.
 // Thread: main thread | Alloc: heap
 // LLM: Scenarios are capture-less lambdas; the one that needs an adapter is skipped without. None needs a GPU: Windows has a software adapter
 
+#include <algorithm>
+#include <array>
+#include <atomic>
+#include <chrono>
 #include <cstdint>
 #include <cstdio>
+#include <memory>
+#include <stdexcept>
 #include <string>
+#include <thread>
+#include <type_traits>
 #include <utility>
 #include <vector>
 
@@ -20,12 +28,36 @@
 import lm.d3d12;
 import lm.hw;
 import lm.json;
+import lm.streams;
 
 using namespace webfront::bdd;
+
+#include "StreamChecks.hpp"
 
 namespace {
 
 constexpr std::uint64_t GiB = std::uint64_t{1} << 30;
+
+/// The adapters the kernels run on, the software one included; the scenario is skipped without one.
+std::vector<int> usable() {
+    std::vector<int> out;
+    for (const auto& d : lm::d3d12::runtime().devices)
+        if (d.unsupported.empty() && lm::d3d12::hasKernels()) out.push_back(d.index);
+    if (out.empty()) skip("no Direct3D 12 adapter LocalMind has kernels for");
+    return out;
+}
+
+/// Whether the call is refused with a reason.
+template <class Call>
+bool refused(Call&& call) {
+    try {
+        call();
+        return false;
+    }
+    catch (const std::runtime_error&) {
+        return true;
+    }
+}
 
 lm::d3d12::DeviceInfo device(int index, const char* luid, std::uint32_t nodeMask) {
     lm::d3d12::DeviceInfo d;
@@ -144,6 +176,136 @@ const Scenario d3d12Machine{"The Direct3D 12 adapters of this machine are descri
                         for (const auto& v : card->views) both = both || (v.api == "d3d12" && v.index == mine.index);
                     expect(both, "one accelerator for both views");
                 }
+        });
+    });
+}};
+
+const Scenario d3d12Streams{"Direct3D 12 streams run in order, wait for one another and give their time", [] {
+    given("every Direct3D 12 adapter LocalMind has kernels for", [&] {
+        then("bytes go through the memory of the adapter and come back, across two streams", [&] {
+            for (const int index : usable()) streamsInOrder(*lm::d3d12::openContext(index));
+        });
+    });
+}};
+
+const Scenario d3d12Lifetimes{"Memory given back while a Direct3D 12 stream still names it outlives that work", [] {
+    given("every Direct3D 12 adapter LocalMind has kernels for, and transfers nobody has waited for", [&] {
+        then("uploads and readbacks end before their buffers go, whether their list was sent or not", [&] {
+            constexpr std::uint32_t words = 5U << 20;   // more than one launch sets to zero
+            constexpr std::size_t   bytes = words * sizeof(std::uint32_t);
+            for (const int index : usable()) {
+                const auto  context = lm::d3d12::openContext(index);
+                const auto  stream  = context->openStream();
+                const auto  event   = context->makeEvent();
+                auto* const back    = static_cast<std::uint32_t*>(context->allocateHost(bytes));
+                expect(back != nullptr, "memory of the host");
+                bool kept = true;
+                for (std::uint32_t round = 0; round < 6; ++round) {
+                    auto* const from   = static_cast<std::uint32_t*>(context->allocateHost(bytes));
+                    void* const inside = context->allocate(bytes);
+                    expect(from != nullptr && inside != nullptr, "memory on both sides");
+                    for (std::uint32_t i = 0; i < words; ++i) from[i] = i * 2654435761U + round;
+                    context->copy(stream, inside, from, bytes);
+                    context->copy(stream, back, inside, bytes);
+                    if (round % 2 == 0) context->record(stream, event);
+                    context->releaseHost(from);
+                    context->release(inside);
+                    for (std::uint32_t i = 0; i < words; i += 4099) kept = kept && back[i] == i * 2654435761U + round;
+                }
+                expect(kept, "every transfer was whole when its buffers went");
+
+                context->zero(stream, back, bytes);
+                context->record(stream, event);
+                context->wait(event);
+                expect(std::all_of(back, back + words, [](std::uint32_t word) { return word == 0; }), "a range longer than a launch is set to zero");
+                context->dropEvent(event);
+                context->closeStream(stream);
+                context->releaseHost(back);
+            }
+        });
+    });
+}};
+
+const Scenario d3d12Order{"Many Direct3D 12 submissions that nobody waits for keep their order", [] {
+    given("every Direct3D 12 adapter LocalMind has kernels for, and two buffers written by turns", [&] {
+        then("each submission sees what the one before wrote, copies to one place included", [&] {
+            constexpr std::uint32_t words = 1000;   // the last workgroup is not full
+            constexpr std::size_t   bytes = words * sizeof(std::uint32_t);
+            for (const int index : usable()) {
+                const auto                       context = lm::d3d12::openContext(index);
+                const auto                       kernel  = context->kernel("copyWords");
+                const auto                       other = context->openStream(), stream = context->openStream();
+                std::array<lm::streams::Event, 2> events{context->makeEvent(), context->makeEvent()};
+                auto* const                      host = static_cast<std::uint32_t*>(context->allocateHost(65 * bytes));
+                auto* const                      one  = static_cast<std::uint32_t*>(context->allocate(bytes));
+                auto* const                      two  = static_cast<std::uint32_t*>(context->allocate(bytes));
+                for (std::uint32_t i = 0; i < 65 * words; ++i) host[i] = i < 64 * words ? i ^ 0x5A5A5A5AU : 0;
+                for (std::uint32_t round = 0; round < 64; ++round) {   // the last copy to the same place wins, and only then does the kernel read it
+                    const auto on = round % 2 == 0 ? stream : other;
+                    if (round > 0) context->follow(on, events[(round + 1) % 2]);
+                    context->copy(on, one, host + std::size_t{(round + 1) % 64} * words, bytes);
+                    context->copy(on, one, host + std::size_t{round} * words, bytes);
+                    launch(*context, on, kernel, (words + 63) / 64, static_cast<const void*>(one), static_cast<void*>(two), words);
+                    context->record(on, events[round % 2]);
+                }
+                context->copy(other, host + std::size_t{64} * words, two, bytes);
+                context->record(other, events[0]);
+                context->wait(events[0]);
+                expect(std::equal(host + std::size_t{63} * words, host + std::size_t{64} * words, host + std::size_t{64} * words), "the words of the last submission");
+                // An event dropped before its list is sent leaves its time to be written: the next events have their own.
+                for (int round = 0; round < 50; ++round) {
+                    const auto dropped = context->makeEvent(), before = context->makeEvent(), after = context->makeEvent();
+                    context->stamp(stream, dropped);
+                    context->dropEvent(dropped);
+                    context->stamp(other, before);
+                    context->copy(other, two, host, bytes);
+                    context->stamp(other, after);
+                    context->record(stream, events[0]);
+                    context->record(other, events[1]);
+                    context->wait(events[1]);
+                    const double seconds = context->secondsBetween(before, after);
+                    expect(seconds >= 0 && seconds < 5, "the time between the two events that were kept");
+                    for (const auto each : {before, after}) context->dropEvent(each);
+                }
+                for (const auto event : events) context->dropEvent(event);
+                for (const auto each : {stream, other}) context->closeStream(each);
+                for (auto* const memory : {one, two}) context->release(memory);
+                context->releaseHost(host);
+            }
+        });
+    });
+}};
+
+const Scenario d3d12Asked{"What a Direct3D 12 context cannot do is refused with a reason", [] {
+    given("an adapter that is not there, and every one LocalMind has kernels for", [&] {
+        then("neither the device nor the context is lost", [&] {
+            expect(refused([] { (void)lm::d3d12::openContext(-1); }) && refused([] { (void)lm::d3d12::openContext(1000); }), "no such adapter");
+            for (const int index : usable()) {
+                const auto            context = lm::d3d12::openContext(index);
+                const auto            stream  = context->openStream();
+                const auto            event   = context->makeEvent();
+                auto* const           host    = static_cast<std::uint32_t*>(context->allocateHost(256));
+                auto* const           inside  = static_cast<std::uint32_t*>(context->allocate(256));
+                const auto            copy    = context->kernel("copyWords");
+                constexpr std::uint32_t words = 64;
+                expect(context->allocate(std::uint64_t{1} << 50) == nullptr && context->allocate(0) == nullptr && context->allocateHost(0) == nullptr, "memory there is not, and none");
+                expect(refused([&] { (void)context->kernel("noSuchKernel"); }), "a kernel that does not exist");
+                expect(refused([&] { launch(*context, stream, copy, 65536, static_cast<const void*>(host), static_cast<void*>(inside), words); }), "more workgroups than a launch takes");
+                expect(refused([&] { launch(*context, stream, copy, 1, static_cast<const void*>(host), static_cast<void*>(inside + words), words); }), "a kernel that would write after a buffer");
+                expect(refused([&] { context->copy(stream, inside + 1, inside, 4); }) && refused([&] { context->zero(stream, inside, 3); }), "a copy within a buffer, and part of a word");
+                expect(refused([&] { (void)context->secondsBetween(event, event); }), "the time of events that took none");
+                for (std::uint32_t i = 0; i < words; ++i) host[i] = i;
+                context->copy(stream, inside, host, 256);
+                context->zero(stream, host, 256);
+                context->copy(stream, host, inside, 256);
+                context->record(stream, event);
+                context->wait(event);
+                bool same = true;
+                for (std::uint32_t i = 0; i < words; ++i) same = same && host[i] == i;
+                expect(same, "the context still computes");
+                context->dropEvent(event);
+                context->closeStream(stream);
+            }
         });
     });
 }};
