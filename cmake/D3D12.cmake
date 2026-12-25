@@ -24,9 +24,10 @@ function(localmind_find_dxc out)
     set(${out} "${LOCALMIND_DXC}" PARENT_SCOPE)
 endfunction()
 
-# localmind_add_d3d12_kernels(<target> <file.hlsl> <kernels...> [<file.hlsl> <kernels...>]...) compiles each kernel of each file, and gives the
-# target their code in d3d12_kernels.inc.
-function(localmind_add_d3d12_kernels target)
+# localmind_add_d3d12_kernels(<target> <definitions> <file.hlsl> <kernels...> [<file.hlsl> <kernels...>]...) compiles each kernel of each file
+# with those definitions, and gives the target their code in d3d12_kernels.inc.
+function(localmind_add_d3d12_kernels target definitions)
+    list(TRANSFORM definitions PREPEND "-D")
     set(directory "${CMAKE_CURRENT_BINARY_DIR}/d3d12")
     file(MAKE_DIRECTORY "${directory}")
     set(outputs "")
@@ -42,7 +43,7 @@ function(localmind_add_d3d12_kernels target)
         set(include "${code}.inc")
         add_custom_command(
             OUTPUT "${include}"
-            COMMAND "${LOCALMIND_DXC}" -nologo -T cs_6_6 -E ${item} -HV 2021 -O3 -Gis -denorm preserve -WX -Fo "${code}" "${source}"
+            COMMAND "${LOCALMIND_DXC}" -nologo -T cs_6_6 -E ${item} -HV 2021 -O3 -Gis -denorm preserve -WX ${definitions} -Fo "${code}" "${source}"
             COMMAND "${CMAKE_COMMAND}" -DINPUT=${code} -DOUTPUT=${include} -P "${CMAKE_CURRENT_FUNCTION_LIST_DIR}/EmbedSpirv.cmake"
             DEPENDS "${source}" "${folder}/common.hlsl" "${CMAKE_CURRENT_FUNCTION_LIST_DIR}/EmbedSpirv.cmake"
             COMMENT "Compiling Direct3D 12 kernel ${item}"

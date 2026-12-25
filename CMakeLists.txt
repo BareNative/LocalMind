@@ -178,8 +178,12 @@ if(LOCALMIND_D3D12)
     set_source_files_properties(src/core/D3D12Runtime.cpp PROPERTIES COMPILE_DEFINITIONS "LOCALMIND_D3D12=1")
     localmind_find_dxc(dxc)
     if(dxc)
-        set_source_files_properties(src/core/D3D12Context.cpp PROPERTIES COMPILE_DEFINITIONS "LOCALMIND_D3D12_KERNELS=1")
-        localmind_add_d3d12_kernels(localmind_core src/core/d3d12/transfers.hlsl copyWords zeroWords)
+        # Of a matrix, the rows that one workgroup computes; then the rows and the vectors of its tiles.
+        set(d3d12_shapes ROWS=1 TILE_ROWS=8 TILE_VECTORS=8)
+        set_source_files_properties(src/core/D3D12Context.cpp PROPERTIES COMPILE_DEFINITIONS "LOCALMIND_D3D12_KERNELS=1;${d3d12_shapes}")
+        localmind_add_d3d12_kernels(localmind_core "${d3d12_shapes}"
+            src/core/d3d12/transfers.hlsl copyWords zeroWords
+            src/core/d3d12/products.hlsl matvecBf16 matvecFp8 matmatBf16 matmatFp8 matvecQ8 matvecQ6 matvecQ4 roundValues)
     endif()
 endif()
 if(LOCALMIND_METAL)

@@ -3,9 +3,9 @@
 // Created: 2026-12-22
 //
 // LocalMind — core
-// Role: Compute device over the streams of lm.streams (HIP, CUDA, Metal): weights in device memory, matrix products, programs of steps, routed experts and the operations of the vision encoder.
+// Role: Compute device over the streams of lm.streams (HIP, CUDA, Metal, Direct3D 12): weights in device memory, matrix products, programs of steps, routed experts and the operations of the vision encoder.
 // Thread: single (the engine serialises its calls) | Alloc: heap-init (arenas at load)
-// LLM: Nothing here depends on the API: each backend gives a kernel of every name used here (hip/*.hip, which CUDA compiles too, cuda/*.cu, metal/*.metal), which follows the shader of shaders/*.comp, order of sums included except in the BF16 and FP8 products. No type of an SDK comes here, so this unit builds everywhere
+// LLM: Nothing here depends on the API: each backend gives a kernel of every name used here (hip/*.hip, which CUDA compiles too, cuda/*.cu, metal/*.metal, and d3d12/*.hlsl for the products alone), which follows the shader of shaders/*.comp, order of sums included except in the BF16 and FP8 products. No type of an SDK comes here, so this unit builds everywhere
 
 module;
 #include <algorithm>
@@ -30,6 +30,7 @@ module;
 #include <vector>
 module lm.compute;
 import lm.cuda;
+import lm.d3d12;
 import lm.execution;
 import lm.hip;
 import lm.hw;
@@ -1058,6 +1059,10 @@ std::unique_ptr<Device> openCuda(int cudaIndex) {
 
 std::unique_ptr<Device> openMetal(int metalIndex, bool shareExperts) {
     return std::make_unique<StreamDevice>(metal::openContext(metalIndex), shareExperts);
+}
+
+std::unique_ptr<Device> openD3d12(int d3d12Index) {
+    return std::make_unique<StreamDevice>(d3d12::openContext(d3d12Index));
 }
 
 std::string_view nameOf(Api api) {

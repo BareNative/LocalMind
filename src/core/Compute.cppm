@@ -385,6 +385,9 @@ std::unique_ptr<Device> openCuda(int cudaIndex);
 /// `shareExperts`: the processor writes the experts in place, where the device computes them, rather than staging a copy for the device
 /// (docs/adr/0074).
 std::unique_ptr<Device> openMetal(int metalIndex, bool shareExperts = true);
+/// The same with the adapter of that index of lm::d3d12::runtime(), for matrix products and roundings alone: the other steps, the experts and
+/// the encoder have no kernel there yet, and throw. So openWith() never chooses it.
+std::unique_ptr<Device> openD3d12(int d3d12Index);
 /// The API a device is driven by.
 enum class Api { vulkan, hip, metal, cuda };
 /// "vulkan", "hip", "metal" or "cuda", as the settings, the engines and the reports write it.
