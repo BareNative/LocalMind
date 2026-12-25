@@ -260,7 +260,7 @@ const Scenario apiFallback{"An engine asked for an API that cannot run computes 
                 const auto told    = asked->description();
                 const bool used    = told["backend"].asString() == lm::compute::nameOf(api);
                 const auto reason  = told["deviceFallback"].asString();
-                std::printf("%s asked for on %s: %s\n", std::string(lm::compute::nameOf(api)).c_str(), gpu.name.c_str(), used ? "used" : reason.c_str());
+                std::printf("%s asked for on %s: %s\n", api == lm::compute::Api::hip ? "HIP" : api == lm::compute::Api::cuda ? "CUDA" : api == lm::compute::Api::metal ? "Metal" : "Direct3D 12", gpu.name.c_str(), used ? "used" : reason.c_str());
                 expect(used == reason.empty() && (used || told["backend"].asString() == "vulkan"), "the API asked for, or Vulkan with a reason");
                 expect(lm::engine::inUse(options, *asked)["deviceApi"].asString() == told["backend"].asString(), "the settings in use are what it runs with");
                 const auto other = feed(*asked, ids);
