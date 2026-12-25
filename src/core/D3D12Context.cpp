@@ -161,7 +161,7 @@ namespace {
         streams::Event makeEvent() override { return new Moment; }
         void           dropEvent(streams::Event event) override {
             const std::unique_ptr<Moment> moment(static_cast<Moment*>(event));
-            if (moment && moment->stamp != noStamp) spareStamps.push_back(moment->stamp);
+            if (moment && moment->stamp != noStamp) spareStamps.push_back({moment->stamp, moment->stampFence, moment->stampValue});
         }
         void record(streams::Stream stream, streams::Event event) override {
             Lane&   on     = lane(stream);
@@ -184,7 +184,12 @@ namespace {
         void stamp(streams::Stream stream, streams::Event event) override {
             Moment& moment = *static_cast<Moment*>(event);
             if (moment.stamp == noStamp) {
-                if (!spareStamps.empty()) moment.stamp = spareStamps.back(), spareStamps.pop_back();
+                // One of a dropped event may still be written by the list that took it: it serves again once that list is over.
+                const auto spare = std::ranges::find_if(spareStamps, [&](const SpareStamp& each) { return !each.fence || reached(*each.fence.Get(), each.value); });
+                if (spare != spareStamps.end()) {
+                    moment.stamp = spare->stamp;
+                    spareStamps.erase(spare);
+                }
                 else if (stampsMade < mostStamps) moment.stamp = stampsMade++;
                 else return;
             }
@@ -193,6 +198,8 @@ namespace {
             ordered(on, {});   // after the work before it
             list->EndQuery(clock.Get(), D3D12_QUERY_TYPE_TIMESTAMP, moment.stamp);
             on.stamps.push_back(moment.stamp);
+            moment.stampFence     = on.fence;
+            moment.stampValue     = on.sent + 1;   // what submit() will signal after this list
             moment.ticksPerSecond = on.ticksPerSecond;
         }
         double secondsBetween(streams::Event earlier, streams::Event later) override {
@@ -292,6 +299,13 @@ namespace {
             ComPtr<ID3D12Fence> fence;   // that of the stream, which may be closed before the event is followed
             std::uint64_t       value = 0, ticksPerSecond = 0;
             UINT                stamp = noStamp;
+            ComPtr<ID3D12Fence> stampFence;   // with its value, the end of the list that takes the time
+            std::uint64_t       stampValue = 0;
+        };
+        struct SpareStamp {
+            UINT                stamp;
+            ComPtr<ID3D12Fence> fence;
+            std::uint64_t       value;
         };
 
         static Lane& lane(streams::Stream stream) { return *static_cast<Lane*>(stream); }
@@ -451,7 +465,7 @@ namespace {
         ComPtr<ID3D12RootSignature>              signature;
         ComPtr<ID3D12QueryHeap>                  clock;
         Buffer                                   times, zeros;   // the stamps for the host; what a null address reads
-        std::vector<UINT>                        spareStamps;
+        std::vector<SpareStamp>                  spareStamps;
         UINT                                     stampsMade = 0;
         Buffers                                  onDevice, onHost;
         std::vector<ComPtr<ID3D12PipelineState>> pipelines;

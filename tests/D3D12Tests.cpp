@@ -252,6 +252,21 @@ const Scenario d3d12Order{"Many Direct3D 12 submissions that nobody waits for ke
                 context->record(other, events[0]);
                 context->wait(events[0]);
                 expect(std::equal(host + std::size_t{63} * words, host + std::size_t{64} * words, host + std::size_t{64} * words), "the words of the last submission");
+                // An event dropped before its list is sent leaves its time to be written: the next events have their own.
+                for (int round = 0; round < 50; ++round) {
+                    const auto dropped = context->makeEvent(), before = context->makeEvent(), after = context->makeEvent();
+                    context->stamp(stream, dropped);
+                    context->dropEvent(dropped);
+                    context->stamp(other, before);
+                    context->copy(other, two, host, bytes);
+                    context->stamp(other, after);
+                    context->record(stream, events[0]);
+                    context->record(other, events[1]);
+                    context->wait(events[1]);
+                    const double seconds = context->secondsBetween(before, after);
+                    expect(seconds >= 0 && seconds < 5, "the time between the two events that were kept");
+                    for (const auto each : {before, after}) context->dropEvent(each);
+                }
                 for (const auto event : events) context->dropEvent(event);
                 for (const auto each : {stream, other}) context->closeStream(each);
                 for (auto* const memory : {one, two}) context->release(memory);
