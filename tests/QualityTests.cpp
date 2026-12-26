@@ -174,6 +174,7 @@ const Scenario marking{"The answer to a question is read on the line that announ
             expect(!quality::answers(number, "Answer: 240") && !quality::answers(number, "Answer: 24.5") && !quality::answers(number, "24") && !quality::answers(number, ""), "another number, or no announcement");
             expect(quality::answers(decimal, "Réponse : 224,4 euros") && quality::answers(decimal, "Réponse\u00a0: «\u00a0224.4\u00a0»") && !quality::answers(decimal, "Réponse : 224"), "French punctuation");
             expect(quality::answers(word, "Answer: Sunday.") && !quality::answers(word, "Answer: Sundays") && !quality::answers(word, "Answer: not Sunday"), "a word");
+            expect(!quality::answers(word, "Answer: Sunday, no, Monday") && !quality::answers(number, "Answer: 24 or 25") && !quality::answers(number, "Réponse : 24 ou 25"), "one of several, or one taken back");
         });
     });
 }};
@@ -220,7 +221,7 @@ const Scenario verdicts{"The quality gates tell a path that keeps the results fr
         then("other weights fail, whatever they are declared to keep, and say where the answers part", [&] {
             const auto exact = run(with({"device=cpu", "mtp=off"}), true), loose = run(with({"device=cpu", "mtp=off", "fp8Emulation=off"}), true);
             expect(exact["verdict"].asString() == "fail" && !exact["failures"].items().empty() && exact["overall"]["identicalPositions"].asInt() < exact["overall"]["positions"].asInt(), "against the bits");
-            expect(loose["policy"].asString() == "margins" && loose["verdict"].asString() == "fail" && loose["overall"]["meanDivergence"].asNumber() > 0, "against the margins");
+            expect(loose["policy"].asString() == "margins" && loose["verdict"].asString() == "fail" && loose["overall"]["meanDivergence"].asNumber() > 0 && loose["excluded"].dump() == R"(["drift"])", "against the margins, but for the drift, which takes two lengths");
             expect(exact["sameAnswers"].asBool() == exact["divergences"].items().empty(), "the answers that part are listed");
         });
         then("a workload whose prompts have other tokens for this model is refused", [&] {

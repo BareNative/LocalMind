@@ -13,6 +13,7 @@ module;
 #include <cstddef>
 #include <cstdint>
 #include <functional>
+#include <initializer_list>
 #include <limits>
 #include <map>
 #include <memory>
@@ -321,7 +322,10 @@ bool answers(const Task& task, std::string_view reply) {
         const auto digit  = [](unsigned c) { return c >= '0' && c <= '9'; };
         const auto letter = [](unsigned c) { return (c >= 'a' && c <= 'z') || c >= 0x80 || c == '_'; };
         if (digit(at(0)) || letter(at(0))) return false;
-        return !((at(0) == '.' || at(0) == ',' || at(0) == '-' || at(0) == '/') && (digit(at(1)) || letter(at(1))));
+        if ((at(0) == '.' || at(0) == ',' || at(0) == '-' || at(0) == '/') && (digit(at(1)) || letter(at(1)))) return false;
+        // Nor one of several, nor one taken back: a unit or a full stop may follow, not another clause.
+        const std::string_view rest = std::string_view(given).substr(wanted.size());
+        return std::ranges::none_of(std::initializer_list<std::string_view>{",", ";", " or ", " ou ", " but ", " mais ", " not ", " non "}, [&](std::string_view word) { return rest.contains(word); });
     });
 }
 
@@ -457,6 +461,9 @@ Json compare(const settings::Values& reference, const settings::Values& candidat
         leave(workload.tasks[t].name, arms[0].tasks[t], arms[1].tasks[t]);
         tasks.push(Json::object().set("name", workload.tasks[t].name).set("reference", static_cast<bool>(arms[0].right[t])).set("candidate", static_cast<bool>(arms[1].right[t])));
     }
+    for (std::size_t p = 0; p < compared; ++p)
+        if (arms[0].replies[p].ids.empty() && workload.maxTokens > 0 && options.positions > 0) excluded.push(prompts[p]->name + ": answer");
+    if (policy == Policy::margins && byLength.size() < 2) excluded.push("drift");
     const double drift = byLength.size() > 1 ? byLength.rbegin()->second.mean() - byLength.begin()->second.mean() : 0;
 
     switch (policy) {
