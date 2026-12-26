@@ -205,6 +205,8 @@ public:
     /// is false (the head is then skipped: prompt tokens but the last do not need it).
     virtual const std::vector<float>* forward(std::int32_t token, bool wantLogits) = 0;
     virtual std::uint64_t position() const = 0;   // tokens fed since reset()
+    /// The logits last computed: after a generate() of no token, those that follow its prompt. Valid until the next call; empty when the engine has none.
+    virtual std::span<const float> lastLogits() const { return {}; }
     /// Feeds several tokens in one pass and returns the logits after each of them: what forward() gives token by token. The
     /// tokens after the first may be guesses, to be taken back with rollBack().
     virtual std::vector<std::vector<float>> forwardMany(std::span<const std::int32_t> /*tokens*/) { throw std::runtime_error("this engine reads one token at a time"); }

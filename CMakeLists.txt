@@ -106,6 +106,7 @@ target_sources(localmind_core
         src/core/Trace.cppm
         src/core/Benchmark.cppm
         src/core/BenchmarkRecords.cppm
+        src/core/Quality.cppm
         src/core/Optimise.cppm
         src/core/ReadBench.cppm
         src/core/ReadCaps.cppm
@@ -274,6 +275,7 @@ if(LOCALMIND_BUILD_TESTS)
         tests/FootprintTests.cpp
         tests/SettingsTests.cpp
         tests/BenchmarkTests.cpp
+        tests/QualityTests.cpp
         tests/OptimiseTests.cpp
         tests/TokenizerTests.cpp
         tests/ImageTests.cpp

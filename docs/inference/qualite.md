@@ -1,0 +1,85 @@
+# Marges de qualité
+
+[Architecture](README.md) · [Protocole de mesure](mesures.md) · [ADR 0103](../adr/0103-des-marges-de-qualite-avant-les-mesures-de-vitesse.md)
+
+Avant de comparer la vitesse de deux chemins, on regarde s'ils calculent la même chose, ou à combien près. C'est `lm.quality` qui le fait :
+
+```sh
+localmind --benchmark mistralai/NemoChonk-Nano-95B-A7B-Preview --vram 26 --expert-ram 26 \
+    --device-api vulkan --against deviceApi=hip --quality tests/data/quality/workload.json > verdict.json
+```
+
+La configuration donnée est la référence ; `--against` en fait le candidat. Le programme rend 0 si le verdict est `pass`, 1 sinon.
+
+## Le travail
+
+`tests/data/quality/workload.json` est écrit une fois, par `tools/gen_quality_workload.py`, et un test vérifie ses jetons :
+
+- **six prompts** : documentation en français, messages de commit en anglais, code C++ ; chacun à 2 077 et à 11 439 jetons, format de conversation compris ;
+- **la suite de chaque texte** dans sa source, 128 jetons que le prompt ne contient pas ;
+- **24 questions** à réponse courte, huit par famille, dont la réponse se vérifie sans juge ;
+- **le décodage** : température 0, 256 jetons par réponse, 1 024 par question avec un raisonnement `low` ;
+- **la révision de référence** et **les marges**.
+
+Les textes sont ceux du dépôt à la révision `bd575d5`. Changer un texte, une marge ou un réglage, c'est écrire une nouvelle `version`.
+
+## Le déroulement
+
+Les deux bras passent l'un après l'autre, chacun avec son chargement. Pour chaque prompt :
+
+1. le bras répond (256 jetons au plus) ;
+2. il répond encore, 64 jetons, en repartant de son point de reprise : ce doivent être les mêmes ;
+3. il relit la réponse **de la référence** (ses 128 premiers jetons), un jeton à la fois, et ses logits sont comparés à ceux de la référence à chaque position ;
+4. il relit de même la suite du texte, après un raisonnement vide qui n'est pas jugé.
+
+Puis il répond aux questions.
+
+## Ce qui est exigé
+
+| Ce que les réglages changent | Politique | Exigence |
+|---|---|---|
+| Rien de l'arithmétique (réglages déclarés exacts) | `identical` | les bits de la référence à chaque position, et les mêmes réponses |
+| Le drafter seul | `sameTokens` | les mêmes jetons : une proposition refusée ne doit rien laisser derrière elle |
+| Le reste | `margins` | les marges du fichier |
+
+Dans les deux premiers cas, chaque bras doit aussi redonner la même réponse depuis son point de reprise. Avec des marges, c'est exigé du candidat si la référence y
+parvient.
+
+## Ce qui est mesuré
+
+| Champ | Contenu |
+|---|---|
+| `meanDivergence`, `p99Divergence`, `maxDivergence` | Kullback-Leibler de la référence au candidat, en nats par position |
+| `sameChoice` | part des positions où les deux préfèrent le même jeton |
+| `logitRms`, `logitMaxError` | écart des logits, chaque bras ramené à sa moyenne : une constante ajoutée à tous ne change rien |
+| `lossIncrease` | hausse de la perte sur la suite des textes : ce qui dit lequel des deux prédit le mieux |
+| `drift` | divergence moyenne à 11 439 jetons, moins celle à 2 077 |
+| `tasksLost`, `tasksWon` | questions que seul l'un des deux réussit |
+| `restored` | la seconde réponse, depuis le point de reprise, est celle de la première |
+| `divergences` | où chaque réponse quitte celle de la référence |
+| `sameAnswers` | toutes les réponses sont les mêmes : condition d'un `adopt` du [protocole](mesures.md#verdict) |
+
+Un logit qui n'est pas un nombre donne une divergence infinie, donc un échec. `failures` donne chaque marge dépassée, `excluded` ce qui n'a pas été mesuré. Une
+partie du travail (`--only`, `--no-tasks`) ou une course arrêtée donne au mieux `incomplete`, jamais `pass`.
+
+## Résultats
+
+Radeon AI PRO R9700, Ryzen 9 3900X, Mistral 5 Nano, `--vram 26 --expert-ram 26`, 26 décembre 2026. La référence est Vulkan à `bd575d5`.
+
+### Prompts de 2 077 jetons, sans les questions
+
+| Candidat | Politique | Mêmes bits | Divergence moyenne | p99 | Même choix | Hausse de la perte | Ce qui échoue |
+|---|---|---:|---:|---:|---:|---:|---|
+| `promptChunk=32` | `identical` | 765 / 765 | 0 | 0 | 100 % | 0 | rien |
+| `deviceApi=hip`, à `bd575d5` | `margins` | 0 / 765 | 0,0139 | 0,114 | 95,6 % | 0,015 | divergence moyenne, même choix, perte, point de reprise |
+
+Par texte, pour HIP :
+
+| Prompt | Sur la réponse de la référence | Sur la suite de la source | Perte sur la source, Vulkan puis HIP |
+|---|---:|---:|---:|
+| `french-short` | 0,0082 | 0,0172 | 1,821 → 1,825 |
+| `prose-short` | 0,0116 | 0,0207 | 3,050 → 3,076 |
+| `code-short` | 0,0146 | 0,0108 | 1,523 → 1,538 |
+
+Les marges n'ont pas été relevées après ces chiffres : voir l'[ADR 0103](../adr/0103-des-marges-de-qualite-avant-les-mesures-de-vitesse.md). HIP n'a donc pas, dans cet état, le
+feu vert qu'un gain de vitesse demanderait.
