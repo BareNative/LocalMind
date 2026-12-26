@@ -192,7 +192,7 @@ const Scenario policies{"What a candidate must keep depends on what its settings
 
 const Scenario verdicts{"The quality gates tell a path that keeps the results from one that does not", [] {
     given("a synthetic checkpoint, and another whose weights differ", [&] {
-        const auto run = [](const settings::Values& candidate, bool otherWeights, const quality::Options& options = {}, const bench::Hooks& hooks = {}) {
+        const auto run = [](const settings::Values& candidate, bool otherWeights, const quality::Options& options = {}, const bench::Hooks& hooks = {}, const quality::Workload& workload = tinyWorkload()) {
             const tiny::Checkpoint checkpoint;
             tiny::Shape            changed;
             changed.variedScales = true;
@@ -203,7 +203,7 @@ const Scenario verdicts{"The quality gates tell a path that keeps the results fr
                 lm::engine::apply(values, asked);
                 return bench::Loaded{lm::engine::load((++loads == 2 && otherWeights ? other : checkpoint).info(), asked), lm::engine::inUse(asked)};
             };
-            return quality::compare(with({"device=cpu", "mtp=off"}), candidate, tinyWorkload(), load, hooks, options);
+            return quality::compare(with({"device=cpu", "mtp=off"}), candidate, workload, load, hooks, options);
         };
         then("the same arithmetic passes with the bits of the reference at every position", [&] {
             const auto result = run(with({"device=cpu", "mtp=off", "prefetch=off"}), false);
@@ -244,6 +244,10 @@ const Scenario verdicts{"The quality gates tell a path that keeps the results fr
         then("a part of the workload is never a pass", [&] {
             const auto part = run(with({"device=cpu", "mtp=off"}), false, {.only = {"loan"}, .tasks = false});
             expect(part["verdict"].asString() == "incomplete" && part["excluded"].dump() == R"(["opening","tasks"])" && part["failures"].items().empty(), "what was left out is listed");
+            auto lacking = tinyWorkload();
+            lacking.prompts[0].continuation.clear(), lacking.tasks.clear();
+            const auto less = run(with({"device=cpu", "mtp=off"}), false, {}, {}, lacking);
+            expect(less["verdict"].asString() == "incomplete" && less["excluded"].dump() == R"(["tasks","opening: source"])", "nor is a workload that lacks something");
             int        asked   = 0;
             const auto stopped = run(with({"device=cpu", "mtp=off"}), false, {}, {{}, [&] { return ++asked > 5; }, {}});
             expect(stopped["verdict"].asString() == "incomplete" && stopped["cancelled"].asBool(), "nor one that was stopped");

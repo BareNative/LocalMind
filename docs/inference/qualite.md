@@ -59,7 +59,7 @@ parvient.
 | `divergences` | où chaque réponse quitte celle de la référence |
 | `sameAnswers` | toutes les réponses sont les mêmes : condition d'un `adopt` du [protocole](mesures.md#verdict) |
 
-Un logit qui n'est pas un nombre donne une divergence infinie, donc un échec. `failures` donne chaque marge dépassée, `excluded` ce qui n'a pas été mesuré. Une
+Un logit qui n'est pas un nombre donne une divergence infinie, donc un échec. `failures` donne chaque marge dépassée, `excluded` ce qui n'a pas été mesuré, y compris ce qui manque au fichier. Une
 partie du travail (`--only`, `--no-tasks`) ou une course arrêtée donne au mieux `incomplete`, jamais `pass`.
 
 ## Résultats

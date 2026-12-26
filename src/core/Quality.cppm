@@ -334,7 +334,12 @@ Json compare(const settings::Values& reference, const settings::Values& candidat
         if (options.only.empty() || std::ranges::find(options.only, prompt.name) != options.only.end()) prompts.push_back(&prompt);
         else excluded.push(prompt.name);
     const std::size_t questions = options.tasks ? workload.tasks.size() : 0;
-    if (questions < workload.tasks.size()) excluded.push("tasks");
+    // What a workload lacks is not measured either: no figure must not pass for a good one.
+    if (questions < workload.tasks.size() || workload.tasks.empty() || workload.taskTokens == 0) excluded.push("tasks");
+    for (const auto* prompt : prompts) {
+        if (prompt->continuation.empty()) excluded.push(prompt->name + ": source");
+        if (workload.maxTokens == 0 || options.positions == 0) excluded.push(prompt->name + ": answer");
+    }
 
     const settings::Values* const values[2] = {&reference, &candidate};
     Arm                           arms[2];
@@ -389,8 +394,9 @@ Json compare(const settings::Values& reference, const settings::Values& candidat
             if (prompt.tokens != 0 && reply.promptTokens != prompt.tokens)
                 throw std::runtime_error(prompt.name + " has " + std::to_string(reply.promptTokens) + " tokens for this model, not " + std::to_string(prompt.tokens) + ": the workload is for another tokenizer");
             arm.drafted += reply.drafted, arm.accepted += reply.accepted;
-            const auto again = ask(engine, *values[a], prompt.text, std::min<std::uint32_t>(workload.maxTokens, 64), workload.effort, hooks);
-            arm.restored     = arm.restored && again.ids.size() <= reply.ids.size() && std::equal(again.ids.begin(), again.ids.end(), reply.ids.begin());
+            const std::uint32_t wanted = std::min<std::uint32_t>(workload.maxTokens, 64);
+            const auto          again  = ask(engine, *values[a], prompt.text, wanted, workload.effort, hooks);
+            arm.restored = arm.restored && again.ids.size() == std::min<std::size_t>(reply.ids.size(), wanted) && std::equal(again.ids.begin(), again.ids.end(), reply.ids.begin());
             if (a == 0) {
                 answersFed[p].ids.assign(reply.ids.begin(), reply.ids.begin() + static_cast<std::ptrdiff_t>(std::min(reply.ids.size(), options.positions)));
                 sourcesFed[p].ids  = prompt.lead;
