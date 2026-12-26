@@ -502,7 +502,10 @@ Json compare(const settings::Values& reference, const settings::Values& candidat
         require(all.identical == all.count(), "the logits do not have the bits of the reference");
         require(sameAnswers, "the answers are not those of the reference");
         break;
-    case Policy::sameTokens: require(sameAnswers, "the drafter changes the greedy answers"); break;
+    case Policy::sameTokens:
+        require(sameAnswers, "the drafter changes the greedy answers");
+        require(std::isfinite(all.mean()), "some logits are not numbers");   // equal answers do not make up for them
+        break;
     case Policy::margins:
         // Written so that a figure that is not a number fails.
         require(all.mean() <= limits.meanDivergence, "the mean divergence is above its margin");
