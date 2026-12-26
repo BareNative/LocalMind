@@ -75,7 +75,7 @@ src/core/            le cœur, en modules C++23 (aucun en-tête propre ; les en-
   Compute.cppm         lm.compute    périphérique de calcul GPU
     ComputeVulkan.cpp                  Vulkan : arènes de poids, produits, programmes d'étapes enchaînées (ADR 0018), experts
     ComputeStreams.cpp                 les mêmes opérations sur des flux (lm.streams) : HIP, Metal, CUDA et Direct3D 12, par des noyaux qui suivent les shaders
-    shaders/*.comp                     noyaux GLSL, compilés en SPIR-V par glslc et embarqués
+    shaders/*.comp                     noyaux GLSL, compilés en SPIR-V par glslc et embarqués ; coopmat_*.comp seulement si glslc connaît BF16 et E4M3 (ADR 0099)
 src/app/
   Api.hpp / Api.cpp    façade : la seule unité qui importe les modules et que du code à en-têtes peut appeler
   Main.cpp             WebFront : fenêtre native ou serveur seul ; ligne de commande

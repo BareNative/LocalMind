@@ -1048,6 +1048,85 @@ void productsOfSeveralTokens(lm::compute::Device& device) {
     }
 }
 
+/// The products of a matmat step that may order its sums the device's way: those of the CPU within a tolerance, and for a token the
+/// same bits wherever it is, whatever the size of the chunk and the values beside it. Without such products on the device, the bits
+/// of matvec.
+void reorderedProducts(lm::compute::Device& device) {
+    using namespace lm::kernels;
+    using lm::compute::Program;
+    // Rows that end inside a workgroup of sixteen, and a matrix that an adapter with small bindings cuts in runs of rows.
+    constexpr std::uint32_t columns = 192, most = 70, inputStride = columns + 8, rowsOf[2] = {201, 6000};
+    if (device.reorderedProducts()) std::printf("GPU cooperative matrices on %s\n", device.name().c_str());
+    std::mt19937 random(73);
+    std::vector<float> x(std::size_t{inputStride} * most);
+    for (auto& v : x) v = roundBf16(std::uniform_real_distribution<float>(-2.0F, 2.0F)(random));   // BF16, as every input of the trunk
+    const std::uint32_t xAt = 8, wovenAt = xAt + inputStride * most + 1, yAt = wovenAt + Program::wovenFloats(most, columns);   // an address no shader could load from
+    device.reserveWorkingMemory(yAt + (rowsOf[1] + 5) * most);
+    for (const std::uint32_t rows : rowsOf)
+        for (int k = 0; k < 2; ++k) {
+            const auto                weights = halves(random, std::size_t{rows} * columns, 0.5F);
+            std::vector<std::uint8_t> codes(std::size_t{rows} * columns), exponents(codes.size() / 32);
+            for (auto& c : codes) c = static_cast<std::uint8_t>(random());
+            for (auto& c : codes)
+                if ((c & 0x7F) == 0x7F) c &= 0xF0;
+            for (auto& e : exponents) e = static_cast<std::uint8_t>(random() % 7 == 0 ? 0 : 118 + random() % 10);
+            const auto id = k == 0 ? device.addMatrix(weights.data(), rows, columns) : device.addMatrixFp8(codes.data(), exponents.data(), rows, columns);
+            // Tokens `first` to `first` + n of x, in one step.
+            const auto products = [&](std::uint32_t first, std::uint32_t n, std::uint32_t gap, bool rounded, bool reordered) {
+                const std::uint32_t out = rows + gap;
+                std::vector<float>  given(std::size_t{out} * n, 1.0F);
+                Program             program;
+                program.upload(x.data() + std::size_t{first} * inputStride, xAt, inputStride * n);
+                program.zero(yAt, out * n);
+                program.matmat(id, xAt, yAt, n, out, inputStride, wovenAt, rounded, reordered);
+                program.download(yAt, given.data(), out * n);
+                device.run(program);
+                return given;
+            };
+            const auto row = [](const std::vector<float>& of, std::uint32_t token, std::uint32_t stride) { return std::span(of).subspan(std::size_t{token} * stride, stride); };
+            const auto same = [](std::span<const float> a, std::span<const float> b) { return a.size() == b.size() && std::memcmp(a.data(), b.data(), a.size_bytes()) == 0; };
+
+            const auto         all = products(0, most, 5, false, true);
+            std::vector<float> expected(std::size_t{rows + 5} * most, 0.0F);
+            for (std::uint32_t t = 0; t < most; ++t) {
+                if (k == 0) matvecBf16(weights.data(), rows, columns, x.data() + std::size_t{t} * inputStride, expected.data() + std::size_t{t} * (rows + 5));
+                else matvecFp8(codes.data(), exponents.data(), rows, columns, x.data() + std::size_t{t} * inputStride, expected.data() + std::size_t{t} * (rows + 5));
+            }
+            expect(difference(expected.data(), all.data(), all.size()) < 1e-4, "the products of the CPU for every token, and nothing between two outputs");
+            if (!device.reorderedProducts()) expect(same(products(0, most, 5, false, false), all), "a device without them gives the bits of matvec");
+            bool alike = true;
+            for (const auto& [first, n] : {std::pair{0U, 1U}, {69U, 1U}, {3U, 2U}, {31U, 33U}, {5U, 64U}, {38U, 32U}}) {
+                const auto part = products(first, n, 5, false, true);
+                for (std::uint32_t t = 0; t < n; ++t) alike = alike && same(row(all, first + t, rows + 5), row(part, t, rows + 5));
+            }
+            expect(alike, "a token has the same bits in any chunk, alone included");
+            auto rounded = all;
+            for (auto& v : rounded) v = roundBf16(v);
+            expect(same(products(0, most, 5, true, true), rounded), "rounded in the step as roundBf16 rounds");
+
+            for (const float flag : {0.0F, 1.0F}) {   // in a program that stops at its flag
+                std::vector<float> given(all.size(), 1.0F);
+                Program            clear, program, read;
+                clear.zero(yAt, (rows + 5) * most);
+                device.run(clear);
+                program.upload(&flag, 0, 1);
+                program.upload(x.data(), xAt, inputStride * most);
+                program.stopAtFlag();
+                program.matmat(id, xAt, yAt, most, rows + 5, inputStride, wovenAt, false, true);
+                device.run(program);
+                read.download(yAt, given.data(), (rows + 5) * most);
+                device.run(read);
+                expect(flag == 0.0F ? same(all, given) : std::ranges::all_of(given, [](float v) { return v == 0.0F; }), "a program that stops computes nothing once its flag is set");
+            }
+        }
+}
+
+const Scenario gpuReorderedProducts{"The products of a prompt on a GPU give a token the same bits in any chunk", [] {
+    given("every Vulkan adapter, matrices of BF16 and of FP8, and chunks of one to seventy tokens", [] {
+        then("they are the products of the CPU, and depend neither on the place of a token nor on those beside it", [&] { onEveryAdapter(reorderedProducts); });
+    });
+}};
+
 /// Every product a workgroup computes by rows, on an adapter opened with several counts of them, against the CPU.
 void rowsOfWorkgroups(int vulkanIndex) {
     const auto opened = [&](std::uint32_t rows) { return lm::compute::open(vulkanIndex, 0, lm::compute::HostMemory::asFound, rows); };

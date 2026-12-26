@@ -68,6 +68,18 @@ namespace {
     const std::uint32_t weaveTokensCode[] = {
 #include "weave_tokens.spv.inc"
     };
+#if defined(LOCALMIND_COOPMAT_SHADERS) && defined(VK_KHR_cooperative_matrix) && defined(VK_KHR_shader_bfloat16) && defined(VK_EXT_shader_float8)
+#define LOCALMIND_COOPMAT 1
+    const std::uint32_t packTokensCode[] = {
+#include "pack_tokens.spv.inc"
+    };
+    const std::uint32_t coopmatBf16Code[] = {
+#include "coopmat_bf16.spv.inc"
+    };
+    const std::uint32_t coopmatFp8Code[] = {
+#include "coopmat_fp8.spv.inc"
+    };
+#endif
     const std::uint32_t matvecQ8Code[] = {
 #include "matvec_q8_0.spv.inc"
     };
@@ -228,7 +240,16 @@ namespace {
             }
             VkDeviceCreateInfo deviceInfo{};
             deviceInfo.sType                   = VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO;
+            dotFeatures.pNext                  = nullptr;
             deviceInfo.pNext                   = hasIntegerDot ? &dotFeatures : nullptr;
+#if defined(LOCALMIND_COOPMAT)
+            MatrixFeatures matrixFeatures;
+            const std::uint32_t matrixSubgroup = matrixFeatures.offered(physical, available, properties);
+            if (matrixSubgroup != 0) {
+                extensions.insert(extensions.end(), std::begin(MatrixFeatures::extensions), std::end(MatrixFeatures::extensions));
+                deviceInfo.pNext = matrixFeatures.chain(const_cast<void*>(deviceInfo.pNext));
+            }
+#endif
             deviceInfo.queueCreateInfoCount    = 1;
             deviceInfo.pQueueCreateInfos       = &queueInfo;
             deviceInfo.enabledExtensionCount   = static_cast<std::uint32_t>(extensions.size());
@@ -346,6 +367,12 @@ namespace {
             stepPipeline(weaveTokensCode, sizeof weaveTokensCode, weaveStep);
             stepPipeline(matmatBf16Code, sizeof matmatBf16Code, tileStep[0]);
             stepPipeline(matmatFp8Code, sizeof matmatFp8Code, tileStep[1]);
+#if defined(LOCALMIND_COOPMAT)
+            if (matrixSubgroup != 0) {
+                stepPipeline(packTokensCode, sizeof packTokensCode, packStep);
+                openMatrixProducts(matrixSubgroup);
+            }
+#endif
             // The tiles give the bits of a product per token; this only serves to compare their speed.
             if (const char* off = std::getenv("LOCALMIND_NO_TILES"); off != nullptr && *off != 0 && *off != '0') hasTiles = false;
             stepPipeline(fakeQuantFp8Code, sizeof fakeQuantFp8Code, quantStep);
@@ -578,7 +605,7 @@ namespace {
             destroy(spare.hostUpload);
             destroy(spare.hostDownload);
             for (auto& store : stores) destroy(store.buffer);
-            for (const StepShader& step : {weaveStep, tileStep[0], tileStep[1], roundStep, quantStep, convolveStep, recurStep, gateStep, mixStep, writeStep, normStep, activationStep, addStep, rowsStep, layerStep, scoreStep, topStep, attendStep, blockQuantStep, routeStep, mixExpertsStep, expertStep, argsStep, matmulStep, encoderAttendStep}) {
+            for (const StepShader& step : {weaveStep, tileStep[0], tileStep[1], packStep, coopmatStep[0], coopmatStep[1], roundStep, quantStep, convolveStep, recurStep, gateStep, mixStep, writeStep, normStep, activationStep, addStep, rowsStep, layerStep, scoreStep, topStep, attendStep, blockQuantStep, routeStep, mixExpertsStep, expertStep, argsStep, matmulStep, encoderAttendStep}) {
                 if (step.pipeline != VK_NULL_HANDLE) vkDestroyPipeline(device, step.pipeline, nullptr);
                 if (step.module != VK_NULL_HANDLE) vkDestroyShaderModule(device, step.module, nullptr);
             }
@@ -862,6 +889,8 @@ namespace {
         bool integerDotProduct() const override { return hasIntegerDot; }
         bool productTiles() const override { return hasTiles && (tilesFromOf[0] != 0 || tilesFromOf[1] != 0); }
         std::uint32_t tilesFrom(bool fp8) const override { return hasTiles ? tilesFromOf[fp8 ? 1 : 0] : 0; }
+
+        bool reorderedProducts() const override { return coopmatStep[0].pipeline != VK_NULL_HANDLE; }
 
         void configureExperts(std::size_t latentSize, std::size_t hiddenSize, float clamp, bool quantizeActivation, std::uint32_t slots, bool integer) override {
             if (!expertArenas.empty()) throw std::runtime_error("the expert cache is already configured");
@@ -1437,11 +1466,137 @@ namespace {
             if (m.rows != m.wholeRows) throw std::runtime_error("the constants of a step are in several bindings");
             return m;
         }
+        /// Whether the cooperative matrices compute a matrix: they load 16 rows and 16 columns at a time, 32 columns of FP8 together, and
+        /// the scales of 16 rows in shared memory.
+        bool takesCoopmat(MatrixId id) const {
+            const Matrix& head = matrices.at(id.value);
+            if (head.kind > 1 || coopmatStep[head.kind].pipeline == VK_NULL_HANDLE || head.columns % (head.kind == 0 ? 16 : 32) != 0 || (head.kind == 1 && head.columns > 16384)) return false;
+            return std::ranges::all_of(segmentsOf(id), [&](const Matrix& m) { return m.rows >= 16 && (std::uint64_t{m.rows} + 15) / 16 <= maxGroups; });
+        }
         VkPipeline pipelineOf(const Matrix& m) const { return m.kind == 0 ? pipeline : m.kind == 1 ? fp8Pipeline : blockPipeline[m.kind - 2]; }
         struct StepShader {
             VkShaderModule module   = VK_NULL_HANDLE;
             VkPipeline     pipeline = VK_NULL_HANDLE;
         };
+#if defined(LOCALMIND_COOPMAT)
+        /// What the cooperative matrix products ask of an adapter: BF16 and E4M3 components, and whole subgroups of a known size.
+        struct MatrixFeatures {
+            static constexpr const char* extensions[] = {VK_KHR_COOPERATIVE_MATRIX_EXTENSION_NAME, VK_KHR_SHADER_BFLOAT16_EXTENSION_NAME, VK_EXT_SHADER_FLOAT8_EXTENSION_NAME, VK_EXT_SUBGROUP_SIZE_CONTROL_EXTENSION_NAME};
+            VkPhysicalDeviceVulkan11Features              v11{};
+            VkPhysicalDeviceVulkan12Features              v12{};
+            VkPhysicalDeviceSubgroupSizeControlFeaturesEXT sizes{};
+            VkPhysicalDeviceCooperativeMatrixFeaturesKHR  matrices{};
+            VkPhysicalDeviceShaderBfloat16FeaturesKHR     bf16{};
+            VkPhysicalDeviceShaderFloat8FeaturesEXT       fp8{};
+
+            void* link(void* next) {
+                fp8.sType      = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_FLOAT8_FEATURES_EXT;
+                bf16.sType     = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_BFLOAT16_FEATURES_KHR;
+                matrices.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_COOPERATIVE_MATRIX_FEATURES_KHR;
+                sizes.sType    = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SUBGROUP_SIZE_CONTROL_FEATURES_EXT;
+                v12.sType      = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_2_FEATURES;
+                v11.sType      = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_1_FEATURES;
+                fp8.pNext      = next;
+                bf16.pNext     = &fp8;
+                matrices.pNext = &bf16;
+                sizes.pNext    = &matrices;
+                v12.pNext      = &sizes;
+                v11.pNext      = &v12;
+                return &v11;
+            }
+            /// The size of the subgroups the products will run in, or 0 when the adapter lacks something they need.
+            std::uint32_t offered(VkPhysicalDevice physical, const std::vector<VkExtensionProperties>& available, const VkPhysicalDeviceProperties& adapter) {
+                if (const char* off = std::getenv("LOCALMIND_NO_COOPMAT"); off != nullptr && *off != 0 && *off != '0') return 0;   // to compare the two arithmetics
+                if (adapter.apiVersion < VK_API_VERSION_1_2 || adapter.limits.maxComputeSharedMemorySize < 40960) return 0;
+                for (const char* wanted : extensions)
+                    if (std::ranges::none_of(available, [&](const VkExtensionProperties& e) { return std::strcmp(e.extensionName, wanted) == 0; })) return 0;
+                VkPhysicalDeviceFeatures2 features{};
+                features.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2;
+                features.pNext = link(nullptr);
+                vkGetPhysicalDeviceFeatures2(physical, &features);
+                if (!v11.storageBuffer16BitAccess || !v12.storageBuffer8BitAccess || !v12.vulkanMemoryModel || !sizes.subgroupSizeControl || !sizes.computeFullSubgroups || !matrices.cooperativeMatrix || !bf16.shaderBFloat16Type ||
+                    !bf16.shaderBFloat16CooperativeMatrix || !fp8.shaderFloat8 || !fp8.shaderFloat8CooperativeMatrix)
+                    return 0;
+                // Only the instance functions the loader exports are linked: this one is asked for.
+                const auto list = reinterpret_cast<PFN_vkGetPhysicalDeviceCooperativeMatrixPropertiesKHR>(vkGetInstanceProcAddr(static_cast<VkInstance>(hw::vulkanInstance()), "vkGetPhysicalDeviceCooperativeMatrixPropertiesKHR"));
+                if (list == nullptr) return 0;
+                std::uint32_t count = 0;
+                if (list(physical, &count, nullptr) != VK_SUCCESS) return 0;
+                VkCooperativeMatrixPropertiesKHR one{};
+                one.sType = VK_STRUCTURE_TYPE_COOPERATIVE_MATRIX_PROPERTIES_KHR;
+                std::vector<VkCooperativeMatrixPropertiesKHR> kinds(count, one);
+                if (list(physical, &count, kinds.data()) < 0) return 0;
+                const auto has = [&](VkComponentTypeKHR of) {
+                    return std::ranges::any_of(kinds, [&](const VkCooperativeMatrixPropertiesKHR& k) {
+                        return k.MSize == 16 && k.NSize == 16 && k.KSize == 16 && k.AType == of && k.BType == of && k.CType == VK_COMPONENT_TYPE_FLOAT32_KHR && k.ResultType == VK_COMPONENT_TYPE_FLOAT32_KHR && k.scope == VK_SCOPE_SUBGROUP_KHR;
+                    });
+                };
+                if (!has(VK_COMPONENT_TYPE_BFLOAT16_KHR) || !has(VK_COMPONENT_TYPE_FLOAT8_E4M3_EXT)) return 0;
+                VkPhysicalDeviceSubgroupSizeControlPropertiesEXT range{};
+                range.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SUBGROUP_SIZE_CONTROL_PROPERTIES_EXT;
+                VkPhysicalDeviceProperties2 more{};
+                more.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2;
+                more.pNext = &range;
+                vkGetPhysicalDeviceProperties2(physical, &more);
+                return (range.requiredSubgroupSizeStages & VK_SHADER_STAGE_COMPUTE_BIT) != 0 && range.maxSubgroupSize <= adapter.limits.maxComputeWorkGroupSize[0] ? range.maxSubgroupSize : 0;
+            }
+            /// The features to open the device with, before `next`: what the shaders use, and nothing else the adapter offers.
+            void* chain(void* next) {
+                *this = {};
+                void* const first = link(next);
+                v11.storageBuffer16BitAccess = v12.storageBuffer8BitAccess = v12.vulkanMemoryModel = sizes.subgroupSizeControl = sizes.computeFullSubgroups = matrices.cooperativeMatrix = VK_TRUE;
+                bf16.shaderBFloat16Type = bf16.shaderBFloat16CooperativeMatrix = fp8.shaderFloat8 = fp8.shaderFloat8CooperativeMatrix = VK_TRUE;
+                return first;
+            }
+        };
+        /// The pipelines of the cooperative matrix products. A driver that refuses one leaves the device without any.
+        void openMatrixProducts(std::uint32_t subgroup) {
+            const std::uint32_t* const code[2]  = {coopmatBf16Code, coopmatFp8Code};
+            const std::size_t          bytes[2] = {sizeof coopmatBf16Code, sizeof coopmatFp8Code};
+            const VkSpecializationMapEntry entries[2] = {{0, 0, sizeof(std::uint32_t)}, {4, sizeof(std::uint32_t), sizeof(std::uint32_t)}};
+            VkPipelineShaderStageRequiredSubgroupSizeCreateInfoEXT size{};
+            size.sType                = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_REQUIRED_SUBGROUP_SIZE_CREATE_INFO_EXT;
+            size.requiredSubgroupSize = subgroup;
+            bool refused = false;
+            for (std::size_t k = 0; k < 2 && !refused; ++k) {
+                VkShaderModuleCreateInfo moduleInfo{};
+                moduleInfo.sType    = VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO;
+                moduleInfo.codeSize = bytes[k];
+                moduleInfo.pCode    = code[k];
+                refused = vkCreateShaderModule(device, &moduleInfo, nullptr, &coopmatStep[k].module) != VK_SUCCESS;
+                for (std::uint32_t stops = 0; stops < 2 && !refused; ++stops) {
+                    const std::uint32_t         constants[2] = {stops, subgroup};
+                    const VkSpecializationInfo  specialised{2, entries, sizeof constants, constants};
+                    VkComputePipelineCreateInfo info{};
+                    info.sType                     = VK_STRUCTURE_TYPE_COMPUTE_PIPELINE_CREATE_INFO;
+                    info.stage.sType               = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO;
+                    info.stage.pNext               = &size;
+                    info.stage.flags               = VK_PIPELINE_SHADER_STAGE_CREATE_REQUIRE_FULL_SUBGROUPS_BIT_EXT;
+                    info.stage.stage               = VK_SHADER_STAGE_COMPUTE_BIT;
+                    info.stage.module              = coopmatStep[k].module;
+                    info.stage.pName               = "main";
+                    info.stage.pSpecializationInfo = &specialised;
+                    info.layout                    = pipelineLayout;
+                    VkPipeline out                 = VK_NULL_HANDLE;
+                    refused = vkCreateComputePipelines(device, VK_NULL_HANDLE, 1, &info, nullptr, &out) != VK_SUCCESS;
+                    if (refused) break;
+                    if (stops == 0) coopmatStep[k].pipeline = out;
+                    else haltingOf.emplace_back(coopmatStep[k].pipeline, out);
+                }
+            }
+            if (!refused) return;
+            for (StepShader& step : coopmatStep) {
+                std::erase_if(haltingOf, [&](const auto& pair) {
+                    if (step.pipeline == VK_NULL_HANDLE || pair.first != step.pipeline) return false;
+                    vkDestroyPipeline(device, pair.second, nullptr);
+                    return true;
+                });
+                if (step.pipeline != VK_NULL_HANDLE) vkDestroyPipeline(device, step.pipeline, nullptr);
+                if (step.module != VK_NULL_HANDLE) vkDestroyShaderModule(device, step.module, nullptr);
+                step = {};
+            }
+        }
+#endif
         struct Store {
             Buffer      buffer;
             std::size_t floats = 0;
@@ -1735,6 +1890,28 @@ namespace {
                 const std::uint64_t read = n == 0 ? 0 : std::uint64_t{inputStride} * (n - 1) + head.columns, written = n == 0 ? 0 : std::uint64_t{stride} * (n - 1) + head.wholeRows;
                 apart(in(at[1], written), {in(at[0], read)});
                 if (n == 0) return;
+                // The cooperative matrices read the weights once for 32 tokens too, in an order of the driver. The matrix alone decides
+                // whether they serve, never the tokens: a token must have the same bits in any chunk.
+                if (at[6] != 0 && at[4] != 0 && takesCoopmat(step.matrix)) {
+                    const std::uint32_t groups = (n + 31) / 32;
+                    const std::uint64_t packed = std::uint64_t{groups} * 16 * head.columns, area = std::uint64_t{groups} * 32 * head.columns;
+                    const Address       packedAt = (at[4] + 3) / 4 * 4;   // the shader loads whole runs of 16 bytes
+                    if (area > UINT32_MAX || groups > maxGroupsDown) throw std::runtime_error("a step of the program is larger than the device dispatches at once");
+                    apart(in(at[4], area), {in(at[0], read)});
+                    apart(in(at[1], written), {in(at[4], area)});
+                    order(recording, {in(at[0], read)}, {in(packedAt, packed)});
+                    dispatch(recording, packStep.pipeline, any, {static_cast<std::uint32_t>(packed), at[0], packedAt, n, head.columns, inputStride}, static_cast<std::uint32_t>(packed));
+                    order(recording, {in(packedAt, packed)}, {in(at[1], written)});
+                    done.reordered += n;
+                    Address out = at[1];
+                    for (const Matrix& m : segmentsOf(step.matrix)) {
+                        bind(recording, coopmatStep[m.kind].pipeline, m.arena, {m.rows, m.columns, m.wordOffset, packedAt, out, n, stride, at[5]});
+                        ++done.steps;
+                        vkCmdDispatch(command, (m.rows + 15) / 16, groups, 1);
+                        out += m.rows;
+                    }
+                    return;
+                }
                 // With room to weave them, and tokens enough, the weights are read once for 32 tokens. Below, a tile costs more than the
                 // products it replaces: it computes 32 sums whatever the tokens it has. measureTiles() found where that turns.
                 const std::uint32_t from = head.kind <= 1 ? tilesFromOf[head.kind] : 0;
@@ -2264,6 +2441,7 @@ namespace {
         std::vector<Store>               stores;
         StepShader                       weaveStep, tileStep[2];   // weave_tokens, then matmat_bf16 and matmat_fp8
         bool                             hasTiles = true;         // off with LOCALMIND_NO_TILES
+        StepShader                       packStep, coopmatStep[2];   // pack_tokens, then coopmat_bf16 and coopmat_fp8: none where the driver lacks their types
         std::uint32_t                    tilesFromOf[2] = {Program::tilesFrom, Program::tilesFrom};   // BF16, FP8: the fewest tokens of a tile; 0: never
         StepShader                       roundStep, quantStep, convolveStep, recurStep, gateStep, mixStep, writeStep, normStep, activationStep, addStep, rowsStep, layerStep, scoreStep, topStep, attendStep, blockQuantStep, routeStep, mixExpertsStep, expertStep, argsStep, matmulStep, encoderAttendStep;
         Buffer                           encoder, encoderUpload, encoderDownload;
