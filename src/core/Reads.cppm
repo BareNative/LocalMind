@@ -8,6 +8,7 @@
 // LLM: A route never writes a destination after its completion, and none at all once it is destroyed; the bytes of every route are those of the file (ADR 0048)
 
 module;
+#include <algorithm>
 #include <condition_variable>
 #include <cstddef>
 #include <cstdint>
@@ -34,6 +35,7 @@ struct Request {
     std::size_t   length      = 0;         // multiple of io::directAlignment
     std::size_t   needed      = 0;         // bytes that must arrive; a read may stop short at the end of the file
     std::uint8_t* destination = nullptr;   // `length` bytes, aligned
+    std::size_t   skipped     = 0;         // leading bytes a route that reads through a buffer of its own leaves out of the destination, which holds the rest of `needed`
 };
 
 /// The end of a read: the destination is visible to the thread that receives it and is not written any more.
@@ -132,7 +134,9 @@ private:
                 n            = fallback->valid() ? fallback->read(to, request.length, request.offset) : -1;
                 throughCache = true;
             }
-            if (bounced && n > 0) std::memcpy(request.destination, to, static_cast<std::size_t>(n));
+            // No more than what is asked for: the destination may end there.
+            const auto kept = static_cast<std::size_t>(std::clamp<std::int64_t>(n, 0, needed));
+            if (bounced && kept > request.skipped) std::memcpy(request.destination, to + request.skipped, kept - request.skipped);
             done({request.ticket, n, throughCache});
         }
     }
