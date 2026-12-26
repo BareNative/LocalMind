@@ -1,7 +1,7 @@
 # 0100. Prendre l'arène des experts dans la mémoire du pilote, quand une arène est demandée
 
 - **Statut** : proposée
-- **Date** : 2026-12-27
+- **Date** : 2026-12-26
 - **Tickets et PR liés** : #404, #403 ; complète l'[ADR 0051](0051-ne-pas-importer-l-arene-dans-vulkan.md)
 
 ## Contexte
