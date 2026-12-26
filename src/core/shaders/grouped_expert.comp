@@ -8,7 +8,6 @@
 // LLM: The bits of routed_expert.comp for each token, whichever tokens share its group: same terms, same order of the sums (docs/adr/0102)
 
 #version 450
-#extension GL_EXT_control_flow_attributes : require
 layout(local_size_x = 64) in;
 layout(constant_id = 0) const uint HALTABLE = 0u;   // of a program that stops at its flag
 layout(constant_id = 1) const uint activationAt = 0u;
@@ -16,7 +15,7 @@ layout(constant_id = 3) const bool inTurn = false;   // as in routed_expert.comp
 layout(std430, set = 0, binding = 0) readonly buffer Weights { uint w[]; };   // one arena of expert slots
 layout(std430, set = 0, binding = 0) readonly buffer Blocks { uvec4 w4[]; };   // the same, 32 codes at a time
 layout(std430, set = 0, binding = 1) buffer Work { float s[]; };
-layout(std430, set = 0, binding = 1) restrict readonly buffer Inputs { vec4 s4[]; };   // the same, four values at a time
+layout(std430, set = 0, binding = 1) readonly buffer Inputs { vec4 s4[]; };   // the same, four values at a time
 layout(std430, set = 0, binding = 3) readonly buffer Activation { uint a[]; };   // lm::kernels::clampedRelu2 of every positive BF16 value
 layout(push_constant) uniform Parameters {
     uint rows;
@@ -33,7 +32,7 @@ layout(push_constant) uniform Parameters {
     uint slotAt;      // where every job of the dispatch finds its expert; 0xFFFFFFFF: where the table says
 } p;
 
-const uint USES = 16u;
+const uint USES = 16u;   // the loops over them are left to the drivers to unroll: done here, the shader was more than MoltenVK compiles
 
 float roundBf16(float value) {
     uint bits = floatBitsToUint(value);
@@ -76,7 +75,7 @@ void main() {
     const uint scales = row * p.groups;
     uint  at[USES];
     float total[USES];
-    [[unroll]] for (uint u = 0u; u < USES; ++u) {
+    for (uint u = 0u; u < USES; ++u) {
         at[u]    = u < uses ? (p.inputAt + inputOf(first + u) * p.groups * 32u) / 4u : 0u;
         total[u] = 0.0;
     }
@@ -85,14 +84,14 @@ void main() {
     const uint most  = inTurn ? min(p.groups, 64u) : min(words, 64u);
     for (uint part = 0u; part < most; ++part) {
         float sum[USES];
-        [[unroll]] for (uint u = 0u; u < USES; ++u) sum[u] = 0.0;
+        for (uint u = 0u; u < USES; ++u) sum[u] = 0.0;
         if (inTurn)
             for (uint g = part; g < p.groups; g += 64u) {
                 const uvec4 block = w4[codes / 4u + g];
                 const float scale = scaleOf(base + p.scaleBase, scales + g);
                 const vec4 v0 = valuesOf(block.x), v1 = valuesOf(block.x >> 16), v2 = valuesOf(block.y), v3 = valuesOf(block.y >> 16),
                            v4 = valuesOf(block.z), v5 = valuesOf(block.z >> 16), v6 = valuesOf(block.w), v7 = valuesOf(block.w >> 16);
-                [[unroll]] for (uint u = 0u; u < USES; ++u)
+                for (uint u = 0u; u < USES; ++u)
                     if (u < uses) {
                         const uint from = at[u] + g * 8u;
                         sum[u] += (eight(v0, v1, from) + eight(v2, v3, from + 2u) + eight(v4, v5, from + 4u) + eight(v6, v7, from + 6u)) * scale;
@@ -103,12 +102,12 @@ void main() {
                 const float scale = scaleOf(base + p.scaleBase, scales + (i >> 2));
                 const uint  word  = w[codes + i];
                 const vec4  low = valuesOf(word), high = valuesOf(word >> 16);
-                [[unroll]] for (uint u = 0u; u < USES; ++u)
+                for (uint u = 0u; u < USES; ++u)
                     if (u < uses && scale != 0.0) sum[u] += eight(low, high, at[u] + i * 2u) * scale;
             }
-        [[unroll]] for (uint u = 0u; u < USES; ++u) total[u] += sum[u];
+        for (uint u = 0u; u < USES; ++u) total[u] += sum[u];
     }
-    [[unroll]] for (uint u = 0u; u < USES; ++u)
+    for (uint u = 0u; u < USES; ++u)
         if (u < uses) {
             const uint into = p.second != 0u ? floatBitsToUint(s[p.usesAt + first + u]) : first + u;
             s[p.outputAt + into * p.rows + row] = p.second == 0u ? activation(roundBf16(total[u])) : total[u];
