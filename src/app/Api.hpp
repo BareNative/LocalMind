@@ -234,6 +234,10 @@ struct BenchmarkOptions {
     bool                     traceOverhead = false;   // the second arm records its spans
     bool                     withImage = false, fixedRoutes = false;
     unsigned                 pairs     = 10;
+    // The quality gates (docs/inference/qualite.md): a workload file, over which what the two arms compute is compared.
+    std::string              quality;
+    std::vector<std::string> prompts;   // names; empty: all of them
+    bool                     noTasks = false;
 };
 /// Returns the measurements as JSON ({"error": ...} on failure); blocks until they are done or `cancelled` says so.
 std::string benchmark(const BenchmarkOptions& options, const std::function<void(double fraction, const std::string& stage)>& progress = {},

@@ -233,6 +233,7 @@ namespace {
         void                      clearState();
         const std::vector<float>* forward(std::int32_t token, bool wantLogits) override;
         std::uint64_t             position() const override { return fed.size(); }
+        std::span<const float>    lastLogits() const override { return logits; }
         void                      setTimeline(timeline::Timeline* to) override { probe.attach(to); }
         timeline::DeviceActivity  deviceActivity() override { return device ? device->activity() : timeline::DeviceActivity{}; }
         void                      setRouteRecorder(routes::Recorder* to) override;
