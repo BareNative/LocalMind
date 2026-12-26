@@ -125,6 +125,10 @@ class Comparison(unittest.TestCase):
             self.assertEqual(told["executableSha256"], pairs.hashlib.sha256(b"one").hexdigest())
             self.assertRaises(SystemExit, pairs.described, {"name": "a", "command": ["bin/nothing"], "cwd": directory})
 
+    def test_an_arm_does_not_choose_the_decoding(self):
+        for chosen in ({"temperature": 1}, {"max_completion_tokens": 9}, {"messages": []}):
+            self.assertRaisesRegex(RuntimeError, "the workload does", pairs.ask, 1, "text", 8, "", chosen)
+
     def test_the_first_token_belongs_to_the_reading(self):
         told = pairs.figures({"arrivals": [2.0, 2.1, 2.2, 2.5], "ended": 2.6, "promptTokens": 100, "generatedTokens": 4})
         self.assertAlmostEqual(told["promptTokensPerSecond"], 50)

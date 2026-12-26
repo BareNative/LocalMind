@@ -53,7 +53,10 @@ RESAMPLES = 10000
 
 def ask(port, text, max_tokens, model="", extra=None, timeout=1800):
     """Streams one greedy answer; every time is the caller's, in seconds from the request."""
-    body = {"messages": [{"role": "user", "content": text}], "temperature": 0, "max_tokens": max_tokens, "stream": True, "stream_options": {"include_usage": True}, **(extra or {})}
+    body = {"messages": [{"role": "user", "content": text}], "temperature": 0, "max_tokens": max_tokens, "stream": True, "stream_options": {"include_usage": True}}
+    if taken := sorted(set(extra or {}) & {*body, "max_completion_tokens", "n", "tools"}):
+        raise RuntimeError(f"an arm does not choose {', '.join(taken)}: the workload does")
+    body |= extra or {}
     if model:
         body["model"] = model
     connection = http.client.HTTPConnection("127.0.0.1", port, timeout=timeout)
@@ -131,7 +134,7 @@ def percentile(values, q):
 
 def estimate(reference, candidate):
     """The median of candidate / reference over the pairs, and the bounds of its 95 % bootstrap interval."""
-    ratios = [c / r for r, c in zip(reference, candidate) if r and c]
+    ratios = [c / r for r, c in zip(reference, candidate) if r and c is not None]
     if not ratios:
         return None
     draw = random.Random(1)
@@ -420,7 +423,9 @@ def summarise(document, reference, candidate, quality=None):
         # The gaps of a drafter come by bursts: they are told, and guard nothing (docs/inference/mesures.md).
         each = all(side["piecesPerToken"] and side["piecesPerToken"] > 0.9 and side["burstShare"] is not None and side["burstShare"] < 0.1 for side in (c["reference"], c["candidate"]))
         for key in ("firstTokenSeconds", "gapP95Seconds") if each else ("firstTokenSeconds",):
-            if ratios[key] and ratios[key]["ratio"] > 1.05:
+            if ratios[key] is None:
+                reasons.append(f"{c['prompt']}: {key} has no ratio")
+            elif ratios[key]["ratio"] > 1.05:
                 reasons.append(f"{c['prompt']}: {key} is more than 5 % above the reference")
         if len({tuple(g) for g in c["generatedTokens"]}) != 1 or len(c["generatedTokens"][0]) != 1:
             reasons.append(f"{c['prompt']}: the answers do not all have the same number of tokens")
