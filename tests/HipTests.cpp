@@ -195,6 +195,102 @@ const Scenario hipProducts{"HIP products against the CPU", [] {
     });
 }};
 
+/// The largest error, against the largest reference value.
+double error(const std::vector<float>& reference, const std::vector<float>& other) {
+    double largest = 0, worst = 0;
+    for (std::size_t i = 0; i < reference.size(); ++i) {
+        largest = std::max(largest, std::abs(static_cast<double>(reference[i])));
+        worst   = std::max(worst, std::abs(static_cast<double>(reference[i]) - other[i]));
+    }
+    return largest > 0 ? worst / largest : worst;
+}
+
+/// Eight matrices with inputs that stay the same, by one to nine vectors at once: more than a workgroup takes, and every number below. The
+/// inputs and the outputs start at addresses no power of two divides, and the last rows are fewer than a workgroup of any family takes.
+/// With LOCALMIND_TEST_TIMING, prints what the vectors take together and one after the other, on matrices of the size of the trunk.
+void sharedLoads(lm::compute::Device& device) {
+    using lm::compute::Program;
+    using namespace lm::kernels;
+    constexpr std::size_t   matrices = 8;
+    constexpr std::uint32_t most     = 9;
+    const bool              timed    = std::getenv("LOCALMIND_TEST_TIMING") != nullptr;
+    const std::uint32_t     rows = timed ? 9216 : 603, columns = timed ? 3072 : 416;
+    std::mt19937            random(427);
+    struct Synthetic {
+        std::vector<std::uint16_t> half;
+        std::vector<std::uint8_t>  codes, exponents;
+        lm::compute::MatrixId      id;
+    };
+    std::vector<Synthetic> all(matrices);
+    for (std::size_t m = 0; m < matrices; ++m) {   // half of them BF16, half of them FP8
+        auto& one = all[m];
+        if (m % 2 == 0) {
+            one.half.resize(std::size_t{rows} * columns);
+            for (auto& w : one.half) w = static_cast<std::uint16_t>(std::bit_cast<std::uint32_t>(std::uniform_real_distribution<float>(-0.5F, 0.5F)(random)) >> 16);
+            one.id   = device.addMatrix(one.half.data(), rows, columns);
+            continue;
+        }
+        one.codes.resize(std::size_t{rows} * columns), one.exponents.resize(std::size_t{rows} * columns / 32);
+        for (auto& c : one.codes) c = static_cast<std::uint8_t>(random() & 0xF7);   // no NaN of E4M3
+        for (auto& e : one.exponents) e = static_cast<std::uint8_t>(random() % 7 == 0 ? 0 : 118 + random() % 10);
+        one.id = device.addMatrixFp8(one.codes.data(), one.exponents.data(), rows, columns);
+    }
+    std::vector<float> x(std::size_t{most} * columns);
+    for (auto& v : x) v = std::uniform_real_distribution<float>(-2.0F, 2.0F)(random);
+    const std::uint32_t xAt = 7, yAt = xAt + most * columns + 6;
+    device.reserveWorkingMemory(yAt + std::size_t{most} * rows);
+    Program inputs;
+    inputs.upload(x.data(), xAt, most * columns);
+    device.run(inputs);
+
+    for (std::uint32_t n = 1; n <= most; ++n)
+        for (const auto& one : all) {
+            std::vector<float> together(std::size_t{n} * rows), apart(together.size()), expected(together.size());
+            Program            program, separate;
+            program.matmat(one.id, xAt, yAt, n);
+            program.download(yAt, together.data(), n * rows);
+            device.run(program);
+            for (std::uint32_t v = 0; v < n; ++v) {
+                separate.matvec(one.id, xAt + v * columns, yAt + v * rows);
+                if (one.codes.empty()) matvecBf16(one.half.data(), rows, columns, x.data() + v * columns, expected.data() + v * rows);
+                else matvecFp8(one.codes.data(), one.exponents.data(), rows, columns, x.data() + v * columns, expected.data() + v * rows);
+            }
+            separate.download(yAt, apart.data(), n * rows);
+            device.run(separate);
+            expect(std::memcmp(together.data(), apart.data(), together.size() * sizeof(float)) == 0, "the bits of a product alone, whatever the vectors beside it");
+            expect(error(expected, together) < 1e-5, "every row is that of the CPU");
+        }
+    if (!timed) return;
+
+    // The eight in one program, so that the way to the card and back weighs little; the median of many after a warm-up.
+    const auto median = [&](std::size_t kind, std::uint32_t n, bool shared) {
+        std::vector<double> times;
+        for (int run = 0; run < 30; ++run) {
+            Program program;
+            for (int again = 0; again < 4; ++again)
+                for (std::size_t m = kind; m < matrices; m += 2) {
+                    if (shared) program.matmat(all[m].id, xAt, yAt, n);
+                    else
+                        for (std::uint32_t v = 0; v < n; ++v) program.matvec(all[m].id, xAt + v * columns, yAt + v * rows);
+                }
+            const auto began = std::chrono::steady_clock::now();
+            device.run(program);
+            if (run >= 5) times.push_back(std::chrono::duration<double, std::micro>(std::chrono::steady_clock::now() - began).count() / 16);
+        }
+        std::ranges::sort(times);
+        return times[times.size() / 2];
+    };
+    for (const std::size_t kind : {0U, 1U})
+        for (std::uint32_t n = 1; n <= 8; ++n)
+            std::printf("  %s %u x %u by %u: %7.1f us together, %7.1f us one by one\n", kind == 0 ? "BF16" : "FP8 ", rows, columns, n, median(kind, n, true), median(kind, n, false));
+}
+
+const Scenario hipSharedLoads{"HIP products of several vectors read the weights once and keep the bits of a product alone", [] {
+    given("every HIP device of the machine, eight synthetic matrices and one to nine vectors", [&] {
+        then("every row has the bits of the product of its vector alone, and the value of the CPU", [&] { onEveryDevice(sharedLoads); });
+    });
+}};
+
 const Scenario hipExperts{"HIP experts against the CPU", [] {
     given("every HIP device of the machine", [&] {
         then("experts on floats and on int8 activations give the results of the CPU, and a cancelled submission gives nothing", [&] {
