@@ -15,6 +15,7 @@ module;
 #include <functional>
 #include <memory>
 #include <span>
+#include <stdexcept>
 #include <string>
 #include <string_view>
 #include <vector>
@@ -344,8 +345,20 @@ public:
     virtual void storeExperts(std::span<const ExpertUpload> uploads) = 0;
     /// `count` blocks of `bytes` each of host memory the driver allocates: storeExperts() sends an expert whose four tensors follow one
     /// another there without the copy into the transfer buffer. The memory cannot be paged out, holds as long as the device, and a
-    /// direct read into it may fail. Empty, and nothing held, when the device has none to give; asked for once.
+    /// direct read into it may fail. Empty, and nothing held, when the device has none to give; asked for once, after configureExperts().
     virtual std::vector<std::uint8_t*> hostBlocks(std::size_t /*bytes*/, std::size_t /*count*/) { return {}; }
+    /// The slot by which the products of the experts (Program::routedProducts, submitExperts) read an expert from `block`, one of those
+    /// hostBlocks() gave, over the link and without a copy in device memory (docs/adr/0101). storeExperts() does not take it.
+    /// noSlot when the device cannot. The four tensors must be there, one after the other, before the submission.
+    virtual std::uint32_t hostSlot(const std::uint8_t* /*block*/) const { return noSlot; }
+    static constexpr std::uint32_t noSlot = UINT32_MAX;
+    /// The expert of `block` goes to `slot`, and that of the slot to the block, in this order for exchanges that share a slot. Waits for
+    /// them. Only for blocks that have a hostSlot().
+    struct ExpertExchange {
+        std::uint32_t slot;
+        std::uint8_t* block;
+    };
+    virtual void exchangeExperts(std::span<const ExpertExchange> /*exchanges*/) { throw std::runtime_error("this device exchanges no expert with the host"); }
     /// Where the four tensors of a slot can be written by the processor, or read from a file, one after the other as ExpertUpload gives
     /// them; empty when only storeExperts() reaches the slot. Nothing submitted may use the slot until they are.
     /// Slots follow one another without padding: they start on a page when their size is a whole number of pages, as that of Mistral 5 is. A

@@ -25,6 +25,7 @@
 
 #include "Support.hpp"
 
+import lm.expertcache;
 import lm.experts;
 import lm.io;
 import lm.reads;
@@ -115,7 +116,42 @@ const Scenario arenaInGivenMemory{"An expert arena in the memory it is given hol
                     expect(at != nullptr && std::equal(at, at + bytes, file.content.begin() + static_cast<std::ptrdiff_t>(head + e * bytes)), "the bytes of the file");
                     const bool inside = std::ranges::any_of(memory, [&](const auto& m) { return at >= m.data() && at < m.data() + m.size(); });
                     expect(inside == (lacking == 0), "where the store says they are");
+                    expect(lacking != 0 || std::ranges::any_of(memory, [&](const auto& m) { return at == m.data() + 1 && m.size() == bytes + 1; }), "an expert starts its slot, which is no larger");
                 }
+                // Two experts asked for together fill the arena. The owner of the memory writes another in the place of one.
+                {
+                    const auto batch = store.request(std::vector<std::uint32_t>{3, 4}, {});
+                    expect(batch.wait(0) != nullptr && batch.wait(1) != nullptr, "both are read");
+                }
+                constexpr auto             nowhere = lm::expertcache::noKey;
+                std::vector<std::uint32_t> at(count);
+                store.locate(0, at);
+                expect(at[0] == nowhere && at[3] < 2 && at[4] < 2 && at[3] != at[4], "the arena says which experts it holds, and where");
+                const auto exchanged = [&](std::uint32_t held, std::uint32_t instead) {
+                    try {
+                        store.exchange(held, instead);
+                    }
+                    catch (const std::exception&) {
+                        return false;
+                    }
+                    return true;
+                };
+                {
+                    const auto batch = store.request(std::vector<std::uint32_t>{3}, {});
+                    expect(batch.wait(0) != nullptr && !exchanged(3, 0), "a slot somebody waits for is left alone");
+                }
+                const auto place = at[3];
+                expect(exchanged(3, 0) == (lacking == 0) && !exchanged(2, 1), "only an expert the arena holds, in memory it was given");
+                if (lacking != 0) continue;
+                store.locate(0, at);
+                expect(at[0] == place && at[3] == nowhere, "the slot is that of the other expert");
+                expect(exchanged(0, 4), "an expert held twice");
+                store.locate(0, at);
+                expect(at[4] == place && at[0] == nowhere, "keeps the place it was given last");
+                expect(exchanged(4, nowhere), "a slot that holds nothing any more");
+                store.locate(0, at);
+                expect(std::ranges::all_of(at, [&](std::uint32_t slot) { return slot == nowhere; }), "is that of no expert");
+                expect(store.request(std::vector<std::uint32_t>{4}, {}).wait(0) != nullptr, "and takes one again");
             }
         });
     });

@@ -96,7 +96,8 @@ public:
         return out;
     }
 
-    /// Memory for `count` slots of `bytes` each, which outlives the store; empty when there is none to give.
+    /// Memory for `count` slots of `bytes` each, which outlives the store; empty when there is none to give. Each expert starts its slot and
+    /// `bytes` is the size of the largest, unless `open` gave the route: the slots then hold whole windows, as those of the store do.
     using Memory = std::function<std::vector<std::uint8_t*>(std::size_t bytes, std::size_t count)>;
 
     /// An arena of about `arenaBytes`, never fewer than `atLeast` experts, filled by `readers` threads of the reference
@@ -117,8 +118,10 @@ public:
             const auto end    = layout::add(e.offset, e.bytes);
             if (e.bytes == 0 || !window || !layout::narrow<std::size_t>(window->length)) throw std::runtime_error("an expert has no readable range");
             if (*end > sizes[e.shard]) throw std::runtime_error("truncated weight file: " + paths[e.shard]);
-            slotBytes = std::max<std::size_t>(slotBytes, static_cast<std::size_t>(window->length));
+            slotBytes   = std::max<std::size_t>(slotBytes, static_cast<std::size_t>(window->length));
+            expertBytes = std::max<std::size_t>(expertBytes, static_cast<std::size_t>(e.bytes));
         }
+        exact = !open;
         const auto fitting = slotBytes > 0 ? static_cast<std::size_t>(arenaBytes / slotBytes) : 0;
         slots.resize(std::min(std::max({fitting, atLeast, std::size_t{1}}), std::max<std::size_t>(extents.size(), 1)));
         resident.assign(extents.size(), none);
@@ -152,6 +155,32 @@ public:
     std::size_t capacity() const { return slots.size(); }
     /// Whether the slots are in the memory given when the store was opened.
     bool inGivenMemory() const { return given; }
+
+    /// The slot of the arena that holds each of the experts [first, first + out.size()), in the order of the memory given;
+    /// lm::expertcache::noKey for one it does not hold, or not yet. True until the next request() or exchange().
+    void locate(std::uint32_t first, std::span<std::uint32_t> out) const {
+        const std::scoped_lock lock(mutex);
+        for (std::size_t i = 0; i < out.size(); ++i) {
+            const std::size_t slot = resident.at(first + i);
+            out[i]                 = slot != none && slots[slot].state == State::ready ? static_cast<std::uint32_t>(slot) : expertcache::noKey;
+        }
+    }
+
+    /// The slot of `held`, which nobody waits for, now holds `instead`: its owner has written it over. An expert the arena already holds
+    /// elsewhere leaves that other place. lm::expertcache::noKey: the slot holds nothing any more.
+    void exchange(std::uint32_t held, std::uint32_t instead) {
+        if (held == instead) return;
+        const std::scoped_lock lock(mutex);
+        const bool             emptied = instead == expertcache::noKey;
+        const std::size_t      slot = resident.at(held), other = emptied ? none : resident.at(instead);
+        const auto             idle = [&](std::size_t s) { return slots[s].state == State::ready && slots[s].pins == 0; };
+        if (slot == none || !idle(slot) || (other != none && !idle(other)) || (!emptied && extents[held].bytes != extents[instead].bytes) || !(given && exact)) throw std::runtime_error("an expert of the arena cannot be exchanged");
+        if (emptied) return discard(slots[slot]);
+        if (other != none) discard(slots[other]);
+        resident[held]     = none;
+        resident[instead]  = slot;
+        slots[slot].expert = instead;
+    }
     /// False when a file system refused direct reads: the reads then go through the page cache.
     bool direct() const {
         const std::scoped_lock lock(mutex);
@@ -279,8 +308,9 @@ private:
     /// The whole arena is allocated and written once before the first read: the page faults of a buffer met for the first
     /// time by a direct read would halve its throughput.
     void prepare(const Memory& give) {
-        const auto blocks = give ? give(slotBytes, slots.size()) : std::vector<std::uint8_t*>{};
+        const auto blocks = give ? give(exact ? expertBytes : slotBytes, slots.size()) : std::vector<std::uint8_t*>{};
         given             = !blocks.empty() && blocks.size() == slots.size();
+        const std::size_t room = given && exact ? expertBytes : slotBytes;
         for (std::size_t s = 0; s < slots.size(); ++s) {
             if (!given) slots[s].memory = io::allocateAligned(slotBytes);
             slots[s].at = given ? blocks[s] : slots[s].memory.get();
@@ -289,8 +319,8 @@ private:
         const std::size_t        parts = std::min<std::size_t>(slots.size(), std::max(1U, std::thread::hardware_concurrency()));
         std::vector<std::thread> touching;
         for (std::size_t part = 0; part < parts; ++part)
-            touching.emplace_back([this, part, parts] {
-                for (std::size_t s = part; s < slots.size(); s += parts) std::memset(slots[s].at, 0, slotBytes);
+            touching.emplace_back([this, part, parts, room] {
+                for (std::size_t s = part; s < slots.size(); s += parts) std::memset(slots[s].at, 0, room);
             });
         for (auto& t : touching) t.join();
     }
@@ -303,12 +333,14 @@ private:
             [&](std::size_t s) -> std::uint64_t { return slots[s].expert == noExpert || !heat ? 0 : heat(slots[s].expert); });
     }
 
+    const std::uint8_t* bytesOf(const Slot& slot) const { return given && exact ? slot.at : slot.at + windowOf(extents[slot.expert])->prefix; }
+
     const std::uint8_t* wait(std::size_t index) {
         std::unique_lock lock(mutex);
         Slot&            slot = slots.at(index);
         done.wait(lock, [&] { return slot.state != State::reading; });
         if (slot.state != State::ready) return nullptr;
-        return slot.at + windowOf(extents[slot.expert])->prefix;
+        return bytesOf(slot);
     }
 
     void release(const std::vector<std::size_t>& held) {
@@ -337,7 +369,7 @@ private:
         try {
             const auto window = *windowOf(extent);
             route->submit({slot.ticket, extent.shard, window.offset, static_cast<std::size_t>(window.length),
-                           static_cast<std::size_t>(window.needed), slot.at});
+                           static_cast<std::size_t>(window.needed), slot.at, given && exact ? static_cast<std::size_t>(window.prefix) : 0});
         }
         catch (...) {   // the batch gets a failed expert, like after a read error
             settle(index, -1, false);
@@ -410,8 +442,9 @@ private:
 
     std::vector<std::string> paths;
     std::vector<Extent>      extents;
-    std::size_t              slotBytes = 0;
+    std::size_t              slotBytes = 0, expertBytes = 0;   // of the largest window, and of the largest expert
     bool                     given     = false;
+    bool                     exact     = false;   // slots that are given hold an expert from their first byte
 
     mutable std::mutex                    mutex;   // guards what follows
     std::condition_variable               done, keeping;

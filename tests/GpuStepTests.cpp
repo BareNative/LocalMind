@@ -480,6 +480,66 @@ void routedSublayer(lm::compute::Device& device) {
     table[order[2]] = order[2];
     runWith(0);
     expect(std::bit_cast<std::uint32_t>(flag[0]) == 0 && difference(expected.data(), got.data(), latent) < 1e-2, "a program after a stopped one runs");
+
+    // The same experts read from host memory, where the device can: the bits of its own memory, whichever memory holds each.
+    const auto fromCache = got;
+    const auto whole     = [](const Weights& e) {
+        std::vector<std::uint8_t> all;
+        for (const auto* part : {&e.w1, &e.s1, &e.w2, &e.s2}) all.insert(all.end(), part->begin(), part->end());
+        return all;
+    };
+    const std::size_t bytesOfOne = whole(weights[0]).size();
+    const auto        blocks     = device.hostBlocks(bytesOfOne, experts);
+    if (blocks.empty() || device.hostSlot(blocks[0]) == lm::compute::Device::noSlot) {
+        std::printf("routed sublayer: no expert is read from host memory\n");
+        return;
+    }
+    for (std::uint32_t e = 0; e < experts; ++e) std::ranges::copy(whole(weights[e]), blocks[e]);
+    expect(device.hostSlot(blocks[0] + 4) == lm::compute::Device::noSlot && device.hostSlot(whole(weights[0]).data()) == lm::compute::Device::noSlot, "only the start of a block is a slot");
+    std::vector<lm::compute::Device::ExpertUpload> wrong;   // the cache holds another expert in the slot of each
+    for (std::uint32_t e = 0; e < experts; ++e) {
+        const Weights& other = weights[(e + 1) % experts];
+        wrong.push_back({e, other.w1.data(), other.s1.data(), other.w2.data(), other.s2.data()});
+    }
+    device.storeExperts(wrong);
+    for (std::uint32_t e = 0; e < experts; ++e) table[e] = device.hostSlot(blocks[e]);
+    runWith(9);
+    expect(std::bit_cast<std::uint32_t>(flag[0]) == 0 && got == fromCache, "experts read from host memory give the bits of those of the cache");
+
+    // Each chosen expert changes places with what its slot held, one of them twice.
+    std::vector<lm::compute::Device::ExpertExchange> exchanges;
+    for (const auto e : order) exchanges.push_back({e, blocks[e]});
+    exchanges.push_back({order[0], blocks[order[1]]});
+    device.exchangeExperts(exchanges);
+    bool left = true;
+    for (std::uint32_t k = 2; k < chosen; ++k) {
+        table[order[k]] = order[k];
+        left            = left && std::ranges::equal(whole(weights[(order[k] + 1) % experts]), std::span(blocks[order[k]], bytesOfOne));
+    }
+    table[order[0]] = device.hostSlot(blocks[order[1]]);
+    table[order[1]] = order[1];
+    expect(left, "what a slot held is in the block");
+    expect(std::ranges::equal(whole(weights[order[0]]), std::span(blocks[order[1]], bytesOfOne)), "an exchange sees those before it");
+    runWith(9);
+    expect(got == fromCache, "and the experts exchanged give the same bits from the cache");
+    bool refused = false;
+    try {
+        device.exchangeExperts(std::vector<lm::compute::Device::ExpertExchange>{{table[order[0]], blocks[0]}});
+    }
+    catch (const std::exception&) {
+        refused = true;
+    }
+    expect(refused, "a slot of the host is not one of the cache");
+    refused      = false;
+    auto astray  = uploads[0];
+    astray.slot  = device.hostSlot(blocks[0]);
+    try {
+        device.storeExperts(std::span(&astray, 1));
+    }
+    catch (const std::exception&) {
+        refused = true;
+    }
+    expect(refused, "and takes no upload");
 }
 
 /// Rounding needs no matrix on the device.
@@ -893,7 +953,7 @@ const Scenario gpuSparseAttention{"A sparse attention in GPU programs computes w
 
 const Scenario gpuRoutedSublayer{"Routed experts in one GPU program compute what the CPU computes", [] {
     given("every Vulkan adapter, random experts in its cache and a router", [] {
-        then("the choice, the experts and their mix are those of the CPU, and an absent expert stops the program", [&] { onEveryAdapter(routedSublayer); });
+        then("the choice, the experts and their mix are those of the CPU, wherever the device reads them, and an absent expert stops the program", [&] { onEveryAdapter(routedSublayer); });
     });
 }};
 

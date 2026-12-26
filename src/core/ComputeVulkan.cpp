@@ -611,7 +611,9 @@ namespace {
                 if (step.pipeline != VK_NULL_HANDLE) vkDestroyPipeline(device, step.pipeline, nullptr);
                 if (step.module != VK_NULL_HANDLE) vkDestroyShaderModule(device, step.module, nullptr);
             }
-            for (auto& arena : expertArenas) destroy(arena.buffer);
+            for (auto& arena : expertArenas)
+                if (!arena.ofHost) destroy(arena.buffer);
+            destroy(passing);
             for (auto& piece : hostRegions) destroy(piece.buffer);
             for (const auto& [plain, halting] : haltingOf) vkDestroyPipeline(device, halting, nullptr);
             for (const VkQueryPool pool : {queryPool, spare.queryPool})
@@ -933,25 +935,7 @@ namespace {
                 catch (const std::exception&) {
                     break;   // the device memory is full: the cache is as large as it could get
                 }
-                VkDescriptorSetAllocateInfo setInfo{};
-                setInfo.sType              = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO;
-                setInfo.descriptorPool     = descriptorPool;
-                setInfo.descriptorSetCount = 1;
-                setInfo.pSetLayouts        = &expertSetLayout;
-                check(vkAllocateDescriptorSets(device, &setInfo, &arena.set), "vkAllocateDescriptorSets");
-                VkDescriptorBufferInfo buffers[3] = {{arena.buffer.buffer, 0, VK_WHOLE_SIZE}, {scratch.buffer, 0, VK_WHOLE_SIZE}, {activations.buffer, 0, VK_WHOLE_SIZE}};
-                VkWriteDescriptorSet   writes[3]{};
-                for (std::uint32_t i = 0; i < 3; ++i) {
-                    writes[i].sType           = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
-                    writes[i].dstSet          = arena.set;
-                    writes[i].dstBinding      = i == 2 ? 3 : i;
-                    writes[i].descriptorCount = 1;
-                    writes[i].descriptorType  = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
-                    writes[i].pBufferInfo     = &buffers[i];
-                }
-                vkUpdateDescriptorSets(device, 3, writes, 0, nullptr);
-                if (work.buffer != VK_NULL_HANDLE) bindProgramSet(arena.buffer.buffer, arena.programSet);
-                expertArenas.push_back(arena);
+                bindExperts(arena);
                 slotCount += wanted;
                 total += arena.size;
             }
@@ -985,7 +969,9 @@ namespace {
         std::vector<std::uint8_t*> hostBlocks(std::size_t bytes, std::size_t count) override {
             if (bytes == 0 || count == 0 || !hostRegions.empty() || std::getenv("LOCALMIND_NO_DRIVER_ARENA") != nullptr) return {};
             constexpr auto        kind     = VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT | VK_MEMORY_PROPERTY_HOST_CACHED_BIT;
-            const std::size_t     perPiece = std::max<std::size_t>((std::size_t{1} << 30) / bytes, 1);   // every driver allocates 1 GiB at once, not all of them 4
+            // Blocks of the size of a slot are laid out as an arena of the cache, for the shaders to read the experts where they are.
+            const bool            asSlots  = slotWords != 0 && bytes == std::size_t{slotWords} * 4;
+            const std::size_t     perPiece = asSlots ? slotsPerArena : std::max<std::size_t>((std::size_t{1} << 30) / bytes, 1);   // every driver allocates 1 GiB at once, not all of them 4
             std::vector<std::uint8_t*> blocks;
             try {
                 while (blocks.size() < count) {
@@ -993,7 +979,7 @@ namespace {
                     auto&             piece = hostRegions.emplace_back();
                     piece.bytes             = here * bytes;
                     // The memory of a discrete card seen through the bus is not where its overflow goes.
-                    piece.buffer = makeBuffer(piece.bytes, VK_BUFFER_USAGE_TRANSFER_SRC_BIT, kind, kind, discrete ? VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT : 0);
+                    piece.buffer = makeBuffer(piece.bytes, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_SRC_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT, kind, kind, discrete ? VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT : 0);
                     void* at = nullptr;
                     check(vkMapMemory(device, piece.buffer.memory, 0, VK_WHOLE_SIZE, 0, &at), "vkMapMemory");
                     piece.at = static_cast<std::uint8_t*>(at);
@@ -1005,10 +991,81 @@ namespace {
                 hostRegions.clear();
                 return {};
             }
+            if (asSlots) reachBlocks();
             return blocks;
         }
 
+        /// Makes the regions of hostBlocks() arenas of experts, after those of the device; none of them when one cannot be, and the blocks only
+        /// serve as the source of copies.
+        void reachBlocks() {
+            const std::size_t own = expertArenas.size();
+            if (integerExperts || own + hostRegions.size() > Program::maxExpertArenas || arenas.size() + own + hostRegions.size() >= 2 * maxArenas - 1) return;
+            if ((own + hostRegions.size()) * std::uint64_t{slotsPerArena} >= noSlot) return;   // a slot is a 32-bit number
+            try {
+                passing = makeBuffer(VkDeviceSize{passingSlots} * slotWords * 4, VK_BUFFER_USAGE_TRANSFER_SRC_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT);
+            }
+            catch (const std::exception&) {
+                return;
+            }
+            total += VkDeviceSize{passingSlots} * slotWords * 4;
+            for (const HostRegion& region : hostRegions) {
+                Arena arena;
+                arena.size   = region.bytes;
+                arena.buffer = region.buffer;
+                arena.ofHost = true;
+                bindExperts(arena);
+            }
+            hostArenas = own;
+        }
+
+        std::uint32_t hostSlot(const std::uint8_t* block) const override {
+            if (!hostArenas) return noSlot;
+            for (std::size_t r = 0; r < hostRegions.size(); ++r) {
+                const HostRegion& region = hostRegions[r];
+                if (std::less<>{}(block, region.at) || !std::less<>{}(block, region.at + region.bytes)) continue;
+                const auto at = static_cast<std::size_t>(block - region.at), bytes = std::size_t{slotWords} * 4;
+                return at % bytes != 0 ? noSlot : static_cast<std::uint32_t>((*hostArenas + r) * slotsPerArena + at / bytes);
+            }
+            return noSlot;
+        }
+
+        void exchangeExperts(std::span<const ExpertExchange> exchanges) override {
+            const VkDeviceSize bytes = VkDeviceSize{slotWords} * 4;
+            for (std::size_t first = 0; first < exchanges.size();) {
+                // Those of one submission are copied side by side: one that takes a slot or a block again waits for the next.
+                std::size_t count = 0;
+                const auto  again = [&](const ExpertExchange& e) { return std::ranges::any_of(exchanges.subspan(first, count), [&](const ExpertExchange& o) { return o.slot == e.slot || o.block == e.block; }); };
+                while (first + count < exchanges.size() && count < passingSlots && !again(exchanges[first + count])) ++count;
+                const auto place = [&](std::uint32_t slot) { return std::pair{expertArenas.at(slot / slotsPerArena).buffer.buffer, VkDeviceSize{slot % slotsPerArena} * bytes}; };
+                for (std::size_t i = 0; i < count; ++i)
+                    if (exchanges[first + i].slot >= slotCount || hostSlot(exchanges[first + i].block) == noSlot) throw std::runtime_error("an exchange takes a slot of the cache and a block of the host");
+                begin();
+                barrier();   // what an earlier submission wrote in the slots
+                for (std::size_t i = 0; i < count; ++i) {
+                    const auto [slot, at] = place(exchanges[first + i].slot);
+                    copyRegion(slot, at, passing.buffer, i * bytes, bytes);
+                }
+                barrier();
+                for (std::size_t i = 0; i < count; ++i) {
+                    const auto [slot, at]    = place(exchanges[first + i].slot);
+                    const auto [block, from] = place(hostSlot(exchanges[first + i].block));
+                    copyRegion(block, from, slot, at, bytes);
+                }
+                barrier();
+                for (std::size_t i = 0; i < count; ++i) {
+                    const auto [block, into] = place(hostSlot(exchanges[first + i].block));
+                    copyRegion(passing.buffer, i * bytes, block, into, bytes);
+                }
+                toHost(command);
+                submitAndWait();
+                done.straight += count;
+                first += count;
+            }
+        }
+
         void storeExperts(std::span<const ExpertUpload> uploads) override {
+            for (const ExpertUpload& u : uploads)
+                if (u.slot >= slotCount) throw std::runtime_error("an expert goes to a slot of the cache");
             const std::size_t slotBytes = std::size_t{slotWords} * 4, perBatch = static_cast<std::size_t>(stagingBytes / slotBytes);
             for (std::size_t first = 0; first < uploads.size(); first += perBatch) {
                 const std::size_t count = std::min(perBatch, uploads.size() - first);
@@ -1473,6 +1530,7 @@ namespace {
             VkDeviceSize    size = 0, used = 0;
             VkDescriptorSet set  = VK_NULL_HANDLE;
             VkDescriptorSet programSet = VK_NULL_HANDLE;   // of an arena of matrices: its weights and the working memory
+            bool            ofHost     = false;            // of experts: a region of hostBlocks(), which owns the buffer
         };
         /// A matrix, or a run of its rows: one that no binding holds whole, or no dispatch computes whole, is kept as consecutive entries, each in the
         /// layout of the checkpoint, and `wholeRows` of the first one says how many rows they make together.
@@ -2231,6 +2289,29 @@ namespace {
             size = floats;
         }
 
+        /// Gives an arena of experts its descriptor sets and its place after the others.
+        void bindExperts(Arena arena) {
+            VkDescriptorSetAllocateInfo setInfo{};
+            setInfo.sType              = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO;
+            setInfo.descriptorPool     = descriptorPool;
+            setInfo.descriptorSetCount = 1;
+            setInfo.pSetLayouts        = &expertSetLayout;
+            check(vkAllocateDescriptorSets(device, &setInfo, &arena.set), "vkAllocateDescriptorSets");
+            const VkDescriptorBufferInfo buffers[3] = {{arena.buffer.buffer, 0, VK_WHOLE_SIZE}, {scratch.buffer, 0, VK_WHOLE_SIZE}, {activations.buffer, 0, VK_WHOLE_SIZE}};
+            VkWriteDescriptorSet         writes[3]{};
+            for (std::uint32_t i = 0; i < 3; ++i) {
+                writes[i].sType           = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
+                writes[i].dstSet          = arena.set;
+                writes[i].dstBinding      = i == 2 ? 3 : i;
+                writes[i].descriptorCount = 1;
+                writes[i].descriptorType  = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
+                writes[i].pBufferInfo     = &buffers[i];
+            }
+            vkUpdateDescriptorSets(device, 3, writes, 0, nullptr);
+            if (work.buffer != VK_NULL_HANDLE) bindProgramSet(arena.buffer.buffer, arena.programSet);
+            expertArenas.push_back(arena);
+        }
+
         /// The set of the programs for one buffer of constants: it, then the working memory twice, then the table of the activation.
         void bindProgramSet(VkBuffer constants, VkDescriptorSet& set) {
             VkDescriptorSetAllocateInfo setInfo{};
@@ -2455,6 +2536,9 @@ namespace {
         Buffer                           scratch;
         std::vector<Arena>               expertArenas;
         std::vector<HostRegion>          hostRegions;   // of hostBlocks()
+        std::optional<std::size_t>       hostArenas;    // the first of them among the arenas of experts, when the shaders read them
+        static constexpr std::uint32_t   passingSlots = 8;
+        Buffer                           passing;       // the experts on their way out of the cache, in device memory
         bool                             discrete = false;
         std::uint32_t                    latent = 0, hidden = 0, codeWords = 0, scaleWords1 = 0, scaleWords2 = 0, slotWords = 0, slotsPerArena = 0, slotCount = 0;
         timeline::DeviceActivity         done;
