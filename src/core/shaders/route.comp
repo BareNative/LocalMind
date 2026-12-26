@@ -20,7 +20,7 @@ layout(push_constant) uniform Parameters {
     uint logitsAt;
     uint tableAt;      // one slot per expert; 0xFFFFFFFF: not in the cache
     uint chosenAt;     // k experts, then their k slots, then their k weights
-    uint scoreSpace;   // 1: the biases are added to the sigmoid of the logits
+    uint scoreSpace;   // bit 0: the biases are added to the sigmoid of the logits; bit 1: the k experts are given, not chosen
     float scale;       // of the weights
     uint halt;         // what a missing expert writes in the flag (s[0]); 0: nothing
 } p;
@@ -40,7 +40,7 @@ void main() {
     for (uint e = me; e < p.experts; e += 64u) {
         const float logit = uintBitsToFloat(s[p.logitsAt + e]);
         logits[e] = logit;
-        scores[e] = (p.scoreSpace != 0u ? sigmoid(logit) : logit) + uintBitsToFloat(w[p.biasOffset + e]);
+        scores[e] = ((p.scoreSpace & 1u) != 0u ? sigmoid(logit) : logit) + uintBitsToFloat(w[p.biasOffset + e]);
     }
     barrier();
     const uint none    = 0xFFFFFFFFu;
@@ -59,6 +59,7 @@ void main() {
         barrier();   // the candidates are read before the next pick writes them
         lastAt = bestAt;
         if (me != 0u) continue;
+        if ((p.scoreSpace & 2u) != 0u) bestAt = s[p.chosenAt + pick];
         const float weight = sigmoid(logits[bestAt]);
         total += weight;
         s[p.chosenAt + pick]            = bestAt;

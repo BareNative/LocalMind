@@ -2337,7 +2337,10 @@ namespace {
     bool NemoChonk::deviceHoldsEveryExpert() const { return cache.slots() >= usage.size() * g.experts; }
 
     bool NemoChonk::wholeTokenOnDevice(std::size_t tokens) const {
-        if (!tokenPrograms || fixed) return false;   // the router of a program cannot be overruled
+        if (!tokenPrograms) return false;
+        for (std::size_t t = 0; fixed && t < tokens; ++t)   // a program follows whole routes, where its router can be overruled
+            for (std::size_t layer = 0; layer < usage.size(); ++layer)
+                if (!device->imposesRoutes() || fixed->at(fed.size() + t, layer) == nullptr) return false;
         for (const auto& b : blocks) {
             if (!b.recurrent() && b.keys.rows() + tokens > deviceCapacity) return false;
             // The programs compute float experts, and need their cache.
@@ -2381,6 +2384,18 @@ namespace {
         // experts: what the host mixed of them is in `mixedHere`, and what its other moves made stayed on the card.
         std::size_t                     next = 0, from = 0;
         std::vector<float>              table(g.experts * blocks.size()), chosen(3 * std::size_t{k} * blocks.size()), flag(1), logits(ahead ? experts : 0), latentIn(ahead ? latent : 0), mixedHere(latent);
+        // With recorded routes: the experts of each block, and the logits of its router, whose own choice is counted against them.
+        std::vector<float>              imposed(fixed ? std::size_t{k} * blocks.size() : 0), itsLogits(fixed ? g.experts * blocks.size() : 0);
+        for (std::size_t i = 0; fixed && i < blocks.size(); ++i)
+            if (blocks[i].mixture())
+                std::ranges::transform(*fixed->at(routing, static_cast<std::size_t>(blocks[i].moeIndex)), imposed.begin() + static_cast<std::ptrdiff_t>(i * k), [](std::uint32_t e) { return std::bit_cast<float>(e); });
+        const auto compared = [&](std::size_t i) {
+            if (!fixed) return;
+            std::vector<std::uint32_t> own(k);
+            std::vector<float>         unused(k);
+            kernels::routeExperts(itsLogits.data() + i * g.experts, blocks[i].routerBias, g.experts, k, g.biasOnScores, g.routedScale, own.data(), unused.data());
+            (void)fixed->take(routing, static_cast<std::size_t>(blocks[i].moeIndex), own);
+        };
         std::vector<float>              seen(insight ? blocks.size() * width : 0);   // the streams after each block
         std::vector<Attending>          attending(blocks.size());
         const float                     lowered = 0;   // the flag
@@ -2396,7 +2411,9 @@ namespace {
             program.roundBf16(latentAt, latent);
             if (quantize) program.fakeQuantFp8(latentAt, latentAt, latent);
             program.upload(table.data() + i * g.experts, tableAt, experts);   // locate() fills it when the program is sent
-            program.route(b.biases, logitsAt, experts, k, g.biasOnScores, g.routedScale, tableAt, chosenAt, u(i + 1));
+            if (fixed) program.upload(imposed.data() + i * k, chosenAt, k);
+            program.route(b.biases, logitsAt, experts, k, g.biasOnScores, g.routedScale, tableAt, chosenAt, u(i + 1), fixed != nullptr);
+            if (fixed) program.download(logitsAt, itsLogits.data() + i * g.experts, experts);
             program.routedProducts(chosenAt, k, latentAt, hiddenAt, outputsAt, expertScratchAt);
             program.mixExperts(chosenAt, outputsAt, k, latent, mixedAt);
             program.rmsNorm(b.latentGain, mixedAt, latentNormedAt, latentPartialsAt, latent, g.normEpsilon);
@@ -2492,6 +2509,7 @@ namespace {
                 if (!b.recurrent()) finishAttention(b, attending[i]);
                 if (!b.mixture() || i == halted) continue;
                 const auto layer = static_cast<std::size_t>(b.moeIndex);
+                compared(i);
                 std::vector<std::uint32_t> order(k), every(k);
                 for (std::uint32_t j = 0; j < k; ++j) order[j] = std::bit_cast<std::uint32_t>(chosen[i * 3 * k + j]), every[j] = j;
                 for (const auto e : order) ++usage[layer][e];
@@ -2521,6 +2539,7 @@ namespace {
             }
             else {
                 // The choice of the card, with the weights the host gives it and the latent input the card made: what route() gives.
+                compared(halted);
                 Routed routed;
                 routed.order.resize(k);
                 routed.weight.resize(k);

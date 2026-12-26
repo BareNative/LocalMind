@@ -44,8 +44,11 @@ route enregistrée l'emporte) ; les poids du mélange restent ceux des logits co
 même, quels que soient leurs caches ou leur arithmétique. L'accord compte ce que le routeur aurait choisi : `lookups`,
 `sameOrder`, `sameExperts`, `sharedExperts`, et `unknown` pour les positions que l'enregistrement n'a pas.
 
-Un programme de jeton entier route sur la carte et ne peut pas être contredit : avec des routes imposées, les jetons ne sont
-pas enchaînés. Les temps se comparent donc entre deux courses qui suivent des routes, pas avec une génération libre.
+Un programme de jeton entier route sur la carte. Avec Vulkan, il suit les routes imposées : elles lui sont envoyées, et son
+routeur ne fait plus que trouver leur place et leur poids. Il renvoie ses logits, dont l'hôte tire le choix qu'il aurait fait. Le chemin mesuré est
+ainsi celui d'une génération libre. Les autres API (HIP, CUDA, Metal, Direct3D 12) n'enchaînent pas les jetons avec des routes
+imposées, ni Vulkan aux positions que l'enregistrement n'a pas en entier : leurs temps ne se comparent qu'entre deux courses
+qui suivent des routes.
 
 ```
 localmind --run <modèle> --prompt <texte> --temperature 0 --cpu --record-routes routes.jsonl

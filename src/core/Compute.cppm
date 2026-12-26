@@ -173,10 +173,12 @@ public:
 
     /// lm::kernels::routeExperts: `bias` holds one float per expert, `table` their slot in the cache of experts as 32-bit
     /// integers (0xFFFFFFFF: absent). `chosen` receives 3 k words: the k experts, their slots, their weights. A chosen expert
-    /// that is absent writes `halt`, when not zero, in the flag of the program (stopAtFlag).
-    void route(MatrixId bias, Address logits, std::uint32_t experts, std::uint32_t k, bool scoreSpace, float scale, Address table, Address chosen, std::uint32_t halt) {
-        add({.kind = Kind::route, .matrix = bias, .at = {logits, table, chosen}, .count = experts, .gdp = {.heads = k, .keyDim = scoreSpace ? 1U : 0U, .valueDim = halt}, .epsilon = scale});
+    /// that is absent writes `halt`, when not zero, in the flag of the program (stopAtFlag). `imposed`: the k experts are already in
+    /// `chosen`, and only get their slots and weights (Device::imposesRoutes).
+    void route(MatrixId bias, Address logits, std::uint32_t experts, std::uint32_t k, bool scoreSpace, float scale, Address table, Address chosen, std::uint32_t halt, bool imposed = false) {
+        add({.kind = Kind::route, .matrix = bias, .at = {logits, table, chosen}, .count = experts, .gdp = {.heads = k, .keyDim = (scoreSpace ? 1U : 0U) | (imposed ? routeImposed : 0U), .valueDim = halt}, .epsilon = scale});
     }
+    static constexpr std::uint32_t routeImposed = 2;   // of the keyDim of a route step
     /// The k experts that route() chose, on `latent` values from `latent`, as Device::submitExperts computes them: hidden
     /// activations in `hidden` (k x the hidden size), outputs in `outputs` (k x latent). `scratch`: routedScratch(k) words, for the
     /// dispatches of the arenas that hold the chosen experts. Float experts only.
@@ -336,6 +338,8 @@ public:
     /// True when the products of a matmat step that asks for `reordered` have an arithmetic of their own on this device, so that every
     /// token of a prompt has to go through them for its answer not to depend on how it was cut.
     virtual bool          reorderedProducts() const { return false; }
+    /// Whether a program can compute experts its router did not choose (Program::route, `imposed`).
+    virtual bool          imposesRoutes() const { return false; }
     virtual std::uint32_t expertSlots() const = 0;
     /// Copies experts into slots, in one transfer. Each expert is given as its four tensors.
     struct ExpertUpload {

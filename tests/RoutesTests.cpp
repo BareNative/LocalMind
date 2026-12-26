@@ -375,6 +375,7 @@ const Scenario followingOnDevice{"A device follows routes recorded on the proces
                         // The prompt and the first token are read at the same positions whatever the arithmetic.
                         expect(agreement.lookups > 0 && !got.empty() && std::equal(got.begin(), got.begin() + 8, asked.begin()), "the recorded experts, position for position");
                         expect(routes::replay(followed.text()).differences == 0, "and what its cache did replays");
+                        if (gpu.api == lm::compute::Api::vulkan) expect(engine->stats().tokenPrograms > 0, "in the programs of whole tokens, as without imposed routes");
                     }
                     ++tested;
                     if (gpu.kind == lm::hw::GpuKind::software) ++softwareTested;

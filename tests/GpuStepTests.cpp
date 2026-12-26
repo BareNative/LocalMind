@@ -481,6 +481,25 @@ void routedSublayer(lm::compute::Device& device) {
     runWith(0);
     expect(std::bit_cast<std::uint32_t>(flag[0]) == 0 && difference(expected.data(), got.data(), latent) < 1e-2, "a program after a stopped one runs");
 
+    // Experts given in place of those the router chooses, with the weights its logits give them.
+    if (device.imposesRoutes()) {
+        const std::vector<std::uint32_t> other{order[1], (order[0] + 1) % experts, order[4], order[0], order[2]};
+        std::vector<float>               otherBits(chosen), otherWeight(chosen), otherChosen(3 * chosen);
+        std::memcpy(otherBits.data(), other.data(), chosen * 4);
+        lm::kernels::expertWeights(logits.data(), other.data(), chosen, scale, otherWeight.data());
+        lm::compute::Program program;
+        program.upload(logits.data(), logitsAt, experts);
+        program.upload(tableBits.data(), tableAt, experts);
+        program.upload(otherBits.data(), chosenAt, chosen);
+        program.route(biases, logitsAt, experts, chosen, true, scale, tableAt, chosenAt, 0, true);
+        program.download(chosenAt, otherChosen.data(), 3 * chosen);
+        device.run(program);
+        std::size_t followed = 0;
+        for (std::uint32_t k = 0; k < chosen; ++k)
+            followed += std::bit_cast<std::uint32_t>(otherChosen[k]) == other[k] && std::bit_cast<std::uint32_t>(otherChosen[chosen + k]) == table[other[k]] && std::fabs(otherChosen[2 * chosen + k] - otherWeight[k]) < 1e-6F;
+        expect(followed == chosen, "the experts imposed on the router get their slots and their weights");
+    }
+
     // The same experts read from host memory, where the device can: the bits of its own memory, whichever memory holds each.
     const auto fromCache = got;
     const auto whole     = [](const Weights& e) {

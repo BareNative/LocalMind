@@ -133,6 +133,11 @@ public:
     std::size_t expertsPerToken() const { return perToken; }
     std::size_t size() const { return routes.size(); }
 
+    /// The route recorded at this position and layer; null when there is none.
+    const std::vector<std::uint32_t>* at(std::uint64_t position, std::size_t layer) const {
+        const auto found = routes.find({position, layer});
+        return found == routes.end() ? nullptr : &found->second;
+    }
     /// The route to follow at this position and layer, where the router chose `own`; null when there is none. Counted.
     const std::vector<std::uint32_t>* take(std::uint64_t position, std::size_t layer, std::span<const std::uint32_t> own);
     const Agreement&                  agreement() const { return counts; }

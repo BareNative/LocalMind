@@ -224,7 +224,7 @@ public:
         if (recorder != nullptr) throw std::runtime_error("this model has no routed experts whose routes could be recorded");
     }
     /// Makes the router follow `routes` in place of its own choice, until it is given others or none; its choice is counted
-    /// against them (FixedRoutes::agreement). Tokens are then not chained on a device, whose router could not be overruled.
+    /// against them (FixedRoutes::agreement). Tokens are then not chained on a device whose router cannot be overruled.
     /// Throws std::runtime_error when the routes are those of a model of another shape, or the engine has no routed expert.
     /// To call while nothing is generated; the routes outlive their use.
     virtual void             setFixedRoutes(routes::FixedRoutes* routes) {
