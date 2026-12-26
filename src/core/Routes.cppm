@@ -78,6 +78,8 @@ public:
     void use(std::size_t layer, std::span<const std::uint32_t> order);
     /// The arena was asked for `asked` (keys) and had to read `read`.
     void arena(std::span<const std::uint32_t> asked, std::span<const ArenaRead> read);
+    /// The slot of the arena that held `held` now holds `instead`, which was in the device (lm::expertcache::noKey: nothing).
+    void exchange(std::uint32_t held, std::uint32_t instead);
     /// Experts put in free slots of the device before anything asks for them.
     void put(std::span<const std::uint32_t> keys);
     /// The cache of the device was emptied.
@@ -256,6 +258,10 @@ void Recorder::arena(std::span<const std::uint32_t> asked, std::span<const Arena
     add(Json::object().set("e", "arena").set("k", list(asked)).set("r", std::move(out)));
 }
 
+void Recorder::exchange(std::uint32_t held, std::uint32_t instead) {
+    add(Json::object().set("e", "exchange").set("k", Json::array().push(held).push(instead == expertcache::noKey ? Json(-1) : Json(instead))));
+}
+
 void Recorder::put(std::span<const std::uint32_t> experts) { add(Json::object().set("e", "put").set("k", list(experts))); }
 void Recorder::forget() { add(Json::object().set("e", "forget")); }
 void Recorder::restart(bool deviceForgets) { add(Json::object().set("e", "restart").set("forget", deviceForgets)); }
@@ -359,6 +365,15 @@ namespace {
                 for (const auto e : orderOf()) ++usage[layer * experts + e];
             }
             else if (kind == "arena") request(numbers(event["k"], keyCount), event["r"], out, differ);
+            else if (kind == "exchange") {
+                const auto swapped = numbers(event["k"], keyCount, true);
+                if (swapped.size() != 2 || swapped[0] == expertcache::noKey) throw std::runtime_error("a recorded exchange has no sense");
+                const std::size_t slot = std::exchange(slotOfResident[swapped[0]], expertcache::noSlot);
+                if (slot == expertcache::noSlot) return differ("an expert exchanged that the arena does not hold");
+                residents[slot] = swapped[1];
+                if (swapped[1] == expertcache::noKey) return;
+                if (const std::size_t other = std::exchange(slotOfResident[swapped[1]], slot); other != expertcache::noSlot && other != slot) residents[other] = expertcache::noKey;
+            }
             else if (kind == "put") {
                 for (const auto key : numbers(event["k"], keyCount))
                     if (!device.holds(key)) device.put(key);

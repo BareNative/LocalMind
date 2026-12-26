@@ -41,6 +41,7 @@ import lm.d3d12;
 import lm.hip;
 import lm.metal;
 import lm.hw;
+import lm.routes;
 import lm.tokenizer;
 
 using namespace webfront::bdd;
@@ -231,6 +232,64 @@ void everyReading(const lm::model::ModelInfo& info, const Adapter& gpu) {
     expect(generate(*drafting, "When is the library open?") == generate(*cpu, "When is the library open?"), "with multi-token prediction, the same generation");
 }
 
+/// The device computes the experts its cache lacks, read in the expert arena: the logits are then those of a cache
+/// that holds them all, bit for bit, whatever its size and that of the arena.
+void missingOnTheDevice(const lm::model::ModelInfo& info, const Adapter& gpu) {
+    using lm::engine::MissingExperts;
+    lm::engine::LoadOptions options;
+    options.gpu            = gpu.vulkanIndex;
+    options.deviceApi      = gpu.api;
+    const auto   whole     = loadAsAsked(info, options);
+    const auto   ids       = whole->tokenizer().encode("A library opens at nine and closes at five; a book is lent for three weeks and renewed once.");
+    const Logits reference = feed(*whole, ids);
+    expect(whole->description()["missingExperts"].asString() == "processor", "a cache that holds every expert lacks none");
+    struct Way {
+        MissingExperts missing;
+        std::uint64_t  arena;
+    };
+    constexpr std::uint64_t some = 1, every = std::uint64_t{1} << 24;   // `some`: no more than a token asks of a layer
+    for (const Way way : {Way{MissingExperts::inPlace, some}, Way{MissingExperts::inPlace, every}})
+        for (const std::size_t slots : {5U, 9U})
+            for (const bool prefetch : {true, false}) {
+                options.deviceExperts    = slots;
+                options.missingExperts   = way.missing;
+                options.expertArenaBytes = way.arena;
+                options.prefetch         = prefetch;
+                const auto engine        = loadAsAsked(info, options);
+                const auto told          = engine->description();
+                const auto asked         = lm::engine::missingExpertsNames[static_cast<std::size_t>(way.missing)];
+                if (way.missing == MissingExperts::inPlace && !told["expertArenaFromDriver"].asBool(false)) {
+                    expect(told["missingExperts"].asString() == "processor", "without an arena the device reads, the processor computes them");
+                    continue;
+                }
+                expect(told["missingExperts"].asString() == asked && lm::engine::inUse(options, *engine)["missingExperts"].asString() == asked, "the engine says where they are computed");
+                lm::routes::Recorder recorder;
+                engine->setRouteRecorder(&recorder);
+                expect(feed(*engine, ids) == reference, "the logits of a cache that holds every expert, bit for bit");
+                const auto stats = engine->stats();
+                expect(stats.expertMisses > 0 && stats.expertUploads > 0 && stats.expertHits + stats.expertMisses == stats.expertReads, "experts were missing, and some came into the cache");
+                // What a prompt read together leaves in the two memories: the processor computes there what the cache lacks.
+                engine->reset();
+                engine->forwardMany(ids);
+                engine->setRouteRecorder(nullptr);
+                expect(lm::routes::replay(recorder.text()).differences == 0, "what the cache and the arena did replays");
+                engine->reset();
+                const auto before = engine->stats().tokenPrograms;
+                expect(feed(*engine, ids) == reference, "and the same again from other caches");
+                const auto programs = engine->stats().tokenPrograms - before;
+                if (way.missing == MissingExperts::inPlace && way.arena == every) expect(programs == ids.size(), "in one program per token when the arena holds what the cache lacks");
+            }
+    options.missingExperts   = MissingExperts::automatic;
+    options.expertArenaBytes = every;
+    const auto chosen        = loadAsAsked(info, options)->description();
+    const auto measured      = chosen["missingExpertsMeasured"];
+    const bool faster        = measured["linkSeconds"].asNumber() < measured["processorSeconds"].asNumber();
+    if (chosen["expertArenaFromDriver"].asBool(false)) {
+        std::printf("missing experts on %s: %.3f ms by the processor, %.3f ms over the link\n", gpu.name.c_str(), 1e3 * measured["processorSeconds"].asNumber(), 1e3 * measured["linkSeconds"].asNumber());
+        expect(measured["linkSeconds"].asNumber() > 0 && (chosen["missingExperts"].asString() == "link") == faster, "nobody asked: the faster of the two, as measured at load");
+    }
+}
+
 /// What follows a prompt does not depend on the chunks it was read in, a last one of a single token included: when a device has an
 /// arithmetic of its own for prompts, every token of them goes through it.
 void promptsInAnyChunk(const lm::model::ModelInfo& info, const Adapter& gpu) {
@@ -269,6 +328,12 @@ void promptsInAnyChunk(const lm::model::ModelInfo& info, const Adapter& gpu) {
 const Scenario promptChunksOnGpu{"What follows a prompt read on a GPU does not depend on how the prompt was cut", [] {
     given("every Vulkan adapter and a NemoChonk checkpoint of random weights", [&] {
         then("chunks of 1 to 200 tokens leave the same state, bit for bit", [&] { onEveryAdapter(promptsInAnyChunk); });
+    });
+}};
+
+const Scenario missingExpertsOnGpu{"A GPU that computes the experts its cache lacks gives the same tokens whatever the size of the cache", [] {
+    given("every Vulkan adapter and a NemoChonk checkpoint of random weights", [&] {
+        then("the logits are those of a cache that holds every expert, bit for bit", [&] { onEveryAdapter(missingOnTheDevice); });
     });
 }};
 

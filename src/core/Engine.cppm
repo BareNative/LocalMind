@@ -31,6 +31,14 @@ import lm.tokenizer;
 
 export namespace lm::engine {
 
+/// Where the routed experts that the cache of the device lacks are computed while it runs a token (docs/adr/0101).
+enum class MissingExperts {
+    automatic,   // as measured at load: on the device from system memory where it is faster, else by the processor
+    processor,   // the program stops, the processor computes them: the reference
+    inPlace,     // the device reads them in the expert arena, over its link; needs an arena the driver gives
+};
+inline constexpr const char* missingExpertsNames[] = {"auto", "processor", "link"};
+
 struct LoadOptions {
     /// Reproduce the FP8 quantisation of activations, attention cache and indexer the model was trained with.
     /// Off: full-precision intermediates (the "A16" fallback of the reference implementation), slightly faster.
@@ -73,6 +81,7 @@ struct LoadOptions {
     /// Routed experts the device may cache. 0: the CPU computes them all, so what is computed no longer depends on what was read
     /// before - for comparisons that need the same bits from two readings (docs/adr/0010).
     std::size_t deviceExperts = static_cast<std::size_t>(-1);
+    MissingExperts missingExperts = MissingExperts::automatic;
     /// Positions the attention cache of a sparse layer keeps on the device with devicePrograms; a longer conversation is
     /// attended on the host.
     std::size_t deviceCachePositions = 32768;

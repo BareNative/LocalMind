@@ -54,6 +54,9 @@ void apply(const settings::Values& values, LoadOptions& options) {
     options.promptChunk = static_cast<std::size_t>(values.get("promptChunk").asInt(static_cast<std::int64_t>(options.promptChunk)));
     gib("vramGiB", options.vramBudgetBytes);
     gib("expertRamGiB", options.expertArenaBytes);
+    if (const auto v = values.get("missingExperts"); v.isString())
+        for (std::size_t m = 0; m < std::size(missingExpertsNames); ++m)
+            if (v.str() == missingExpertsNames[m]) options.missingExperts = static_cast<MissingExperts>(m);
     if (const auto v = values.get("mtp"); v.isString() && v.str() != "auto") options.drafter = v.str() == "on";
     boolean("prefetch", options.prefetch);
     boolean("packedTrunk", options.packedTrunk);
@@ -76,6 +79,7 @@ Json inUse(const LoadOptions& options) {
         .set("threads", options.threads)
         .set("vramGiB", static_cast<double>(options.vramBudgetBytes) / gib)
         .set("expertRamGiB", static_cast<double>(options.expertArenaBytes) / gib)
+        .set("missingExperts", missingExpertsNames[static_cast<std::size_t>(options.missingExperts)])
         .set("promptChunk", options.promptChunk)
         .set("mtp", options.drafter ? "on" : "off")
         .set("prefetch", options.prefetch)
@@ -89,6 +93,8 @@ Json inUse(const LoadOptions& options, const Engine& engine) {
     LoadOptions actual = options;
     if (const auto api = engine.description()["backend"].asString(); compute::nameOf(compute::apiNamed(api)) == api) actual.deviceApi = compute::apiNamed(api);
     actual.rowsPerGroup = static_cast<std::uint32_t>(engine.description()["rowsPerGroup"].asInt(actual.rowsPerGroup));
+    for (std::size_t m = 0; m < std::size(missingExpertsNames); ++m)
+        if (engine.description()["missingExperts"].asString() == missingExpertsNames[m]) actual.missingExperts = static_cast<MissingExperts>(m);
     return inUse(actual);
 }
 

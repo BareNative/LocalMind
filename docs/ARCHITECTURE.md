@@ -202,7 +202,11 @@ un GPU dont le pilote expose ces produits, un second shader les calcule sur la c
   que le CPU calcule sur place ceux qui manquent ;
 - un expert manquant prend un emplacement libre, sinon celui d'un expert moins sollicité (le moins utilisé parmi
   huit tirés au hasard), dans la limite de 24 remplacements par token pour qu'un changement de sujet ne sature pas
-  le lien PCIe.
+  le lien PCIe ;
+- quand l'arène des experts est dans la mémoire du pilote (`--expert-ram`, ADR 0100), la carte peut calculer elle-même les
+  experts absents en les lisant par le lien : le programme du jeton ne s'arrête plus pour eux. Le chargement mesure si c'est
+  plus rapide que le processeur (`missingExperts`, ADR 0101). Les experts admis échangent alors leur place avec les évincés,
+  une fois le jeton calculé.
 
 **D'un tour à l'autre**, l'état de la conversation est conservé : seul ce que le nouveau prompt ajoute est calculé. Les
 caches d'attention se coupent à n'importe quelle position, mais les mémoires GDP, récurrentes, ne reviennent pas en

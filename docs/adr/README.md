@@ -119,3 +119,4 @@ qui suit les choix existants n'en demande pas.
 | [0098](0098-calculer-par-direct3d-12-avec-le-peripherique-a-flux.md) | Calculer par Direct3D 12 avec le périphérique à flux, et compiler ses noyaux à la construction | proposée |
 | [0099](0099-lire-les-prompts-par-matrices-cooperatives.md) | Lire les prompts par les matrices coopératives BF16 et FP8 du pilote | proposée |
 | [0100](0100-prendre-l-arene-des-experts-dans-la-memoire-du-pilote.md) | Prendre l'arène des experts dans la mémoire du pilote, quand une arène est demandée | proposée |
+| [0101](0101-calculer-les-experts-absents-sur-la-carte.md) | Calculer sur la carte les experts qu'elle n'a pas, en les lisant dans l'arène | proposée |
