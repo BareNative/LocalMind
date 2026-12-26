@@ -52,19 +52,20 @@ Les tuiles ont été chronométrées par un autre programme, avant l'ADR 0081. L
 
 ## Mesures
 
-Mistral 5 Nano, prompt de 1 999 jetons, morceaux de 32, trois paires alternées avec et sans `LOCALMIND_NO_COOPMAT=1`, même binaire,
-même carte (médianes) :
+Mistral 5 Nano sur la même carte, prompt de 1 999 jetons par morceaux de 32, `--vram 26`, même profil d'experts à chaque course
+([mesures.md](../inference/mesures.md)). Cinq paires à ordre alterné, même binaire, avec et sans `LOCALMIND_NO_COOPMAT=1` (médianes) :
 
 | | Sans | Avec |
 |---|---:|---:|
-| Lecture du prompt | 78,5 jetons/s | 91,0 jetons/s |
-| Mixers GDP | 7,26 s | 4,00 s |
-| Experts partagés | 3,14 s | 2,14 s |
-| Attention creuse | 2,88 s | 2,89 s |
-| Experts routés | 12,2 s | 12,9 s |
+| Lecture du prompt | 60,4 jetons/s | 72,5 jetons/s |
+| Mixers GDP | 9,25 s | 5,64 s |
+| Experts partagés | 4,49 s | 2,51 s |
+| Attention creuse | 4,48 s | 4,45 s |
+| Experts routés | 14,9 s | 15,1 s |
 
-Les rapports des trois paires sont 1,23, 1,13 et 1,24. Les six réponses de 24 jetons sont les mêmes. Ce n'est pas le protocole apparié
-de `mesures.md`, et 24 jetons ne disent rien de la qualité ; le calcul reste à la même distance de celui du processeur (tests).
+Les rapports des paires vont de 1,18 à 1,22, médiane 1,19. Les dix réponses de 24 jetons sont les mêmes, ce qui ne dit rien de la qualité
+sur un texte plus long ; le calcul reste à la même distance de celui du processeur (tests). Les experts manqués diffèrent de 0,3 % entre
+les bras : les derniers bits changent quelques routes.
 
 ## Conséquences
 
