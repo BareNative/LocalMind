@@ -112,7 +112,7 @@ const Scenario workload{"The workload of the quality gates is frozen", [] {
             expect(refused(Json(document).set("decoding", decoding.set("temperature", 0.7))) && refused(Json::object()), "greedy only, and a workload only");
             auto fewer = Json::array();
             for (std::size_t i = 1; i < document["tasks"].items().size(); ++i) fewer.push(document["tasks"].items()[i]);
-            expect(refused(Json(document).set("tasks", fewer)) && !refused(document), "a frozen version is whole");
+            expect(refused(Json(document).set("tasks", fewer)) && !refused(document) && refused(Json(document).set("version", 2)), "a frozen version is whole, and a version nobody froze is none");
         });
     });
 }};

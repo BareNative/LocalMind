@@ -21,7 +21,7 @@ La configuration donnée est la référence ; `--against` en fait le candidat. L
 - **le décodage** : température 0, 256 jetons par réponse, 1 024 par question avec un raisonnement `low` ;
 - **la révision de référence** et **les marges**.
 
-Les textes sont ceux du dépôt à la révision `bd575d5`. Changer un texte, une marge ou un réglage, c'est écrire une nouvelle `version`. Un fichier qui se dit de la version 1 sans en avoir tout le contenu est refusé.
+Les textes sont ceux du dépôt à la révision `bd575d5`. Changer un texte, une marge ou un réglage, c'est écrire une nouvelle `version`. Un fichier qui se dit de la version 1 sans en avoir tout le contenu est refusé, comme une version que LocalMind ne connaît pas : son empreinte s'ajoute dans `Quality.cppm`.
 
 ## Le déroulement
 
