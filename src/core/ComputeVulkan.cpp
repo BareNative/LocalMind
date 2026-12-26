@@ -929,8 +929,8 @@ namespace {
                 Arena               arena;
                 arena.size = VkDeviceSize{wanted} * slotBytes;
                 try {
-                    arena.buffer = makeBuffer(arena.size, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT,
-                                              VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT);
+                    arena.buffer = makeBuffer(arena.size, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_SRC_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT,
+                                              VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT);
                 }
                 catch (const std::exception&) {
                     break;   // the device memory is full: the cache is as large as it could get
