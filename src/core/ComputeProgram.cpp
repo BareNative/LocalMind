@@ -159,9 +159,13 @@ Footprint footprint(const Program::Step& step, const Geometry& geometry, bool st
         read(work(at[0], n));
         read(work(at[1], n));
         write(work(at[2], 3 * std::uint64_t{step.gdp.heads}));
+        if ((step.gdp.keyDim & Program::routeImposed) != 0) {
+            read(work(at[2], step.gdp.heads));
+            out.inPlace = true;
+        }
         if (step.gdp.valueDim != 0) {   // the flag of the program, which a stopping one also reads
             write(work(0, 1));
-            out.inPlace = stopping;
+            out.inPlace = out.inPlace || stopping;
         }
         break;
     case Kind::routedProducts:
