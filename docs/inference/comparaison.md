@@ -3,7 +3,7 @@
 [Architecture](README.md) · [Protocole de mesure](mesures.md) · [Marges de qualité](qualite.md)
 
 Le [protocole apparié](mesures.md) compare deux réglages d'un même LocalMind, de l'intérieur. Pour comparer LocalMind à un autre moteur, ou deux versions
-de LocalMind, il ne reste que ce qu'un client voit : l'API d'OpenAI, que tous servent. `tools/bench/engine_pairs.py` ne demande que Python et n'a
+de LocalMind, il ne reste que ce qu'un client voit : l'API d'OpenAI, que tous servent. `tools/bench/engine_pairs.py` tourne sous Linux, ne demande que Python et n'a
 aucun moteur dans son code : un bras est une commande dans un fichier. La CI l'essaie sur des serveurs factices ; aucun moteur externe n'est nécessaire
 pour construire ou tester LocalMind.
 

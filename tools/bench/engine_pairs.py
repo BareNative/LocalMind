@@ -346,6 +346,8 @@ def described(arm):
 
 
 def run(options):
+    if not sys.platform.startswith("linux"):
+        raise SystemExit("the comparison runs on Linux: memory, clocks and process groups are read there")
     content = WORKLOAD.read_bytes()
     workload, fingerprint = json.loads(content), hashlib.sha256(content).hexdigest()
     arms = [a for a in json.loads(Path(options.arms).read_text(encoding="utf-8"))["arms"] if not options.arm or a["name"] in options.arm]
@@ -435,7 +437,7 @@ def summarise(document, reference, candidate, quality=None):
     arm = next(a for a in document["arms"] if a["name"] == candidate)
     if not (quality and quality.get("verdict") == "pass"):
         reasons.append("no quality clearance")
-    elif not arm.get("settings") or quality["candidate"]["settings"] != arm["settings"] or quality["workload"]["version"] != document["workloadVersion"]:
+    elif arm.get("settings") is None or quality["candidate"]["settings"] != arm["settings"] or quality["workload"]["version"] != document["workloadVersion"]:
         reasons.append("the quality clearance is that of other settings, or of another workload")
     elif not arm.get("checkpoint") or {k: quality.get("context", {}).get("model", {}).get(k) for k in ("repository", "revision")} != arm["checkpoint"]:
         reasons.append("the quality clearance is that of other weights")
