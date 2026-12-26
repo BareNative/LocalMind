@@ -291,8 +291,8 @@ namespace {
         }
 
         bool          integerDotProduct() const override { return context->traits().integerDot; }
-        bool          productTiles() const override { return context->traits().manyVectors; }
-        std::uint32_t tilesFrom(bool) const override { return context->traits().manyVectors ? 2 : 0; }   // as products() does
+        bool          productTiles() const override { return context->traits().manyVectors || context->traits().sharedVectors > 1; }
+        std::uint32_t tilesFrom(bool) const override { return productTiles() ? 2 : 0; }   // as products() does
         std::uint32_t expertSlots() const override { return slotCount; }
 
         void configureExperts(std::size_t latentSize, std::size_t hiddenSize, float clamp, bool quantizeActivation, std::uint32_t slots, bool integer) override {
@@ -595,9 +595,19 @@ namespace {
             case MatrixKind::data: throw std::runtime_error("constants are not a matrix");
             }
         }
+        /// Whether shareProducts() takes this product: several vectors, by kernels that read a row of the weights once for them.
+        bool shares(const Matrix& m, std::uint32_t vectors) const {
+            return vectors > 1 && context->traits().sharedVectors > 1 && (m.kind == MatrixKind::bf16 || m.kind == MatrixKind::fp8);
+        }
+        void shareProducts(const Matrix& m, const void* flag, const float* x, std::uint32_t inputStride, float* y, std::uint32_t stride, std::uint32_t vectors, std::uint32_t rounded) {
+            const streams::Traits traits = context->traits();
+            launch(main, m.kind == MatrixKind::bf16 ? "sharedBf16" : "sharedFp8", groups(m.rows, traits.sharedRows), groups(vectors, traits.sharedVectors), flag, m.at, x, inputStride, y, stride, m.rows,
+                   m.columns, vectors, rounded);
+        }
         /// The same matrix by vectors that follow one another, whose results do too.
         void products(const Matrix& m, const float* x, float* y, std::uint32_t vectors) {
-            if (vectors > 1 && context->traits().manyVectors && (m.kind == MatrixKind::bf16 || m.kind == MatrixKind::fp8))
+            if (shares(m, vectors)) shareProducts(m, nullptr, x, m.columns, y, m.rows, vectors, 0);
+            else if (vectors > 1 && context->traits().manyVectors && (m.kind == MatrixKind::bf16 || m.kind == MatrixKind::fp8))
                 launch(main, m.kind == MatrixKind::bf16 ? "matmatBf16" : "matmatFp8", groups(m.rows, context->traits().tileRows), groups(vectors, context->traits().tileVectors), m.at, x, y, m.rows, m.columns, vectors);
             else
                 for (std::size_t v = 0; v < vectors; ++v) product(main, m, nullptr, x + v * m.columns, y + v * m.rows);
@@ -864,7 +874,11 @@ namespace {
             case Kind::matvec: product(main, matrices.at(step.matrix.value), flag, in(at[0]), in(at[1]), at[2]); return;
             case Kind::matmat: {
                 const Matrix& m = matrices.at(step.matrix.value);
-                const std::uint64_t stride = at[2] != 0 ? at[2] : m.rows, inputStride = at[3] != 0 ? at[3] : m.columns;
+                const std::uint32_t stride = at[2] != 0 ? at[2] : m.rows, inputStride = at[3] != 0 ? at[3] : m.columns;
+                if (shares(m, n)) {
+                    shareProducts(m, flag, in(at[0]), inputStride, in(at[1]), stride, n, at[5]);
+                    return;
+                }
                 // Tokens that follow one another go to the tiles of a context that has them, which keep the bits of a product alone;
                 // those kernels read no flag, so a program that stops takes a product per token, as do strides.
                 if (flag == nullptr && stride == m.rows && inputStride == m.columns) {
@@ -872,7 +886,7 @@ namespace {
                     if (at[5] != 0) each("roundValues", n * m.rows, in(at[1]), n * m.rows);   // the tiles do not round: the step a rounded product spares
                 }
                 else
-                    for (std::uint32_t t = 0; t < n; ++t) product(main, m, flag, in(at[0] + t * inputStride), in(at[1] + t * stride), at[5]);
+                    for (std::uint32_t t = 0; t < n; ++t) product(main, m, flag, in(at[0] + std::uint64_t{t} * inputStride), in(at[1] + std::uint64_t{t} * stride), at[5]);
                 return;
             }
             case Kind::roundBf16: each("roundValues", n, in(at[0]), n); return;

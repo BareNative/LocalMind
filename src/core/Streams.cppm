@@ -37,6 +37,10 @@ struct Traits {
     std::uint32_t mostDown     = UINT32_MAX;   // workgroups of a launch along its second axis
 
     std::uint32_t tileRows = 8, tileVectors = 4;
+
+    /// The most vectors that sharedBf16 and sharedFp8 read a row of the weights once for; 0: a context without these kernels. Unlike the
+    /// tiles they read the flag of a program, take strides and round, so that every product of several tokens goes through them.
+    std::uint32_t sharedVectors = 0, sharedRows = 1;   // and the rows of one of their workgroups
 };
 
 /// One argument of a kernel. `address`: a pointer to memory of the context, on the device or on the host; a pointer inside a structure
