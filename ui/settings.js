@@ -19,7 +19,7 @@ const parts = [
     ["ssd", "ssd", "Stockage", "Poids lus du SSD pendant le calcul."],
 ];
 const illustrations = {
-    device: "set-device", deviceApi: "set-device", rowsPerGroup: "set-device", threads: "set-threads", promptThreads: "set-prompt", vramGiB: "set-vram", expertRamGiB: "set-ram", contextTokens: "set-context",
+    device: "set-device", deviceApi: "set-device", rowsPerGroup: "set-device", threads: "set-threads", promptThreads: "set-prompt", vramGiB: "set-vram", expertRamGiB: "set-ram", missingExperts: "set-vram", contextTokens: "set-context",
     promptChunk: "set-chunk", mtp: "set-mtp", draftTokens: "set-draft", prefetch: "set-prefetch", packedTrunk: "set-pack", devicePrograms: "set-programs",
     fp8Emulation: "set-precision", integerExperts: "set-int8",
 };
@@ -29,7 +29,7 @@ const results = {
     different: ["change les résultats", "Ce réglage change ce que le modèle répond : il n'est jamais choisi automatiquement."],
 };
 const sources = { manual: "choisi par vous", request: "demandé au chargement", measured: "mesuré", automatic: "automatique" };
-const choiceNames = { auto: "automatique", on: "oui", off: "non", vulkan: "Vulkan", cuda: "CUDA", hip: "HIP", metal: "Metal", d3d12: "Direct3D 12" };
+const choiceNames = { auto: "automatique", on: "oui", off: "non", vulkan: "Vulkan", cuda: "CUDA", hip: "HIP", metal: "Metal", d3d12: "Direct3D 12", processor: "processeur", link: "GPU, par son lien" };
 
 const ratio = x => x == null ? "–" : `×${fr.format(x)}`;
 const signedGiB = bytes => `${bytes >= 0 ? "+" : "−"}${fr.format(Math.abs(bytes) / GiB)} Gio`;

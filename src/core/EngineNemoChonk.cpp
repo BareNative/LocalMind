@@ -265,6 +265,8 @@ namespace {
                 .set("expertsTotal", static_cast<std::uint64_t>(usage.size() * g.experts))
                 .set("expertArenaSlots", store ? static_cast<std::uint64_t>(store->capacity()) : 0)
                 .set("expertArenaFromDriver", store && store->inGivenMemory())
+                .set("missingExperts", missingExpertsNames[static_cast<std::size_t>(missingExperts)])
+                .set("missingExpertsMeasured", Json::object().set("processorSeconds", missedByProcessor).set("linkSeconds", missedOverLink))
                 .set("threads", kernels::threads())
                 .set("integerExperts", integerExperts)
                 .set("integerKernel", integerExperts ? kernels::integerPathName(kernels::integerPath()) : "")
@@ -289,6 +291,10 @@ namespace {
         void                 loadDrafter(const Json& parameters);
         /// Puts the routed experts of the trunk behind an arena filled by direct reads.
         void                 openStore(const model::ModelInfo& info, std::uint64_t arenaBytes);
+        /// Settles where the experts the device lacks are computed: as asked where it can be, else as measured here.
+        void                 settleMissingExperts(MissingExperts asked);
+        /// Seconds that `count` experts take, the processor computing them with the stop of a program, and the device reading them in the arena.
+        std::pair<double, double> timeMissingExperts(std::size_t count);
         /// The four tensors of an expert, at `base`: the start of its first one, in the mapped file or in the arena.
         Expert               expertAt(const std::uint8_t* base) const;
         /// Says that the storage failed the engine; called on the thread of the engine, never in a kernel worker.
@@ -530,6 +536,12 @@ namespace {
         void collectCached(const std::vector<std::uint32_t>& cached, std::vector<float>& outputs);
         /// With `held`: the experts of `missing`, in its order, as the store holds them; else they are asked for again.
         void admit(Block& b, std::size_t layer, const std::vector<std::uint32_t>& order, const std::vector<std::uint32_t>& missing, const experts::Store::Batch* held);
+        /// Takes into the cache those of the missed experts of a layer it admits: each changes places with the expert whose slot it takes,
+        /// so that the arena and the cache together lose none. The device makes the exchanges at settleExchanges().
+        void admitFromArena(std::size_t layer, const std::vector<std::uint32_t>& order, const std::vector<std::uint32_t>& missing);
+        void settleExchanges();
+        /// The experts of a stopped program that the cache lacks are brought into the arena, where the device reads them.
+        void fetchMissing(std::size_t block, const std::vector<std::uint32_t>& order);
         /// The weighted sum of the outputs of the experts and its norm: the input of the projection back to the model width.
         void mixExperts(Block& b, const std::vector<std::uint32_t>& order, const std::vector<float>& weight, const std::vector<float>& outputs, float* normed);
         /// Floats of the working memory that a token of a chunk takes for its experts on the device.
@@ -608,6 +620,11 @@ namespace {
         std::size_t                                       tokenWindow   = 0;   // blocks a program of tokenOnDevice records ahead; 0: all of them
         std::vector<compute::StoreId>                     journalStores;       // reserved at load: the journal of multi-token prediction
         std::unique_ptr<experts::Store>                   store;   // none: the experts are read from the mapped files
+        std::vector<std::uint8_t*>                        arenaBlocks;   // the slots of the arena, when the driver gave them
+        std::vector<std::uint32_t>                        arenaSlots;    // and what the device calls them; empty when it cannot read there
+        MissingExperts                                    missingExperts = MissingExperts::processor;   // never `automatic` once loaded
+        double                                            missedByProcessor = 0, missedOverLink = 0;    // seconds measured at load; 0: not measured
+        std::vector<compute::Device::ExpertExchange>      exchanges;   // decided, not made yet
         experts::Traffic                                  storeBefore;   // what the store had read when the figures started
         std::uint32_t                                     matricesOnDevice = 0;
         // Expert cache: which slot of the device memory holds which (layer, expert); filled on demand.
@@ -890,9 +907,65 @@ namespace {
         const auto memory = [this](std::size_t bytes, std::size_t count) -> std::vector<std::uint8_t*> {
             const auto now = hw::memoryNow();
             if (!device || !cache.enabled() || cache.holdsAll() || !experts::leavesRoom(std::uint64_t{bytes} * count, now.available, now.total)) return {};
-            return device->hostBlocks(bytes, count);
+            arenaBlocks = device->hostBlocks(bytes, count);
+            return arenaBlocks;
         };
         store = std::make_unique<experts::Store>(info.shards, std::move(extents), arenaBytes, readers, g.expertsPerToken, reads::Factory{}, true, memory);
+        if (!store->inGivenMemory()) return;
+        for (const auto* block : arenaBlocks) arenaSlots.push_back(device->hostSlot(block));
+        if (std::ranges::find(arenaSlots, compute::Device::noSlot) != arenaSlots.end()) arenaSlots.clear();
+    }
+
+    void NemoChonk::settleMissingExperts(MissingExperts asked) {
+        missingExperts = MissingExperts::processor;
+        if (!tokenPrograms || !cache.enabled() || cache.holdsAll() || integerExperts) return;   // no program would stop, or none runs
+        if (arenaSlots.empty() || asked == MissingExperts::processor) return;
+        if (asked == MissingExperts::automatic) {
+            // Two: what a program of Mistral 5 Nano lacks at a stop, on average.
+            std::tie(missedByProcessor, missedOverLink) = timeMissingExperts(std::min<std::size_t>(2, g.expertsPerToken));
+            if (missedOverLink >= missedByProcessor) return;
+        }
+        missingExperts = MissingExperts::inPlace;
+    }
+
+    std::pair<double, double> NemoChonk::timeMissingExperts(std::size_t count) {
+        constexpr std::size_t rounds = 9;
+        const auto            k = static_cast<std::uint32_t>(count), latent = static_cast<std::uint32_t>(g.latent), hidden = static_cast<std::uint32_t>(g.expertHidden);
+        const compute::Address latentAt = deviceToken, chosenAt = latentAt + latent, hiddenAt = chosenAt + 3 * k, outputsAt = hiddenAt + k * hidden, scratchAt = outputsAt + k * latent;
+        std::vector<float>    in(g.latent, 0.5F), slots(count), out(count * g.latent), flag(1);
+        std::vector<double>   processor, link;
+        const auto            median = [](std::vector<double>& of) {
+            std::ranges::nth_element(of, of.begin() + static_cast<std::ptrdiff_t>(of.size() / 2));
+            return of[of.size() / 2];
+        };
+        std::size_t next = 0;   // other experts at each round: none is in a cache of the processor or of the device
+        const auto  take = [&] { return next++ % arenaBlocks.size(); };
+        for (std::size_t round = 0; round <= rounds; ++round) {
+            for (auto& slot : slots) slot = std::bit_cast<float>(arenaSlots[take()]);
+            compute::Program program;
+            program.upload(in.data(), latentAt, latent);
+            program.upload(slots.data(), chosenAt + k, k);
+            program.routedProducts(chosenAt, k, latentAt, hiddenAt, outputsAt, scratchAt);
+            program.download(outputsAt, out.data(), k * latent);
+            const double began = util::seconds();
+            device->run(program);
+            const double read = util::seconds();
+            std::vector<const std::uint8_t*> from(count);
+            for (auto& block : from) block = arenaBlocks[take()];
+            kernels::parallelFor(count, 1, [&](std::size_t begin, std::size_t end) {
+                std::vector<float> between(g.expertHidden);
+                for (std::size_t e = begin; e < end; ++e) computeExpert(expertAt(from[e]), in.data(), between.data(), out.data() + e * g.latent);
+            });
+            compute::Program resumed;   // what a stop costs beside them: the program is submitted again, with what the host made
+            resumed.upload(out.data(), latentAt, latent);
+            resumed.download(latentAt, flag.data(), 1);
+            device->run(resumed);
+            const double computed = util::seconds();
+            if (round == 0) continue;   // the first one wakes the threads and the device
+            link.push_back(read - began);
+            processor.push_back(computed - read);
+        }
+        return {median(processor), median(link)};
     }
 
     void NemoChonk::resetCounters() {
@@ -1288,6 +1361,7 @@ namespace {
 
         // After the device, whose driver may give the memory of the arena.
         if (options.expertArenaBytes > 0 && !usage.empty()) openStore(info, options.expertArenaBytes);
+        settleMissingExperts(options.missingExperts);
         loadedProfile = options.expertProfile;
         rankExperts(options.expertProfile);
         residual.resize(streams * g.dim);
@@ -2275,7 +2349,11 @@ namespace {
 
     /// Takes the missed experts into the device cache (lm.expertcache), and copies there those it admitted.
     void NemoChonk::admit(Block& b, std::size_t layer, const std::vector<std::uint32_t>& order, const std::vector<std::uint32_t>& missing, const experts::Store::Batch* held) {
-        if (cache.enabled() && !missing.empty()) {
+        if (missingExperts == MissingExperts::inPlace && held == nullptr) {
+            admitFromArena(layer, order, missing);
+            settleExchanges();
+        }
+        else if (cache.enabled() && !missing.empty()) {
             const std::uint32_t budget = replacementsLeft;
             const auto          taken  = cache.admit(layer, order, missing, replacementsLeft, [this](std::uint32_t key) { return worth(key); });
             if (recorder) recorder->admit(routing, layer, order, missing, budget, taken);
@@ -2311,6 +2389,54 @@ namespace {
         }
         counters.cacheSlots = static_cast<std::uint32_t>(cache.slots());
         counters.cacheUsed  = static_cast<std::uint32_t>(cache.used());
+    }
+
+    void NemoChonk::admitFromArena(std::size_t layer, const std::vector<std::uint32_t>& order, const std::vector<std::uint32_t>& missing) {
+        std::vector<std::uint32_t> there;
+        for (const auto m : missing) {   // one that a later request sent away is not read again for this
+            std::uint32_t slot = expertcache::noKey;
+            store->locate(static_cast<std::uint32_t>(layer * g.experts + order[m]), {&slot, 1});
+            if (slot != expertcache::noKey) there.push_back(m);
+        }
+        if (there.empty()) return;
+        const std::uint32_t budget = replacementsLeft;
+        const auto          taken  = cache.admit(layer, order, there, replacementsLeft, [this](std::uint32_t key) { return worth(key); });
+        if (recorder) recorder->admit(routing, layer, order, there, budget, taken);
+        for (const auto& t : taken) {
+            std::uint32_t slot = expertcache::noKey;
+            store->locate(t.key, {&slot, 1});
+            exchanges.push_back({t.slot, arenaBlocks[slot]});
+            store->exchange(t.key, t.evicted);
+            if (recorder) recorder->exchange(t.key, t.evicted);
+        }
+        counters.expertUploads += taken.size();
+        counters.expertUploadBytes += taken.size() * bytesPerExpert();
+    }
+
+    void NemoChonk::settleExchanges() {
+        if (exchanges.empty()) return;
+        const auto sent = probe.transfer(timeline::Queue::deviceExperts, timeline::Domain::ram, timeline::Domain::vram, exchanges.size() * bytesPerExpert());
+        const auto made = std::exchange(exchanges, {});
+        try {
+            device->exchangeExperts(made);
+        }
+        catch (...) {   // neither memory holds what was decided: both start over
+            forgetCachedExperts();
+            store->clear();
+            throw;
+        }
+    }
+
+    void NemoChonk::fetchMissing(std::size_t block, const std::vector<std::uint32_t>& order) {
+        const auto                 layer = static_cast<std::size_t>(blocks[block].moeIndex);
+        std::vector<std::uint32_t> keys;   // those already there are asked for too, so that they do not make room for the others
+        for (const auto expert : order)
+            if (cache.slotOf(layer, expert) < 0) keys.push_back(static_cast<std::uint32_t>(layer * g.experts + expert));
+        const auto held = store->request(keys, heat());
+        const auto wait = probe.wait(timeline::Queue::storage);
+        bool       lost = false;
+        for (std::size_t i = 0; i < keys.size(); ++i) lost = held.wait(i) == nullptr || lost;
+        checkRead(lost);
     }
 
     void NemoChonk::mixExperts(Block& b, const std::vector<std::uint32_t>& order, const std::vector<float>& weight, const std::vector<float>& outputs, float* normed) {
@@ -2383,6 +2509,9 @@ namespace {
         // Where the next program starts: a block, and a move of it. Past the first one, that block stopped the program before at its
         // experts: what the host mixed of them is in `mixedHere`, and what its other moves made stayed on the card.
         std::size_t                     next = 0, from = 0;
+        // Or, when the device computes every expert, that block starts again from its router, with the experts it lacked in reach.
+        const bool                      onCard   = missingExperts == MissingExperts::inPlace;
+        bool                            rerouted = false;
         std::vector<float>              table(g.experts * blocks.size()), chosen(3 * std::size_t{k} * blocks.size()), flag(1), logits(ahead ? experts : 0), latentIn(ahead ? latent : 0), mixedHere(latent);
         // With recorded routes: the experts of each block, and the logits of its router, whose own choice is counted against them.
         std::vector<float>              imposed(fixed ? std::size_t{k} * blocks.size() : 0), itsLogits(fixed ? g.experts * blocks.size() : 0);
@@ -2442,10 +2571,18 @@ namespace {
             }
         };
         /// Where the cache holds the experts that the blocks [begin, end) may route to: a program finds them there while it runs.
+        std::vector<std::uint32_t> inArena(onCard ? g.experts : 0);
         const auto locate = [&](std::size_t begin, std::size_t end) {
-            for (std::size_t i = begin; i < end; ++i)
-                for (std::size_t e = 0; blocks[i].mixture() && e < g.experts; ++e)
-                    table[i * g.experts + e] = std::bit_cast<float>(static_cast<std::uint32_t>(cache.slotOf(static_cast<std::size_t>(blocks[i].moeIndex), e)));
+            for (std::size_t i = begin; i < end; ++i) {
+                if (!blocks[i].mixture()) continue;
+                const auto layer = static_cast<std::size_t>(blocks[i].moeIndex);
+                if (!inArena.empty()) store->locate(static_cast<std::uint32_t>(layer * g.experts), inArena);
+                for (std::size_t e = 0; e < g.experts; ++e) {
+                    auto slot = static_cast<std::uint32_t>(cache.slotOf(layer, e));   // -1: noSlot
+                    if (slot == compute::Device::noSlot && !inArena.empty() && inArena[e] != expertcache::noKey) slot = arenaSlots[inArena[e]];
+                    table[i * g.experts + e] = std::bit_cast<float>(slot);
+                }
+            }
         };
         /// A program is over: `waited` is the wait for it, on the timeline.
         const auto ran = [&](std::uint32_t waited) {
@@ -2470,7 +2607,7 @@ namespace {
             // The streams of the host only go there once: after a program, those of the card are ahead of them.
             if (first) program.upload(residual.data(), places.streams, width);
             first = false;
-            if (move != 0) {   // the experts of the host: their projection goes with what follows rather than in a submission of its own
+            if (move != 0 && !rerouted) {   // the experts of the host: their projection goes with what follows rather than in a submission of its own
                 program.mark(routedPart);
                 program.upload(mixedHere.data(), latentNormedAt, latent);
                 appendLinear(program, blocks[block].up, latentNormedAt, latentQuantAt, places.out[1]);
@@ -2505,21 +2642,28 @@ namespace {
             // What the blocks that ran asked of the host, in their order. With `ahead` the block of the stop has only routed.
             for (std::size_t i = next; i < end && (ahead ? i < halted : i <= halted); ++i) {
                 Block& b = blocks[i];
-                if (from != 0 && i == next) continue;
-                if (!b.recurrent()) finishAttention(b, attending[i]);
+                if (from != 0 && i == next && !rerouted) continue;
+                // A block that routes again has run its mixer already when that one comes first.
+                if (!b.recurrent() && (!rerouted || i != next || ahead)) finishAttention(b, attending[i]);
                 if (!b.mixture() || i == halted) continue;
                 const auto layer = static_cast<std::size_t>(b.moeIndex);
                 compared(i);
-                std::vector<std::uint32_t> order(k), every(k);
-                for (std::uint32_t j = 0; j < k; ++j) order[j] = std::bit_cast<std::uint32_t>(chosen[i * 3 * k + j]), every[j] = j;
+                std::vector<std::uint32_t> order(k), cached;
+                for (std::uint32_t j = 0; j < k; ++j) {
+                    order[j] = std::bit_cast<std::uint32_t>(chosen[i * 3 * k + j]);
+                    if (std::bit_cast<std::uint32_t>(chosen[(i * 3 + 1) * k + j]) < cache.slots()) cached.push_back(j);
+                }
                 for (const auto e : order) ++usage[layer][e];
-                if (recorder) recorder->lookup(routing, layer, order, every), recorder->use(layer, order);
-                if (insight) insight->experts(routing, layer, order, std::span<const float>(chosen).subspan((i * 3 + 2) * k, k), every);
-                counters.expertHits += k;
+                if (recorder) recorder->lookup(routing, layer, order, cached), recorder->use(layer, order);
+                if (insight) insight->experts(routing, layer, order, std::span<const float>(chosen).subspan((i * 3 + 2) * k, k), cached);
+                counters.expertHits += cached.size();
+                counters.expertMisses += k - cached.size();
                 counters.expertReads += k;
                 counters.expertBytes += k * (g.expertHidden * g.latent + g.expertHidden * g.latent / 16);
-                counters.expertBytesVram += k * bytesPerExpert();
+                counters.expertBytesVram += cached.size() * bytesPerExpert();
+                counters.expertBytesRam += (k - cached.size()) * bytesPerExpert();
             }
+            rerouted = false;
             if (halted == end) {   // it ran to its end: the next blocks, if any
                 next = end;
                 from = 0;
@@ -2531,6 +2675,16 @@ namespace {
             const auto  after = static_cast<std::size_t>(std::ranges::find_if(moves, [&](const Move& m) { return m.kind == Move::Kind::compute && b.sublayers[m.sublayer].kind == Sublayer::Kind::routedExperts; }) - moves.begin()) + 1;
             const auto  join  = static_cast<std::size_t>(std::ranges::find(moves, Move::Kind::join, &Move::kind) - moves.begin());
             const auto  span  = probe.part(timeline::Segment::routedExperts, static_cast<std::int32_t>(halted));
+            if (onCard) {
+                const Timer                timer(counters.routedExpertSeconds);
+                std::vector<std::uint32_t> order(k);
+                for (std::uint32_t j = 0; j < k; ++j) order[j] = std::bit_cast<std::uint32_t>(chosen[halted * 3 * k + j]);
+                fetchMissing(halted, order);
+                next     = halted;
+                from     = after - 1;
+                rerouted = true;
+                continue;
+            }
             if (!ahead) {
                 const Timer timer(counters.routedExpertSeconds);
                 Routed      routed;
@@ -2565,6 +2719,21 @@ namespace {
             }
             next = halted;
             from = ahead ? join : after;
+        }
+        if (onCard) {   // the token is over: the experts that deserve it change memories
+            for (std::size_t i = 0; i < blocks.size(); ++i) {
+                if (!blocks[i].mixture()) continue;
+                std::vector<std::uint32_t> order(k), missing;
+                for (std::uint32_t j = 0; j < k; ++j) {
+                    order[j] = std::bit_cast<std::uint32_t>(chosen[i * 3 * k + j]);
+                    if (std::bit_cast<std::uint32_t>(chosen[(i * 3 + 1) * k + j]) >= cache.slots()) missing.push_back(j);
+                }
+                if (!missing.empty()) admitFromArena(static_cast<std::size_t>(blocks[i].moeIndex), order, missing);
+            }
+            settleExchanges();
+            counters.cacheSlots = static_cast<std::uint32_t>(cache.slots());
+            counters.cacheUsed  = static_cast<std::uint32_t>(cache.used());
+            countStorageReads();
         }
         tokenWindow = stops == 0 ? 0 : std::max<std::size_t>(2, 2 * blocks.size() / (stops + 1));
     }
@@ -2633,7 +2802,8 @@ namespace {
             collectCached(r.cached, r.outputs);
             checkRead(r.lost);
             counters.expertBytesRam += r.missing.size() * bytesPerExpert();
-            admit(b, layer, r.order, r.missing, store ? &r.held : nullptr);
+            if (missingExperts == MissingExperts::inPlace) r.held = {};   // an expert that somebody holds cannot change places
+            admit(b, layer, r.order, r.missing, store && missingExperts != MissingExperts::inPlace ? &r.held : nullptr);
             countStorageReads();
         }
         mixExperts(b, r.order, r.weight, r.outputs, normed);
