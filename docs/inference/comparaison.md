@@ -21,6 +21,7 @@ python3 tools/bench/engine_pairs.py summary brut.json --reference vulkan --candi
                 "--vram", "26", "--expert-ram", "26", "--device-api", "vulkan"],
     "environment": {"XDG_DATA_HOME": "donnees-vulkan"},
     "settings": {"vramGiB": 26, "expertRamGiB": 26, "deviceApi": "vulkan"},
+    "checkpoint": {"repository": "mistralai/NemoChonk-Nano-95B-A7B-Preview", "revision": "…"},
     "revision": "…", "weights": "…", "precision": "…", "driver": "…"
 }]}
 ```
@@ -58,7 +59,8 @@ Pour **chaque** prompt, donc à chaque longueur et pour chaque famille de texte 
 - dix paires, et la borne basse de l'intervalle au-dessus de 1, en lecture **et** en génération ;
 - le premier jeton, et le 95e centile des écarts sans drafter, à moins de 5 % de plus que la référence ;
 - autant de jetons générés des deux côtés ;
-- le verdict `pass` des [marges de qualité](qualite.md) pour ces réglages ;
+- le verdict `pass` des [marges de qualité](qualite.md) pour ces réglages et ces poids (`settings`, `checkpoint`), obtenu avec le même exécutable ;
+- tous les prompts du travail figé : une partie ne suffit pas ;
 - aucun échec.
 
 Sinon `summary` dit tout ce qui manque. Un gain avec d'autres réponses est annoncé comme tel (`win, with other answers`).
