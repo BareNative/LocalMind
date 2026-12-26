@@ -157,6 +157,8 @@ struct HttpRequest {
 /// writes as the model speaks) and returns false once the client is gone, which stops the generation.
 void handleHttp(const HttpRequest& request, const std::function<void(int status, const std::string& contentType)>& begin, const std::function<bool(const std::string& bytes)>& write);
 
+/// Loads a local model with these settings ("<id>=<value>"), as the interface does. Empty, or why it could not.
+std::string load(const std::string& repository, const std::vector<std::string>& assignments);
 /// One-shot variants for the command line (blocking).
 std::string callNow(const std::string& method, const std::string& arguments);
 
