@@ -10,7 +10,7 @@
 """Paired comparison of inference servers on the frozen workload (docs/inference/comparaison.md).
 
     python3 tools/bench/engine_pairs.py run arms.json --out raw.json [--pairs 10] [--arm NAME]... [--prompt NAME]...
-    python3 tools/bench/engine_pairs.py summary raw.json --reference NAME --candidate NAME [--quality verdict.json]
+    python3 tools/bench/engine_pairs.py summary raw.json --reference NAME --candidate NAME [--quality verdict.json --quality-by build/localmind]
 
 One card holds one model: a round starts each server in turn, warms it up, asks every prompt once and stops it. The order of the
 arms is reversed from one round to the next, so that a drift of the machine falls on all alike. The arms file:
@@ -20,8 +20,8 @@ arms is reversed from one round to the next, so that a drift of the machine fall
                "settings": {}, "checkpoint": {"repository": "...", "revision": "..."}, "noPrefixReuse": "..."}]}
 
 `ready` is a path that answers 200 once the model is loaded, or [path, key]: the JSON then has a true `key`. `settings` and
-`checkpoint` are those of the quality report that clears the arm: the clearance of other settings, or of other weights, is not its own. Whoever
-makes the report runs the same executable, which the report does not name. A server that does not tell how
+`checkpoint` are those of the quality report that clears the arm: the clearance of other settings, or of other weights, is not its own. The
+report does not name the executable that made it: --quality-by does, and it has to be the one measured. A server that does not tell how
 many tokens of a prompt it had kept fails every request, unless `noPrefixReuse` says how it is known that it keeps none.
 """
 import argparse
@@ -391,7 +391,7 @@ def cell(document, arm, prompt):
     return found
 
 
-def summarise(document, reference, candidate, quality=None):
+def summarise(document, reference, candidate, quality=None, quality_by=None):
     names = {a["name"] for a in document["arms"]}
     if reference not in names or candidate not in names:
         raise SystemExit(f"the arms are {', '.join(sorted(names))}")
@@ -425,8 +425,11 @@ def summarise(document, reference, candidate, quality=None):
                 reasons.append(f"{c['prompt']}: fewer than ten pairs for {what}")
             elif ratios[key]["low"] <= 1:
                 reasons.append(f"{c['prompt']}: the interval of {what} does not exclude 1")
-        # The gaps of a drafter come by bursts: they are told, and guard nothing (docs/inference/mesures.md).
-        each = all(side["piecesPerToken"] and side["piecesPerToken"] > 0.9 and side["burstShare"] is not None and side["burstShare"] < 0.1 for side in (c["reference"], c["candidate"]))
+        # The gaps of a drafter come by bursts: they are told, and guard nothing (docs/inference/mesures.md). Pieces of several tokens hide the gaps: that is no pass.
+        sides = (c["reference"], c["candidate"])
+        if not all(side["piecesPerToken"] and side["piecesPerToken"] > 0.9 and side["burstShare"] is not None for side in sides):
+            reasons.append(f"{c['prompt']}: the gaps between tokens cannot be told from the pieces received")
+        each = all(side["burstShare"] is not None and side["burstShare"] < 0.1 for side in sides)
         for key in ("firstTokenSeconds", "gapP95Seconds") if each else ("firstTokenSeconds",):
             if ratios[key] is None:
                 reasons.append(f"{c['prompt']}: {key} has no ratio")
@@ -437,6 +440,8 @@ def summarise(document, reference, candidate, quality=None):
     arm = next(a for a in document["arms"] if a["name"] == candidate)
     if not (quality and quality.get("verdict") == "pass"):
         reasons.append("no quality clearance")
+    elif not quality_by or quality_by != arm.get("executableSha256"):
+        reasons.append("the quality clearance is not known to come from the executable that was measured")
     elif arm.get("settings") is None or quality["candidate"]["settings"] != arm["settings"] or quality["workload"]["version"] != document["workloadVersion"]:
         reasons.append("the quality clearance is that of other settings, or of another workload")
     elif not arm.get("checkpoint") or {k: quality.get("context", {}).get("model", {}).get(k) for k in ("repository", "revision")} != arm["checkpoint"]:
@@ -485,12 +490,13 @@ def main():
     told.add_argument("--reference", required=True)
     told.add_argument("--candidate", required=True)
     told.add_argument("--quality", help="what localmind --quality printed for the candidate")
+    told.add_argument("--quality-by", help="the executable that printed it, which has to be the one measured")
     told.add_argument("--json", action="store_true")
     options = parser.parse_args()
     if options.command == "run":
         return run(options)
     quality = json.loads(Path(options.quality).read_text(encoding="utf-8")) if options.quality else None
-    summary = summarise(json.loads(Path(options.raw).read_text(encoding="utf-8")), options.reference, options.candidate, quality)
+    summary = summarise(json.loads(Path(options.raw).read_text(encoding="utf-8")), options.reference, options.candidate, quality, hashlib.sha256(Path(options.quality_by).read_bytes()).hexdigest() if options.quality_by else None)
     print(json.dumps(summary, ensure_ascii=False, indent=1) if options.json else table(summary) + "\n\n" + (("win, the answers being the same" if summary["sameAnswers"] else "win, with other answers") if summary["win"] else "no win: " + "; ".join(summary["reasons"])))
 
 

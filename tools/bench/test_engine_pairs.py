@@ -76,16 +76,24 @@ class Comparison(unittest.TestCase):
         raw = self.measured([("slow", 0.02), ("fast", 0.002)], 10)
         self.assertEqual([r["arm"] for r in raw["rounds"][0]["runs"]], ["slow", "fast"])
         self.assertEqual([r["arm"] for r in raw["rounds"][1]["runs"]], ["fast", "slow"])
-        self.assertIn("not measured", pairs.summarise(raw, "slow", "fast", clearance("fast"))["reasons"][-1])
+        by = raw["arms"][1]["executableSha256"]
+        self.assertIn("not measured", pairs.summarise(raw, "slow", "fast", clearance("fast"), by)["reasons"][-1])
         raw["workloadPrompts"] = ["french-short"]
-        summary = pairs.summarise(raw, "slow", "fast", clearance("fast"))
+        summary = pairs.summarise(raw, "slow", "fast", clearance("fast"), by)
         self.assertTrue(summary["win"], summary["reasons"])
         self.assertTrue(summary["cells"][0]["sameText"])
         self.assertFalse(pairs.summarise(raw, "slow", "fast")["win"])
-        self.assertFalse(pairs.summarise(raw, "fast", "slow", clearance("slow"))["win"])
-        self.assertIn("other settings", pairs.summarise(raw, "slow", "fast", clearance("slow"))["reasons"][-1])
+        self.assertFalse(pairs.summarise(raw, "fast", "slow", clearance("slow"), by)["win"])
+        self.assertIn("other settings", pairs.summarise(raw, "slow", "fast", clearance("slow"), by)["reasons"][-1])
         self.assertIn("french-short", pairs.table(summary))
-        self.assertIn("other weights", pairs.summarise(raw, "slow", "fast", {**clearance("fast"), "context": {}})["reasons"][-1])
+        self.assertIn("other weights", pairs.summarise(raw, "slow", "fast", {**clearance("fast"), "context": {}}, by)["reasons"][-1])
+        for other in (None, "0" * 64):
+            self.assertIn("executable", pairs.summarise(raw, "slow", "fast", clearance("fast"), other)["reasons"][-1])
+        for one in raw["rounds"]:
+            for run in one["runs"]:
+                for request in run["requests"]:
+                    request["figures"]["piecesPerToken"] = 0.5
+        self.assertIn("cannot be told", pairs.summarise(raw, "slow", "fast", clearance("fast"), by)["reasons"][-1])
 
     def test_a_request_that_reused_a_prefix_is_a_failure(self):
         raw = self.measured([("a", 0.001), ("b", 0.001, 7)], 1)
