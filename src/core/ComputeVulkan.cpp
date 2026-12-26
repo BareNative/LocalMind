@@ -2243,7 +2243,7 @@ namespace {
                 const auto product = [&](bool second, std::uint32_t arena, std::uint32_t first, std::uint32_t some, std::uint32_t slot) {
                     const std::uint32_t rows = second ? latent : hidden, columns = second ? hidden : latent;
                     for (const std::uint32_t end = first + some; first < end; first += some) {
-                        some = std::min(end - first, maxGroups);
+                        some = std::min(end - first, maxGroupsDown);
                         bind(recording, groupedStep.pipeline, arena, {rows, columns / 32, at[0] + 3 * first, at[1] + (second ? n : 0), slotsPerArena, slotWords, second ? codeWords + scaleWords1 : 0,
                                                                       second ? 2 * codeWords + scaleWords1 : codeWords, second ? at[3] : at[2], second ? at[4] : at[3], second, slot});
                         ++done.steps;
