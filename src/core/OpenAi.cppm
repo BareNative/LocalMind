@@ -409,7 +409,8 @@ Json usage(const engine::Stats& stats) {
     return Json::object()
         .set("prompt_tokens", stats.promptTokens)
         .set("completion_tokens", stats.generatedTokens)
-        .set("total_tokens", static_cast<std::uint64_t>(stats.promptTokens) + stats.generatedTokens);
+        .set("total_tokens", static_cast<std::uint64_t>(stats.promptTokens) + stats.generatedTokens)
+        .set("prompt_tokens_details", Json::object().set("cached_tokens", stats.reusedTokens));
 }
 
 Json chunk(const std::string& id, std::int64_t created, const std::string& model, const Json& delta, const std::string& finishReason) {

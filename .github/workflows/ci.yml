@@ -287,6 +287,7 @@ jobs:
             for _ in $(seq 1 30); do curl -s -o /dev/null "http://127.0.0.1:$port/" && break; sleep 1; done
           done
           status=0
+          if build/localmind --headless --port 9115 --load nobody/nothing; then echo "a server started without its model"; status=1; fi
           "$client" tools/check_openai_client.py http://127.0.0.1:9111/v1 || status=1
           "$client" tools/check_openai_client.py http://127.0.0.1:9112/v1 --api-key sesame-0123456789 --expect-token || status=1
           token="$(grep -o 'API token is [0-9a-f]*' server-remote.log | cut -d' ' -f4)"
@@ -296,6 +297,12 @@ jobs:
           kill $(jobs -p) || true
           tail -n +1 server-*.log
           exit "$status"
+
+      # The comparison between servers, on servers made up by its tests: neither a model nor a card.
+      - name: Paired comparison of servers
+        if: runner.os == 'Linux'
+        shell: bash
+        run: python3 tools/bench/test_engine_pairs.py
 
       # The native window on the real application, with a scripted model: it opens, a message sent from the page is answered
       # piece by piece, the page follows two resizes, and it closes. The captures are kept to be looked at.

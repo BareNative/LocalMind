@@ -240,10 +240,10 @@ build/localmind --tools-dir ~/notes
 
 ## API compatible OpenAI
 
-Le modèle chargé dans l'interface est servi sur le même port, sous `/v1` :
+Le modèle chargé est servi sur le même port, sous `/v1` :
 
 ```sh
-build/localmind --headless          # puis charger un modèle dans l'interface
+build/localmind --headless --load mistralai/NemoChonk-Nano-95B-A7B-Preview   # ou charger un modèle dans l'interface
 ```
 ```python
 from openai import OpenAI
