@@ -69,6 +69,11 @@ Les sommes partielles ne sont pas toujours celles de `matvec_bf16.comp` : les de
 processeur reste du même ordre, et FP8 donne toujours les bits de BF16 sur les mêmes poids. Pour refaire ces mesures :
 `LOCALMIND_TEST_TIMING=1 build/localmind_tests --exact "Speed of a device through each API that drives it"`.
 
+## Plusieurs vecteurs à la fois
+
+Les produits BF16 et FP8 du tronc lisent une ligne de poids une fois pour un à huit vecteurs ([ADR 0104](../adr/0104-lire-les-poids-une-fois-pour-plusieurs-vecteurs-sur-hip.md)),
+avec les bits du produit seul. Sur une matrice de 9 216 × 3 072, quatre vecteurs prennent 108 µs au lieu de 290 en BF16, 109 au lieu de 303 en FP8.
+
 ## Couverture
 
 | Opération | HIP | Écart relatif au processeur, sur la R9700 |
