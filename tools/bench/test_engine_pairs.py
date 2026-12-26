@@ -103,7 +103,7 @@ class Comparison(unittest.TestCase):
         with tempfile.TemporaryDirectory() as directory:
             file, out, made = Path(directory) / "arms.json", Path(directory) / "raw.json", arm(directory, "a", 0.001)
             options = types.SimpleNamespace(arms=str(file), arm=None, prompt=["french-short"], out=str(out), pairs=1)
-            for request in ({}, {"seed": 1}):
+            for request in ({}, {"cache_prompt": False}):
                 file.write_text(json.dumps({"arms": [{**made, "request": request}]}))
                 if request:
                     self.assertRaises(SystemExit, pairs.run, options)
@@ -126,7 +126,7 @@ class Comparison(unittest.TestCase):
             self.assertRaises(SystemExit, pairs.described, {"name": "a", "command": ["bin/nothing"], "cwd": directory})
 
     def test_an_arm_does_not_choose_the_decoding(self):
-        for chosen in ({"temperature": 1}, {"max_completion_tokens": 9}, {"messages": []}):
+        for chosen in ({"temperature": 1}, {"max_completion_tokens": 9}, {"messages": []}, {"stop": ["."]}):
             self.assertRaisesRegex(RuntimeError, "the workload does", pairs.ask, 1, "text", 8, "", chosen)
 
     def test_the_first_token_belongs_to_the_reading(self):

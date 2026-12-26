@@ -17,7 +17,7 @@ python3 tools/bench/engine_pairs.py summary brut.json --reference vulkan --candi
 ```json
 {"arms": [{
     "name": "vulkan", "port": 9111,
-    "command": ["build/localmind", "--headless", "--port", "9111", "--load", "mistralai/NemoChonk-Nano-95B-A7B-Preview",
+    "command": ["build/localmind", "--headless", "--port", "9111", "--model", "mistralai/NemoChonk-Nano-95B-A7B-Preview",
                 "--vram", "26", "--expert-ram", "26", "--device-api", "vulkan"],
     "environment": {"XDG_DATA_HOME": "donnees-vulkan"},
     "settings": {"vramGiB": 26, "expertRamGiB": 26, "deviceApi": "vulkan"},
