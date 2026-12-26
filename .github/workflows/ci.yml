@@ -287,7 +287,7 @@ jobs:
             for _ in $(seq 1 30); do curl -s -o /dev/null "http://127.0.0.1:$port/" && break; sleep 1; done
           done
           status=0
-          if build/localmind --headless --port 9115 --load nobody/nothing; then echo "a server started without its model"; status=1; fi
+          if build/localmind --headless --port 9115 --model nobody/nothing; then echo "a server started without its model"; status=1; fi
           "$client" tools/check_openai_client.py http://127.0.0.1:9111/v1 || status=1
           "$client" tools/check_openai_client.py http://127.0.0.1:9112/v1 --api-key sesame-0123456789 --expect-token || status=1
           token="$(grep -o 'API token is [0-9a-f]*' server-remote.log | cut -d' ' -f4)"

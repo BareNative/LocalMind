@@ -244,7 +244,7 @@ build/localmind --tools-dir ~/notes
 El modelo cargado se sirve en el mismo puerto, bajo `/v1`:
 
 ```sh
-build/localmind --headless --load mistralai/NemoChonk-Nano-95B-A7B-Preview   # o cargar un modelo en la interfaz
+build/localmind --headless --model mistralai/NemoChonk-Nano-95B-A7B-Preview   # o cargar un modelo en la interfaz
 ```
 ```python
 from openai import OpenAI

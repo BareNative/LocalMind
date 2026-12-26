@@ -44,6 +44,7 @@ ROOT = Path(__file__).resolve().parent.parent.parent
 WORKLOAD = ROOT / "tests/data/quality/workload.json"
 # Read before each measured request: a server that keeps the state of the last conversation then has another one to keep.
 WARM_UP = ["Name three rivers of Europe, and nothing else.", "Cite trois outils de menuiserie, sans rien ajouter d'autre."]
+REQUEST_OPTIONS = {"cache_prompt"}  # what an arm may add to its requests: what does not change the answer
 TARGETS = [(1000, 60), (1400, 90), (1600, 100)]  # tokens per second, reading and generating
 RESAMPLES = 10000
 
@@ -54,7 +55,7 @@ RESAMPLES = 10000
 def ask(port, text, max_tokens, model="", extra=None, timeout=1800):
     """Streams one greedy answer; every time is the caller's, in seconds from the request."""
     body = {"messages": [{"role": "user", "content": text}], "temperature": 0, "max_tokens": max_tokens, "stream": True, "stream_options": {"include_usage": True}}
-    if taken := sorted(set(extra or {}) & {*body, "max_completion_tokens", "n", "tools"}):
+    if taken := sorted(set(extra or {}) - REQUEST_OPTIONS):
         raise RuntimeError(f"an arm does not choose {', '.join(taken)}: the workload does")
     body |= extra or {}
     if model:
@@ -361,6 +362,8 @@ def run(options):
         }
     elif document["arms"] != description or document["workloadSha256"] != fingerprint or [p["name"] for p in document["prompts"]] != [p["name"] for p in prompts]:
         raise SystemExit(f"{out} was made with other arms, prompts or decoding settings")  # rounds only add to those of the same comparison
+    elif document["machine"] != machine():
+        raise SystemExit(f"{out} was made on another machine, or on this one set otherwise")
     for index in range(len(document["rounds"]), options.pairs):
         order = arms if index % 2 == 0 else arms[::-1]
         runs = []
