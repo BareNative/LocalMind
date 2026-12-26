@@ -294,16 +294,6 @@ Policy policyOf(const settings::Values& reference, const settings::Values& candi
 }
 
 bool answers(const Task& task, std::string_view reply) {
-    // The last line that announces an answer, whatever surrounds it: "**Réponse : 265 minutes.**"
-    std::string_view line;
-    for (std::size_t at = 0; at <= reply.size();) {
-        const std::size_t end  = std::min(reply.find('\n', at), reply.size());
-        const auto        here = reply.substr(at, end - at);
-        if (here.find("ponse") != std::string_view::npos || here.find("nswer") != std::string_view::npos) line = here;
-        at = end + 1;
-    }
-    const auto colon = line.find(':');
-    if (colon == std::string_view::npos) return false;
     const auto lower = [](std::string_view text) {
         std::string out;
         for (const char c : text)
@@ -313,19 +303,42 @@ bool answers(const Task& task, std::string_view reply) {
         const auto first = out.find_first_not_of(" \t\r");
         return first == std::string::npos ? std::string() : out.substr(first);
     };
-    const std::string given = lower(line.substr(colon + 1));
+    // The last line that announces an answer, whatever surrounds it: "**Réponse : 265 minutes.**"
+    std::string line;
+    for (std::size_t at = 0; at <= reply.size();) {
+        const std::size_t end  = std::min(reply.find('\n', at), reply.size());
+        auto              here = lower(reply.substr(at, end - at));
+        if (here.contains("ponse") || here.contains("nswer")) line = std::move(here);
+        at = end + 1;
+    }
+    const auto colon = line.find(':');
+    if (colon == std::string::npos) return false;
+    const std::string given  = lower(std::string_view(line).substr(colon + 1));
+    const auto        digit  = [](char c) { return c >= '0' && c <= '9'; };
+    const auto        letter = [](char c) { return (c >= 'a' && c <= 'z') || static_cast<unsigned char>(c) >= 0x80 || c == '_'; };
     return std::ranges::any_of(task.answers, [&](const std::string& answer) {
         const std::string wanted = lower(answer);
         if (wanted.empty() || !given.starts_with(wanted)) return false;
         // The whole answer: not the start of a longer word or number.
-        const auto at     = [&](std::size_t i) { return wanted.size() + i < given.size() ? static_cast<unsigned char>(given[wanted.size() + i]) : 0U; };
-        const auto digit  = [](unsigned c) { return c >= '0' && c <= '9'; };
-        const auto letter = [](unsigned c) { return (c >= 'a' && c <= 'z') || c >= 0x80 || c == '_'; };
-        if (digit(at(0)) || letter(at(0))) return false;
-        if ((at(0) == '.' || at(0) == ',' || at(0) == '-' || at(0) == '/') && (digit(at(1)) || letter(at(1)))) return false;
-        // Nor one of several, nor one taken back: a unit or a full stop may follow, not another clause.
         const std::string_view rest = std::string_view(given).substr(wanted.size());
-        return std::ranges::none_of(std::initializer_list<std::string_view>{",", ";", " or ", " ou ", " but ", " mais ", " not ", " non "}, [&](std::string_view word) { return rest.contains(word); });
+        const auto             at   = [&](std::size_t i) { return i < rest.size() ? rest[i] : ' '; };
+        if (digit(at(0)) || letter(at(0))) return false;
+        if (std::string_view(".,-/").contains(at(0)) && (digit(at(1)) || letter(at(1)))) return false;
+        // Nor one of several, nor one taken back: a unit of a few words may follow, not another number or another clause.
+        std::size_t words = 0;
+        for (std::size_t from = 0; from < rest.size();) {
+            if (!letter(rest[from])) {
+                if (digit(rest[from]) || std::string_view(",;:?=").contains(rest[from])) return false;
+                ++from;
+                continue;
+            }
+            std::size_t end = from;
+            while (end < rest.size() && letter(rest[end])) ++end;
+            const std::string_view word = rest.substr(from, end - from);
+            if (++words > 3 || std::ranges::contains(std::initializer_list<std::string_view>{"and", "et", "or", "ou", "but", "mais", "not", "non", "no"}, word)) return false;
+            from = end;
+        }
+        return true;
     });
 }
 
@@ -508,7 +521,7 @@ Json compare(const settings::Values& reference, const settings::Values& candidat
         .set("tasksLost", static_cast<std::uint64_t>(lost))
         .set("tasksWon", static_cast<std::uint64_t>(won))
         // Only a candidate that writes the same thing may be compared for speed as the same work done faster.
-        .set("sameAnswers", compared > 0 && sameAnswers)
+        .set("sameAnswers", compared > 0 && sameAnswers && !partial)
         .set("divergences", std::move(divergences))
         .set("excluded", std::move(excluded))
         .set("cancelled", stopped)

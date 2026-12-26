@@ -174,7 +174,9 @@ const Scenario marking{"The answer to a question is read on the line that announ
             expect(!quality::answers(number, "Answer: 240") && !quality::answers(number, "Answer: 24.5") && !quality::answers(number, "24") && !quality::answers(number, ""), "another number, or no announcement");
             expect(quality::answers(decimal, "Réponse : 224,4 euros") && quality::answers(decimal, "Réponse\u00a0: «\u00a0224.4\u00a0»") && !quality::answers(decimal, "Réponse : 224"), "French punctuation");
             expect(quality::answers(word, "Answer: Sunday.") && !quality::answers(word, "Answer: Sundays") && !quality::answers(word, "Answer: not Sunday"), "a word");
-            expect(!quality::answers(word, "Answer: Sunday, no, Monday") && !quality::answers(number, "Answer: 24 or 25") && !quality::answers(number, "Réponse : 24 ou 25"), "one of several, or one taken back");
+            expect(!quality::answers(word, "Answer: Sunday, no, Monday") && !quality::answers(number, "Answer: 24 or 25") && !quality::answers(number, "Réponse : 24 ou 25") && !quality::answers(number, "Answer: 24 and 25") &&
+                      !quality::answers(number, "Answer: 24 (25)"), "one of several, or one taken back");
+            expect(quality::answers(number, "ANSWER: 24 litres per day.") && quality::answers(number, "RÉPONSE : 24"), "a unit after it, or capitals");
         });
     });
 }};
@@ -244,7 +246,7 @@ const Scenario verdicts{"The quality gates tell a path that keeps the results fr
         });
         then("a part of the workload is never a pass", [&] {
             const auto part = run(with({"device=cpu", "mtp=off"}), false, {.only = {"loan"}, .tasks = false});
-            expect(part["verdict"].asString() == "incomplete" && part["excluded"].dump() == R"(["opening","tasks"])" && part["failures"].items().empty(), "what was left out is listed");
+            expect(part["verdict"].asString() == "incomplete" && part["excluded"].dump() == R"(["opening","tasks"])" && !part["sameAnswers"].asBool(true) && part["failures"].items().empty(), "what was left out is listed");
             auto lacking = tinyWorkload();
             lacking.prompts[0].continuation.clear(), lacking.tasks.clear();
             const auto less = run(with({"device=cpu", "mtp=off"}), false, {}, {}, lacking);
