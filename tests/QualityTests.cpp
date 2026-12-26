@@ -255,6 +255,10 @@ const Scenario verdicts{"The quality gates tell a path that keeps the results fr
             lacking.prompts[0].continuation.clear(), lacking.tasks.clear();
             const auto less = run(with({"device=cpu", "mtp=off"}), false, {}, {}, lacking);
             expect(less["verdict"].asString() == "incomplete" && less["excluded"].dump() == R"(["tasks","opening: source"])", "nor is a workload that lacks something");
+            quality::Options sampled;
+            sampled.positions = 1;
+            const auto few    = run(with({"device=cpu", "mtp=off"}), false, sampled);
+            expect(few["verdict"].asString() == "incomplete" && few["excluded"].dump() == R"(["opening: answer","loan: answer"])", "nor fewer positions than the gates ask for");
             int        asked   = 0;
             const auto stopped = run(with({"device=cpu", "mtp=off"}), false, {}, {{}, [&] { return ++asked > 5; }, {}});
             expect(stopped["verdict"].asString() == "incomplete" && stopped["cancelled"].asBool(), "nor one that was stopped");

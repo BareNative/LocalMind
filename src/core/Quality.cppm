@@ -367,7 +367,7 @@ Json compare(const settings::Values& reference, const settings::Values& candidat
     if (questions < workload.tasks.size() || workload.tasks.empty() || workload.taskTokens == 0) excluded.push("tasks");
     for (const auto* prompt : prompts) {
         if (prompt->continuation.empty()) excluded.push(prompt->name + ": source");
-        if (workload.maxTokens == 0 || options.positions == 0) excluded.push(prompt->name + ": answer");
+        if (workload.maxTokens == 0 || options.positions < std::min<std::size_t>(workload.maxTokens, Options{}.positions)) excluded.push(prompt->name + ": answer");
     }
 
     const settings::Values* const values[2] = {&reference, &candidate};
@@ -487,7 +487,7 @@ Json compare(const settings::Values& reference, const settings::Values& candidat
         tasks.push(Json::object().set("name", workload.tasks[t].name).set("reference", static_cast<bool>(arms[0].right[t])).set("candidate", static_cast<bool>(arms[1].right[t])));
     }
     for (std::size_t p = 0; p < compared; ++p)
-        if (arms[0].replies[p].ids.empty() && workload.maxTokens > 0 && options.positions > 0) excluded.push(prompts[p]->name + ": answer");
+        if (arms[0].replies[p].ids.empty() && workload.maxTokens > 0 && options.positions >= std::min<std::size_t>(workload.maxTokens, Options{}.positions)) excluded.push(prompts[p]->name + ": answer");
     if (policy == Policy::margins && byLength.size() < 2) excluded.push("drift");
     const double drift = byLength.size() > 1 ? byLength.rbegin()->second.mean() - byLength.begin()->second.mean() : 0;
 

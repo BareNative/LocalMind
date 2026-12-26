@@ -120,4 +120,4 @@ Les réponses aux questions ont été jugées avant que la règle de lecture ne 
 - **Quand il répond seul, il ne donne pas les mêmes réponses** : elles quittent celles de la référence aux jetons 28 (`french-short`), 29 (`prose-short`) et 15 (`code-short`). Il a proposé 465 jetons, dont 301 acceptés.
 - **Il ne redonne pas non plus sa propre réponse** depuis son point de reprise, ce que la référence fait.
 
-L'écart n'apparaît donc que lorsque des jetons sont vérifiés ensemble, ce que les positions imposées, lues une à une, ne montrent pas. Sa cause n'est pas établie. Il existait avant ce travail : rien ici ne touche ce chemin.
+L'écart n'apparaît donc que lorsque des jetons sont vérifiés ensemble, ce que les positions imposées, lues une à une, ne montrent pas. Sa cause n'est pas établie. Le binaire est celui du chemin HIP ci-dessus, employé avec Vulkan.
