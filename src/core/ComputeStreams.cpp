@@ -737,6 +737,7 @@ namespace {
                 verify(step, shapes, program.stops());
                 if ((step.kind == Kind::matvec || step.kind == Kind::matmat) && matrices.at(step.matrix.value).kind == MatrixKind::data) throw std::runtime_error("constants are not a matrix");
                 if (step.kind == Kind::routedProducts && (expertArenas.empty() || integerExperts || step.count > maxBatch)) throw std::runtime_error("a program computes float experts of a configured cache");
+                if (step.kind == Kind::groupedProducts) throw std::runtime_error("this device computes no expert for several tokens at once");
                 if (step.kind == Kind::route && (step.gdp.keyDim & Program::routeImposed) != 0) throw std::runtime_error("the router of this device cannot be overruled");
                 if (step.kind == Kind::upload) uploaded += step.count;
                 if (step.kind == Kind::download) downloaded += step.count;
@@ -929,6 +930,7 @@ namespace {
                 return;
             }
             case Kind::mixExperts: each("mixExperts", n, in(std::uint64_t{at[0]} + 2 * std::uint64_t{at[3]}), in(at[1]), in(at[2]), n, at[3]); return;
+            case Kind::groupedProducts: return;   // refused before anything is recorded
             case Kind::mark:
                 if (slot.run.marked.size() == slot.marks.size()) slot.marks.push_back(context->makeEvent());
                 context->stamp(main, slot.marks[slot.run.marked.size()]);

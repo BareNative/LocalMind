@@ -150,6 +150,9 @@ namespace {
     const std::uint32_t mixExpertsCode[] = {
 #include "mix_experts.spv.inc"
     };
+    const std::uint32_t groupedExpertCode[] = {
+#include "grouped_expert.spv.inc"
+    };
     const std::uint32_t routedExpertCode[] = {
 #include "routed_expert.spv.inc"
     };
@@ -421,10 +424,10 @@ namespace {
                 expertPipeline(quantizeInt8Code, sizeof quantizeInt8Code, integerQuantShader, integerQuant);
             }
 
-            VkDescriptorPoolSize       poolSize{VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 16 * maxArenas + 8};
+            VkDescriptorPoolSize       poolSize{VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 16 * maxArenas + 16};
             VkDescriptorPoolCreateInfo descriptorPoolInfo{};
             descriptorPoolInfo.sType         = VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO;
-            descriptorPoolInfo.maxSets       = 5 * maxArenas + 2;
+            descriptorPoolInfo.maxSets       = 5 * maxArenas + 4;
             descriptorPoolInfo.poolSizeCount = 1;
             descriptorPoolInfo.pPoolSizes    = &poolSize;
             check(vkCreateDescriptorPool(device, &descriptorPoolInfo, nullptr, &descriptorPool), "vkCreateDescriptorPool");
@@ -607,13 +610,13 @@ namespace {
             destroy(spare.hostUpload);
             destroy(spare.hostDownload);
             for (auto& store : stores) destroy(store.buffer);
-            for (const StepShader& step : {weaveStep, tileStep[0], tileStep[1], packStep, coopmatStep[0], coopmatStep[1], roundStep, quantStep, convolveStep, recurStep, gateStep, mixStep, writeStep, normStep, activationStep, addStep, rowsStep, layerStep, scoreStep, topStep, attendStep, blockQuantStep, routeStep, mixExpertsStep, expertStep, argsStep, matmulStep, encoderAttendStep}) {
+            for (const StepShader& step : {weaveStep, tileStep[0], tileStep[1], packStep, coopmatStep[0], coopmatStep[1], roundStep, quantStep, convolveStep, recurStep, gateStep, mixStep, writeStep, normStep, activationStep, addStep, rowsStep, layerStep, scoreStep, topStep, attendStep, blockQuantStep, routeStep, mixExpertsStep, expertStep, groupedStep, argsStep, matmulStep, encoderAttendStep}) {
                 if (step.pipeline != VK_NULL_HANDLE) vkDestroyPipeline(device, step.pipeline, nullptr);
                 if (step.module != VK_NULL_HANDLE) vkDestroyShaderModule(device, step.module, nullptr);
             }
             for (auto& arena : expertArenas)
                 if (!arena.ofHost) destroy(arena.buffer);
-            destroy(passing);
+            destroy(passing.buffer);
             for (auto& piece : hostRegions) destroy(piece.buffer);
             for (const auto& [plain, halting] : haltingOf) vkDestroyPipeline(device, halting, nullptr);
             for (const VkQueryPool pool : {queryPool, spare.queryPool})
@@ -813,6 +816,7 @@ namespace {
             total += bytes;
             for (auto& arena : arenas) bindProgramSet(arena.buffer.buffer, arena.programSet);
             for (auto& arena : expertArenas) bindProgramSet(arena.buffer.buffer, arena.programSet);
+            if (passing.buffer.buffer != VK_NULL_HANDLE) bindProgramSet(passing.buffer.buffer, passing.programSet);
             bindProgramSet(work.buffer, plainSet);   // the steps without constants run before any matrix too
         }
 
@@ -935,34 +939,40 @@ namespace {
                 catch (const std::exception&) {
                     break;   // the device memory is full: the cache is as large as it could get
                 }
-                bindExperts(arena);
+                bindSets(arena);
+                expertArenas.push_back(arena);
                 slotCount += wanted;
                 total += arena.size;
             }
             // The products of the experts a program routes to: where the table of their activation lies is a constant of the pipeline.
-            VkShaderModuleCreateInfo moduleInfo{};
-            moduleInfo.sType    = VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO;
-            moduleInfo.codeSize = sizeof routedExpertCode;
-            moduleInfo.pCode    = routedExpertCode;
-            check(vkCreateShaderModule(device, &moduleInfo, nullptr, &expertStep.module), "vkCreateShaderModule");
-            for (std::uint32_t stops = 0; stops < 2; ++stops) {
-                const Constants             constants{stops, activationAt, rowsOfGroup, columnsInTurn()};
-                const VkSpecializationInfo  specialised = specialisation(constants);
-                VkComputePipelineCreateInfo info{};
-                info.sType                     = VK_STRUCTURE_TYPE_COMPUTE_PIPELINE_CREATE_INFO;
-                info.stage.sType               = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO;
-                info.stage.stage               = VK_SHADER_STAGE_COMPUTE_BIT;
-                info.stage.module              = expertStep.module;
-                info.stage.pName               = "main";
-                info.stage.pSpecializationInfo = &specialised;
-                info.layout                    = pipelineLayout;
-                VkPipeline out                 = VK_NULL_HANDLE;
-                check(vkCreateComputePipelines(device, VK_NULL_HANDLE, 1, &info, nullptr, &out), "vkCreateComputePipelines");
-                if (stops == 0) expertStep.pipeline = out;
-                else haltingOf.emplace_back(expertStep.pipeline, out);
-            }
+            const auto make = [&](StepShader& step, const std::uint32_t* code, std::size_t bytes) {
+                VkShaderModuleCreateInfo moduleInfo{};
+                moduleInfo.sType    = VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO;
+                moduleInfo.codeSize = bytes;
+                moduleInfo.pCode    = code;
+                check(vkCreateShaderModule(device, &moduleInfo, nullptr, &step.module), "vkCreateShaderModule");
+                for (std::uint32_t stops = 0; stops < 2; ++stops) {
+                    const Constants             constants{stops, activationAt, rowsOfGroup, columnsInTurn()};
+                    const VkSpecializationInfo  specialised = specialisation(constants);
+                    VkComputePipelineCreateInfo info{};
+                    info.sType                     = VK_STRUCTURE_TYPE_COMPUTE_PIPELINE_CREATE_INFO;
+                    info.stage.sType               = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO;
+                    info.stage.stage               = VK_SHADER_STAGE_COMPUTE_BIT;
+                    info.stage.module              = step.module;
+                    info.stage.pName               = "main";
+                    info.stage.pSpecializationInfo = &specialised;
+                    info.layout                    = pipelineLayout;
+                    VkPipeline out                 = VK_NULL_HANDLE;
+                    check(vkCreateComputePipelines(device, VK_NULL_HANDLE, 1, &info, nullptr, &out), "vkCreateComputePipelines");
+                    if (stops == 0) step.pipeline = out;
+                    else haltingOf.emplace_back(step.pipeline, out);
+                }
+            };
+            make(expertStep, routedExpertCode, sizeof routedExpertCode);
+            make(groupedStep, groupedExpertCode, sizeof groupedExpertCode);
         }
 
+        bool          groupedExperts(std::size_t latentSize, std::size_t hiddenSize) const override { return std::max(latentSize, hiddenSize) <= maxGroups; }   // a row each
         bool          imposesRoutes() const override { return true; }
         std::uint32_t expertSlots() const override { return slotCount; }
         std::uint32_t rowsPerGroup() const override { return rowsOfGroup; }
@@ -1002,19 +1012,26 @@ namespace {
             const std::size_t own = expertArenas.size();
             if (integerExperts || own + hostRegions.size() > Program::maxExpertArenas || arenas.size() + own + hostRegions.size() >= 2 * maxArenas - 1) return;
             if ((own + hostRegions.size()) * std::uint64_t{slotsPerArena} >= noSlot) return;   // a slot is a 32-bit number
-            try {
-                passing = makeBuffer(VkDeviceSize{passingSlots} * slotWords * 4, VK_BUFFER_USAGE_TRANSFER_SRC_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT);
-            }
-            catch (const std::exception&) {
-                return;
+            // Two halves, or a single slot where a binding or the memory takes no more.
+            for (passingSlots = slotsPerArena == 1 ? 1 : std::min(slotsPerArena, passingExperts) / 2 * 2; passing.buffer.buffer == VK_NULL_HANDLE; passingSlots = passingSlots == 2 ? 1 : passingSlots / 4 * 2) {
+                if (passingSlots == 0) return;
+                try {
+                    passing.buffer = makeBuffer(VkDeviceSize{passingSlots} * slotWords * 4, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_SRC_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT,
+                                                VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT);
+                    break;
+                }
+                catch (const std::exception&) {   // a smaller one does, with less copied beside each product
+                }
             }
             total += VkDeviceSize{passingSlots} * slotWords * 4;
+            bindSets(passing);
             for (const HostRegion& region : hostRegions) {
                 Arena arena;
                 arena.size   = region.bytes;
                 arena.buffer = region.buffer;
                 arena.ofHost = true;
-                bindExperts(arena);
+                bindSets(arena);
+                expertArenas.push_back(arena);
             }
             hostArenas = own;
         }
@@ -1044,7 +1061,7 @@ namespace {
                 barrier();   // what an earlier submission wrote in the slots
                 for (std::size_t i = 0; i < count; ++i) {
                     const auto [slot, at] = place(exchanges[first + i].slot);
-                    copyRegion(slot, at, passing.buffer, i * bytes, bytes);
+                    copyRegion(slot, at, passing.buffer.buffer, i * bytes, bytes);
                 }
                 barrier();
                 for (std::size_t i = 0; i < count; ++i) {
@@ -1055,7 +1072,7 @@ namespace {
                 barrier();
                 for (std::size_t i = 0; i < count; ++i) {
                     const auto [block, into] = place(hostSlot(exchanges[first + i].block));
-                    copyRegion(passing.buffer, i * bytes, block, into, bytes);
+                    copyRegion(passing.buffer.buffer, i * bytes, block, into, bytes);
                 }
                 toHost(command);
                 submitAndWait();
@@ -1782,6 +1799,7 @@ namespace {
 
         static constexpr std::uint32_t noConstants  = UINT32_MAX - 1;   // the set of the steps that read no matrix
         static constexpr std::uint32_t maxArenas    = 128;
+        static constexpr std::uint32_t passingArena    = (1U << 20) - 1;
         static constexpr std::uint32_t expertArenaBase = 1U << 20;   // of the sets of the arenas of experts, for the steps
         static constexpr std::uint32_t maxMarks        = 4096;
         static constexpr VkDeviceSize  arenaBytes   = VkDeviceSize{1} << 30;
@@ -1905,7 +1923,7 @@ namespace {
                 recording.pipeline = wanted;
             }
             if (arena != recording.arena) {
-                const VkDescriptorSet set = arena == noConstants ? plainSet : arena >= expertArenaBase ? expertArenas.at(arena - expertArenaBase).programSet : arenas.at(arena).programSet;
+                const VkDescriptorSet set = arena == noConstants ? plainSet : arena == passingArena ? passing.programSet : arena >= expertArenaBase ? expertArenas.at(arena - expertArenaBase).programSet : arenas.at(arena).programSet;
                 vkCmdBindDescriptorSets(command, VK_PIPELINE_BIND_POINT_COMPUTE, pipelineLayout, 0, 1, &set, 0, nullptr);
                 recording.arena = arena;
             }
@@ -2208,6 +2226,101 @@ namespace {
                 products(1, latent, hidden, codeWords + scaleWords1, 2 * codeWords + scaleWords1, at[2], hidden, at[3], 0);
                 return;
             }
+            case Kind::groupedProducts: {
+                if (expertArenas.empty() || integerExperts || !groupedExperts(latent, hidden)) throw std::runtime_error("a program computes float experts of a configured cache");
+                const std::uint32_t jobCount = at[5];
+                const auto          jobs = in(at[0], 3 * std::uint64_t{jobCount}), uses = in(at[1], 2 * std::uint64_t{n}), input = in(at[2], std::uint64_t{at[6]} * latent),
+                           activations = in(at[3], std::uint64_t{n} * hidden), outputs = in(at[4], std::uint64_t{at[7]} * latent);
+                if (at[2] % 4 != 0 || at[3] % 4 != 0 || latent % 4 != 0 || hidden % 4 != 0) throw std::runtime_error("the inputs of grouped experts start at a multiple of four floats");
+                apart(activations, {jobs, uses, input});
+                apart(outputs, {jobs, uses, input, activations});   // the inputs too: an expert may be computed whole before another reads its own
+                const auto word = [&](std::uint32_t job, std::uint32_t i) { return std::bit_cast<std::uint32_t>(step.from[3 * std::size_t{job} + i]); };
+                for (std::uint32_t j = 0, next = 0; j < jobCount; next += word(j, 2), ++j)
+                    if (word(j, 0) / slotsPerArena >= expertArenas.size() || (j > 0 && word(j, 0) < word(j - 1, 0)) || word(j, 1) != next || word(j, 2) == 0 || word(j, 2) > Program::usesPerJob ||
+                        std::uint64_t{next} + word(j, 2) > n || (j + 1 == jobCount && next + word(j, 2) != n))
+                        throw std::runtime_error("a job of grouped experts is out of range, or out of order");
+                constexpr std::uint32_t asListed = UINT32_MAX;
+                /// Jobs of one arena; `slot`: where all of them find their expert, if not where the table says.
+                const auto product = [&](bool second, std::uint32_t arena, std::uint32_t first, std::uint32_t some, std::uint32_t slot) {
+                    const std::uint32_t rows = second ? latent : hidden, columns = second ? hidden : latent;
+                    for (const std::uint32_t end = first + some; first < end; first += some) {
+                        some = std::min(end - first, maxGroupsDown);
+                        bind(recording, groupedStep.pipeline, arena, {rows, columns / 32, at[0] + 3 * first, at[1] + (second ? n : 0), slotsPerArena, slotWords, second ? codeWords + scaleWords1 : 0,
+                                                                      second ? 2 * codeWords + scaleWords1 : codeWords, second ? at[3] : at[2], second ? at[4] : at[3], second, slot});
+                        ++done.steps;
+                        vkCmdDispatch(command, (rows + 63) / 64, some, 1);
+                    }
+                };
+                const auto rounding = [&](std::uint32_t firstUse, std::uint32_t some) {
+                    dispatch(recording, quantStep.pipeline, noConstants, {some * hidden / 32, at[3] + firstUse * hidden, at[3] + firstUse * hidden}, some * hidden / 32);
+                };
+                // The products read the weights of their rows here and there: over the link that is many small reads, so the experts of the
+                // host are copied first, half of `passing` at a time, and the device computes those it has meanwhile (docs/adr/0102).
+                struct Moved {
+                    std::uint32_t slot, first, some;   // jobs
+                };
+                std::vector<Moved> moved;
+                std::uint32_t      here = 0;   // jobs of the experts of the cache
+                while (here < jobCount && word(here, 0) < slotCount) ++here;
+                for (std::uint32_t j = here; j < jobCount; ++j)
+                    if (j > here && word(j, 0) == word(j - 1, 0)) ++moved.back().some;
+                    else moved.push_back({word(j, 0), j, 1});
+                const std::uint32_t half = std::max(passingSlots / 2, 1u);
+                const auto          fill = [&](std::size_t from) {
+                    const VkDeviceSize bytes = VkDeviceSize{slotWords} * 4;
+                    for (std::size_t i = from; i < std::min(moved.size(), from + half); ++i)
+                        copyRegion(expertArenas.at(moved[i].slot / slotsPerArena).buffer.buffer, moved[i].slot % slotsPerArena * bytes, passing.buffer.buffer, i % passingSlots * bytes, bytes);
+                };
+                const auto between = [&] {
+                    barrier();
+                    ++done.barriers;
+                };
+                order(recording, {jobs, uses, input}, {activations});
+                order(recording, {}, {outputs});
+                if (!moved.empty()) {
+                    between();   // an earlier step may still read what the first half held
+                    fill(0);
+                }
+                const auto each = [&](bool second, std::uint32_t first, std::uint32_t end) {   // experts of the cache, those of an arena together
+                    while (first < end) {
+                        const std::uint32_t arena = word(first, 0) / slotsPerArena;
+                        std::uint32_t       some  = 1;
+                        while (first + some < end && word(first + some, 0) / slotsPerArena == arena) ++some;
+                        product(second, expertArenaBase + arena, first, some, asListed);
+                        first += some;
+                    }
+                };
+                if (here > 0) {
+                    each(false, 0, here);
+                    between();
+                    if (quantize) {
+                        rounding(0, word(here - 1, 1) + word(here - 1, 2));
+                        between();
+                    }
+                    each(true, 0, here);
+                }
+                for (std::size_t from = 0; from < moved.size(); from += half) {
+                    const auto batch = std::span(moved).subspan(from, std::min<std::size_t>(half, moved.size() - from));
+                    between();
+                    if (passingSlots > 1) fill(from + half);   // while this half is computed
+                    else if (from > 0) {                       // a single slot: one expert after the other
+                        fill(from);
+                        between();
+                    }
+                    const auto all = [&](bool second) {
+                        for (std::size_t i = 0; i < batch.size(); ++i) product(second, passingArena, batch[i].first, batch[i].some, static_cast<std::uint32_t>((from + i) % passingSlots));
+                    };
+                    all(false);
+                    between();
+                    if (quantize) {
+                        const std::uint32_t firstUse = word(batch.front().first, 1), last = batch.back().first + batch.back().some - 1;
+                        rounding(firstUse, word(last, 1) + word(last, 2) - firstUse);
+                        between();
+                    }
+                    all(true);
+                }
+                return;
+            }
             case Kind::mixExperts: {
                 const std::uint32_t k       = at[3];
                 const auto          weights = in(at[0] + 2 * std::uint64_t{k}, k), outputs = in(at[1], std::uint64_t{k} * n), mixed = in(at[2], n);
@@ -2292,7 +2405,8 @@ namespace {
         }
 
         /// Gives an arena of experts its descriptor sets and its place after the others.
-        void bindExperts(Arena arena) {
+        /// The descriptor sets of an arena of experts.
+        void bindSets(Arena& arena) {
             VkDescriptorSetAllocateInfo setInfo{};
             setInfo.sType              = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO;
             setInfo.descriptorPool     = descriptorPool;
@@ -2311,7 +2425,6 @@ namespace {
             }
             vkUpdateDescriptorSets(device, 3, writes, 0, nullptr);
             if (work.buffer != VK_NULL_HANDLE) bindProgramSet(arena.buffer.buffer, arena.programSet);
-            expertArenas.push_back(arena);
         }
 
         /// The set of the programs for one buffer of constants: it, then the working memory twice, then the table of the activation.
@@ -2539,8 +2652,8 @@ namespace {
         std::vector<Arena>               expertArenas;
         std::vector<HostRegion>          hostRegions;   // of hostBlocks()
         std::optional<std::size_t>       hostArenas;    // the first of them among the arenas of experts, when the shaders read them
-        static constexpr std::uint32_t   passingSlots = 8;
-        Buffer                           passing;       // the experts on their way out of the cache, in device memory
+        std::uint32_t                    passingSlots = 0;
+        Arena                            passing;       // experts on their way between the two memories: in two halves, one computed while the other fills
         bool                             discrete = false;
         std::uint32_t                    latent = 0, hidden = 0, codeWords = 0, scaleWords1 = 0, scaleWords2 = 0, slotWords = 0, slotsPerArena = 0, slotCount = 0;
         timeline::DeviceActivity         done;
@@ -2585,7 +2698,7 @@ namespace {
         bool                             hasTiles = true;         // off with LOCALMIND_NO_TILES
         StepShader                       packStep, coopmatStep[2];   // pack_tokens, then coopmat_bf16 and coopmat_fp8: none where the driver lacks their types
         std::uint32_t                    tilesFromOf[2] = {Program::tilesFrom, Program::tilesFrom};   // BF16, FP8: the fewest tokens of a tile; 0: never
-        StepShader                       roundStep, quantStep, convolveStep, recurStep, gateStep, mixStep, writeStep, normStep, activationStep, addStep, rowsStep, layerStep, scoreStep, topStep, attendStep, blockQuantStep, routeStep, mixExpertsStep, expertStep, argsStep, matmulStep, encoderAttendStep;
+        StepShader                       roundStep, quantStep, convolveStep, recurStep, gateStep, mixStep, writeStep, normStep, activationStep, addStep, rowsStep, layerStep, scoreStep, topStep, attendStep, blockQuantStep, routeStep, mixExpertsStep, expertStep, groupedStep, argsStep, matmulStep, encoderAttendStep;
         Buffer                           encoder, encoderUpload, encoderDownload;
         std::uint8_t *                   encoderSent = nullptr, *encoderReceived = nullptr;
         VkDescriptorSet                  encoderSet = VK_NULL_HANDLE;

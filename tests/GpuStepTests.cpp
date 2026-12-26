@@ -976,6 +976,113 @@ const Scenario gpuRoutedSublayer{"Routed experts in one GPU program compute what
     });
 }};
 
+/// Experts computed each once for all the tokens that chose it, against the same experts computed token by token (routedProducts).
+template <std::uint32_t experts, std::uint32_t latent, std::uint32_t hidden, std::uint32_t tokens>
+void groupedExperts(lm::compute::Device& device) {
+    constexpr std::uint32_t chosen = 5, uses = tokens * chosen;
+    std::mt19937 random(29);
+    device.configureExperts(latent, hidden, 4.0F, true, experts, false);
+    if (!device.groupedExperts(latent, hidden)) {
+        std::printf("grouped experts: not on this device\n");
+        return;
+    }
+    const std::size_t                      half = hidden * latent / 2, scales = hidden * latent / 32, bytesOfOne = 2 * (half + scales);
+    std::vector<std::vector<std::uint8_t>> weights(experts, std::vector<std::uint8_t>(bytesOfOne));
+    std::vector<lm::compute::Device::ExpertUpload> uploads;
+    for (std::uint32_t e = 0; e < experts; ++e) {
+        for (std::size_t i = 0; i < bytesOfOne; ++i) weights[e][i] = static_cast<std::uint8_t>(i % (half + scales) < half ? random() % 256 : 120 + random() % 5);
+        const std::uint8_t* at = weights[e].data();
+        uploads.push_back({e, at, at + half, at + half + scales, at + 2 * half + scales});
+    }
+    device.storeExperts(uploads);
+    // Every other expert is read from the memory of the host, where the device can.
+    std::vector<std::uint32_t> slotOf(experts);
+    std::iota(slotOf.begin(), slotOf.end(), 0U);
+    if (const auto blocks = device.hostBlocks(bytesOfOne, experts); !blocks.empty() && device.hostSlot(blocks[0]) != lm::compute::Device::noSlot)
+        for (std::uint32_t e = 1; e < experts; e += 2) {
+            std::ranges::copy(weights[e], blocks[e]);
+            slotOf[e] = device.hostSlot(blocks[e]);
+        }
+    std::printf("grouped experts: those of the host %s\n", slotOf[1] != 1 ? "in its memory" : "stored as the others");
+    auto latents = drawn(random, std::size_t{tokens} * latent, 4.0F);
+    lm::kernels::fakeQuantFp8(latents.data(), latents.size(), 32);
+    std::vector<std::uint32_t> choice;   // expert 0 for every token: more uses than a job takes
+    for (std::uint32_t t = 0; t < tokens; ++t)
+        for (std::uint32_t k = 0; k < chosen; ++k) choice.push_back(k == 0 ? 0 : (1 + t * 7 + k * 5) % experts);
+
+    using lm::compute::Address;
+    constexpr Address latentsAt = 4, hiddenAt = latentsAt + tokens * latent, chosenAt = hiddenAt + uses * hidden, jobsAt = chosenAt + 3 * uses, usesAt = jobsAt + 3 * uses, outputsAt = usesAt + 2 * uses,
+                      scratchAt = outputsAt + uses * latent;
+    device.reserveWorkingMemory(scratchAt + lm::compute::Program::routedScratch(chosen));
+    std::vector<float> expected(uses * latent), lists(3 * uses);
+    for (std::uint32_t t = 0; t < tokens; ++t)
+        for (std::uint32_t k = 0; k < chosen; ++k) lists[(3 * t + 1) * chosen + k] = std::bit_cast<float>(slotOf[choice[t * chosen + k]]);
+    for (std::uint32_t t = 0; t < tokens; ++t) {
+        lm::compute::Program program;
+        program.upload(latents.data() + t * latent, latentsAt, latent);
+        program.upload(lists.data() + 3 * t * chosen, chosenAt, 3 * chosen);
+        program.routedProducts(chosenAt, chosen, latentsAt, hiddenAt, outputsAt, scratchAt);
+        program.download(outputsAt, expected.data() + t * chosen * latent, chosen * latent);
+        device.run(program);
+    }
+    /// The first `some` tokens together.
+    const auto together = [&](std::uint32_t some, bool backwards = false, Address elsewhere = 0) {
+        const Address toAt = elsewhere != 0 ? elsewhere : outputsAt;
+        std::vector<std::vector<std::uint32_t>> places(experts);
+        for (std::uint32_t i = 0; i < some * chosen; ++i) places[choice[i]].push_back(i);
+        std::vector<std::uint32_t> order(experts), rows, into, jobs;
+        std::iota(order.begin(), order.end(), 0U);
+        std::ranges::sort(order, [&](std::uint32_t l, std::uint32_t r) { return backwards ? slotOf[l] > slotOf[r] : slotOf[l] < slotOf[r]; });
+        for (const auto e : order)
+            for (std::size_t from = 0; from < places[e].size(); from += lm::compute::Program::usesPerJob) {
+                const auto count = std::min<std::size_t>(lm::compute::Program::usesPerJob, places[e].size() - from);
+                for (const auto word : {slotOf[e], static_cast<std::uint32_t>(into.size()), static_cast<std::uint32_t>(count)}) jobs.push_back(word);
+                for (std::size_t i = from; i < from + count; ++i) rows.push_back(places[e][i] / chosen), into.push_back(places[e][i]);
+            }
+        rows.insert(rows.end(), into.begin(), into.end());
+        std::vector<float> jobBits(jobs.size()), useBits(rows.size()), got(std::size_t{some} * chosen * latent);
+        std::memcpy(jobBits.data(), jobs.data(), jobs.size() * 4);
+        std::memcpy(useBits.data(), rows.data(), rows.size() * 4);
+        lm::compute::Program program;
+        program.upload(latents.data(), latentsAt, some * latent);
+        program.upload(jobBits.data(), jobsAt, static_cast<std::uint32_t>(jobBits.size()));
+        program.upload(useBits.data(), usesAt, static_cast<std::uint32_t>(useBits.size()));
+        program.groupedProducts(jobBits.data(), static_cast<std::uint32_t>(jobs.size() / 3), jobsAt, usesAt, some * chosen, latentsAt, some, hiddenAt, toAt, some * chosen);
+        program.download(toAt, got.data(), some * chosen * latent);
+        device.run(program);
+        return got;
+    };
+    const auto all = together(tokens);
+    std::printf("grouped experts: %u uses differ from the products token by token by %.2e\n", uses, difference(expected.data(), all.data(), all.size()));
+    expect(all == expected, "each token gets the bits it has alone, from either memory");
+    const auto few = together(3);
+    expect(std::ranges::equal(few, std::span(expected).first(few.size())), "whichever tokens share its group");
+    bool refused = false;
+    try {
+        (void)together(tokens, false, latentsAt);
+    }
+    catch (const std::exception&) {
+        refused = true;
+    }
+    expect(refused, "the outputs do not write over the inputs");
+    refused = false;
+    try {
+        if (slotOf[1] != 1) (void)together(tokens, true);
+        else refused = true;   // one memory, one arena: any order is that of the arenas
+    }
+    catch (const std::exception&) {
+        refused = true;
+    }
+    expect(refused, "the jobs come in the order of their slots");
+}
+
+const Scenario gpuGroupedExperts{"Experts grouped by token in a GPU program give each token the bits it has alone", [] {
+    given("every Vulkan adapter, experts in its cache and in the memory of the host, and tokens that share them", [] {
+        then("a token gets the same bits whatever it is grouped with", [&] { onEveryAdapter(groupedExperts<24, 64, 96, 70>); });
+        then("nor does it matter that a binding holds a single expert", [&] { onEveryAdapter(groupedExperts<6, 1024, 768, 20>, std::uint64_t{1} << 20); });
+    });
+}};
+
 /// Matrices that no binding of `device` holds whole, in the three kinds of storage: run() and a program give the products of the CPU.
 void splitMatrices(lm::compute::Device& device) {
     using namespace lm::kernels;
@@ -1216,6 +1323,7 @@ void rowsOfWorkgroups(int vulkanIndex) {
         denseProducts(*device);
         routedExperts([&] { return opened(rowsPerGroup); });
         routedSublayer(*opened(rowsPerGroup));   // whose dispatches are written by the device
+        groupedExperts<24, 64, 96, 70>(*opened(rowsPerGroup));
         if (rowsPerGroup == 1 || rowsPerGroup == 64) productsOfSeveralTokens(*opened(rowsPerGroup));   // the tiles follow either order of the sums
 
         // A last workgroup that is partial, and what follows the output, which a workgroup too many would write.
