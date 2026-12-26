@@ -15,6 +15,7 @@ module;
 #include <chrono>
 #include <cmath>
 #include <cstdint>
+#include <cstdlib>
 #include <cstring>
 #include <expected>
 #include <functional>
@@ -24,6 +25,7 @@ module;
 #include <stdexcept>
 #include <stop_token>
 #include <string>
+#include <string_view>
 #include <thread>
 #include <type_traits>
 #include <utility>
@@ -100,10 +102,22 @@ namespace {
             }
             catch (const std::exception&) {   // a lost device: what follows only gives back what the runtime still holds
             }
+            try {
+                if (copyStream != nullptr) drainCopies();
+            }
+            catch (const std::exception&) {
+            }
             for (ProgramSlot& slot : programSlots) {
                 context->dropEvent(slot.over);
                 for (streams::Event mark : slot.marks) context->dropEvent(mark);
+                for (streams::Event mark : slot.waits) context->dropEvent(mark);
             }
+            for (const Half& half : halves) {
+                context->dropEvent(half.filled);
+                context->dropEvent(half.read);
+            }
+            context->dropEvent(copiesOver);
+            context->closeStream(copyStream);
             context->dropEvent(expertOver);
             context->closeStream(expertStream);
             context->dropEvent(mainOver);
@@ -293,6 +307,7 @@ namespace {
         bool          integerDotProduct() const override { return context->traits().integerDot; }
         bool          productTiles() const override { return context->traits().manyVectors || context->traits().sharedVectors > 1; }
         std::uint32_t tilesFrom(bool) const override { return productTiles() ? 2 : 0; }   // as products() does
+        bool          groupedExperts(std::size_t, std::size_t) const override { return context->traits().groupedExperts; }
         std::uint32_t expertSlots() const override { return slotCount; }
 
         void configureExperts(std::size_t latentSize, std::size_t hiddenSize, float clamp, bool quantizeActivation, std::uint32_t slots, bool integer) override {
@@ -327,10 +342,56 @@ namespace {
                 slotCount += wanted;
                 total += wanted * slotBytes;
             }
-            begin();
-            for (std::size_t a = 0; a < expertArenas.size(); ++a) staging.as<std::uint64_t>()[a] = context->kernelAddress(expertArenas[a].as());
-            if (!expertArenas.empty()) context->copy(main, arenaTable.as(), staging.as(), expertArenas.size() * sizeof(std::uint64_t));
-            finishImmediate();
+            tellArenas();
+        }
+
+        std::vector<std::uint8_t*> hostBlocks(std::size_t bytes, std::size_t count) override {
+            if (!context->traits().groupedExperts || bytes == 0 || count == 0 || !hostArenas.empty() || std::getenv("LOCALMIND_NO_DRIVER_ARENA") != nullptr) return {};
+            // Blocks of the size of a slot are laid out as an arena of the cache, for the kernels to find the experts where they are.
+            const bool                 asSlots  = codeWords != 0 && bytes == slotSize() && !integerExperts;
+            const std::size_t          perPiece = asSlots ? slotsPerArena : std::max<std::size_t>(arenaBytes / bytes, 1);
+            std::vector<std::uint8_t*> blocks;
+            while (blocks.size() < count) {
+                const std::size_t here  = std::min(perPiece, count - blocks.size());
+                Memory            piece = Memory::onHost(*context, here * bytes);
+                if (!piece) {   // not enough: the caller has its own memory
+                    hostArenas.clear();
+                    return {};
+                }
+                for (std::size_t b = 0; b < here; ++b) blocks.push_back(piece.as(b * bytes));
+                hostArenas.push_back(std::move(piece));
+            }
+            if (asSlots) reachBlocks();
+            return blocks;
+        }
+        std::uint32_t hostSlot(const std::uint8_t* block) const override {
+            if (passingSlots == 0) return noSlot;
+            for (std::size_t a = 0; a < hostArenas.size(); ++a) {
+                const std::uint8_t* const at = hostArenas[a].as();
+                if (std::less<>{}(block, at) || !std::less<>{}(block, at + hostArenas[a].bytes())) continue;
+                const auto offset = static_cast<std::size_t>(block - at);
+                return offset % slotSize() != 0 ? noSlot : static_cast<std::uint32_t>((expertArenas.size() + a) * slotsPerArena + offset / slotSize());
+            }
+            return noSlot;
+        }
+
+        void exchangeExperts(std::span<const ExpertExchange> exchanges) override {
+            for (const ExpertExchange& e : exchanges)
+                if (e.slot >= slotCount || hostSlot(e.block) == noSlot) throw std::runtime_error("an exchange takes a slot of the cache and a block of the host");
+            const std::size_t bytes = slotSize();
+            for (std::size_t first = 0; first < exchanges.size(); first += passingSlots) {
+                const auto batch = exchanges.subspan(first, std::min<std::size_t>(passingSlots, exchanges.size() - first));
+                begin();
+                // On the stream of the products, after whatever still reads the slots or the experts on their way, and in the order given.
+                for (std::size_t i = 0; i < batch.size(); ++i) {
+                    void* const slot = slotAt(batch[i].slot);
+                    context->copy(main, passing.as(i * bytes), slot, bytes);
+                    context->copy(main, slot, batch[i].block, bytes);
+                    context->copy(main, batch[i].block, passing.as(i * bytes), bytes);
+                }
+                finishImmediate();
+                done.straight += batch.size();
+            }
         }
 
         void storeExperts(std::span<const ExpertUpload> uploads) override {
@@ -347,10 +408,15 @@ namespace {
                 const std::size_t count = std::min(perBatch, uploads.size() - done_);
                 begin();
                 for (std::size_t i = 0; i < count; ++i) {
-                    const ExpertUpload& u  = uploads[done_ + i];
+                    const ExpertUpload& u = uploads[done_ + i];
+                    if (inHostArena(u)) {   // as it is, in memory the device copies from
+                        context->copy(main, slotAt(u.slot), u.w1, slotBytes);
+                        ++done.straight;
+                        continue;
+                    }
                     std::uint8_t* const to = staging.as(i * slotBytes);
                     pack(to, u);
-                    context->copy(main, expertArenas[u.slot / slotsPerArena].as(u.slot % slotsPerArena * std::uint64_t{slotBytes}), to, slotBytes);
+                    context->copy(main, slotAt(u.slot), to, slotBytes);
                 }
                 finishImmediate();
             }
@@ -367,7 +433,7 @@ namespace {
             pendingExperts = 0;   // of a submission nobody collected: its outputs are not wanted
             expertTicket   = {};
             if (slots.empty()) return {};
-            if (std::ranges::any_of(slots, [this](std::uint32_t slot) { return slot >= slotCount; })) throw std::runtime_error("no such expert slot");
+            if (!std::ranges::all_of(slots, [this](std::uint32_t slot) { return reaches(slot); })) throw std::runtime_error("no such expert slot");
             auto run       = std::make_shared<ExpertRun>();
             run->slots     = slots;
             run->latent    = latentInput;
@@ -442,6 +508,8 @@ namespace {
             Memory                  uploads, downloads;
             streams::Event              over = nullptr;
             std::vector<streams::Event> marks;
+            std::vector<streams::Event> waits;       // around each wait for a copy, two by two, when they are measured
+            std::size_t                 waited = 0;  // of those, the ones of this program
             Run                     run;
             bool                    out = false;
         };
@@ -475,6 +543,16 @@ namespace {
         struct ExpertMatrix {
             std::uint32_t codes = 0, scales = 0, rows = 0, groups = 0;
         };
+        /// Experts of the host copied for a step: `slots` side by side from `at` (Passing of hip/grouped.hip).
+        struct Passing {
+            std::uint64_t at    = 0;
+            std::uint32_t count = 0, slots[16]{};
+        };
+        /// Half of the room of the experts on their way. The copies fill it while the products read the other one.
+        struct Half {
+            streams::Event filled = nullptr, read = nullptr;
+            bool           used   = false;   // `read` was recorded
+        };
         static constexpr std::uint32_t maxBatch          = 16;        // experts of one submission
         static constexpr std::uint32_t activationEntries = 1U << 15;  // every positive BF16 value
         static constexpr std::uint32_t maxActivations    = 4;         // clamps of the activation
@@ -501,6 +579,64 @@ namespace {
             std::memcpy(to + codes + scales, u.w2, codes);
             std::memcpy(to + 2 * codes + scales, u.scale2, scales);
         }
+        void* slotAt(std::uint32_t slot) const { return expertArenas[slot / slotsPerArena].as(slot % slotsPerArena * std::uint64_t{slotSize()}); }
+        /// Where the block of a slot that hostSlot() gave is, or null.
+        const void* blockAt(std::uint32_t slot) const {
+            const std::size_t arena = slot / slotsPerArena, at = slot % slotsPerArena * slotSize();
+            if (passingSlots == 0 || arena < expertArenas.size() || arena - expertArenas.size() >= hostArenas.size()) return nullptr;
+            const Memory& memory = hostArenas[arena - expertArenas.size()];
+            return at < memory.bytes() ? memory.as(at) : nullptr;
+        }
+        bool reaches(std::uint32_t slot) const { return slot < slotCount || blockAt(slot) != nullptr; }
+        /// Whether the four tensors of an expert follow one another in memory hostBlocks() gave.
+        bool inHostArena(const ExpertUpload& u) const {
+            const std::size_t codes = std::size_t{codeWords} * 4, scales = std::size_t{scaleWords} * 4;
+            if (u.scale1 != u.w1 + codes || u.w2 != u.scale1 + scales || u.scale2 != u.w2 + codes) return false;
+            return std::ranges::any_of(hostArenas, [&](const Memory& m) { return !std::less<>{}(u.w1, m.as()) && std::less<>{}(u.w1, m.as() + m.bytes()) && slotSize() <= static_cast<std::size_t>(m.as() + m.bytes() - u.w1); });
+        }
+
+        /// Gives the kernels the addresses of the arenas: those of the device, then those of the host.
+        void tellArenas() {
+            begin();
+            std::size_t told = 0;
+            for (const Memory& arena : expertArenas) staging.as<std::uint64_t>()[told++] = context->kernelAddress(arena.as());
+            for (const Memory& arena : hostArenas) staging.as<std::uint64_t>()[told++] = context->kernelAddress(arena.as());
+            if (told > 0) context->copy(main, arenaTable.as(), staging.as(), told * sizeof(std::uint64_t));
+            finishImmediate();
+        }
+        /// Makes the blocks slots that the kernels read, with room of the device for those a step copies first. Without that room they stay the
+        /// source of copies into the cache, and hostSlot() gives none of them.
+        void reachBlocks() {
+            if (expertArenas.empty() || expertArenas.size() + hostArenas.size() > Program::maxExpertArenas) return;
+            if ((expertArenas.size() + hostArenas.size()) * std::uint64_t{slotsPerArena} >= noSlot) return;
+            std::uint32_t slots = passingExperts;   // two halves
+            for (; slots >= 2; slots /= 2)
+                if (passing = Memory::onDevice(*context, slots * std::uint64_t{slotSize()}); passing) break;
+            if (!passing) return;
+            try {
+                copyStream = context->openStream();
+                copiesOver = context->makeEvent();
+                for (Half& half : halves) half.filled = context->makeEvent(), half.read = context->makeEvent();
+                tellArenas();
+            }
+            catch (const std::exception& error) {   // the experts are then computed as without these blocks
+                lostWhen(error);
+                passing = {};
+                return;
+            }
+            // To compare the two ways on one machine (docs/adr/0105): the copies in the stream of the products, and the time these wait.
+            const char* const asked = std::getenv("LOCALMIND_EXPERT_COPIES");
+            serialCopies            = asked != nullptr && std::string_view(asked).contains("serial");
+            timedCopies             = asked != nullptr && std::string_view(asked).contains("timed");
+            total += passing.bytes();
+            passingSlots = slots;
+        }
+        /// Waits for the copies of a step that did not come to its end: they still write the room of the experts on their way.
+        void drainCopies() {
+            context->record(copyStream, copiesOver);
+            context->wait(copiesOver);
+        }
+
         /// Before the processor writes in place: a write comes before whatever still runs, on either stream.
         void settle() {
             begin();
@@ -612,7 +748,104 @@ namespace {
             else
                 for (std::size_t v = 0; v < vectors; ++v) product(main, m, nullptr, x + v * m.columns, y + v * m.rows);
         }
-        Slots allSlots() const { return {context->kernelAddress(arenaTable.as()), slotCount, slotsPerArena, 2 * (codeWords + scaleWords)}; }
+        Slots allSlots() const { 
+            const std::size_t beyond = passingSlots == 0 ? 0 : (expertArenas.size() + hostArenas.size() - 1) * slotsPerArena + hostArenas.back().bytes() / slotSize();   // a router's table only gives slots that exist
+            return {context->kernelAddress(arenaTable.as()), std::max(slotCount, static_cast<std::uint32_t>(beyond)), slotsPerArena, 2 * (codeWords + scaleWords)};
+        }
+
+        /// Experts each computed for all the tokens that chose it. Those of the cache first, while the copies fill the first half of the room
+        /// of the others; then a half is computed while the other is filled. A half is filled once its last readers are over.
+        void groupedProducts(const Program::Step& step, const void* flag, ProgramSlot& slot) {
+            const auto*         at   = step.at;
+            const std::uint32_t uses = step.count, jobCount = at[5];
+            const auto          in   = [this](std::uint64_t address) { return work.as<float>(address * sizeof(float)); };
+            const auto          word = [&](std::uint32_t job, std::uint32_t i) { return std::bit_cast<std::uint32_t>(step.from[3 * std::size_t{job} + i]); };
+            const auto          product = [&](bool secondMatrix, std::uint32_t firstJob, std::uint32_t end, const Passing& from) {
+                std::uint32_t most = 0;
+                for (std::uint32_t j = firstJob; j < end; ++j) most = std::max(most, word(j, 2));
+                const float* const table = secondMatrix ? nullptr : expertTable;
+                const ExpertMatrix m     = secondMatrix ? second : first;
+                const std::uint32_t parts = groups(most, secondMatrix ? 4 : 8);
+                launch(main, secondMatrix ? "groupedLong" : "groupedShort", groups(m.rows, secondMatrix ? 2 : 1), (end - firstJob) * parts, flag, allSlots(), m, from, in(at[0] + 3 * std::uint64_t{firstJob}), parts,
+                       in(at[1] + (secondMatrix ? std::uint64_t{uses} : 0)), in(at[secondMatrix ? 3 : 2]), in(at[secondMatrix ? 4 : 3]), table);
+            };
+            const auto experts = [&](std::uint32_t firstJob, std::uint32_t end, const Passing& from) {
+                product(false, firstJob, end, from);
+                if (quantize) {
+                    const std::uint32_t use = word(firstJob, 1), blocks = (word(end - 1, 1) + word(end - 1, 2) - use) * (hidden / 32);
+                    float* const        raw = in(at[3] + std::uint64_t{use} * hidden);
+                    launch(main, "fakeQuantFp8", groups(blocks, 64), 1, flag, raw, raw, blocks, std::uint32_t{32});
+                }
+                product(true, firstJob, end, from);
+            };
+            struct Batch {
+                Passing       experts;
+                std::uint32_t firstJob = 0, end = 0;
+            };
+            std::uint32_t here = 0;   // jobs of the experts of the cache
+            while (here < jobCount && word(here, 0) < slotCount) ++here;
+            const std::uint32_t room = passingSlots / 2;
+            std::vector<Batch>  batches;
+            for (std::uint32_t j = here; j < jobCount; ++j) {
+                const std::uint32_t expert = word(j, 0);
+                if (j == here || expert != word(j - 1, 0)) {
+                    if (batches.empty() || batches.back().experts.count == room) batches.push_back({{context->kernelAddress(passing.as(batches.size() % 2 * room * slotSize())), 0, {}}, j, j});
+                    Passing& into             = batches.back().experts;
+                    into.slots[into.count++] = expert;
+                }
+                batches.back().end = j + 1;
+            }
+            const auto fill = [&](std::size_t b) {
+                if (b >= batches.size()) return;
+                Half&                 half = halves[b % 2];
+                const streams::Stream on   = serialCopies ? main : copyStream;
+                if (!serialCopies && half.used) context->follow(copyStream, half.read);
+                for (std::uint32_t i = 0; i < batches[b].experts.count; ++i) context->copy(on, passing.as((b % 2 * room + i) * slotSize()), blockAt(batches[b].experts.slots[i]), slotSize());
+                context->record(on, half.filled);
+                done.passed += batches[b].experts.count;
+            };
+            const auto mark = [&] {
+                if (!timedCopies) return;
+                if (slot.waited == slot.waits.size()) slot.waits.push_back(context->makeEvent());
+                context->stamp(main, slot.waits[slot.waited++]);
+            };
+            if (!serialCopies) fill(0);
+            if (here > 0) experts(0, here, {});
+            for (std::size_t b = 0; b < batches.size(); ++b) {
+                mark();
+                if (serialCopies) fill(b);
+                else {
+                    context->follow(main, halves[b % 2].filled);
+                    fill(b + 1);
+                }
+                mark();
+                experts(batches[b].firstJob, batches[b].end, batches[b].experts);
+                context->record(main, halves[b % 2].read);
+                halves[b % 2].used = true;
+            }
+        }
+        /// Refuses a step whose jobs are not as Program::groupedProducts asks, before anything is launched.
+        void verifyGrouped(const Program::Step& step) const {
+            const auto* at = step.at;
+            if (expertArenas.empty() || integerExperts || !context->traits().groupedExperts) throw std::runtime_error("this device computes no expert for several tokens at once");
+            struct Range {
+                std::uint64_t first, count;
+            };
+            const std::uint64_t n = step.count;
+            const Range jobs{at[0], 3 * std::uint64_t{at[5]}}, uses{at[1], 2 * n}, inputs_{at[2], std::uint64_t{at[6]} * latent}, activations_{at[3], n * hidden}, outputs{at[4], std::uint64_t{at[7]} * latent};
+            const auto  meet = [](const Range& a, const Range& b) { return a.first < b.first + b.count && b.first < a.first + a.count; };
+            for (const Range& read : {jobs, uses, inputs_})
+                if (meet(read, activations_) || meet(read, outputs)) throw std::runtime_error("grouped experts write over what they read");
+            if (meet(activations_, outputs)) throw std::runtime_error("grouped experts write over what they read");
+            const auto word = [&](std::uint32_t job, std::uint32_t i) { return std::bit_cast<std::uint32_t>(step.from[3 * std::size_t{job} + i]); };
+            std::uint64_t next = 0;
+            for (std::uint32_t j = 0; j < at[5]; ++j) {
+                if (!reaches(word(j, 0)) || (j > 0 && word(j, 0) < word(j - 1, 0)) || word(j, 1) != next || word(j, 2) == 0 || word(j, 2) > Program::usesPerJob)
+                    throw std::runtime_error("a job of grouped experts is out of range, or out of order");
+                next += word(j, 2);
+            }
+            if (next != n) throw std::runtime_error("the jobs of grouped experts do not make their uses");
+        }
 
         /// The table of the activation clamped at `scale`; made by the CPU kernel the first time it is asked for, so that the device gives its
         /// bits whatever the precision of its tanh. The first call for a scale waits for the device.
@@ -747,7 +980,7 @@ namespace {
                 verify(step, shapes, program.stops());
                 if ((step.kind == Kind::matvec || step.kind == Kind::matmat) && matrices.at(step.matrix.value).kind == MatrixKind::data) throw std::runtime_error("constants are not a matrix");
                 if (step.kind == Kind::routedProducts && (expertArenas.empty() || integerExperts || step.count > maxBatch)) throw std::runtime_error("a program computes float experts of a configured cache");
-                if (step.kind == Kind::groupedProducts) throw std::runtime_error("this device computes no expert for several tokens at once");
+                if (step.kind == Kind::groupedProducts) verifyGrouped(step);
                 if (step.kind == Kind::route && (step.gdp.keyDim & Program::routeImposed) != 0) throw std::runtime_error("the router of this device cannot be overruled");
                 if (step.kind == Kind::upload) uploaded += step.count;
                 if (step.kind == Kind::download) downloaded += step.count;
@@ -769,8 +1002,10 @@ namespace {
                 context->record(main, slot.over);
             }
             catch (const std::exception&) {   // what was launched may still read the buffers of the slot
-                slot.run = {};
+                slot.run    = {};
+                slot.waited = 0;
                 try {
+                    if (copyStream != nullptr) drainCopies();   // first: the products may follow them
                     context->record(main, slot.over);
                     context->wait(slot.over);
                 }
@@ -792,10 +1027,12 @@ namespace {
             seconds = {};
             try {
                 for (std::size_t i = 0; i + 1 < slot.run.marked.size(); ++i) seconds[slot.run.marked[i]] += context->secondsBetween(slot.marks[i], slot.marks[i + 1]);
+                for (std::size_t i = 0; i + 1 < slot.waited; i += 2) done.copyWait += context->secondsBetween(slot.waits[i], slot.waits[i + 1]);
             }
             catch (const std::exception&) {   // a runtime without the clock: no figure, but a result
                 seconds = {};
             }
+            slot.waited = 0;
             tickets.finished(slot.run.ticket);
         }
 
@@ -944,7 +1181,7 @@ namespace {
                 return;
             }
             case Kind::mixExperts: each("mixExperts", n, in(std::uint64_t{at[0]} + 2 * std::uint64_t{at[3]}), in(at[1]), in(at[2]), n, at[3]); return;
-            case Kind::groupedProducts: return;   // refused before anything is recorded
+            case Kind::groupedProducts: groupedProducts(step, flag, slot); return;
             case Kind::mark:
                 if (slot.run.marked.size() == slot.marks.size()) slot.marks.push_back(context->makeEvent());
                 context->stamp(main, slot.marks[slot.run.marked.size()]);
@@ -1045,6 +1282,13 @@ namespace {
         Memory                                           activations, expertInputs, expertOutputs, scratch, arenaTable;
         std::vector<float>                               activationScales;
         std::vector<Memory>                              expertArenas;
+        std::vector<Memory>                              hostArenas;         // blocks the engine fills, after those of the device in the table when slots reach them
+        Memory                                           passing;            // where a step copies experts of the host
+        std::uint32_t                                    passingSlots = 0;   // of both halves; 0: hostSlot() gives none
+        std::array<Half, 2>                              halves;
+        streams::Stream                                  copyStream = nullptr;
+        streams::Event                                   copiesOver = nullptr;
+        bool                                             serialCopies = false, timedCopies = false;
         const float*                                     expertTable = nullptr;
         ExpertMatrix                                     first, second;
         bool                                             shareExperts = false;
