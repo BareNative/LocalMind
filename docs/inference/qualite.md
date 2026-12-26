@@ -121,3 +121,18 @@ Les réponses aux questions ont été jugées avant que la règle de lecture ne 
 - **Il ne redonne pas non plus sa propre réponse** depuis son point de reprise, ce que la référence fait.
 
 L'écart n'apparaît donc que lorsque des jetons sont vérifiés ensemble, ce que les positions imposées, lues une à une, ne montrent pas. Sa cause n'est pas établie. Le binaire est celui du chemin HIP ci-dessus, employé avec Vulkan.
+
+### Le processeur contre Vulkan
+
+Le processeur est la référence de l'arithmétique ([ADR 0004](../adr/0004-chemin-de-reference-et-egalite-binaire.md)). Il l'est ici sur les trois prompts courts, sans les questions, avec Vulkan pour candidat ; verdict : **`fail`**.
+
+| Mesure | Vulkan contre le processeur | HIP contre Vulkan (travail entier) | Permis |
+|---|---:|---:|---:|
+| Divergence moyenne | **0,0199** | **0,0187** | 0,01 |
+| 99e centile | 0,148 | 0,173 | 0,2 |
+| Même choix | **94,8 %** | **94,3 %** | 97 % |
+| Hausse de la perte sur les textes de la source | 0,0010 | −0,0035 | 0,01 |
+
+Vulkan, le chemin par défaut des cartes, s'écarte donc du processeur autant que HIP s'écarte de Vulkan, et ne tiendrait pas non plus ces marges. Deux lectures sont possibles : les marges sont plus étroites que
+l'écart entre deux arithmétiques également justes, ou les deux chemins de la carte perdent un peu. La perte sur les textes de la source, qui ne bouge presque pas, va dans le sens de la première, sans la prouver.
+Les marges restent celles d'avant les essais ; les changer demanderait une nouvelle version du travail et ses propres raisons.
