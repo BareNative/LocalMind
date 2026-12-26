@@ -134,6 +134,13 @@ class Comparison(unittest.TestCase):
             self.assertEqual(told["executableSha256"], pairs.hashlib.sha256(b"one").hexdigest())
             self.assertRaises(SystemExit, pairs.described, {"name": "a", "command": ["bin/nothing"], "cwd": directory})
 
+    def test_a_port_that_is_taken_is_refused_even_by_a_server_that_is_not_ready(self):
+        with tempfile.TemporaryDirectory() as directory, socket.socket() as taken:
+            taken.bind(("127.0.0.1", 0))
+            taken.listen()
+            made = {**arm(directory, "a", 0.001), "port": taken.getsockname()[1]}
+            self.assertIn("already listens", pairs.round_of(made, [], 8, Path(directory) / "log")["failure"])
+
     def test_an_arm_does_not_choose_the_decoding(self):
         for chosen in ({"temperature": 1}, {"max_completion_tokens": 9}, {"messages": []}, {"stop": ["."]}):
             self.assertRaisesRegex(RuntimeError, "the workload does", pairs.ask, 1, "text", 8, "", chosen)

@@ -33,6 +33,7 @@ import platform
 import random
 import shutil
 import signal
+import socket
 import statistics
 import subprocess
 import sys
@@ -240,8 +241,11 @@ def is_ready(arm):
 class Server:
     def __init__(self, arm, log):
         self.arm = arm
-        if is_ready(arm):
-            raise RuntimeError(f"something already answers on port {arm['port']}")
+        # Whatever holds the port, ready or not: it could be measured in place of the server started here.
+        with socket.socket() as probe:
+            probe.settimeout(5)
+            if probe.connect_ex(("127.0.0.1", arm["port"])) == 0:
+                raise RuntimeError(f"something already listens on port {arm['port']}")
         self.before = [int(read(c / "mem_info_vram_used") or 0) for c in cards()]
         self.log = open(log, "ab")
         self.start = time.perf_counter()
@@ -250,9 +254,12 @@ class Server:
         self.sampler.start()
 
     def wait(self, limit=900):
-        while not is_ready(self.arm):
+        while True:
+            ready = is_ready(self.arm)
             if self.process.poll() is not None:
                 raise RuntimeError(f"the server stopped with status {self.process.returncode}")
+            if ready:
+                return
             if time.perf_counter() - self.start > limit:
                 raise RuntimeError(f"the server is not ready after {limit} s")
             time.sleep(0.2)

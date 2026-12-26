@@ -39,6 +39,7 @@ Chaque bras a son dossier de données : le profil d'experts de l'un ne sert pas 
 **Aucun préfixe réutilisé.** Le serveur dit combien de jetons il avait gardés (`usage.prompt_tokens_details.cached_tokens`) : autre chose que zéro est un échec de la
 mesure. S'il ne le dit pas aussi, à moins que le bras n'explique dans `noPrefixReuse` comment on le sait. Un nombre de jetons lus différent de celui du travail
 est un échec : ce ne serait pas le même prompt.
+Les modèles denses de LocalMind gardent le début commun du format de conversation : leurs requêtes sont donc refusées, pas mesurées. Cet outil compare des serveurs de Mistral 5 Nano.
 
 ## Les figures
 
