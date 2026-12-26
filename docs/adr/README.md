@@ -123,3 +123,4 @@ qui suit les choix existants n'en demande pas.
 | [0102](0102-lire-les-prompts-par-grands-morceaux.md) | Lire les prompts par grands morceaux, chaque expert calculé une fois pour les jetons qui le demandent | proposée |
 | [0103](0103-des-marges-de-qualite-avant-les-mesures-de-vitesse.md) | Juger ce qu'un chemin plus rapide calcule avant de comparer sa vitesse | proposée |
 | [0104](0104-lire-les-poids-une-fois-pour-plusieurs-vecteurs-sur-hip.md) | Lire les poids une fois pour plusieurs vecteurs sur HIP, sans les entrelacer | proposée |
+| [0105](0105-calculer-les-experts-de-l-hote-par-groupes-sur-hip.md) | Calculer les experts de l'hôte par groupes sur HIP, pendant que d'autres sont copiés | proposée |
