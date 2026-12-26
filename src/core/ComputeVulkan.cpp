@@ -1012,7 +1012,8 @@ namespace {
             const std::size_t own = expertArenas.size();
             if (integerExperts || own + hostRegions.size() > Program::maxExpertArenas || arenas.size() + own + hostRegions.size() >= 2 * maxArenas - 1) return;
             if ((own + hostRegions.size()) * std::uint64_t{slotsPerArena} >= noSlot) return;   // a slot is a 32-bit number
-            for (passingSlots = std::min(slotsPerArena, passingExperts) / 2 * 2; passing.buffer.buffer == VK_NULL_HANDLE; passingSlots = passingSlots / 4 * 2) {
+            // Two halves, or a single slot where a binding or the memory takes no more.
+            for (passingSlots = slotsPerArena == 1 ? 1 : std::min(slotsPerArena, passingExperts) / 2 * 2; passing.buffer.buffer == VK_NULL_HANDLE; passingSlots = passingSlots == 2 ? 1 : passingSlots / 4 * 2) {
                 if (passingSlots == 0) return;
                 try {
                     passing.buffer = makeBuffer(VkDeviceSize{passingSlots} * slotWords * 4, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_SRC_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT,
@@ -2264,7 +2265,7 @@ namespace {
                 for (std::uint32_t j = here; j < jobCount; ++j)
                     if (j > here && word(j, 0) == word(j - 1, 0)) ++moved.back().some;
                     else moved.push_back({word(j, 0), j, 1});
-                const std::uint32_t half = passingSlots / 2;
+                const std::uint32_t half = std::max(passingSlots / 2, 1u);
                 const auto          fill = [&](std::size_t from) {
                     const VkDeviceSize bytes = VkDeviceSize{slotWords} * 4;
                     for (std::size_t i = from; i < std::min(moved.size(), from + half); ++i)
@@ -2301,7 +2302,11 @@ namespace {
                 for (std::size_t from = 0; from < moved.size(); from += half) {
                     const auto batch = std::span(moved).subspan(from, std::min<std::size_t>(half, moved.size() - from));
                     between();
-                    fill(from + half);   // while this half is computed
+                    if (passingSlots > 1) fill(from + half);   // while this half is computed
+                    else if (from > 0) {                       // a single slot: one expert after the other
+                        fill(from);
+                        between();
+                    }
                     const auto all = [&](bool second) {
                         for (std::size_t i = 0; i < batch.size(); ++i) product(second, passingArena, batch[i].first, batch[i].some, static_cast<std::uint32_t>((from + i) % passingSlots));
                     };

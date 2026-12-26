@@ -977,8 +977,9 @@ const Scenario gpuRoutedSublayer{"Routed experts in one GPU program compute what
 }};
 
 /// Experts computed each once for all the tokens that chose it, against the same experts computed token by token (routedProducts).
+template <std::uint32_t experts, std::uint32_t latent, std::uint32_t hidden, std::uint32_t tokens>
 void groupedExperts(lm::compute::Device& device) {
-    constexpr std::uint32_t experts = 24, chosen = 5, latent = 64, hidden = 96, tokens = 70, uses = tokens * chosen;
+    constexpr std::uint32_t chosen = 5, uses = tokens * chosen;
     std::mt19937 random(29);
     device.configureExperts(latent, hidden, 4.0F, true, experts, false);
     if (!device.groupedExperts(latent, hidden)) {
@@ -1002,6 +1003,7 @@ void groupedExperts(lm::compute::Device& device) {
             std::ranges::copy(weights[e], blocks[e]);
             slotOf[e] = device.hostSlot(blocks[e]);
         }
+    std::printf("grouped experts: those of the host %s\n", slotOf[1] != 1 ? "in its memory" : "stored as the others");
     auto latents = drawn(random, std::size_t{tokens} * latent, 4.0F);
     lm::kernels::fakeQuantFp8(latents.data(), latents.size(), 32);
     std::vector<std::uint32_t> choice;   // expert 0 for every token: more uses than a job takes
@@ -1076,7 +1078,8 @@ void groupedExperts(lm::compute::Device& device) {
 
 const Scenario gpuGroupedExperts{"Experts grouped by token in a GPU program give each token the bits it has alone", [] {
     given("every Vulkan adapter, experts in its cache and in the memory of the host, and tokens that share them", [] {
-        then("a token gets the same bits whatever it is grouped with", [&] { onEveryAdapter(groupedExperts); });
+        then("a token gets the same bits whatever it is grouped with", [&] { onEveryAdapter(groupedExperts<24, 64, 96, 70>); });
+        then("nor does it matter that a binding holds a single expert", [&] { onEveryAdapter(groupedExperts<6, 1024, 768, 20>, std::uint64_t{1} << 20); });
     });
 }};
 
@@ -1320,7 +1323,7 @@ void rowsOfWorkgroups(int vulkanIndex) {
         denseProducts(*device);
         routedExperts([&] { return opened(rowsPerGroup); });
         routedSublayer(*opened(rowsPerGroup));   // whose dispatches are written by the device
-        groupedExperts(*opened(rowsPerGroup));
+        groupedExperts<24, 64, 96, 70>(*opened(rowsPerGroup));
         if (rowsPerGroup == 1 || rowsPerGroup == 64) productsOfSeveralTokens(*opened(rowsPerGroup));   // the tiles follow either order of the sums
 
         // A last workgroup that is partial, and what follows the output, which a workgroup too many would write.
