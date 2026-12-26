@@ -92,7 +92,7 @@ void usage() {
               "      [--cpu | --gpu <vulkan index>] [the settings below]\n"
               "\n"
               "  --replay-routes <file>         play a recording of routes against the cache policy (no model needed)\n"
-              "  --host-import [MiB]            what each GPU does of imported host memory, against the staged upload\n"
+              "  --host-import [MiB]            what each GPU does of host memory it allocates or imports, against the staged upload\n"
               "  --schedule-routes <file>       what coalescing, ordering and prefetch would have done on a recording\n"
               "\n"
               "  --read-capability <file|directory|owner/name>  what the files and their volume offer to expert reads\n"
