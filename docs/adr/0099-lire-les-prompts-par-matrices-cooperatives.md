@@ -50,10 +50,29 @@ Les tuiles ont été chronométrées par un autre programme, avant l'ADR 0081. L
 - **Une mesure à l'ouverture, comme `tilesFrom()`** : elle convient aux tuiles parce qu'elles ne changent aucun bit.
 - **Les mêmes produits pour les jetons générés** : un jeton seul y coûte le temps de 32, trois fois celui d'un `matvec`.
 
+## Mesures
+
+Mistral 5 Nano sur la même carte, prompt de 1 999 jetons par morceaux de 32, `--vram 26`, même profil d'experts à chaque course
+([mesures.md](../inference/mesures.md)). Cinq paires à ordre alterné, même binaire, avec et sans `LOCALMIND_NO_COOPMAT=1` (médianes) :
+
+| | Sans | Avec |
+|---|---:|---:|
+| Lecture du prompt | 60,4 jetons/s | 72,5 jetons/s |
+| Mixers GDP | 9,25 s | 5,64 s |
+| Experts partagés | 4,49 s | 2,51 s |
+| Attention creuse | 4,48 s | 4,45 s |
+| Experts routés | 14,9 s | 15,1 s |
+
+Les rapports des paires vont de 1,18 à 1,22, médiane 1,19. Les dix réponses de 24 jetons sont les mêmes, ce qui ne dit rien de la qualité
+sur un texte plus long ; le calcul reste à la même distance de celui du processeur (tests). Les experts manqués diffèrent de 0,3 % entre
+les bras : les derniers bits changent quelques routes.
+
 ## Conséquences
 
 - Un état gardé d'un tour précédent vient en partie de jetons générés, donc de `matvec` : relire toute la conversation depuis le début
   peut donner d'autres derniers bits que la reprendre.
 - Il existe deux arithmétiques d'un prompt selon l'appareil. Les écarts entre appareils existaient déjà (ADR 0035).
 - lavapipe n'offre pas ces types : la CI n'exécute que le repli. Les scénarios tournent sur une carte qui les a.
+- L'attention creuse n'y gagne rien : son temps est dans ses étapes par jeton. Dans les mixers, ce sont maintenant les trois étapes par
+  jeton de la récurrence qui dominent ; l'ADR 0091 est à mesurer de nouveau.
 - Seuls des pilotes RADV sur RDNA 4 ont été essayés.

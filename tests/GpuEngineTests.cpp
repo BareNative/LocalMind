@@ -231,6 +231,47 @@ void everyReading(const lm::model::ModelInfo& info, const Adapter& gpu) {
     expect(generate(*drafting, "When is the library open?") == generate(*cpu, "When is the library open?"), "with multi-token prediction, the same generation");
 }
 
+/// What follows a prompt does not depend on the chunks it was read in, a last one of a single token included: when a device has an
+/// arithmetic of its own for prompts, every token of them goes through it.
+void promptsInAnyChunk(const lm::model::ModelInfo& info, const Adapter& gpu) {
+    lm::engine::LoadOptions options;
+    options.gpu            = gpu.vulkanIndex;
+    options.deviceApi      = gpu.api;
+    options.devicePrograms = true;
+    const auto engine      = loadAsAsked(info, options);
+    const auto cpu         = loadAsAsked(info, {});
+    std::uint64_t made     = 0;   // products in the order of the device, one per matrix and token
+    const auto after       = [&made](lm::engine::Engine& of, std::size_t chunk) {
+        of.reset();
+        const auto before = of.deviceActivity().reordered;
+        of.setPromptChunk(chunk);
+        lm::engine::SamplingOptions sampling;
+        sampling.temperature = 0;
+        sampling.maxTokens   = 1;
+        of.generate({{"user", "A library opens at nine and closes at six. Readers may keep a book for three weeks, or for four when nobody waits for it. When is it open?"}}, sampling, [](const lm::engine::TokenEvent&) { return true; });
+        const Logits next{*of.forward(42, true)};
+        made = of.deviceActivity().reordered - before;
+        return next;
+    };
+    const auto reference = after(*cpu, 32);
+    const auto whole     = after(*engine, 32);
+    expect(difference(reference, whole) < 1e-3, "after a prompt, the logits of the CPU engine");
+    // The rounding to BF16 hides most differences of so small a model: the products are counted too, to know that no token of the
+    // prompt took another path.
+    const auto expected = made;
+    if (gpu.api == lm::compute::Api::vulkan) expect((expected > 0) == lm::compute::open(gpu.vulkanIndex)->reorderedProducts(), "the prompt goes through the products the device has for it");
+    for (const std::size_t chunk : {1U, 2U, 7U, 31U, 33U, 200U}) {
+        expect(after(*engine, chunk) == whole, "the same bits whatever the chunks of the prompt");
+        expect(made == expected, "every token goes through the same products, alone in its chunk or not");
+    }
+}
+
+const Scenario promptChunksOnGpu{"What follows a prompt read on a GPU does not depend on how the prompt was cut", [] {
+    given("every Vulkan adapter and a NemoChonk checkpoint of random weights", [&] {
+        then("chunks of 1 to 200 tokens leave the same state, bit for bit", [&] { onEveryAdapter(promptsInAnyChunk); });
+    });
+}};
+
 const Scenario mixersOnGpu{"The mixers on the GPU read tokens as the CPU engine does", [] {
     given("every Vulkan adapter and a NemoChonk checkpoint of random weights", [&] {
         then("with the recurrent state on the adapter, every reading gives the logits of the CPU engine", [&] { onEveryAdapter(everyReading); });
