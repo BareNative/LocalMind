@@ -41,7 +41,7 @@ function shown(setting, value) {
     if (setting.type === "device") return value === "cpu" ? "processeur" : `GPU ${value}`;
     if (setting.type === "choice") return choiceNames[value] ?? String(value);
     if (setting.id === "threads" || setting.id === "promptThreads") return value === 0 ? "automatique" : String(value);
-    if (setting.id === "rowsPerGroup" && value === 0) return "automatique";
+    if ((setting.id === "rowsPerGroup" || setting.id === "promptChunk") && value === 0) return "automatique";
     if (setting.id === "vramGiB" || setting.id === "expertRamGiB") return value === 0 || value == null ? "selon le plan" : `${fr.format(value)} Gio`;
     return `${fr0.format(value)}${setting.unit ? " " + setting.unit : ""}`;
 }

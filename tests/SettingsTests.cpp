@@ -101,7 +101,7 @@ const Scenario values{"A setting takes its own values only, and auto gives it ba
             chosen.parse("threads=auto");
             chosen.set("device", {});
             expect(!chosen.has("threads") && !chosen.has("device"), "auto and null give a setting back");
-            for (const auto* bad : {"threads=-1", "threads=2.5", "threads=many", "promptChunk=0", "draftTokens=4", "mtp=maybe", "prefetch=2", "device=gpu", "vramGiB=nan", "noSuch=1", "threads"})
+            for (const auto* bad : {"threads=-1", "threads=2.5", "threads=many", "promptChunk=-1", "draftTokens=4", "mtp=maybe", "prefetch=2", "device=gpu", "vramGiB=nan", "noSuch=1", "threads"})
                 expect(refused(bad), bad);
         });
     });

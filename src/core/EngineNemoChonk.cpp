@@ -32,6 +32,7 @@ module;
 #include <condition_variable>
 #include <cstdint>
 #include <cstring>
+#include <deque>
 #include <filesystem>
 #include <functional>
 #include <map>
@@ -244,6 +245,8 @@ namespace {
         std::vector<std::vector<float>> forwardMany(std::span<const std::int32_t> tokens) override;
         void                            rollBack(std::size_t kept) override;
         void                      setPromptChunk(std::size_t tokens) override { promptChunk = tokens; }
+        /// Tokens of a prompt read together: as asked, or what suits the way its experts are computed.
+        std::size_t               chunkOfPrompt(bool byGroups) const { return promptChunk != 0 ? promptChunk : byGroups ? groupedTokens : settings::usualPromptChunk; }
         Stats                     generate(const std::vector<ChatMessage>& messages, const SamplingOptions& options, const std::function<bool(const TokenEvent&)>& onToken) override;
         const Tokenizer&          tokenizer() const override { return *tokens; }
         Stats                     stats() const override { return withMemory(counters); }
@@ -267,6 +270,8 @@ namespace {
                 .set("expertArenaFromDriver", store && store->inGivenMemory())
                 .set("missingExperts", missingExpertsNames[static_cast<std::size_t>(missingExperts)])
                 .set("missingExpertsMeasured", Json::object().set("processorSeconds", missedByProcessor).set("linkSeconds", missedOverLink))
+                .set("promptChunk", static_cast<std::uint64_t>(chunkOfPrompt(groups())))
+                .set("groupedTokens", static_cast<std::uint64_t>(groups() ? groupedTokens : 0))
                 .set("threads", kernels::threads())
                 .set("integerExperts", integerExperts)
                 .set("integerKernel", integerExperts ? kernels::integerPathName(kernels::integerPath()) : "")
@@ -395,6 +400,7 @@ namespace {
         /// Floats a row of the three caches takes on the device.
         std::size_t                  cacheRowFloats() const { return 2 * (g.headDim / 4 + 2) + g.indexDim / 4 + 1; }
         std::size_t                  attentionPiece(std::size_t capacity) const;
+        static constexpr std::size_t groupedUses = 512;   // uses of experts whose hidden values the working memory holds at once
         static constexpr std::size_t devicePiece = 32;   // tokens a mixer program takes at once: what the working memory holds
 
         /// Brings the state to the longest usable prefix of `prompt` and returns its length.
@@ -403,7 +409,7 @@ namespace {
         /// The blocks on the host path, for one token or several: each sublayer for all of them, then the next. `state` holds their
         /// residual streams, one token after the other. One token goes through the kernels of a token, which are the reference
         /// (ADR 0004), and its experts may start before the mixer. With `journaled`, what rollBack() needs is kept.
-        void        layerByLayer(std::size_t count, float* state, bool journaled);
+        bool        layerByLayer(std::size_t count, float* state, bool journaled);
         struct Walk;
         /// The sublayers of a block, in the order of their list.
         void        runBlock(Block& b, std::int32_t layer, Walk& walk);
@@ -412,7 +418,8 @@ namespace {
         /// Whether its program takes the residual streams: it writes the update before it, reads, computes and writes its own.
         static bool takesStreams(const Block& b, const Sublayer& sublayer) { return sublayer.kind == Sublayer::Kind::feedForward && b.feedForwardOnDevice; }
         /// With `logitsOut`: the logits after each token too, and what rollBack() needs is kept.
-        void        forwardChunk(std::span<const std::int32_t> chunk, std::vector<std::vector<float>>* logitsOut = nullptr);
+        /// False when stopPrompt said to stop: the state is then lost, unless the caller puts one back.
+        bool        forwardChunk(std::span<const std::int32_t> chunk, std::vector<std::vector<float>>* logitsOut = nullptr);
         /// Copies the recurrent state (memory then convState of every GDP block, in order) to `into`.
         void        copyRecurrent(std::vector<float>& into) const;
         /// Puts the states of the sparse attention caches and of the drafter back to `length` tokens of `fed`.
@@ -536,9 +543,18 @@ namespace {
         void collectCached(const std::vector<std::uint32_t>& cached, std::vector<float>& outputs);
         /// With `held`: the experts of `missing`, in its order, as the store holds them; else they are asked for again.
         void admit(Block& b, std::size_t layer, const std::vector<std::uint32_t>& order, const std::vector<std::uint32_t>& missing, const experts::Store::Batch* held);
+        /// Whether the device computes all the experts of a prompt, each once for the tokens of a chunk that chose it.
+        bool groups() const { return groupedTokens != 0 && missingExperts == MissingExperts::inPlace; }
+        /// The working memory routedExpertsGrouped() takes for `count` tokens, in floats.
+        std::size_t groupedFloats(std::size_t count) const;
+        /// The routed experts of `count` tokens of a prompt, those from `first` on in its chunk.
+        void        routedExpertsGrouped(Block& b, std::size_t count, const float* in, float* out, std::size_t first);
+        /// The experts a prompt missed are offered to the cache once, by what the whole of it asked of them.
+        void admitPrompt(const std::vector<std::vector<std::uint32_t>>& before);
         /// Takes into the cache those of the missed experts of a layer it admits: each changes places with the expert whose slot it takes,
         /// so that the arena and the cache together lose none. The device makes the exchanges at settleExchanges().
         void admitFromArena(std::size_t layer, const std::vector<std::uint32_t>& order, const std::vector<std::uint32_t>& missing);
+        void exchangeWithArena(std::span<const expertcache::Taken> taken);
         void settleExchanges();
         /// The experts of a stopped program that the cache lacks are brought into the arena, where the device reads them.
         void fetchMissing(std::size_t block, const std::vector<std::uint32_t>& order);
@@ -625,6 +641,10 @@ namespace {
         MissingExperts                                    missingExperts = MissingExperts::processor;   // never `automatic` once loaded
         double                                            missedByProcessor = 0, missedOverLink = 0;    // seconds measured at load; 0: not measured
         std::vector<compute::Device::ExpertExchange>      exchanges;   // decided, not made yet
+        std::size_t                                       groupedTokens = 0;        // what the working memory holds for routedExpertsGrouped(); 0: none
+        bool                                              groupsAsked   = false;    // at load: whether that room is worth taking
+        bool                                              groupedPrompt = false;    // while such a prompt is read, but for its last token
+        std::function<bool()>                             stopPrompt;               // asked between two layers of a chunk; empty: it is read to its end
         experts::Traffic                                  storeBefore;   // what the store had read when the figures started
         std::uint32_t                                     matricesOnDevice = 0;
         // Expert cache: which slot of the device memory holds which (layer, expert); filled on demand.
@@ -694,7 +714,7 @@ namespace {
         /// (compute::Device::reorderedProducts(), docs/adr/0099). Every one of them does, so that an answer does not depend on how its prompt
         /// was cut; the last token of a prompt and those generated keep the order of matvec.
         bool                                    readingPrompt = false;
-        std::size_t                             promptChunk = settings::defaultPromptChunk;   // tokens of the prompt processed together; 0 or 1: one by one
+        std::size_t                             promptChunk = settings::defaultPromptChunk;   // tokens of the prompt processed together; 0: chunkOfPrompt() chooses
         /// The state after a prefix every conversation of a client starts with (the system prompt, the tools, the settings), kept
         /// to come back to when another conversation, or this one again, starts with it.
         struct Snapshot {
@@ -1330,7 +1350,9 @@ namespace {
                 Block& b = drafter->block;
                 for (Matrix* m : {&drafter->input, &b.wq, &b.wk, &b.wv, &b.wo, &b.indexQuery, &b.indexKey, &b.indexHeadWeights, &b.w1, &b.w2, &b.gate, &b.down, &b.up}) upload(*m, budget);
             }
+            groupsAsked = options.expertArenaBytes > 0 && !integerExperts && (options.missingExperts == MissingExperts::automatic || options.missingExperts == MissingExperts::inPlace);
             if (devicePrograms) placePrograms(budget, std::min<std::size_t>(deviceCachePositions, g.maxPositions));
+            if (groupsAsked && groupedTokens != 0) budget -= std::min<std::uint64_t>(budget, compute::Device::passingExperts * bytesPerExpert());   // on their way from the arena
             // What is left of the budget becomes the expert cache. Unless it holds every expert, it starts empty and
             // fills as the router asks: no waiting at load, and the cache holds what this conversation uses.
             const std::uint64_t expertBytes = g.expertHidden * g.latent + g.expertHidden * g.latent / 16;
@@ -1723,6 +1745,14 @@ namespace {
         const std::size_t   alone = piece;
         if (!integerExperts && std::ranges::any_of(blocks, [](const Block& b) { return b.mixture(); })) piece = std::max(piece, devicePiece * expertRow());
         if (total() > budget) piece = alone;
+        groupedTokens = 0;
+        if (groupsAsked && whole && device->groupedExperts(g.latent, g.expertHidden))   // the experts of a long prompt: as many tokens together as there is room for
+            for (std::size_t tokens = settings::groupedPromptChunk; tokens >= devicePiece && groupedTokens == 0; tokens /= 2) {
+                const std::size_t without = std::exchange(piece, std::max(piece, groupedFloats(tokens)));
+                // No more than a sixteenth of what the experts would have.
+                if (total() + 15 * (groupedFloats(tokens) * sizeof(float)) <= budget) groupedTokens = tokens;
+                else piece = without;
+            }
         const std::uint64_t bytes = total();
         if (bytes > budget) {
             // The caches are what takes room: shorter ones first, then none, rather than leave the other sublayers on the host.
@@ -1767,7 +1797,8 @@ namespace {
             for (std::size_t i = 0; i < kept && recurrent > 0; ++i) journalStores.push_back(device->addStore(1 + recurrent));
         }
         catch (const std::exception&) {
-            budget = 0;   // the device is full: these steps stay on the host, and the experts too
+            budget        = 0;   // the device is full: these steps stay on the host, and the experts too
+            groupedTokens = 0;
             return;
         }
         compute::Address at = 1;
@@ -2402,6 +2433,10 @@ namespace {
         const std::uint32_t budget = replacementsLeft;
         const auto          taken  = cache.admit(layer, order, there, replacementsLeft, [this](std::uint32_t key) { return worth(key); });
         if (recorder) recorder->admit(routing, layer, order, there, budget, taken);
+        exchangeWithArena(taken);
+    }
+
+    void NemoChonk::exchangeWithArena(std::span<const expertcache::Taken> taken) {
         for (const auto& t : taken) {
             std::uint32_t slot = expertcache::noKey;
             store->locate(t.key, {&slot, 1});
@@ -2970,6 +3005,196 @@ namespace {
         countStorageReads();
     }
 
+    std::size_t NemoChonk::groupedFloats(std::size_t count) const {
+        const std::size_t k = g.expertsPerToken, uses = count * k, partials = 2 * ((g.latent + 63) / 64);
+        const auto        woven = [&](std::size_t columns) { return compute::Program::wovenFloats(static_cast<std::uint32_t>(count), static_cast<std::uint32_t>(columns)); };
+        return std::max(count * (g.dim + g.experts + g.latent) + woven(g.dim),
+                        count * (4 * g.latent + g.dim + partials) + woven(g.latent) + 6 * uses + std::min(uses, groupedUses) * g.expertHidden + uses * g.latent + 48);   // and what aligns each area
+    }
+
+    /// The routed experts of up to groupedTokens tokens, on the device whichever memory holds them: each expert reads its weights once for
+    /// the tokens that chose it, over the link when the cache lacks it (docs/adr/0102). What a token gets depends on no other.
+    void NemoChonk::routedExpertsGrouped(Block& b, std::size_t count, const float* in, float* out, std::size_t firstOfChunk) {
+        const auto            u     = [](std::size_t v) { return static_cast<std::uint32_t>(v); };
+        const auto            layer = static_cast<std::size_t>(b.moeIndex);
+        const std::size_t     k = g.expertsPerToken, latent = g.latent;
+        scratch::Arena::Frame frame(temporaries);
+        const auto            routerLogits = frame.floats(count * g.experts), latents = frame.floats(count * latent), weights = frame.floats(count * k);
+        {
+            const compute::Address inAt = deviceScratch, logitsAt = inAt + u(count * g.dim), downAt = logitsAt + u(count * g.experts), wovenAt = downAt + u(count * latent);
+            compute::Program       program;
+            program.upload(in, inAt, u(count * g.dim));
+            program.matmat(b.gate.onDevice, inAt, logitsAt, u(count), 0, 0, wovenAt, false, readingPrompt);
+            program.matmat(b.down.onDevice, inAt, downAt, u(count), 0, 0, wovenAt, false, readingPrompt);
+            program.download(logitsAt, routerLogits.data(), u(count * g.experts));
+            program.download(downAt, latents.data(), u(count * latent));
+            submit(program);
+        }
+        std::vector<std::vector<std::uint32_t>> orders(count);
+        struct Asked {
+            std::uint32_t              expert = 0, slot = 0;
+            std::vector<std::uint32_t> places;   // token * k + position among its experts
+        };
+        std::vector<Asked> held, away;   // by the cache, and by it not
+        {
+            std::vector<std::vector<std::uint32_t>> places(g.experts);
+            std::vector<float>                      weight, input;
+            for (std::size_t t = 0; t < count; ++t) {
+                routing = fed.size() + firstOfChunk + t;
+                input.assign(latents.data() + t * latent, latents.data() + (t + 1) * latent);
+                choose(b, routerLogits.data() + t * g.experts, orders[t], weight, input);
+                std::ranges::copy(input, latents.data() + t * latent);
+                std::ranges::copy(weight, weights.data() + t * k);
+                std::vector<std::uint32_t> cached, missing;
+                (void)findCached(layer, orders[t], cached, missing);
+                if (insight) insight->experts(routing, layer, orders[t], weight, cached);
+                for (std::size_t j = 0; j < k; ++j) places[orders[t][j]].push_back(u(t * k + j));
+            }
+            for (std::uint32_t e = 0; e < g.experts; ++e) {
+                if (places[e].empty()) continue;
+                const auto slot = cache.slotOf(layer, e);
+                (slot >= 0 ? held : away).push_back({e, static_cast<std::uint32_t>(slot), std::move(places[e])});
+            }
+        }
+        counters.expertBytesRam += away.size() * bytesPerExpert();   // each is read once for the tokens that chose it
+
+        compute::Address at   = deviceScratch;
+        const auto       take = [&](std::size_t floats) {
+            const compute::Address here = (at + 3) / 4 * 4;   // the products of the experts load four values at a time
+            at = here + u(floats);
+            return here;
+        };
+        const std::size_t uses = count * k, partials = 2 * ((latent + 63) / 64);
+        const auto latentsAt = take(count * latent), weightsAt = take(uses), jobsAt = take(3 * uses), usesAt = take(2 * uses), hiddenAt = take(std::min(uses, groupedUses) * g.expertHidden),
+                   outputsAt = take(uses * latent), mixedAt = take(count * latent), normedAt = take(count * latent), quantAt = take(count * latent), partialsAt = take(count * partials),
+                   wovenAt = take(compute::Program::wovenFloats(u(count), u(latent))), outAt = take(count * g.dim);
+        std::size_t                     jobsPlaced = 0, usesPlaced = 0;   // in the tables of the device: a step writes over none of another
+        std::deque<std::vector<float>>  tables;                           // until their programs are over
+        /// The products of `some` experts, in the order of their slots.
+        const auto append = [&](compute::Program& program, std::vector<Asked*> some) {
+            std::ranges::sort(some, {}, [](const Asked* a) { return a->slot; });
+            std::vector<float>         jobs;
+            std::vector<std::uint32_t> places;
+            const auto close = [&] {
+                if (places.empty()) return;
+                auto& job  = tables.emplace_back(std::move(jobs));
+                auto& rows = tables.emplace_back();
+                for (const auto place : places) rows.push_back(std::bit_cast<float>(u(place / k)));
+                for (const auto place : places) rows.push_back(std::bit_cast<float>(place));
+                const auto jobsHere = jobsAt + u(3 * jobsPlaced), usesHere = usesAt + u(2 * usesPlaced);
+                program.upload(job.data(), jobsHere, u(job.size()));
+                program.upload(rows.data(), usesHere, u(rows.size()));
+                program.groupedProducts(job.data(), u(job.size() / 3), jobsHere, usesHere, u(places.size()), latentsAt, u(count), hiddenAt, outputsAt, u(uses));
+                jobsPlaced += job.size() / 3;
+                usesPlaced += places.size();
+                jobs = {};
+                places.clear();
+            };
+            for (const Asked* asked : some)
+                for (std::size_t from = 0; from < asked->places.size();) {
+                    if (places.size() == groupedUses) close();
+                    const std::size_t here = std::min({asked->places.size() - from, std::size_t{compute::Program::usesPerJob}, groupedUses - places.size()});
+                    for (const std::uint32_t word : {asked->slot, u(places.size()), u(here)}) jobs.push_back(std::bit_cast<float>(word));
+                    places.insert(places.end(), asked->places.begin() + static_cast<std::ptrdiff_t>(from), asked->places.begin() + static_cast<std::ptrdiff_t>(from + here));
+                    from += here;
+                }
+            close();
+        };
+        std::vector<Asked*> ready;
+        for (Asked& asked : held) ready.push_back(&asked);
+        bool       begun = false;
+        const auto begin = [&](compute::Program& program) {
+            if (!std::exchange(begun, true)) program.upload(latents.data(), latentsAt, u(count * latent));
+        };
+        // As many of the absent experts at a time as the arena holds; the device computes those it can reach while the others are read.
+        compute::Program last;
+        std::size_t      from = 0;
+        do {
+            const std::size_t          some = std::min(store->capacity(), away.size() - from);
+            const bool                 ends = from + some == away.size();
+            std::vector<std::uint32_t> keys, where(some);
+            for (std::size_t i = 0; i < some; ++i) keys.push_back(u(layer * g.experts + away[from + i].expert));
+            experts::Store::Batch batch;
+            if (some > 0) batch = store->request(keys, heat());
+            for (std::size_t i = 0; i < some; ++i) store->locate(keys[i], {&where[i], 1});
+            std::vector<Asked*> late;
+            for (std::size_t i = 0; i < some; ++i) {
+                if (where[i] == expertcache::noKey) {
+                    late.push_back(&away[from + i]);
+                    continue;
+                }
+                away[from + i].slot = arenaSlots[where[i]];
+                ready.push_back(&away[from + i]);
+            }
+            std::optional<execution::Ticket> sent;
+            if (!late.empty() && !ready.empty()) {
+                compute::Program first;
+                begin(first);
+                append(first, std::exchange(ready, {}));
+                sent = device->submit(first);
+            }
+            {
+                const auto wait = late.empty() ? probe.aside(probe.here(), timeline::Kind::work, timeline::Queue::engine) : probe.wait(timeline::Queue::storage);
+                bool       lost = false;
+                for (std::size_t i = 0; i < some; ++i) {
+                    lost = batch.wait(i) == nullptr || lost;
+                    if (where[i] != expertcache::noKey || lost) continue;
+                    store->locate(keys[i], {&where[i], 1});
+                    away[from + i].slot = arenaSlots[where[i]];
+                }
+                if (lost && sent) waitFor(*sent);
+                checkRead(lost);
+            }
+            ready.insert(ready.end(), late.begin(), late.end());
+            compute::Program  between;
+            compute::Program& program = ends ? last : between;
+            begin(program);
+            append(program, std::exchange(ready, {}));
+            if (ends) {
+                program.upload(weights.data(), weightsAt, u(uses));
+                for (std::size_t t = 0; t < count; ++t) {
+                    program.mixExperts(weightsAt + u(t * k) - 2 * u(k), outputsAt + u(t * k * latent), u(k), u(latent), mixedAt + u(t * latent));   // it reads the weights after two other lists
+                    program.rmsNorm(b.latentGain, mixedAt + u(t * latent), normedAt + u(t * latent), partialsAt + u(t * partials), u(latent), g.normEpsilon);
+                }
+                const bool rounded = b.up.scaled && quantize;
+                if (rounded) program.fakeQuantFp8(normedAt, quantAt, u(count * latent));
+                program.matmat(b.up.onDevice, rounded ? quantAt : normedAt, outAt, u(count), 0, 0, wovenAt, true, readingPrompt);
+                program.download(outAt, out, u(count * g.dim));
+            }
+            if (sent) waitFor(*sent);
+            submit(program);   // and waits: the arena may then give up what it held
+            from += some;
+        } while (from < away.size());
+
+        for (std::size_t t = 0; t < count; ++t) {
+            for (const auto e : orders[t]) ++usage[layer][e];
+            if (recorder) recorder->use(layer, orders[t]);
+        }
+        counters.expertReads += uses;
+        counters.expertBytes += uses * bytesPerExpert();
+        counters.cacheSlots = u(cache.slots());
+        counters.cacheUsed  = u(cache.used());
+        countStorageReads();
+    }
+
+    void NemoChonk::admitPrompt(const std::vector<std::vector<std::uint32_t>>& before) {
+        // Reading an expert in place costs a third of an exchange, so that few of them pay for theirs: those asked for the most.
+        constexpr std::size_t      most = 256;
+        std::vector<std::uint32_t> wanted, slots(g.experts);
+        for (std::size_t layer = 0; layer < usage.size(); ++layer) {
+            store->locate(static_cast<std::uint32_t>(layer * g.experts), slots);
+            for (std::size_t e = 0; e < g.experts; ++e) {
+                const auto key = static_cast<std::uint32_t>(layer * g.experts + e);
+                if (usage[layer][e] != before[layer][e] && slots[e] != expertcache::noKey && !cache.holds(key)) wanted.push_back(key);
+            }
+        }
+        if (wanted.empty()) return;
+        const auto taken = cache.admitTogether(wanted, most, [this](std::uint32_t key) { return worth(key); });
+        if (recorder) recorder->together(wanted, most, taken);
+        exchangeWithArena(taken);
+        settleExchanges();
+    }
+
     // --- Forward ----------------------------------------------------------------------------------------------------
 
     const std::vector<float>* NemoChonk::forward(std::int32_t token, bool wantLogits) {
@@ -3013,13 +3238,15 @@ namespace {
     /// Feeds several tokens of a prompt (no logits wanted) layer by layer: the recurrence of the linear attention and the causal
     /// sparse attention still go token by token inside a layer, so the result is the one of feeding them one at a time, but the
     /// routed experts the chunk needs are read once for all its tokens.
-    void NemoChonk::layerByLayer(std::size_t count, float* state, bool journaled) {
+    bool NemoChonk::layerByLayer(std::size_t count, float* state, bool journaled) {
         const std::size_t width = streams * g.dim;
         Walk              walk(*this, count, state, journaled);
         for (std::size_t i = 0; i < blocks.size(); ++i) {
+            if (stopPrompt && stopPrompt()) return false;
             runBlock(blocks[i], static_cast<std::int32_t>(i), walk);
             for (std::size_t t = 0; insight && t < count; ++t) show(fed.size() + t, i, state + t * width);
         }
+        return true;
     }
 
     void NemoChonk::runBlock(Block& b, std::int32_t layer, Walk& walk) {
@@ -3054,7 +3281,7 @@ namespace {
             for (std::size_t t = 0; t < walk.count; ++t) readDue(t);
         });
         // The router reads the input of the block, not what the mixer makes of it: the experts can start before the mixer.
-        if (walk.count == 1 && helper && !b.drafter)
+        if (walk.count == 1 && helper && !b.drafter && !groupedPrompt)
             for (std::size_t s = 0; s < b.sublayers.size(); ++s)
                 if (b.sublayers[s].kind == Sublayer::Kind::routedExperts) timedAs(b.sublayers[s].kind, [&] { beginExperts(b, inputOf(s), walk.routed.emplace(), true); });
         walk.joined = walk.pending = nullptr;
@@ -3102,6 +3329,10 @@ namespace {
             else sparseAttentionChunk(b, count, in, out);
             return;
         case Sublayer::Kind::routedExperts:
+            if (!b.drafter && groupedPrompt) {
+                for (std::size_t first = 0; first < count; first += groupedTokens) routedExpertsGrouped(b, std::min(groupedTokens, count - first), in + first * g.dim, out + first * g.dim, first);
+                return;
+            }
             if (!one) return routedExpertsChunk(b, count, in, out);
             if (!walk.routed) beginExperts(b, in, walk.routed.emplace(), false);
             {
@@ -3120,7 +3351,7 @@ namespace {
         }
     }
 
-    void NemoChonk::forwardChunk(std::span<const std::int32_t> chunk, std::vector<std::vector<float>>* logitsOut) {
+    bool NemoChonk::forwardChunk(std::span<const std::int32_t> chunk, std::vector<std::vector<float>>* logitsOut) {
         const std::size_t count = chunk.size();
         if (fed.size() + count > g.maxPositions) throw std::runtime_error("the context window of " + std::to_string(g.maxPositions) + " tokens is full");
         for (const auto token : chunk) (void)embeddingOf(token);
@@ -3155,7 +3386,7 @@ namespace {
                 if (drafter) journal.hidden[t] = drafter->hidden;
             }
             journal.tokens = count;
-            return;
+            return true;
         }
         const std::size_t   width = streams * g.dim;
         std::vector<float>  state(count * width);
@@ -3165,7 +3396,7 @@ namespace {
                 for (std::size_t i = 0; i < g.dim; ++i) state[t * width + s * g.dim + i] = bf16ToFloat(row[i]);
         }
         if (insight) showTokens(chunk);
-        layerByLayer(count, state.data(), logitsOut != nullptr);
+        if (!layerByLayer(count, state.data(), logitsOut != nullptr)) return false;
         if (insight) insight->end();
         if (drafter) {
             journal.hidden.resize(count);
@@ -3179,7 +3410,7 @@ namespace {
         midToken                     = false;
         counters.attentionCacheBytes = 0;
         for (const Block* b : cachedBlocks()) counters.attentionCacheBytes += b->keys.bytes() + b->values.bytes() + b->indexKeys.bytes();
-        if (logitsOut == nullptr) return;
+        if (logitsOut == nullptr) return true;
 
         const Timer        timer(counters.headSeconds);
         const auto         head_ = probe.part(timeline::Segment::head);
@@ -3190,6 +3421,7 @@ namespace {
         for (std::size_t t = 0; t < count; ++t)
             (*logitsOut)[t].assign(all.begin() + static_cast<std::ptrdiff_t>(t * g.vocabulary), all.begin() + static_cast<std::ptrdiff_t>((t + 1) * g.vocabulary));
         journal.tokens = count;
+        return true;
     }
 
     std::vector<std::vector<float>> NemoChonk::forwardMany(std::span<const std::int32_t> tokensIn) {
@@ -3311,14 +3543,24 @@ namespace {
         if (boundary < 16 || boundary + 1 >= n) boundary = 0;   // too short to be worth keeping, or nothing follows it
         done = from;
         const struct Reading {   // also when a chunk throws
-            bool& flag;
-            ~Reading() { flag = false; }
-        } reading{readingPrompt};
+            NemoChonk& engine;
+            ~Reading() {
+                engine.readingPrompt = engine.groupedPrompt = false;
+                engine.stopPrompt                           = {};
+            }
+        } reading{*this};
+        // Short prompts too: where the link beats the processor for the experts of one token, it does for those that several share.
+        const bool                              byGroups = groups();
+        std::vector<std::vector<std::uint32_t>> asked;    // of the experts, before this prompt
+        std::vector<float>                      before;   // the recurrent state at the start of a chunk
+        if (byGroups) asked = usage;
         while (done < n) {
             readingPrompt = device && device->reorderedProducts() && done + 1 < n;
+            groupedPrompt = byGroups && done + 1 < n;
             if (options.cancelled && options.cancelled()) return;
             if (boundary != 0 && done == boundary) takeSnapshot(prompt, boundary);
             if (done + 1 == n) {
+                if (byGroups) admitPrompt(asked);
                 // The next turn starts with this prompt, but not with what follows: the chat format drops the reasoning
                 // from the history. Saved before the last token, so that the same prompt can also be answered again.
                 saveCheckpoint();
@@ -3327,10 +3569,23 @@ namespace {
                 continue;
             }
             // A caller may ask more than the settings offer: the temporaries of a chunk grow with it.
-            std::size_t end = std::min<std::size_t>(done + std::clamp<std::size_t>(promptChunk, 1, settings::maxPromptChunk), n - 1);
+            std::size_t end = std::min<std::size_t>(done + std::clamp<std::size_t>(chunkOfPrompt(byGroups), 1, settings::maxPromptChunk), n - 1);
             if (boundary > done) end = std::min(end, boundary);
-            if (end - done == 1 && !readingPrompt) next = forward(prompt[done], false);   // a token alone in its chunk still goes through the products of a prompt
-            else forwardChunk(std::span<const std::int32_t>(prompt.data() + done, end - done));
+            const std::span<const std::int32_t> chunk(prompt.data() + done, end - done);
+            if (chunk.size() == 1 && !readingPrompt && !byGroups) next = forward(prompt[done], false);   // a token alone in its chunk still goes through the products of a prompt
+            else if (chunk.size() > settings::usualPromptChunk && options.cancelled) {
+                // Seconds of work: a request to stop does not wait for its end, and leaves the state where the chunk found it.
+                copyRecurrent(before);
+                stopPrompt = options.cancelled;
+                if (!forwardChunk(chunk)) {
+                    restoreRecurrent(before.data());
+                    truncateCaches(fed.size());
+                    midToken = false;
+                    return;
+                }
+                stopPrompt = {};
+            }
+            else forwardChunk(chunk);
             done = end;
         }
     }

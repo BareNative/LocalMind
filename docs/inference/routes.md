@@ -30,6 +30,7 @@ Chacun porte `e` (sa nature) et `t`, les secondes depuis le départ, qui ne serv
 |---|---|---|
 | `lookup` | `p` position du jeton, `l` couche, `x` experts choisis par le routeur, du meilleur au moins bon, `h` rangs dans `x` de ceux que la carte tient | La carte tient `h` ; le processeur calcule les autres, ou la carte les lit dans l'arène (ADR 0101) |
 | `admit` | `p`, `l`, `x`, `m` rangs manquants, `b` remplacements encore permis, `k` liste de `[emplacement, clé, clé évincée]` | Les experts manqués proposés au cache |
+| `together` | `x` clés, `b` nombre permis, `k` liste de `[emplacement, clé, clé évincée]` | Les experts manqués de tout un prompt proposés ensemble au cache (ADR 0102) |
 | `use` | `l`, `x` | Les experts de `x` comptent comme utilisés |
 | `arena` | `k` clés demandées, `r` liste de `[emplacement, clé, clé évincée]` | Une demande à l'arène et ce qu'elle a dû lire |
 | `exchange` | `k` : `[clé, clé évincée]` | Un expert de l'arène a pris un emplacement de la carte, et celui qui l'occupait a pris sa place dans l'arène (`-1` : personne ; ADR 0101) |

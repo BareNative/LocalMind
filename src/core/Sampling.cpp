@@ -95,6 +95,7 @@ Json inUse(const LoadOptions& options, const Engine& engine) {
     actual.rowsPerGroup = static_cast<std::uint32_t>(engine.description()["rowsPerGroup"].asInt(actual.rowsPerGroup));
     for (std::size_t m = 0; m < std::size(missingExpertsNames); ++m)
         if (engine.description()["missingExperts"].asString() == missingExpertsNames[m]) actual.missingExperts = static_cast<MissingExperts>(m);
+    if (actual.promptChunk == 0) actual.promptChunk = static_cast<std::size_t>(engine.description()["promptChunk"].asInt(static_cast<std::int64_t>(settings::usualPromptChunk)));
     return inUse(actual);
 }
 

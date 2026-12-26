@@ -15,6 +15,7 @@ module;
 #include <random>
 #include <span>
 #include <stdexcept>
+#include <utility>
 #include <vector>
 export module lm.expertcache;
 
@@ -141,6 +142,43 @@ public:
                 continue;
             owner[next.slot]           = next.key;
             slotOfKey[layer][expert]   = static_cast<std::int32_t>(next.slot);
+            out.push_back(next);
+        }
+        return out;
+    }
+
+    /// Takes in at once the experts of `wanted`, none of them held, that deserve it: the worthiest first, each in a free slot, else in
+    /// that of the least worthy expert held, as long as it is worth more; `most` of them at most. What a prompt asked for, once it is read.
+    std::vector<Taken> admitTogether(std::vector<std::uint32_t> wanted, std::size_t most, const Worth& worth) {
+        std::vector<Taken> out;
+        if (!enabled()) return out;
+        const auto byWorth = [&](std::vector<std::uint32_t>& keys, std::size_t count, bool worthiest) {
+            std::vector<std::pair<std::uint64_t, std::uint32_t>> weighed;
+            for (const auto key : keys) weighed.emplace_back(worth(key), key);
+            std::ranges::partial_sort(weighed, weighed.begin() + static_cast<std::ptrdiff_t>(count), [&](const auto& l, const auto& r) {
+                return l.first != r.first ? (worthiest ? l.first > r.first : l.first < r.first) : l.second < r.second;
+            });
+            weighed.resize(count);
+            return weighed;
+        };
+        const auto                 comers = byWorth(wanted, std::min(most, wanted.size()), true);
+        std::vector<std::uint32_t> held;
+        for (const auto key : owner)
+            if (key != noKey) held.push_back(key);
+        const auto  leavers = byWorth(held, std::min(comers.size(), held.size()), false);
+        std::size_t left    = 0;
+        for (std::size_t c = 0; c < comers.size(); ++c) {
+            const auto [value, key] = comers[c];
+            if (key >= layers * experts || holds(key)) throw std::runtime_error("an expert admitted twice");
+            Taken next{.key = key, .missed = static_cast<std::uint32_t>(c)};
+            if (taken < owner.size()) next.slot = static_cast<std::uint32_t>(taken++);
+            else {
+                if (left == leavers.size() || leavers[left].first >= value) break;
+                next.evicted = leavers[left++].second;
+                next.slot    = static_cast<std::uint32_t>(std::exchange(slotOfKey[next.evicted / experts][next.evicted % experts], -1));
+            }
+            owner[next.slot]                  = key;
+            slotOfKey[key / experts][key % experts] = static_cast<std::int32_t>(next.slot);
             out.push_back(next);
         }
         return out;

@@ -17,6 +17,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <filesystem>
+#include <functional>
 #include <fstream>
 #include <iterator>
 #include <limits>
@@ -290,6 +291,64 @@ void missingOnTheDevice(const lm::model::ModelInfo& info, const Adapter& gpu) {
     }
 }
 
+/// The device computes every expert of a prompt, each once for the tokens of a chunk that chose it: what follows depends neither on the
+/// chunks, nor on the size of the cache and what an earlier prompt left there, nor on a reading stopped half way.
+void promptsByGroups(const lm::model::ModelInfo& info, const Adapter& gpu) {
+    lm::engine::LoadOptions options;
+    options.gpu              = gpu.vulkanIndex;
+    options.deviceApi        = gpu.api;
+    options.missingExperts   = lm::engine::MissingExperts::inPlace;
+    options.expertArenaBytes = std::uint64_t{1} << 24;
+    std::string text;
+    for (int i = 0; i < 6; ++i) text += "Shelf " + std::to_string(i * 7) + " holds the books on rivers, stones and the winter; a reader keeps one for three weeks. ";
+    const auto ask = [&](lm::engine::Engine& of, const std::string& question, const std::function<bool()>& cancelled = {}) {
+        lm::engine::SamplingOptions sampling;
+        sampling.temperature = 0;
+        sampling.maxTokens   = 1;
+        sampling.cancelled   = cancelled;
+        return of.generate({{"user", question}}, sampling, [](const lm::engine::TokenEvent&) { return true; });
+    };
+    const auto after = [&](lm::engine::Engine& of, std::size_t chunk) {
+        of.reset();
+        of.setPromptChunk(chunk);
+        (void)ask(of, text);
+        return Logits{*of.forward(42, true)};
+    };
+    Logits reference;
+    for (const std::size_t slots : {5U, 11U}) {
+        options.deviceExperts = slots;
+        const auto engine     = loadAsAsked(info, options);
+        const auto told       = engine->description();
+        if (told["groupedTokens"].asInt() == 0) {
+            std::printf("prompts by groups: not on %s\n", gpu.name.c_str());
+            expect(told["missingExperts"].asString() != "link", "a device that reads the arena has room for the prompts");
+            return;
+        }
+        expect(lm::engine::inUse(options, *engine)["promptChunk"].asInt() == told["groupedTokens"].asInt(), "nobody asked: as many tokens at once as there is room for");
+        lm::routes::Recorder recorder;
+        engine->setRouteRecorder(&recorder);
+        for (const std::size_t chunk : {0U, 1U, 7U, 33U, 100U}) {
+            const auto next = after(*engine, chunk);
+            if (reference.empty()) reference = next;
+            expect(next == reference, "the same bits whatever the chunks and the cache");
+        }
+        engine->setRouteRecorder(nullptr);
+        expect(lm::routes::replay(recorder.text()).differences == 0, "what the cache and the arena did replays");
+        const auto stats = engine->stats();
+        expect(stats.expertHits + stats.expertMisses == stats.expertReads && stats.expertMisses > 0, "experts were missing");
+
+        // Stopped between two layers of its only chunk: the conversation before it is still there.
+        engine->reset();
+        engine->setPromptChunk(0);
+        (void)ask(*engine, text);
+        int        left    = 3;   // the first is asked before the chunk
+        const auto stopped = ask(*engine, text + "And then? " + text, [&left] { return --left <= 0; });
+        expect(stopped.stopReason == "cancelled" && stopped.promptTokens == stopped.reusedTokens, "a stop between two layers takes back the chunk");
+        const auto resumed = ask(*engine, text);
+        expect(resumed.reusedTokens > 0 && Logits{*engine->forward(42, true)} == reference, "and the conversation goes on from what it held");
+    }
+}
+
 /// What follows a prompt does not depend on the chunks it was read in, a last one of a single token included: when a device has an
 /// arithmetic of its own for prompts, every token of them goes through it.
 void promptsInAnyChunk(const lm::model::ModelInfo& info, const Adapter& gpu) {
@@ -334,6 +393,12 @@ const Scenario promptChunksOnGpu{"What follows a prompt read on a GPU does not d
 const Scenario missingExpertsOnGpu{"A GPU that computes the experts its cache lacks gives the same tokens whatever the size of the cache", [] {
     given("every Vulkan adapter and a NemoChonk checkpoint of random weights", [&] {
         then("the logits are those of a cache that holds every expert, bit for bit", [&] { onEveryAdapter(missingOnTheDevice); });
+    });
+}};
+
+const Scenario groupedPromptsOnGpu{"A GPU that computes every expert of a prompt gives the same bits whatever the chunks and the cache", [] {
+    given("every Vulkan adapter and a NemoChonk checkpoint of random weights", [&] {
+        then("the chunks, the size of the cache and a cancelled reading change nothing to what follows", [&] { onEveryAdapter(promptsByGroups); });
     });
 }};
 
