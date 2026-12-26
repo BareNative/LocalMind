@@ -473,6 +473,10 @@ def table(summary):
         gaps = lambda f: " / ".join(value(f[k], 1000) for k in ("gapP50Seconds", "gapP95Seconds", "gapP99Seconds"))
         lines.append(f"| {c['prompt']} | {value(a['promptTokensPerSecond'])} → {value(b['promptTokensPerSecond'])} | {shown(r['promptTokensPerSecond'])} | {value(a['tokensPerSecond'])} → {value(b['tokensPerSecond'])} "
                      f"| {shown(r['tokensPerSecond'])} | {value(a['firstTokenSeconds'], digits=2)} → {value(b['firstTokenSeconds'], digits=2)} | {gaps(a)} → {gaps(b)} | {'oui' if c['sameText'] else 'non'} |")
+    met = lambda yes: "atteinte" if yes else "non atteinte"
+    lines += ["", f"Cibles absolues, pour {summary['candidate']} :", ""]
+    for c in summary["cells"]:
+        lines.append(f"- {c['prompt']} : " + " ; ".join(f"lecture {t['prompt']} {met(t['promptMet'])}, génération {t['generation']} {met(t['generationMet'])}" for t in c["targets"]))
     return "\n".join(lines)
 
 
