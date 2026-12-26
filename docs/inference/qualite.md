@@ -17,7 +17,7 @@ La configuration donnée est la référence ; `--against` en fait le candidat. L
 
 - **six prompts** : documentation en français, messages de commit en anglais, code C++ ; chacun à 2 077 et à 11 439 jetons, format de conversation compris ;
 - **la suite de chaque texte** dans sa source, 128 jetons que le prompt ne contient pas ;
-- **24 questions** à réponse courte, huit par famille, dont la réponse se vérifie sans juge : la dernière ligne qui en annonce une, sans autre proposition derrière ;
+- **24 questions** à réponse courte, huit par famille, dont la réponse se vérifie sans juge : la dernière ligne l'annonce, sans autre proposition derrière ;
 - **le décodage** : température 0, 256 jetons par réponse, 1 024 par question avec un raisonnement `low` ;
 - **la révision de référence** et **les marges**.
 

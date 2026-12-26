@@ -303,16 +303,16 @@ bool answers(const Task& task, std::string_view reply) {
         const auto first = out.find_first_not_of(" \t\r");
         return first == std::string::npos ? std::string() : out.substr(first);
     };
-    // The last line that announces an answer, whatever surrounds it: "**Réponse : 265 minutes.**"
+    // The last line, which has to announce the answer, whatever surrounds it: "**Réponse : 265 minutes.**" What comes after an answer could take it back.
     std::string line;
     for (std::size_t at = 0; at <= reply.size();) {
         const std::size_t end  = std::min(reply.find('\n', at), reply.size());
         auto              here = lower(reply.substr(at, end - at));
-        if (here.contains("ponse") || here.contains("nswer")) line = std::move(here);
+        if (!here.empty()) line = std::move(here);
         at = end + 1;
     }
     const auto colon = line.find(':');
-    if (colon == std::string::npos) return false;
+    if (colon == std::string::npos || !(line.contains("ponse") || line.contains("nswer"))) return false;
     const std::string given  = lower(std::string_view(line).substr(colon + 1));
     const auto        digit  = [](char c) { return c >= '0' && c <= '9'; };
     const auto        letter = [](char c) { return (c >= 'a' && c <= 'z') || static_cast<unsigned char>(c) >= 0x80 || c == '_'; };

@@ -177,6 +177,7 @@ const Scenario marking{"The answer to a question is read on the line that announ
             expect(!quality::answers(word, "Answer: Sunday, no, Monday") && !quality::answers(number, "Answer: 24 or 25") && !quality::answers(number, "Réponse : 24 ou 25") && !quality::answers(number, "Answer: 24 and 25") &&
                       !quality::answers(number, "Answer: 24 (25)"), "one of several, or one taken back");
             expect(quality::answers(number, "ANSWER: 24 litres per day.") && quality::answers(number, "RÉPONSE : 24"), "a unit after it, or capitals");
+            expect(quality::answers(number, "Answer: 24\n\n") && !quality::answers(number, "Answer: 24\nActually, 25"), "the last line");
         });
     });
 }};
