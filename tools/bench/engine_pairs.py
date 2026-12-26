@@ -31,6 +31,7 @@ import json
 import os
 import platform
 import random
+import shutil
 import signal
 import statistics
 import subprocess
@@ -85,12 +86,14 @@ def ask(port, text, max_tokens, model="", extra=None, timeout=1800):
         connection.close()
     if not arrivals or not usage:
         raise RuntimeError("the answer has no text or no usage")
+    if finish is None:
+        raise RuntimeError("the answer was cut before its end")
     return {
         "promptTokens": usage["prompt_tokens"],
         "cachedTokens": (usage.get("prompt_tokens_details") or {}).get("cached_tokens"),
         "generatedTokens": usage["completion_tokens"],
         "arrivals": [round(a, 6) for a in arrivals],
-        "ended": round(max(ended or 0, arrivals[-1]), 6),
+        "ended": round(max(ended, arrivals[-1]), 6),
         "finish": finish,
         "text": "".join(pieces),
     }
@@ -286,7 +289,7 @@ def judged(answer, prompt, arm):
         return f"{answer['cachedTokens']} tokens of the prompt came from a kept prefix"
     if answer["cachedTokens"] is None and not arm.get("noPrefixReuse"):
         return "the server does not tell whether it reused a prefix"
-    if len(answer["arrivals"]) * 8 < answer["generatedTokens"]:
+    if len(answer["arrivals"]) < 2 or len(answer["arrivals"]) * 8 < answer["generatedTokens"]:
         return f"{answer['generatedTokens']} tokens came in {len(answer['arrivals'])} pieces: their times are not known"
     return None
 
@@ -329,9 +332,12 @@ def round_of(arm, prompts, max_tokens, log):
 
 def described(arm):
     known = {k: arm.get(k) for k in ("name", "command", "cwd", "environment", "port", "ready", "model", "request", "settings", "checkpoint", "noPrefixReuse", "revision", "weights", "precision", "driver")}
-    executable = Path(arm.get("executable") or arm["command"][0])
-    if executable.is_file():
-        known["executableSha256"] = hashlib.sha256(executable.read_bytes()).hexdigest()
+    # As the process is found: from its working directory when its path is relative, else along PATH.
+    name = arm.get("executable") or arm["command"][0]
+    executable = Path(arm.get("cwd") or ".") / name if os.sep in name else Path(shutil.which(name, path=arm.get("environment", {}).get("PATH")) or name)
+    if not executable.is_file():
+        raise SystemExit(f"{arm['name']}: there is no executable {name}")
+    known["executableSha256"] = hashlib.sha256(executable.read_bytes()).hexdigest()
     return known
 
 
@@ -412,7 +418,7 @@ def summarise(document, reference, candidate, quality=None):
             elif ratios[key]["low"] <= 1:
                 reasons.append(f"{c['prompt']}: the interval of {what} does not exclude 1")
         # The gaps of a drafter come by bursts: they are told, and guard nothing (docs/inference/mesures.md).
-        each = all(side["piecesPerToken"] and side["piecesPerToken"] > 0.9 and side["burstShare"] < 0.1 for side in (c["reference"], c["candidate"]))
+        each = all(side["piecesPerToken"] and side["piecesPerToken"] > 0.9 and side["burstShare"] is not None and side["burstShare"] < 0.1 for side in (c["reference"], c["candidate"]))
         for key in ("firstTokenSeconds", "gapP95Seconds") if each else ("firstTokenSeconds",):
             if ratios[key] and ratios[key]["ratio"] > 1.05:
                 reasons.append(f"{c['prompt']}: {key} is more than 5 % above the reference")
