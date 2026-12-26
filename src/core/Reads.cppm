@@ -11,6 +11,7 @@ module;
 #include <condition_variable>
 #include <cstddef>
 #include <cstdint>
+#include <cstring>
 #include <deque>
 #include <functional>
 #include <memory>
@@ -63,7 +64,9 @@ using Factory = std::function<std::unique_ptr<Backend>(const std::vector<std::st
 /// the page cache where the file system refuses a direct read.
 class Pool final : public Backend {
 public:
-    Pool(std::vector<std::string> shardPaths, Done told, unsigned readers, bool bypass = true) : paths(std::move(shardPaths)), done(std::move(told)), direct(bypass) {
+    /// `through`: the destinations are memory a direct read may refuse (that of a driver): the bytes come through a buffer of the thread.
+    Pool(std::vector<std::string> shardPaths, Done told, unsigned readers, bool bypass = true, bool through = false)
+        : paths(std::move(shardPaths)), done(std::move(told)), direct(bypass), bounced(through) {
         try {
             for (unsigned r = 0; r < (readers > 0 ? readers : 1U); ++r) threads.emplace_back([this] { readLoop(); });
         }
@@ -98,6 +101,8 @@ private:
     /// One reader, with its own handles of the weight files.
     void readLoop() {
         std::vector<std::unique_ptr<io::DirectFile>> files(paths.size()), cached(paths.size());
+        io::AlignedBuffer own;   // when `bounced`
+        std::size_t       room = 0;
         while (true) {
             Request request;
             {
@@ -108,23 +113,33 @@ private:
                 queue.pop_front();
             }
             const auto needed = static_cast<std::int64_t>(request.needed);
+            if (bounced && room < request.length) {
+                own  = io::allocateAligned(request.length);
+                room = own ? request.length : 0;
+                if (!own) {
+                    done({request.ticket, -1, false});
+                    continue;
+                }
+            }
+            std::uint8_t* const to = bounced ? own.get() : request.destination;
             auto&      file   = files[request.shard];
             if (!file) file = std::make_unique<io::DirectFile>(paths[request.shard], direct);
-            std::int64_t n            = file->valid() ? file->read(request.destination, request.length, request.offset) : -1;
+            std::int64_t n            = file->valid() ? file->read(to, request.length, request.offset) : -1;
             bool         throughCache = !file->direct;
             if (n < needed) {   // some file systems accept the flag and refuse the read
                 auto& fallback = cached[request.shard];
                 if (!fallback) fallback = std::make_unique<io::DirectFile>(paths[request.shard], false);
-                n            = fallback->valid() ? fallback->read(request.destination, request.length, request.offset) : -1;
+                n            = fallback->valid() ? fallback->read(to, request.length, request.offset) : -1;
                 throughCache = true;
             }
+            if (bounced && n > 0) std::memcpy(request.destination, to, static_cast<std::size_t>(n));
             done({request.ticket, n, throughCache});
         }
     }
 
     std::vector<std::string> paths;
     Done                     done;
-    bool                     direct;
+    bool                     direct, bounced;
     std::mutex               mutex;   // guards the queue and stopping
     std::condition_variable  work;
     std::deque<Request>      queue;
@@ -132,10 +147,10 @@ private:
     std::vector<std::thread> threads;
 };
 
-/// The reference route with `readers` threads.
-Factory pool(unsigned readers, bool bypass = true) {
-    return [readers, bypass](const std::vector<std::string>& paths, Done done) -> std::unique_ptr<Backend> {
-        return std::make_unique<Pool>(paths, std::move(done), readers, bypass);
+/// The reference route with `readers` threads; `through` as in Pool.
+Factory pool(unsigned readers, bool bypass = true, bool through = false) {
+    return [readers, bypass, through](const std::vector<std::string>& paths, Done done) -> std::unique_ptr<Backend> {
+        return std::make_unique<Pool>(paths, std::move(done), readers, bypass, through);
     };
 }
 

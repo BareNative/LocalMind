@@ -886,6 +886,26 @@ namespace {
     }
 }   // namespace
 
+MemoryNow memoryNow() {
+    MemoryNow now;
+#if defined(__linux__)
+    const auto mem = memInfo();
+    const auto get = [&](const char* key) { return mem.contains(key) ? mem.at(key) : 0; };
+    now            = {get("MemAvailable"), get("MemTotal")};
+#elif defined(_WIN32)
+    MEMORYSTATUSEX status{};
+    status.dwLength = sizeof status;
+    if (GlobalMemoryStatusEx(&status)) now = {status.ullAvailPhys, status.ullTotalPhys};
+#elif defined(__APPLE__)
+    vm_statistics64_data_t vm{};
+    mach_msg_type_number_t count = HOST_VM_INFO64_COUNT;
+    if (host_statistics64(mach_host_self(), HOST_VM_INFO64, reinterpret_cast<host_info64_t>(&vm), &count) == KERN_SUCCESS)
+        now = {static_cast<std::uint64_t>(vm.free_count + vm.inactive_count + vm.purgeable_count) * static_cast<std::uint64_t>(sysconf(_SC_PAGESIZE)),
+               static_cast<std::uint64_t>(sysconf(_SC_PHYS_PAGES)) * static_cast<std::uint64_t>(sysconf(_SC_PAGESIZE))};
+#endif
+    return now;
+}
+
 Sample Sampler::sample() {
     Sample       out;
     const double now     = util::seconds();

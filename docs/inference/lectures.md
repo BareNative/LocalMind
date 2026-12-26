@@ -108,5 +108,6 @@ experts d'une rafale dans l'ordre des fichiers. Les résultats sont dans l'[ADR 
 
 `--host-import [Mio]` dit, pour chaque adaptateur Vulkan, s'il a `VK_EXT_external_memory_host` et quel alignement il exige,
 vérifie qu'une région importée est copiée telle qu'elle est, compare le temps de copie à celui par tampon intermédiaire, et
-donne le coût d'une soumission de 4 Kio avec et sans la région. Aucun modèle n'est chargé. Les résultats sont dans
-l'[ADR 0051](../adr/0051-ne-pas-importer-l-arene-dans-vulkan.md).
+donne le coût d'une soumission de 4 Kio avec et sans la région. Il mesure de même une région que le pilote alloue lui-même
+(`allocated`), même sans l'extension. Aucun modèle n'est chargé. Les résultats sont dans
+l'[ADR 0051](../adr/0051-ne-pas-importer-l-arene-dans-vulkan.md) et l'[ADR 0100](../adr/0100-prendre-l-arene-des-experts-dans-la-memoire-du-pilote.md).

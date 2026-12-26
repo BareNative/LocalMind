@@ -734,6 +734,9 @@ const Scenario engineThroughTheArena{"The engine reading experts through the are
                 expect(ask(*loadAsAsked(info, inTurn), 1) == ask(*streamed, 1), "and those of experts started before the mixer, whose products run meanwhile");
                 const auto figures = streamed->stats();
                 expect(cold.expertUploads > 0, "experts were uploaded from the arena");
+                const bool driver = streamed->description()["expertArenaFromDriver"].asBool(false);
+                expect((streamed->deviceActivity().straight > 0) == driver, "without the transfer buffer when the driver gave the arena, and only then");
+                std::printf("expert arena on %s: %s\n", gpu.name.c_str(), driver ? "from the driver" : "of the process");
                 expect(figures.expertBytesVram > 0 && figures.expertBytesRam > 0 && figures.expertBytesSsd > 0, "each of the three tiers was read");
 
                 // The same adapter, its cache filled from the profile of the session above.

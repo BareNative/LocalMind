@@ -342,6 +342,10 @@ public:
         const std::uint8_t *w1, *scale1, *w2, *scale2;
     };
     virtual void storeExperts(std::span<const ExpertUpload> uploads) = 0;
+    /// `count` blocks of `bytes` each of host memory the driver allocates: storeExperts() sends an expert whose four tensors follow one
+    /// another there without the copy into the transfer buffer. The memory cannot be paged out, holds as long as the device, and a
+    /// direct read into it may fail. Empty, and nothing held, when the device has none to give; asked for once.
+    virtual std::vector<std::uint8_t*> hostBlocks(std::size_t /*bytes*/, std::size_t /*count*/) { return {}; }
     /// Where the four tensors of a slot can be written by the processor, or read from a file, one after the other as ExpertUpload gives
     /// them; empty when only storeExperts() reaches the slot. Nothing submitted may use the slot until they are.
     /// Slots follow one another without padding: they start on a page when their size is a whole number of pages, as that of Mistral 5 is. A
