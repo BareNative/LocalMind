@@ -86,6 +86,7 @@ class Comparison(unittest.TestCase):
         self.assertFalse(pairs.summarise(raw, "fast", "slow", clearance("slow"), by)["win"])
         self.assertIn("other settings", pairs.summarise(raw, "slow", "fast", clearance("slow"), by)["reasons"][-1])
         self.assertIn("french-short", pairs.table(summary))
+        self.assertIn("génération 60 atteinte", pairs.table(summary))
         self.assertIn("other weights", pairs.summarise(raw, "slow", "fast", {**clearance("fast"), "context": {}}, by)["reasons"][-1])
         for other in (None, "0" * 64):
             self.assertIn("executable", pairs.summarise(raw, "slow", "fast", clearance("fast"), other)["reasons"][-1])
