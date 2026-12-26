@@ -83,3 +83,31 @@ Par texte, pour HIP :
 
 Les marges n'ont pas été relevées après ces chiffres : voir l'[ADR 0103](../adr/0103-des-marges-de-qualite-avant-les-mesures-de-vitesse.md). HIP n'a donc pas, dans cet état, le
 feu vert qu'un gain de vitesse demanderait.
+
+### Le travail entier, avec les experts de l'hôte calculés sur HIP
+
+HIP lit ici les prompts par grands morceaux et calcule lui-même les experts que la carte n'a pas (#430). Ce binaire vient d'une branche au-dessus de celle de ce document. 1 536 positions, les deux longueurs et les
+24 questions ; verdict : **`fail`**.
+
+| Marge | Mesuré | Permis | |
+|---|---:|---:|---|
+| Divergence moyenne | 0,0187 | 0,01 | **dépassée** |
+| 99e centile | 0,173 | 0,2 | tenue |
+| Même choix | 94,3 % | 97 % | **dépassée** |
+| Hausse de la perte sur les textes de la source | −0,0035 | 0,01 | tenue |
+| Hausse de la divergence avec la longueur | −0,0045 | 0,01 | tenue |
+| Questions perdues, moins les gagnées | −1 (22 justes, puis 23) | 1 | tenue |
+
+| Prompt | Sur la réponse de la référence | Sur la suite de la source | Perte sur la source, Vulkan puis HIP |
+|---|---:|---:|---:|
+| `french-short` | 0,0076 | 0,0181 | 1,821 → 1,855 |
+| `french-long` | 0,0123 | 0,0211 | 2,390 → 2,422 |
+| `prose-short` | 0,0161 | 0,0516 | 3,050 → 2,995 |
+| `prose-long` | 0,0184 | 0,0174 | 3,399 → 3,361 |
+| `code-short` | 0,0209 | 0,0115 | 1,523 → 1,534 |
+| `code-long` | 0,0121 | 0,0173 | 0,913 → 0,907 |
+
+Les deux bras redonnent la même réponse depuis leur point de reprise, ce que HIP ne faisait pas avant. Les six réponses quittent celles de Vulkan, entre le 6e et le 123e jeton. Rien ici ne montre une perte de
+qualité : la perte sur des textes que personne n'a choisis ne monte pas. Mais deux marges sont dépassées, et ce chemin n'a pas le feu vert.
+
+Les réponses aux questions ont été jugées avant que la règle de lecture ne devienne plus stricte (une réponse suivie d'une autre proposition ne compte plus).
