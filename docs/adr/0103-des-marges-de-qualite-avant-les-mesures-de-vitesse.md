@@ -38,10 +38,10 @@ Radeon AI PRO R9700, Mistral 5 Nano, `--vram 26 --expert-ram 26`, référence Vu
 
 | Candidat | Positions aux mêmes bits | Divergence moyenne | p99 | Même choix | Hausse de la perte | Verdict |
 |---|---:|---:|---:|---:|---:|---|
-| Vulkan, prompts lus par 32 jetons | 765 sur 765 | 0 | 0 | 100 % | 0 | aucune marge dépassée |
-| HIP, à `bd575d5` | 0 sur 765 | 0,0139 | 0,114 | 95,6 % | 0,015 | trois marges dépassées, et une autre réponse depuis le point de reprise |
+| Vulkan, prompts lus par 32 jetons | 768 sur 768 | 0 | 0 | 100 % | 0 | aucune marge dépassée |
+| HIP, à `bd575d5` | 0 sur 768 | 0,0185 | 0,219 | 94,4 % | −0,011 | trois marges dépassées, et une autre réponse depuis le point de reprise |
 
-HIP est un chemin que LocalMind propose déjà : il dépasse de peu des marges écrites avant de le mesurer. Son point de reprise tient à ce que le processeur calcule les experts
+HIP est un chemin que LocalMind propose déjà : il dépasse des marges écrites avant de le mesurer. Son point de reprise tient à ce que le processeur calcule les experts
 que la carte n'a pas : le partage dépend du cache, et les bits avec lui ([ADR 0035](0035-generation-gloutonne-et-etat-du-cache-d-experts.md)). La suite des résultats est dans
 [qualite.md](../inference/qualite.md#résultats).
 

@@ -64,22 +64,25 @@ partie du travail (`--only`, `--no-tasks`) ou une course arrêtée donne au mieu
 
 ## Résultats
 
-Radeon AI PRO R9700, Ryzen 9 3900X, Mistral 5 Nano, `--vram 26 --expert-ram 26`, 26 décembre 2026. La référence est Vulkan à `bd575d5`.
+Radeon AI PRO R9700, Ryzen 9 3900X, Mistral 5 Nano, `--vram 26 --expert-ram 26`, 26 et 27 décembre 2026. La référence est Vulkan à `bd575d5`.
 
 ### Prompts de 2 077 jetons, sans les questions
 
 | Candidat | Politique | Mêmes bits | Divergence moyenne | p99 | Même choix | Hausse de la perte | Ce qui échoue |
 |---|---|---:|---:|---:|---:|---:|---|
-| `promptChunk=32` | `identical` | 765 / 765 | 0 | 0 | 100 % | 0 | rien |
-| `deviceApi=hip`, à `bd575d5` | `margins` | 0 / 765 | 0,0139 | 0,114 | 95,6 % | 0,015 | divergence moyenne, même choix, perte, point de reprise |
+| `promptChunk=32` | `identical` | 768 / 768 | 0 | 0 | 100 % | 0 | rien |
+| `deviceApi=hip`, à `bd575d5` | `margins` | 0 / 768 | 0,0185 | 0,219 | 94,4 % | −0,011 | divergence moyenne, 99e centile, même choix, point de reprise |
 
 Par texte, pour HIP :
 
 | Prompt | Sur la réponse de la référence | Sur la suite de la source | Perte sur la source, Vulkan puis HIP |
 |---|---:|---:|---:|
-| `french-short` | 0,0082 | 0,0172 | 1,821 → 1,825 |
-| `prose-short` | 0,0116 | 0,0207 | 3,050 → 3,076 |
-| `code-short` | 0,0146 | 0,0108 | 1,523 → 1,538 |
+| `french-short` | 0,0077 | 0,0184 | 1,821 → 1,825 |
+| `prose-short` | 0,0145 | 0,0406 | 3,050 → 3,004 |
+| `code-short` | 0,0179 | 0,0120 | 1,523 → 1,532 |
+
+Une comparaison partielle n'a jamais de verdict `pass` : la première ligne est `incomplete`, sans rien qui échoue. À `bd575d5`, HIP ne calcule pas deux fois la même chose : un essai précédent lui donnait une divergence de
+0,0139, un 99e centile de 0,114 et une perte en hausse de 0,015, donc d'autres marges dépassées.
 
 Les marges n'ont pas été relevées après ces chiffres : voir l'[ADR 0103](../adr/0103-des-marges-de-qualite-avant-les-mesures-de-vitesse.md). HIP n'a donc pas, dans cet état, le
 feu vert qu'un gain de vitesse demanderait.
@@ -91,36 +94,34 @@ HIP lit ici les prompts par grands morceaux et calcule lui-même les experts que
 
 | Marge | Mesuré | Permis | |
 |---|---:|---:|---|
-| Divergence moyenne | 0,0187 | 0,01 | **dépassée** |
-| 99e centile | 0,173 | 0,2 | tenue |
-| Même choix | 94,3 % | 97 % | **dépassée** |
+| Divergence moyenne | 0,0181 | 0,01 | **dépassée** |
+| 99e centile | 0,171 | 0,2 | tenue |
+| Même choix | 94,2 % | 97 % | **dépassée** |
 | Hausse de la perte sur les textes de la source | −0,0035 | 0,01 | tenue |
-| Hausse de la divergence avec la longueur | −0,0045 | 0,01 | tenue |
+| Hausse de la divergence avec la longueur | −0,0037 | 0,01 | tenue |
 | Questions perdues, moins les gagnées | −1 (22 justes, puis 23) | 1 | tenue |
 
 | Prompt | Sur la réponse de la référence | Sur la suite de la source | Perte sur la source, Vulkan puis HIP |
 |---|---:|---:|---:|
-| `french-short` | 0,0076 | 0,0181 | 1,821 → 1,855 |
-| `french-long` | 0,0123 | 0,0211 | 2,390 → 2,422 |
-| `prose-short` | 0,0161 | 0,0516 | 3,050 → 2,995 |
-| `prose-long` | 0,0184 | 0,0174 | 3,399 → 3,361 |
-| `code-short` | 0,0209 | 0,0115 | 1,523 → 1,534 |
-| `code-long` | 0,0121 | 0,0173 | 0,913 → 0,907 |
+| `french-short` | 0,0063 | 0,0181 | 1,821 → 1,855 |
+| `french-long` | 0,0120 | 0,0211 | 2,390 → 2,422 |
+| `prose-short` | 0,0159 | 0,0516 | 3,050 → 2,995 |
+| `prose-long` | 0,0197 | 0,0174 | 3,399 → 3,361 |
+| `code-short` | 0,0164 | 0,0115 | 1,523 → 1,534 |
+| `code-long` | 0,0100 | 0,0173 | 0,913 → 0,907 |
 
-Les deux bras redonnent la même réponse depuis leur point de reprise, ce que HIP ne faisait pas avant. Les six réponses quittent celles de Vulkan, entre le 6e et le 123e jeton. Rien ici ne montre une perte de
+Les deux bras redonnent la même réponse depuis leur point de reprise, ce que HIP ne faisait pas avant. Les six réponses quittent celles de Vulkan, entre le 7e et le 124e jeton. Rien ici ne montre une perte de
 qualité : la perte sur des textes que personne n'a choisis ne monte pas. Mais deux marges sont dépassées, et ce chemin n'a pas le feu vert.
-
-Les réponses aux questions ont été jugées avant que la règle de lecture ne devienne plus stricte (une réponse suivie d'une autre proposition ne compte plus).
 
 ### Le drafter, sur Vulkan
 
 `--mtp off` contre `--mtp on`, sur les trois prompts courts, sans les questions. Le drafter seul change, donc les mêmes jetons sont exigés ; verdict : **`fail`**.
 
 - **Quand on lui impose les jetons, le moteur calcule la même chose** : les logits des 768 positions sont identiques, bit pour bit.
-- **Quand il répond seul, il ne donne pas les mêmes réponses** : elles quittent celles de la référence aux jetons 28 (`french-short`), 29 (`prose-short`) et 15 (`code-short`). Il a proposé 465 jetons, dont 301 acceptés.
+- **Quand il répond seul, il ne donne pas les mêmes réponses** : elles quittent celles de la référence aux jetons 29 (`french-short`), 30 (`prose-short`) et 16 (`code-short`). Il a proposé 454 jetons, dont 312 acceptés.
 - **Il ne redonne pas non plus sa propre réponse** depuis son point de reprise, ce que la référence fait.
 
-L'écart n'apparaît donc que lorsque des jetons sont vérifiés ensemble, ce que les positions imposées, lues une à une, ne montrent pas. Sa cause n'est pas établie. Elle est antérieure à ce travail : le moteur de `develop` à `bd575d5` quitte la référence aux mêmes jetons.
+L'écart n'apparaît donc que lorsque des jetons sont vérifiés ensemble, ce que les positions imposées, lues une à une, ne montrent pas. Sa cause n'est pas établie. Elle est antérieure à ce travail : le moteur mesuré est celui de `develop` à `bd575d5`.
 
 ### Le processeur contre Vulkan
 
@@ -128,9 +129,9 @@ Le processeur est la référence de l'arithmétique ([ADR 0004](../adr/0004-chem
 
 | Mesure | Vulkan contre le processeur | HIP contre Vulkan (travail entier) | Permis |
 |---|---:|---:|---:|
-| Divergence moyenne | **0,0199** | **0,0187** | 0,01 |
-| 99e centile | 0,148 | 0,173 | 0,2 |
-| Même choix | **94,8 %** | **94,3 %** | 97 % |
+| Divergence moyenne | **0,0192** | **0,0181** | 0,01 |
+| 99e centile | 0,156 | 0,171 | 0,2 |
+| Même choix | **93,9 %** | **94,2 %** | 97 % |
 | Hausse de la perte sur les textes de la source | 0,0010 | −0,0035 | 0,01 |
 
 Vulkan, le chemin par défaut des cartes, s'écarte donc du processeur autant que HIP s'écarte de Vulkan, et ne tiendrait pas non plus ces marges. Deux lectures sont possibles : les marges sont plus étroites que
