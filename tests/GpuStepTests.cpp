@@ -1024,7 +1024,8 @@ void groupedExperts(lm::compute::Device& device) {
         device.run(program);
     }
     /// The first `some` tokens together.
-    const auto together = [&](std::uint32_t some, bool backwards = false) {
+    const auto together = [&](std::uint32_t some, bool backwards = false, Address elsewhere = 0) {
+        const Address toAt = elsewhere != 0 ? elsewhere : outputsAt;
         std::vector<std::vector<std::uint32_t>> places(experts);
         for (std::uint32_t i = 0; i < some * chosen; ++i) places[choice[i]].push_back(i);
         std::vector<std::uint32_t> order(experts), rows, into, jobs;
@@ -1044,8 +1045,8 @@ void groupedExperts(lm::compute::Device& device) {
         program.upload(latents.data(), latentsAt, some * latent);
         program.upload(jobBits.data(), jobsAt, static_cast<std::uint32_t>(jobBits.size()));
         program.upload(useBits.data(), usesAt, static_cast<std::uint32_t>(useBits.size()));
-        program.groupedProducts(jobBits.data(), static_cast<std::uint32_t>(jobs.size() / 3), jobsAt, usesAt, some * chosen, latentsAt, some, hiddenAt, outputsAt, some * chosen);
-        program.download(outputsAt, got.data(), some * chosen * latent);
+        program.groupedProducts(jobBits.data(), static_cast<std::uint32_t>(jobs.size() / 3), jobsAt, usesAt, some * chosen, latentsAt, some, hiddenAt, toAt, some * chosen);
+        program.download(toAt, got.data(), some * chosen * latent);
         device.run(program);
         return got;
     };
@@ -1055,6 +1056,14 @@ void groupedExperts(lm::compute::Device& device) {
     const auto few = together(3);
     expect(std::ranges::equal(few, std::span(expected).first(few.size())), "whichever tokens share its group");
     bool refused = false;
+    try {
+        (void)together(tokens, false, latentsAt);
+    }
+    catch (const std::exception&) {
+        refused = true;
+    }
+    expect(refused, "the outputs do not write over the inputs");
+    refused = false;
     try {
         if (slotOf[1] != 1) (void)together(tokens, true);
         else refused = true;   // one memory, one arena: any order is that of the arenas

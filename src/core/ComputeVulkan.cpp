@@ -1011,14 +1011,16 @@ namespace {
         void reachBlocks() {
             const std::size_t own = expertArenas.size();
             if (integerExperts || own + hostRegions.size() > Program::maxExpertArenas || arenas.size() + own + hostRegions.size() >= 2 * maxArenas - 1) return;
-            passingSlots = std::min(slotsPerArena, passingExperts) / 2 * 2;
-            if (passingSlots == 0 || (own + hostRegions.size()) * std::uint64_t{slotsPerArena} >= noSlot) return;   // a slot is a 32-bit number
-            try {
-                passing.buffer = makeBuffer(VkDeviceSize{passingSlots} * slotWords * 4, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_SRC_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT,
-                                            VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT);
-            }
-            catch (const std::exception&) {
-                return;
+            if ((own + hostRegions.size()) * std::uint64_t{slotsPerArena} >= noSlot) return;   // a slot is a 32-bit number
+            for (passingSlots = std::min(slotsPerArena, passingExperts) / 2 * 2; passing.buffer.buffer == VK_NULL_HANDLE; passingSlots = passingSlots / 4 * 2) {
+                if (passingSlots == 0) return;
+                try {
+                    passing.buffer = makeBuffer(VkDeviceSize{passingSlots} * slotWords * 4, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_SRC_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT,
+                                                VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT);
+                    break;
+                }
+                catch (const std::exception&) {   // a smaller one does, with less copied beside each product
+                }
             }
             total += VkDeviceSize{passingSlots} * slotWords * 4;
             bindSets(passing);
@@ -2230,7 +2232,7 @@ namespace {
                            activations = in(at[3], std::uint64_t{n} * hidden), outputs = in(at[4], std::uint64_t{at[7]} * latent);
                 if (at[2] % 4 != 0 || at[3] % 4 != 0 || latent % 4 != 0 || hidden % 4 != 0) throw std::runtime_error("the inputs of grouped experts start at a multiple of four floats");
                 apart(activations, {jobs, uses, input});
-                apart(outputs, {jobs, uses, activations});
+                apart(outputs, {jobs, uses, input, activations});   // the inputs too: an expert may be computed whole before another reads its own
                 const auto word = [&](std::uint32_t job, std::uint32_t i) { return std::bit_cast<std::uint32_t>(step.from[3 * std::size_t{job} + i]); };
                 for (std::uint32_t j = 0, next = 0; j < jobCount; next += word(j, 2), ++j)
                     if (word(j, 0) / slotsPerArena >= expertArenas.size() || (j > 0 && word(j, 0) < word(j - 1, 0)) || word(j, 1) != next || word(j, 2) == 0 || word(j, 2) > Program::usesPerJob ||
