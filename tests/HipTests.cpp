@@ -313,6 +313,110 @@ const Scenario hipEncoder{"HIP products and attention of the vision encoder agai
     });
 }};
 
+#if defined(__linux__)
+/// A cache of two slots and a step whose experts are all in the memory of the host, more than their room of the device takes at once: the
+/// copies beside the products and the copies between them give the bits of the products token by token. With LOCALMIND_TEST_TIMING, prints
+/// what each way takes on the experts of Mistral 5 Nano, the copies being the same.
+const Scenario hipExpertCopies{"HIP computes the experts of the host while it copies others, with the bits of one after the other", [] {
+    given("every HIP device of the machine, experts that a cache of two slots does not hold, some asked by many tokens", [&] {
+        then("the bits do not depend on when the copies are made, nor on a program that is given up", [&] {
+            const auto& runtime = lm::hip::runtime();
+            if (!runtime.unavailable.empty()) return skip(runtime.unavailable);
+            using lm::compute::Address;
+            using lm::compute::Program;
+            const bool          timed   = std::getenv("LOCALMIND_TEST_TIMING") != nullptr;
+            const std::uint32_t latent = timed ? 768 : 64, hidden = timed ? 4096 : 96, experts = timed ? 200 : 70, chosen = 10, tokens = timed ? 128 : 24, uses = tokens * chosen;
+            const std::size_t   half = std::size_t{hidden} * latent / 2, scales = std::size_t{hidden} * latent / 32, bytesOfOne = 2 * (half + scales);
+            std::mt19937        random(430);
+            std::vector<std::uint8_t> weights(experts * bytesOfOne);
+            for (std::size_t i = 0; i < weights.size(); ++i) weights[i] = static_cast<std::uint8_t>(i % (half + scales) < half ? random() : 120 + random() % 5);
+            std::vector<float> latents(std::size_t{tokens} * latent);
+            for (auto& v : latents) v = lm::kernels::roundBf16(std::uniform_real_distribution<float>(-4.0F, 4.0F)(random));
+            lm::kernels::fakeQuantFp8(latents.data(), latents.size(), 32);
+            std::vector<std::vector<std::uint32_t>> places(experts);   // expert 0 for every token: several jobs
+            for (std::uint32_t t = 0; t < tokens; ++t)
+                for (std::uint32_t k = 0; k < chosen; ++k) places[k == 0 ? 0 : (t * 7 + k * 13) % experts].push_back(t * chosen + k);
+
+            const Address latentsAt = 4, hiddenAt = latentsAt + tokens * latent, jobsAt = hiddenAt + uses * hidden, usesAt = jobsAt + 3 * uses, outputsAt = usesAt + 2 * uses, chosenAt = outputsAt + uses * latent,
+                          scratchAt = chosenAt + 3;
+            int tested = 0;
+            for (const auto& d : runtime.devices) {
+                if (!d.unsupported.empty() || withoutCompiler(d)) continue;
+                std::vector<float> alone(std::size_t{uses} * latent);
+                for (const char* const way : {"timed", "serial,timed"}) {
+                    ::setenv("LOCALMIND_EXPERT_COPIES", way, 1);
+                    const auto device = lm::compute::openHip(d.index);
+                    device->configureExperts(latent, hidden, 4.0F, true, 2, false);
+                    expect(device->hostBlocks(std::size_t{1} << 46, 1).empty(), "more memory than any machine has is refused, and nothing is held");
+                    const auto blocks = device->hostBlocks(bytesOfOne, experts);
+                    ::unsetenv("LOCALMIND_EXPERT_COPIES");
+                    expect(blocks.size() == experts && device->hostSlot(blocks[0]) != lm::compute::Device::noSlot, "the experts of the host have slots");
+                    for (std::uint32_t e = 0; e < experts; ++e) std::copy_n(weights.data() + e * bytesOfOne, bytesOfOne, blocks[e]);
+                    device->reserveWorkingMemory(scratchAt + Program::routedScratch(1));
+                    if (way[0] == 't')
+                        for (std::uint32_t e = 0; e < experts; ++e)
+                            for (const auto place : places[e]) {   // read where it is, one token at a time
+                                const float slot = std::bit_cast<float>(device->hostSlot(blocks[e])), list[3] = {0, slot, 1};
+                                Program     program;
+                                program.upload(latents.data() + std::size_t{place / chosen} * latent, latentsAt, latent);
+                                program.upload(list, chosenAt, 3);
+                                program.routedProducts(chosenAt, 1, latentsAt, hiddenAt, outputsAt, scratchAt);
+                                program.download(outputsAt, alone.data() + std::size_t{place} * latent, latent);
+                                device->run(program);
+                            }
+                    std::vector<float>         jobs, rows;
+                    std::vector<std::uint32_t> into;
+                    for (std::uint32_t e = 0; e < experts; ++e)
+                        for (std::size_t from = 0; from < places[e].size(); from += Program::usesPerJob) {
+                            const auto count = std::min<std::size_t>(Program::usesPerJob, places[e].size() - from);
+                            for (const std::uint32_t word : {device->hostSlot(blocks[e]), static_cast<std::uint32_t>(into.size()), static_cast<std::uint32_t>(count)}) jobs.push_back(std::bit_cast<float>(word));
+                            for (std::size_t i = from; i < from + count; ++i) rows.push_back(std::bit_cast<float>(places[e][i] / chosen)), into.push_back(places[e][i]);
+                        }
+                    for (const auto place : into) rows.push_back(std::bit_cast<float>(place));
+                    const auto programInto = [&](std::vector<float>& out) {
+                        Program program;
+                        program.upload(latents.data(), latentsAt, tokens * latent);
+                        program.upload(jobs.data(), jobsAt, static_cast<std::uint32_t>(jobs.size()));
+                        program.upload(rows.data(), usesAt, static_cast<std::uint32_t>(rows.size()));
+                        program.groupedProducts(jobs.data(), static_cast<std::uint32_t>(jobs.size() / 3), jobsAt, usesAt, uses, latentsAt, tokens, hiddenAt, outputsAt, uses);
+                        program.download(outputsAt, out.data(), uses * latent);
+                        return program;
+                    };
+                    std::vector<float> given(alone.size()), dropped(alone.size(), 5.0F);
+                    device->run(programInto(given));
+                    expect(given == alone, "every token has the bits it has alone");
+                    // Given up: its copies and its products still use the room the next program fills.
+                    device->cancel(device->submit(programInto(dropped)));
+                    std::ranges::fill(given, 0.0F);
+                    device->run(programInto(given));
+                    expect(given == alone, "and the same after a program that was given up");
+                    expect(std::ranges::all_of(dropped, [](float v) { return v == 5.0F; }), "which wrote nothing");
+                    std::vector<double> times;
+                    const auto          before = device->activity();
+                    const int           runs   = timed ? 20 : 1;
+                    for (int run = 0; run < runs; ++run) {
+                        const auto began = std::chrono::steady_clock::now();
+                        device->run(programInto(given));
+                        times.push_back(std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - began).count());
+                    }
+                    auto spent = device->activity();
+                    spent -= before;
+                    const auto distinct = static_cast<std::uint64_t>(std::ranges::count_if(places, [](const auto& p) { return !p.empty(); }));
+                    expect(spent.passed == distinct * static_cast<std::uint64_t>(runs), "each expert is copied once for all its tokens");
+                    std::ranges::sort(times);
+                    if (timed)
+                        std::printf("  %s: %.2f ms for %llu experts and %u uses, %.1f MB copied (%.1f GB/s of the whole), the products waiting %.2f ms for copies\n", way[0] == 's' ? "copies between the products" : "copies beside the products ",
+                                    times[times.size() / 2], static_cast<unsigned long long>(distinct), uses, static_cast<double>(distinct * bytesOfOne) / 1e6, static_cast<double>(distinct * bytesOfOne) / times[times.size() / 2] / 1e6,
+                                    1e3 * spent.copyWait / runs);
+                }
+                ++tested;
+            }
+            if (tested == 0) skip("no HIP device LocalMind can open");
+        });
+    });
+}};
+#endif
+
 /// What each API costs on the same card, from an empty round trip to the experts of a layer.
 const Scenario apiSpeed{"Speed of a device through each API that drives it", [] {
     given("the shapes of Mistral 5 Nano, with random weights", [] {});

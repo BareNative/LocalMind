@@ -153,7 +153,7 @@ namespace {
 
         std::string     name() const override { return about.name + " (HIP " + about.instructionSet + ")"; }
         streams::Traits traits() const override { 
-            return {.rowsPerGroup = shape.rowsPerGroup, .integerDot = shape.integerDot, .sharedVectors = sharedVectors, .sharedRows = std::min(shape.rowsPerGroup, 64 / sharedVectors)};
+            return {.rowsPerGroup = shape.rowsPerGroup, .integerDot = shape.integerDot, .sharedVectors = sharedVectors, .sharedRows = std::min(shape.rowsPerGroup, 64 / sharedVectors), .groupedExperts = true};
         }
 
         void* allocate(std::uint64_t bytes) override {

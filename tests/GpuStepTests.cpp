@@ -1079,6 +1079,7 @@ void groupedExperts(lm::compute::Device& device) {
 const Scenario gpuGroupedExperts{"Experts grouped by token in a GPU program give each token the bits it has alone", [] {
     given("every Vulkan adapter, experts in its cache and in the memory of the host, and tokens that share them", [] {
         then("a token gets the same bits whatever it is grouped with", [&] { onEveryAdapter(groupedExperts<24, 64, 96, 70>); });
+        then("nor how many times the room of the experts of the host is filled", [&] { onEveryAdapter(groupedExperts<150, 64, 96, 70>); });
         then("nor does it matter that a binding holds a single expert", [&] { onEveryAdapter(groupedExperts<6, 1024, 768, 20>, std::uint64_t{1} << 20); });
     });
 }};

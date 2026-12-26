@@ -164,7 +164,7 @@ if(LOCALMIND_HIP)
     set_source_files_properties(src/core/HipRuntime.cpp src/core/HipContext.cpp PROPERTIES COMPILE_DEFINITIONS "LOCALMIND_HIP=1;__HIP_PLATFORM_AMD__=1")
     target_include_directories(localmind_core SYSTEM PRIVATE "${hip_include}")
     target_link_libraries(localmind_core PRIVATE ${CMAKE_DL_LIBS})
-    localmind_add_hip_kernels(localmind_core src/core/hip/platform.hip src/core/hip/common.hip src/core/hip/products.hip src/core/hip/encoder.hip src/core/hip/experts.hip src/core/hip/steps.hip src/core/hip/shared.hip)
+    localmind_add_hip_kernels(localmind_core src/core/hip/platform.hip src/core/hip/common.hip src/core/hip/products.hip src/core/hip/encoder.hip src/core/hip/experts.hip src/core/hip/steps.hip src/core/hip/shared.hip src/core/hip/grouped.hip)
 endif()
 if(LOCALMIND_CUDA)
     # The units that see the SDK, and they alone.

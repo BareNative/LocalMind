@@ -41,6 +41,10 @@ struct Traits {
     /// The most vectors that sharedBf16 and sharedFp8 read a row of the weights once for; 0: a context without these kernels. Unlike the
     /// tiles they read the flag of a program, take strides and round, so that every product of several tokens goes through them.
     std::uint32_t sharedVectors = 0, sharedRows = 1;   // and the rows of one of their workgroups
+
+    /// groupedShort and groupedLong, and copies from allocateHost() on a stream beside the products: experts computed once for the tokens
+    /// that chose them, those of the host too.
+    bool groupedExperts = false;
 };
 
 /// One argument of a kernel. `address`: a pointer to memory of the context, on the device or on the host; a pointer inside a structure
