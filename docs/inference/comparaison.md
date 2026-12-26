@@ -9,7 +9,7 @@ pour construire ou tester LocalMind.
 
 ```sh
 python3 tools/bench/engine_pairs.py run bras.json --out brut.json
-python3 tools/bench/engine_pairs.py summary brut.json --reference vulkan --candidate hip --quality verdict.json
+python3 tools/bench/engine_pairs.py summary brut.json --reference vulkan --candidate hip --quality verdict.json --quality-by build/localmind
 ```
 
 ## Les bras
@@ -59,7 +59,8 @@ Pour **chaque** prompt, donc à chaque longueur et pour chaque famille de texte 
 - dix paires, et la borne basse de l'intervalle au-dessus de 1, en lecture **et** en génération ;
 - le premier jeton, et le 95e centile des écarts sans drafter, à moins de 5 % de plus que la référence ;
 - autant de jetons générés des deux côtés ;
-- le verdict `pass` des [marges de qualité](qualite.md) pour ces réglages et ces poids (`settings`, `checkpoint`), obtenu avec le même exécutable ;
+- le verdict `pass` des [marges de qualité](qualite.md) pour ces réglages et ces poids (`settings`, `checkpoint`), obtenu avec l'exécutable mesuré (`--quality-by`, comparé par son empreinte) ;
+- des morceaux assez fins pour que les écarts entre jetons se voient (plus de 0,9 par jeton) ;
 - tous les prompts du travail figé : une partie ne suffit pas ;
 - aucun échec.
 
