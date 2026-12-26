@@ -992,9 +992,8 @@ namespace {
                     const std::size_t here = std::min(perPiece, count - blocks.size());
                     auto&             piece = hostRegions.emplace_back();
                     piece.bytes             = here * bytes;
-                    piece.buffer            = makeBuffer(piece.bytes, VK_BUFFER_USAGE_TRANSFER_SRC_BIT, kind, kind);
                     // The memory of a discrete card seen through the bus is not where its overflow goes.
-                    if (discrete && (memory.memoryTypes[piece.buffer.type].propertyFlags & VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT)) throw std::runtime_error("no cached memory outside the device");
+                    piece.buffer = makeBuffer(piece.bytes, VK_BUFFER_USAGE_TRANSFER_SRC_BIT, kind, kind, discrete ? VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT : 0);
                     void* at = nullptr;
                     check(vkMapMemory(device, piece.buffer.memory, 0, VK_WHOLE_SIZE, 0, &at), "vkMapMemory");
                     piece.at = static_cast<std::uint8_t*>(at);
@@ -1462,7 +1461,6 @@ namespace {
             VkBuffer       buffer = VK_NULL_HANDLE;
             VkDeviceMemory memory = VK_NULL_HANDLE;
             VkDeviceSize   allocated = 0;
-            std::uint32_t  type      = 0;      // of the memory
             bool           coherent  = true;   // the host and the device see each other without a flush
         };
         struct HostRegion {
@@ -2343,7 +2341,8 @@ namespace {
             return nullptr;
         }
 
-        Buffer makeBuffer(VkDeviceSize size, VkBufferUsageFlags usage, VkMemoryPropertyFlags preferred, VkMemoryPropertyFlags required) {
+        /// A type with a property of `excluded` is never taken.
+        Buffer makeBuffer(VkDeviceSize size, VkBufferUsageFlags usage, VkMemoryPropertyFlags preferred, VkMemoryPropertyFlags required, VkMemoryPropertyFlags excluded = 0) {
             Buffer             out;
             VkBufferCreateInfo info{};
             info.sType       = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO;
@@ -2356,7 +2355,7 @@ namespace {
             std::uint32_t type = UINT32_MAX;
             for (const auto wanted : {preferred, required}) {
                 for (std::uint32_t i = 0; i < memory.memoryTypeCount && type == UINT32_MAX; ++i)
-                    if ((requirements.memoryTypeBits & (1U << i)) && (memory.memoryTypes[i].propertyFlags & wanted) == wanted) type = i;
+                    if ((requirements.memoryTypeBits & (1U << i)) && (memory.memoryTypes[i].propertyFlags & wanted) == wanted && (memory.memoryTypes[i].propertyFlags & excluded) == 0) type = i;
             }
             if (type == UINT32_MAX) {
                 vkDestroyBuffer(device, out.buffer, nullptr);
@@ -2372,7 +2371,6 @@ namespace {
             }
             check(vkBindBufferMemory(device, out.buffer, out.memory, 0), "vkBindBufferMemory");
             out.allocated = requirements.size;
-            out.type      = type;
             out.coherent  = !flushAlways && (memory.memoryTypes[type].propertyFlags & VK_MEMORY_PROPERTY_HOST_COHERENT_BIT) != 0;
             return out;
         }
