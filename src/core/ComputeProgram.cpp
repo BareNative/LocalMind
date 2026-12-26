@@ -24,7 +24,7 @@ namespace {
     const char* nameOf(Program::Kind kind) {
         static constexpr const char* names[] = {"upload", "download", "zero", "copy", "save", "restore", "matvec", "roundBf16", "fakeQuantFp8", "gdpConvolve", "gdpRecur", "gdpGate",
                                                 "mixStreams", "writeStreams", "rmsNorm", "clampedRelu2", "add", "fp8Rows", "layerNorm", "indexerScores", "topK", "sparseAttend",
-                                                "route", "routedProducts", "mixExperts", "mark", "matmat"};
+                                                "route", "routedProducts", "mixExperts", "mark", "matmat", "groupedProducts"};
         const auto index = static_cast<std::size_t>(kind);
         return index < std::size(names) ? names[index] : "step";
     }
@@ -175,6 +175,13 @@ Footprint footprint(const Program::Step& step, const Geometry& geometry, bool st
         write(work(at[3], n * geometry.latent));
         write(work(at[4], Program::routedScratch(step.count)));
         break;
+    case Kind::groupedProducts:
+        read(work(at[0], 3 * std::uint64_t{at[5]}));
+        read(work(at[1], 2 * n));
+        read(work(at[2], std::uint64_t{at[6]} * geometry.latent));
+        write(work(at[3], n * geometry.hidden));
+        write(work(at[4], std::uint64_t{at[7]} * geometry.latent));
+        break;
     case Kind::mixExperts: {
         const std::uint64_t k = at[3];
         read(work(at[0] + 2 * k, k));
@@ -230,6 +237,7 @@ void verify(const Program::Step& step, const Geometry& geometry, bool stopping) 
         break;
     case Kind::route: need(step.gdp.heads != 0 && step.gdp.heads <= n && n <= 1024, "a router chooses between one and all of its experts, at most 1024"); break;
     case Kind::gdpRecur: need(step.gdp.keyDim != 0 && step.gdp.keyDim <= 256 && step.gdp.keyDim % 8 == 0, "a recurrence needs keys of a multiple of 8 values, at most 256"); break;
+    case Kind::groupedProducts: need(at[5] != 0 && n != 0 && step.from != nullptr, "grouped experts need a job and a use"); break;
     case Kind::mark: need(n < Program::parts, "a program marks too many parts"); break;
     case Kind::matmat:
         need(at[2] == 0 || at[2] >= geometry.matrix(step.matrix).rows, "the outputs of a product of several tokens overlap");

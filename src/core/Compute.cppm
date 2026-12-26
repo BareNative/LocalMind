@@ -71,7 +71,7 @@ struct GdpSizes {
 /// (Device::reserveWorkingMemory). The pointers given to upload() and download() must stay valid until run() returns.
 class Program {
 public:
-    enum class Kind { upload, download, zero, copy, save, restore, matvec, roundBf16, fakeQuantFp8, gdpConvolve, gdpRecur, gdpGate, mixStreams, writeStreams, rmsNorm, clampedRelu2, add, fp8Rows, layerNorm, indexerScores, topK, sparseAttend, route, routedProducts, mixExperts, mark, matmat };
+    enum class Kind { upload, download, zero, copy, save, restore, matvec, roundBf16, fakeQuantFp8, gdpConvolve, gdpRecur, gdpGate, mixStreams, writeStreams, rmsNorm, clampedRelu2, add, fp8Rows, layerNorm, indexerScores, topK, sparseAttend, route, routedProducts, mixExperts, mark, matmat, groupedProducts };
     struct Step {
         Kind          kind{};
         MatrixId      matrix{};   // of a product, or the constants of a step
@@ -185,6 +185,16 @@ public:
     void routedProducts(Address chosen, std::uint32_t k, Address latent, Address hidden, Address outputs, Address scratch) {
         add({.kind = Kind::routedProducts, .at = {chosen, latent, hidden, outputs, scratch}, .count = k});
     }
+    /// Experts over the tokens that chose them, the weights of each read once for all the uses of a job (Device::groupedExperts); a use
+    /// gets the bits routedProducts gives, whatever it is grouped with. `jobs`: three words each, the slot of the expert, its first use
+    /// and their number, at most usesPerJob; they stay in the host until the program is sent, in the order of their slots, and are also at
+    /// `jobsAt`. `usesAt`: for each use the row of `latents` it reads, then for each the row of `outputs` it writes. `hidden` is
+    /// room for the hidden values of every use; `latents` and `hidden` are multiples of 4.
+    void groupedProducts(const float* jobs, std::uint32_t jobCount, Address jobsAt, Address usesAt, std::uint32_t uses, Address latents, std::uint32_t tokens, Address hidden, Address outputs,
+                         std::uint32_t places) {
+        add({.kind = Kind::groupedProducts, .at = {jobsAt, usesAt, latents, hidden, outputs, jobCount, tokens, places}, .count = uses, .from = jobs});
+    }
+    static constexpr std::uint32_t usesPerJob = 16;
     static constexpr std::uint32_t maxExpertArenas = 256;
     static constexpr std::uint32_t routedScratch(std::uint32_t k) { return maxExpertArenas * (6 + k); }
     /// lm::kernels::mixOutputs of the k outputs of `count` values, with the weights of `chosen`.
@@ -338,6 +348,8 @@ public:
     /// True when the products of a matmat step that asks for `reordered` have an arithmetic of their own on this device, so that every
     /// token of a prompt has to go through them for its answer not to depend on how it was cut.
     virtual bool          reorderedProducts() const { return false; }
+    /// Whether a program can compute a float expert of these sizes for several tokens at once (Program::groupedProducts).
+    virtual bool          groupedExperts(std::size_t, std::size_t) const { return false; }
     /// Whether a program can compute experts its router did not choose (Program::route, `imposed`).
     virtual bool          imposesRoutes() const { return false; }
     virtual std::uint32_t expertSlots() const = 0;
@@ -355,6 +367,8 @@ public:
     /// hostBlocks() gave, over the link and without a copy in device memory (docs/adr/0101). storeExperts() does not take it.
     /// noSlot when the device cannot. The four tensors must be there, one after the other, before the submission.
     virtual std::uint32_t hostSlot(const std::uint8_t* /*block*/) const { return noSlot; }
+    /// Experts that the device can hold for a moment beside its cache, once it reads blocks of the host: room of its own memory.
+    static constexpr std::uint32_t passingExperts = 32;
     static constexpr std::uint32_t noSlot = UINT32_MAX;
     /// The expert of `block` goes to `slot`, and that of the slot to the block, in this order for exchanges that share a slot. Waits for
     /// them. Only for blocks that have a hostSlot().
