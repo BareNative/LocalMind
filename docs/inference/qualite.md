@@ -21,7 +21,7 @@ La configuration donnée est la référence ; `--against` en fait le candidat. L
 - **le décodage** : température 0, 256 jetons par réponse, 1 024 par question avec un raisonnement `low` ;
 - **la révision de référence** et **les marges**.
 
-Les textes sont ceux du dépôt à la révision `bd575d5`. Changer un texte, une marge ou un réglage, c'est écrire une nouvelle `version`.
+Les textes sont ceux du dépôt à la révision `bd575d5`. Changer un texte, une marge ou un réglage, c'est écrire une nouvelle `version`. Un fichier qui se dit de la version 1 sans en avoir tout le contenu est refusé.
 
 ## Le déroulement
 
@@ -111,3 +111,13 @@ Les deux bras redonnent la même réponse depuis leur point de reprise, ce que H
 qualité : la perte sur des textes que personne n'a choisis ne monte pas. Mais deux marges sont dépassées, et ce chemin n'a pas le feu vert.
 
 Les réponses aux questions ont été jugées avant que la règle de lecture ne devienne plus stricte (une réponse suivie d'une autre proposition ne compte plus).
+
+### Le drafter, sur Vulkan
+
+`--mtp off` contre `--mtp on`, sur les trois prompts courts, sans les questions. Le drafter seul change, donc les mêmes jetons sont exigés ; verdict : **`fail`**.
+
+- **Quand on lui impose les jetons, le moteur calcule la même chose** : les logits des 768 positions sont identiques, bit pour bit.
+- **Quand il répond seul, il ne donne pas les mêmes réponses** : elles quittent celles de la référence aux jetons 28 (`french-short`), 29 (`prose-short`) et 15 (`code-short`). Il a proposé 465 jetons, dont 301 acceptés.
+- **Il ne redonne pas non plus sa propre réponse** depuis son point de reprise, ce que la référence fait.
+
+L'écart n'apparaît donc que lorsque des jetons sont vérifiés ensemble, ce que les positions imposées, lues une à une, ne montrent pas. Sa cause n'est pas établie. Il existait avant ce travail : rien ici ne touche ce chemin.

@@ -198,6 +198,9 @@ namespace {
 
 }   // namespace
 
+/// Of the whole file of version 1, as this program writes it back.
+constexpr std::string_view frozenVersion1 = "9aab7ac800b12b6a";
+
 std::string fingerprint(std::span<const std::int32_t> ids) {
     std::uint64_t hash = 0xcbf29ce484222325;
     for (const std::int32_t id : ids)
@@ -240,6 +243,14 @@ Workload parse(const Json& document) {
         out.tasks.push_back(std::move(task));
     }
     if (out.prompts.empty()) throw std::invalid_argument("the workload has no prompt");
+    // A file that says it is a frozen version is that version, whole: a prompt, a question or a margin less is another workload.
+    if (out.version == 1) {
+        const std::string text = document.dump();
+        std::vector<std::int32_t> bytes;
+        for (const char c : text) bytes.push_back(static_cast<unsigned char>(c));   // `char` has no sign on some processors
+        const std::string seen = fingerprint(bytes);
+        if (seen != frozenVersion1) throw std::invalid_argument("this is not version 1 of the frozen workload: its content is " + seen);
+    }
     return out;
 }
 
@@ -324,18 +335,19 @@ bool answers(const Task& task, std::string_view reply) {
         const auto             at   = [&](std::size_t i) { return i < rest.size() ? rest[i] : ' '; };
         if (digit(at(0)) || letter(at(0))) return false;
         if (std::string_view(".,-/").contains(at(0)) && (digit(at(1)) || letter(at(1)))) return false;
-        // Nor one of several, nor one taken back: a unit of a few words may follow, not another number or another clause.
-        std::size_t words = 0;
+        // Nor one of several, nor one taken back: the unit of a number may follow, and nothing else.
+        constexpr std::string_view units[] = {"€", "euro", "euros", "minute", "minutes", "min", "hour", "hours", "h", "gram", "grams", "g", "litre", "litres", "liter", "liters", "l", "fois", "time", "times", "chaussettes", "socks"};
+        bool                       unit    = false;
         for (std::size_t from = 0; from < rest.size();) {
             if (!letter(rest[from])) {
-                if (digit(rest[from]) || std::string_view(",;:?=").contains(rest[from])) return false;
+                if (!std::string_view(" .)\t\r").contains(rest[from])) return false;
                 ++from;
                 continue;
             }
             std::size_t end = from;
             while (end < rest.size() && letter(rest[end])) ++end;
-            const std::string_view word = rest.substr(from, end - from);
-            if (++words > 3 || std::ranges::contains(std::initializer_list<std::string_view>{"and", "et", "or", "ou", "but", "mais", "not", "non", "no"}, word)) return false;
+            if (unit || !digit(wanted.front()) || !std::ranges::contains(units, rest.substr(from, end - from))) return false;
+            unit = true;
             from = end;
         }
         return true;

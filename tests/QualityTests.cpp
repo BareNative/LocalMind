@@ -70,7 +70,7 @@ std::string hashOf(const std::vector<std::int32_t>& ids) {
 /// A workload that fits the short context of the synthetic checkpoint. Its margins allow nothing: any difference shows.
 quality::Workload tinyWorkload() {
     quality::Workload out;
-    out.version   = 1;
+    out.version   = 0;
     out.margins   = {.meanDivergence = 0, .p99Divergence = 0, .sameChoice = 1, .lossIncrease = 0, .drift = 0, .tasksLost = 0};
     out.maxTokens = 8, out.taskTokens = 4;
     out.prompts   = {{"opening", "prose", "When is the library open?", 0, {20, 21, 22, 23}, {}}, {"loan", "prose", "How long may I keep a book?", 0, {30, 31, 32}, {18, 19}}};
@@ -110,6 +110,9 @@ const Scenario workload{"The workload of the quality gates is frozen", [] {
             auto       margins = document["margins"], decoding = document["decoding"];
             expect(refused(Json(document).set("margins", Json::object())) && refused(Json(document).set("margins", margins.set("drift", "none"))), "a margin is a number");
             expect(refused(Json(document).set("decoding", decoding.set("temperature", 0.7))) && refused(Json::object()), "greedy only, and a workload only");
+            auto fewer = Json::array();
+            for (std::size_t i = 1; i < document["tasks"].items().size(); ++i) fewer.push(document["tasks"].items()[i]);
+            expect(refused(Json(document).set("tasks", fewer)) && !refused(document), "a frozen version is whole");
         });
     });
 }};
@@ -175,8 +178,8 @@ const Scenario marking{"The answer to a question is read on the line that announ
             expect(quality::answers(decimal, "Réponse : 224,4 euros") && quality::answers(decimal, "Réponse\u00a0: «\u00a0224.4\u00a0»") && !quality::answers(decimal, "Réponse : 224"), "French punctuation");
             expect(quality::answers(word, "Answer: Sunday.") && !quality::answers(word, "Answer: Sundays") && !quality::answers(word, "Answer: not Sunday"), "a word");
             expect(!quality::answers(word, "Answer: Sunday, no, Monday") && !quality::answers(number, "Answer: 24 or 25") && !quality::answers(number, "Réponse : 24 ou 25") && !quality::answers(number, "Answer: 24 and 25") &&
-                      !quality::answers(number, "Answer: 24 (25)"), "one of several, or one taken back");
-            expect(quality::answers(number, "ANSWER: 24 litres per day.") && quality::answers(number, "RÉPONSE : 24"), "a unit after it, or capitals");
+                      !quality::answers(number, "Answer: 24 (25)") && !quality::answers(word, "Answer: Sunday Monday") && !quality::answers(number, "Answer: 24 Monday"), "one of several, or one taken back");
+            expect(quality::answers(number, "ANSWER: 24 litres.") && quality::answers(number, "RÉPONSE : 24"), "a unit after it, or capitals");
             expect(quality::answers(number, "Answer: 24\n\n") && !quality::answers(number, "Answer: 24\nActually, 25"), "the last line");
         });
     });
