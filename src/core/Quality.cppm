@@ -151,7 +151,7 @@ namespace {
     };
 
     struct Reply {
-        std::vector<std::int32_t> ids;
+        std::vector<std::int32_t> ids;      // all of them, marks of the reasoning and end of sequence included
         std::string               text;     // without the reasoning
         bool                      stopped = false;
         std::uint32_t             promptTokens = 0;
@@ -165,9 +165,9 @@ namespace {
         sampling.maxTokens       = tokens;
         sampling.reasoningEffort = effort;
         sampling.cancelled       = hooks.cancelled;
-        Reply      out;
+        Reply out;
+        sampling.chosen  = [&](std::int32_t id) { out.ids.push_back(id); };
         const auto stats = engine.generate({{"user", question, {}, {}}}, sampling, [&](const engine::TokenEvent& event) {
-            out.ids.push_back(event.id);
             if (!event.reasoning) out.text += event.text;
             return true;
         });
@@ -311,6 +311,12 @@ bool answers(const Task& task, std::string_view reply) {
             if (std::string_view("*`\"'$").find(c) == std::string_view::npos) out += c >= 'A' && c <= 'Z' ? static_cast<char>(c - 'A' + 'a') : c;
         for (const std::string_view mark : {"«", "»", "\u00a0", "\u202f", "“", "”"})
             for (std::size_t at = 0; (at = out.find(mark, at)) != std::string::npos;) out.replace(at, mark.size(), " ");
+        // The capitals of French beyond ASCII: À to Þ, but for the multiplication sign, and Œ.
+        for (std::size_t i = 0; i + 1 < out.size(); ++i) {
+            const auto lead = static_cast<unsigned char>(out[i]), next = static_cast<unsigned char>(out[i + 1]);
+            if (lead == 0xC3 && next >= 0x80 && next <= 0x9E && next != 0x97) out[i + 1] = static_cast<char>(next + 0x20);
+            else if (lead == 0xC5 && next == 0x92) out[i + 1] = static_cast<char>(0x93);
+        }
         const auto first = out.find_first_not_of(" \t\r");
         return first == std::string::npos ? std::string() : out.substr(first);
     };

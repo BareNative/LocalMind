@@ -98,6 +98,8 @@ struct SamplingOptions {
     std::string   reasoningEffort;        // low, high, max; empty: the default of the model
     /// Polled before every token, those of the prompt included: true ends the generation with the stop reason `cancelled`.
     std::function<bool()> cancelled;
+    /// Told every token of the reply as it is chosen, those onToken never gets included: the marks of the reasoning and the end of sequence.
+    std::function<void(std::int32_t)> chosen;
     Json          tools;                  // the functions the model may call, in the form Tokenizer::encodeChat takes; null: none
     /// With a drafter: how many tokens it proposes before each pass of the trunk (at most its depth; 0: none). The generation
     /// is distributed as without it, and with temperature 0 is the same, only faster or slower.

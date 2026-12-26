@@ -179,7 +179,7 @@ const Scenario marking{"The answer to a question is read on the line that announ
             expect(quality::answers(word, "Answer: Sunday.") && !quality::answers(word, "Answer: Sundays") && !quality::answers(word, "Answer: not Sunday"), "a word");
             expect(!quality::answers(word, "Answer: Sunday, no, Monday") && !quality::answers(number, "Answer: 24 or 25") && !quality::answers(number, "Réponse : 24 ou 25") && !quality::answers(number, "Answer: 24 and 25") &&
                       !quality::answers(number, "Answer: 24 (25)") && !quality::answers(word, "Answer: Sunday Monday") && !quality::answers(number, "Answer: 24 Monday"), "one of several, or one taken back");
-            expect(quality::answers(number, "ANSWER: 24 litres.") && quality::answers(number, "RÉPONSE : 24"), "a unit after it, or capitals");
+            expect(quality::answers(number, "ANSWER: 24 litres.") && quality::answers(number, "RÉPONSE : 24") && quality::answers({"v", "french", "?", {"écrire"}}, "Réponse : ÉCRIRE"), "a unit after it, or capitals");
             expect(quality::answers(number, "Answer: 24\n\n") && !quality::answers(number, "Answer: 24\nActually, 25"), "the last line");
         });
     });
@@ -219,6 +219,24 @@ const Scenario verdicts{"The quality gates tell a path that keeps the results fr
             expect(result["overall"]["positions"].asInt() == 8 + 8 + 4 + 3 && result["overall"]["identicalPositions"].asInt() == result["overall"]["positions"].asInt(), "every position");
             expect(result["overall"]["meanDivergence"].asNumber(1) == 0 && result["excluded"].items().empty() && result["prompts"].items().size() == 2 && result["tasks"].items().size() == 1, "nothing left out");
             expect(result["reference"]["restored"].asBool() && result["candidate"]["restored"].asBool(), "a prompt answered again from its checkpoint");
+        });
+        then("every token of a reply is told, those its reader never gets included", [&] {
+            const tiny::Checkpoint checkpoint;
+            const auto             engine = lm::engine::load(checkpoint.info(), {.drafter = false});
+            const auto&            words  = engine->tokenizer();
+            for (int question = 0; question < 8; ++question) {
+                std::vector<std::int32_t>   chosen, handed;
+                lm::engine::SamplingOptions sampling;
+                sampling.temperature = 0, sampling.maxTokens = 16;
+                sampling.chosen      = [&](std::int32_t id) { chosen.push_back(id); };
+                const auto stats     = engine->generate({{"user", "Question " + std::to_string(question), {}, {}}}, sampling, [&](const lm::engine::TokenEvent& event) {
+                    handed.push_back(event.id);
+                    return true;
+                });
+                expect(chosen.size() == stats.generatedTokens, "as many as were generated");
+                std::erase_if(chosen, [&](std::int32_t id) { return id == words.control("[THINK]") || id == words.control("[/THINK]") || id == words.eos(); });
+                expect(chosen == handed, "the same, but for the marks");
+            }
         });
         then("the drafter keeps the tokens", [&] {
             const auto result = run(with({"device=cpu", "mtp=on"}), false);
