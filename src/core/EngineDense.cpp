@@ -885,7 +885,7 @@ namespace {
         std::size_t  done  = shared;
         std::optional<PromptThreads> threads(std::in_place, options.promptThreads);
         while (done < prompt.size() && !(options.cancelled && options.cancelled())) {
-            const std::size_t take = std::min<std::size_t>(std::max<std::size_t>(1, promptChunk), prompt.size() - done);
+            const std::size_t take = std::min<std::size_t>(promptChunk == 0 ? settings::usualPromptChunk : promptChunk, prompt.size() - done);
             run({prompt.data() + done, take}, done + take == prompt.size() ? 1 : 0);
             done += take;
         }

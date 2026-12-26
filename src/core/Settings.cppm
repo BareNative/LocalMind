@@ -26,7 +26,9 @@ import lm.json;
 export namespace lm::settings {
 
 /// The defaults the engine and the sampler start from: declared here so that the list and the code cannot disagree.
-inline constexpr std::size_t   defaultPromptChunk   = 32;
+inline constexpr std::size_t   defaultPromptChunk   = 0;     // what the engine chooses
+inline constexpr std::size_t   usualPromptChunk     = 32;
+inline constexpr std::size_t   groupedPromptChunk   = 512;   // when the device computes each expert once for all the tokens that chose it (docs/adr/0102)
 inline constexpr std::size_t   maxPromptChunk       = 512;
 inline constexpr std::uint32_t defaultDraftTokens   = 3;
 inline constexpr std::uint32_t maxRowsPerGroup      = 64;   // compute::maxRowsPerGroup
@@ -112,9 +114,9 @@ const std::vector<Setting>& all() {
         s.push_back({.id = "contextTokens", .label = "Taille du contexte", .description = "Tokens que le placement prévoit pour le cache d'attention : un plus grand contexte laisse moins de place aux poids.",
                      .type = Type::integer, .results = Results::tolerance, .part = Part::ram, .fallback = static_cast<double>(defaultContextTokens), .minimum = 1024, .maximum = 1048576, .unit = "tokens",
                      .flag = "context", .flagHelp = "tokens of context the placement plans for"});
-        s.push_back({.id = "promptChunk", .label = "Lot de lecture du prompt", .description = "Tokens du prompt traités ensemble, couche par couche. 1 : un par un.",
-                     .type = Type::integer, .part = Part::cpu, .fallback = static_cast<double>(defaultPromptChunk), .minimum = 1, .maximum = static_cast<double>(maxPromptChunk), .unit = "tokens", .reload = false,
-                     .flag = "prompt-chunk", .flagHelp = "tokens of the prompt processed together (1: one by one)",
+        s.push_back({.id = "promptChunk", .label = "Lot de lecture du prompt", .description = "Tokens du prompt traités ensemble, couche par couche. 1 : un par un. 0 : le choix de LocalMind.",
+                     .type = Type::integer, .part = Part::cpu, .fallback = static_cast<double>(defaultPromptChunk), .minimum = 0, .maximum = static_cast<double>(maxPromptChunk), .unit = "tokens", .reload = false,
+                     .flag = "prompt-chunk", .flagHelp = "tokens of the prompt processed together (1: one by one; 0: what LocalMind chooses)",
                      .use = Use::prompt, .tries = {8, 128}});
         s.push_back({.id = "mtp", .label = "Prédiction multi-tokens", .description = "Une petite tête propose les tokens suivants, que le modèle vérifie en une passe. auto : selon le placement.",
                      .type = Type::choice, .results = Results::tolerance, .part = Part::cpu, .fallback = "auto", .choices = {"auto", "on", "off"}, .needsDrafter = true,

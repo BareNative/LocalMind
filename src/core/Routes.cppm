@@ -74,6 +74,8 @@ public:
     /// `taken` came in.
     void admit(std::uint64_t position, std::size_t layer, std::span<const std::uint32_t> order, std::span<const std::uint32_t> missed, std::uint32_t budget,
                std::span<const expertcache::Taken> taken);
+    /// The experts of `wanted` (keys) were offered to the cache together, `most` of them at most; `taken` came in.
+    void together(std::span<const std::uint32_t> wanted, std::size_t most, std::span<const expertcache::Taken> taken);
     /// The experts of `order` are counted as used.
     void use(std::size_t layer, std::span<const std::uint32_t> order);
     /// The arena was asked for `asked` (keys) and had to read `read`.
@@ -250,6 +252,12 @@ void Recorder::admit(std::uint64_t position, std::size_t layer, std::span<const 
     add(Json::object().set("e", "admit").set("p", position).set("l", layer).set("x", list(order)).set("m", list(missed)).set("b", budget).set("k", std::move(out)));
 }
 
+void Recorder::together(std::span<const std::uint32_t> wanted, std::size_t most, std::span<const expertcache::Taken> taken) {
+    Json out = Json::array();
+    for (const auto& t : taken) out.push(Json::array().push(t.slot).push(t.key).push(t.evicted == expertcache::noKey ? Json(-1) : Json(t.evicted)));
+    add(Json::object().set("e", "together").set("x", list(wanted)).set("b", most).set("k", std::move(out)));
+}
+
 void Recorder::use(std::size_t layer, std::span<const std::uint32_t> order) { add(Json::object().set("e", "use").set("l", layer).set("x", list(order))); }
 
 void Recorder::arena(std::span<const std::uint32_t> asked, std::span<const ArenaRead> read) {
@@ -349,16 +357,12 @@ namespace {
                 const auto missed = numbers(event["m"], perToken);
                 auto       budget = static_cast<std::uint32_t>(event["b"].asInt());
                 const auto taken  = device.admit(layer, order, missed, budget, [this](std::uint32_t key) { return worth(key); });
-                out.uploads += taken.size();
-                const auto& recorded = event["k"].items();
-                bool        same     = recorded.size() == taken.size();
-                for (std::size_t i = 0; i < taken.size(); ++i) {
-                    const auto evicted = taken[i].evicted == expertcache::noKey ? std::int64_t{-1} : std::int64_t{taken[i].evicted};
-                    if (taken[i].evicted != expertcache::noKey) ++out.evictions;
-                    same = same && recorded[i].items().size() == 3 && recorded[i].items()[0].asInt(-2) == taken[i].slot && recorded[i].items()[1].asInt(-2) == taken[i].key &&
-                           recorded[i].items()[2].asInt(-2) == evicted;
-                }
-                if (!same) differ("the experts admitted to the device");
+                if (!sameAs(taken, event["k"], out)) differ("the experts admitted to the device");
+            }
+            else if (kind == "together") {
+                const auto most  = event["b"].asInt(-1);
+                const auto taken = device.admitTogether(numbers(event["x"], keyCount), static_cast<std::size_t>(std::max<std::int64_t>(most, 0)), [this](std::uint32_t key) { return worth(key); });
+                if (!sameAs(taken, event["k"], out)) differ("the experts admitted together to the device");
             }
             else if (kind == "use") {
                 const auto layer = layerOf();
@@ -395,6 +399,20 @@ namespace {
 
     private:
         std::uint64_t worth(std::uint32_t key) const { return (prior.empty() ? 0 : prior[key]) + std::uint64_t{usage[key]}; }
+
+        /// Counts what the cache took, and says whether the recording took the same.
+        static bool sameAs(const std::vector<expertcache::Taken>& taken, const Json& list, Outcome& out) {
+            out.uploads += taken.size();
+            const auto& recorded = list.items();
+            bool        same     = recorded.size() == taken.size();
+            for (std::size_t i = 0; i < taken.size(); ++i) {
+                const auto evicted = taken[i].evicted == expertcache::noKey ? std::int64_t{-1} : std::int64_t{taken[i].evicted};
+                if (taken[i].evicted != expertcache::noKey) ++out.evictions;
+                same = same && recorded[i].items().size() == 3 && recorded[i].items()[0].asInt(-2) == taken[i].slot && recorded[i].items()[1].asInt(-2) == taken[i].key &&
+                       recorded[i].items()[2].asInt(-2) == evicted;
+            }
+            return same;
+        }
 
         void request(const std::vector<std::uint32_t>& asked, const Json& recorded, Outcome& out, const auto& differ) {
             if (residents.empty()) throw std::runtime_error("a recorded request to an arena the recording does not have");

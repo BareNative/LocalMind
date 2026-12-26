@@ -224,7 +224,9 @@ vrai modèle). Mesuré sur CPU, prompt de 81 tokens : 21,6 s token par token, 5,
 GPU, une couche d'experts envoie son bloc en trois soumissions (routeur, experts présents sur la carte, projection de
 sortie), et le processeur calcule les experts absents pendant la deuxième (ADR 0091) ; les remplacements du cache d'experts
 restent décidés token par token. Les produits du tronc lisent les poids une fois pour le bloc là où la carte y gagne
-(ADR 0076).
+(ADR 0076). Quand la carte lit elle-même l'arène (ADR 0101), les blocs passent à 512 tokens : elle calcule alors tous les
+experts, chacun une fois pour les tokens qui l'ont choisi, les absents passant par une petite zone de transit, et le cache
+d'experts ne change qu'une fois par prompt (ADR 0102). Le tronc avance toujours par 32 à l'intérieur d'un bloc.
 
 **Préfixes gardés.** Ce que toutes les conversations d'un client ont en commun (prompt système, outils, réglages : tout ce
 qui précède le premier `[INST]`) est conservé à part, avec les mémoires GDP et les caches d'attention, pour quatre
