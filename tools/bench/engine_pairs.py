@@ -17,10 +17,11 @@ arms is reversed from one round to the next, so that a drift of the machine fall
 
     {"arms": [{"name": "...", "command": ["..."], "port": 9101, "revision": "...", "weights": "...", "precision": "...",
                "cwd": "...", "environment": {}, "ready": "/v1/models", "executable": "...", "model": "", "request": {},
-               "settings": {}, "noPrefixReuse": "..."}]}
+               "settings": {}, "checkpoint": {"repository": "...", "revision": "..."}, "noPrefixReuse": "..."}]}
 
-`ready` is a path that answers 200 once the model is loaded, or [path, key]: the JSON then has a true `key`. `settings` are those of
-LocalMind, as its quality report gives them: the clearance of other settings is not that of the arm. A server that does not tell how
+`ready` is a path that answers 200 once the model is loaded, or [path, key]: the JSON then has a true `key`. `settings` and
+`checkpoint` are those of the quality report that clears the arm: the clearance of other settings, or of other weights, is not its own. Whoever
+makes the report runs the same executable, which the report does not name. A server that does not tell how
 many tokens of a prompt it had kept fails every request, unless `noPrefixReuse` says how it is known that it keeps none.
 """
 import argparse
@@ -64,7 +65,9 @@ def ask(port, text, max_tokens, model="", extra=None, timeout=1800):
             raise RuntimeError(f"HTTP {response.status}: {response.read(500).decode(errors='replace')}")
         while line := response.readline():
             now = time.perf_counter() - start
-            if not line.startswith(b"data:") or line[5:].strip() == b"[DONE]":
+            if line[:5] == b"data:" and line[5:].strip() == b"[DONE]":
+                break  # the server may keep the connection open
+            if not line.startswith(b"data:"):
                 continue
             event = json.loads(line[5:])
             if "error" in event:
@@ -325,7 +328,7 @@ def round_of(arm, prompts, max_tokens, log):
 
 
 def described(arm):
-    known = {k: arm.get(k) for k in ("name", "command", "cwd", "environment", "port", "ready", "model", "request", "settings", "noPrefixReuse", "revision", "weights", "precision", "driver")}
+    known = {k: arm.get(k) for k in ("name", "command", "cwd", "environment", "port", "ready", "model", "request", "settings", "checkpoint", "noPrefixReuse", "revision", "weights", "precision", "driver")}
     executable = Path(arm.get("executable") or arm["command"][0])
     if executable.is_file():
         known["executableSha256"] = hashlib.sha256(executable.read_bytes()).hexdigest()
@@ -344,7 +347,7 @@ def run(options):
     description = [described(a) for a in arms]
     if document is None:
         document = {
-            "format": "localmind.engine-pairs", "version": 1, "workloadVersion": workload["version"], "workloadSha256": fingerprint, "prompts": [{k: p[k] for k in ("name", "family", "tokens", "sha256")} for p in prompts],
+            "format": "localmind.engine-pairs", "version": 1, "workloadVersion": workload["version"], "workloadSha256": fingerprint, "workloadPrompts": [p["name"] for p in workload["prompts"]], "prompts": [{k: p[k] for k in ("name", "family", "tokens", "sha256")} for p in prompts],
             "decoding": {"temperature": 0, "maxTokens": workload["decoding"]["maxTokens"]}, "machine": machine(), "arms": description, "rounds": [],
         }
     elif document["arms"] != description or document["workloadSha256"] != fingerprint or [p["name"] for p in document["prompts"]] != [p["name"] for p in prompts]:
@@ -418,8 +421,12 @@ def summarise(document, reference, candidate, quality=None):
     arm = next(a for a in document["arms"] if a["name"] == candidate)
     if not (quality and quality.get("verdict") == "pass"):
         reasons.append("no quality clearance")
-    elif quality["candidate"]["settings"] != arm.get("settings") or quality["workload"]["version"] != document["workloadVersion"]:
+    elif not arm.get("settings") or quality["candidate"]["settings"] != arm["settings"] or quality["workload"]["version"] != document["workloadVersion"]:
         reasons.append("the quality clearance is that of other settings, or of another workload")
+    elif not arm.get("checkpoint") or {k: quality.get("context", {}).get("model", {}).get(k) for k in ("repository", "revision")} != arm["checkpoint"]:
+        reasons.append("the quality clearance is that of other weights")
+    if missing := sorted(set(document["workloadPrompts"]) - {p["name"] for p in document["prompts"]}):
+        reasons.append(f"not measured: {', '.join(missing)}")
     if failures:
         reasons.append("some requests failed")
     memory = {arm: {"peakRamBytes": max((r["memory"]["peakRamBytes"] for one in document["rounds"] for r in one["runs"] if r["arm"] == arm and "memory" in r), default=0),

@@ -35,9 +35,13 @@ class Handler(BaseHTTPRequestHandler):
             time.sleep(gap)
             send({"choices": [{"delta": {"reasoning_content" if i < 2 else "content": str(i)}}]})
         send({"choices": [], "usage": {"prompt_tokens": tokens.get(body["messages"][0]["content"], 9), "completion_tokens": 5, "prompt_tokens_details": {"cached_tokens": cached} if cached >= 0 else None}})
-        self.wfile.write(b"data: [DONE]\\n\\n")
+        self.wfile.write(b"data: [DONE]\\n\\n"); self.wfile.flush()
+        time.sleep(float(sys.argv[5]))  # the connection stays open
 HTTPServer(("127.0.0.1", port), Handler).serve_forever()
 '''
+
+
+CHECKPOINT = {"repository": "owner/name", "revision": "1"}
 
 
 def free_port():
@@ -50,11 +54,11 @@ def arm(directory, name, gap, cached=0):
     script = Path(directory) / "server.py"
     script.write_text(SERVER)
     port = free_port()
-    return {"name": name, "command": [sys.executable, str(script), str(port), str(gap), str(cached), str(pairs.WORKLOAD)], "port": port, "ready": ["/health", "loaded"], "settings": {"arm": name}}
+    return {"name": name, "command": [sys.executable, str(script), str(port), str(gap), str(cached), str(pairs.WORKLOAD), "0.05"], "port": port, "ready": ["/health", "loaded"], "settings": {"arm": name}, "checkpoint": CHECKPOINT}
 
 
 def clearance(name):
-    return {"verdict": "pass", "candidate": {"settings": {"arm": name}}, "workload": {"version": json.loads(pairs.WORKLOAD.read_text(encoding="utf-8"))["version"]}}
+    return {"verdict": "pass", "context": {"model": {**CHECKPOINT, "bytes": 1}}, "candidate": {"settings": {"arm": name}}, "workload": {"version": json.loads(pairs.WORKLOAD.read_text(encoding="utf-8"))["version"]}}
 
 
 class Comparison(unittest.TestCase):
@@ -71,6 +75,8 @@ class Comparison(unittest.TestCase):
         raw = self.measured([("slow", 0.02), ("fast", 0.002)], 10)
         self.assertEqual([r["arm"] for r in raw["rounds"][0]["runs"]], ["slow", "fast"])
         self.assertEqual([r["arm"] for r in raw["rounds"][1]["runs"]], ["fast", "slow"])
+        self.assertIn("not measured", pairs.summarise(raw, "slow", "fast", clearance("fast"))["reasons"][-1])
+        raw["workloadPrompts"] = ["french-short"]
         summary = pairs.summarise(raw, "slow", "fast", clearance("fast"))
         self.assertTrue(summary["win"], summary["reasons"])
         self.assertTrue(summary["cells"][0]["sameText"])
@@ -78,6 +84,7 @@ class Comparison(unittest.TestCase):
         self.assertFalse(pairs.summarise(raw, "fast", "slow", clearance("slow"))["win"])
         self.assertIn("other settings", pairs.summarise(raw, "slow", "fast", clearance("slow"))["reasons"][-1])
         self.assertIn("french-short", pairs.table(summary))
+        self.assertIn("other weights", pairs.summarise(raw, "slow", "fast", {**clearance("fast"), "context": {}})["reasons"][-1])
 
     def test_a_request_that_reused_a_prefix_is_a_failure(self):
         raw = self.measured([("a", 0.001), ("b", 0.001, 7)], 1)
