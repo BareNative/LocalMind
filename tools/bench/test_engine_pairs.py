@@ -34,6 +34,7 @@ class Handler(BaseHTTPRequestHandler):
         for i in range(5):
             time.sleep(gap)
             send({"choices": [{"delta": {"reasoning_content" if i < 2 else "content": str(i)}}]})
+        if len(sys.argv) < 7: send({"choices": [{"delta": {}, "finish_reason": "stop"}]})
         send({"choices": [], "usage": {"prompt_tokens": tokens.get(body["messages"][0]["content"], 9), "completion_tokens": 5, "prompt_tokens_details": {"cached_tokens": cached} if cached >= 0 else None}})
         self.wfile.write(b"data: [DONE]\\n\\n"); self.wfile.flush()
         time.sleep(float(sys.argv[5]))  # the connection stays open
@@ -108,6 +109,21 @@ class Comparison(unittest.TestCase):
                     self.assertRaises(SystemExit, pairs.run, options)
                 else:
                     pairs.run(options)
+
+    def test_an_answer_cut_before_its_end_is_no_measurement(self):
+        with tempfile.TemporaryDirectory() as directory:
+            made = arm(directory, "cut", 0.001)
+            made["command"].append("cut")
+            prompt = json.loads(pairs.WORKLOAD.read_text(encoding="utf-8"))["prompts"][0]
+            self.assertIn("cut before its end", pairs.round_of(made, [prompt], 8, Path(directory) / "log")["failure"])
+
+    def test_the_executable_is_the_one_that_runs(self):
+        with tempfile.TemporaryDirectory() as directory:
+            (Path(directory) / "bin").mkdir()
+            (Path(directory) / "bin/server").write_text("one")
+            told = pairs.described({"name": "a", "command": ["bin/server"], "cwd": directory})
+            self.assertEqual(told["executableSha256"], pairs.hashlib.sha256(b"one").hexdigest())
+            self.assertRaises(SystemExit, pairs.described, {"name": "a", "command": ["bin/nothing"], "cwd": directory})
 
     def test_the_first_token_belongs_to_the_reading(self):
         told = pairs.figures({"arrivals": [2.0, 2.1, 2.2, 2.5], "ended": 2.6, "promptTokens": 100, "generatedTokens": 4})
