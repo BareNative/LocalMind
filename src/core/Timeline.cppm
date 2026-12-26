@@ -55,6 +55,7 @@ struct DeviceActivity {
     std::uint64_t steps = 0, barriers = 0;   // of the programs: dispatches (on HIP and CUDA the copies too, which are launches there), and
                                              // those that wait for what came before (Vulkan only: a stream runs in order)
     std::uint64_t reordered = 0;             // products, one per matrix and token, made in the order of the device (docs/adr/0099)
+    std::uint64_t straight = 0;        // experts copied to the device from where they were, without the transfer buffer (docs/adr/0100)
     double        recording = 0;       // writing command buffers and what they upload, and handing them to the queue
     double        programWait = 0;     // blocked on the fence of a program
     double        expertWait = 0;      // blocked on the fence of the experts
@@ -68,7 +69,7 @@ struct DeviceActivity {
     DeviceActivity& operator-=(const DeviceActivity& other) { return combine(other, -1); }
     DeviceActivity& combine(const DeviceActivity& o, int sign) {
         programs += sign * o.programs, expertBatches += sign * o.expertBatches, immediate += sign * o.immediate;
-        steps += sign * o.steps, barriers += sign * o.barriers, reordered += sign * o.reordered;
+        steps += sign * o.steps, barriers += sign * o.barriers, reordered += sign * o.reordered, straight += sign * o.straight;
         recording += sign * o.recording, programWait += sign * o.programWait, expertWait += sign * o.expertWait;
         immediateWait += sign * o.immediateWait, readback += sign * o.readback, idle += sign * o.idle;
         return *this;

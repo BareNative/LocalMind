@@ -10,6 +10,7 @@
 module;
 #include <stop_token>
 #include <expected>
+#include <functional>
 #include <deque>
 #include <algorithm>
 #include <array>
@@ -451,6 +452,7 @@ namespace {
             check(vkMapMemory(device, expertOutputs.memory, 0, VK_WHOLE_SIZE, 0, &mapped), "vkMapMemory");
             expertOutputData = static_cast<float*>(mapped);
             measureTiles(properties.deviceType == VK_PHYSICAL_DEVICE_TYPE_CPU);
+            discrete = properties.deviceType == VK_PHYSICAL_DEVICE_TYPE_DISCRETE_GPU;
         }
 
         /// The fewest tokens for which a tile is faster than the products per token it replaces, timed on this adapter for each
@@ -610,6 +612,7 @@ namespace {
                 if (step.module != VK_NULL_HANDLE) vkDestroyShaderModule(device, step.module, nullptr);
             }
             for (auto& arena : expertArenas) destroy(arena.buffer);
+            for (auto& piece : hostRegions) destroy(piece.buffer);
             for (const auto& [plain, halting] : haltingOf) vkDestroyPipeline(device, halting, nullptr);
             for (const VkQueryPool pool : {queryPool, spare.queryPool})
                 if (pool != VK_NULL_HANDLE) vkDestroyQueryPool(device, pool, nullptr);
@@ -979,6 +982,32 @@ namespace {
         std::uint32_t expertSlots() const override { return slotCount; }
         std::uint32_t rowsPerGroup() const override { return rowsOfGroup; }
 
+        std::vector<std::uint8_t*> hostBlocks(std::size_t bytes, std::size_t count) override {
+            if (bytes == 0 || count == 0 || !hostRegions.empty() || std::getenv("LOCALMIND_NO_DRIVER_ARENA") != nullptr) return {};
+            constexpr auto        kind     = VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT | VK_MEMORY_PROPERTY_HOST_CACHED_BIT;
+            const std::size_t     perPiece = std::max<std::size_t>((std::size_t{1} << 30) / bytes, 1);   // every driver allocates 1 GiB at once, not all of them 4
+            std::vector<std::uint8_t*> blocks;
+            try {
+                while (blocks.size() < count) {
+                    const std::size_t here = std::min(perPiece, count - blocks.size());
+                    auto&             piece = hostRegions.emplace_back();
+                    piece.bytes             = here * bytes;
+                    // The memory of a discrete card seen through the bus is not where its overflow goes.
+                    piece.buffer = makeBuffer(piece.bytes, VK_BUFFER_USAGE_TRANSFER_SRC_BIT, kind, kind, discrete ? VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT : 0);
+                    void* at = nullptr;
+                    check(vkMapMemory(device, piece.buffer.memory, 0, VK_WHOLE_SIZE, 0, &at), "vkMapMemory");
+                    piece.at = static_cast<std::uint8_t*>(at);
+                    for (std::size_t b = 0; b < here; ++b) blocks.push_back(piece.at + b * bytes);
+                }
+            }
+            catch (const std::exception&) {   // no such memory, or not enough: the caller has its own
+                for (auto& piece : hostRegions) destroy(piece.buffer);
+                hostRegions.clear();
+                return {};
+            }
+            return blocks;
+        }
+
         void storeExperts(std::span<const ExpertUpload> uploads) override {
             const std::size_t slotBytes = std::size_t{slotWords} * 4, perBatch = static_cast<std::size_t>(stagingBytes / slotBytes);
             for (std::size_t first = 0; first < uploads.size(); first += perBatch) {
@@ -986,13 +1015,23 @@ namespace {
                 begin();
                 for (std::size_t i = 0; i < count; ++i) {
                     const ExpertUpload& u    = uploads[first + i];
-                    std::uint8_t*       to   = stagingData + i * slotBytes;
+                    const VkBuffer      slot = expertArenas.at(u.slot / slotsPerArena).buffer.buffer;
+                    const VkDeviceSize  at   = VkDeviceSize{u.slot % slotsPerArena} * slotBytes;
+                    if (const HostRegion* region = regionOf(u)) {
+                        const auto   from = static_cast<VkDeviceSize>(u.w1 - region->at);
+                        VkBufferCopy direct{from, at, slotBytes};
+                        written(region->buffer, from, slotBytes);
+                        vkCmdCopyBuffer(command, region->buffer.buffer, slot, 1, &direct);
+                        ++done.straight;
+                        continue;
+                    }
+                    std::uint8_t* to = stagingData + i * slotBytes;
                     std::memcpy(to, u.w1, std::size_t{codeWords} * 4);
                     std::memcpy(to + std::size_t{codeWords} * 4, u.scale1, std::size_t{scaleWords1} * 4);
                     std::memcpy(to + std::size_t{codeWords + scaleWords1} * 4, u.w2, std::size_t{codeWords} * 4);
                     std::memcpy(to + std::size_t{2 * codeWords + scaleWords1} * 4, u.scale2, std::size_t{scaleWords2} * 4);
-                    VkBufferCopy region{i * slotBytes, VkDeviceSize{u.slot % slotsPerArena} * slotBytes, slotBytes};
-                    vkCmdCopyBuffer(command, staging.buffer, expertArenas.at(u.slot / slotsPerArena).buffer.buffer, 1, &region);
+                    VkBufferCopy region{i * slotBytes, at, slotBytes};
+                    vkCmdCopyBuffer(command, staging.buffer, slot, 1, &region);
                 }
                 written(staging, 0, count * slotBytes);
                 submitAndWait();
@@ -1423,6 +1462,11 @@ namespace {
             VkDeviceMemory memory = VK_NULL_HANDLE;
             VkDeviceSize   allocated = 0;
             bool           coherent  = true;   // the host and the device see each other without a flush
+        };
+        struct HostRegion {
+            Buffer        buffer;
+            std::uint8_t* at    = nullptr;
+            VkDeviceSize  bytes = 0;
         };
         struct Arena {
             Buffer          buffer;
@@ -2288,7 +2332,17 @@ namespace {
             return {static_cast<std::uint32_t>(matrices.size() - 1)};
         }
 
-        Buffer makeBuffer(VkDeviceSize size, VkBufferUsageFlags usage, VkMemoryPropertyFlags preferred, VkMemoryPropertyFlags required) {
+        /// The memory of hostBlocks() that holds the four tensors of an expert in the order of a slot; null when they are elsewhere.
+        const HostRegion* regionOf(const ExpertUpload& u) const {
+            const std::size_t codes = std::size_t{codeWords} * 4, scales1 = std::size_t{scaleWords1} * 4;
+            if (u.scale1 != u.w1 + codes || u.w2 != u.scale1 + scales1 || u.scale2 != u.w2 + codes) return nullptr;
+            for (const auto& region : hostRegions)
+                if (!std::less<>{}(u.w1, region.at) && std::less<>{}(u.w1, region.at + region.bytes)) return &region;
+            return nullptr;
+        }
+
+        /// A type with a property of `excluded` is never taken.
+        Buffer makeBuffer(VkDeviceSize size, VkBufferUsageFlags usage, VkMemoryPropertyFlags preferred, VkMemoryPropertyFlags required, VkMemoryPropertyFlags excluded = 0) {
             Buffer             out;
             VkBufferCreateInfo info{};
             info.sType       = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO;
@@ -2301,7 +2355,7 @@ namespace {
             std::uint32_t type = UINT32_MAX;
             for (const auto wanted : {preferred, required}) {
                 for (std::uint32_t i = 0; i < memory.memoryTypeCount && type == UINT32_MAX; ++i)
-                    if ((requirements.memoryTypeBits & (1U << i)) && (memory.memoryTypes[i].propertyFlags & wanted) == wanted) type = i;
+                    if ((requirements.memoryTypeBits & (1U << i)) && (memory.memoryTypes[i].propertyFlags & wanted) == wanted && (memory.memoryTypes[i].propertyFlags & excluded) == 0) type = i;
             }
             if (type == UINT32_MAX) {
                 vkDestroyBuffer(device, out.buffer, nullptr);
@@ -2400,6 +2454,8 @@ namespace {
         VkPipeline                       expertMatvec = VK_NULL_HANDLE, expertQuant = VK_NULL_HANDLE;
         Buffer                           scratch;
         std::vector<Arena>               expertArenas;
+        std::vector<HostRegion>          hostRegions;   // of hostBlocks()
+        bool                             discrete = false;
         std::uint32_t                    latent = 0, hidden = 0, codeWords = 0, scaleWords1 = 0, scaleWords2 = 0, slotWords = 0, slotsPerArena = 0, slotCount = 0;
         timeline::DeviceActivity         done;
         double                           recordingSince = 0;               // when begin() was last called

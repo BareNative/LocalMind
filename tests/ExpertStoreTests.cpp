@@ -93,6 +93,44 @@ const Scenario arenaReads{"The expert arena gives the bytes of the weight file",
     });
 }};
 
+const Scenario arenaInGivenMemory{"An expert arena in the memory it is given holds the bytes of the weight file", [] {
+    given("experts at unaligned offsets, and memory that is not aligned for direct reads", [&] {
+        then("the slots are in that memory when there is enough for all, else in memory of the store", [&] {
+            constexpr std::size_t bytes = 6000, count = 5, head = 77;
+            const PatternFile     file(head + count * bytes);
+            std::vector<lm::experts::Extent> extents;
+            for (std::size_t e = 0; e < count; ++e) extents.push_back({0, head + e * bytes, bytes});
+            for (const std::size_t lacking : {0U, 1U}) {
+                std::vector<std::vector<std::uint8_t>> memory;
+                const auto give = [&](std::size_t slot, std::size_t slots) {
+                    std::vector<std::uint8_t*> at;
+                    for (std::size_t s = 0; s + lacking < slots; ++s) at.push_back(memory.emplace_back(slot + 1).data() + 1);
+                    return at;
+                };
+                lm::experts::Store store({file.path.string()}, extents, 2 * 12288, 2, 1, {}, true, give);
+                expect(store.capacity() == 2 && memory.size() == 2 - lacking && store.inGivenMemory() == (lacking == 0), "all the slots, or none");
+                for (std::uint32_t e = 0; e < count; ++e) {
+                    const auto          batch = store.request(std::vector<std::uint32_t>{e}, {});
+                    const std::uint8_t* at    = batch.wait(0);
+                    expect(at != nullptr && std::equal(at, at + bytes, file.content.begin() + static_cast<std::ptrdiff_t>(head + e * bytes)), "the bytes of the file");
+                    const bool inside = std::ranges::any_of(memory, [&](const auto& m) { return at >= m.data() && at < m.data() + m.size(); });
+                    expect(inside == (lacking == 0), "where the store says they are");
+                }
+            }
+        });
+    });
+}};
+
+const Scenario arenaRoom{"An arena that cannot be paged out leaves the machine an eighth of its memory, and 4 GiB at least", [] {
+    given("machines of 16 and of 96 GiB", [] {});
+    then("the arena is refused when less would stay", [] {
+        constexpr std::uint64_t gib = std::uint64_t{1} << 30;
+        expect(lm::experts::leavesRoom(8 * gib, 12 * gib, 16 * gib) && !lm::experts::leavesRoom(8 * gib + 1, 12 * gib, 16 * gib), "4 GiB of 16");
+        expect(lm::experts::leavesRoom(23 * gib, 35 * gib, 96 * gib) && !lm::experts::leavesRoom(24 * gib, 35 * gib, 96 * gib), "12 GiB of 96");
+        expect(!lm::experts::leavesRoom(1, 3 * gib, 16 * gib) && !lm::experts::leavesRoom(1, 0, 0), "nothing of a machine already short, or that does not say");
+    });
+}};
+
 const Scenario arenaKeepsTheDriveAwake{"The drive is kept awake while experts are asked for, and left alone after", [] {
     given("an arena on a file system that takes direct reads", [] {});
     then("small reads go on for a while after a request, count in no figure, then stop", [] {

@@ -189,6 +189,12 @@ const Accelerator* byId(const Catalogue& catalogue, std::string_view id);
 /// Static description of the machine. Cheap enough to call at start-up (tens of milliseconds).
 Inventory probe();
 
+/// The memory of the machine: what it has, and what a process may take now without paging. Zeros when the system does not say.
+struct MemoryNow {
+    std::uint64_t available = 0, total = 0;
+};
+MemoryNow memoryNow();
+
 /// Stateful sampler: rates are computed against the previous call.
 class Sampler {
 public:

@@ -4,8 +4,8 @@
 //
 // LocalMind — core
 // Role: The RAM tier of the routed experts that do not all fit in memory: an arena of expert-sized slots filled from the weight files by a read route (lm.reads).
-// Thread: one owner calls request() and drops the batches; any thread may wait() on a batch; the route completes on its own threads | Alloc: heap-init (the arena, when the store is opened)
-// LLM: A slot is never reused while a batch holds it or a read writes it; the bytes of an expert are those of the file (docs/adr/0013, 0048).
+// Thread: one owner calls request() and drops the batches; any thread may wait() on a batch; the route completes on its own threads | Alloc: heap-init (the arena, when the store is opened, unless its memory is given)
+// LLM: A slot is never reused while a batch holds it or a read writes it; the bytes of an expert are those of the file (docs/adr/0013, 0048). Memory given must outlive the store (docs/adr/0100).
 // On Linux a thread reads 4 KiB every 2 ms while experts are being asked for, so that the drive does not fall asleep (docs/adr/0027)
 
 module;
@@ -59,6 +59,12 @@ struct Traffic {
     std::uint64_t failed  = 0;   // reads that did not bring the expert
 };
 
+/// Whether an arena of `bytes` that cannot be paged out leaves the machine enough memory: an eighth of it, and 4 GiB at least.
+constexpr bool leavesRoom(std::uint64_t bytes, std::uint64_t available, std::uint64_t total) {
+    const std::uint64_t kept = std::max(total / 8, std::uint64_t{4} << 30);
+    return available >= kept && bytes <= available - kept;
+}
+
 /// An expert a request had to read: where the arena put it and whom it gave up for it (lm::expertcache::noKey: nobody).
 struct Read {
     std::uint32_t expert = 0, slot = 0, evicted = expertcache::noKey;
@@ -90,10 +96,13 @@ public:
         return out;
     }
 
+    /// Memory for `count` slots of `bytes` each, which outlives the store; empty when there is none to give.
+    using Memory = std::function<std::vector<std::uint8_t*>(std::size_t bytes, std::size_t count)>;
+
     /// An arena of about `arenaBytes`, never fewer than `atLeast` experts, filled by `readers` threads of the reference
-    /// route, or by the route `open` gives.
+    /// route, or by the route `open` gives. The slots are in the memory `give` gives, else in memory of the store.
     Store(std::vector<std::string> shardPaths, std::vector<Extent> experts, std::uint64_t arenaBytes, unsigned readers, std::size_t atLeast,
-          const reads::Factory& open = {}, bool keepDriveAwake = true)
+          const reads::Factory& open = {}, bool keepDriveAwake = true, const Memory& give = {})
         : paths(std::move(shardPaths)), extents(std::move(experts)) {
         std::vector<std::uint64_t> sizes;
         for (const auto& path : paths) {
@@ -113,12 +122,12 @@ public:
         const auto fitting = slotBytes > 0 ? static_cast<std::size_t>(arenaBytes / slotBytes) : 0;
         slots.resize(std::min(std::max({fitting, atLeast, std::size_t{1}}), std::max<std::size_t>(extents.size(), 1)));
         resident.assign(extents.size(), none);
-        prepare();
+        prepare(give);
         const auto told = [this](const reads::Completion& completion) { complete(completion); };
-        route           = open ? open(paths, told) : reads::pool(readers)(paths, told);
+        route           = open ? open(paths, told) : reads::pool(readers, true, given)(paths, told);   // a direct read may refuse memory that is not of the process
         if (!route) throw std::runtime_error("no route to read the experts");
         std::vector<std::uint8_t*> buffers;
-        for (const auto& slot : slots) buffers.push_back(slot.memory.get());
+        for (const auto& slot : slots) buffers.push_back(slot.at);
         route->reserve(buffers, slotBytes);
 #if defined(__linux__)
         // Only where it was measured; a read through the page cache would not reach the drive.
@@ -141,6 +150,8 @@ public:
 
     /// Experts the arena holds at most, and so the size of the largest batch.
     std::size_t capacity() const { return slots.size(); }
+    /// Whether the slots are in the memory given when the store was opened.
+    bool inGivenMemory() const { return given; }
     /// False when a file system refused direct reads: the reads then go through the page cache.
     bool direct() const {
         const std::scoped_lock lock(mutex);
@@ -251,7 +262,8 @@ public:
 private:
     enum class State { empty, reading, ready, failed };
     struct Slot {
-        io::AlignedBuffer memory;
+        io::AlignedBuffer memory;         // none when the memory was given
+        std::uint8_t*     at     = nullptr;
         std::uint32_t     expert = UINT32_MAX;
         State             state  = State::empty;
         unsigned          pins   = 0;
@@ -266,16 +278,19 @@ private:
 
     /// The whole arena is allocated and written once before the first read: the page faults of a buffer met for the first
     /// time by a direct read would halve its throughput.
-    void prepare() {
-        for (auto& slot : slots) {
-            slot.memory = io::allocateAligned(slotBytes);
-            if (!slot.memory) throw std::runtime_error("not enough memory for the expert arena");
+    void prepare(const Memory& give) {
+        const auto blocks = give ? give(slotBytes, slots.size()) : std::vector<std::uint8_t*>{};
+        given             = !blocks.empty() && blocks.size() == slots.size();
+        for (std::size_t s = 0; s < slots.size(); ++s) {
+            if (!given) slots[s].memory = io::allocateAligned(slotBytes);
+            slots[s].at = given ? blocks[s] : slots[s].memory.get();
+            if (slots[s].at == nullptr) throw std::runtime_error("not enough memory for the expert arena");
         }
         const std::size_t        parts = std::min<std::size_t>(slots.size(), std::max(1U, std::thread::hardware_concurrency()));
         std::vector<std::thread> touching;
         for (std::size_t part = 0; part < parts; ++part)
             touching.emplace_back([this, part, parts] {
-                for (std::size_t s = part; s < slots.size(); s += parts) std::memset(slots[s].memory.get(), 0, slotBytes);
+                for (std::size_t s = part; s < slots.size(); s += parts) std::memset(slots[s].at, 0, slotBytes);
             });
         for (auto& t : touching) t.join();
     }
@@ -293,7 +308,7 @@ private:
         Slot&            slot = slots.at(index);
         done.wait(lock, [&] { return slot.state != State::reading; });
         if (slot.state != State::ready) return nullptr;
-        return slot.memory.get() + windowOf(extents[slot.expert])->prefix;
+        return slot.at + windowOf(extents[slot.expert])->prefix;
     }
 
     void release(const std::vector<std::size_t>& held) {
@@ -322,7 +337,7 @@ private:
         try {
             const auto window = *windowOf(extent);
             route->submit({slot.ticket, extent.shard, window.offset, static_cast<std::size_t>(window.length),
-                           static_cast<std::size_t>(window.needed), slot.memory.get()});
+                           static_cast<std::size_t>(window.needed), slot.at});
         }
         catch (...) {   // the batch gets a failed expert, like after a read error
             settle(index, -1, false);
@@ -396,6 +411,7 @@ private:
     std::vector<std::string> paths;
     std::vector<Extent>      extents;
     std::size_t              slotBytes = 0;
+    bool                     given     = false;
 
     mutable std::mutex                    mutex;   // guards what follows
     std::condition_variable               done, keeping;

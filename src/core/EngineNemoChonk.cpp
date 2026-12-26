@@ -60,6 +60,7 @@ import lm.expertcache;
 import lm.insight;
 import lm.routes;
 import lm.experts;
+import lm.reads;
 import lm.io;
 import lm.json;
 import lm.kernels;
@@ -263,6 +264,7 @@ namespace {
                 .set("expertSlots", static_cast<std::uint64_t>(cache.slots()))
                 .set("expertsTotal", static_cast<std::uint64_t>(usage.size() * g.experts))
                 .set("expertArenaSlots", store ? static_cast<std::uint64_t>(store->capacity()) : 0)
+                .set("expertArenaFromDriver", store && store->inGivenMemory())
                 .set("threads", kernels::threads())
                 .set("integerExperts", integerExperts)
                 .set("integerKernel", integerExperts ? kernels::integerPathName(kernels::integerPath()) : "")
@@ -884,7 +886,13 @@ namespace {
             std::copy(b.extents.begin(), b.extents.end(), extents.begin() + static_cast<std::ptrdiff_t>(static_cast<std::size_t>(b.moeIndex) * g.experts));
         }
         constexpr unsigned readers = 8;   // as many as the parallel probe of the disk (lm.hw)
-        store = std::make_unique<experts::Store>(info.shards, std::move(extents), arenaBytes, readers, g.expertsPerToken);
+        // A device that lacks some experts copies them straight from memory of its driver. It cannot be paged out: only with room to spare.
+        const auto memory = [this](std::size_t bytes, std::size_t count) -> std::vector<std::uint8_t*> {
+            const auto now = hw::memoryNow();
+            if (!device || !cache.enabled() || cache.holdsAll() || !experts::leavesRoom(std::uint64_t{bytes} * count, now.available, now.total)) return {};
+            return device->hostBlocks(bytes, count);
+        };
+        store = std::make_unique<experts::Store>(info.shards, std::move(extents), arenaBytes, readers, g.expertsPerToken, reads::Factory{}, true, memory);
     }
 
     void NemoChonk::resetCounters() {
@@ -1222,8 +1230,6 @@ namespace {
         if (options.drafter && has("mtp_linear.weight")) loadDrafter(p);
         seedProfile(options.expertProfile);
         if (options.prefetch) helper.emplace();
-        if (options.expertArenaBytes > 0 && !usage.empty()) openStore(info, options.expertArenaBytes);
-
         if (options.gpu >= 0) {
             // The trunk and the head go to the device memory, in the order the layers run; what does not fit the
             // budget stays on the CPU. The routed experts are computed by the CPU in this version.
@@ -1280,6 +1286,8 @@ namespace {
             }
         }
 
+        // After the device, whose driver may give the memory of the arena.
+        if (options.expertArenaBytes > 0 && !usage.empty()) openStore(info, options.expertArenaBytes);
         loadedProfile = options.expertProfile;
         rankExperts(options.expertProfile);
         residual.resize(streams * g.dim);
