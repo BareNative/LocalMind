@@ -2709,6 +2709,7 @@ namespace {
         }
         if (missingExperts == MissingExperts::inPlace) {
             for (std::size_t t = 0; t < count; ++t) {   // the replacements a token may ask for, as when it is read alone
+                routing          = fed.size() + t;   // whose admissions the recorder is told of
                 replacementsLeft = 24;
                 for (std::size_t i = 0; i < blocks.size(); ++i) {
                     if (!blocks[i].mixture()) continue;

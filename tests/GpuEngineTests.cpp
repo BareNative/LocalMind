@@ -23,6 +23,7 @@
 #include <limits>
 #include <memory>
 #include <random>
+#include <set>
 #include <span>
 #include <stdexcept>
 #include <string>
@@ -40,6 +41,7 @@ import lm.engine;
 import lm.cuda;
 import lm.d3d12;
 import lm.hip;
+import lm.json;
 import lm.metal;
 import lm.hw;
 import lm.routes;
@@ -337,14 +339,19 @@ void passesOfSeveralTokens(const lm::model::ModelInfo& info, const Adapter& gpu)
         if (!told["wholeTokenOnDevice"].asBool(false) || (way.slots > 0 && !told["expertArenaFromDriver"].asBool(false))) continue;
         lm::routes::Recorder recorder;
         engine->setRouteRecorder(&recorder);
-        bool stopped = false;
+        bool                  stopped = false;
+        std::set<std::string> positions;   // of the pass, that admissions into the cache were recorded at
         for (std::size_t count = 2; count <= together.size(); ++count)
             for (std::size_t kept = 1; kept <= count; ++kept) {
                 engine->reset();
                 feed(*engine, prefix);
                 const auto before   = engine->stats().tokenPrograms;
+                const auto recorded = recorder.lines().size();
                 auto       pass     = engine->forwardMany(std::span(together).first(count));
                 const auto programs = engine->stats().tokenPrograms - before;
+                const auto lines    = recorder.lines();
+                for (std::size_t l = recorded; l < lines.size(); ++l)
+                    if (const auto line = lm::Json::parse(lines[l]); line["e"].asString() == "admit") positions.insert(line["p"].dump());
                 stopped = stopped || programs > 1;
                 expect(programs >= 1 && (way.arena == few || programs == 1), "one program for the pass, when all its experts are in reach");
                 engine->rollBack(kept);
@@ -353,6 +360,7 @@ void passesOfSeveralTokens(const lm::model::ModelInfo& info, const Adapter& gpu)
                 found.after = feed(*engine, afterwards);
                 expect(found == references[kept - 1], way.says);
             }
+        expect(way.slots == 0 || positions.size() > 1, "what each token brings into the cache is recorded at its position");
         expect(stopped == (way.arena == few), "a small arena stops some passes, and nothing else does");
         engine->setRouteRecorder(nullptr);
         expect(lm::routes::replay(recorder.text()).differences == 0, "what the cache and the arena did replays");
