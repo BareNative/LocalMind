@@ -59,7 +59,7 @@ bool isLocalAddress(const std::string& address) {
 
 /// The settings of speed and memory, from the list that declares them.
 void usageOfSettings() {
-    std::puts("\nSettings of speed and memory, for --run (what is not given is left to LocalMind):");
+    std::puts("\nSettings of speed and memory, for --run and --model (what is not given is left to LocalMind):");
     for (const auto& flag : lm::api::settingFlags()) {
         const std::string name = flag.value.empty() ? flag.name + " <value>" : flag.name;
         std::string       help = flag.help;
@@ -73,6 +73,8 @@ void usage() {
               "\n"
               "  localmind                      open the interface in a native window\n"
               "  localmind --headless           serve the interface for a web browser (http://127.0.0.1:9002/)\n"
+              "\n"
+              "      [--model <owner/name>] [the settings below]   with this local model loaded first\n"
               "\n"
               "  --port <n>                     port of the interface (default 9002, then a free one)\n"
               "  --address <a>                  listening address in headless mode (default 127.0.0.1)\n"
@@ -146,6 +148,7 @@ int main(int argc, char** argv) {
     lm::api::RunOptions                 run;
     lm::api::BenchmarkOptions           measuring;
     lm::api::ReadBenchmarkOptions       reading;
+    std::string                         serve;   // the model a headless server starts with
     std::string                         capability, paging;
     unsigned long long                  arenaMib = 1024, pressureMib = 1024;
     const auto                          flags = lm::api::settingFlags();
@@ -164,6 +167,7 @@ int main(int argc, char** argv) {
         else if (a == "--allow-origin") origin = next();
         else if (a == "--models") options.modelsDirectory = next();
         else if (a == "--api-token") options.apiToken = next();
+        else if (a == "--model") serve = next();
         else if (a == "--mock-model") options.mockTokenizer = next();
         else if (a == "--tools-dir") options.toolsDirectory = next();
         else if (a == "--ui") ui = next();
@@ -315,6 +319,11 @@ int main(int argc, char** argv) {
     }
 #endif
 
+    if (!serve.empty() && (!serving || !headless)) {
+        std::fputs("localmind: --model goes with --headless: the window has a list of models\n", stderr);
+        return 2;
+    }
+
     // Anything that is not the local machine reaches the API with the access token: the one given, else one made up and shown.
     if (options.apiToken.empty()) options.apiToken = (std::getenv("LOCALMIND_API_TOKEN") ? std::getenv("LOCALMIND_API_TOKEN") : "");
     options.remote = serving && headless && !address.empty() && !isLocalAddress(address);
@@ -437,6 +446,13 @@ int main(int argc, char** argv) {
     else {
         if (!address.empty()) config.address = address;
         if (!origin.empty()) config.contentPolicy.bridgeAllowedOrigins = {origin};
+    }
+    if (!serve.empty()) {   // before the port opens: whoever gets an answer gets it from the model
+        if (const auto problem = lm::api::load(serve, run.settings); !problem.empty()) {
+            std::fprintf(stderr, "localmind: --model: %s\n", problem.c_str());
+            lm::api::stop();
+            return 1;
+        }
     }
     App<HeadlessFrontend> app{config};
     bind(app);

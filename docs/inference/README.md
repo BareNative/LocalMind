@@ -20,6 +20,7 @@
 | Que montre Direct3D 12 des cartes de Windows ? | [Direct3D 12](d3d12.md) |
 | Comment comparer deux configurations, et qu'a-t-on mesuré ? | [Protocole apparié](mesures.md), [rapports](rapports.md) |
 | Un chemin plus rapide calcule-t-il encore aussi bien ? | [Marges de qualité](qualite.md) |
+| Comment comparer LocalMind à un autre moteur ? | [Comparaison par l'API](comparaison.md) |
 | Comment lire les experts plus vite, et comment le mesurer ? | [Lectures des experts](lectures.md) |
 | Qu'a-t-on mesuré des lectures, et qu'a-t-on écarté ? | [Références et pistes](lectures-bilan.md) |
 | Que reprendre de l'implémentation de référence ? | [Ce que le fork vLLM de Mistral 5 apporte au moteur](fork-vllm.md) |

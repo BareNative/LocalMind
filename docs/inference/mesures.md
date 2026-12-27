@@ -3,6 +3,8 @@
 [Architecture](README.md) · [Passage à plusieurs backends](evolution.md) · [Enregistrement des routes](routes.md) ·
 [Rapports](rapports.md)
 
+Pour un autre moteur, ou deux versions de LocalMind, voir [la comparaison par l'API](comparaison.md).
+
 Ce protocole compare deux configurations, A et B, sur une même machine. Il est exécuté par `lm.bench` (`bench::compare`) ;
 les statistiques sont dans [lm.paired](../../src/core/Paired.cppm).
 

@@ -1,0 +1,149 @@
+# Comparer des moteurs entre eux
+
+[Architecture](README.md) · [Protocole de mesure](mesures.md) · [Marges de qualité](qualite.md)
+
+Le [protocole apparié](mesures.md) compare deux réglages d'un même LocalMind, de l'intérieur. Pour comparer LocalMind à un autre moteur, ou deux versions
+de LocalMind, il ne reste que ce qu'un client voit : l'API d'OpenAI, que tous servent. `tools/bench/engine_pairs.py` tourne sous Linux, ne demande que Python et n'a
+aucun moteur dans son code : un bras est une commande dans un fichier. La CI l'essaie sur des serveurs factices ; aucun moteur externe n'est nécessaire
+pour construire ou tester LocalMind.
+
+```sh
+python3 tools/bench/engine_pairs.py run bras.json --out brut.json
+python3 tools/bench/engine_pairs.py summary brut.json --reference vulkan --candidate hip --quality verdict.json --quality-by build/localmind
+```
+
+## Les bras
+
+```json
+{"arms": [{
+    "name": "vulkan", "port": 9111,
+    "command": ["build/localmind", "--headless", "--port", "9111", "--model", "mistralai/NemoChonk-Nano-95B-A7B-Preview",
+                "--vram", "26", "--expert-ram", "26", "--device-api", "vulkan"],
+    "environment": {"XDG_DATA_HOME": "donnees-vulkan"},
+    "settings": {"vramGiB": 26, "expertRamGiB": 26, "deviceApi": "vulkan"},
+    "checkpoint": {"repository": "mistralai/NemoChonk-Nano-95B-A7B-Preview", "revision": "…"},
+    "revision": "…", "weights": "…", "precision": "…", "driver": "…"
+}]}
+```
+
+Chaque bras a son dossier de données : le profil d'experts de l'un ne sert pas l'autre. `ready` dit comment savoir que le modèle est chargé, quand
+`/v1/models` ne suffit pas. L'empreinte de l'exécutable et la machine sont écrites dans le fichier brut.
+
+## Le déroulement
+
+1. Une carte ne tient qu'un modèle : un tour démarre chaque serveur, l'interroge et l'arrête. **L'ordre s'inverse à chaque tour.** Dix tours font dix paires.
+2. Le chargement et la première réponse sont notés à part (`cold`).
+3. Une question courte, puis une moitié de texte de chaque longueur, non mesurées, préparent les noyaux et la mémoire.
+4. Chaque prompt du [travail figé](qualite.md#le-travail) est demandé une fois, à température 0, 256 jetons au plus, juste après une question courte sans rapport.
+
+**Aucun préfixe réutilisé.** Le serveur dit combien de jetons il avait gardés (`usage.prompt_tokens_details.cached_tokens`) : autre chose que zéro est un échec de la
+mesure. S'il ne le dit pas aussi, à moins que le bras n'explique dans `noPrefixReuse` comment on le sait. Un nombre de jetons lus différent de celui du travail
+est un échec : ce ne serait pas le même prompt.
+Les modèles denses de LocalMind gardent le début commun du format de conversation : leurs requêtes sont donc refusées, pas mesurées. Cet outil compare des serveurs de Mistral 5 Nano.
+
+## Les figures
+
+| Figure | Définition |
+|---|---|
+| `promptTokensPerSecond` | jetons du prompt divisés par le délai du premier jeton : il est compté avec la lecture |
+| `tokensPerSecond` | jetons **après** le premier, divisés par le temps du premier à la fin de la réponse |
+| `gapP50Seconds`, `gapP95Seconds`, `gapP99Seconds` | écarts entre deux morceaux de texte reçus |
+| `piecesPerToken`, `burstShare` | morceaux reçus par jeton, et part des écarts sous 1 ms : au-delà de 10 %, un drafter livre ses jetons par rafales, et le 95e centile ne sert plus de garde-fou |
+| `peakRamBytes`, `peakVramBytes` | échantillonnés toutes les 500 ms ; la VRAM est celle de la carte, autres programmes compris (`vramBytesBefore`) |
+
+Pour chaque prompt : la médiane de chaque bras, la médiane des rapports des paires et son intervalle à 95 % (rééchantillonnage, 10 000 tirages, graine fixe).
+
+## Quand un moteur gagne
+
+Pour **chaque** prompt, donc à chaque longueur et pour chaque famille de texte :
+
+- dix paires, et la borne basse de l'intervalle au-dessus de 1, en lecture **et** en génération ;
+- le premier jeton, et le 95e centile des écarts sans drafter, à moins de 5 % de plus que la référence ;
+- autant de jetons générés des deux côtés ;
+- le verdict `pass` des [marges de qualité](qualite.md) pour ces réglages et ces poids (`settings`, `checkpoint`), obtenu avec l'exécutable mesuré (`--quality-by`, comparé par son empreinte) ;
+- des morceaux assez fins pour que les écarts entre jetons se voient (plus de 0,9 par jeton) ;
+- tous les prompts du travail figé : une partie ne suffit pas ;
+- aucun échec.
+
+Sinon `summary` dit tout ce qui manque. Un gain avec d'autres réponses est annoncé comme tel (`win, with other answers`).
+
+Les **cibles absolues** du ticket #433 sont données à part, atteintes ou non : 1 000, 1 400 et 1 600 jetons/s en lecture, 60, 90 et 100 en génération.
+
+## Résultats
+
+Radeon AI PRO R9700 (32 Gio), Ryzen 9 3900X, 92 Gio de RAM, Linux 7.0, Mesa 26.2.4, HIP 7.1.52801. Mistral 5 Nano ; LocalMind a 26 Gio de VRAM pour les poids et une arène de 26 Gio. **Dix tours par bras, le
+26 décembre 2026**, aucun échec, aucun préfixe réutilisé, 256 jetons générés à chaque fois. Médianes ; entre crochets, l'intervalle à 95 % du rapport des paires.
+
+**Aucun chemin de LocalMind n'est déclaré gagnant** : HIP gagne sur l'ancien HIP, mais reste derrière Vulkan, et tous deux loin derrière Strata.
+
+### HIP, avant et après les produits groupés
+
+Avant : le moteur de `develop` à `bd575d5`. Après : #427 et #430 réunis (branche de #438).
+
+| Prompt | Lecture (jetons/s) | Rapport | Génération (jetons/s) | Rapport | Premier jeton | Écarts p50 / p95 / p99 (ms) |
+|---|---:|---:|---:|---:|---:|---:|
+| `french-short` | 48,7 → 86,6 | 1,79 [1,72 ; 1,93] | 21,5 → 23,7 | 1,12 [1,11 ; 1,22] | 42,7 → 24,0 s | 46,6 / 51,8 / 54,9 → 40,7 / 51,6 / 69,2 |
+| `prose-short` | 47,0 → 87,1 | 1,87 [1,78 ; 1,98] | 21,5 → 25,2 | 1,16 [1,12 ; 1,22] | 44,2 → 23,8 s | 46,4 / 50,9 / 54,1 → 39,0 / 45,3 / 50,2 |
+| `code-short` | 42,2 → 87,3 | 2,09 [1,92 ; 2,40] | 21,3 → 24,9 | 1,17 [1,16 ; 1,39] | 49,3 → 23,8 s | 46,3 / 51,7 / 57,0 → 39,6 / 46,0 / 49,4 |
+
+Les bornes basses dépassent 1 dans les deux phases. Ce n'est pas une victoire au sens de cette page : HIP n'a pas le [feu vert de la qualité](qualite.md), et les prompts longs n'ont pas été mesurés avec l'ancien
+HIP, pour ne pas y passer des heures de plus. L'ancien HIP donnait un texte différent à chacun des dix tours ; le nouveau donne toujours le même.
+
+### Vulkan contre HIP
+
+Vulkan est le moteur de `develop` à `bd575d5`, HIP celui d'après.
+
+| Prompt | Lecture (jetons/s) | Rapport | Génération (jetons/s) | Rapport | Premier jeton | Écarts p50 / p95 / p99 (ms) |
+|---|---:|---:|---:|---:|---:|---:|
+| `french-short` | 123,1 → 89,4 | 0,70 [0,66 ; 0,74] | 30,8 → 24,2 | 0,79 [0,78 ; 0,81] | 16,9 → 23,2 s | 32,3 / 37,7 / 40,2 → 40,7 / 47,6 / 50,8 |
+| `french-long` | 101,7 → 74,1 | 0,72 [0,69 ; 0,75] | 29,4 → 23,9 | 0,79 [0,77 ; 0,83] | 112,5 → 154,3 s | 33,7 / 39,0 / 42,3 → 41,6 / 47,3 / 50,1 |
+| `prose-short` | 126,1 → 88,8 | 0,71 [0,65 ; 0,80] | 29,1 → 23,3 | 0,82 [0,76 ; 0,85] | 16,5 → 23,4 s | 34,1 / 40,0 / 44,6 → 42,7 / 48,3 / 51,7 |
+| `prose-long` | 100,7 → 75,5 | 0,74 [0,68 ; 0,84] | 30,2 → 23,5 | 0,78 [0,75 ; 0,82] | 113,6 → 151,6 s | 32,6 / 39,1 / 42,8 → 42,4 / 46,9 / 51,1 |
+| `code-short` | 125,0 → 89,5 | 0,72 [0,66 ; 0,76] | 27,4 → 22,7 | 0,81 [0,80 ; 0,85] | 16,6 → 23,2 s | 36,2 / 43,2 / 46,9 → 43,8 / 49,3 / 57,3 |
+| `code-long` | 101,1 → 74,0 | 0,74 [0,70 ; 0,79] | 27,7 → 22,6 | 0,82 [0,79 ; 0,85] | 113,2 → 154,6 s | 35,6 / 42,4 / 47,2 → 43,8 / 50,7 / 55,3 |
+
+HIP est plus lent partout, d'environ 28 % en lecture et 20 % en génération. **Vulkan reste le choix par défaut.**
+
+### Strata, comparateur externe
+
+Strata 0.2.38, HIP, avec son drafter. Le rapport est celui de LocalMind avec Vulkan, son meilleur chemin, sur Strata.
+
+| Prompt | Lecture (jetons/s), Strata → Vulkan | Rapport | Génération (jetons/s) | Rapport | Premier jeton | Écarts p50 / p95 / p99 (ms), Strata |
+|---|---:|---:|---:|---:|---:|---:|
+| `french-short` | 1 057,9 → 123,1 | 0,12 [0,11 ; 0,13] | 83,9 → 30,8 | 0,37 [0,36 ; 0,38] | 2,0 → 16,9 s | 0,1 / 33,4 / 39,8 |
+| `french-long` | 1 187,9 → 101,7 | 0,09 [0,08 ; 0,09] | 74,2 → 29,4 | 0,39 [0,38 ; 0,40] | 9,6 → 112,5 s | 16,9 / 33,1 / 40,8 |
+| `prose-short` | 1 071,4 → 126,1 | 0,12 [0,11 ; 0,13] | 78,6 → 29,1 | 0,37 [0,35 ; 0,40] | 1,9 → 16,5 s | 17,7 / 30,4 / 45,6 |
+| `prose-long` | 1 195,4 → 100,7 | 0,09 [0,08 ; 0,09] | 83,1 → 30,2 | 0,36 [0,35 ; 0,38] | 9,6 → 113,6 s | 16,4 / 27,9 / 41,9 |
+| `code-short` | 998,6 → 125,0 | 0,13 [0,12 ; 0,13] | 79,1 → 27,4 | 0,36 [0,34 ; 0,37] | 2,1 → 16,6 s | 17,9 / 30,6 / 41,0 |
+| `code-long` | 1 183,3 → 101,1 | 0,09 [0,08 ; 0,09] | 75,8 → 27,7 | 0,37 [0,35 ; 0,38] | 9,7 → 113,2 s | 16,6 / 32,0 / 43,1 |
+
+Strata lit 8 à 12 fois plus vite et génère environ 2,7 fois plus vite. Ni son code, ni ses poids, ni son exécutable ne sont dans LocalMind. Il lit sa propre conversion du même modèle, dont la précision n'est
+pas celle du checkpoint publié, et son drafter est actif, ce que ceux de LocalMind ne sont pas ici : l'écart est celui des deux programmes tels qu'on les lance, pas celui de leurs seuls noyaux. Sa qualité n'a pas été mesurée.
+
+### Cibles absolues
+
+| Cible (lecture / génération) | LocalMind, Vulkan | LocalMind, HIP | Strata 0.2.38 |
+|---|---|---|---|
+| 1 000 / 60 | non atteinte | non atteinte | génération partout ; lecture sur cinq prompts, `code-short` à 998,6 |
+| 1 400 / 90 | non atteinte | non atteinte | non atteinte |
+| 1 600 / 100 | non atteinte | non atteinte | non atteinte |
+
+### Chargement et mémoire
+
+| Bras | Chargement (médiane) | Pic de RAM | Pic de VRAM, autres programmes compris |
+|---|---:|---:|---:|
+| Vulkan | 13,5 s | 10,6 Go | 34,0 Go |
+| HIP avant | 8,1 s | 38,8 Go | 33,2 Go |
+| HIP après | 23 à 27 s selon la série | 39,5 Go | 34,1 Go |
+| Strata | 83,0 s | 47,4 Go | 34,1 Go |
+
+### Limites
+
+- Ces figures viennent d'un poste de travail en service : horloges non fixées, régulateur `powersave`, 1,7 à 2,6 Go de VRAM déjà pris. Les tours 4 à 6 sont plus lents pour presque tous les bras, et quelques requêtes de
+  Strata sont très en dessous des autres (143 jetons/s en lecture, 15 en génération). Rien n'a été retiré ; les médianes et l'ordre alterné servent à cela.
+- Un premier essai donnait 358 jetons/s en lecture à Strata. Il n'avait pas l'échauffement sur un long prompt que cette série a, ce qui explique probablement l'écart. Le journal de Strata confirme ici une lecture des 2 077
+  jetons entiers, en 1,9 s.
+- Le processeur n'est pas chronométré : il sert à la [qualité](qualite.md).
+
+Les données brutes, sans le texte des réponses mais avec leur empreinte et chaque écart entre jetons, sont dans [`donnees/comparaison-2026-12-26-hip.json`](donnees/comparaison-2026-12-26-hip.json) et
+[`donnees/comparaison-2026-12-26-moteurs.json`](donnees/comparaison-2026-12-26-moteurs.json) ; `engine_pairs.py summary` les relit et redonne ces tableaux.

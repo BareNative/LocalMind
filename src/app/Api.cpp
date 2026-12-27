@@ -2008,6 +2008,12 @@ ModelCloud modelCloud(double layer, double opened, double serial) {
     return out;
 }
 
+std::string load(const std::string& repository, const std::vector<std::string>& assignments) {
+    settings::Values values;
+    for (const auto& assignment : assignments) values.parse(assignment);
+    return Json::parse(callNow("load", Json::object().set("repository", repository).set("settings", values.toJson()).dump()))["error"].asString();
+}
+
 std::string callNow(const std::string& method, const std::string& arguments) {
     if (!services) return R"({"error":"services not started"})";
     return execute(*services, method, arguments);
