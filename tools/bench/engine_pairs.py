@@ -484,7 +484,7 @@ def as_good(judged, reference, candidate):
         open_.append("the judge does not read the weights of the candidate")
     return {"format": "localmind.as-good", "verdict": "fail" if failures else "undecided" if open_ else "pass", "failures": failures, "undecided": open_, "margins": AS_GOOD, "texts": len(both),
             "regret": regret, "sameChoice": same, "questions": {"asked": sum(n in both for n in (t["name"] for t in workload["tasks"])), "reference": len(right[0]), "candidate": len(right[1])},
-            "workload": judged["workload"], "reference": identity(arms[reference]),
+            "workload": {**judged["workload"], "sha256": judged.get("answersTo")}, "reference": identity(arms[reference]),
             # What a summary checks before it takes this for the clearance of the arm it measured.
             "candidate": identity(arm), "context": {"model": judge}}
 
@@ -554,6 +554,8 @@ def summarise(document, reference, candidate, quality=None, quality_by=None):
         reasons.append("the quality clearance is not known to come from the executable that was measured")
     elif arm.get("settings") is None or quality["candidate"]["settings"] != arm["settings"] or quality["workload"]["version"] != document["workloadVersion"]:
         reasons.append("the quality clearance is that of other settings, or of another workload")
+    elif quality.get("format") == "localmind.as-good" and quality["workload"].get("sha256") != document["workloadSha256"]:
+        reasons.append("the quality clearance is that of another workload")
     # As good as another engine says nothing beside the one measured here.
     elif quality.get("format") == "localmind.as-good" and quality["reference"] != identity(next(a for a in document["arms"] if a["name"] == reference)):
         reasons.append("the quality clearance is against another reference")

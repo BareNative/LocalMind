@@ -92,9 +92,11 @@ class Comparison(unittest.TestCase):
             self.assertIn("executable", pairs.summarise(raw, "slow", "fast", clearance("fast"), other)["reasons"][-1])
         # A verdict of "as good as" clears against the engine it was given for, and no other.
         good = {**clearance("fast"), "format": "localmind.as-good", "reference": pairs.identity(raw["arms"][0]), "candidate": pairs.identity(raw["arms"][1])}
+        good["workload"] = {**good["workload"], "sha256": raw["workloadSha256"]}
         self.assertTrue(pairs.summarise(raw, "slow", "fast", good)["win"])
         for other in (pairs.identity(raw["arms"][1]), {**good["reference"], "executableSha256": "0"}, {**good["reference"], "weights": "another conversion"}, {**good["reference"], "launchSha256": "0"}):
             self.assertIn("another reference", pairs.summarise(raw, "slow", "fast", {**good, "reference": other})["reasons"][-1])
+        self.assertIn("another workload", pairs.summarise(raw, "slow", "fast", {**good, "workload": {**good["workload"], "sha256": "0"}})["reasons"][-1])
         self.assertIn("another candidate", pairs.summarise(raw, "slow", "fast", {**good, "candidate": {**good["candidate"], "revision": "other"}})["reasons"][-1])
         for one in raw["rounds"]:
             for run in one["runs"]:
