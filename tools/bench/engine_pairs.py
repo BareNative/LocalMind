@@ -360,6 +360,7 @@ def described(arm):
     executable = Path(arm.get("cwd") or ".") / name if os.sep in name else Path(shutil.which(name, path=arm.get("environment", {}).get("PATH")) or name)
     if not executable.is_file():
         raise SystemExit(f"{arm['name']}: there is no executable {name}")
+    known["launchSha256"] = hashlib.sha256(json.dumps([known[k] for k in ("command", "cwd", "environment", "model")], sort_keys=True).encode()).hexdigest()
     known["executableSha256"] = hashlib.sha256(executable.read_bytes()).hexdigest()
     return known
 
@@ -428,7 +429,7 @@ def answers(options):
 
 def identity(arm):
     """What the answers of an arm depend on: a verdict holds for that and nothing else."""
-    return {k: arm.get(k) for k in ("name", "executableSha256", "revision", "settings", "checkpoint", "weights", "precision", "request")}
+    return {k: arm.get(k) for k in ("name", "executableSha256", "revision", "settings", "checkpoint", "weights", "precision", "request", "launchSha256")}
 
 
 def as_good(judged, reference, candidate):
@@ -473,7 +474,7 @@ def as_good(judged, reference, candidate):
         open_.append(f"another prompt was read: {', '.join(other)}")
     if judged.get("cancelled"):
         open_.append("the judge was stopped")
-    if any(judged["judge"]["settings"].get(k) != v for k, v in REFERENCE_PATH.items()):
+    if any(judged["judge"]["inUse"].get(k) != v for k, v in REFERENCE_PATH.items()):  # what it ran with, defaults included
         open_.append("the judge is not the reference path")
     if judged["workload"]["version"] != workload["version"] or judged.get("answersTo") != hashlib.sha256(content).hexdigest():
         open_.append("the answers are to another workload")

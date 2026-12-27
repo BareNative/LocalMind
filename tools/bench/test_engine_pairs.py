@@ -93,7 +93,7 @@ class Comparison(unittest.TestCase):
         # A verdict of "as good as" clears against the engine it was given for, and no other.
         good = {**clearance("fast"), "format": "localmind.as-good", "reference": pairs.identity(raw["arms"][0]), "candidate": pairs.identity(raw["arms"][1])}
         self.assertTrue(pairs.summarise(raw, "slow", "fast", good)["win"])
-        for other in (pairs.identity(raw["arms"][1]), {**good["reference"], "executableSha256": "0"}, {**good["reference"], "weights": "another conversion"}):
+        for other in (pairs.identity(raw["arms"][1]), {**good["reference"], "executableSha256": "0"}, {**good["reference"], "weights": "another conversion"}, {**good["reference"], "launchSha256": "0"}):
             self.assertIn("another reference", pairs.summarise(raw, "slow", "fast", {**good, "reference": other})["reasons"][-1])
         self.assertIn("another candidate", pairs.summarise(raw, "slow", "fast", {**good, "candidate": {**good["candidate"], "revision": "other"}})["reasons"][-1])
         for one in raw["rounds"]:
@@ -159,7 +159,7 @@ class Comparison(unittest.TestCase):
                 wobble = 1 + (i % 5 - 2) / 100
                 texts.append({"arm": name, "name": text["name"], "tokens": 1000, "regret": 1000 * r * wobble, "sameChoice": 1000 * s, "samePrompt": True, "right": "question" in text})
         arms = [{"name": n, "settings": {"arm": n}, "checkpoint": CHECKPOINT, "executableSha256": n} for n in ("other", "mine")]
-        return {"arms": arms, "texts": texts, "cancelled": False, "judge": {"settings": pairs.REFERENCE_PATH}, "workload": {"version": workload["version"]},
+        return {"arms": arms, "texts": texts, "cancelled": False, "judge": {"inUse": pairs.REFERENCE_PATH}, "workload": {"version": workload["version"]},
                 "answersTo": pairs.hashlib.sha256(pairs.WORKLOAD.read_bytes()).hexdigest(), "context": {"model": {**CHECKPOINT, "bytes": 1}}, **changed}
 
     def test_an_engine_is_as_good_as_another_within_the_margins_only(self):
@@ -170,7 +170,7 @@ class Comparison(unittest.TestCase):
         self.assertIn("less often", told(0.02, 0.93)["failures"][0])
         self.assertEqual(told(cancelled=True)["verdict"], "undecided")
         for other in ({"device": 0}, {"integerExperts": True}, {"fp8Emulation": False}):
-            self.assertIn("reference path", told(judge={"settings": {**pairs.REFERENCE_PATH, **other}})["undecided"][0])
+            self.assertIn("reference path", told(judge={"inUse": {**pairs.REFERENCE_PATH, **other}})["undecided"][0])
         self.assertIn("another workload", told(answersTo="0")["undecided"][0])
         self.assertIn("weights of the candidate", told(context={"model": {**CHECKPOINT, "revision": "2"}})["undecided"][0])
         part = self.judged()
@@ -184,6 +184,10 @@ class Comparison(unittest.TestCase):
         for text in wrong["texts"][-2:]:
             text["right"] = False
         self.assertIn("fewer questions", pairs.as_good(wrong, "other", "mine")["failures"][0])
+
+    def test_the_published_figures_give_the_published_verdicts(self):
+        judged = json.loads((pairs.ROOT / "docs/inference/donnees/justesse-2026-12-27.json").read_text(encoding="utf-8"))
+        self.assertEqual([pairs.as_good(judged, "strata", c)["verdict"] for c in ("vulkan", "hip")], ["pass", "undecided"])
 
     def test_every_prompt_and_question_is_asked_for_the_judge(self):
         with tempfile.TemporaryDirectory() as directory:

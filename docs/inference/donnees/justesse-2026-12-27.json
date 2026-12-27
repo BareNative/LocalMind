@@ -71,7 +71,9 @@
     "repository": "mistralai/NemoChonk-Nano-95B-A7B-Preview",
     "revision": "734979ee6f2e51b194a223139ce58b00f7a6dde2"
    },
-   "executableSha256": "0fa3d2c5853183d68caad567b16c9945144d55e5e9ed3ab10cb272ddf6580e4b"
+   "executableSha256": "0fa3d2c5853183d68caad567b16c9945144d55e5e9ed3ab10cb272ddf6580e4b",
+   "request": null,
+   "launchSha256": "e4ac33bfcb8b8b95ad937fc7c57119b3f770d4b425f1b8d9df6a98ee6f18e9fe"
   },
   {
    "name": "hip",
@@ -88,7 +90,9 @@
     "repository": "mistralai/NemoChonk-Nano-95B-A7B-Preview",
     "revision": "734979ee6f2e51b194a223139ce58b00f7a6dde2"
    },
-   "executableSha256": "0fa3d2c5853183d68caad567b16c9945144d55e5e9ed3ab10cb272ddf6580e4b"
+   "executableSha256": "0fa3d2c5853183d68caad567b16c9945144d55e5e9ed3ab10cb272ddf6580e4b",
+   "request": null,
+   "launchSha256": "ea709e94d5c28e9f4cde3298b878038cf8ecf62bbfb1943b6a0f06b326ae0b1b"
   },
   {
    "name": "strata",
@@ -98,7 +102,9 @@
    "driver": "HIP 7.1.52801",
    "settings": null,
    "checkpoint": null,
-   "executableSha256": "2a0d831f9ffb947cd21a62c0895fc8beaa131d5a37a62e0c073d227e728dafb5"
+   "executableSha256": "2a0d831f9ffb947cd21a62c0895fc8beaa131d5a37a62e0c073d227e728dafb5",
+   "request": null,
+   "launchSha256": "7f8c81b4baf91a6c0bc56b4ef2850e741403f7c82f8ba49b99b8273fbb7f8fce"
   }
  ],
  "texts": [
