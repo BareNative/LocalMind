@@ -206,7 +206,8 @@ version of LocalMind and how it was compiled. `--benchmark-results <owner/name>`
 those has changed. Nothing leaves the machine.
 
 `--benchmark <owner/name> [settings] --against <id>=<value>` compares two configurations in paired runs, A B then B A, and
-`--trace-overhead` measures what recording a trace costs. The [protocol](docs/inference/mesures.md) and the
+`--trace-overhead` measures what recording a trace costs. With `--quality tests/data/quality/workload.json`, the two are judged on what they
+compute rather than on their speed. The [protocol](docs/inference/mesures.md), the [quality gates](docs/inference/qualite.md) and the
 [reports](docs/inference/rapports.md) are in French.
 
 `--benchmark <owner/name> --optimise` searches the fastest settings, one at a time, and keeps a value only when it is faster

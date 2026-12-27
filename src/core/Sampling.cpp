@@ -179,6 +179,7 @@ bool Reply::cancelled() {
 bool Reply::emit(std::int32_t id) {
     ++stats.generatedTokens;
     close();
+    if (options.chosen) options.chosen(id);
     if (id == tokenizer.eos()) {
         stats.stopReason = "eos";
         return false;

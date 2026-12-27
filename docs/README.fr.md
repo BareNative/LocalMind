@@ -204,8 +204,9 @@ GPU, révision du modèle, version de LocalMind et sa compilation. `--benchmark-
 vaut plus quand l'un d'eux a changé. Rien ne quitte la machine.
 
 `--benchmark <owner/name> [réglages] --against <id>=<valeur>` compare deux configurations en courses appariées, A B puis B A, et
-`--trace-overhead` mesure ce que coûte l'enregistrement d'une trace. Voir le [protocole](inference/mesures.md) et les
-[rapports](inference/rapports.md).
+`--trace-overhead` mesure ce que coûte l'enregistrement d'une trace. Avec `--quality tests/data/quality/workload.json`, les deux sont
+jugées sur ce qu'elles calculent, et non sur leur vitesse. Voir le [protocole](inference/mesures.md), les
+[marges de qualité](inference/qualite.md) et les [rapports](inference/rapports.md).
 
 `--benchmark <owner/name> --optimise` cherche les réglages les plus rapides, un à la fois, et ne garde une valeur que si elle
 l'emporte au-delà de la dispersion des courses. Les chargements suivants appliquent ce choix, sous ce que vous fixez vous-même,

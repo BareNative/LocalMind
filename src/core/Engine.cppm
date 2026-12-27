@@ -98,6 +98,8 @@ struct SamplingOptions {
     std::string   reasoningEffort;        // low, high, max; empty: the default of the model
     /// Polled before every token, those of the prompt included: true ends the generation with the stop reason `cancelled`.
     std::function<bool()> cancelled;
+    /// Told every token of the reply as it is chosen, those onToken never gets included: the marks of the reasoning and the end of sequence.
+    std::function<void(std::int32_t)> chosen;
     Json          tools;                  // the functions the model may call, in the form Tokenizer::encodeChat takes; null: none
     /// With a drafter: how many tokens it proposes before each pass of the trunk (at most its depth; 0: none). The generation
     /// is distributed as without it, and with temperature 0 is the same, only faster or slower.
@@ -205,6 +207,8 @@ public:
     /// is false (the head is then skipped: prompt tokens but the last do not need it).
     virtual const std::vector<float>* forward(std::int32_t token, bool wantLogits) = 0;
     virtual std::uint64_t position() const = 0;   // tokens fed since reset()
+    /// The logits last computed: after a generate() of no token, those that follow its prompt. Valid until the next call; empty when the engine has none.
+    virtual std::span<const float> lastLogits() const { return {}; }
     /// Feeds several tokens in one pass and returns the logits after each of them: what forward() gives token by token. The
     /// tokens after the first may be guesses, to be taken back with rollBack().
     virtual std::vector<std::vector<float>> forwardMany(std::span<const std::int32_t> /*tokens*/) { throw std::runtime_error("this engine reads one token at a time"); }

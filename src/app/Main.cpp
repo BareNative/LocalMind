@@ -110,6 +110,8 @@ void usage() {
               "      [--against <id>=<value>]   compare those settings with the same so changed, in paired runs (repeatable)\n"
               "      [--trace-overhead]         compare them with themselves traced: what the instrumentation costs\n"
               "      [--pairs n] [--with-image] [--fixed-routes]   of a comparison (docs/inference/mesures.md)\n"
+              "      [--quality <workload.json>]   compare what the two compute, not their speeds (docs/inference/qualite.md)\n"
+              "      [--only <prompt>] [--no-tasks]   of the workload, a part only: the verdict is then \"incomplete\"\n"
               "  --benchmark-results <owner/name>   print the results kept for a model, and why any is out of date\n"
               "\n"
               "  --probe                        print the hardware inventory as JSON and exit\n"
@@ -272,6 +274,9 @@ int main(int argc, char** argv) {
                 return 2;
             }
         }
+        else if (a == "--quality") measuring.quality = next();
+        else if (a == "--only") measuring.prompts.push_back(next());
+        else if (a == "--no-tasks") measuring.noTasks = true;
         else if (a == "--with-image") measuring.withImage = true;
         else if (a == "--fixed-routes") measuring.fixedRoutes = true;
         else if (a == "--no-reference") measuring.reference = false;
@@ -376,6 +381,7 @@ int main(int argc, char** argv) {
         std::fputs("\n", stderr);
         std::puts(result.c_str());
         lm::api::stop();
+        if (!measuring.quality.empty()) return result.find("\"verdict\":\"pass\"") != std::string::npos ? 0 : 1;
         return result.find("\"error\":") == std::string::npos ? 0 : 1;   // a configuration that failed counts too
     }
     if (!oneShot.empty()) {

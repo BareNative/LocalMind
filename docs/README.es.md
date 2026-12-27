@@ -206,8 +206,9 @@ controladores de la GPU, revisión del modelo, versión de LocalMind y cómo se 
 cada uno por qué ya no vale cuando algo de eso ha cambiado. Nada sale de la máquina.
 
 `--benchmark <owner/name> [ajustes] --against <id>=<valor>` compara dos configuraciones en pasadas emparejadas, A B y luego
-B A, y `--trace-overhead` mide lo que cuesta registrar una traza. El [protocolo](inference/mesures.md) y los
-[informes](inference/rapports.md) están en francés.
+B A, y `--trace-overhead` mide lo que cuesta registrar una traza. Con `--quality tests/data/quality/workload.json`,
+ambas se juzgan por lo que calculan y no por su velocidad. El [protocolo](inference/mesures.md), los
+[márgenes de calidad](inference/qualite.md) y los [informes](inference/rapports.md) están en francés.
 
 `--benchmark <owner/name> --optimise` busca los ajustes más rápidos, uno por uno, y solo conserva un valor cuando es más rápido
 más allá de la dispersión de las pasadas. Las cargas siguientes aplican esa elección, por debajo de lo que usted fije, y solo

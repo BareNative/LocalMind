@@ -121,3 +121,4 @@ qui suit les choix existants n'en demande pas.
 | [0100](0100-prendre-l-arene-des-experts-dans-la-memoire-du-pilote.md) | Prendre l'arène des experts dans la mémoire du pilote, quand une arène est demandée | proposée |
 | [0101](0101-calculer-les-experts-absents-sur-la-carte.md) | Calculer sur la carte les experts qu'elle n'a pas, en les lisant dans l'arène | proposée |
 | [0102](0102-lire-les-prompts-par-grands-morceaux.md) | Lire les prompts par grands morceaux, chaque expert calculé une fois pour les jetons qui le demandent | proposée |
+| [0103](0103-des-marges-de-qualite-avant-les-mesures-de-vitesse.md) | Juger ce qu'un chemin plus rapide calcule avant de comparer sa vitesse | proposée |

@@ -46,6 +46,7 @@ import lm.openai;
 import lm.optimise;
 import lm.plan;
 import lm.profile;
+import lm.quality;
 import lm.routes;
 import lm.readbench;
 import lm.readcaps;
@@ -950,6 +951,8 @@ namespace {
     struct Comparison {
         std::vector<std::string> against;
         bench::Protocol          protocol;
+        std::string              workload = {};   // a file of the quality gates: what the two compute is compared, not their speeds
+        quality::Options         gates    = {};
     };
 
     /// Where paired results are kept, apart from the results the interface shows.
@@ -965,6 +968,12 @@ namespace {
         model::ModelInfo info;
         if (!mock && !s.hub->findLocal(repository, info)) throw std::runtime_error(repository + " is not on this machine");
         const auto level = bench::level(levelName);
+        std::optional<quality::Workload> workload;   // read before the model in memory is put away
+        if (comparison != nullptr && !comparison->workload.empty()) {
+            const auto content = util::readFile(comparison->workload);
+            if (!content) throw std::runtime_error(comparison->workload + " cannot be read");
+            workload = quality::parse(Json::parse(*content));
+        }
         std::vector<settings::Values> configurations;
         if (reference) configurations.push_back(referenceConfiguration());
         // Nothing asked: what LocalMind would do, the measured choice included.
@@ -1074,6 +1083,13 @@ namespace {
             const auto first  = asked.empty() ? what.front() : asked.front();
             auto       second = first;
             for (const auto& assignment : comparison->against) second.parse(assignment);
+            if (workload) {
+                result = quality::compare(first, second, *workload, load, {tell, stop, {}}, comparison->gates);
+                result.set("repository", repository).set("date", records::timestamp()).set("context", measuredIn());
+                restore.now();
+                if (!restoreError.empty()) result.set("restoreError", restoreError);
+                return result;
+            }
             const auto evict = [&] {
                 bool dropped = !mock && !info.shards.empty();
                 for (const auto& shard : info.shards) dropped = io::dropCached((std::filesystem::path(info.directory) / shard).string()) && dropped;
@@ -1779,6 +1795,12 @@ std::string benchmark(const BenchmarkOptions& options, const std::function<void(
         if (!options.settings.empty()) {
             auto& values = configurations.emplace_back();
             for (const auto& assignment : options.settings) values.parse(assignment);
+        }
+        if (!options.quality.empty()) {
+            if (options.optimise || options.traceOverhead) throw std::runtime_error("--quality compares the settings with those of --against, and nothing else");
+            // The same settings on both sides are allowed: that is how the noise of a configuration against itself is known.
+            const Comparison comparison{options.against, {}, options.quality, {options.prompts, !options.noTasks}};
+            return runBenchmark(*services, options.repository, options.level, configurations, false, false, false, progress, cancelled, &comparison).dump();
         }
         if (!options.against.empty() || options.traceOverhead) {
             if (options.optimise) throw std::runtime_error("a comparison of two configurations does not search: leave out --optimise");

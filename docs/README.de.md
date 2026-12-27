@@ -207,8 +207,9 @@ Modellrevision, LocalMind-Version und wie es übersetzt wurde. `--benchmark-resu
 mehr gilt, wenn sich davon etwas geändert hat. Nichts verlässt den Rechner.
 
 `--benchmark <owner/name> [Einstellungen] --against <id>=<Wert>` vergleicht zwei Konfigurationen in gepaarten Läufen, A B und
-dann B A, und `--trace-overhead` misst, was das Aufzeichnen einer Ablaufspur kostet. Das [Protokoll](inference/mesures.md) und
-die [Berichte](inference/rapports.md) sind auf Französisch.
+dann B A, und `--trace-overhead` misst, was das Aufzeichnen einer Ablaufspur kostet. Mit `--quality tests/data/quality/workload.json`
+werden beide danach beurteilt, was sie berechnen, nicht nach ihrer Geschwindigkeit. Das [Protokoll](inference/mesures.md),
+die [Qualitätsgrenzen](inference/qualite.md) und die [Berichte](inference/rapports.md) sind auf Französisch.
 
 `--benchmark <owner/name> --optimise` sucht die schnellsten Einstellungen, eine nach der anderen, und behält einen Wert nur,
 wenn er über die Streuung der Läufe hinaus schneller ist. Spätere Ladevorgänge wenden diese Wahl an, unter dem, was Sie selbst

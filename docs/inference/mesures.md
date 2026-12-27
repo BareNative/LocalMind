@@ -66,6 +66,9 @@ configurations a le drafter, dont les jetons arrivent par rafales.
 - `adopt` n'est jamais donné quand les sorties des deux bras diffèrent, ou qu'un bras n'écrit pas deux fois la même chose
   (`sameOutputs`, `stable`) : ce ne serait pas le même travail fait plus vite.
 
+Un chemin qui change l'arithmétique écrit d'autres jetons sans calculer moins bien : ce qu'il vaut se juge à part, avant sa vitesse, par les
+[marges de qualité](qualite.md).
+
 Ces seuils sont la proposition de [evolution.md](evolution.md). `divergences` dit où les sorties de B quittent celles de A :
 un gain obtenu avec d'autres jetons n'est pas le même travail.
 

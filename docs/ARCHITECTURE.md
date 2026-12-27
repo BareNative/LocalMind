@@ -56,6 +56,7 @@ src/core/            le cœur, en modules C++23 (aucun en-tête propre ; les en-
   Insight.cppm/.cpp    lm.insight    ce que le modèle calcule, gardé pour une vue : normes du résiduel et experts choisis (ADR 0086), états cachés tant qu'une vue les demande (ADR 0095)
   Benchmark.cppm       lm.bench      mesure des configurations de réglages : vitesses, mémoire, divergences (ADR 0029)
   Paired.cppm          lm.paired    rapports par paire, intervalle et verdict d'une comparaison A/B (docs/inference/mesures.md)
+  Quality.cppm         lm.quality    ce que deux configurations calculent sur les mêmes jetons d'un travail figé, contre des marges (docs/inference/qualite.md, ADR 0103)
   Optimise.cppm        lm.optimise  recherche des réglages les plus rapides, un à la fois ; quand un choix mesuré s'applique (ADR 0032)
   BenchmarkRecords.cppm lm.records   résultats gardés par modèle, avec ce sur quoi ils ont été mesurés ; ce qui est périmé
   Model.cppm           lm.model      dépôts : fichiers, en-têtes safetensors, architecture, classes de poids
