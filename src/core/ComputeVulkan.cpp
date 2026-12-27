@@ -1202,9 +1202,15 @@ namespace {
             const Geometry shapes = geometry();
             std::size_t sent = 0, received = 0;
             try {
-                for (const auto& step : program.steps()) {
-                    recording.declared = footprint(step, shapes, recording.stops);
-                    record(step, recording, sent, received);
+                const auto& steps = program.steps();
+                for (std::size_t first = 0; first < steps.size(); first += steps[first].abreast) {
+                    const std::uint32_t passes = steps[first].abreast > 1 ? passesOf(steps[first].kind) : 1;
+                    for (std::uint32_t pass = 0; pass < passes; ++pass)
+                        for (std::size_t i = first; i < first + steps[first].abreast; ++i) {
+                            recording.declared = footprint(steps[i], shapes, recording.stops);
+                            recording.pass     = passes > 1 ? pass : everyPass;
+                            record(steps[i], recording, sent, received);
+                        }
                 }
             }
             catch (...) {   // a refused step: the command buffer must not stay in the recording state
@@ -1722,7 +1728,7 @@ namespace {
             std::size_t floats = 0;
         };
         struct StepPush {
-            std::uint32_t values[12];
+            std::uint32_t values[16];
         };
         /// What a program needs of its own to be recorded while another one is in flight. The members of the same names are those of
         /// the submissions; the spare one is the other, and swapFrames() exchanges them.
@@ -1764,12 +1770,16 @@ namespace {
             std::uint64_t begin = 0, end = 0;   // wide: the addresses and counts of a step add and multiply beyond 32 bits
         };
         /// What has been accessed since the last barrier, and the pipeline and set bound.
+        static constexpr std::uint32_t everyPass = UINT32_MAX;
         struct Recording {
             std::vector<Range> read, written;
             VkPipeline         pipeline = VK_NULL_HANDLE;
             std::uint32_t      arena    = UINT32_MAX;
             bool               stops    = false;
             Footprint          declared{};   // of the step being recorded
+            std::uint32_t      pass = everyPass;   // the only one to record, of a step among steps abreast
+
+            bool makes(std::uint32_t which) const { return pass == everyPass || pass == which; }
         };
         /// Whether `range` lies in one of the places a footprint declares, in its space.
         static bool declares(std::span<const Place> places, const Range& range) {
@@ -1907,8 +1917,17 @@ namespace {
                 recording.read.clear();
                 recording.written.clear();
             }
-            recording.read.insert(recording.read.end(), reads.begin(), reads.end());
-            recording.written.insert(recording.written.end(), writes.begin(), writes.end());
+            const auto keep_ = [](std::vector<Range>& list, const Range& r) {   // steps abreast touch runs that follow each other
+                for (std::size_t i = list.size(); i-- > 0 && list.size() - i <= 8;)
+                    if (list[i].space == r.space && list[i].begin <= r.end && r.begin <= list[i].end) {
+                        list[i].begin = std::min(list[i].begin, r.begin);
+                        list[i].end   = std::max(list[i].end, r.end);
+                        return;
+                    }
+                list.push_back(r);
+            };
+            for (const auto& r : reads) keep_(recording.read, r);
+            for (const auto& r : writes) keep_(recording.written, r);
         }
 
         void bind(Recording& recording, VkPipeline wanted, std::uint32_t arena, std::initializer_list<std::uint32_t> values) {
@@ -1940,6 +1959,12 @@ namespace {
             bind(recording, wanted, arena, values);
             ++done.steps;
             vkCmdDispatch(command, static_cast<std::uint32_t>(groups), 1, 1);
+        }
+
+        /// The dispatches a step makes one after the other, for those that steps abreast interleave.
+        static std::uint32_t passesOf(Program::Kind kind) {
+            using Kind = Program::Kind;
+            return kind == Kind::rmsNorm ? 2 : kind == Kind::layerNorm || kind == Kind::sparseAttend ? 3 : kind == Kind::topK ? 12 : 1;
         }
 
         void record(const Program::Step& step, Recording& recording, std::size_t& sent, std::size_t& received) {
@@ -2097,10 +2122,12 @@ namespace {
                 const auto          partials = in(at[2], blocks);
                 apart(partials, {in(at[0], n), in(at[1], n)});
                 if (at[0] != at[1]) apart(in(at[1], n), {in(at[0], n)});
-                order(recording, {in(at[0], n)}, {partials});
-                dispatch(recording, normStep.pipeline, m.arena, {0, n, m.wordOffset, at[0], at[1], at[2], bits(step.epsilon)}, blocks);
-                order(recording, {in(at[0], n), partials}, {in(at[1], n)});
-                dispatch(recording, normStep.pipeline, m.arena, {1, n, m.wordOffset, at[0], at[1], at[2], bits(step.epsilon)}, n);
+                for (std::uint32_t pass = 0; pass < 2; ++pass) {
+                    if (!recording.makes(pass)) continue;
+                    if (pass == 0) order(recording, {in(at[0], n)}, {partials});
+                    else order(recording, {in(at[0], n), partials}, {in(at[1], n)});
+                    dispatch(recording, normStep.pipeline, m.arena, {pass, n, m.wordOffset, at[0], at[1], at[2], bits(step.epsilon)}, pass == 0 ? blocks : n);
+                }
                 return;
             }
             case Kind::clampedRelu2:
@@ -2129,6 +2156,7 @@ namespace {
                 apart(partials, {in(at[0], n), in(at[1], n)});
                 if (at[0] != at[1]) apart(in(at[1], n), {in(at[0], n)});
                 for (std::uint32_t pass = 0; pass < 3; ++pass) {
+                    if (!recording.makes(pass)) continue;
                     order(recording, {in(at[0], n), partials}, {pass < 2 ? in(std::uint64_t{at[2]} + pass * blocks, blocks) : in(at[1], n)});
                     dispatch(recording, layerStep.pipeline, m.arena, {pass, n, m.wordOffset, n, at[0], at[1], at[2], bits(step.epsilon)}, pass < 2 ? blocks : n);
                 }
@@ -2148,7 +2176,9 @@ namespace {
                 const auto scores = in(at[0], n), scratch = in(at[1], Program::topKScratch(n)), out = in(at[2], k);
                 apart(scratch, {scores});
                 apart(out, {scores, scratch});
-                const auto pass = [&](std::uint32_t which, std::uint32_t byte, std::uint32_t items) {
+                std::uint32_t passes = 0;
+                const auto    pass   = [&](std::uint32_t which, std::uint32_t byte, std::uint32_t items) {
+                    if (!recording.makes(passes++)) return;
                     order(recording, {scores, scratch}, {scratch, out});
                     dispatch(recording, topStep.pipeline, any, {which, n, k, byte, at[0], at[1], at[2]}, items);
                 };
@@ -2175,6 +2205,7 @@ namespace {
                 apart(out, {scratch});
                 const std::uint32_t items[3] = {heads * n, heads, heads * width};
                 for (std::uint32_t pass = 0; pass < 3; ++pass) {
+                    if (!recording.makes(pass)) continue;
                     order(recording, {queries, scratch, keyCodes, keyScales, valueCodes, valueScales, chosen}, {pass < 2 ? scratch : out});
                     dispatch(recording, attendStep.pipeline, any, {pass, heads, width, n, at[0], at[1], at[2], at[3], at[4], at[5], at[6], at[7]}, items[pass]);
                 }
@@ -2337,11 +2368,11 @@ namespace {
                 return;
             case Kind::gdpConvolve: {
                 const Matrix& m = constants(step.matrix);
-                const Range state = in(at[1], std::uint64_t{n} * 3);
-                apart(in(at[2], n), {in(at[0], n), state});
-                apart(state, {in(at[0], n)});
-                order(recording, {in(at[0], n), state}, {state, in(at[2], n)});
-                dispatch(recording, convolveStep.pipeline, m.arena, {n, m.wordOffset, at[0], at[1], at[2]}, n);
+                const Range state = in(at[1], std::uint64_t{n} * 3), raw = in(at[0], std::uint64_t{n} * step.tokens), out = in(at[2], std::uint64_t{n} * step.tokens);
+                apart(out, {raw, state});
+                apart(state, {raw});
+                order(recording, {raw, state}, {state, out});
+                dispatch(recording, convolveStep.pipeline, m.arena, {n, m.wordOffset, at[0], at[1], at[2], step.tokens}, n);
                 return;
             }
             case Kind::gdpRecur: {
@@ -2349,22 +2380,22 @@ namespace {
                 const GdpSizes& z = step.gdp;
                 if (z.keyDim == 0 || z.keyDim % 8 != 0) throw std::runtime_error("the recurrence shader reads keys of a multiple of 8 values");
                 const Address       decay = at[4], beta = at[4] + z.heads;
-                const std::uint64_t heads = z.heads, keys = heads * z.keyDim, values = heads * z.valueDim;
-                const Range         memory = in(at[0], values * z.keyDim), query = in(at[1], keys), written = in(at[2], keys * z.updates), taken = in(at[3], values * z.updates),
-                                    logits = in(decay, heads * (1 + std::uint64_t{z.updates})), read = in(at[5], values);
+                const std::uint64_t heads = z.heads, keys = heads * z.keyDim, values = heads * z.valueDim, others = std::uint64_t{step.tokens} - 1, inputs = others * at[6];
+                const Range         memory = in(at[0], values * z.keyDim), query = in(at[1], inputs + keys), written = in(at[2], inputs + keys * z.updates), taken = in(at[3], inputs + values * z.updates),
+                                    logits = in(decay, others * at[7] + heads * (1 + std::uint64_t{z.updates})), read = in(at[5], values * step.tokens);
                 apart(memory, {query, written, taken, logits});
                 apart(read, {query, written, taken, logits});
                 apart(read, {memory});
                 order(recording, {memory, query, written, taken, logits}, {memory, read});
-                dispatch(recording, recurStep.pipeline, m.arena, {z.heads, z.keyDim, z.valueDim, z.updates, m.wordOffset, at[0], at[1], at[2], at[3], decay, beta, at[5]}, z.heads * z.valueDim);
+                dispatch(recording, recurStep.pipeline, m.arena, {z.heads, z.keyDim, z.valueDim, z.updates, m.wordOffset, at[0], at[1], at[2], at[3], decay, beta, at[5], step.tokens, at[6], at[7]}, z.heads * z.valueDim);
                 return;
             }
             case Kind::gdpGate: {
                 const Matrix&       m     = constants(step.matrix);
-                const std::uint64_t width = std::uint64_t{step.gdp.heads} * step.gdp.valueDim;
+                const std::uint64_t width = std::uint64_t{step.gdp.heads} * step.gdp.valueDim * step.tokens;
                 apart(in(at[2], width), {in(at[0], width), in(at[1], width)});   // every value reads its whole head
                 order(recording, {in(at[0], width), in(at[1], width)}, {in(at[2], width)});
-                dispatch(recording, gateStep.pipeline, m.arena, {step.gdp.heads, step.gdp.valueDim, m.wordOffset, at[0], at[1], at[2], std::bit_cast<std::uint32_t>(step.epsilon)}, static_cast<std::uint32_t>(width));   // within the working memory
+                dispatch(recording, gateStep.pipeline, m.arena, {step.gdp.heads, step.gdp.valueDim, m.wordOffset, at[0], at[1], at[2], std::bit_cast<std::uint32_t>(step.epsilon), step.tokens}, static_cast<std::uint32_t>(width));   // within the working memory
                 return;
             }
             }

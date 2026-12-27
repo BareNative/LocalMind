@@ -125,3 +125,4 @@ qui suit les choix existants n'en demande pas.
 | [0104](0104-lire-les-poids-une-fois-pour-plusieurs-vecteurs-sur-hip.md) | Lire les poids une fois pour plusieurs vecteurs sur HIP, sans les entrelacer | proposée |
 | [0105](0105-calculer-les-experts-de-l-hote-par-groupes-sur-hip.md) | Calculer les experts de l'hôte par groupes sur HIP, pendant que d'autres sont copiés | proposée |
 | [0106](0106-aussi-bon-que-strata.md) | Demander à un chemin plus rapide d'être aussi juste que Strata | proposée |
+| [0107](0107-prendre-ensemble-les-jetons-d-un-prompt-dans-les-programmes.md) | Prendre ensemble les jetons d'un prompt dans les programmes du GPU | proposée |

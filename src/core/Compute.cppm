@@ -78,11 +78,13 @@ public:
         StoreId       store{};
         Address       at[8]{};
         std::uint32_t count = 0;
+        std::uint32_t tokens = 1;   // of the steps of a GDP mixer: alone() is the step of one of them
         GdpSizes      gdp{};
         float         epsilon = 0;    // or the scale of an activation
         float         factors[6]{};   // of the residual streams
         const float*  from    = nullptr;
         float*        to      = nullptr;
+        std::uint32_t abreast = 1;   // of the first of as many steps of one kind that share nothing: abreast()
     };
 
     /// `count` floats of the host into the working memory, and back.
@@ -114,18 +116,40 @@ public:
     void roundBf16(Address at, std::uint32_t count) { add({.kind = Kind::roundBf16, .at = {at}, .count = count}); }
     /// lm::kernels::fakeQuantFp8 by blocks of `block` values: `count` is a multiple of it.
     void fakeQuantFp8(Address from, Address to, std::uint32_t count, std::uint32_t block = 32) { add({.kind = Kind::fakeQuantFp8, .at = {from, to, block}, .count = count}); }
-    /// lm::kernels::gdpConvolve: `filter` holds channels x 4 BF16 values (Device::addData).
-    void gdpConvolve(MatrixId filter, Address raw, Address state, Address out, std::uint32_t channels) {
-        add({.kind = Kind::gdpConvolve, .matrix = filter, .at = {raw, state, out}, .count = channels});
+    // The three steps of a GDP mixer take `tokens` tokens in turn, and give the bits of as many steps of one token.
+    /// lm::kernels::gdpConvolve: `filter` holds channels x 4 BF16 values (Device::addData). `raw` and `out` hold a row of `channels` per token.
+    void gdpConvolve(MatrixId filter, Address raw, Address state, Address out, std::uint32_t channels, std::uint32_t tokens = 1) {
+        add({.kind = Kind::gdpConvolve, .matrix = filter, .at = {raw, state, out}, .count = channels, .tokens = tokens});
     }
     /// lm::kernels::gdpRecur on every head: `parameters` holds aLog then dtBias, one float per head; `memory` is
     /// heads x valueDim x keyDim; keys, values, decay and beta logits and the read are laid out head after head.
-    void gdpRecur(MatrixId parameters, const GdpSizes& sizes, Address memory, Address query, Address keys, Address values, Address decayAndBeta, Address read) {
-        add({.kind = Kind::gdpRecur, .matrix = parameters, .at = {memory, query, keys, values, decayAndBeta, read}, .gdp = sizes});
+    /// The query, keys and values of a token are `stride` floats after those of the one before, its logits `logitStride`, its read a row.
+    void gdpRecur(MatrixId parameters, const GdpSizes& sizes, Address memory, Address query, Address keys, Address values, Address decayAndBeta, Address read, std::uint32_t tokens = 1, std::uint32_t stride = 0,
+                  std::uint32_t logitStride = 0) {
+        add({.kind = Kind::gdpRecur, .matrix = parameters, .at = {memory, query, keys, values, decayAndBeta, read, stride, logitStride}, .tokens = tokens, .gdp = sizes});
     }
     /// lm::kernels::gdpGate on every head: `gain` holds heads x valueDim BF16 values.
-    void gdpGate(MatrixId gain, const GdpSizes& sizes, float epsilon, Address read, Address gate, Address out) {
-        add({.kind = Kind::gdpGate, .matrix = gain, .at = {read, gate, out}, .gdp = sizes, .epsilon = epsilon});
+    void gdpGate(MatrixId gain, const GdpSizes& sizes, float epsilon, Address read, Address gate, Address out, std::uint32_t tokens = 1) {
+        add({.kind = Kind::gdpGate, .matrix = gain, .at = {read, gate, out}, .tokens = tokens, .gdp = sizes, .epsilon = epsilon});
+    }
+    /// The step of token `t` of a step of several, for a device whose kernels take one.
+    static Step alone(Step step, std::uint32_t t) {
+        const std::uint32_t values = step.gdp.heads * step.gdp.valueDim;
+        const auto          move   = [&](std::initializer_list<int> places, std::uint32_t floats) {
+            for (const int i : places) step.at[i] += t * floats;
+        };
+        switch (step.kind) {
+        case Kind::gdpConvolve: move({0, 2}, step.count); break;
+        case Kind::gdpRecur:
+            move({1, 2, 3}, step.at[6]);
+            move({4}, step.at[7]);
+            move({5}, values);
+            break;
+        case Kind::gdpGate: move({0, 1, 2}, values); break;
+        default: break;
+        }
+        step.tokens = 1;
+        return step;
     }
 
     /// lm::kernels::mixStreams: three streams of `dim` floats from `streams` on.
@@ -206,6 +230,12 @@ public:
     /// copies, saves and transfers still happen). The program must not write it otherwise, and the host clears it.
     void stopAtFlag() { stopping = true; }
     bool stops() const { return stopping; }
+
+    /// The last `count` steps, all of one kind, share nothing they write: those that go in several passes may then go pass by pass
+    /// together, with a wait between two passes rather than between two passes of each. What they compute does not change.
+    void abreast(std::uint32_t count) {
+        if (count > 1) list.at(list.size() - count).abreast = count;
+    }
 
     const std::vector<Step>& steps() const { return list; }
     bool                     empty() const { return list.empty(); }

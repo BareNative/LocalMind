@@ -1718,14 +1718,14 @@ namespace {
                 constants += channels(b) * 8 + g.heads * (g.valueDim * 2 + 8);
                 // x, the projections, the two logits and the gated reads of every token, and the widest input woven for the tiles of
                 // matmat; the convolution and the read.
-                piece = std::max(piece, devicePiece * (g.dim + channels(b) + outDim + g.heads * (1 + g.updates) + 2 * outDim + g.dim + std::max(g.dim, outDim)) + channels(b) + outDim);
+                piece = std::max(piece, devicePiece * (g.dim + channels(b) + outDim + g.heads * (1 + g.updates) + 2 * outDim + g.dim + std::max(g.dim, outDim) + channels(b) + outDim));
             }
             if (b.find(Sublayer::Kind::feedForward) && there({&b.w1, &b.w2}) && rounds(b.w1) && rounds(b.w2)) {
                 feedForwards.push_back(&b);
                 constants += g.dim * 2;
                 // What feedForwardSublayerOnDevice takes: the streams, the two updates that come from the host, what is read, the input
                 // and the update, then the room of the kernel.
-                piece = std::max(piece, devicePiece * (streams + 5) * g.dim + feedForwardFloats(b, devicePiece) + partials);
+                piece = std::max(piece, devicePiece * (streams + 5) * g.dim + feedForwardFloats(b, devicePiece) + devicePiece * partials);
             }
         }
         if (mixers.empty() && feedForwards.empty() && attentions.empty()) return;
@@ -1876,7 +1876,8 @@ namespace {
         case Move::Kind::read:
             for (std::uint32_t t = 0; t < places.n; ++t) program.mixStreams(places.streams + t * width, sublayer.read.factors, places.read + t * dim, dim);
             for (std::uint32_t t = 0; t < places.n; ++t)
-                program.rmsNorm(sublayer.read.onDevice, places.read + t * dim, places.in[move.sublayer] + t * dim, places.partials, dim, g.normEpsilon);
+                program.rmsNorm(sublayer.read.onDevice, places.read + t * dim, places.in[move.sublayer] + t * dim, places.partials + t * ((dim + 63) / 64), dim, g.normEpsilon);
+            program.abreast(places.n);
             return;
         case Move::Kind::compute: return compute(move.sublayer);
         case Move::Kind::join: return program.add(places.out[move.sublayer], places.out[move.into], places.n * dim);
@@ -1915,7 +1916,7 @@ namespace {
             Places places{.n = u(n), .streams = take(n * width), .read = take(n * g.dim)};
             for (std::size_t s = 0; s < b.sublayers.size(); ++s) places.out[s] = take(n * g.dim);
             places.in[own]  = take(n * g.dim);
-            places.partials = take((g.dim + 63) / 64);
+            places.partials = take(n * ((g.dim + 63) / 64));
 
             compute::Program program;
             program.upload(streamsOf + first * width, places.streams, u(n * width));
@@ -1930,10 +1931,11 @@ namespace {
 
     std::size_t NemoChonk::attentionPiece(std::size_t capacity) const {
         const std::size_t queryDim = g.queryHeads * g.headDim, partials = 2 * ((g.dim + 63) / 64) + 2 * ((g.indexDim + 63) / 64);
-        // As many as sparseAttentionOnDevice takes: what each token of the piece keeps, then what one token at a time needs.
+        const std::size_t selecting = 2 * g.dim + g.indexHeads * g.indexDim + capacity + compute::Program::topKScratch(static_cast<std::uint32_t>(capacity));
+        // As many as sparseAttentionOnDevice takes: what each token of the piece keeps, then what it computes with, beside the others.
         // The last term is the widest input of a product, woven for the tiles of matmat.
         const std::size_t row = 3 * g.dim + 3 * queryDim + 2 * g.headDim + 2 * g.indexDim + g.indexHeads + g.topK + std::max(g.dim, queryDim);
-        return devicePiece * row + partials + 2 * g.dim + g.indexHeads * g.indexDim + capacity + compute::Program::topKScratch(static_cast<std::uint32_t>(capacity)) + g.queryHeads * (g.topK + 1);
+        return devicePiece * (row + partials + selecting + g.queryHeads * (g.topK + 1));
     }
 
     void NemoChonk::sparseAttentionOnDevice(Block& b, std::size_t count, const float* x, float* out) {
@@ -1953,6 +1955,7 @@ namespace {
         const auto n = u(count), dim = u(g.dim), d = u(g.headDim), queryDim = u(g.queryHeads * g.headDim), indexDim = u(g.indexDim), indexHeads = u(g.indexHeads), topK = u(g.topK),
                    heads = u(g.queryHeads);
         const std::size_t rows = b.keys.rows(), base = rows;
+        const auto        partials = u(2 * ((g.dim + 63) / 64) + 2 * ((g.indexDim + 63) / 64)), topRoom = compute::Program::topKScratch(u(deviceCapacity)), attendRoom = heads * (topK + 1), capacity = u(deviceCapacity);
         compute::Address  at   = scratch;
         const auto        take = [&](std::size_t floats) {
             const compute::Address here = at;
@@ -1961,8 +1964,8 @@ namespace {
         };
         const auto quantizedAt = take(n * dim), queryAt = take(n * queryDim), keyAt = take(n * d), valueAt = take(n * d), indexKeyAt = take(n * indexDim), headAt = take(n * indexHeads),
                    normedAt = take(n * indexDim), attendedAt = take(n * queryDim), roundedAt = take(n * queryDim), pickedAt = take(n * topK),
-                   partialsAt = take(2 * ((g.dim + 63) / 64) + 2 * ((g.indexDim + 63) / 64)), queryInAt = take(dim), queryQuantAt = take(dim), indexQueryAt = take(indexHeads * indexDim),
-                   scoresAt = take(deviceCapacity), topScratchAt = take(compute::Program::topKScratch(u(deviceCapacity))), attendAt = take(g.queryHeads * (g.topK + 1));
+                   partialsAt = take(n * partials), queryInAt = take(n * dim), queryQuantAt = take(n * dim), indexQueryAt = take(n * indexHeads * indexDim),
+                   scoresAt = take(n * deviceCapacity), topScratchAt = take(n * topRoom), attendAt = take(n * attendRoom);
         // Room for the tiles of matmat to weave the inputs of a product, when the piece has tokens enough for them.
         const compute::Address woven = n >= compute::Program::tilesFrom || readingPrompt ? take(compute::Program::wovenFloats(n, std::max(dim, queryDim))) : 0;
 
@@ -2006,7 +2009,8 @@ namespace {
         program.matmat(b.wv.onDevice, input, valueAt, n, 0, 0, woven, true, readingPrompt);
         program.matmat(b.indexKey.onDevice, xAt, indexKeyAt, n, 0, 0, woven, true, readingPrompt);
         program.matmat(b.indexHeadWeights.onDevice, xAt, headAt, n, 0, 0, woven, true, readingPrompt);
-        for (std::uint32_t t = 0; t < n; ++t) program.layerNorm(b.indexKeyNorm, indexKeyAt + t * indexDim, normedAt + t * indexDim, partialsAt, indexDim, g.indexEpsilon);
+        for (std::uint32_t t = 0; t < n; ++t) program.layerNorm(b.indexKeyNorm, indexKeyAt + t * indexDim, normedAt + t * indexDim, partialsAt + t * partials, indexDim, g.indexEpsilon);
+        program.abreast(n);
         const compute::Address sources[] = {keyAt, valueAt, normedAt};
         for (std::size_t c = 0; c < 3; ++c) {
             const Column& column = columns[c];
@@ -2014,26 +2018,32 @@ namespace {
         }
 
         const float headScale = 1.0F / std::sqrt(static_cast<float>(g.indexDim)) / std::sqrt(static_cast<float>(g.indexHeads));
-        for (std::uint32_t t = 0; t < n; ++t) {
-            const std::uint32_t positions = u(base) + t + 1;
-            std::uint32_t       attended  = positions;
-            compute::Address    selected  = compute::Program::everyPosition;
-            if (positions > topK) {
-                program.layerNorm(b.indexQueryNorm, xAt + t * dim, queryInAt, partialsAt, dim, g.indexEpsilon);
-                compute::Address normed = queryInAt;
-                if (b.indexQuery.scaled) {
-                    program.fakeQuantFp8(queryInAt, queryQuantAt, dim);
-                    normed = queryQuantAt;
-                }
-                program.matvec(b.indexQuery.onDevice, normed, indexQueryAt, true);
-                program.fakeQuantFp8(indexQueryAt, indexQueryAt, indexHeads * indexDim, indexDim);
-                program.indexerScores(b.indexAt, positions, indexQueryAt, headAt + t * indexHeads, indexHeads, indexDim, headScale, scoresAt);
-                program.topK(scoresAt, positions, topK, topScratchAt, pickedAt + t * topK);
-                selected = pickedAt + t * topK;
-                attended = topK;
+        // Every key of the piece is in the cache, and a token only looks at those before it and its own: the tokens go side by side.
+        const std::uint32_t first = u(run.first), selecting = n - first;
+        const auto          positionsOf = [&](std::uint32_t t) { return u(base) + t + 1; };
+        const auto          eachSelecting = [&](const auto& append) {
+            for (std::uint32_t t = first; t < n; ++t) append(t);
+            program.abreast(selecting);
+        };
+        if (selecting > 0) {
+            eachSelecting([&](std::uint32_t t) { program.layerNorm(b.indexQueryNorm, xAt + t * dim, queryInAt + t * dim, partialsAt + t * partials, dim, g.indexEpsilon); });
+            compute::Address normed = queryInAt;
+            if (b.indexQuery.scaled) {
+                program.fakeQuantFp8(queryInAt + first * dim, queryQuantAt + first * dim, selecting * dim);
+                normed = queryQuantAt;
             }
-            program.sparseAttend(queryAt + t * queryDim, b.keysAt, b.valuesAt, selected, attended, positions, heads, d, attendAt, attendedAt + t * queryDim);
+            const std::uint32_t asked = indexHeads * indexDim;
+            eachSelecting([&](std::uint32_t t) { program.matvec(b.indexQuery.onDevice, normed + t * dim, indexQueryAt + t * asked, true); });
+            program.fakeQuantFp8(indexQueryAt + first * asked, indexQueryAt + first * asked, selecting * asked, indexDim);
+            eachSelecting([&](std::uint32_t t) { program.indexerScores(b.indexAt, positionsOf(t), indexQueryAt + t * asked, headAt + t * indexHeads, indexHeads, indexDim, headScale, scoresAt + t * capacity); });
+            eachSelecting([&](std::uint32_t t) { program.topK(scoresAt + t * capacity, positionsOf(t), topK, topScratchAt + t * topRoom, pickedAt + t * topK); });
         }
+        for (std::uint32_t t = 0; t < n; ++t) {
+            const bool selects = t >= first;
+            program.sparseAttend(queryAt + t * queryDim, b.keysAt, b.valuesAt, selects ? pickedAt + t * topK : compute::Program::everyPosition, selects ? topK : positionsOf(t), positionsOf(t), heads, d,
+                                 attendAt + t * attendRoom, attendedAt + t * queryDim);
+        }
+        program.abreast(n);
 
         compute::Address woIn = attendedAt;
         if (b.wo.scaled) {
@@ -2111,7 +2121,7 @@ namespace {
             return here;
         };
         const auto mixedAt = take(n * all), gateAt = take(n * outDim), logitsAt = take(n * logits), gatedAt = take(n * outDim), quantAt = take(n * outDim),
-                   convAt = take(all), readAt = take(outDim);
+                   convAt = take(n * all), readAt = take(n * outDim);
         // Room for the tiles of matmat to weave the inputs of a product, when the piece has tokens enough for them.
         const compute::Address woven = n >= compute::Program::tilesFrom || readingPrompt ? take(compute::Program::wovenFloats(n, std::max(dim, outDim))) : 0;
         const compute::Address convState = b.stateAt + u(memorySize());
@@ -2123,10 +2133,11 @@ namespace {
         program.matmat(b.woGate.onDevice, xAt, gateAt, n, 0, 0, woven, true, readingPrompt);
         program.matmat(b.wDecay.onDevice, xAt, logitsAt, n, logits, 0, woven, true, readingPrompt);
         program.matmat(b.wBeta.onDevice, xAt, logitsAt + u(g.heads), n, logits, 0, woven, true, readingPrompt);
-        for (std::uint32_t t = 0; t < n; ++t) {   // the recurrence, token after token
-            program.gdpConvolve(b.convFilters, mixedAt + t * all, convState, convAt, all);
-            program.gdpRecur(b.decayParameters, sizes, b.stateAt, convAt, convAt + qDim, convAt + qDim + kDim, logitsAt + t * logits, readAt);
-            program.gdpGate(b.gains, sizes, g.normEpsilon, readAt, gateAt + t * outDim, gatedAt + t * outDim);
+        // The recurrence takes the tokens in turn: together, unless the state is kept after each.
+        for (std::uint32_t t = 0, some = keepFrom ? 1 : n; t < n; t += some) {
+            program.gdpConvolve(b.convFilters, mixedAt + t * all, convState, convAt, all, some);
+            program.gdpRecur(b.decayParameters, sizes, b.stateAt, convAt, convAt + qDim, convAt + qDim + kDim, logitsAt + t * logits, readAt, some, all, logits);
+            program.gdpGate(b.gains, sizes, g.normEpsilon, readAt, gateAt + t * outDim, gatedAt + t * outDim, some);
             if (keepFrom && *keepFrom + t + 1 < chunk) {
                 if (journal.onHost) program.download(b.stateAt, journal.device[*keepFrom + t].data() + b.stateAt, u(stateSize(b)));
                 else program.save(b.stateAt, journalStores[*keepFrom + t], b.stateAt, u(stateSize(b)));
@@ -3153,10 +3164,11 @@ namespace {
             append(program, std::exchange(ready, {}));
             if (ends) {
                 program.upload(weights.data(), weightsAt, u(uses));
-                for (std::size_t t = 0; t < count; ++t) {
+                for (std::size_t t = 0; t < count; ++t)
                     program.mixExperts(weightsAt + u(t * k) - 2 * u(k), outputsAt + u(t * k * latent), u(k), u(latent), mixedAt + u(t * latent));   // it reads the weights after two other lists
+                for (std::size_t t = 0; t < count; ++t)
                     program.rmsNorm(b.latentGain, mixedAt + u(t * latent), normedAt + u(t * latent), partialsAt + u(t * partials), u(latent), g.normEpsilon);
-                }
+                program.abreast(u(count));
                 const bool rounded = b.up.scaled && quantize;
                 if (rounded) program.fakeQuantFp8(normedAt, quantAt, u(count * latent));
                 program.matmat(b.up.onDevice, rounded ? quantAt : normedAt, outAt, u(count), 0, 0, wovenAt, true, readingPrompt);

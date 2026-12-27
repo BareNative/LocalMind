@@ -20,6 +20,7 @@ layout(push_constant) uniform Parameters {
     uint gateAt;
     uint outputAt;
     float epsilon;
+    uint tokens;   // rows of read, gate and output
 } p;
 
 float roundBf16(float value) {
@@ -37,7 +38,8 @@ float gated(uint i) {
 void main() {
     if (HALTABLE != 0u && floatBitsToUint(s[0]) != 0u) return;
     const uint i = gl_GlobalInvocationID.x;
-    if (i >= p.heads * p.valueDim) return;
+    const uint width = p.heads * p.valueDim, place = i % width;
+    if (i >= p.tokens * width) return;
     const uint first = i - i % p.valueDim;
     float sum = 0.0;
     for (uint v = 0u; v < p.valueDim; ++v) {
@@ -45,7 +47,7 @@ void main() {
         sum += x * x;
     }
     const float inverse = inversesqrt(sum / float(p.valueDim) + p.epsilon);
-    const uint  pair    = w[p.gainOffset + i / 2u];
-    const float gain    = uintBitsToFloat((i & 1u) == 0u ? pair << 16 : pair & 0xFFFF0000u);
+    const uint  pair    = w[p.gainOffset + place / 2u];
+    const float gain    = uintBitsToFloat((place & 1u) == 0u ? pair << 16 : pair & 0xFFFF0000u);
     s[p.outputAt + i]   = roundBf16(gated(i) * inverse * gain);
 }
