@@ -291,6 +291,74 @@ void missingOnTheDevice(const lm::model::ModelInfo& info, const Adapter& gpu) {
     }
 }
 
+/// The tokens of a pass of multi-token prediction go through every block in one program: each gets the logits it gets alone, bit for bit,
+/// whether its experts are cached, read in the arena or fetched when the program stops, and any number of them can be taken back.
+void passesOfSeveralTokens(const lm::model::ModelInfo& info, const Adapter& gpu) {
+    lm::engine::LoadOptions options;
+    options.gpu            = gpu.vulkanIndex;
+    options.deviceApi      = gpu.api;
+    options.devicePrograms = true;
+    options.drafter        = true;
+    const auto whole       = loadAsAsked(info, options);
+    const auto prefix      = whole->tokenizer().encode("The library opens at nine.");
+    const auto together    = whole->tokenizer().encode("Shut");
+    const auto afterwards  = whole->tokenizer().encode("on Sunday.");
+    expect(together.size() == 4, "four tokens: the one that is known, and three proposals");
+
+    struct Kept {
+        Logits                    pass, after;
+        std::vector<std::int32_t> draft;
+        bool                      operator==(const Kept&) const = default;
+    };
+    std::vector<Kept> references;   // of one token at a time, by how many tokens are kept
+    for (std::size_t kept = 1; kept <= together.size(); ++kept) {
+        whole->reset();
+        feed(*whole, prefix);
+        Kept& reference = references.emplace_back();
+        reference.pass  = feed(*whole, std::span(together).first(kept));
+        reference.draft = whole->draft(afterwards.front());
+        reference.after = feed(*whole, afterwards);
+    }
+    const std::uint64_t few = 8 * 8192;   // bytes: the eight experts four tokens may ask of a block, each in pages of its own, of the sixteen of the checkpoint
+    struct Way {
+        std::size_t   slots;   // of the cache; 0: every expert
+        std::uint64_t arena;
+        const char*   says;   // that the logits are those of one token at a time, in the pass and after it
+    };
+    for (const Way way : {Way{0, 0, "with every expert cached, the logits of one token at a time"}, Way{5, std::uint64_t{1} << 24, "with the others read in the arena, the same logits"}, Way{5, few, "with a program that stops for some, the same logits"}}) {
+        lm::engine::LoadOptions asked = options;
+        if (way.slots > 0) {
+            asked.deviceExperts    = way.slots;
+            asked.missingExperts   = lm::engine::MissingExperts::inPlace;
+            asked.expertArenaBytes = way.arena;
+        }
+        const auto engine = loadAsAsked(info, asked);
+        const auto told   = engine->description();
+        if (!told["wholeTokenOnDevice"].asBool(false) || (way.slots > 0 && !told["expertArenaFromDriver"].asBool(false))) continue;
+        lm::routes::Recorder recorder;
+        engine->setRouteRecorder(&recorder);
+        bool stopped = false;
+        for (std::size_t count = 2; count <= together.size(); ++count)
+            for (std::size_t kept = 1; kept <= count; ++kept) {
+                engine->reset();
+                feed(*engine, prefix);
+                const auto before   = engine->stats().tokenPrograms;
+                auto       pass     = engine->forwardMany(std::span(together).first(count));
+                const auto programs = engine->stats().tokenPrograms - before;
+                stopped = stopped || programs > 1;
+                expect(programs >= 1 && (way.arena == few || programs == 1), "one program for the pass, when all its experts are in reach");
+                engine->rollBack(kept);
+                pass.resize(kept);
+                Kept found{.pass = std::move(pass), .after = {}, .draft = engine->draft(afterwards.front())};
+                found.after = feed(*engine, afterwards);
+                expect(found == references[kept - 1], way.says);
+            }
+        expect(stopped == (way.arena == few), "a small arena stops some passes, and nothing else does");
+        engine->setRouteRecorder(nullptr);
+        expect(lm::routes::replay(recorder.text()).differences == 0, "what the cache and the arena did replays");
+    }
+}
+
 /// The device computes every expert of a prompt, each once for the tokens of a chunk that chose it: what follows depends neither on the
 /// chunks, nor on the size of the cache and what an earlier prompt left there, nor on a reading stopped half way.
 void promptsByGroups(const lm::model::ModelInfo& info, const Adapter& gpu) {
@@ -393,6 +461,12 @@ const Scenario promptChunksOnGpu{"What follows a prompt read on a GPU does not d
 const Scenario missingExpertsOnGpu{"A GPU that computes the experts its cache lacks gives the same tokens whatever the size of the cache", [] {
     given("every Vulkan adapter and a NemoChonk checkpoint of random weights", [&] {
         then("the logits are those of a cache that holds every expert, bit for bit", [&] { onEveryAdapter(missingOnTheDevice); });
+    });
+}};
+
+const Scenario passesOnGpu{"A GPU gives the tokens it judges together the logits each has alone", [] {
+    given("every Vulkan adapter and a NemoChonk checkpoint with its drafter", [&] {
+        then("two to four tokens, all kept or partly taken back, leave the same bits", [&] { onEveryAdapter(passesOfSeveralTokens); });
     });
 }};
 
