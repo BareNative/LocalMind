@@ -11,6 +11,8 @@ ne peut pas, Vulkan calcule et la raison est donnée.
 |---|---|
 | Flux principal | Les programmes et les soumissions attendues aussitôt : produits, copies, encodeur de vision |
 | Flux des experts | Les lots d'experts, qui avancent à côté du mélangeur (ADR 0015) |
+| Flux des copies | Les experts de l'hôte qu'un programme calcule, à côté des produits ([ADR 0105](../adr/0105-calculer-les-experts-de-l-hote-par-groupes-sur-hip.md)) |
+| Deux événements par moitié de la zone de transit | Une moitié n'est lue qu'une fois remplie, et remplie qu'une fois lue |
 | Événement par soumission | La fin d'un ticket (ADR 0053), et les durées des parties d'un programme |
 
 Un seul programme est en vol. Le moteur attend chacun avant d'écrire le suivant : en garder plusieurs prendrait de la mémoire
@@ -21,6 +23,10 @@ hôte sans rien recouvrir. Les scénarios des tickets (`GpuStepTests.cpp`) passe
 Les poids et les experts passent par une zone verrouillée de 64 Mio, celle que compte déjà le plan de placement
 (`stagingBytes`, ADR 0045). Chaque programme garde de quoi porter ses propres entrées et sorties, et l'encodeur de vision a une
 zone à lui, rendue après l'image.
+
+Quand une arène d'experts est demandée et que la carte ne les tient pas tous, l'arène est verrouillée elle aussi : les noyaux lisent un expert absent où il est, ou en passant par
+une zone de transit de 32 experts pour un prompt. Un prompt est alors lu par grands morceaux, comme sous Vulkan (ADR 0102). Cette zone est en deux moitiés : 200 experts de l'hôte demandés par 1 280 usages prennent
+28,5 ms quand l'une est calculée pendant que l'autre se remplit, 41,1 ms sinon.
 
 ## Entre deux cartes
 

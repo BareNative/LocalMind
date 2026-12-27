@@ -649,6 +649,8 @@ Json compare(const settings::Values& first, const settings::Values& second, cons
                                   .set("programWaitSeconds", d.programWait)
                                   .set("expertWaitSeconds", d.expertWait)
                                   .set("immediateWaitSeconds", d.immediateWait)
+                                  .set("expertsPassed", d.passed)
+                                  .set("copyWaitSeconds", d.copyWait)
                                   .set("readbackSeconds", d.readback)
                                   .set("idleSeconds", d.idle)
                                   .set("seconds", arm.activitySeconds));

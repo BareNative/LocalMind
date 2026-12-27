@@ -56,6 +56,8 @@ struct DeviceActivity {
                                              // those that wait for what came before (Vulkan only: a stream runs in order)
     std::uint64_t reordered = 0;             // products, one per matrix and token, made in the order of the device (docs/adr/0099)
     std::uint64_t straight = 0;        // experts copied to the device from where they were, without the transfer buffer (docs/adr/0100)
+    std::uint64_t passed = 0;          // experts copied from the host for the program that computes them, and kept no longer (docs/adr/0105)
+    double        copyWait = 0;        // the products of the device had nothing to do until such a copy was over, at its own clock; measured on request
     double        recording = 0;       // writing command buffers and what they upload, and handing them to the queue
     double        programWait = 0;     // blocked on the fence of a program
     double        expertWait = 0;      // blocked on the fence of the experts
@@ -69,9 +71,9 @@ struct DeviceActivity {
     DeviceActivity& operator-=(const DeviceActivity& other) { return combine(other, -1); }
     DeviceActivity& combine(const DeviceActivity& o, int sign) {
         programs += sign * o.programs, expertBatches += sign * o.expertBatches, immediate += sign * o.immediate;
-        steps += sign * o.steps, barriers += sign * o.barriers, reordered += sign * o.reordered, straight += sign * o.straight;
+        steps += sign * o.steps, barriers += sign * o.barriers, reordered += sign * o.reordered, straight += sign * o.straight, passed += sign * o.passed;
         recording += sign * o.recording, programWait += sign * o.programWait, expertWait += sign * o.expertWait;
-        immediateWait += sign * o.immediateWait, readback += sign * o.readback, idle += sign * o.idle;
+        copyWait += sign * o.copyWait, immediateWait += sign * o.immediateWait, readback += sign * o.readback, idle += sign * o.idle;
         return *this;
     }
 };
