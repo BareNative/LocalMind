@@ -80,6 +80,9 @@ namespace {
     const std::uint32_t coopmatFp8Code[] = {
 #include "coopmat_fp8.spv.inc"
     };
+    const std::uint32_t gdpRecurWideCode[] = {
+#include "gdp_recur_wide.spv.inc"
+    };
 #endif
     const std::uint32_t matvecQ8Code[] = {
 #include "matvec_q8_0.spv.inc"
@@ -374,7 +377,7 @@ namespace {
 #if defined(LOCALMIND_COOPMAT)
             if (matrixSubgroup != 0) {
                 stepPipeline(packTokensCode, sizeof packTokensCode, packStep);
-                openMatrixProducts(matrixSubgroup);
+                openMatrixProducts(matrixSubgroup, matrixFeatures.sums);
             }
 #endif
             // The tiles give the bits of a product per token; this only serves to compare their speed.
@@ -610,7 +613,7 @@ namespace {
             destroy(spare.hostUpload);
             destroy(spare.hostDownload);
             for (auto& store : stores) destroy(store.buffer);
-            for (const StepShader& step : {weaveStep, tileStep[0], tileStep[1], packStep, coopmatStep[0], coopmatStep[1], roundStep, quantStep, convolveStep, recurStep, gateStep, mixStep, writeStep, normStep, activationStep, addStep, rowsStep, layerStep, scoreStep, topStep, attendStep, blockQuantStep, routeStep, mixExpertsStep, expertStep, groupedStep, argsStep, matmulStep, encoderAttendStep}) {
+            for (const StepShader& step : {weaveStep, tileStep[0], tileStep[1], packStep, coopmatStep[0], coopmatStep[1], coopmatStep[2], roundStep, quantStep, convolveStep, recurStep, gateStep, mixStep, writeStep, normStep, activationStep, addStep, rowsStep, layerStep, scoreStep, topStep, attendStep, blockQuantStep, routeStep, mixExpertsStep, expertStep, groupedStep, argsStep, matmulStep, encoderAttendStep}) {
                 if (step.pipeline != VK_NULL_HANDLE) vkDestroyPipeline(device, step.pipeline, nullptr);
                 if (step.module != VK_NULL_HANDLE) vkDestroyShaderModule(device, step.module, nullptr);
             }
@@ -1614,6 +1617,7 @@ namespace {
             VkPhysicalDeviceCooperativeMatrixFeaturesKHR  matrices{};
             VkPhysicalDeviceShaderBfloat16FeaturesKHR     bf16{};
             VkPhysicalDeviceShaderFloat8FeaturesEXT       fp8{};
+            bool                                          sums = false;   // whether its subgroups add, which gdp_recur_wide.comp asks beside the matrices
 
             void* link(void* next) {
                 fp8.sType      = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_FLOAT8_FEATURES_EXT;
@@ -1660,15 +1664,19 @@ namespace {
                 if (!has(VK_COMPONENT_TYPE_BFLOAT16_KHR) || !has(VK_COMPONENT_TYPE_FLOAT8_E4M3_EXT)) return 0;
                 VkPhysicalDeviceSubgroupSizeControlPropertiesEXT range{};
                 range.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SUBGROUP_SIZE_CONTROL_PROPERTIES_EXT;
+                VkPhysicalDeviceSubgroupProperties operations{};
+                operations.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SUBGROUP_PROPERTIES;
+                operations.pNext = &range;
                 VkPhysicalDeviceProperties2 more{};
                 more.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2;
-                more.pNext = &range;
+                more.pNext = &operations;
                 vkGetPhysicalDeviceProperties2(physical, &more);
+                sums = (operations.supportedStages & VK_SHADER_STAGE_COMPUTE_BIT) != 0 && (operations.supportedOperations & VK_SUBGROUP_FEATURE_ARITHMETIC_BIT) != 0;
                 return (range.requiredSubgroupSizeStages & VK_SHADER_STAGE_COMPUTE_BIT) != 0 && range.maxSubgroupSize <= adapter.limits.maxComputeWorkGroupSize[0] ? range.maxSubgroupSize : 0;
             }
             /// The features to open the device with, before `next`: what the shaders use, and nothing else the adapter offers.
             void* chain(void* next) {
-                *this = {};
+                *this = {.sums = sums};
                 void* const first = link(next);
                 v11.storageBuffer16BitAccess = v12.storageBuffer8BitAccess = v12.vulkanMemoryModel = sizes.subgroupSizeControl = sizes.computeFullSubgroups = matrices.cooperativeMatrix = VK_TRUE;
                 bf16.shaderBFloat16Type = bf16.shaderBFloat16CooperativeMatrix = fp8.shaderFloat8 = fp8.shaderFloat8CooperativeMatrix = VK_TRUE;
@@ -1676,15 +1684,15 @@ namespace {
             }
         };
         /// The pipelines of the cooperative matrix products. A driver that refuses one leaves the device without any.
-        void openMatrixProducts(std::uint32_t subgroup) {
-            const std::uint32_t* const code[2]  = {coopmatBf16Code, coopmatFp8Code};
-            const std::size_t          bytes[2] = {sizeof coopmatBf16Code, sizeof coopmatFp8Code};
+        void openMatrixProducts(std::uint32_t subgroup, bool sums) {
+            const std::uint32_t* const code[3]  = {coopmatBf16Code, coopmatFp8Code, gdpRecurWideCode};
+            const std::size_t          bytes[3] = {sizeof coopmatBf16Code, sizeof coopmatFp8Code, sizeof gdpRecurWideCode};
             const VkSpecializationMapEntry entries[2] = {{0, 0, sizeof(std::uint32_t)}, {4, sizeof(std::uint32_t), sizeof(std::uint32_t)}};
             VkPipelineShaderStageRequiredSubgroupSizeCreateInfoEXT size{};
             size.sType                = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_REQUIRED_SUBGROUP_SIZE_CREATE_INFO_EXT;
             size.requiredSubgroupSize = subgroup;
             bool refused = false;
-            for (std::size_t k = 0; k < 2 && !refused; ++k) {
+            for (std::size_t k = 0; k < (sums ? 3 : 2) && !refused; ++k) {
                 VkShaderModuleCreateInfo moduleInfo{};
                 moduleInfo.sType    = VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO;
                 moduleInfo.codeSize = bytes[k];
@@ -1710,7 +1718,10 @@ namespace {
                     else haltingOf.emplace_back(coopmatStep[k].pipeline, out);
                 }
             }
-            if (!refused) return;
+            if (!refused) {
+                subgroupLanes = sums ? subgroup : 0;
+                return;
+            }
             for (StepShader& step : coopmatStep) {
                 std::erase_if(haltingOf, [&](const auto& pair) {
                     if (step.pipeline == VK_NULL_HANDLE || pair.first != step.pipeline) return false;
@@ -2387,6 +2398,12 @@ namespace {
                 apart(read, {query, written, taken, logits});
                 apart(read, {memory});
                 order(recording, {memory, query, written, taken, logits}, {memory, read});
+                // The shapes alone decide, never the tokens: the two shaders do not give the same bits.
+                if (subgroupLanes != 0 && z.keyDim % subgroupLanes == 0 && z.keyDim <= 8 * subgroupLanes && z.valueDim % 4 == 0) {
+                    dispatchGroups(recording, coopmatStep[2].pipeline, m.arena, {z.heads, z.keyDim, z.valueDim, z.updates, m.wordOffset, at[0], at[1], at[2], at[3], decay, beta, at[5], step.tokens, at[6], at[7]},
+                                   z.heads * z.valueDim / 4);
+                    return;
+                }
                 dispatch(recording, recurStep.pipeline, m.arena, {z.heads, z.keyDim, z.valueDim, z.updates, m.wordOffset, at[0], at[1], at[2], at[3], decay, beta, at[5], step.tokens, at[6], at[7]}, z.heads * z.valueDim);
                 return;
             }
@@ -2727,7 +2744,8 @@ namespace {
         std::vector<Store>               stores;
         StepShader                       weaveStep, tileStep[2];   // weave_tokens, then matmat_bf16 and matmat_fp8
         bool                             hasTiles = true;         // off with LOCALMIND_NO_TILES
-        StepShader                       packStep, coopmatStep[2];   // pack_tokens, then coopmat_bf16 and coopmat_fp8: none where the driver lacks their types
+        StepShader                       packStep, coopmatStep[3];   // pack_tokens, then coopmat_bf16, coopmat_fp8 and gdp_recur_wide: none where the driver lacks their types
+        std::uint32_t                    subgroupLanes = 0;           // the invocations of a subgroup of those
         std::uint32_t                    tilesFromOf[2] = {Program::tilesFrom, Program::tilesFrom};   // BF16, FP8: the fewest tokens of a tile; 0: never
         StepShader                       roundStep, quantStep, convolveStep, recurStep, gateStep, mixStep, writeStep, normStep, activationStep, addStep, rowsStep, layerStep, scoreStep, topStep, attendStep, blockQuantStep, routeStep, mixExpertsStep, expertStep, groupedStep, argsStep, matmulStep, encoderAttendStep;
         Buffer                           encoder, encoderUpload, encoderDownload;
