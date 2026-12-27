@@ -126,3 +126,4 @@ qui suit les choix existants n'en demande pas.
 | [0105](0105-calculer-les-experts-de-l-hote-par-groupes-sur-hip.md) | Calculer les experts de l'hôte par groupes sur HIP, pendant que d'autres sont copiés | proposée |
 | [0106](0106-aussi-bon-que-strata.md) | Demander à un chemin plus rapide d'être aussi juste que Strata | proposée |
 | [0107](0107-prendre-ensemble-les-jetons-d-un-prompt-dans-les-programmes.md) | Prendre ensemble les jetons d'un prompt dans les programmes du GPU | proposée |
+| [0108](0108-etaler-la-recurrence-gdp-sur-les-sous-groupes.md) | Étaler la récurrence GDP sur les sous-groupes du GPU | proposée |
