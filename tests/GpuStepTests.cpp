@@ -631,6 +631,16 @@ void chainedSteps(lm::compute::Device& device) {
     expect(gotRounded == tiesRounded, "roundBf16 gives the bits of the CPU, ties included");
     expect(gotQuantised == tiesQuantised, "fakeQuantFp8 gives the values of the CPU");
 
+    constexpr std::uint32_t few = 17;   // more than a workgroup takes, and not a whole number of them
+    std::vector<float>      gotFew(few + 1);
+    program.clear();
+    program.upload(x.data(), xAt, columns);
+    program.upload(ties.data(), yAt, rows);
+    program.matvec(matrix, xAt, yAt, false, few);
+    program.download(yAt, gotFew.data(), few + 1);
+    device.run(program);
+    expect(std::equal(gotFew.begin(), gotFew.end() - 1, gotProduct.begin()) && gotFew.back() == ties[few], "the first rows of a matrix give their part of the product, and the others are left out");
+
     program.clear();
     const std::vector<float> zeros(rows, 0.0F);
     program.upload(zeros.data(), copyAt, rows);
@@ -662,6 +672,7 @@ void chainedSteps(lm::compute::Device& device) {
         return false;
     };
     expect(refuses([&] { program.matvec(matrix, 0, 32); }), "a product that writes over its input is refused");
+    expect(refuses([&] { program.matvec(matrix, xAt, yAt, false, rows + 1); }), "more rows than the matrix has are refused");
     expect(refuses([&] { program.copy(0, 32, 64); }), "a copy onto a part of its source is refused");
     expect(refuses([&] { program.fakeQuantFp8(0, 16, 64); }), "an FP8 rounding shifted over its input is refused");
     expect(refuses([&] { program.gdpConvolve(matrix, 0, 32, 160, 64); }), "a convolution whose state covers its input is refused");

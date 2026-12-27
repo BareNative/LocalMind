@@ -104,6 +104,8 @@ struct SamplingOptions {
     /// With a drafter: how many tokens it proposes before each pass of the trunk (at most its depth; 0: none). The generation
     /// is distributed as without it, and with temperature 0 is the same, only faster or slower.
     std::uint32_t draftTokens = settings::defaultDraftTokens;
+    /// Judges every proposal of the drafter, even one that will probably be refused: for the tests, as it costs time.
+    bool draftUnlikely = false;
     /// Threads of the CPU kernels while the prompt is read; 0: those of the rest. What is computed does not change.
     unsigned      promptThreads = 0;
     /// For tests, with temperature 0: may replace what the drafter proposed before the trunk judges it.

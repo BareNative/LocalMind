@@ -170,9 +170,9 @@ avec indexeur, MoE latent, et l'émulation du FP8 de l'entraînement (activation
 indexeur). Les matrices accompagnées d'échelles sont arrondies en FP8 au chargement et gardées sur un octet par poids et un
 octet d'échelle pour 32 (ADR 0017), sur le CPU comme sur le GPU. Il génère un token à la fois, ou,
 avec le drafter, juge en une passe jusqu'à quatre tokens : le dernier retenu et trois proposés (`Sampling.cpp` pour
-l'acceptation, ADR 0009 pour le retour en arrière). À côté d'un GPU qui ne garde qu'une partie des experts, une seule
-proposition ; la passe tient dans un programme si la carte lit les autres dans l'arène (ADR 0110), et va sinon couche par
-couche (ADR 0025).
+l'acceptation, ADR 0009 pour le retour en arrière). À côté d'un GPU qui ne garde qu'une partie des experts, la passe
+tient dans un programme si la carte lit les autres dans l'arène (ADR 0110), et seules les propositions probables y sont
+jugées (ADR 0111) ; sinon, une seule proposition, et la passe va couche par couche (ADR 0025).
 
 Le cache des couches d'attention sparse est stocké en FP8 comme pendant l'entraînement : un octet par valeur et un octet
 d'échelle (puissance de 2) par demi-vecteur de clé ou de valeur et par clé d'indexeur, soit 645 octets par token et par

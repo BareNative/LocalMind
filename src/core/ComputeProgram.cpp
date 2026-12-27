@@ -88,7 +88,7 @@ Footprint footprint(const Program::Step& step, const Geometry& geometry, bool st
     case Kind::matvec: {
         const auto m = geometry.matrix(step.matrix);
         read(work(at[0], m.columns));
-        write(work(at[1], m.rows));
+        write(work(at[1], n != 0 ? n : m.rows));
         break;
     }
     case Kind::matmat: {   // the outputs of the tokens, `stride` apart, and what lies between them

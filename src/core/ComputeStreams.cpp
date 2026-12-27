@@ -1112,7 +1112,15 @@ namespace {
             case Kind::copy: copyWords(main, in(at[1]), in(at[0]), n); return;
             case Kind::save: copyWords(main, stores.at(step.store.value).memory.as<float>(std::uint64_t{at[1]} * sizeof(float)), in(at[0]), n); return;
             case Kind::restore: copyWords(main, in(at[1]), stores.at(step.store.value).memory.as<float>(std::uint64_t{at[0]} * sizeof(float)), n); return;
-            case Kind::matvec: product(main, matrices.at(step.matrix.value), flag, in(at[0]), in(at[1]), at[2]); return;
+            case Kind::matvec: {
+                Matrix m = matrices.at(step.matrix.value);
+                if (n != 0) {
+                    if (m.kind != MatrixKind::bf16 || n > m.rows) throw std::runtime_error("only a BF16 matrix gives its first rows");
+                    m.rows = n;
+                }
+                product(main, m, flag, in(at[0]), in(at[1]), at[2]);
+                return;
+            }
             case Kind::matmat: {
                 const Matrix& m = matrices.at(step.matrix.value);
                 const std::uint32_t stride = at[2] != 0 ? at[2] : m.rows, inputStride = at[3] != 0 ? at[3] : m.columns;

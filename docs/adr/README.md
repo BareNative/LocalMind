@@ -129,3 +129,4 @@ qui suit les choix existants n'en demande pas.
 | [0108](0108-etaler-la-recurrence-gdp-sur-les-sous-groupes.md) | Étaler la récurrence GDP sur les sous-groupes du GPU | proposée |
 | [0109](0109-lire-les-prompts-par-blocs-de-2048-jetons.md) | Lire les prompts par blocs de 2 048 jetons, et le tronc par morceaux de 256 | proposée |
 | [0110](0110-juger-les-jetons-proposes-dans-un-seul-programme.md) | Juger les jetons proposés dans un seul programme, qui lit les poids une fois | proposée |
+| [0111](0111-ne-proposer-que-ce-qui-sera-sans-doute-accepte.md) | Proposer sur la carte, et seulement ce qui sera sans doute accepté | proposée |
