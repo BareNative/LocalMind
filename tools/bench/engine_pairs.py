@@ -11,6 +11,11 @@
 
     python3 tools/bench/engine_pairs.py run arms.json --out raw.json [--pairs 10] [--arm NAME]... [--prompt NAME]...
     python3 tools/bench/engine_pairs.py summary raw.json --reference NAME --candidate NAME [--quality verdict.json --quality-by build/localmind]
+    python3 tools/bench/engine_pairs.py answers arms.json --out answers.json [--arm NAME]...
+    python3 tools/bench/engine_pairs.py quality judged.json --reference NAME --candidate NAME > verdict.json
+
+`answers` asks every prompt and every question once, for `localmind --benchmark MODEL --device cpu --quality workload.json --judge answers.json`, whose
+output is judged.json: how far the choices of each server are from those of the reference path. `quality` then says whether one is as good as another.
 
 One card holds one model: a round starts each server in turn, warms it up, asks every prompt once and stops it. The order of the
 arms is reversed from one round to the next, so that a drift of the machine falls on all alike. The arms file:
@@ -48,12 +53,15 @@ WARM_UP = ["Name three rivers of Europe, and nothing else.", "Cite trois outils 
 REQUEST_OPTIONS = {"cache_prompt"}  # what an arm may add to its requests: what does not change the answer
 TARGETS = [(1000, 60), (1400, 90), (1600, 100)]  # tokens per second, reading and generating
 RESAMPLES = 10000
+# What "as good as the reference" allows (ADR 0106), written before any engine was judged: nats per token, share of the tokens, questions.
+REFERENCE_PATH = {"device": "cpu", "mtp": "off", "fp8Emulation": True, "integerExperts": False}  # the settings of a judge that change its arithmetic
+AS_GOOD = {"regret": 0.002, "sameChoice": 0.01, "tasksLost": 1}
 
 
 # --- One request --------------------------------------------------------------------------------------------------------
 
 
-def ask(port, text, max_tokens, model="", extra=None, timeout=1800):
+def ask(port, text, max_tokens, model="", extra=None, timeout=1800, effort=""):
     """Streams one greedy answer; every time is the caller's, in seconds from the request."""
     body = {"messages": [{"role": "user", "content": text}], "temperature": 0, "max_tokens": max_tokens, "stream": True, "stream_options": {"include_usage": True}}
     if taken := sorted(set(extra or {}) - REQUEST_OPTIONS):
@@ -61,9 +69,11 @@ def ask(port, text, max_tokens, model="", extra=None, timeout=1800):
     body |= extra or {}
     if model:
         body["model"] = model
+    if effort:
+        body["reasoning_effort"] = effort
     connection = http.client.HTTPConnection("127.0.0.1", port, timeout=timeout)
     start = time.perf_counter()
-    arrivals, pieces, usage, finish, ended = [], [], None, None, None
+    arrivals, reasoning, content, usage, finish, ended = [], [], [], None, None, None
     try:
         connection.request("POST", "/v1/chat/completions", json.dumps(body), {"Content-Type": "application/json"})
         response = connection.getresponse()
@@ -81,10 +91,11 @@ def ask(port, text, max_tokens, model="", extra=None, timeout=1800):
             usage = event.get("usage") or usage
             for choice in event.get("choices", []):
                 delta = choice.get("delta", {})
-                piece = (delta.get("reasoning_content") or delta.get("reasoning") or "") + (delta.get("content") or "")
-                if piece:
+                thought, said = delta.get("reasoning_content") or delta.get("reasoning") or "", delta.get("content") or ""
+                if thought or said:
                     arrivals.append(now)
-                    pieces.append(piece)
+                    reasoning.append(thought)
+                    content.append(said)
                 if choice.get("finish_reason"):
                     finish, ended = choice["finish_reason"], now
     finally:
@@ -100,7 +111,8 @@ def ask(port, text, max_tokens, model="", extra=None, timeout=1800):
         "arrivals": [round(a, 6) for a in arrivals],
         "ended": round(max(ended, arrivals[-1]), 6),
         "finish": finish,
-        "text": "".join(pieces),
+        "reasoning": "".join(reasoning),
+        "content": "".join(content),
     }
 
 
@@ -325,7 +337,7 @@ def round_of(arm, prompts, max_tokens, log):
                 ask(arm["port"], WARM_UP[i % 2], 8, arm.get("model", ""), arm.get("request"))  # takes the place of the kept state
                 answer = ask(arm["port"], prompt["text"], max_tokens, arm.get("model", ""), arm.get("request"))
                 entry.update(answer)
-                entry["sha256"] = hashlib.sha256(answer.pop("text").encode()).hexdigest()
+                entry["sha256"] = hashlib.sha256((answer["reasoning"] + answer["content"]).encode()).hexdigest()
                 if problem := judged(answer, prompt, arm):
                     entry["failure"] = problem
                 else:
@@ -348,6 +360,7 @@ def described(arm):
     executable = Path(arm.get("cwd") or ".") / name if os.sep in name else Path(shutil.which(name, path=arm.get("environment", {}).get("PATH")) or name)
     if not executable.is_file():
         raise SystemExit(f"{arm['name']}: there is no executable {name}")
+    known["launchSha256"] = hashlib.sha256(json.dumps([known[k] for k in ("command", "cwd", "environment", "model")], sort_keys=True).encode()).hexdigest()
     known["executableSha256"] = hashlib.sha256(executable.read_bytes()).hexdigest()
     return known
 
@@ -384,6 +397,96 @@ def run(options):
         partial = out.with_suffix(".partial")
         partial.write_text(json.dumps(document, ensure_ascii=False, indent=1) + "\n", encoding="utf-8")
         partial.replace(out)
+
+
+# --- Quality ------------------------------------------------------------------------------------------------------------
+
+
+def answers(options):
+    """Every prompt and question of the workload, asked once of each arm: what an engine says, for a judge."""
+    content = WORKLOAD.read_bytes()
+    workload = json.loads(content)
+    decoding = workload["decoding"]
+    arms = [a for a in json.loads(Path(options.arms).read_text(encoding="utf-8"))["arms"] if not options.arm or a["name"] in options.arm]
+    if not arms:
+        raise SystemExit("no arm of that name")
+    asked = [(p["name"], p["text"], decoding["maxTokens"], decoding["reasoningEffort"]) for p in workload["prompts"]]
+    asked += [(t["name"], t["question"], decoding["taskTokens"], decoding["taskReasoningEffort"]) for t in workload["tasks"]]
+    document = {"format": "localmind.engine-answers", "version": 1, "workloadVersion": workload["version"], "workloadSha256": hashlib.sha256(content).hexdigest(), "arms": [described(a) for a in arms], "answers": []}
+    for arm in arms:
+        server = Server(arm, Path(options.out).with_suffix(f".{arm['name']}.log"))
+        try:
+            server.wait()
+            for i, (name, text, tokens, effort) in enumerate(asked):
+                print(f"{arm['name']}: {name}", file=sys.stderr, flush=True)
+                ask(arm["port"], WARM_UP[i % 2], 8, arm.get("model", ""), arm.get("request"))  # as when it is timed: no kept state of the last answer
+                given = ask(arm["port"], text, tokens, arm.get("model", ""), arm.get("request"), effort=effort)
+                document["answers"].append({"arm": arm["name"], "name": name, **{k: given[k] for k in ("reasoning", "content", "finish", "promptTokens", "generatedTokens")}})
+        finally:
+            server.stop()
+    Path(options.out).write_text(json.dumps(document, ensure_ascii=False, indent=1) + "\n", encoding="utf-8")
+
+
+def identity(arm):
+    """What the answers of an arm depend on: a verdict holds for that and nothing else."""
+    return {k: arm.get(k) for k in ("name", "executableSha256", "revision", "settings", "checkpoint", "weights", "precision", "request", "launchSha256")}
+
+
+def as_good(judged, reference, candidate):
+    """Whether the choices of the candidate are as close to those of the judge as the reference's are. The texts are drawn again, not the
+    positions: those of one text go together."""
+    arms = {a["name"]: a for a in judged["arms"]}
+    if reference not in arms or candidate not in arms:
+        raise SystemExit(f"the arms are {', '.join(sorted(arms))}")
+    content = WORKLOAD.read_bytes()
+    workload = json.loads(content)
+    names = [x["name"] for x in workload["prompts"] + workload["tasks"]]
+    sides = [{t["name"]: t for t in judged["texts"] if t["arm"] == arm} for arm in (reference, candidate)]
+    both = [n for n in names if all(side.get(n, {}).get("tokens") for side in sides)]
+    if not both:
+        raise SystemExit("no text was judged for both")
+    rate = lambda side, drawn, key: sum(side[n][key] for n in drawn) / sum(side[n]["tokens"] for n in drawn)
+    draw = random.Random(1)
+    draws = [draw.choices(both, k=len(both)) for _ in range(RESAMPLES)]
+
+    def difference(key):
+        values = sorted(rate(sides[1], d, key) - rate(sides[0], d, key) for d in draws)
+        return {"reference": rate(sides[0], both, key), "candidate": rate(sides[1], both, key), "difference": rate(sides[1], both, key) - rate(sides[0], both, key),
+                "low": values[int(0.025 * (RESAMPLES - 1))], "high": values[int(0.975 * (RESAMPLES - 1))]}
+
+    regret, same = difference("regret"), difference("sameChoice")
+    right = [[n for n in both if side[n].get("right")] for side in sides]
+    lost = len(set(right[0]) - set(right[1])) - len(set(right[1]) - set(right[0]))
+    failures, open_ = [], []
+    if regret["difference"] > AS_GOOD["regret"]:
+        failures.append("its choices are further from those of the judge")
+    elif regret["high"] > AS_GOOD["regret"]:
+        open_.append("the interval of the regret goes beyond its margin")
+    if -same["difference"] > AS_GOOD["sameChoice"]:
+        failures.append("it agrees with the judge less often")
+    elif -same["low"] > AS_GOOD["sameChoice"]:
+        open_.append("the interval of the agreement goes beyond its margin")
+    if lost > AS_GOOD["tasksLost"]:
+        failures.append("it answers fewer questions")
+    if missing := sorted(set(names) - set(both)):
+        open_.append(f"not judged: {', '.join(missing)}")
+    if other := sorted({t["name"] for side in sides for t in side.values() if not t["samePrompt"]}):
+        open_.append(f"another prompt was read: {', '.join(other)}")
+    if judged.get("cancelled"):
+        open_.append("the judge was stopped")
+    if any(judged["judge"]["inUse"].get(k) != v for k, v in REFERENCE_PATH.items()):  # what it ran with, defaults included
+        open_.append("the judge is not the reference path")
+    if judged["workload"]["version"] != workload["version"] or judged.get("answersTo") != hashlib.sha256(content).hexdigest():
+        open_.append("the answers are to another workload")
+    arm = arms[candidate]
+    judge = {k: judged.get("context", {}).get("model", {}).get(k) for k in ("repository", "revision")}
+    if not arm.get("checkpoint") or arm["checkpoint"] != judge:
+        open_.append("the judge does not read the weights of the candidate")
+    return {"format": "localmind.as-good", "verdict": "fail" if failures else "undecided" if open_ else "pass", "failures": failures, "undecided": open_, "margins": AS_GOOD, "texts": len(both),
+            "regret": regret, "sameChoice": same, "questions": {"asked": sum(n in both for n in (t["name"] for t in workload["tasks"])), "reference": len(right[0]), "candidate": len(right[1])},
+            "workload": {**judged["workload"], "sha256": judged.get("answersTo")}, "reference": identity(arms[reference]),
+            # What a summary checks before it takes this for the clearance of the arm it measured.
+            "candidate": identity(arm), "context": {"model": judge}}
 
 
 # --- Summary ------------------------------------------------------------------------------------------------------------
@@ -447,10 +550,17 @@ def summarise(document, reference, candidate, quality=None, quality_by=None):
     arm = next(a for a in document["arms"] if a["name"] == candidate)
     if not (quality and quality.get("verdict") == "pass"):
         reasons.append("no quality clearance")
-    elif not quality_by or quality_by != arm.get("executableSha256"):
+    elif not (quality_by := quality_by or quality["candidate"].get("executableSha256")) or quality_by != arm.get("executableSha256"):
         reasons.append("the quality clearance is not known to come from the executable that was measured")
     elif arm.get("settings") is None or quality["candidate"]["settings"] != arm["settings"] or quality["workload"]["version"] != document["workloadVersion"]:
         reasons.append("the quality clearance is that of other settings, or of another workload")
+    elif quality.get("format") == "localmind.as-good" and quality["workload"].get("sha256") != document["workloadSha256"]:
+        reasons.append("the quality clearance is that of another workload")
+    # As good as another engine says nothing beside the one measured here.
+    elif quality.get("format") == "localmind.as-good" and quality["reference"] != identity(next(a for a in document["arms"] if a["name"] == reference)):
+        reasons.append("the quality clearance is against another reference")
+    elif quality.get("format") == "localmind.as-good" and quality["candidate"] != identity(arm):
+        reasons.append("the quality clearance is that of another candidate")
     elif not arm.get("checkpoint") or {k: quality.get("context", {}).get("model", {}).get(k) for k in ("repository", "revision")} != arm["checkpoint"]:
         reasons.append("the quality clearance is that of other weights")
     if missing := sorted(set(document["workloadPrompts"]) - {p["name"] for p in document["prompts"]}):
@@ -503,7 +613,21 @@ def main():
     told.add_argument("--quality", help="what localmind --quality printed for the candidate")
     told.add_argument("--quality-by", help="the executable that printed it, which has to be the one measured")
     told.add_argument("--json", action="store_true")
+    asked = commands.add_parser("answers")
+    asked.add_argument("arms")
+    asked.add_argument("--out", required=True)
+    asked.add_argument("--arm", action="append")
+    good = commands.add_parser("quality")
+    good.add_argument("judged")
+    good.add_argument("--reference", required=True)
+    good.add_argument("--candidate", required=True)
     options = parser.parse_args()
+    if options.command == "answers":
+        return answers(options)
+    if options.command == "quality":
+        verdict = as_good(json.loads(Path(options.judged).read_text(encoding="utf-8")), options.reference, options.candidate)
+        print(json.dumps(verdict, ensure_ascii=False, indent=1))
+        return 0 if verdict["verdict"] == "pass" else 1
     if options.command == "run":
         return run(options)
     quality = json.loads(Path(options.quality).read_text(encoding="utf-8")) if options.quality else None
@@ -512,4 +636,4 @@ def main():
 
 
 if __name__ == "__main__":
-    main()
+    sys.exit(main())

@@ -240,6 +240,7 @@ struct BenchmarkOptions {
     std::string              quality;
     std::vector<std::string> prompts;   // names; empty: all of them
     bool                     noTasks = false;
+    std::string              answers;   // those of other engines, judged by `settings` instead of a comparison
 };
 /// Returns the measurements as JSON ({"error": ...} on failure); blocks until they are done or `cancelled` says so.
 std::string benchmark(const BenchmarkOptions& options, const std::function<void(double fraction, const std::string& stage)>& progress = {},

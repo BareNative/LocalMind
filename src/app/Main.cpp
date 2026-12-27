@@ -114,6 +114,7 @@ void usage() {
               "      [--pairs n] [--with-image] [--fixed-routes]   of a comparison (docs/inference/mesures.md)\n"
               "      [--quality <workload.json>]   compare what the two compute, not their speeds (docs/inference/qualite.md)\n"
               "      [--only <prompt>] [--no-tasks]   of the workload, a part only: the verdict is then \"incomplete\"\n"
+              "      [--judge <answers.json>]   read the answers other engines gave to that workload, and tell how far each is from this one\n"
               "  --benchmark-results <owner/name>   print the results kept for a model, and why any is out of date\n"
               "\n"
               "  --probe                        print the hardware inventory as JSON and exit\n"
@@ -279,6 +280,7 @@ int main(int argc, char** argv) {
             }
         }
         else if (a == "--quality") measuring.quality = next();
+        else if (a == "--judge") measuring.answers = next();
         else if (a == "--only") measuring.prompts.push_back(next());
         else if (a == "--no-tasks") measuring.noTasks = true;
         else if (a == "--with-image") measuring.withImage = true;
@@ -390,6 +392,7 @@ int main(int argc, char** argv) {
         std::fputs("\n", stderr);
         std::puts(result.c_str());
         lm::api::stop();
+        if (!measuring.answers.empty()) return result.find("\"error\":") == std::string::npos && result.find("\"cancelled\":false") != std::string::npos ? 0 : 1;
         if (!measuring.quality.empty()) return result.find("\"verdict\":\"pass\"") != std::string::npos ? 0 : 1;
         return result.find("\"error\":") == std::string::npos ? 0 : 1;   // a configuration that failed counts too
     }

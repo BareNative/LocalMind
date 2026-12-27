@@ -60,7 +60,7 @@ Pour **chaque** prompt, donc à chaque longueur et pour chaque famille de texte 
 - dix paires, et la borne basse de l'intervalle au-dessus de 1, en lecture **et** en génération ;
 - le premier jeton, et le 95e centile des écarts sans drafter, à moins de 5 % de plus que la référence ;
 - autant de jetons générés des deux côtés ;
-- le verdict `pass` des [marges de qualité](qualite.md) pour ces réglages et ces poids (`settings`, `checkpoint`), obtenu avec l'exécutable mesuré (`--quality-by`, comparé par son empreinte) ;
+- le verdict `pass` de la qualité, pour ces réglages et ces poids (`settings`, `checkpoint`) et avec l'exécutable mesuré : [aussi bon que Strata](qualite.md#aussi-bon-que-strata), ou les [marges](qualite.md) entre deux réglages de LocalMind (alors `--quality-by` donne l'exécutable) ;
 - des morceaux assez fins pour que les écarts entre jetons se voient (plus de 0,9 par jeton) ;
 - tous les prompts du travail figé : une partie ne suffit pas ;
 - aucun échec.
@@ -118,7 +118,7 @@ Strata 0.2.38, HIP, avec son drafter. Le rapport est celui de LocalMind avec Vul
 | `code-long` | 1 183,3 → 101,1 | 0,09 [0,08 ; 0,09] | 75,8 → 27,7 | 0,37 [0,35 ; 0,38] | 9,7 → 113,2 s | 16,6 / 32,0 / 43,1 |
 
 Strata lit 8 à 12 fois plus vite et génère environ 2,7 fois plus vite. Ni son code, ni ses poids, ni son exécutable ne sont dans LocalMind. Il lit sa propre conversion du même modèle, dont la précision n'est
-pas celle du checkpoint publié, et son drafter est actif, ce que ceux de LocalMind ne sont pas ici : l'écart est celui des deux programmes tels qu'on les lance, pas celui de leurs seuls noyaux. Sa qualité n'a pas été mesurée.
+pas celle du checkpoint publié, et son drafter est actif, ce que ceux de LocalMind ne sont pas ici : l'écart est celui des deux programmes tels qu'on les lance, pas celui de leurs seuls noyaux. Sa justesse est comparée [à part](qualite.md#aussi-bon-que-strata).
 
 ### Cibles absolues
 

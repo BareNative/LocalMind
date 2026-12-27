@@ -90,6 +90,14 @@ class Comparison(unittest.TestCase):
         self.assertIn("other weights", pairs.summarise(raw, "slow", "fast", {**clearance("fast"), "context": {}}, by)["reasons"][-1])
         for other in (None, "0" * 64):
             self.assertIn("executable", pairs.summarise(raw, "slow", "fast", clearance("fast"), other)["reasons"][-1])
+        # A verdict of "as good as" clears against the engine it was given for, and no other.
+        good = {**clearance("fast"), "format": "localmind.as-good", "reference": pairs.identity(raw["arms"][0]), "candidate": pairs.identity(raw["arms"][1])}
+        good["workload"] = {**good["workload"], "sha256": raw["workloadSha256"]}
+        self.assertTrue(pairs.summarise(raw, "slow", "fast", good)["win"])
+        for other in (pairs.identity(raw["arms"][1]), {**good["reference"], "executableSha256": "0"}, {**good["reference"], "weights": "another conversion"}, {**good["reference"], "launchSha256": "0"}):
+            self.assertIn("another reference", pairs.summarise(raw, "slow", "fast", {**good, "reference": other})["reasons"][-1])
+        self.assertIn("another workload", pairs.summarise(raw, "slow", "fast", {**good, "workload": {**good["workload"], "sha256": "0"}})["reasons"][-1])
+        self.assertIn("another candidate", pairs.summarise(raw, "slow", "fast", {**good, "candidate": {**good["candidate"], "revision": "other"}})["reasons"][-1])
         for one in raw["rounds"]:
             for run in one["runs"]:
                 for request in run["requests"]:
@@ -144,6 +152,53 @@ class Comparison(unittest.TestCase):
     def test_an_arm_does_not_choose_the_decoding(self):
         for chosen in ({"temperature": 1}, {"max_completion_tokens": 9}, {"messages": []}, {"stop": ["."]}):
             self.assertRaisesRegex(RuntimeError, "the workload does", pairs.ask, 1, "text", 8, "", chosen)
+
+    def judged(self, regret=0.02, same=0.95, **changed):
+        workload = json.loads(pairs.WORKLOAD.read_text(encoding="utf-8"))
+        texts = []
+        for name, r, s in (("other", 0.02, 0.95), ("mine", regret, same)):
+            for i, text in enumerate(workload["prompts"] + workload["tasks"]):
+                wobble = 1 + (i % 5 - 2) / 100
+                texts.append({"arm": name, "name": text["name"], "tokens": 1000, "regret": 1000 * r * wobble, "sameChoice": 1000 * s, "samePrompt": True, "right": "question" in text})
+        arms = [{"name": n, "settings": {"arm": n}, "checkpoint": CHECKPOINT, "executableSha256": n} for n in ("other", "mine")]
+        return {"arms": arms, "texts": texts, "cancelled": False, "judge": {"inUse": pairs.REFERENCE_PATH}, "workload": {"version": workload["version"]},
+                "answersTo": pairs.hashlib.sha256(pairs.WORKLOAD.read_bytes()).hexdigest(), "context": {"model": {**CHECKPOINT, "bytes": 1}}, **changed}
+
+    def test_an_engine_is_as_good_as_another_within_the_margins_only(self):
+        told = lambda *a, **k: pairs.as_good(self.judged(*a, **k), "other", "mine")
+        self.assertEqual(told()["verdict"], "pass")
+        self.assertEqual(told(0.001, 0.999)["verdict"], "pass")  # better is as good
+        self.assertIn("further", told(0.03)["failures"][0])
+        self.assertIn("less often", told(0.02, 0.93)["failures"][0])
+        self.assertEqual(told(cancelled=True)["verdict"], "undecided")
+        for other in ({"device": 0}, {"integerExperts": True}, {"fp8Emulation": False}):
+            self.assertIn("reference path", told(judge={"inUse": {**pairs.REFERENCE_PATH, **other}})["undecided"][0])
+        self.assertIn("another workload", told(answersTo="0")["undecided"][0])
+        self.assertIn("weights of the candidate", told(context={"model": {**CHECKPOINT, "revision": "2"}})["undecided"][0])
+        part = self.judged()
+        part["texts"].pop()
+        self.assertIn("not judged", pairs.as_good(part, "other", "mine")["undecided"][0])
+        # One text far off: the difference is small, and nothing says it is not chance.
+        odd = self.judged()
+        odd["texts"][-1]["regret"] += 1000 * 0.05
+        self.assertIn("interval", pairs.as_good(odd, "other", "mine")["undecided"][0])
+        wrong = self.judged()
+        for text in wrong["texts"][-2:]:
+            text["right"] = False
+        self.assertIn("fewer questions", pairs.as_good(wrong, "other", "mine")["failures"][0])
+
+    def test_the_published_figures_give_the_published_verdicts(self):
+        judged = json.loads((pairs.ROOT / "docs/inference/donnees/justesse-2026-12-27.json").read_text(encoding="utf-8"))
+        self.assertEqual([pairs.as_good(judged, "strata", c)["verdict"] for c in ("vulkan", "hip")], ["pass", "undecided"])
+
+    def test_every_prompt_and_question_is_asked_for_the_judge(self):
+        with tempfile.TemporaryDirectory() as directory:
+            file, out = Path(directory) / "arms.json", Path(directory) / "answers.json"
+            file.write_text(json.dumps({"arms": [arm(directory, "a", 0.0001)]}))
+            pairs.answers(types.SimpleNamespace(arms=str(file), arm=None, out=str(out)))
+            told = json.loads(out.read_text())
+            self.assertEqual(len(told["answers"]), 30)
+            self.assertEqual({k: told["answers"][0][k] for k in ("arm", "reasoning", "content", "finish")}, {"arm": "a", "reasoning": "01", "content": "234", "finish": "stop"})
 
     def test_the_first_token_belongs_to_the_reading(self):
         told = pairs.figures({"arrivals": [2.0, 2.1, 2.2, 2.5], "ended": 2.6, "promptTokens": 100, "generatedTokens": 4})

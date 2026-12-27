@@ -137,3 +137,33 @@ Le processeur est la référence de l'arithmétique ([ADR 0004](../adr/0004-chem
 Vulkan, le chemin par défaut des cartes, s'écarte donc du processeur autant que HIP s'écarte de Vulkan, et ne tiendrait pas non plus ces marges. Deux lectures sont possibles : les marges sont plus étroites que
 l'écart entre deux arithmétiques également justes, ou les deux chemins de la carte perdent un peu. La perte sur les textes de la source, qui ne bouge presque pas, va dans le sens de la première, sans la prouver.
 Les marges restent celles d'avant les essais ; les changer demanderait une nouvelle version du travail et ses propres raisons.
+
+## Aussi bon que Strata
+
+Un autre moteur ne donne pas ses logits. On compare donc ses **choix** : le chemin du processeur, que personne ne mesure ici, relit la réponse gloutonne de chaque moteur, jeton par jeton. Le **regret** est, à chaque position, la
+log-probabilité du jeton que le juge préfère moins celle du jeton choisi : zéro quand ils sont d'accord. Les marges et leurs raisons sont dans l'[ADR 0106](../adr/0106-aussi-bon-que-strata.md) ; elles ont été écrites avant ces résultats.
+
+```sh
+python3 tools/bench/engine_pairs.py answers bras.json --out reponses.json
+localmind --benchmark mistralai/NemoChonk-Nano-95B-A7B-Preview --device cpu --mtp off \
+    --quality tests/data/quality/workload.json --judge reponses.json > juge.json
+python3 tools/bench/engine_pairs.py quality juge.json --reference strata --candidate vulkan > verdict.json
+```
+
+Une réponse de chaque moteur aux six prompts et aux 24 questions, 27 décembre 2026, moteur de `develop` à `dd92ca0`, Strata 0.2.38 avec son drafter. Entre crochets, l'intervalle à 95 % de l'écart avec Strata.
+
+| | Strata | Vulkan | HIP | Permis |
+|---|---:|---:|---:|---:|
+| Regret moyen (nat par jeton) | 0,00757 | 0,00646 | 0,00710 | |
+| Écart avec Strata | | −0,0011 [−0,0036 ; 0,0012] | −0,0005 [−0,0033 ; **0,0021**] | 0,002 |
+| Jetons que le juge aurait choisis | 97,2 % | 97,1 % | 96,8 % | |
+| Écart avec Strata, en points | | −0,05 [−0,53 ; 0,43] | −0,40 [−0,95 ; 0,15] | −1 |
+| Questions justes, sur 24 | 22 | 22 | 23 | 1 de moins |
+| **Verdict** | | **`pass`** | **`undecided`** | |
+
+- **Vulkan est aussi juste que Strata**, à ces marges.
+- **HIP n'est pas départagé.** Rien ne le montre moins bon : son regret moyen est plus bas que celui de Strata. Mais le haut de l'intervalle, 0,00208, dépasse la marge. Trente textes ne suffisent pas pour conclure, et la marge reste.
+- Sur `french-6`, HIP raisonne jusqu'à la limite de 1 024 jetons sans répondre. Les deux autres moteurs y donnent une réponse fausse.
+- Ce travail ne dit rien des autres genres de textes, et une seule réponse de Strata a été jugée par texte alors que les siennes varient d'un essai à l'autre.
+
+Les chiffres de chaque texte sont dans [`donnees/justesse-2026-12-27.json`](donnees/justesse-2026-12-27.json).

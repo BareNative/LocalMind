@@ -197,6 +197,70 @@ const Scenario policies{"What a candidate must keep depends on what its settings
     });
 }};
 
+const Scenario judged{"The answers of any engine are judged by the choices of this one", [] {
+    given("a synthetic checkpoint on the reference path, and answers as text", [&] {
+        const tiny::Checkpoint checkpoint;
+        const bench::Loader    load = [&](const settings::Values& values) {
+            lm::engine::LoadOptions asked;
+            lm::engine::apply(values, asked);
+            return bench::Loaded{lm::engine::load(checkpoint.info(), asked), lm::engine::inUse(asked)};
+        };
+        const auto             workload = tinyWorkload();
+        const auto             values   = with({"device=cpu", "mtp=off"});
+        const auto             engine   = lm::engine::load(checkpoint.info(), {.drafter = false});
+        const quality::Answer  long_{"a", "opening", "think", "The library", true, 0}, cut{"b", "opening", "", "The library", false, 9999}, question{"a", "sum", "", "Answer: 2", true, 0};
+        then("the marks and the end of an answer are read with it, and the last token of a cut one is not", [&] {
+            const auto& words = engine->tokenizer();
+            const auto  whole = quality::idsOf(words, long_), part = quality::idsOf(words, cut);
+            expect(whole.front() == words.control("[THINK]") && whole.back() == words.eos() && std::ranges::count(whole, words.control("[/THINK]")) == 1, "the marks and the end");
+            expect(part.size() + 1 == words.encode("The library").size(), "a token less");
+        });
+        then("the regret is what the preferred token had more than the chosen one", [&] {
+            const std::vector<quality::Answer> given{long_, cut, {"c", "opening", "think", "The library", true, 0}, question};
+            const auto                         result = quality::judge(values, workload, given, load);
+            const auto&                        texts  = result["texts"].items();
+            expect(texts.size() == 4 && !result["cancelled"].asBool(true), "one entry per answer");
+            lm::engine::SamplingOptions sampling;
+            sampling.temperature = 0, sampling.maxTokens = 0;
+            (void)engine->generate({{"user", workload.prompts[0].text, {}, {}}}, sampling, [](const lm::engine::TokenEvent&) { return true; });
+            const auto  ids    = quality::idsOf(engine->tokenizer(), long_);
+            double      regret = 0;
+            std::size_t same   = 0;
+            for (std::size_t i = 0; i < ids.size(); ++i) {
+                const std::vector<float> logits = i == 0 ? std::vector<float>(engine->lastLogits().begin(), engine->lastLogits().end()) : *engine->forward(ids[i - 1], true);
+                const double             gap    = static_cast<double>(std::ranges::max(logits)) - logits[static_cast<std::size_t>(ids[i])];
+                regret += gap, same += gap == 0 ? 1 : 0;
+            }
+            expect(texts[0]["tokens"].asInt() == static_cast<std::int64_t>(ids.size()) && std::abs(texts[0]["regret"].asNumber() - regret) < 1e-9 && texts[0]["sameChoice"].asInt() == static_cast<std::int64_t>(same), "computed here token by token");
+            expect(regret > 0 && texts[2]["regret"].asNumber() == texts[0]["regret"].asNumber() && texts[2]["arm"].asString() == "c", "the same answer, from another engine");
+            expect(texts[0]["samePrompt"].asBool() && !texts[1]["samePrompt"].asBool(true), "an engine that read another prompt shows");
+            expect(texts[3]["right"].asBool() && texts[3]["kind"].asString() == "question", "a question is marked");
+        });
+        then("an answer to nothing of the workload is refused, and a stopped run says so", [&] {
+            bool refused = false;
+            try {
+                (void)quality::parseAnswers(Json::parse(R"({"workloadVersion":0,"answers":[{"arm":"a","name":"other","content":"x","finish":"stop"}]})"), workload);
+            }
+            catch (const std::invalid_argument&) {
+                refused = true;
+            }
+            for (const char* other : {R"({"workloadVersion":2,"answers":[{"arm":"a","name":"sum","content":"x","finish":"stop"}]})", R"({"workloadVersion":0,"answers":[{"arm":"a","name":"sum","content":"x","finish":"content_filter"}]})"}) {
+                bool threw = false;
+                try {
+                    (void)quality::parseAnswers(Json::parse(other), workload);
+                }
+                catch (const std::invalid_argument&) {
+                    threw = true;
+                }
+                expect(threw, "answers to another version, or one that was interrupted");
+            }
+            const auto read = quality::parseAnswers(Json::parse(R"({"workloadVersion":0,"answers":[{"arm":"a","name":"sum","content":"x","finish":"stop","promptTokens":3}]})"), workload);
+            expect(refused && read.size() == 1 && read[0].ended && read[0].promptTokens == 3, "read by name");
+            expect(quality::judge(values, workload, read, load, {{}, [] { return true; }, {}})["cancelled"].asBool(), "a part is told");
+        });
+    });
+}};
+
 const Scenario verdicts{"The quality gates tell a path that keeps the results from one that does not", [] {
     given("a synthetic checkpoint, and another whose weights differ", [&] {
         const auto run = [](const settings::Values& candidate, bool otherWeights, const quality::Options& options = {}, const bench::Hooks& hooks = {}, const quality::Workload& workload = tinyWorkload()) {
