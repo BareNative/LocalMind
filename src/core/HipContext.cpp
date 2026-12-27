@@ -47,6 +47,8 @@ std::unique_ptr<streams::Context> openContext(int) {
 
 namespace {
 
+    constexpr std::uint32_t sharedVectors = 8;   // of shared.hip: twice four take less time again on RDNA 4, sixteen no less (docs/adr/0104)
+
     constexpr char source[] =
 #include "hip_kernels.inc"
         ;
@@ -107,7 +109,7 @@ namespace {
             if (const auto result = rtc.hiprtcCreateProgram(&program, source, "localmind.hip", 0, nullptr, nullptr); result != HIPRTC_SUCCESS)
                 return std::unexpected(std::string("hiprtc: ") + rtc.hiprtcGetErrorString(result));
             const std::string options[] = {"--offload-arch=" + instructionSet, "-O3", "-std=c++17", "-ffp-contract=off", "-DWAVEFRONT=" + std::to_string(target->wavefront),
-                                           "-DROWS=" + std::to_string(target->rowsPerGroup) + "u",
+                                           "-DROWS=" + std::to_string(target->rowsPerGroup) + "u", "-DSHARED_VECTORS=" + std::to_string(sharedVectors) + "u",
                                            // GFX11 and later take signed and unsigned bytes in one instruction; those before have the signed one.
                                            std::string("-DMIXED_SIGN_DOT=") + (instructionSet.starts_with("gfx11") || instructionSet.starts_with("gfx12") ? "1" : "0")};
             std::vector<const char*> given;
@@ -150,7 +152,9 @@ namespace {
         HipContext& operator=(const HipContext&) = delete;
 
         std::string     name() const override { return about.name + " (HIP " + about.instructionSet + ")"; }
-        streams::Traits traits() const override { return {shape.rowsPerGroup, shape.integerDot}; }
+        streams::Traits traits() const override { 
+            return {.rowsPerGroup = shape.rowsPerGroup, .integerDot = shape.integerDot, .sharedVectors = sharedVectors, .sharedRows = std::min(shape.rowsPerGroup, 64 / sharedVectors)};
+        }
 
         void* allocate(std::uint64_t bytes) override {
             use();

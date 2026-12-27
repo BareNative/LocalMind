@@ -1171,7 +1171,7 @@ void productsOfSeveralTokens(lm::compute::Device& device) {
     };
     const auto same = [](const std::vector<float>& a, const std::vector<float>& b) { return a.size() == b.size() && std::memcmp(a.data(), b.data(), a.size() * sizeof(float)) == 0; };
 
-    for (const std::uint32_t n : {1U, 2U, Program::tilesFrom - 1, Program::tilesFrom, 31U, 32U, 33U, most})
+    for (const std::uint32_t n : {1U, 2U, 3U, 4U, 5U, Program::tilesFrom - 1, Program::tilesFrom, 9U, 31U, 32U, 33U, most})
         for (int k = 0; k < 2; ++k)
             for (const bool strided : {false, true})
                 for (const bool room : {true, false}) {
