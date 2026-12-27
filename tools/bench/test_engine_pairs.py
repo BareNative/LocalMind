@@ -145,6 +145,45 @@ class Comparison(unittest.TestCase):
         for chosen in ({"temperature": 1}, {"max_completion_tokens": 9}, {"messages": []}, {"stop": ["."]}):
             self.assertRaisesRegex(RuntimeError, "the workload does", pairs.ask, 1, "text", 8, "", chosen)
 
+    def judged(self, regret=0.02, same=0.95, **changed):
+        workload = json.loads(pairs.WORKLOAD.read_text(encoding="utf-8"))
+        texts = []
+        for name, r, s in (("other", 0.02, 0.95), ("mine", regret, same)):
+            for i, text in enumerate(workload["prompts"] + workload["tasks"]):
+                wobble = 1 + (i % 5 - 2) / 100
+                texts.append({"arm": name, "name": text["name"], "tokens": 1000, "regret": 1000 * r * wobble, "sameChoice": 1000 * s, "samePrompt": True, "right": "question" in text})
+        arms = [{"name": n, "settings": {"arm": n}, "checkpoint": CHECKPOINT, "executableSha256": n} for n in ("other", "mine")]
+        return {"arms": arms, "texts": texts, "cancelled": False, "judge": {"settings": {"device": "cpu"}}, "workload": {"version": workload["version"]}, **changed}
+
+    def test_an_engine_is_as_good_as_another_within_the_margins_only(self):
+        told = lambda *a, **k: pairs.as_good(self.judged(*a, **k), "other", "mine")
+        self.assertEqual(told()["verdict"], "pass")
+        self.assertEqual(told(0.001, 0.999)["verdict"], "pass")  # better is as good
+        self.assertIn("further", told(0.03)["failures"][0])
+        self.assertIn("less often", told(0.02, 0.93)["failures"][0])
+        self.assertEqual(told(cancelled=True)["verdict"], "undecided")
+        self.assertIn("reference path", told(judge={"settings": {"device": 0}})["undecided"][0])
+        part = self.judged()
+        part["texts"].pop()
+        self.assertIn("not judged", pairs.as_good(part, "other", "mine")["undecided"][0])
+        # One text far off: the difference is small, and nothing says it is not chance.
+        odd = self.judged()
+        odd["texts"][-1]["regret"] += 1000 * 0.05
+        self.assertIn("interval", pairs.as_good(odd, "other", "mine")["undecided"][0])
+        wrong = self.judged()
+        for text in wrong["texts"][-2:]:
+            text["right"] = False
+        self.assertIn("fewer questions", pairs.as_good(wrong, "other", "mine")["failures"][0])
+
+    def test_every_prompt_and_question_is_asked_for_the_judge(self):
+        with tempfile.TemporaryDirectory() as directory:
+            file, out = Path(directory) / "arms.json", Path(directory) / "answers.json"
+            file.write_text(json.dumps({"arms": [arm(directory, "a", 0.0001)]}))
+            pairs.answers(types.SimpleNamespace(arms=str(file), arm=None, out=str(out)))
+            told = json.loads(out.read_text())
+            self.assertEqual(len(told["answers"]), 30)
+            self.assertEqual({k: told["answers"][0][k] for k in ("arm", "reasoning", "content", "finish")}, {"arm": "a", "reasoning": "01", "content": "234", "finish": "stop"})
+
     def test_the_first_token_belongs_to_the_reading(self):
         told = pairs.figures({"arrivals": [2.0, 2.1, 2.2, 2.5], "ended": 2.6, "promptTokens": 100, "generatedTokens": 4})
         self.assertAlmostEqual(told["promptTokensPerSecond"], 50)

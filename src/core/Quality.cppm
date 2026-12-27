@@ -95,6 +95,25 @@ struct Options {
     std::size_t              positions = 128;   // tokens of the answer of the reference that both arms are fed again
 };
 
+/// An answer some engine gave to a prompt or a question of the workload, as text: that is all another program tells.
+struct Answer {
+    std::string   arm, name;                 // who gave it, and the prompt or the question
+    std::string   reasoning, content;
+    bool          ended = false;             // by itself, not at the limit of tokens
+    std::uint32_t promptTokens = 0;          // as its engine counted them; 0: not told
+};
+/// Reads the "answers" of a file of tools/bench/engine_pairs.py; throws std::invalid_argument when one names nothing of the workload.
+std::vector<Answer> parseAnswers(const Json& document, const Workload& workload);
+
+/// The ids of an answer: its marks of reasoning, and the end of sequence when it ended. The last token of one that was cut is left out, as it
+/// may be the start of a longer one.
+std::vector<std::int32_t> idsOf(const Tokenizer& tokenizer, const Answer& answer);
+
+/// Reads greedy answers again, one token at a time, and tells for each how far its choices are from those of this engine: at a position, the
+/// regret is the log probability of the token preferred here less that of the token chosen there, so zero when the two agree. Says nothing of who is
+/// right when the judge is not the reference of the arithmetic.
+Json judge(const settings::Values& values, const Workload& workload, std::span<const Answer> given, const bench::Loader& load, const bench::Hooks& hooks = {});
+
 /// Runs both arms over the workload, the reference first, and returns the figures of each prompt, the answers and the verdict:
 /// "pass", "fail" with the reasons in `failures`, or "incomplete" when something was left out or stopped.
 Json compare(const settings::Values& reference, const settings::Values& candidate, const Workload& workload, const bench::Loader& load, const bench::Hooks& hooks = {}, const Options& options = {});
@@ -357,6 +376,113 @@ bool answers(const Task& task, std::string_view reply) {
         }
         return true;
     });
+}
+
+std::vector<Answer> parseAnswers(const Json& document, const Workload& workload) {
+    std::vector<Answer> out;
+    for (const auto& a : document["answers"].items()) {
+        Answer answer{a["arm"].asString(), a["name"].asString(), a["reasoning"].asString(), a["content"].asString(), a["finish"].asString() == "stop", static_cast<std::uint32_t>(a["promptTokens"].asInt(0))};
+        if (std::ranges::find(workload.prompts, answer.name, &Prompt::name) == workload.prompts.end() && std::ranges::find(workload.tasks, answer.name, &Task::name) == workload.tasks.end())
+            throw std::invalid_argument("the workload has nothing named " + answer.name);
+        out.push_back(std::move(answer));
+    }
+    if (out.empty()) throw std::invalid_argument("there is no answer to judge");
+    return out;
+}
+
+std::vector<std::int32_t> idsOf(const Tokenizer& tokenizer, const Answer& answer) {
+    std::vector<std::int32_t> ids;
+    const auto                add = [&](const std::string& text) {
+        const auto more = tokenizer.encode(text);
+        ids.insert(ids.end(), more.begin(), more.end());
+    };
+    if (!answer.reasoning.empty()) {
+        ids.push_back(tokenizer.control("[THINK]"));
+        add(answer.reasoning);
+        if (!answer.content.empty() || answer.ended) ids.push_back(tokenizer.control("[/THINK]"));
+    }
+    add(answer.content);
+    if (answer.ended) ids.push_back(tokenizer.eos());
+    else if (!ids.empty()) ids.pop_back();
+    return ids;
+}
+
+Json judge(const settings::Values& values, const Workload& workload, std::span<const Answer> given, const bench::Loader& load, const bench::Hooks& hooks) {
+    struct Question {
+        std::string   name, text, effort;
+        const Prompt* prompt = nullptr;
+        const Task*   task   = nullptr;
+    };
+    std::vector<Question> questions;
+    for (const auto& p : workload.prompts) questions.push_back({p.name, p.text, workload.effort, &p, nullptr});
+    for (const auto& t : workload.tasks) questions.push_back({t.name, t.question, workload.taskEffort, nullptr, &t});
+    bool       stopped = false;
+    const auto over    = [&] { return stopped = stopped || (hooks.cancelled && hooks.cancelled()); };
+    const auto tell    = [&](std::size_t done, const std::string& what) {
+        if (hooks.progress) hooks.progress(static_cast<double>(done) / static_cast<double>(given.size()), what);
+    };
+    tell(0, "loading the model");
+    bench::Loaded current = load(values);
+    auto&         engine  = *current.engine;
+    engine.setThreads(static_cast<unsigned>(values.get("threads").asInt(0)));
+    engine.setPromptChunk(static_cast<std::size_t>(values.get("promptChunk").asInt(static_cast<std::int64_t>(settings::defaultPromptChunk))));
+    engine.restartCaches();
+
+    Json        texts = Json::array();
+    std::size_t done  = 0;
+    for (const auto& question : questions) {
+        std::vector<std::pair<std::vector<std::int32_t>, Json>> seen;   // engines that agree give the same answer: it is read once
+        bool                                                    first = true;
+        for (const Answer& answer : given) {
+            if (answer.name != question.name) continue;
+            if (over()) break;
+            tell(done++, question.name + ": " + answer.arm);
+            const auto ids   = idsOf(engine.tokenizer(), answer);
+            const auto known = std::ranges::find(seen, ids, &std::pair<std::vector<std::int32_t>, Json>::first);
+            Json       figures;
+            if (known != seen.end()) figures = known->second;
+            else {
+                if (std::exchange(first, false)) {
+                    if (question.prompt != nullptr && !question.prompt->fingerprint.empty() &&
+                        fingerprint(engine.tokenizer().encodeChat({{"user", question.text, {}, {}}}, question.effort)) != question.prompt->fingerprint)
+                        throw std::runtime_error(question.name + " has other tokens for this model: the workload is for another tokenizer");
+                    engine.reset();
+                }
+                const auto read = ask(engine, values, question.text, 0, question.effort, hooks);   // from the checkpoint, but for the first
+                stopped         = stopped || read.stopped;
+                double      regret = 0, loss = 0, worst = 0;
+                std::size_t same = 0;
+                for (std::size_t i = 0; i < ids.size() && !over(); ++i) {
+                    const auto logits = i == 0 ? engine.lastLogits() : std::span<const float>(*engine.forward(ids[i - 1], true));
+                    if (logits.empty()) throw std::runtime_error("this engine does not give the logits that follow a prompt");
+                    if (!std::ranges::all_of(logits, [](float v) { return std::isfinite(v); })) throw std::runtime_error("the judge has logits that are not numbers");
+                    const double top = std::ranges::max(logits), here = top - logits[static_cast<std::size_t>(ids[i])];
+                    double       sum = 0;
+                    for (const float v : logits) sum += std::exp(static_cast<double>(v) - top);
+                    regret += here, worst = std::max(worst, here), loss += here + std::log(sum);
+                    same += here == 0 ? 1 : 0;
+                }
+                if (stopped) break;
+                figures = Json::object()
+                              .set("tokens", static_cast<std::uint64_t>(ids.size()))
+                              .set("sameChoice", static_cast<std::uint64_t>(same))
+                              .set("regret", regret)
+                              .set("worstRegret", worst)
+                              .set("loss", loss)
+                              .set("promptTokens", read.promptTokens);
+                seen.emplace_back(ids, figures);
+            }
+            figures.set("arm", answer.arm).set("name", answer.name).set("kind", question.task != nullptr ? "question" : "prompt").set("samePrompt", answer.promptTokens == 0 || answer.promptTokens == figures["promptTokens"].asInt());
+            if (question.task != nullptr) figures.set("right", answers(*question.task, answer.content));
+            texts.push(std::move(figures));
+        }
+    }
+    return Json::object()
+        .set("format", "localmind.judged-answers")
+        .set("workload", Json::object().set("version", workload.version).set("referenceRevision", workload.referenceRevision))
+        .set("judge", Json::object().set("settings", values.toJson()).set("inUse", current.inUse).set("engine", engine.description()))
+        .set("texts", std::move(texts))
+        .set("cancelled", stopped);
 }
 
 Json compare(const settings::Values& reference, const settings::Values& candidate, const Workload& workload, const bench::Loader& load, const bench::Hooks& hooks, const Options& options) {

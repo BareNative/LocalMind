@@ -953,6 +953,7 @@ namespace {
         bench::Protocol          protocol;
         std::string              workload = {};   // a file of the quality gates: what the two compute is compared, not their speeds
         quality::Options         gates    = {};
+        std::string              answers  = {};   // a file of answers the first configuration judges, instead of a comparison
     };
 
     /// Where paired results are kept, apart from the results the interface shows.
@@ -969,10 +970,18 @@ namespace {
         if (!mock && !s.hub->findLocal(repository, info)) throw std::runtime_error(repository + " is not on this machine");
         const auto level = bench::level(levelName);
         std::optional<quality::Workload> workload;   // read before the model in memory is put away
+        std::vector<quality::Answer>     answers;
+        Json                             answered;
         if (comparison != nullptr && !comparison->workload.empty()) {
             const auto content = util::readFile(comparison->workload);
             if (!content) throw std::runtime_error(comparison->workload + " cannot be read");
             workload = quality::parse(Json::parse(*content));
+            if (!comparison->answers.empty()) {
+                const auto given = util::readFile(comparison->answers);
+                if (!given) throw std::runtime_error(comparison->answers + " cannot be read");
+                answered = Json::parse(*given);
+                answers  = quality::parseAnswers(answered, *workload);
+            }
         }
         std::vector<settings::Values> configurations;
         if (reference) configurations.push_back(referenceConfiguration());
@@ -1084,7 +1093,11 @@ namespace {
             auto       second = first;
             for (const auto& assignment : comparison->against) second.parse(assignment);
             if (workload) {
-                result = quality::compare(first, second, *workload, load, {tell, stop, {}}, comparison->gates);
+                if (answers.empty()) result = quality::compare(first, second, *workload, load, {tell, stop, {}}, comparison->gates);
+                else {
+                    result = quality::judge(first, *workload, answers, load, {tell, stop, {}});
+                    result.set("arms", answered["arms"]);   // who answered, as the file says it
+                }
                 result.set("repository", repository).set("date", records::timestamp()).set("context", measuredIn());
                 restore.now();
                 if (!restoreError.empty()) result.set("restoreError", restoreError);
@@ -1796,10 +1809,12 @@ std::string benchmark(const BenchmarkOptions& options, const std::function<void(
             auto& values = configurations.emplace_back();
             for (const auto& assignment : options.settings) values.parse(assignment);
         }
+        if (!options.answers.empty() && (options.quality.empty() || !options.against.empty() || !options.prompts.empty() || options.noTasks))
+            throw std::runtime_error("--judge reads the answers to the workload of --quality with one configuration: it goes with neither --against, --only nor --no-tasks");
         if (!options.quality.empty()) {
             if (options.optimise || options.traceOverhead) throw std::runtime_error("--quality compares the settings with those of --against, and nothing else");
             // The same settings on both sides are allowed: that is how the noise of a configuration against itself is known.
-            const Comparison comparison{options.against, {}, options.quality, {options.prompts, !options.noTasks}};
+            const Comparison comparison{options.against, {}, options.quality, {options.prompts, !options.noTasks}, options.answers};
             return runBenchmark(*services, options.repository, options.level, configurations, false, false, false, progress, cancelled, &comparison).dump();
         }
         if (!options.against.empty() || options.traceOverhead) {
