@@ -15,9 +15,10 @@ layout(std430, set = 0, binding = 1) buffer Work { float s[]; };
 layout(push_constant) uniform Parameters {
     uint channels;
     uint filterOffset;   // words
-    uint rawAt;          // the projections of the token
+    uint rawAt;          // the projections, a row of channels per token
     uint stateAt;        // channels x 3, oldest first
     uint outputAt;
+    uint tokens;         // rows of raw and of output
 } p;
 
 float roundBf16(float value) {
@@ -32,15 +33,21 @@ void main() {
     const uint c = gl_GlobalInvocationID.x;
     if (c >= p.channels) return;
     const uint  kept  = p.stateAt + c * 3u;
-    const float s0 = s[kept], s1 = s[kept + 1u], s2 = s[kept + 2u];
-    const float value = s[p.rawAt + c];
     const uint  first = w[p.filterOffset + c * 2u], second = w[p.filterOffset + c * 2u + 1u];
-    precise float acc = s0 * uintBitsToFloat(first << 16);
-    acc += s1 * uintBitsToFloat(first & 0xFFFF0000u);
-    acc += s2 * uintBitsToFloat(second << 16);
-    acc += value * uintBitsToFloat(second & 0xFFFF0000u);
-    s[p.outputAt + c] = roundBf16(acc / (1.0 + exp(-acc)));
-    s[kept]           = s1;
-    s[kept + 1u]      = s2;
-    s[kept + 2u]      = value;
+    float s0 = s[kept], s1 = s[kept + 1u], s2 = s[kept + 2u];
+    for (uint token = 0u; token < p.tokens; ++token) {
+        const uint  at    = token * p.channels + c;
+        const float value = s[p.rawAt + at];
+        precise float acc = s0 * uintBitsToFloat(first << 16);
+        acc += s1 * uintBitsToFloat(first & 0xFFFF0000u);
+        acc += s2 * uintBitsToFloat(second << 16);
+        acc += value * uintBitsToFloat(second & 0xFFFF0000u);
+        s[p.outputAt + at] = roundBf16(acc / (1.0 + exp(-acc)));
+        s0 = s1;
+        s1 = s2;
+        s2 = value;
+    }
+    s[kept]      = s0;
+    s[kept + 1u] = s1;
+    s[kept + 2u] = s2;
 }

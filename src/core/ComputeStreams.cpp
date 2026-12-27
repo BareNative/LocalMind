@@ -1090,6 +1090,10 @@ namespace {
             const void* const flag = stops ? work.as() : nullptr;
             const auto        data = [this](MatrixId id) { return matrices.at(id.value).at; };
             const auto        each = [&](const char* name, std::uint32_t items, auto... arguments) { launch(main, name, groups(items, 64), 1, flag, arguments...); };
+            if (step.tokens > 1) {   // the kernels of a mixer take a token at a time here
+                for (std::uint32_t t = 0; t < step.tokens; ++t) start(Program::alone(step, t), stops, slot, gone);
+                return;
+            }
             if (n == 0 && step.kind != Kind::matvec && step.kind != Kind::gdpRecur && step.kind != Kind::gdpGate && step.kind != Kind::mark) return;
             switch (step.kind) {
             case Kind::upload: {

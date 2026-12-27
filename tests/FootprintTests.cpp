@@ -159,6 +159,10 @@ const Scenario verified{"A step that cannot run is refused before the program st
                    "keys whose codes do not fill their words");
             expect(refuses([&](P& p) { p.gdpRecur({0}, sizes, 0, 200, 300, 400, 500, 200); }), "a recurrence that writes its read over its query, of the same size");
             expect(refuses([&](P& p) { p.gdpRecur({0}, sizes, 0, 0, 300, 400, 500, 600); }), "a query within the memory");
+            // The read of a token is 16 floats: that of the second would fall on the logits.
+            expect(!refuses([&](P& p) { p.gdpRecur({0}, sizes, 0, 200, 216, 232, 500, 484); }) && refuses([&](P& p) { p.gdpRecur({0}, sizes, 0, 200, 216, 232, 500, 484, 2, 48, 4); }),
+                   "a recurrence whose second token writes over its logits");
+            expect(refuses([](P& p) { p.gdpConvolve({0}, 0, 64, 300, 64, 2); }) && refuses([&](P& p) { p.gdpGate({0}, sizes, 1e-5F, 0, 100, 200, 0); }), "a convolution whose second row is its state, a step of no token");
             expect(refuses([](P& p) { p.rmsNorm({0}, 0, 100, 150, 64, 1e-5F); }), "partial sums in the output");
             expect(refuses([](P& p) { p.fp8Rows(0, {200, 210}, 2, 32); }), "codes and scales in the same place");
             expect(refuses([](P& p) { p.stopAtFlag(), p.roundBf16(0, 8); }), "the flag of a program that stops");

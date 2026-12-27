@@ -190,23 +190,23 @@ Footprint footprint(const Program::Step& step, const Geometry& geometry, bool st
         break;
     }
     case Kind::gdpConvolve:
-        read(work(at[0], n));
+        read(work(at[0], n * step.tokens));
         update(work(at[1], 3 * n));
-        write(work(at[2], n));
+        write(work(at[2], n * step.tokens));
         break;
     case Kind::gdpRecur: {
         const auto&         z     = step.gdp;
-        const std::uint64_t heads = z.heads, keys = heads * z.keyDim, values = heads * z.valueDim;
+        const std::uint64_t heads = z.heads, keys = heads * z.keyDim, values = heads * z.valueDim, others = std::uint64_t{step.tokens} - 1;
         update(work(at[0], values * z.keyDim));
-        read(work(at[1], keys));
-        read(work(at[2], keys * z.updates));
-        read(work(at[3], values * z.updates));
-        read(work(at[4], heads * (1 + std::uint64_t{z.updates})));
-        write(work(at[5], values));
+        read(work(at[1], others * at[6] + keys));
+        read(work(at[2], others * at[6] + keys * z.updates));
+        read(work(at[3], others * at[6] + values * z.updates));
+        read(work(at[4], others * at[7] + heads * (1 + std::uint64_t{z.updates})));
+        write(work(at[5], values * step.tokens));
         break;
     }
     case Kind::gdpGate: {
-        const std::uint64_t width = std::uint64_t{step.gdp.heads} * step.gdp.valueDim;
+        const std::uint64_t width = std::uint64_t{step.gdp.heads} * step.gdp.valueDim * step.tokens;
         read(work(at[0], width));
         read(work(at[1], width));
         write(work(at[2], width));
@@ -226,6 +226,7 @@ void verify(const Program::Step& step, const Geometry& geometry, bool stopping) 
     const auto  need = [](bool holds, const char* otherwise) {
         if (!holds) throw std::runtime_error(otherwise);
     };
+    need(step.tokens != 0, "a step needs a token");
     switch (step.kind) {
     case Kind::fakeQuantFp8: need(at[2] != 0 && n % at[2] == 0, "FP8 rounding goes by whole blocks"); break;
     case Kind::fp8Rows: need(at[3] != 0 && at[3] % 4 == 0, "an FP8 cache goes by blocks of a multiple of 4 values"); break;

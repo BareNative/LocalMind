@@ -122,12 +122,12 @@ std::vector<std::uint16_t> halves(std::mt19937& random, std::size_t count, float
     return out;
 }
 
-/// Three tokens of a GDP mixer between its projections and its output projection, in one program, then on the CPU.
-void gdpMixer(lm::compute::Device& device) {
+/// Three tokens of a GDP mixer between its projections and its output projection, in one program, then on the CPU; then the three in one step.
+void gdpMixer(lm::compute::Device& device, std::uint32_t keyDim, std::uint32_t valueDim) {
     using namespace lm::kernels;
-    constexpr std::uint32_t heads = 5, keyDim = 24, valueDim = 40, updates = 3, tokens = 3;
-    constexpr std::uint32_t q = heads * keyDim, k = q * updates, v = heads * valueDim * updates, channels = q + k + v;
-    constexpr std::uint32_t out = heads * valueDim, decays = heads * (1 + updates);
+    constexpr std::uint32_t heads = 5, updates = 3, tokens = 3;
+    const std::uint32_t q = heads * keyDim, k = q * updates, v = heads * valueDim * updates, channels = q + k + v;
+    const std::uint32_t out = heads * valueDim, decays = heads * (1 + updates);
     std::mt19937 random(31);
 
     const auto filter = halves(random, std::size_t{channels} * 4, 0.5F);
@@ -159,8 +159,9 @@ void gdpMixer(lm::compute::Device& device) {
     const auto filterId = device.addData(filter.data(), filter.size() * 2);
     const auto gainId   = device.addData(gain.data(), gain.size() * 2);
     const auto paramId  = device.addData(parameters.data(), parameters.size() * 4);
-    constexpr std::uint32_t stateAt = 0, memoryAt = stateAt + channels * 3, rawAt = memoryAt + heads * valueDim * keyDim, convAt = rawAt + channels, logitAt = convAt + channels,
-                            gateAt = logitAt + decays, readAt = gateAt + out, outAt = readAt + out, end = outAt + out;
+    // Room for the rows of every token: the first program uses that of one.
+    const std::uint32_t stateAt = 0, memoryAt = stateAt + channels * 3, rawAt = memoryAt + heads * valueDim * keyDim, convAt = rawAt + tokens * channels, logitAt = convAt + tokens * channels,
+                        gateAt = logitAt + tokens * decays, readAt = gateAt + tokens * out, outAt = readAt + tokens * out, end = outAt + tokens * out;
     device.reserveWorkingMemory(end);
     lm::compute::Program program;
     const std::vector<float> zeros(std::size_t{rawAt}, 0.0F);
@@ -186,6 +187,21 @@ void gdpMixer(lm::compute::Device& device) {
     expect(kept < 1e-5, "the recurrent memory is that of the CPU");
     // A BF16 step is 2^-8 of a value: two roundings that fall on either side of a midpoint differ by that.
     expect(output < 1e-2, "the outputs of the mixer are those of the CPU");
+
+    lm::compute::Program together;
+    std::vector<float>   all(got.size()), stateOfAll(finalState.size()), memoryOfAll(finalMemory.size());
+    together.upload(zeros.data(), stateAt, rawAt);
+    together.upload(raw.data(), rawAt, tokens * channels);
+    together.upload(logits.data(), logitAt, tokens * decays);
+    together.upload(gate.data(), gateAt, tokens * out);
+    together.gdpConvolve(filterId, rawAt, stateAt, convAt, channels, tokens);
+    together.gdpRecur(paramId, sizes, memoryAt, convAt, convAt + q, convAt + q + k, logitAt, readAt, tokens, channels, decays);
+    together.gdpGate(gainId, sizes, 1e-5F, readAt, gateAt, outAt, tokens);
+    together.download(outAt, all.data(), tokens * out);
+    together.download(stateAt, stateOfAll.data(), channels * 3);
+    together.download(memoryAt, memoryOfAll.data(), static_cast<std::uint32_t>(memoryOfAll.size()));
+    device.run(together);
+    expect(all == got && stateOfAll == finalState && memoryOfAll == finalMemory, "tokens taken together have the bits they have in turn");
 }
 
 /// Products, rounding, FP8 quantisation and copies chained in a program, then in a second one that finds what the first left.
@@ -939,7 +955,10 @@ const Scenario gpuPrepared{"A GPU program prepared while another one runs gives 
 
 const Scenario gpuGdpMixer{"A GDP mixer in one GPU program computes what the CPU computes", [] {
     given("every Vulkan adapter and three tokens of random projections", [&] {
-        then("the convolution, the recurrence and the gate give the values of the CPU kernels, the state staying on the adapter", [&] { onEveryAdapter(gdpMixer); });
+        then("the convolution, the recurrence and the gate give the values of the CPU kernels, the state staying on the adapter", [&] {
+            onEveryAdapter([](lm::compute::Device& device) { gdpMixer(device, 24, 40); });
+            onEveryAdapter([](lm::compute::Device& device) { gdpMixer(device, 128, 64); });   // those of Nano, which the subgroups of a device may share
+        });
     });
 }};
 
