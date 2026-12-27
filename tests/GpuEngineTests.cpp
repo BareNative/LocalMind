@@ -190,7 +190,7 @@ void everyReading(const lm::model::ModelInfo& info, const Adapter& gpu) {
     const double       expertBytes = static_cast<double>(tiny::Shape{}.hidden * tiny::Shape{}.latent) * 17 / 16;
     lm::engine::LoadOptions few    = options;
     few.devicePrograms             = true;
-    few.vramBudgetBytes            = static_cast<std::uint64_t>(description["vramBytes"].asNumber() - (description["expertSlots"].asNumber() - 5) * expertBytes);
+    few.vramBudgetBytes            = budgetOfFewExperts(info, few, expertBytes);
     const auto         scarce      = loadAsAsked(info, few);
     expect(scarce->description()["wholeTokenOnDevice"].asBool(false) && scarce->description()["expertSlots"].asNumber() < description["expertSlots"].asNumber(), "a cache of a few experts");
     const auto   routedFirst = feed(*scarce, ids);

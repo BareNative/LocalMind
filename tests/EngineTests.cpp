@@ -291,7 +291,7 @@ const Scenario tinyOnGpu{"The GPU engine against the CPU on a synthetic checkpoi
 
                     // A budget that the trunk and a few experts fill: the CPU computes the experts the cache does not hold.
                     const double expertBytes = static_cast<double>(checkpoint.s.hidden * checkpoint.s.latent) * 17 / 16;
-                    options.vramBudgetBytes  = static_cast<std::uint64_t>(description["vramBytes"].asNumber() - (slots - 5) * expertBytes);
+                    options.vramBudgetBytes  = budgetOfFewExperts(info, options, expertBytes);
                     const auto some          = loadAsAsked(info, options);
                     const auto cached        = some->description()["expertSlots"].asNumber();
                     expect(cached > 0 && cached < slots, "only some experts have a place on the adapter");
@@ -364,7 +364,7 @@ const Scenario tinySpeculationOnGpu{"A device that holds only some experts judge
                     const auto all         = loadAsAsked(info, options);
                     const auto description = all->description();
                     const double expertBytes = static_cast<double>(checkpoint.s.hidden * checkpoint.s.latent) * 17 / 16;
-                    options.vramBudgetBytes  = static_cast<std::uint64_t>(description["vramBytes"].asNumber() - (description["expertSlots"].asNumber() - 5) * expertBytes);
+                    options.vramBudgetBytes  = budgetOfFewExperts(info, options, expertBytes);
                     const auto some          = loadAsAsked(info, options);
                     expect(some->description()["expertSlots"].asNumber() < description["expertSlots"].asNumber(), "only some experts have a place on the adapter");
 
@@ -647,7 +647,7 @@ const Scenario engineIntegerExperts{"The integer experts give the same outputs t
                 const auto   all         = loadAsAsked(info, onGpu);
                 const auto   description = all->description();
                 const double expertBytes = static_cast<double>(checkpoint.s.hidden * checkpoint.s.latent) * 17 / 16;
-                onGpu.vramBudgetBytes    = static_cast<std::uint64_t>(description["vramBytes"].asNumber() - (description["expertSlots"].asNumber() - 5) * expertBytes);
+                onGpu.vramBudgetBytes    = budgetOfFewExperts(info, onGpu, expertBytes);
                 const auto some          = loadAsAsked(info, onGpu);
                 expect(description["integerExperts"].asBool(!dot) == dot, "the integer path stays when the adapter has integer dot products, and only then");
                 if (!dot) continue;
@@ -721,7 +721,7 @@ const Scenario engineThroughTheArena{"The engine reading experts through the are
                 const auto   description = all->description();
                 const double expertBytes = static_cast<double>(checkpoint.s.hidden * checkpoint.s.latent) * 17 / 16;
                 const double slots       = description["expertSlots"].asNumber();
-                onGpu.vramBudgetBytes    = static_cast<std::uint64_t>(description["vramBytes"].asNumber() - (slots - 5) * expertBytes);
+                onGpu.vramBudgetBytes    = budgetOfFewExperts(info, onGpu, expertBytes);
                 const auto some          = loadAsAsked(info, onGpu);
                 onGpu.expertArenaBytes   = 1;
                 const auto streamed      = loadAsAsked(info, onGpu);
