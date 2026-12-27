@@ -2112,10 +2112,12 @@ namespace {
                 order(recording, {in(at[0], read)}, {in(at[1], written)});
                 Address out = at[1];
                 for (const Matrix& m : segmentsOf(step.matrix)) {   // a few tokens at a time, which share the weights; those of a GGUF file one by one
+                    const auto groupsFor = [&](std::uint32_t tokens) { return tokens == 1 ? groupsOf(m) : (m.rows + rowsOfFew(tokens) - 1) / rowsOfFew(tokens); };
                     for (std::uint32_t t = 0, few = 1; t < n; t += few) {
                         few = m.kind < 2 ? std::min(n - t, fewTokens) : 1;
+                        if (groupsFor(few) > maxGroups) few = 1;   // which the segments of a matrix are cut for
                         dispatchGroups(recording, few == 1 ? pipelineOf(m) : fewPipeline[m.kind][few - 2], m.arena, {m.rows, m.columns, m.wordOffset, at[0] + t * inputStride, out + t * stride, at[5], inputStride, stride},
-                                       few == 1 ? groupsOf(m) : (m.rows + rowsOfFew(few) - 1) / rowsOfFew(few));
+                                       groupsFor(few));
                     }
                     out += m.rows;
                 }
