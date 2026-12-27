@@ -1096,7 +1096,7 @@ namespace {
                 if (answers.empty()) result = quality::compare(first, second, *workload, load, {tell, stop, {}}, comparison->gates);
                 else {
                     result = quality::judge(first, *workload, answers, load, {tell, stop, {}});
-                    result.set("arms", answered["arms"]);   // who answered, as the file says it
+                    result.set("arms", answered["arms"]).set("answersTo", answered["workloadSha256"]);   // who answered, and to what, as the file says it
                 }
                 result.set("repository", repository).set("date", records::timestamp()).set("context", measuredIn());
                 restore.now();

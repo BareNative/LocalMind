@@ -102,7 +102,7 @@ struct Answer {
     bool          ended = false;             // by itself, not at the limit of tokens
     std::uint32_t promptTokens = 0;          // as its engine counted them; 0: not told
 };
-/// Reads the "answers" of a file of tools/bench/engine_pairs.py; throws std::invalid_argument when one names nothing of the workload.
+/// Reads the "answers" of a file of tools/bench/engine_pairs.py; throws std::invalid_argument when one names nothing of the workload, or when they were given to another version of it.
 std::vector<Answer> parseAnswers(const Json& document, const Workload& workload);
 
 /// The ids of an answer: its marks of reasoning, and the end of sequence when it ended. The last token of one that was cut is left out, as it
@@ -379,6 +379,7 @@ bool answers(const Task& task, std::string_view reply) {
 }
 
 std::vector<Answer> parseAnswers(const Json& document, const Workload& workload) {
+    if (document["workloadVersion"].asInt(-1) != workload.version) throw std::invalid_argument("these answers are to another workload");
     std::vector<Answer> out;
     for (const auto& a : document["answers"].items()) {
         Answer answer{a["arm"].asString(), a["name"].asString(), a["reasoning"].asString(), a["content"].asString(), a["finish"].asString() == "stop", static_cast<std::uint32_t>(a["promptTokens"].asInt(0))};

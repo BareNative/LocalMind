@@ -90,6 +90,12 @@ class Comparison(unittest.TestCase):
         self.assertIn("other weights", pairs.summarise(raw, "slow", "fast", {**clearance("fast"), "context": {}}, by)["reasons"][-1])
         for other in (None, "0" * 64):
             self.assertIn("executable", pairs.summarise(raw, "slow", "fast", clearance("fast"), other)["reasons"][-1])
+        # A verdict of "as good as" clears against the engine it was given for, and no other.
+        good = {**clearance("fast"), "format": "localmind.as-good", "reference": {"arm": "slow", "executableSha256": raw["arms"][0]["executableSha256"]}}
+        good["candidate"]["executableSha256"] = by
+        self.assertTrue(pairs.summarise(raw, "slow", "fast", good)["win"])
+        for other in ({"arm": "fast", "executableSha256": by}, {"arm": "slow", "executableSha256": "0"}):
+            self.assertIn("another reference", pairs.summarise(raw, "slow", "fast", {**good, "reference": other})["reasons"][-1])
         for one in raw["rounds"]:
             for run in one["runs"]:
                 for request in run["requests"]:
@@ -153,7 +159,8 @@ class Comparison(unittest.TestCase):
                 wobble = 1 + (i % 5 - 2) / 100
                 texts.append({"arm": name, "name": text["name"], "tokens": 1000, "regret": 1000 * r * wobble, "sameChoice": 1000 * s, "samePrompt": True, "right": "question" in text})
         arms = [{"name": n, "settings": {"arm": n}, "checkpoint": CHECKPOINT, "executableSha256": n} for n in ("other", "mine")]
-        return {"arms": arms, "texts": texts, "cancelled": False, "judge": {"settings": {"device": "cpu"}}, "workload": {"version": workload["version"]}, **changed}
+        return {"arms": arms, "texts": texts, "cancelled": False, "judge": {"settings": {"device": "cpu"}}, "workload": {"version": workload["version"]},
+                "answersTo": pairs.hashlib.sha256(pairs.WORKLOAD.read_bytes()).hexdigest(), "context": {"model": {**CHECKPOINT, "bytes": 1}}, **changed}
 
     def test_an_engine_is_as_good_as_another_within_the_margins_only(self):
         told = lambda *a, **k: pairs.as_good(self.judged(*a, **k), "other", "mine")
@@ -163,6 +170,8 @@ class Comparison(unittest.TestCase):
         self.assertIn("less often", told(0.02, 0.93)["failures"][0])
         self.assertEqual(told(cancelled=True)["verdict"], "undecided")
         self.assertIn("reference path", told(judge={"settings": {"device": 0}})["undecided"][0])
+        self.assertIn("another workload", told(answersTo="0")["undecided"][0])
+        self.assertIn("weights of the candidate", told(context={"model": {**CHECKPOINT, "revision": "2"}})["undecided"][0])
         part = self.judged()
         part["texts"].pop()
         self.assertIn("not judged", pairs.as_good(part, "other", "mine")["undecided"][0])

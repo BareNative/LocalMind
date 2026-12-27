@@ -1255,5 +1255,12 @@
    "right": true
   }
  ],
- "cancelled": false
+ "cancelled": false,
+ "answersTo": "5a1517bd914e90e0f0a8a740a7744ddbd76e1aca654e215f1e936cec7081335c",
+ "context": {
+  "model": {
+   "repository": "mistralai/NemoChonk-Nano-95B-A7B-Preview",
+   "revision": "734979ee6f2e51b194a223139ce58b00f7a6dde2"
+  }
+ }
 }

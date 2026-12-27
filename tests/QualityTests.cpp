@@ -239,12 +239,20 @@ const Scenario judged{"The answers of any engine are judged by the choices of th
         then("an answer to nothing of the workload is refused, and a stopped run says so", [&] {
             bool refused = false;
             try {
-                (void)quality::parseAnswers(Json::parse(R"({"answers":[{"arm":"a","name":"other","content":"x"}]})"), workload);
+                (void)quality::parseAnswers(Json::parse(R"({"workloadVersion":0,"answers":[{"arm":"a","name":"other","content":"x"}]})"), workload);
             }
             catch (const std::invalid_argument&) {
                 refused = true;
             }
-            const auto read = quality::parseAnswers(Json::parse(R"({"answers":[{"arm":"a","name":"sum","content":"x","finish":"stop","promptTokens":3}]})"), workload);
+            bool foreign = false;
+            try {
+                (void)quality::parseAnswers(Json::parse(R"({"workloadVersion":2,"answers":[{"arm":"a","name":"sum","content":"x"}]})"), workload);
+            }
+            catch (const std::invalid_argument&) {
+                foreign = true;
+            }
+            expect(foreign, "answers to another version");
+            const auto read = quality::parseAnswers(Json::parse(R"({"workloadVersion":0,"answers":[{"arm":"a","name":"sum","content":"x","finish":"stop","promptTokens":3}]})"), workload);
             expect(refused && read.size() == 1 && read[0].ended && read[0].promptTokens == 3, "read by name");
             expect(quality::judge(values, workload, read, load, {{}, [] { return true; }, {}})["cancelled"].asBool(), "a part is told");
         });

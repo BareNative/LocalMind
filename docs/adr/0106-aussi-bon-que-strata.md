@@ -13,7 +13,7 @@ Strata ne rend ni logits ni `logprobs` pour ce modèle. Il ne rend que du texte.
 
 ## Décision
 
-- **HIP et Vulkan doivent être aussi justes que Strata.** C'est la condition d'une victoire en vitesse (`engine_pairs.py summary`).
+- **HIP et Vulkan doivent être aussi justes que Strata.** C'est la condition d'une victoire en vitesse sur lui (`engine_pairs.py summary`). Un verdict ne vaut que face au moteur pour lequel il a été rendu : une victoire de HIP sur Vulkan demande le sien.
 - **Un juge que personne ne mesure** : le chemin du processeur de LocalMind, référence de l'arithmétique ([ADR 0004](0004-chemin-de-reference-et-egalite-binaire.md)). Il relit la réponse gloutonne de chaque moteur, jeton par jeton.
 - **Le regret** : à chaque position, la log-probabilité du jeton que le juge préfère, moins celle du jeton choisi. Il vaut zéro quand les deux sont d'accord. Un moteur exact a un regret nul partout ; chaque moteur est jugé sur
   son propre texte, donc sans avantage pour LocalMind.
