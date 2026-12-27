@@ -54,6 +54,7 @@ REQUEST_OPTIONS = {"cache_prompt"}  # what an arm may add to its requests: what 
 TARGETS = [(1000, 60), (1400, 90), (1600, 100)]  # tokens per second, reading and generating
 RESAMPLES = 10000
 # What "as good as the reference" allows (ADR 0106), written before any engine was judged: nats per token, share of the tokens, questions.
+REFERENCE_PATH = {"device": "cpu", "mtp": "off", "fp8Emulation": True, "integerExperts": False}  # the settings of a judge that change its arithmetic
 AS_GOOD = {"regret": 0.002, "sameChoice": 0.01, "tasksLost": 1}
 
 
@@ -472,7 +473,7 @@ def as_good(judged, reference, candidate):
         open_.append(f"another prompt was read: {', '.join(other)}")
     if judged.get("cancelled"):
         open_.append("the judge was stopped")
-    if judged["judge"]["settings"].get("device") != "cpu":
+    if any(judged["judge"]["settings"].get(k) != v for k, v in REFERENCE_PATH.items()):
         open_.append("the judge is not the reference path")
     if judged["workload"]["version"] != workload["version"] or judged.get("answersTo") != hashlib.sha256(content).hexdigest():
         open_.append("the answers are to another workload")

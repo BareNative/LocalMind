@@ -102,7 +102,7 @@ struct Answer {
     bool          ended = false;             // by itself, not at the limit of tokens
     std::uint32_t promptTokens = 0;          // as its engine counted them; 0: not told
 };
-/// Reads the "answers" of a file of tools/bench/engine_pairs.py; throws std::invalid_argument when one names nothing of the workload, or when they were given to another version of it.
+/// Reads the "answers" of a file of tools/bench/engine_pairs.py; throws std::invalid_argument when one names nothing of the workload, when they were given to another version of it, or when one ended otherwise than by itself or at the limit of tokens.
 std::vector<Answer> parseAnswers(const Json& document, const Workload& workload);
 
 /// The ids of an answer: its marks of reasoning, and the end of sequence when it ended. The last token of one that was cut is left out, as it
@@ -385,6 +385,7 @@ std::vector<Answer> parseAnswers(const Json& document, const Workload& workload)
         Answer answer{a["arm"].asString(), a["name"].asString(), a["reasoning"].asString(), a["content"].asString(), a["finish"].asString() == "stop", static_cast<std::uint32_t>(a["promptTokens"].asInt(0))};
         if (std::ranges::find(workload.prompts, answer.name, &Prompt::name) == workload.prompts.end() && std::ranges::find(workload.tasks, answer.name, &Task::name) == workload.tasks.end())
             throw std::invalid_argument("the workload has nothing named " + answer.name);
+        if (!answer.ended && a["finish"].asString() != "length") throw std::invalid_argument(answer.arm + " did not finish its answer to " + answer.name);
         out.push_back(std::move(answer));
     }
     if (out.empty()) throw std::invalid_argument("there is no answer to judge");

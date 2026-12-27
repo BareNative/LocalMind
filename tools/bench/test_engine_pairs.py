@@ -159,7 +159,7 @@ class Comparison(unittest.TestCase):
                 wobble = 1 + (i % 5 - 2) / 100
                 texts.append({"arm": name, "name": text["name"], "tokens": 1000, "regret": 1000 * r * wobble, "sameChoice": 1000 * s, "samePrompt": True, "right": "question" in text})
         arms = [{"name": n, "settings": {"arm": n}, "checkpoint": CHECKPOINT, "executableSha256": n} for n in ("other", "mine")]
-        return {"arms": arms, "texts": texts, "cancelled": False, "judge": {"settings": {"device": "cpu"}}, "workload": {"version": workload["version"]},
+        return {"arms": arms, "texts": texts, "cancelled": False, "judge": {"settings": pairs.REFERENCE_PATH}, "workload": {"version": workload["version"]},
                 "answersTo": pairs.hashlib.sha256(pairs.WORKLOAD.read_bytes()).hexdigest(), "context": {"model": {**CHECKPOINT, "bytes": 1}}, **changed}
 
     def test_an_engine_is_as_good_as_another_within_the_margins_only(self):
@@ -169,7 +169,8 @@ class Comparison(unittest.TestCase):
         self.assertIn("further", told(0.03)["failures"][0])
         self.assertIn("less often", told(0.02, 0.93)["failures"][0])
         self.assertEqual(told(cancelled=True)["verdict"], "undecided")
-        self.assertIn("reference path", told(judge={"settings": {"device": 0}})["undecided"][0])
+        for other in ({"device": 0}, {"integerExperts": True}, {"fp8Emulation": False}):
+            self.assertIn("reference path", told(judge={"settings": {**pairs.REFERENCE_PATH, **other}})["undecided"][0])
         self.assertIn("another workload", told(answersTo="0")["undecided"][0])
         self.assertIn("weights of the candidate", told(context={"model": {**CHECKPOINT, "revision": "2"}})["undecided"][0])
         part = self.judged()
