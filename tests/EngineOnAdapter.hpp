@@ -20,3 +20,15 @@ inline std::unique_ptr<lm::engine::Engine> loadAsAsked(const lm::model::ModelInf
         throw std::runtime_error("the engine runs on " + runs + ": " + engine->description()["deviceFallback"].asString());
     return engine;
 }
+
+/// A budget of device memory that holds the trunk and about five experts. The engine gives back working memory when the budget shrinks, and
+/// takes experts in its place: what it really used decides, not what it used with all of its memory.
+inline std::uint64_t budgetOfFewExperts(const lm::model::ModelInfo& info, lm::engine::LoadOptions options, double expertBytes) {
+    for (int attempt = 0; attempt < 4; ++attempt) {
+        const auto   description = loadAsAsked(info, options)->description();
+        const double slots       = description["expertSlots"].asNumber();
+        if (attempt > 0 && slots < description["expertsTotal"].asNumber()) break;
+        options.vramBudgetBytes = static_cast<std::uint64_t>(description["vramBytes"].asNumber() - (slots - 5) * expertBytes);
+    }
+    return options.vramBudgetBytes;
+}

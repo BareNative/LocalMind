@@ -28,8 +28,8 @@ export namespace lm::settings {
 /// The defaults the engine and the sampler start from: declared here so that the list and the code cannot disagree.
 inline constexpr std::size_t   defaultPromptChunk   = 0;     // what the engine chooses
 inline constexpr std::size_t   usualPromptChunk     = 32;
-inline constexpr std::size_t   groupedPromptChunk   = 512;   // when the device computes each expert once for all the tokens that chose it (docs/adr/0102)
-inline constexpr std::size_t   maxPromptChunk       = 512;
+inline constexpr std::size_t   groupedPromptChunk   = 2048;  // when the device computes each expert once for all the tokens that chose it (docs/adr/0102)
+inline constexpr std::size_t   maxPromptChunk       = 4096;
 inline constexpr std::uint32_t defaultDraftTokens   = 3;
 inline constexpr std::uint32_t maxRowsPerGroup      = 64;   // compute::maxRowsPerGroup
 inline constexpr std::uint64_t defaultContextTokens = 32768;

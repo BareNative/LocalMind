@@ -400,9 +400,10 @@ namespace {
         void sparseAttentionOnDevice(Block& b, std::size_t count, const float* x, float* out);
         /// Floats a row of the three caches takes on the device.
         std::size_t                  cacheRowFloats() const { return 2 * (g.headDim / 4 + 2) + g.indexDim / 4 + 1; }
-        std::size_t                  attentionPiece(std::size_t capacity) const;
-        static constexpr std::size_t groupedUses = 512;   // uses of experts whose hidden values the working memory holds at once
-        static constexpr std::size_t devicePiece = 32;   // tokens a mixer program takes at once: what the working memory holds
+        std::size_t                  attentionPiece(std::size_t capacity, std::size_t tokens) const;
+        static constexpr std::size_t groupedUses = 4096;  // uses of experts whose hidden values the working memory holds at once
+        static constexpr std::size_t leastPiece = 32, mostPiece = 256;
+        std::size_t                  devicePiece = leastPiece;   // tokens a sublayer program takes at once: what the working memory holds, chosen at load
 
         /// Brings the state to the longest usable prefix of `prompt` and returns its length.
         std::size_t resume(const std::vector<std::int32_t>& prompt);
@@ -564,7 +565,7 @@ namespace {
         /// Floats of the working memory that a token of a chunk takes for its experts on the device.
         std::size_t expertRow() const { return g.latent + g.expertsPerToken * (3 + g.expertHidden + g.latent) + compute::Program::routedScratch(static_cast<std::uint32_t>(g.expertsPerToken)); }
         void routedExpertsChunk(Block& b, std::size_t count, const float* in, float* out);
-        /// The experts the device holds for the tokens of a chunk, one program for up to devicePiece tokens. The last one is not
+        /// The experts the device holds for the tokens of a chunk, one program for up to leastPiece tokens. The last one is not
         /// waited for until collect(), so that the host computes the other experts beside it.
         class DeviceExperts {
         public:
@@ -594,7 +595,7 @@ namespace {
             bool               sent = false;
         };
         /// Whether the device can take the experts of a chunk in programs: float experts, with room for a piece of tokens.
-        bool expertsInPrograms() const { return cache.enabled() && !integerExperts && deviceScratchFloats >= devicePiece * expertRow(); }
+        bool expertsInPrograms() const { return cache.enabled() && !integerExperts && deviceScratchFloats >= leastPiece * expertRow(); }
         /// To the probe: the tokens about to be read, then the residual streams of one of them after a layer.
         void showTokens(std::span<const std::int32_t> read);
         void show(std::uint64_t position, std::size_t layer, const float* of);
@@ -1710,25 +1711,34 @@ namespace {
                 attentions.push_back(&b);
                 constants += g.indexDim * 4 + g.dim * 4;
                 states += capacity * cacheRowFloats();
-                piece = std::max(piece, attentionPiece(capacity));
             }
             if (b.recurrent() && g.keyDim <= 256 && g.keyDim % 8 == 0 && there({&b.wq, &b.wk, &b.wv, &b.woGate, &b.wDecay, &b.wBeta, &b.wo})) {
                 mixers.push_back(&b);
                 states += stateSize(b);
                 constants += channels(b) * 8 + g.heads * (g.valueDim * 2 + 8);
-                // x, the projections, the two logits and the gated reads of every token, and the widest input woven for the tiles of
-                // matmat; the convolution and the read.
-                piece = std::max(piece, devicePiece * (g.dim + channels(b) + outDim + g.heads * (1 + g.updates) + 2 * outDim + g.dim + std::max(g.dim, outDim) + channels(b) + outDim));
             }
             if (b.find(Sublayer::Kind::feedForward) && there({&b.w1, &b.w2}) && rounds(b.w1) && rounds(b.w2)) {
                 feedForwards.push_back(&b);
                 constants += g.dim * 2;
-                // What feedForwardSublayerOnDevice takes: the streams, the two updates that come from the host, what is read, the input
-                // and the update, then the room of the kernel.
-                piece = std::max(piece, devicePiece * (streams + 5) * g.dim + feedForwardFloats(b, devicePiece) + devicePiece * partials);
             }
         }
         if (mixers.empty() && feedForwards.empty() && attentions.empty()) return;
+        const auto pieceOf = [&](std::size_t tokens) {   // the floats a sublayer takes for that many tokens
+            std::size_t floats = attentions.empty() ? 0 : attentionPiece(capacity, tokens);
+            for (const Block* mixer : mixers) {
+                const Block& b = *mixer;
+                // x, the projections, the two logits and the gated reads of every token, and the widest input woven for the tiles of
+                // matmat; the convolution and the read.
+                floats = std::max(floats, tokens * (g.dim + channels(b) + outDim + g.heads * (1 + g.updates) + 2 * outDim + g.dim + std::max(g.dim, outDim) + channels(b) + outDim));
+            }
+            for (const Block* fed : feedForwards) {
+                const Block& b = *fed;
+                // What feedForwardSublayerOnDevice takes: the streams, the two updates that come from the host, what is read, the input
+                // and the update, then the room of the kernel.
+                floats = std::max(floats, tokens * (streams + 5) * g.dim + feedForwardFloats(b, tokens) + tokens * partials);
+            }
+            return floats;
+        };
         // A token goes in one program when every sublayer of every block is on the device.
         const bool whole = mixers.size() + attentions.size() == blocks.size() && std::all_of(blocks.begin(), blocks.end(), [&](const Block& b) {
                                const bool fed      = !b.find(Sublayer::Kind::feedForward) || std::find(feedForwards.begin(), feedForwards.end(), &b) != feedForwards.end();
@@ -1742,13 +1752,17 @@ namespace {
         for (const Block* b : mixers) recurrent += stateSize(*b);
         const std::size_t   kept  = drafter ? draftDepth : 0;   // journal stores of multi-token prediction
         const auto          total = [&] { return (states + recurrent * (kept) + resident + piece) * sizeof(float) + constants; };
+        // A sublayer goes faster over more tokens at once, but not at the price of the experts: a sixteenth of the budget at most.
+        devicePiece = mostPiece;
+        while (devicePiece > leastPiece && (piece = pieceOf(devicePiece), total() + 15 * (piece * sizeof(float)) > budget)) devicePiece /= 2;
+        piece = pieceOf(devicePiece);
         // Room for the experts of a chunk (DeviceExperts), if the budget has it: on Nano a little less than the sublayers above take.
         const std::size_t   alone = piece;
-        if (!integerExperts && std::ranges::any_of(blocks, [](const Block& b) { return b.mixture(); })) piece = std::max(piece, devicePiece * expertRow());
+        if (!integerExperts && std::ranges::any_of(blocks, [](const Block& b) { return b.mixture(); })) piece = std::max(piece, leastPiece * expertRow());
         if (total() > budget) piece = alone;
         groupedTokens = 0;
         if (groupsAsked && whole && device->groupedExperts(g.latent, g.expertHidden))   // the experts of a long prompt: as many tokens together as there is room for
-            for (std::size_t tokens = settings::groupedPromptChunk; tokens >= devicePiece && groupedTokens == 0; tokens /= 2) {
+            for (std::size_t tokens = settings::groupedPromptChunk; tokens >= leastPiece && groupedTokens == 0; tokens /= 2) {
                 const std::size_t without = std::exchange(piece, std::max(piece, groupedFloats(tokens)));
                 // No more than a sixteenth of what the experts would have.
                 if (total() + 15 * (groupedFloats(tokens) * sizeof(float)) <= budget) groupedTokens = tokens;
@@ -1929,13 +1943,13 @@ namespace {
         }
     }
 
-    std::size_t NemoChonk::attentionPiece(std::size_t capacity) const {
+    std::size_t NemoChonk::attentionPiece(std::size_t capacity, std::size_t tokens) const {
         const std::size_t queryDim = g.queryHeads * g.headDim, partials = 2 * ((g.dim + 63) / 64) + 2 * ((g.indexDim + 63) / 64);
         const std::size_t selecting = 2 * g.dim + g.indexHeads * g.indexDim + capacity + compute::Program::topKScratch(static_cast<std::uint32_t>(capacity));
         // As many as sparseAttentionOnDevice takes: what each token of the piece keeps, then what it computes with, beside the others.
         // The last term is the widest input of a product, woven for the tiles of matmat.
         const std::size_t row = 3 * g.dim + 3 * queryDim + 2 * g.headDim + 2 * g.indexDim + g.indexHeads + g.topK + std::max(g.dim, queryDim);
-        return devicePiece * (row + partials + selecting + g.queryHeads * (g.topK + 1));
+        return tokens * (row + partials + selecting + g.queryHeads * (g.topK + 1));
     }
 
     void NemoChonk::sparseAttentionOnDevice(Block& b, std::size_t count, const float* x, float* out) {
@@ -2858,7 +2872,7 @@ namespace {
 
     void NemoChonk::DeviceExperts::add(const std::vector<std::uint32_t>& slots, const std::vector<float>& latent, std::vector<std::uint32_t> cached, std::vector<float>& outputs) {
         if (slots.empty()) return;
-        if (tokens.size() == devicePiece) {   // the working memory holds no more
+        if (tokens.size() == leastPiece) {   // the working memory holds no more
             send();
             collect();
         }
