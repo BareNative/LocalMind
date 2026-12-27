@@ -29,6 +29,8 @@ uint key(uint index) {
     return (bits & 0x80000000u) != 0u ? ~bits : bits | 0x80000000u;
 }
 
+shared uint bins[256];   // the histogram, for the invocation that walks it
+
 void main() {
     if (HALTABLE != 0u && s[0] != 0u) return;
     const uint i      = gl_GlobalInvocationID.x;
@@ -47,16 +49,18 @@ void main() {
         return;
     }
     if (p.pass == 1u) {
+        for (uint b = i; b < 256u; b += 64u) bins[b] = s[p.scratchAt + b];
+        for (uint b = i; b < 256u; b += 64u) s[p.scratchAt + b] = 0u;
+        barrier();
         if (i != 0u) return;
         uint left = p.byteIndex == 3u ? p.k : s[remaining];
         uint bin  = 255u;
-        while (bin > 0u && s[p.scratchAt + bin] < left) {
-            left -= s[p.scratchAt + bin];
+        while (bin > 0u && bins[bin] < left) {
+            left -= bins[bin];
             --bin;
         }
         s[prefix]    = (p.byteIndex == 3u ? 0u : s[prefix]) | (bin << (p.byteIndex * 8u));
         s[remaining] = left;
-        for (uint b = 0u; b < 256u; ++b) s[p.scratchAt + b] = 0u;
         return;
     }
     const uint threshold = s[prefix];

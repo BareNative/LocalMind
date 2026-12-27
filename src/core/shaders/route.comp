@@ -30,6 +30,7 @@ float sigmoid(float x) { return 1.0 / (1.0 + exp(-x)); }
 shared float logits[1024];
 shared float scores[1024];
 shared uint candidates[64];   // the best of each invocation's share for one pick
+shared uint finalists[8];     // the best of eight candidates: one invocation reading the 64 was most of the time of a pick
 
 // `e` comes before `of` in the order of decreasing scores, then increasing indices.
 bool before(uint e, uint of) { return scores[e] > scores[of] || (scores[e] == scores[of] && e < of); }
@@ -53,10 +54,17 @@ void main() {
             if ((lastAt == none || before(lastAt, e)) && (best == none || before(e, best))) best = e;
         candidates[me] = best;
         barrier();
+        if (me < 8u) {
+            uint first = none;
+            for (uint i = me * 8u; i < me * 8u + 8u; ++i)
+                if (candidates[i] != none && (first == none || before(candidates[i], first))) first = candidates[i];
+            finalists[me] = first;
+        }
+        barrier();
         uint bestAt = none;
-        for (uint i = 0u; i < 64u; ++i)
-            if (candidates[i] != none && (bestAt == none || before(candidates[i], bestAt))) bestAt = candidates[i];
-        barrier();   // the candidates are read before the next pick writes them
+        for (uint i = 0u; i < 8u; ++i)
+            if (finalists[i] != none && (bestAt == none || before(finalists[i], bestAt))) bestAt = finalists[i];
+        barrier();   // the finalists are read before the next pick writes them
         lastAt = bestAt;
         if (me != 0u) continue;
         if ((p.scoreSpace & 2u) != 0u) bestAt = s[p.chosenAt + pick];
