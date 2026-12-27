@@ -91,11 +91,11 @@ class Comparison(unittest.TestCase):
         for other in (None, "0" * 64):
             self.assertIn("executable", pairs.summarise(raw, "slow", "fast", clearance("fast"), other)["reasons"][-1])
         # A verdict of "as good as" clears against the engine it was given for, and no other.
-        good = {**clearance("fast"), "format": "localmind.as-good", "reference": {"arm": "slow", "executableSha256": raw["arms"][0]["executableSha256"]}}
-        good["candidate"]["executableSha256"] = by
+        good = {**clearance("fast"), "format": "localmind.as-good", "reference": pairs.identity(raw["arms"][0]), "candidate": pairs.identity(raw["arms"][1])}
         self.assertTrue(pairs.summarise(raw, "slow", "fast", good)["win"])
-        for other in ({"arm": "fast", "executableSha256": by}, {"arm": "slow", "executableSha256": "0"}):
+        for other in (pairs.identity(raw["arms"][1]), {**good["reference"], "executableSha256": "0"}, {**good["reference"], "weights": "another conversion"}):
             self.assertIn("another reference", pairs.summarise(raw, "slow", "fast", {**good, "reference": other})["reasons"][-1])
+        self.assertIn("another candidate", pairs.summarise(raw, "slow", "fast", {**good, "candidate": {**good["candidate"], "revision": "other"}})["reasons"][-1])
         for one in raw["rounds"]:
             for run in one["runs"]:
                 for request in run["requests"]:

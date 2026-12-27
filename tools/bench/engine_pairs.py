@@ -425,6 +425,11 @@ def answers(options):
     Path(options.out).write_text(json.dumps(document, ensure_ascii=False, indent=1) + "\n", encoding="utf-8")
 
 
+def identity(arm):
+    """What the answers of an arm depend on: a verdict holds for that and nothing else."""
+    return {k: arm.get(k) for k in ("name", "executableSha256", "revision", "settings", "checkpoint", "weights", "precision", "request")}
+
+
 def as_good(judged, reference, candidate):
     """Whether the choices of the candidate are as close to those of the judge as the reference's are. The texts are drawn again, not the
     positions: those of one text go together."""
@@ -477,9 +482,9 @@ def as_good(judged, reference, candidate):
         open_.append("the judge does not read the weights of the candidate")
     return {"format": "localmind.as-good", "verdict": "fail" if failures else "undecided" if open_ else "pass", "failures": failures, "undecided": open_, "margins": AS_GOOD, "texts": len(both),
             "regret": regret, "sameChoice": same, "questions": {"asked": sum(n in both for n in (t["name"] for t in workload["tasks"])), "reference": len(right[0]), "candidate": len(right[1])},
-            "workload": judged["workload"], "reference": {"arm": reference, "executableSha256": arms[reference]["executableSha256"]},
+            "workload": judged["workload"], "reference": identity(arms[reference]),
             # What a summary checks before it takes this for the clearance of the arm it measured.
-            "candidate": {"arm": candidate, "settings": arm.get("settings"), "executableSha256": arm["executableSha256"]}, "context": {"model": judge}}
+            "candidate": identity(arm), "context": {"model": judge}}
 
 
 # --- Summary ------------------------------------------------------------------------------------------------------------
@@ -548,8 +553,10 @@ def summarise(document, reference, candidate, quality=None, quality_by=None):
     elif arm.get("settings") is None or quality["candidate"]["settings"] != arm["settings"] or quality["workload"]["version"] != document["workloadVersion"]:
         reasons.append("the quality clearance is that of other settings, or of another workload")
     # As good as another engine says nothing beside the one measured here.
-    elif quality.get("format") == "localmind.as-good" and quality["reference"] != {"arm": reference, "executableSha256": next(a for a in document["arms"] if a["name"] == reference)["executableSha256"]}:
+    elif quality.get("format") == "localmind.as-good" and quality["reference"] != identity(next(a for a in document["arms"] if a["name"] == reference)):
         reasons.append("the quality clearance is against another reference")
+    elif quality.get("format") == "localmind.as-good" and quality["candidate"] != identity(arm):
+        reasons.append("the quality clearance is that of another candidate")
     elif not arm.get("checkpoint") or {k: quality.get("context", {}).get("model", {}).get(k) for k in ("repository", "revision")} != arm["checkpoint"]:
         reasons.append("the quality clearance is that of other weights")
     if missing := sorted(set(document["workloadPrompts"]) - {p["name"] for p in document["prompts"]}):
