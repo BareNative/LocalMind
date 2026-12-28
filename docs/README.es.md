@@ -73,7 +73,7 @@ La interfaz está por ahora en francés.
 | Motor CUDA para tarjetas NVIDIA, elegido con `--device-api cuda` ([mediciones](inference/cuda.md), en francés) | opcional, en Linux y Windows, compilado con `-DLOCALMIND_CUDA=ON`; probado únicamente en una GeForce RTX 4060 Ti; vuelve a Vulkan, e indica por qué, cuando no puede funcionar |
 | Motor Metal para chips de Apple, elegido con `--device-api metal` ([mediciones](inference/metal.md), en francés) | compilado por defecto, a partir de macOS 15; probado únicamente en un M2; vuelve a Vulkan, e indica por qué, cuando no puede funcionar |
 | Motor Direct3D 12 para Windows, elegido con `--device-api d3d12` ([mediciones](inference/d3d12.md), en francés) | compilado por defecto en Windows; probado únicamente en una GeForce RTX 4060 Ti; vuelve a Vulkan, e indica por qué, cuando no puede funcionar |
-| Predicción multitoken (MTP): borrador de tres tokens juzgado por el tronco | funciona; acelera en CPU, sin ganancia en GPU, donde por tanto no se carga ([ADR 0010](adr/0010-charger-le-drafter-la-ou-il-accelere.md), [ADR 0025](adr/0025-mtp-quand-la-carte-ne-garde-qu-une-partie-des-experts.md)) |
+| Predicción multitoken (MTP): borrador de tres tokens juzgado por el tronco | funciona; acelera en CPU, y con Vulkan en una tarjeta gráfica que lee todos los expertos en RAM; en otro caso no se carga ([ADR 0122](adr/0122-charger-le-drafter-a-cote-d-une-carte-qui-lit-tous-les-experts.md), [ADR 0010](adr/0010-charger-le-drafter-la-ou-il-accelere.md), [ADR 0025](adr/0025-mtp-quand-la-carte-ne-garde-qu-une-partie-des-experts.md)) |
 | Nivel SSD: los expertos que no caben en la RAM se leen con E/S directa en una arena en RAM ([ADR 0013](adr/0013-lectures-directes-des-experts.md)) | funciona en Linux, Windows y macOS |
 | Perfil de uso de los expertos, conservado de una sesión a otra usado por el planificador y para llenar las cachés de expertos al cargar ([ADR 0014](adr/0014-profil-d-usage-des-experts.md)) | funciona |
 | Expertos enrutados de un bloque lanzados antes de su mezclador, durante la generación ([ADR 0015](adr/0015-experts-lances-avant-le-melangeur.md)) | funciona; con GPU, de un 8 a un 14 % más de tokens/s, sin ella ninguna ganancia |
@@ -103,6 +103,9 @@ Con predicción multitoken (misma máquina, generación voraz de 120 tokens, tre
 
 Las cifras de GPU anteriores son antiguas: medida de nuevo desde entonces en la misma máquina (160 tokens, dos prompts), la
 predicción multitoken va allí de un 7 % más lenta a un 11 % más rápida, dentro de la dispersión de las pruebas ([ADR 0036](adr/0036-mtp-sur-gpu-mesures-et-seuil.md)).
+Desde entonces, una pasada es un solo programa de la tarjeta: 46 tokens/s sin ella, de 49 a 54 con ella en tres textos de
+256 tokens
+([ADR 0122](adr/0122-charger-le-drafter-a-cote-d-une-carte-qui-lit-tous-les-experts.md)).
 
 En una GeForce RTX 4060 Ti de 16 GB, cuya memoria contiene la sexta parte de los expertos, una pasada va capa por capa con
 una sola propuesta: la predicción multitoken iguala allí a la lectura token a token (de 3,5 a 3,9 tokens/s en ambos casos),
