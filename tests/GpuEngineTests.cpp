@@ -520,7 +520,7 @@ void promptsByGroups(const lm::model::ModelInfo& info, const Adapter& gpu) {
     {
         const auto        engine = loadAsAsked(info, options);
         const std::size_t room   = static_cast<std::size_t>(engine->description()["groupedTokens"].asInt());
-        const std::size_t around = ask(*engine, "a").promptTokens - 1;   // a token for each letter, and those of the format
+        const std::size_t around = ask(*engine, "a").promptTokens - 1, few = 100;   // a token for each letter, and those of the format
         const auto        asked  = [&](std::size_t tokens, std::size_t chunk) {   // `tokens` before the last, which is read alone
             engine->reset();
             engine->setPromptChunk(chunk);
@@ -529,9 +529,11 @@ void promptsByGroups(const lm::model::ModelInfo& info, const Adapter& gpu) {
             expect(stats.promptTokens == tokens + 1, "the prompt has the tokens it was given");
             return std::pair{times, Logits{*engine->forward(42, true)}};
         };
-        const auto most = asked(room, 0);
-        expect(most.first == asked(100, 0).first, "a few tokens more take no chunk of their own");
-        expect(most.second == asked(room, 100).second, "the same bits as in small chunks");
+        if (room > few && few > around) {   // a small device takes fewer tokens together than the format has
+            const auto most = asked(room, 0);
+            expect(most.first == asked(few, 0).first, "a few tokens more take no chunk of their own");
+            expect(most.second == asked(room, few).second, "the same bits as in small chunks");
+        }
     }
     // What a prompt leaves the drafter is computed where its streams are: it proposes the same whatever the chunks, and when they go through the host.
     options.drafter       = true;
