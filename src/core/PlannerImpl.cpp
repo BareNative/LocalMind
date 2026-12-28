@@ -194,6 +194,7 @@ Choice choose(const model::ModelInfo& model, const std::vector<Machine>& candida
 void apply(const settings::Values& values, Request& request) {
     request.contextTokens = static_cast<std::uint64_t>(values.get("contextTokens").asInt(static_cast<std::int64_t>(request.contextTokens)));
     if (const auto v = values.get("mtp"); v.isString() && v.str() != "auto") request.drafter = v.str() == "on";
+    if (const auto v = values.get("deviceApi"); v.isString() && v.str() != "auto") request.deviceDrafts = v.str() == "vulkan";
     request.trainedQuantization = values.get("fp8Emulation").asBool(request.trainedQuantization);
     if (const auto v = values.get("vramGiB"); v.isNumber()) request.vramLimitBytes = static_cast<std::uint64_t>(v.asNumber() * static_cast<double>(std::uint64_t{1} << 30));
 }
@@ -351,38 +352,47 @@ Plan place(const model::ModelInfo& model, const Machine& machine, const Request&
             plan.notes.push_back("Le tronc (" + gib(essential) + ") ne tient qu'en partie dans la mémoire du GPU : " + gib(onDevice) + " y sont, le reste est calculé par le CPU.");
         }
 
-        // Experts: hottest first. The drafter of multi-token prediction is loaded only where it was measured to pay (ADR
-        // 0010): a machine that computes on its CPU and keeps every routed expert in memory beside it. On a GPU the pass
-        // that judges the proposals costs as much as reading them one by one, and streamed experts make it worse.
+        // Experts: hottest first. The drafter of multi-token prediction is loaded only where it was measured to pay: a machine that
+        // computes on its CPU and keeps every routed expert in memory beside it (ADR 0010), or a discrete card that reads all of them in an
+        // arena, and so judges the proposals in one program (ADR 0122). Elsewhere a pass costs as much as its tokens one by one.
         const std::uint64_t per         = w.bytesPerExpert;
         const std::uint64_t drafterCost = (w.drafterTrunkCompactBytes > 0 ? w.drafterTrunkCompactBytes : w.drafterTrunkBytes) + w.drafterExpertBytes;
-        const std::uint64_t fastBudget  = trunkOnGpu ? vram : 0;
         const std::uint64_t journal = std::uint64_t{a.drafterDepth} * mixerState;
-        if (request.drafter && a.drafter && !machine.hasGpu && plan.fits && ram >= drafterCost + journal + std::uint64_t{w.expertCount} * per && take(ram, drafterCost)) {
+        // A discrete card computes the experts it lacks where they are in the host, when its link delivers them faster than the processor
+        // computes them. That memory cannot be paged out: a quarter of what is available stays free. An arena of every expert
+        // lets the card keep those it reads (docs/adr/0113); else one of those it lacks, and an eighth more for what the engine places otherwise.
+        const double            linkRate   = machine.pcieGBps * 1.0e9;
+        constexpr std::uint64_t slotMargin = 2 * 4096;   // the arena counts its slots with the whole pages a direct read takes around an expert
+        const auto              arenaFits  = [&](std::uint64_t held) { return held * (per + slotMargin) <= ram && ram - held * (per + slotMargin) >= machine.ramBytes / 4; };
+        const bool              readsHost  = trunkOnGpu && !machine.unified && linkRate > expertRate;
+        // The engine keeps every expert of the drafter on the card beside at least five layers of the others.
+        const std::uint64_t     besides    = a.moeLayers > 0 ? 5 * std::uint64_t{w.expertCount} / a.moeLayers * per : 0;
+        const bool              draftsHere = request.deviceDrafts && readsHost && arenaFits(w.expertCount) && vram >= drafterCost + besides && (vram - drafterCost) / per < w.expertCount;
+        if (request.drafter && a.drafter && plan.fits && draftsHere && take(vram, drafterCost)) {
+            plan.drafter = true;
+            add("Tête MTP (prédiction multi-tokens)", Tier::vram, drafterCost, "au plus " + std::to_string(a.drafterDepth) + " tokens proposés, vérifiés en une passe");
+        }
+        else if (request.drafter && a.drafter && !machine.hasGpu && plan.fits && ram >= drafterCost + journal + std::uint64_t{w.expertCount} * per && take(ram, drafterCost)) {
             plan.drafter = true;
             if (journal > 0 && take(ram, journal)) add("Journal de la prédiction multi-tokens", Tier::ram, journal, "un instantané par proposition");
             add("Tête MTP (prédiction multi-tokens)", Tier::ram, drafterCost, "brouillon de " + std::to_string(a.drafterDepth) + " tokens, vérifié en une passe");
         }
         else if (a.drafter)
             add("Tête MTP (prédiction multi-tokens)", Tier::ssd, drafterCost,
-                machine.hasGpu ? "non chargée : sur GPU, elle ralentit la génération" : "non chargée : elle n'est utile que si tous les experts restent en mémoire avec elle");
+                machine.hasGpu ? "non chargée : sur GPU, elle n'est utile que si la carte lit tous les experts dans une arène, avec Vulkan" : "non chargée : elle n'est utile que si tous les experts restent en mémoire avec elle");
 
         // On one pool, what the device's expert cache takes is taken from the arena the experts on the SSD are read into:
         // the arena comes first (ADR 0027). It is reserved in the pool, not in what a caller lets the device have.
         const bool          someOnSsd   = machine.unified && ram / per < w.expertCount;
-        const std::uint64_t cacheBudget = someOnSsd ? std::min(fastBudget, ram - std::min(ram, unifiedArena)) : fastBudget;
+        const std::uint64_t fastLeft    = trunkOnGpu ? vram : 0;   // the drafter took its part
+        const std::uint64_t cacheBudget = someOnSsd ? std::min(fastLeft, ram - std::min(ram, unifiedArena)) : fastLeft;
         plan.expertsVram = static_cast<std::uint32_t>(std::min<std::uint64_t>(w.expertCount, cacheBudget / per));
         take(vram, std::uint64_t{plan.expertsVram} * per);
         plan.expertsRam = static_cast<std::uint32_t>(std::min<std::uint64_t>(w.expertCount - plan.expertsVram, ram / per));
         plan.expertsSsd = w.expertCount - plan.expertsVram - plan.expertsRam;
-        // A discrete card computes the experts it lacks where they are in the host, when its link delivers them faster than the processor
-        // computes them. That memory cannot be paged out: a quarter of what is available stays free. An arena of every expert
-        // lets the card keep those it reads (docs/adr/0113); else one of those it lacks, and an eighth more for what the engine places otherwise.
-        const double            linkRate   = machine.pcieGBps * 1.0e9;
-        constexpr std::uint64_t slotMargin = 2 * 4096;   // the arena counts its slots with the whole pages a direct read takes around an expert
-        if (trunkOnGpu && !machine.unified && plan.expertsVram > 0 && plan.expertsRam > 0 && plan.expertsSsd == 0 && linkRate > expertRate)
+        if (readsHost && plan.expertsVram > 0 && plan.expertsRam > 0 && plan.expertsSsd == 0)
             for (const std::uint64_t held : {std::uint64_t{w.expertCount}, std::min<std::uint64_t>(w.expertCount, plan.expertsRam + plan.expertsRam / 8)})
-                if (const auto bytes = held * (per + slotMargin); plan.deviceArenaBytes == 0 && bytes <= ram && ram - bytes >= machine.ramBytes / 4) plan.deviceArenaBytes = bytes;
+                if (plan.deviceArenaBytes == 0 && arenaFits(held)) plan.deviceArenaBytes = held * (per + slotMargin);
         take(ram, std::max(plan.deviceArenaBytes, std::uint64_t{plan.expertsRam} * per));
         add("Experts routés · cache GPU", Tier::vram, std::uint64_t{plan.expertsVram} * per, std::to_string(plan.expertsVram) + " experts les plus sollicités");
         if (plan.deviceArenaBytes > 0)
@@ -428,7 +438,7 @@ Plan place(const model::ModelInfo& model, const Machine& machine, const Request&
             plan.notes.push_back(std::to_string(plan.expertsSsd) + " experts restent sur le SSD : environ " + std::to_string(static_cast<int>(plan.hitSsd * 100)) +
                                  " % des lectures d'experts passent par des lectures directes.");
         if (plan.profiled) plan.notes.push_back("Parts des lectures d'experts tirées du profil d'usage mesuré sur ce modèle.");
-        if (plan.drafter && seconds > 0) seconds /= 1.1;   // measured on a Ryzen 9 3900X (README)
+        if (plan.drafter && seconds > 0) seconds /= 1.1;   // measured on a Ryzen 9 3900X (README) and a Radeon AI PRO R9700 (ADR 0122)
     }
     else if (a.family == model::Family::mistralMixture && w.expertCount > 0 && w.bytesPerExpert > 0) {
         // What EngineDense.cpp does: the head, the layers without their experts, then experts fill the card at load; the attention caches and

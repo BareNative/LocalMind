@@ -44,6 +44,7 @@ struct Machine {
 struct Request {
     std::uint64_t contextTokens = settings::defaultContextTokens;
     bool          drafter = true;    // use the multi-token prediction head when the checkpoint has one
+    bool          deviceDrafts = true;   // the device judges the drafter's tokens in one program: of the backends, Vulkan alone
     bool          vision  = false;   // keep the image tower loaded
     /// As engine::LoadOptions::trainedQuantization: without it a dense model keeps its attention cache in FP32.
     bool          trainedQuantization = true;
