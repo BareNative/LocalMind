@@ -73,7 +73,7 @@ Die Oberfläche ist derzeit auf Französisch.
 | CUDA-Engine für NVIDIA-Karten, gewählt mit `--device-api cuda` ([Messungen](inference/cuda.md), auf Französisch) | optional, unter Linux und Windows, gebaut mit `-DLOCALMIND_CUDA=ON`; nur auf einer GeForce RTX 4060 Ti erprobt; kehrt mit Angabe des Grundes zu Vulkan zurück, wenn sie nicht laufen kann |
 | Metal-Engine für Apple-Chips, gewählt mit `--device-api metal` ([Messungen](inference/metal.md), auf Französisch) | standardmäßig gebaut, ab macOS 15; nur auf einem M2 erprobt; kehrt mit Angabe des Grundes zu Vulkan zurück, wenn sie nicht laufen kann |
 | Direct3D-12-Engine für Windows, gewählt mit `--device-api d3d12` ([Messungen](inference/d3d12.md), auf Französisch) | unter Windows standardmäßig gebaut; nur auf einer GeForce RTX 4060 Ti erprobt; kehrt mit Angabe des Grundes zu Vulkan zurück, wenn sie nicht laufen kann |
-| Multi-Token-Vorhersage (MTP): drei Entwurfstoken, die der Rumpf prüft | funktioniert; schneller auf der CPU, ohne Gewinn auf der GPU, wo sie deshalb nicht geladen wird ([ADR 0010](adr/0010-charger-le-drafter-la-ou-il-accelere.md), [ADR 0025](adr/0025-mtp-quand-la-carte-ne-garde-qu-une-partie-des-experts.md)) |
+| Multi-Token-Vorhersage (MTP): drei Entwurfstoken, die der Rumpf prüft | funktioniert; schneller auf der CPU und mit Vulkan auf einer Grafikkarte, die alle Experten im RAM liest; sonst nicht geladen ([ADR 0122](adr/0122-charger-le-drafter-a-cote-d-une-carte-qui-lit-tous-les-experts.md), [ADR 0010](adr/0010-charger-le-drafter-la-ou-il-accelere.md), [ADR 0025](adr/0025-mtp-quand-la-carte-ne-garde-qu-une-partie-des-experts.md)) |
 | SSD-Ebene: Experten, die nicht in den RAM passen, werden per Direktzugriff in eine RAM-Arena gelesen ([ADR 0013](adr/0013-lectures-directes-des-experts.md)) | funktioniert unter Linux, Windows und macOS |
 | Nutzungsprofil der Experten, von Sitzung zu Sitzung gespeichert vom Planer und zum Füllen der Experten-Caches beim Laden verwendet ([ADR 0014](adr/0014-profil-d-usage-des-experts.md)) | funktioniert |
 | Geroutete Experten eines Blocks werden beim Generieren vor seinem Mixer gestartet ([ADR 0015](adr/0015-experts-lances-avant-le-melangeur.md)) | funktioniert; mit GPU 8 bis 14 % mehr Tokens/s, ohne kein Gewinn |
@@ -103,6 +103,9 @@ Mit Multi-Token-Vorhersage (gleiche Maschine, Greedy-Erzeugung von 120 Token, dr
 
 Die GPU-Werte oben sind älter: Seither auf demselben Rechner neu gemessen (160 Token, zwei Prompts), ist die
 Multi-Token-Vorhersage dort zwischen 7 % langsamer und 11 % schneller, also innerhalb der Streuung ([ADR 0036](adr/0036-mtp-sur-gpu-mesures-et-seuil.md)).
+Seitdem ist ein Durchgang ein einziges Programm der Karte: 46 Token/s ohne sie, 49 bis 54 mit ihr bei drei Texten von
+256 Token
+([ADR 0122](adr/0122-charger-le-drafter-a-cote-d-une-carte-qui-lit-tous-les-experts.md)).
 
 Auf einer GeForce RTX 4060 Ti mit 16 GB, deren Speicher ein Sechstel der Experten fasst, läuft ein Durchgang Schicht für
 Schicht mit einem einzigen Vorschlag: Die Multi-Token-Vorhersage ist dort gleichauf mit dem Lesen Token für Token (jeweils

@@ -44,6 +44,7 @@ import lm.hip;
 import lm.json;
 import lm.metal;
 import lm.hw;
+import lm.insight;
 import lm.routes;
 import lm.tokenizer;
 
@@ -297,6 +298,14 @@ void missingOnTheDevice(const lm::model::ModelInfo& info, const Adapter& gpu) {
         options.expertArenaForDevice = true;
         const auto             without = loadAsAsked(info, options);
         expect(beside->description()["expertArenaSlots"].asInt() > 0 && without->description()["expertArenaSlots"].asInt() == 0, "an arena asked for the device alone is given back when it does not read there");
+        // Nor does a drafter nobody asked for stay there; one that was asked for does (docs/adr/0122).
+        options.drafter = options.drafterIfInPlace = true;
+        const auto dropped                         = loadAsAsked(info, options);
+        expect(!dropped->description()["drafter"].asBool(true), "a drafter meant for a device that reads the arena is dropped when it does not");
+        expect(feed(*dropped, ids) == reference, "and the logits are those of an engine without one");
+        options.drafterIfInPlace = false;
+        expect(loadAsAsked(info, options)->description()["drafter"].asBool(false), "a drafter that was asked for stays");
+        options.drafter = false;
         const auto prompt = without->tokenizer().encode("A library opens at nine and closes at five.");
         expect(feed(*without, prompt) == feed(*beside, prompt), "and the logits are those of the mapped files");
     }
@@ -482,6 +491,11 @@ void promptsByGroups(const lm::model::ModelInfo& info, const Adapter& gpu) {
             if (reference.empty()) reference = next;
             expect(next == reference, "the same bits whatever the chunks and the cache");
         }
+        // Who watches the layers has the streams brought back to the host between them (docs/adr/0123).
+        lm::insight::Probe watched(1);
+        engine->setProbe(&watched);
+        expect(after(*engine, 0) == reference, "the same bits when the streams go through the host");
+        engine->setProbe(nullptr);
         engine->setRouteRecorder(nullptr);
         expect(lm::routes::replay(recorder.text()).differences == 0, "what the cache and the arena did replays");
         const auto stats = engine->stats();

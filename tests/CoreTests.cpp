@@ -36,6 +36,7 @@ import lm.kernels;
 import lm.model;
 import lm.openai;
 import lm.plan;
+import lm.settings;
 import lm.tokenizer;
 import lm.util;
 
@@ -212,7 +213,11 @@ const Scenario nanoPlacement{"Placement of Mistral 5 Nano", [] {
                 expect(plan.tokensPerSecond > 0, "speed estimated");
                 expect(machine.expertGBps > 0, "the machine says how fast its processor computes experts");
             }
-            for (const auto& machine : lm::plan::presets()) expect(!lm::plan::place(info, machine).drafter, "no drafter beside a GPU: it slows the generation there");
+            for (const auto& machine : lm::plan::presets()) {
+                const auto placed = lm::plan::place(info, machine);
+                expect(!placed.drafter || placed.deviceArenaBytes >= std::uint64_t{info.weights.expertCount} * info.weights.bytesPerExpert,
+                       "no drafter beside a GPU that does not read every expert in an arena");
+            }
             {
                 constexpr std::uint64_t GiB = std::uint64_t{1} << 30;
                 lm::plan::Machine       cpu;
@@ -228,6 +233,50 @@ const Scenario nanoPlacement{"Placement of Mistral 5 Nano", [] {
             const auto presets = lm::plan::presets();
             expect(lm::plan::place(info, presets[1]).tokensPerSecond > lm::plan::place(info, presets[0]).tokensPerSecond, "32 GiB card beats 16 GiB card");
             expect(lm::plan::place(info, presets[2]).expertsSsd > 0, "a 16 GiB machine streams experts from the SSD");
+        });
+    });
+}};
+
+const Scenario deviceDrafter{"A plan loads the drafter beside a card that reads every expert in an arena", [] {
+    given("Mistral 5 Nano, a 32 GiB card and 80 GiB of memory available", [] {
+        then("the drafter is on the card, and nowhere the card would judge its tokens one layer at a time", [] {
+            constexpr std::uint64_t GiB  = std::uint64_t{1} << 30;
+            const auto              info = nano();
+            lm::plan::Machine       machine;
+            machine.hasGpu = true, machine.vramBytes = 32 * GiB, machine.ramBytes = 80 * GiB;
+            machine.ramGBps = 40, machine.gpuGBps = 150, machine.ssdGBps = 3, machine.expertGBps = 6, machine.pcieGBps = 22;
+            const auto with = lm::plan::place(info, machine), without = lm::plan::place(info, machine, {.drafter = false});
+            expect(with.drafter && with.deviceArenaBytes > 0 && with.vramBytes <= with.vramBudget, "loaded, within the memory of the card");
+            expect(with.expertsVram < without.expertsVram, "it takes the room of some experts");
+            expect(with.tokensPerSecond > without.tokensPerSecond, "and the plan expects more speed");
+            expect(!without.drafter, "a request may leave it out");
+            expect(!lm::plan::place(info, machine, {.deviceDrafts = false}).drafter, "not with an API that has no program for it");
+            lm::plan::Request request;
+            lm::settings::Values values;
+            values.set("deviceApi", "hip");
+            lm::plan::apply(values, request);
+            expect(!request.deviceDrafts, "which HIP is");
+            const auto drafts = [&](const char* id, const lm::Json& value) {
+                lm::settings::Values one;
+                one.set(id, value);
+                lm::plan::Request asked;
+                lm::plan::apply(one, asked);
+                return lm::plan::place(info, machine, asked).drafter;
+            };
+            expect(!drafts("devicePrograms", false) && !drafts("integerExperts", true) && !drafts("missingExperts", "processor"), "nor with the settings a load refuses it for");
+            expect(!drafts("expertRamGiB", 10) && drafts("expertRamGiB", 60), "nor with an arena too small for every expert");
+            auto slow     = machine;
+            slow.pcieGBps = 5;
+            expect(!lm::plan::place(info, slow).drafter, "not behind a link slower than the processor");
+            auto tight     = machine;
+            tight.ramBytes = 52 * GiB;
+            expect(!lm::plan::place(info, tight).drafter, "not when the arena lacks some experts");
+            auto small      = machine;
+            small.vramBytes = 12 * GiB;
+            expect(!lm::plan::place(info, small).drafter, "not on a card with little room for the experts");
+            auto shared    = machine;
+            shared.unified = true;
+            expect(!lm::plan::place(info, shared).drafter, "not on a unified memory");
         });
     });
 }};

@@ -157,7 +157,7 @@ unifiée, l'arène des experts lus sur le SSD garde 1 Gio avant le cache du GPU,
 autant qu'il y tient (ADR 0027). Un expert absent de la VRAM est
 calculé sur place par le CPU, au débit mesuré pour ses produits, ou par une carte dédiée qui le lit dans une arène de la
 mémoire vive, demandée quand le lien est plus rapide et qu'un quart de la mémoire disponible reste libre (ADR 0114). La tête MTP n'est chargée que là où
-elle accélère : calcul sur CPU et tous les experts en mémoire avec elle (ADR 0010). Sur une machine à mémoire unifiée, VRAM et RAM puisent dans le même budget.
+elle accélère : calcul sur CPU et tous les experts en mémoire avec elle (ADR 0010), ou carte dédiée qui les lit tous dans cette arène, avec Vulkan (ADR 0122). Sur une machine à mémoire unifiée, VRAM et RAM puisent dans le même budget.
 
 La vitesse annoncée est une estimation : octets de poids lus par token sur chaque niveau, divisés par le débit du
 niveau. La part des lectures servie par les experts en cache suit une loi tirée des mesures de Strata sur un modèle de
@@ -232,7 +232,9 @@ sortie), et le processeur calcule les experts absents pendant la deuxième (ADR 
 restent décidés token par token. Les produits du tronc lisent les poids une fois pour le bloc là où la carte y gagne
 (ADR 0076). Quand la carte lit elle-même l'arène (ADR 0101), les blocs passent à 2 048 tokens (ADR 0109) : elle calcule alors tous les
 experts, chacun une fois pour les tokens qui l'ont choisi, les absents passant par une petite zone de transit, et le cache
-d'experts ne change qu'une fois par prompt (ADR 0102). Le tronc avance par 256 tokens au plus à l'intérieur d'un bloc, moins si la carte est petite.
+d'experts ne change qu'une fois par prompt (ADR 0102). Le tronc avance par 256 tokens au plus à l'intérieur d'un bloc, moins si la carte est petite. Les flux
+résiduels y restent alors sur la carte du premier bloc du modèle au dernier, et l'hôte ne fait que choisir les experts (ADR 0123). Ce qui suit les experts d'un bloc est enregistré
+pendant que la carte les calcule (ADR 0124).
 
 **Préfixes gardés.** Ce que toutes les conversations d'un client ont en commun (prompt système, outils, réglages : tout ce
 qui précède le premier `[INST]`) est conservé à part, avec les mémoires GDP et les caches d'attention, pour quatre
@@ -309,7 +311,7 @@ près, et les tests exigent le même texte glouton.
    (codes E2M1 doublés en int8, activations int8) comme les noyaux RDNA de l'implémentation de référence.
 2. **Tronc** : fusion des étapes d'une sous-couche sur le GPU pour réduire les allers-retours, noyaux mieux adaptés à
    chaque architecture de GPU.
-3. **Prédiction multi-tokens sur GPU** : à remesurer sur une machine dont la carte garde tous les experts, ou quand le
-   calcul des experts absents coûtera moins qu'aujourd'hui (ADR 0025).
+3. **Prédiction multi-tokens sur GPU** : à mesurer sur une machine dont la carte garde tous les experts, et à porter aux
+   autres API que Vulkan (ADR 0122).
 4. **Anciens modèles Mistral** (denses) pour les petites configurations ; image ; API compatible OpenAI.
 5. Validation sous Windows (RTX 4060 Ti 16 Go) et macOS (M2 16 Go, MoltenVK), puis Strix Halo.

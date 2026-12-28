@@ -1155,6 +1155,7 @@ namespace {
             case Kind::mixStreams: each("mixStreams", n, in(at[0]), in(at[1]), n, factorsOf(step)); return;
             case Kind::writeStreams: each("writeStreams", n, in(at[0]), in(at[1]), n, factorsOf(step)); return;
             case Kind::rmsNorm:
+                if (step.exact) throw std::runtime_error("this device has no exact norm");
                 each("rmsNormSums", (n + 63) / 64, in(at[0]), in(at[2]), n);
                 each("rmsNorm", n, data(step.matrix), in(at[0]), in(at[1]), in(at[2]), n, step.epsilon);
                 return;

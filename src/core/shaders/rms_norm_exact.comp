@@ -1,0 +1,126 @@
+// SPDX-License-Identifier: EUPL-1.2
+// Author: Ambroise Leclerc
+// Created: 2026-12-28
+//
+// LocalMind — shaders
+// Role: rms_norm.comp with the bits of the processor: its sum of squares in pairs of floats, its last bits settled in integers.
+// Thread: GPU invocations (64 per workgroup) | Alloc: none
+// LLM: The bits of lm::kernels::rmsNorm (docs/adr/0123): keep every `precise`, and the integers. Apart from rms_norm.comp, whose bits
+// the driver changes when anything is added to it.
+
+#version 450
+layout(local_size_x = 64) in;
+layout(constant_id = 0) const uint HALTABLE = 0u;   // of a program that stops at its flag
+layout(std430, set = 0, binding = 0) readonly buffer Constants { uint w[]; };   // the gain: BF16, two per word
+layout(std430, set = 0, binding = 1) buffer Work { float s[]; };
+layout(push_constant) uniform Parameters {
+    uint pass;   // 0: one invocation per block of 64 values, two floats each; 1: one per value
+    uint count;
+    uint gainOffset;   // words
+    uint inputAt;
+    uint outputAt;
+    uint partialsAt;
+    float epsilon;
+} p;
+
+float roundBf16(float value) {
+    uint bits = floatBitsToUint(value);
+    if ((bits & 0x7F800000u) == 0x7F800000u) return value;
+    bits += 0x7FFFu + ((bits >> 16) & 1u);
+    return uintBitsToFloat(bits & 0xFFFF0000u);
+}
+
+/// The sum and what it lost, exactly.
+vec2 twoSum(float a, float b) {
+    precise const float sum = a + b;
+    precise const float bb  = sum - a;
+    precise const float lost = (a - (sum - bb)) + (b - bb);
+    return vec2(sum, lost);
+}
+/// `total` + `term`, both a float and a much smaller one.
+vec2 addPair(vec2 total, vec2 term) {
+    const vec2 head = twoSum(total.x, term.x);
+    precise const float tail = head.y + (total.y + term.y);
+    return twoSum(head.x, tail);
+}
+/// `value`, a float of exponent 0 in units of its last bit, times 2^k.
+float scaledBy(uint value, int k) { return uintBitsToFloat(floatBitsToUint(float(value)) + uint(k << 23)); }
+/// Whether a * b < c * 2^shift, with 0 < shift < 32.
+bool productBelow(uint a, uint b, uint c, uint shift) {
+    uint high, low;
+    umulExtended(a, b, high, low);
+    const uint wantedHigh = c >> (32u - shift), wantedLow = c << shift;
+    return high < wantedHigh || (high == wantedHigh && low < wantedLow);
+}
+/// The square root of a normal positive value, then the inverse of one, rounded to the nearest as the processor does. A device only promises
+/// close values, and residues in floats did not survive the compiler of a driver: the last bits are settled in integers. Neither has ties.
+float rootOf(float x) {
+    const uint bits     = floatBitsToUint(x), mantissa = (bits & 0x7FFFFFu) | 0x800000u;
+    const int  exponent = int(bits >> 23) - 150;
+    const int  shift    = 23 + ((exponent - 23) & 1);   // r * r is about mantissa * 2^shift
+    const int  k        = (exponent - shift) / 2;       // exact
+    uint       r        = uint(uintBitsToFloat(floatBitsToUint(sqrt(x)) - uint(k << 23)));
+    for (uint n = 0u; n < 4u && productBelow(2u * r + 1u, 2u * r + 1u, mantissa, uint(shift + 2)); ++n) ++r;
+    for (uint n = 0u; n < 4u && !productBelow(2u * r - 1u, 2u * r - 1u, mantissa, uint(shift + 2)); ++n) --r;
+    return scaledBy(r, k);
+}
+float inverseOf(float x) {
+    const uint bits = floatBitsToUint(x), mantissa = (bits & 0x7FFFFFu) | 0x800000u;
+    const int  k    = 103 - int(bits >> 23);   // the inverse is 2^47 / mantissa, times 2^k
+    uint       q    = uint(uintBitsToFloat(floatBitsToUint(1.0 / x) - uint(k << 23)));
+    for (uint n = 0u; n < 4u && productBelow(2u * q + 1u, mantissa, 0x1000000u, 24u); ++n) ++q;
+    for (uint n = 0u; n < 4u && !productBelow(2u * q - 1u, mantissa, 0x1000000u, 24u); ++n) --q;
+    return scaledBy(q, k);
+}
+/// total / count, rounded to the nearest: the same way, for a count below 2^16.
+float meanOf(vec2 total) {
+    const float close = total.x / float(p.count);
+    const uint  bits = floatBitsToUint(close), of = floatBitsToUint(total.x);
+    const int   apart = int(of >> 23) - int(bits >> 23) + 1;   // a last bit of the total, in halves of one of the mean
+    if (isinf(total.x) || isnan(total.x) || int(bits >> 23) < 32 || apart < 1 || apart > 17) return close;
+    // What is left of the total above m + 1/2 and m - 1/2 last bits, in those halves: small once m is close, so exact in 32 bits that wrap.
+    const uint  whole = ((of & 0x7FFFFFu) | 0x800000u) << apart;
+    const float rest  = total.y * uintBitsToFloat((278u - (bits >> 23)) << 23);
+    uint m = (bits & 0x7FFFFFu) | 0x800000u;
+    for (uint n = 0u; n < 4u; ++n) {
+        const float over = float(int(whole - (2u * m + 1u) * p.count)) + rest;
+        if (over > 0.0 || (over == 0.0 && (m & 1u) != 0u)) { ++m; continue; }
+        const float under = float(int(whole - (2u * m - 1u) * p.count)) + rest;
+        if (under < 0.0 || (under == 0.0 && (m & 1u) != 0u)) { --m; continue; }
+        break;
+    }
+    return uintBitsToFloat((bits & 0x7F800000u) + (m - 0x800000u));
+}
+/// 1 / sqrt(float(total / count) + epsilon), each operation with the bits of the processor.
+float inverseRoot(vec2 total) {
+    const float x = meanOf(total) + p.epsilon;
+    // A sum that overflowed is left to the device: no stream of a model has one.
+    return isinf(x) || isnan(x) ? 1.0 / sqrt(x) : inverseOf(rootOf(x));
+}
+
+void main() {
+    if (HALTABLE != 0u && floatBitsToUint(s[0]) != 0u) return;
+    const uint i     = gl_GlobalInvocationID.x;
+    vec2       total = vec2(0.0);
+    if (p.pass == 0u) {
+        if (i * 64u >= p.count) return;
+        const uint end = min(p.count, i * 64u + 64u);
+        for (uint v = i * 64u; v < end; ++v) {
+            const float x = s[p.inputAt + v];
+            precise const float square = x * x;
+            precise const float lost   = fma(x, x, -square);
+            total = addPair(total, vec2(square, lost));
+        }
+        s[p.partialsAt + 2u * i]      = total.x;
+        s[p.partialsAt + 2u * i + 1u] = total.y;
+        return;
+    }
+    if (i >= p.count) return;
+    const uint blocks = (p.count + 63u) / 64u;
+    for (uint b = 0u; b < blocks; ++b) total = addPair(total, vec2(s[p.partialsAt + 2u * b], s[p.partialsAt + 2u * b + 1u]));
+    const uint  pair = w[p.gainOffset + i / 2u];
+    const float gain = uintBitsToFloat((i & 1u) == 0u ? pair << 16 : pair & 0xFFFF0000u);
+    precise const float scaled = s[p.inputAt + i] * inverseRoot(total);
+    precise const float value  = scaled * gain;
+    s[p.outputAt + i] = roundBf16(value);
+}

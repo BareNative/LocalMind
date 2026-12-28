@@ -126,6 +126,9 @@ namespace {
     const std::uint32_t writeStreamsCode[] = {
 #include "write_streams.spv.inc"
     };
+    const std::uint32_t exactNormCode[] = {
+#include "rms_norm_exact.spv.inc"
+    };
     const std::uint32_t rmsNormCode[] = {
 #include "rms_norm.spv.inc"
     };
@@ -431,6 +434,7 @@ namespace {
             stepPipeline(mixStreamsCode, sizeof mixStreamsCode, mixStep);
             stepPipeline(writeStreamsCode, sizeof writeStreamsCode, writeStep);
             stepPipeline(rmsNormCode, sizeof rmsNormCode, normStep);
+            stepPipeline(exactNormCode, sizeof exactNormCode, exactNormStep);
             stepPipeline(clampedRelu2Code, sizeof clampedRelu2Code, activationStep);
             stepPipeline(addCode, sizeof addCode, addStep);
             stepPipeline(fakeQuantBlocksCode, sizeof fakeQuantBlocksCode, blockQuantStep);
@@ -660,7 +664,7 @@ namespace {
                 if (spare.fence != VK_NULL_HANDLE) vkDestroyFence(device, spare.fence, nullptr);
             }
             for (auto& store : stores) destroy(store.buffer);
-            for (const StepShader& step : {weaveStep, tileStep[0], tileStep[1], tileStep[2], packStep, coopmatStep[0], coopmatStep[1], coopmatStep[2], coopmatStep[3], roundStep, quantStep, convolveStep, recurStep, gateStep, mixStep, writeStep, normStep, activationStep, addStep, rowsStep, layerStep, scoreStep, topStep, attendStep, blockQuantStep, routeStep, mixExpertsStep, expertStep, groupedStep, argsStep, matmulStep, encoderAttendStep}) {
+            for (const StepShader& step : {weaveStep, tileStep[0], tileStep[1], tileStep[2], packStep, coopmatStep[0], coopmatStep[1], coopmatStep[2], coopmatStep[3], roundStep, quantStep, convolveStep, recurStep, gateStep, mixStep, writeStep, normStep, exactNormStep, activationStep, addStep, rowsStep, layerStep, scoreStep, topStep, attendStep, blockQuantStep, routeStep, mixExpertsStep, expertStep, groupedStep, argsStep, matmulStep, encoderAttendStep}) {
                 if (step.pipeline != VK_NULL_HANDLE) vkDestroyPipeline(device, step.pipeline, nullptr);
                 if (step.module != VK_NULL_HANDLE) vkDestroyShaderModule(device, step.module, nullptr);
             }
@@ -961,6 +965,7 @@ namespace {
         }
 
         bool integerDotProduct() const override { return hasIntegerDot; }
+        bool exactNorms() const override { return true; }
         bool productTiles() const override { return hasTiles && (tilesFromOf[0] != 0 || tilesFromOf[1] != 0); }
         std::uint32_t tilesFrom(bool fp8) const override { return hasTiles ? tilesFromOf[fp8 ? 1 : 0] : 0; }
 
@@ -2376,14 +2381,14 @@ namespace {
             case Kind::rmsNorm: {
                 const Matrix&       m      = constants(step.matrix);
                 const std::uint32_t blocks = (n + 63) / 64;
-                const auto          partials = in(at[2], blocks);
+                const auto          partials = in(at[2], step.exact ? 2 * blocks : blocks);
                 apart(partials, {in(at[0], n), in(at[1], n)});
                 if (at[0] != at[1]) apart(in(at[1], n), {in(at[0], n)});
                 for (std::uint32_t pass = 0; pass < 2; ++pass) {
                     if (!recording.makes(pass)) continue;
                     if (pass == 0) order(recording, {in(at[0], n)}, {partials});
                     else order(recording, {in(at[0], n), partials}, {in(at[1], n)});
-                    dispatch(recording, normStep.pipeline, m.arena, {pass, n, m.wordOffset, at[0], at[1], at[2], bits(step.epsilon)}, pass == 0 ? blocks : n);
+                    dispatch(recording, (step.exact ? exactNormStep : normStep).pipeline, m.arena, {pass, n, m.wordOffset, at[0], at[1], at[2], bits(step.epsilon)}, pass == 0 ? blocks : n);
                 }
                 return;
             }
@@ -3012,7 +3017,7 @@ namespace {
         StepShader                       packStep, coopmatStep[4];   // pack_tokens, then coopmat_bf16, coopmat_fp8, coopmat_int8 and gdp_recur_wide: none where the driver lacks their types
         std::uint32_t                    subgroupLanes = 0;           // the invocations of a subgroup of those
         std::uint32_t                    tilesFromOf[3] = {Program::tilesFrom, Program::tilesFrom, Program::tilesFrom};   // BF16, FP8, whole numbers: the fewest tokens of a tile; 0: never
-        StepShader                       roundStep, quantStep, convolveStep, recurStep, gateStep, mixStep, writeStep, normStep, activationStep, addStep, rowsStep, layerStep, scoreStep, topStep, attendStep, blockQuantStep, routeStep, mixExpertsStep, expertStep, groupedStep, argsStep, matmulStep, encoderAttendStep;
+        StepShader                       roundStep, quantStep, convolveStep, recurStep, gateStep, mixStep, writeStep, normStep, exactNormStep, activationStep, addStep, rowsStep, layerStep, scoreStep, topStep, attendStep, blockQuantStep, routeStep, mixExpertsStep, expertStep, groupedStep, argsStep, matmulStep, encoderAttendStep;
         Buffer                           encoder, encoderUpload, encoderDownload;
         std::uint8_t *                   encoderSent = nullptr, *encoderReceived = nullptr;
         VkDescriptorSet                  encoderSet = VK_NULL_HANDLE;

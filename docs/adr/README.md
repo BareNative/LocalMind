@@ -140,4 +140,7 @@ qui suit les choix existants n'en demande pas.
 | [0119](0119-faire-les-comptes-pendant-que-la-carte-calcule.md) | Faire les comptes d'une passe pendant que la carte calcule la tête | proposée |
 | [0120](0120-arrondir-sur-un-octet-les-matrices-bf16-de-la-carte.md) | Proposer d'arrondir sur un octet les matrices BF16 de la carte | proposée |
 | [0121](0121-charger-une-fois-par-tete-ce-que-ses-valeurs-partagent.md) | Charger une fois par tête ce que ses valeurs pondérées partagent | proposée |
+| [0122](0122-charger-le-drafter-a-cote-d-une-carte-qui-lit-tous-les-experts.md) | Charger le drafter à côté d'une carte qui lit tous les experts | proposée |
+| [0123](0123-garder-sur-la-carte-les-flux-d-un-prompt.md) | Garder sur la carte les flux résiduels d'un prompt | proposée |
+| [0124](0124-enregistrer-la-suite-d-un-bloc-pendant-le-calcul-de-ses-experts.md) | Enregistrer la suite d'un bloc pendant le calcul de ses experts | proposée |
 | [0127](0127-donner-aux-tests-le-seuil-des-tuiles.md) | Donner aux tests le seuil des tuiles, et lancer les scénarios côte à côte | proposée |
