@@ -201,7 +201,7 @@ class Comparison(unittest.TestCase):
         whole = self.judged()
         part = lambda document, first: {**document, "texts": [t for t in document["texts"] if (t["name"] in kept) == first]}
         earlier, later = {**part(whole, True), "answersTo": content, "workload": {"version": 1}}, part(whole, False)
-        control = [t for t in whole["texts"] if t["name"] in ("french-1", "code-17")]
+        control = [t for t in whole["texts"] if t["name"] in ("french-1", "prose-9", "code-17")]
         later["texts"] = control + later["texts"]
         both = pairs.with_earlier(later, earlier, ("other", "mine"))
         self.assertEqual(pairs.as_good(both, "other", "mine")["texts"], 60)
@@ -213,7 +213,9 @@ class Comparison(unittest.TestCase):
                            ({"context": {"model": {**CHECKPOINT, "revision": "2"}}}, "another model"), ({"context": {}}, "another model")):
             self.assertRaisesRegex(SystemExit, why, pairs.with_earlier, later, {**earlier, **wrong}, ("other", "mine"))
         new = later["texts"][len(control):]
-        self.assertRaisesRegex(SystemExit, "none of the earlier answers", pairs.with_earlier, {**later, "texts": new}, earlier, ("other", "mine"))
+        for few, why in (([], "code, french, prose"), ([t for t in control if t["name"] != "prose-9"], "in: prose"), ([{**t, "arm": "third"} for t in control], "code, french, prose")):
+            third = {**earlier, "texts": earlier["texts"] + [{**t, "arm": "third"} for t in control]}
+            self.assertRaisesRegex(SystemExit, why, pairs.with_earlier, {**later, "texts": few + new}, third, ("other", "mine"))
         for wrong in ({"regret": control[0]["regret"] + 1e-9}, {"right": not control[0]["right"]}):
             self.assertRaisesRegex(SystemExit, "does not give", pairs.with_earlier, {**later, "texts": [{**control[0], **wrong}, *new]}, earlier, ("other", "mine"))
 

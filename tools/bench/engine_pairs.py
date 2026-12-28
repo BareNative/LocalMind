@@ -475,8 +475,9 @@ def with_earlier(judged, earlier, names):
     # Nothing in these files tells one build of the judge from another: what the later one says of answers already judged does.
     control = [t for t in judged["texts"] if t["name"] in kept]
     before = {(t["arm"], t["name"]): [t.get(k) for k in FIGURES] for t in earlier["texts"]}
-    if not control:
-        raise SystemExit("the later judge read none of the earlier answers again")
+    # Of either engine: the judge is not told whose answer it reads. Of every family: they do not take the same paths of the tokenizer.
+    if missing := sorted({n.split("-")[0] for n in kept} - {t["name"].split("-")[0] for t in control if t["arm"] in names}):
+        raise SystemExit(f"the later judge read no earlier answer of these engines again in: {', '.join(missing)}")
     if any(before.get((t["arm"], t["name"])) != [t.get(k) for k in FIGURES] for t in control):
         raise SystemExit("the later judge does not give the figures of the earlier one")
     sides = [{a["name"]: identity(a) for a in document["arms"]} for document in (earlier, judged)]
