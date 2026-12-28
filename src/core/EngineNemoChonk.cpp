@@ -2767,9 +2767,11 @@ namespace {
         const float            lowered = 0;
         // Each token has its share of the places where experts of the host are kept: with one count for all, their experts would be computed one
         // token after the other (docs/adr/0116).
-        const std::uint32_t keptPerToken = keepsRead ? device->keptExperts() / n : 0;
+        const std::uint32_t keptPlaces = keepsRead ? device->keptExperts() : 0;
+        const auto          placesFrom = [&](std::uint32_t t) { return static_cast<std::uint32_t>(std::uint64_t{keptPlaces} * t / n); };
         std::vector<float>  firstPlaces(count);
-        for (std::uint32_t t = 0; t < n; ++t) firstPlaces[t] = std::bit_cast<float>(t * keptPerToken);
+        for (std::uint32_t t = 0; t < n; ++t)   // a share may be empty, when the device had little room: noSlot is past every end
+            firstPlaces[t] = std::bit_cast<float>(placesFrom(t) == placesFrom(t + 1) ? compute::Device::noSlot : placesFrom(t));
         const auto             routed  = [&](compute::Program& program, const Block& b, std::size_t i, compute::Address in, compute::Address out) {
             program.matmat(b.gate.onDevice, in, logitsAt, n);
             program.matmat(b.down.onDevice, in, latentAt, n, 0, 0, 0, true);
@@ -2777,7 +2779,7 @@ namespace {
             program.upload(table.data() + i * g.experts, tableAt, experts);
             // The flag says which token of which block lacks an expert, the first one.
             program.route(b.biases, logitsAt, experts, k, g.biasOnScores, g.routedScale, tableAt, chosenAt, u(i) * n + 1, false, n);
-            for (std::uint32_t t = 0; t < n; ++t) program.routedProducts(chosenAt + t * 3 * k, k, latentAt + t * latent, hiddenAt + t * k * hidden, outputsAt + t * k * latent, expertScratchAt + t * room, keepsRead ? keptAt + t * k : 0, keptCountAt + t, (t + 1) * keptPerToken);
+            for (std::uint32_t t = 0; t < n; ++t) program.routedProducts(chosenAt + t * 3 * k, k, latentAt + t * latent, hiddenAt + t * k * hidden, outputsAt + t * k * latent, expertScratchAt + t * room, keepsRead ? keptAt + t * k : 0, keptCountAt + t, placesFrom(t + 1));
             for (std::uint32_t t = 0; t < n; ++t) program.mixExperts(chosenAt + t * 3 * k, outputsAt + t * k * latent, k, latent, mixedAt + t * latent);
             for (std::uint32_t t = 0; t < n; ++t) program.rmsNorm(b.latentGain, mixedAt + t * latent, latentNormedAt + t * latent, latentPartialsAt + t * latentPartials, latent, g.normEpsilon);
             program.abreast(n);

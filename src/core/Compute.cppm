@@ -217,7 +217,7 @@ public:
     /// dispatches of the arenas that hold the chosen experts. Float experts only.
     /// `kept`, when not zero: for each expert read in the host, the slot of Device::keepExperts() that received it on the way, or
     /// Device::noSlot; `next` is the first one free, which the program sets before its first use, and `end` where they stop (0: at the last
-    /// one, Device::keptExperts()). Steps that share a `next` run one after the other: tokens computed together each have their own.
+    /// one, Device::keptExperts()); a `next` of noSlot keeps none. Steps that share a `next` run one after the other: tokens computed together each have their own.
     void routedProducts(Address chosen, std::uint32_t k, Address latent, Address hidden, Address outputs, Address scratch, Address kept = 0, Address next = 0, std::uint32_t end = 0) {
         add({.kind = Kind::routedProducts, .at = {chosen, latent, hidden, outputs, scratch, kept, next, end}, .count = k});
     }

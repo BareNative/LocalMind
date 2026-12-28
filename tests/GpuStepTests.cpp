@@ -627,6 +627,14 @@ void routedSublayer(lm::compute::Device& device) {
             for (const float at : kept)
                 if (std::bit_cast<std::uint32_t>(at) != lm::compute::Device::noSlot) taken.push_back(std::bit_cast<std::uint32_t>(at));
             expect(taken == std::vector<std::uint32_t>{1, 2}, "a share of the places holds no more than its own");
+            const auto  none = std::bit_cast<float>(lm::compute::Device::noSlot);
+            lm::compute::Program empty;
+            empty.upload(&zero, 0, 1);
+            empty.upload(&none, keptCountAt, 1);
+            empty.routedProducts(chosenAt, chosen, inputAt, hiddenAt, outputsAt, scratchAt, keptAt, keptCountAt);
+            empty.download(keptAt, kept.data(), chosen);
+            device.run(empty);
+            expect(std::ranges::all_of(kept, [](float at) { return std::bit_cast<std::uint32_t>(at) == lm::compute::Device::noSlot; }), "an empty share keeps none");
             runWith(9, true);   // as before
             expect(std::ranges::equal(std::as_bytes(std::span(kept)), std::as_bytes(std::span(whichWere))), "and all of them are there again");
         }
