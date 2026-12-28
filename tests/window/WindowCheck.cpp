@@ -48,7 +48,12 @@ bool discreetWindow() {
     return value && std::string_view(value) == "1";
 }
 
-/// The window of the application, opened as the application opens it unless it was asked to be discreet.
+/// How long the web engine may take to start. The 30 s of WebFront are for a person who waits; the first start of WebView2 on a
+/// runner took up to 25 s and still succeeded, and a slow engine is not what this check looks for.
+constexpr auto engineStart = 120s;
+
+/// The window of the application, opened as the application opens it but for the time its engine has to start, and unless it was
+/// asked to be discreet.
 struct Frontend : lm::app::WindowFrontend {
     using Base = lm::app::WindowFrontend;
     using Base::open;
@@ -58,22 +63,26 @@ struct Frontend : lm::app::WindowFrontend {
     }
 
 private:
-    // A template, so that a WebFront without this option still compiles.
+    // A template, so that a WebFront without these options still compiles.
     template <typename Native>
     static void openWith(std::string_view address, std::string_view port, std::string_view page, const webfront::ContentPolicy& policy,
                          const webfront::WindowOptions& window, const webfront::ViewLaunch& launch) {
-        if (discreetWindow()) {
-            if constexpr (requires { Native::startingOptions().discreet; }) {
-                auto options          = Native::startingOptions();
-                options.contentPolicy = policy;
-                options.window        = window;
-                options.launch        = launch;
-                options.discreet      = true;
-                return Native::open(address, port, page, options);
+        if constexpr (requires { Native::startingOptions(); }) {
+            auto options          = Native::startingOptions();
+            options.contentPolicy = policy;
+            options.window        = window;
+            options.launch        = launch;
+            if constexpr (requires { options.startupTimeout; }) options.startupTimeout = engineStart;
+            if (discreetWindow()) {
+                if constexpr (requires { options.discreet; }) options.discreet = true;
+                else std::puts("window check: this WebFront has no discreet window, it will show");
             }
-            std::puts("window check: this WebFront has no discreet window, it will show");
+            Native::open(address, port, page, options);
         }
-        Native::open(address, port, page, policy, window, launch);
+        else {
+            if (discreetWindow()) std::puts("window check: this WebFront has no discreet window, it will show");
+            Native::open(address, port, page, policy, window, launch);
+        }
     }
 };
 
@@ -155,7 +164,7 @@ struct Check {
     }
 
     void drive(std::chrono::seconds answerTimeout) {
-        const auto ready = reports.next("ready", 60s);
+        const auto ready = reports.next("ready", engineStart + 60s);   // the engine, then the page
         expect(!ready.empty(), "the page loaded and connected");
         if (ready.empty()) return;
         const auto chat = reports.next("chat", answerTimeout);

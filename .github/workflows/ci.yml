@@ -288,6 +288,8 @@ jobs:
         timeout-minutes: 10
         env:
           LOCALMIND_MOCK_DELAY_MS: '30'
+          # The log then says how far a web engine that is slow, or never answers, got, and when.
+          WEBFRONT_STARTUP_TRACE: '1'
         run: |
           if [ "$RUNNER_OS" = Linux ]; then
             # WebKitGTK's sandbox needs user namespaces, which the AppArmor policy of the runner restricts.
