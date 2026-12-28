@@ -1451,7 +1451,7 @@ namespace {
             std::size_t    sent     = 0;
             for (const auto& step : program.steps()) {
                 if (step.kind == Program::Kind::upload && step.count != 0) {
-                    std::memcpy(uploadData + sent, step.from, std::size_t{step.count} * sizeof(float));
+                    kernels::copyFloats(uploadData + sent, step.from, step.count);
                     sent += step.count;
                 }
                 if (step.kind == Program::Kind::download && step.count != 0) run.to.emplace_back(step.to, step.count);
@@ -1526,7 +1526,7 @@ namespace {
             const auto copy = [this](const Run& run, const float* from) {
                 const double began = util::seconds();
                 for (const auto& [to, count] : run.to) {
-                    std::memcpy(to, from, std::size_t{count} * sizeof(float));
+                    kernels::copyFloats(to, from, count);
                     from += count;
                 }
                 done.readback += util::seconds() - began;

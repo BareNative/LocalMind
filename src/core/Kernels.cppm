@@ -43,6 +43,8 @@ export namespace lm::kernels {
 /// Runs fn(begin, end) over [0, count) split between the worker threads; returns when every part is done.
 /// `grain`: smallest range worth a thread.
 void parallelFor(std::size_t count, std::size_t grain, const std::function<void(std::size_t, std::size_t)>& fn);
+/// memcpy of `count` floats, by several threads when they are many: what a prompt exchanges with a device takes one core for long.
+void copyFloats(float* to, const float* from, std::size_t count);
 /// Number of threads parallelFor uses (the physical cores by default); 0 restores the default.
 void     setThreads(unsigned count);
 unsigned threads();
@@ -643,6 +645,11 @@ using namespace detail;
 
 void parallelFor(std::size_t count, std::size_t grain, const std::function<void(std::size_t, std::size_t)>& fn) {
     Pool::instance().run(count, grain, fn);
+}
+void copyFloats(float* to, const float* from, std::size_t count) {
+    constexpr std::size_t grain = 65536;   // 256 KiB
+    if (count < 4 * grain) std::memcpy(to, from, count * sizeof(float));
+    else parallelFor(count, grain, [&](std::size_t begin, std::size_t end) { std::memcpy(to + begin, from + begin, (end - begin) * sizeof(float)); });
 }
 void setThreads(unsigned count) {
     Pool::instance().resize(count);
