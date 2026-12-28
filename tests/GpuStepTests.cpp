@@ -500,6 +500,48 @@ void routedSublayer(lm::compute::Device& device) {
     runWith(0);
     expect(std::bit_cast<std::uint32_t>(flag[0]) == 0 && difference(expected.data(), got.data(), latent) < 1e-2, "a program after a stopped one runs");
 
+    // Three tokens in one step choose what each chooses alone, and the flag names the first that lacks an expert.
+    {
+        constexpr std::uint32_t tokens = 3;
+        const auto              severalAt = hiddenAt, choicesAt = outputsAt;   // free here
+        std::vector<float>      several(tokens * experts), choices(tokens * 3 * chosen), alone(tokens * 3 * chosen);
+        for (std::uint32_t t = 0; t < tokens; ++t)
+            for (std::uint32_t e = 0; e < experts; ++e) several[t * experts + e] = logits[(e + 5 * t) % experts];
+        const auto choose = [&](bool together, std::vector<float>& into) {
+            std::memcpy(tableBits.data(), table.data(), experts * 4);
+            lm::compute::Program program;
+            program.upload(&zero, 0, 1);
+            program.upload(several.data(), severalAt, tokens * experts);
+            program.upload(tableBits.data(), tableAt, experts);
+            program.stopAtFlag();
+            if (together) program.route(biases, severalAt, experts, chosen, true, scale, tableAt, choicesAt, 7, false, tokens);
+            else
+                for (std::uint32_t t = 0; t < tokens; ++t) program.route(biases, severalAt + t * experts, experts, chosen, true, scale, tableAt, choicesAt + t * 3 * chosen, 0);
+            program.download(0, flag.data(), 1);
+            program.download(choicesAt, into.data(), tokens * 3 * chosen);
+            device.run(program);
+        };
+        choose(false, alone);
+        choose(true, choices);
+        const auto bitsOf = [](std::span<const float> of) { return std::as_bytes(of); };
+        expect(std::ranges::equal(bitsOf(alone), bitsOf(choices)) && std::bit_cast<std::uint32_t>(flag[0]) == 0, "tokens routed in one step choose what each chooses alone");
+        const auto choiceOf = [&](std::uint32_t t) {
+            std::set<std::uint32_t> out;
+            for (std::uint32_t j = 0; j < chosen; ++j) out.insert(std::bit_cast<std::uint32_t>(alone[(t * 3) * chosen + j]));
+            return out;
+        };
+        const auto of0 = choiceOf(0), of1 = choiceOf(1), of2 = choiceOf(2);
+        for (const auto e : of2) table[e] = 0xFFFFFFFFU;
+        for (const auto e : of1) table[e] = 0xFFFFFFFFU;
+        for (const auto e : of0) table[e] = e;
+        const bool lacks = std::ranges::any_of(of1, [&](auto e) { return !of0.contains(e); });
+        choose(true, choices);
+        expect(lacks && std::bit_cast<std::uint32_t>(flag[0]) == 8, "the flag names the first token that lacks an expert");
+        expect(std::ranges::equal(bitsOf(choices).first(chosen * 4), bitsOf(alone).first(chosen * 4)) && std::ranges::equal(bitsOf(choices).subspan(3 * chosen * 4, chosen * 4), bitsOf(alone).subspan(3 * chosen * 4, chosen * 4)),
+               "which has chosen, like those before it");
+        std::iota(table.begin(), table.end(), 0U);
+    }
+
     // Experts given in place of those the router chooses, with the weights its logits give them.
     if (device.imposesRoutes()) {
         const std::vector<std::uint32_t> other{order[1], (order[0] + 1) % experts, order[4], order[0], order[2]};
@@ -568,9 +610,34 @@ void routedSublayer(lm::compute::Device& device) {
         table[order[0]] = order[0];
         runWith(9, true);
         expect(got == fromCache, "an expert kept as it is read gives the same bits");
+        expect(std::ranges::all_of(kept, [&](float at) { return std::bit_cast<std::uint32_t>(at) == lm::compute::Device::noSlot || std::bit_cast<std::uint32_t>(at) < chosen - 1; }), "in the first places");
         std::set<std::uint32_t> places;
         for (std::uint32_t k = 1; k < chosen; ++k) places.insert(std::bit_cast<std::uint32_t>(kept[k]));
         expect(std::bit_cast<std::uint32_t>(kept[0]) == lm::compute::Device::noSlot && places.size() == chosen - 1 && *places.rbegin() < device.keptExperts(), "each expert of the host has a place of its own, one of the cache none");
+        {   // a share of the places: they start where the program says, and stop there
+            const auto  first = std::bit_cast<float>(1U);
+            const auto  whichWere = kept;
+            lm::compute::Program program;
+            program.upload(&zero, 0, 1);
+            program.upload(&first, keptCountAt, 1);
+            program.routedProducts(chosenAt, chosen, inputAt, hiddenAt, outputsAt, scratchAt, keptAt, keptCountAt, 3);
+            program.download(keptAt, kept.data(), chosen);
+            device.run(program);
+            std::vector<std::uint32_t> taken;
+            for (const float at : kept)
+                if (std::bit_cast<std::uint32_t>(at) != lm::compute::Device::noSlot) taken.push_back(std::bit_cast<std::uint32_t>(at));
+            expect(taken == std::vector<std::uint32_t>{1, 2}, "a share of the places holds no more than its own");
+            const auto  none = std::bit_cast<float>(lm::compute::Device::noSlot);
+            lm::compute::Program empty;
+            empty.upload(&zero, 0, 1);
+            empty.upload(&none, keptCountAt, 1);
+            empty.routedProducts(chosenAt, chosen, inputAt, hiddenAt, outputsAt, scratchAt, keptAt, keptCountAt);
+            empty.download(keptAt, kept.data(), chosen);
+            device.run(empty);
+            expect(std::ranges::all_of(kept, [](float at) { return std::bit_cast<std::uint32_t>(at) == lm::compute::Device::noSlot; }), "an empty share keeps none");
+            runWith(9, true);   // as before
+            expect(std::ranges::equal(std::as_bytes(std::span(kept)), std::as_bytes(std::span(whichWere))), "and all of them are there again");
+        }
         std::vector<lm::compute::Device::KeptExpert> stay;
         for (std::uint32_t k = 1; k < chosen; ++k) stay.push_back({std::bit_cast<std::uint32_t>(kept[k]), order[k], k == 1 ? blocks[order[1]] : nullptr});
         stay.push_back({std::bit_cast<std::uint32_t>(kept[2]), order[1], blocks[order[2]]});
