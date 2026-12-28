@@ -13,6 +13,7 @@
 #include <fstream>
 #include <future>
 #include <memory>
+#include <random>
 #include <string>
 #include <system_error>
 #include <thread>
@@ -32,11 +33,12 @@ using lm::Json;
 
 namespace {
 
-/// A temporary folder: `shared` is given to the tools, its neighbour `secret.txt` must stay out of reach.
+/// A temporary folder: `shared` is given to the tools, its neighbour `secret.txt` must stay out of reach. Its name is drawn, as CTest
+/// runs scenarios side by side.
 struct Sandbox {
     std::filesystem::path base, shared;
     Sandbox() {
-        base   = std::filesystem::temp_directory_path() / ("localmind-tools-" + std::to_string(std::chrono::steady_clock::now().time_since_epoch().count()));
+        base   = std::filesystem::temp_directory_path() / ("localmind-tools-" + std::to_string(std::random_device{}()));
         shared = base / "shared";
         std::filesystem::create_directories(shared / "notes");
         write(shared / "hello.txt", "Bonjour, \xC3\xA9t\xC3\xA9\n");
@@ -46,6 +48,12 @@ struct Sandbox {
     ~Sandbox() {
         std::error_code ignored;
         std::filesystem::remove_all(base, ignored);
+    }
+    /// What the system says of a path of the shared folder, for the message of a check: the tools do not tell why they refuse one.
+    std::string state(const std::string& name) const {
+        std::error_code ec;
+        const auto      type = std::filesystem::symlink_status(shared / name, ec).type();
+        return name + " has type " + std::to_string(static_cast<int>(type)) + ", error " + std::to_string(ec.value()) + " " + ec.message();
     }
     static void write(const std::filesystem::path& path, const std::string& content) { std::ofstream(path, std::ios::binary) << content; }
 };
@@ -89,9 +97,10 @@ const Scenario reading{"The file tools list and read the shared folder", [] {
             expect(tools.definitions().items().size() == 3 && tools.has("read_file"), "the date, the listing and the reading are offered");
             const auto root = tools.run("list_directory", "{}");
             expect(root.ok && root.content == "hello.txt\nnotes/\n", "the listing of the folder itself needs no path");
-            expect(tools.run("list_directory", arguments("notes")).content == "a.md\n", "a subfolder is listed by its path");
+            const auto notes = tools.run("list_directory", arguments("notes"));
+            expect(notes.content == "a.md\n", ("a subfolder is listed by its path; the answer was: " + notes.content + "; now " + box.state("notes")).c_str());
             const auto file = tools.run("read_file", arguments("hello.txt"));
-            expect(file.ok && !file.truncated && file.content == "Bonjour, \xC3\xA9t\xC3\xA9\n", "the file is given as it is");
+            expect(file.ok && !file.truncated && file.content == "Bonjour, \xC3\xA9t\xC3\xA9\n", ("the file is given as it is; the answer was: " + file.content + "; now " + box.state("hello.txt")).c_str());
         });
     });
 }};

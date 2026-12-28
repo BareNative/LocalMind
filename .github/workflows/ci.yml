@@ -85,9 +85,11 @@ jobs:
 
       - name: Set up cppmcache
         id: cppmcache
-        uses: ambroise-leclerc/cppmcache@v0.7.0
+        uses: ambroise-leclerc/cppmcache@v0.8.0
         with:
           compiler: ${{ matrix.compiler }}
+          # The Linux jobs share a compiler: with one key, the first to finish would save its cache and the others lose theirs.
+          cache-key: ${{ matrix.name }}
           # Pull requests restore what the branch they target saved and save nothing.
           save: develop
 
@@ -169,7 +171,7 @@ jobs:
 
       - name: Test
         shell: bash
-        run: ctest --test-dir build --output-on-failure -C Release
+        run: ctest --test-dir build --output-on-failure -C Release -j 4
 
       # The integer kernels are chosen from the processor of the machine, whatever the build was tuned for: this says which
       # of them the runner has, checked them, and what each takes for one expert. The float product printed beside them
@@ -243,38 +245,18 @@ jobs:
         shell: bash
         run: |
           VK_DRIVER_FILES=/usr/share/vulkan/icd.d/lvp_icd.json vulkaninfo --summary | grep -E "deviceName|deviceType"
-          VK_DRIVER_FILES=/usr/share/vulkan/icd.d/lvp_icd.json LOCALMIND_TEST_SOFTWARE_GPU=1 build/localmind_tests --exact "Vulkan products against the CPU" | tee lavapipe.log
-          grep -q "^GPU product on llvmpipe" lavapipe.log
-          grep -q "^GPU experts: " lavapipe.log
-          grep -q "^GPU integer experts: " lavapipe.log
-          VK_DRIVER_FILES=/usr/share/vulkan/icd.d/lvp_icd.json LOCALMIND_TEST_SOFTWARE_GPU=1 build/localmind_tests --exact "The integer experts give the same outputs token by token, in chunks and through the arena" | tee lavapipe-integer.log
-          grep -q "^integer experts on llvmpipe" lavapipe-integer.log
-          VK_DRIVER_FILES=/usr/share/vulkan/icd.d/lvp_icd.json LOCALMIND_TEST_SOFTWARE_GPU=1 build/localmind_tests --exact "A dense model split between the device and the CPU computes what the CPU computes" | tee lavapipe-dense.log
-          grep -q "^GPU dense on llvmpipe" lavapipe-dense.log
-          VK_DRIVER_FILES=/usr/share/vulkan/icd.d/lvp_icd.json LOCALMIND_TEST_SOFTWARE_GPU=1 build/localmind_tests --exact "The engine reading experts through the arena computes what the mapped one does"
-          for scenario in "Routed experts in one GPU program compute what the CPU computes" "Experts grouped by token in a GPU program give each token the bits it has alone" "A sparse attention in GPU programs computes what the CPU computes" "A feed-forward sublayer in one GPU program computes what the CPU computes" "The activation in a GPU program gives the bits of the CPU for every BF16 value" "A GDP mixer in one GPU program computes what the CPU computes" "The steps of a GPU program see what the steps before them wrote" "A GPU device refuses what a binding or a 32-bit address cannot hold" "A matrix larger than a binding gives the products of the CPU in runs of rows" "Programs submitted without waiting give their downloads when their ticket is waited for" "A GPU program prepared while another one runs gives what it gives when submitted at once" "The products are those of the CPU whatever the rows a workgroup computes" "The products of several tokens are the same when a matrix larger than a binding is held in runs of rows" "The products of several tokens in one GPU step are those of the CPU for each token"; do
-            VK_DRIVER_FILES=/usr/share/vulkan/icd.d/lvp_icd.json LOCALMIND_TEST_SOFTWARE_GPU=1 build/localmind_tests --exact "$scenario" | tee lavapipe-steps.log
-            grep -q "^GPU steps on llvmpipe" lavapipe-steps.log
-          done
-          # The last scenario of the list is that of the tiles: lavapipe must have taken them, not a product per token.
-          grep -q "^GPU tiles on llvmpipe" lavapipe-steps.log
-          VK_DRIVER_FILES=/usr/share/vulkan/icd.d/lvp_icd.json LOCALMIND_TEST_SOFTWARE_GPU=1 build/localmind_tests --exact "The mixers on the GPU read tokens as the CPU engine does" | tee lavapipe-programs.log
-          grep -q "^GPU programs on llvmpipe" lavapipe-programs.log
-          for scenario in "The products of a prompt on a GPU give a token the same bits in any chunk" "What follows a prompt read on a GPU does not depend on how the prompt was cut" "A GPU that computes the experts its cache lacks gives the same tokens whatever the size of the cache" "A GPU that computes every expert of a prompt gives the same bits whatever the chunks and the cache" "A GPU gives the tokens it judges together the logits each has alone" "A GPU program recorded before its token is known gives the same tokens"; do
-            VK_DRIVER_FILES=/usr/share/vulkan/icd.d/lvp_icd.json LOCALMIND_TEST_SOFTWARE_GPU=1 build/localmind_tests --exact "$scenario" | tee lavapipe-prompts.log
-            grep -q "^GPU .* on llvmpipe" lavapipe-prompts.log
-          done
-          VK_DRIVER_FILES=/usr/share/vulkan/icd.d/lvp_icd.json LOCALMIND_TEST_SOFTWARE_GPU=1 build/localmind_tests --exact "The GPU engine against the CPU on a synthetic checkpoint" | tee lavapipe-engine.log
-          grep -q "^GPU engine on llvmpipe" lavapipe-engine.log
-          VK_DRIVER_FILES=/usr/share/vulkan/icd.d/lvp_icd.json LOCALMIND_TEST_SOFTWARE_GPU=1 build/localmind_tests --exact "A device copies what the host wrote in the memory it imports or allocates for it" | tee lavapipe-import.log
-          grep -q "^host import on llvmpipe" lavapipe-import.log
+          .github/scripts/test-lavapipe.sh build/localmind_tests
 
       # The OpenAI client holds conversations with the server and a scripted model (the real tokenizer, canned answers): on the
       # local machine without a token, with a token that was given, and beyond the local machine, where the server makes one up.
-      - name: OpenAI client against the HTTP API
+      # The comparison between servers runs beside it, on servers made up by its tests: neither a model nor a card, and little
+      # but waiting.
+      - name: OpenAI client against the HTTP API, paired comparison of servers
         if: runner.os == 'Linux'
         shell: bash
         run: |
+          python3 tools/bench/test_engine_pairs.py > pairs.log 2>&1 &
+          pairs=$!
           python3 -m venv "$RUNNER_TEMP/client"
           "$RUNNER_TEMP/client/bin/pip" install --quiet openai
           client="$RUNNER_TEMP/client/bin/python"
@@ -294,15 +276,10 @@ jobs:
           [ -n "$token" ] || { echo "the server beyond the local machine showed no token"; status=1; }
           "$client" tools/check_openai_client.py http://127.0.0.1:9113/v1 --api-key "$token" --expect-token || status=1
           "$client" tools/check_openai_client.py http://127.0.0.1:9114/v1 --cancel || status=1
+          wait "$pairs" || { echo "the paired comparison of servers failed"; status=1; }
           kill $(jobs -p) || true
-          tail -n +1 server-*.log
+          tail -n +1 server-*.log pairs.log
           exit "$status"
-
-      # The comparison between servers, on servers made up by its tests: neither a model nor a card.
-      - name: Paired comparison of servers
-        if: runner.os == 'Linux'
-        shell: bash
-        run: python3 tools/bench/test_engine_pairs.py
 
       # The native window on the real application, with a scripted model: it opens, a message sent from the page is answered
       # piece by piece, the page follows two resizes, and it closes. The captures are kept to be looked at.
@@ -465,9 +442,10 @@ jobs:
 
       - name: Set up cppmcache
         id: cppmcache
-        uses: ambroise-leclerc/cppmcache@v0.7.0
+        uses: ambroise-leclerc/cppmcache@v0.8.0
         with:
           compiler: g++-16
+          cache-key: linux-hip
           save: develop
 
       - name: Configure
@@ -516,9 +494,10 @@ jobs:
 
       - name: Set up cppmcache
         id: cppmcache
-        uses: ambroise-leclerc/cppmcache@v0.7.0
+        uses: ambroise-leclerc/cppmcache@v0.8.0
         with:
           compiler: g++-16
+          cache-key: linux-cuda
           save: develop
 
       - name: Configure
