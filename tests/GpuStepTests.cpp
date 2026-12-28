@@ -15,6 +15,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <functional>
 #include <memory>
 #include <numeric>
 #include <random>
@@ -486,7 +487,7 @@ void routedSublayer(lm::compute::Device& device) {
     std::iota(table.begin(), table.end(), 0U);
     std::vector<float> tableBits(experts), got(latent), gotChosen(3 * chosen), flag(1), sentinel(32, 3.0F), gotSentinel(32), kept(chosen);
     const float        zero = 0;
-    const auto         runWith = [&](std::uint32_t halt, bool keeps = false) {
+    const auto         runWith = [&](std::uint32_t halt, bool keeps = false, const std::function<void()>& beside = [] {}) {
         std::memcpy(tableBits.data(), table.data(), experts * 4);
         lm::compute::Program program;
         program.upload(&zero, 0, 1);
@@ -510,7 +511,9 @@ void routedSublayer(lm::compute::Device& device) {
         program.download(chosenAt, gotChosen.data(), 3 * chosen);
         program.download(mixedAt, got.data(), latent);
         program.download(sentinelAt, gotSentinel.data(), 32);
-        device.run(program);
+        const auto sent = device.submit(program);
+        beside();
+        device.wait(sent);
     };
     runWith(9);
     std::size_t same = 0;
@@ -617,6 +620,31 @@ void routedSublayer(lm::compute::Device& device) {
     for (std::uint32_t e = 0; e < experts; ++e) table[e] = device.hostSlot(blocks[e]);
     runWith(9);
     expect(std::bit_cast<std::uint32_t>(flag[0]) == 0 && got == fromCache, "experts read from host memory give the bits of those of the cache");
+
+    // Copied beside a program that reads them in the host: it is not disturbed, and the next one finds them in the cache.
+    if (device.bringsExperts()) {
+        std::vector<lm::compute::Device::ExpertBrought> coming;
+        for (std::uint32_t e = 0; e < experts; ++e) coming.push_back({e, blocks[e]});
+        const auto inHost = table;
+        runWith(9, false, [&] { device.bringExperts(coming); });
+        expect(got == fromCache, "a program that runs beside the copies gives the same bits");
+        device.bringExperts(coming);   // again, with nothing submitted since the first ones
+        device.awaitExperts();
+        for (std::uint32_t e = 0; e < experts; ++e) table[e] = e;
+        runWith(9);
+        expect(got == fromCache, "and so do the experts copied, from the cache");
+        bool refused = false;
+        try {
+            device.bringExperts(std::vector<lm::compute::Device::ExpertBrought>{{device.hostSlot(blocks[0]), blocks[0]}});
+        }
+        catch (const std::exception&) {
+            refused = true;
+        }
+        expect(refused, "a slot of the host is not one to bring an expert to");
+        device.bringExperts(coming);
+        device.storeExperts(wrong);   // waits for the copies: what is stored last stays
+        table = inHost;
+    }
 
     // Each chosen expert changes places with what its slot held, one of them twice.
     std::vector<lm::compute::Device::ExpertExchange> exchanges;

@@ -455,6 +455,15 @@ public:
         std::uint8_t* block;
     };
     virtual void keepExperts(std::span<const KeptExpert> /*experts*/) { throw std::runtime_error("this device keeps no expert it reads in the host"); }
+    /// Copies the experts of blocks that have a hostSlot() into slots, beside the programs that run: no program may use those slots until
+    /// awaitExperts(), nor anything write the blocks. Only for a device with bringsExperts(), which says whether it has queues for that.
+    struct ExpertBrought {
+        std::uint32_t       slot;
+        const std::uint8_t* block;
+    };
+    virtual bool bringsExperts() const { return false; }
+    virtual void bringExperts(std::span<const ExpertBrought> /*experts*/) { throw std::runtime_error("this device copies no expert beside its programs"); }
+    virtual void awaitExperts() {}
     /// How many experts of the host a token may keep on its way (Program::routedProducts); 0: the device cannot.
     virtual std::uint32_t keptExperts() const { return 0; }
     /// Where the four tensors of a slot can be written by the processor, or read from a file, one after the other as ExpertUpload gives
