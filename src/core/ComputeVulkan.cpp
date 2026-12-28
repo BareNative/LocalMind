@@ -289,10 +289,12 @@ namespace {
             check(vkAllocateCommandBuffers(device, &commandInfo, &command), "vkAllocateCommandBuffers");
             check(vkAllocateCommandBuffers(device, &commandInfo, &expertCommand), "vkAllocateCommandBuffers");
             for (Frame& spare : spares) check(vkAllocateCommandBuffers(device, &commandInfo, &spare.command), "vkAllocateCommandBuffers");
+            check(vkAllocateCommandBuffers(device, &commandInfo, &keeping.command), "vkAllocateCommandBuffers");
             VkFenceCreateInfo fenceInfo{};
             fenceInfo.sType = VK_STRUCTURE_TYPE_FENCE_CREATE_INFO;
             check(vkCreateFence(device, &fenceInfo, nullptr, &fence), "vkCreateFence");
             check(vkCreateFence(device, &fenceInfo, nullptr, &expertFence), "vkCreateFence");
+            check(vkCreateFence(device, &fenceInfo, nullptr, &keeping.fence), "vkCreateFence");
             for (Frame& spare : spares) check(vkCreateFence(device, &fenceInfo, nullptr, &spare.fence), "vkCreateFence");
 
             // Pipeline: three storage buffers (weights, inputs, outputs) and the geometry as push constants.
@@ -671,6 +673,7 @@ namespace {
             if (pipelineLayout != VK_NULL_HANDLE) vkDestroyPipelineLayout(device, pipelineLayout, nullptr);
             if (setLayout != VK_NULL_HANDLE) vkDestroyDescriptorSetLayout(device, setLayout, nullptr);
             if (fence != VK_NULL_HANDLE) vkDestroyFence(device, fence, nullptr);
+            if (keeping.fence != VK_NULL_HANDLE) vkDestroyFence(device, keeping.fence, nullptr);
             if (commandPool != VK_NULL_HANDLE) vkDestroyCommandPool(device, commandPool, nullptr);
             vkDestroyDevice(device, nullptr);
         }
@@ -1129,7 +1132,16 @@ namespace {
             const auto         place = [&](std::uint32_t slot) { return std::pair{expertArenas.at(slot / slotsPerArena).buffer.buffer, VkDeviceSize{slot % slotsPerArena} * bytes}; };
             for (const auto& e : experts)
                 if (e.slot >= slotCount || e.kept >= passingSlots || (e.block != nullptr && hostSlot(e.block) == noSlot)) throw std::runtime_error("an expert kept goes to a slot of the cache");
-            begin();
+            // In a frame of its own, waited for only when something comes back to the host: the programs that follow on the queue start with a
+            // barrier, and every other work of the host waits for it (docs/adr/0119).
+            waitKept();
+            std::swap(command, keeping.command);
+            const struct Back {
+                VulkanDevice& on;
+                ~Back() { std::swap(on.command, on.keeping.command); }
+            } swapped{*this};
+            const double began = util::seconds();
+            open();
             bool back = false;
             for (std::size_t first = 0, end = 0; first < experts.size(); first = end) {   // one that takes a slot again waits for those before it
                 const auto again = [&](std::uint32_t slot) { return std::ranges::any_of(experts.subspan(first, end - first), [&](const KeptExpert& o) { return o.slot == slot; }); };
@@ -1149,9 +1161,14 @@ namespace {
                     copyRegion(passing.buffer.buffer, e.kept * bytes, slot, at, bytes);
                 }
             }
-            if (back) toHost(command);
-            submitAndWait();
+            const bool idle = !programOut;
+            send(command, keeping.fence);
+            if (idle) ended(programOut);
+            keptOut = true;
+            done.recording += util::seconds() - began;
+            ++done.immediate;
             done.straight += experts.size();
+            if (back) waitKept();
         }
 
         void storeExperts(std::span<const ExpertUpload> uploads) override {
@@ -1205,6 +1222,7 @@ namespace {
                 waitFor(expertFence, done.expertWait);
                 finishExperts();
             }
+            waitKept();
             const double began = util::seconds();
             const auto count = static_cast<std::uint32_t>(slots.size());
             std::memcpy(expertInputData, latentInput, latent * sizeof(float));
@@ -2840,8 +2858,13 @@ namespace {
             if (b.memory != VK_NULL_HANDLE) vkFreeMemory(device, b.memory, nullptr);
             b = {};
         }
+        /// The copies of keepExperts() are over.
+        void waitKept() {
+            if (std::exchange(keptOut, false)) waitFor(keeping.fence, done.immediateWait);
+        }
         void begin() {
             keep();
+            waitKept();
             recordingSince = util::seconds();
             open();
         }
@@ -2920,6 +2943,8 @@ namespace {
         Buffer                           work, hostUpload, hostDownload;
         float *                          uploadData = nullptr, *downloadData = nullptr;
         std::size_t                      workFloats = 0, uploadFloats = 0, downloadFloats = 0;
+        Frame                                               keeping;   // of keepExperts(): its commands and their fence, no buffers
+        bool                                                keptOut = false;
         std::array<Frame, preparedPlaces>                   spares;
         std::array<std::optional<Prepared>, preparedPlaces> ready;   // in the spare frames
         VkDescriptorSet                  plainSet = VK_NULL_HANDLE;

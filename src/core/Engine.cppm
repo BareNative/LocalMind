@@ -175,6 +175,8 @@ struct Distribution {
 };
 
 Distribution distribution(const std::vector<float>& logits, const SamplingOptions& options);
+/// The place of the largest value, the first of them: what a search from first to last finds, where a NaN is larger than nothing, but many at a time.
+std::size_t  placeOfLargest(std::span<const float> values);
 std::int32_t draw(const Distribution& from, std::mt19937_64& random);
 
 /// The verdict of the trunk on one drafted token (docs/spec, F.6). Accepted: `token` is the drafted one. Refused: `token`

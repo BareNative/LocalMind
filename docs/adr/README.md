@@ -137,3 +137,4 @@ qui suit les choix existants n'en demande pas.
 | [0116](0116-calculer-cote-a-cote-les-experts-des-jetons-d-une-passe.md) | Calculer côte à côte les experts des jetons d'une passe | proposée |
 | [0117](0117-garder-les-entrees-des-experts-pour-plusieurs-lignes.md) | Garder dans les registres les entrées des experts pour plusieurs lignes | proposée |
 | [0118](0118-enregistrer-d-avance-les-passes-du-drafter.md) | Enregistrer d'avance les passes qui peuvent suivre celle du drafter | proposée |
+| [0119](0119-faire-les-comptes-pendant-que-la-carte-calcule.md) | Faire les comptes d'une passe pendant que la carte calcule la tête | proposée |

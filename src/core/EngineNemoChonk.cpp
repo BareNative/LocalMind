@@ -40,6 +40,7 @@ module;
 #include <memory>
 #include <numeric>
 #include <random>
+#include <ranges>
 #include <stdexcept>
 #include <string>
 #include <string_view>
@@ -393,7 +394,9 @@ namespace {
         bool        wholeTokenOnDevice(std::size_t tokens) const;
         bool        deviceHoldsEveryExpert() const;
         /// With `keep`: the state of the mixers after this token, number *keep of a chunk of `chunk`, goes to the journal.
-        void        tokenOnDevice(std::optional<std::size_t> keep, std::size_t chunk);
+        /// With `wantLogits`, the program of the head may follow at once, computed while the host does the accounts of the token: `headed` is then its ticket.
+        void        tokenOnDevice(std::optional<std::size_t> keep, std::size_t chunk, bool wantLogits);
+        std::optional<execution::Ticket> headed;
         /// What the programs of a token read from the host and give back to it. Two of them: the program of the next token is
         /// recorded while the device computes this one (docs/adr/0112), with pointers into the other.
         struct TokenRun {
@@ -412,24 +415,29 @@ namespace {
         enum Part : std::uint32_t { residualPart, linearPart, sparsePart, routedPart, sharedPart };   // of a program, whose times are apart
         /// The tokens of a pass of multi-token prediction, whose residual streams are in `state`, through every block in one program that
         /// reads each matrix once for all of them: the bits tokenOnDevice() gives each. The journal receives the state after each.
-        void        passOnDevice(std::size_t count, float* state);
+        /// `computed` is called with the streams after the last block, before the host does its accounts: what it submits is computed meanwhile.
+        void        passOnDevice(std::size_t count, float* state, const std::function<void(const float*)>& computed);
         bool        passOnDevicePossible(std::size_t count) const;
-        /// What the program of a pass reads from the host and gives back to it, as a TokenRun: for each count of tokens, that of the program that
-        /// runs, and that of one recorded ahead for the pass that may follow.
+        /// What the program of a pass reads from the host and gives back to it, as a TokenRun.
         struct PassRun {
             std::vector<float>     table, chosen, kept, flag, state, firstPlaces;
             std::vector<Attending> attending;
         };
-        std::array<std::array<PassRun, 2>, compute::Device::preparedPlaces - 1> passRuns;   // by the count, less one
-        std::array<bool, compute::Device::preparedPlaces - 1>                   passRecorded{};
-        std::array<double, compute::Device::preparedPlaces - 1>                 recordingSeconds{}, passSeconds{};   // the last time each took
-        std::size_t                                                             passesAhead = 0;   // tokens of the largest pass worth recording ahead; 0: none is
+        /// A pass recorded ahead, in a place of the device: what one of `count` tokens needs once the caches have `rows` rows.
+        struct PassAhead {
+            PassRun     run;
+            std::size_t count = 0, rows = 0;   // 0 tokens: there is none
+        };
+        std::array<PassRun, 4>                                      passRuns;   // of the programs that run, by their count, less one
+        std::array<PassAhead, compute::Device::preparedPlaces - 1>  passesReady;   // each in the place of its number, plus one
+        std::array<double, 4>                                       recordingSeconds{}, passSeconds{};   // the last time each count took
+        std::size_t                                                 passesAhead = 0;   // tokens of the largest pass worth recording ahead; 0: none is
         compute::Program composePass(std::size_t count, PassRun& run, std::size_t next, std::size_t from, bool first, std::size_t later);
-        /// While the pass of `count` tokens of `running` is computed, records those that may follow if all its tokens are kept, the smallest first.
+        /// While the pass of `count` tokens of `running` is computed, records those that may follow: if all its tokens are kept, then if the last is refused; the smallest first.
         /// (docs/adr/0118).
         void preparePasses(std::size_t count, const execution::Ticket& running, double since);
-        /// Whether the pass of `count` tokens recorded ahead is the one to come: its caches hold what it was recorded for.
-        bool passStands(std::size_t count) const;
+        /// The number of the pass of `count` tokens recorded ahead for the rows the caches have now, if there is one.
+        std::optional<std::size_t> passAhead(std::size_t count) const;
         /// Floats a token keeps in the working memory across the sublayers.
         std::size_t tokenFloats() const;
         std::size_t passTokens = 1;   // that the working memory has room for
@@ -470,7 +478,9 @@ namespace {
         static bool takesStreams(const Block& b, const Sublayer& sublayer) { return sublayer.kind == Sublayer::Kind::feedForward && b.feedForwardOnDevice; }
         /// With `logitsOut`: the logits after each token too, and what rollBack() needs is kept.
         /// False when stopPrompt said to stop: the state is then lost, unless the caller puts one back.
+        /// `logitsOut` receives those of each token, and may stay longer than the chunk: its vectors serve again.
         bool        forwardChunk(std::span<const std::int32_t> chunk, std::vector<std::vector<float>>* logitsOut = nullptr);
+        std::vector<std::vector<float>> judged;   // the logits of the last pass of generate()
         /// Copies the recurrent state (memory then convState of every GDP block, in order) to `into`.
         void        copyRecurrent(std::vector<float>& into) const;
         /// Puts the states of the sparse attention caches and of the drafter back to `length` tokens of `fed`.
@@ -2744,10 +2754,11 @@ namespace {
         std::vector<std::uint32_t> inArena(missingExperts == MissingExperts::inPlace ? g.experts : 0);
         for (std::size_t i = begin; i < end; ++i) {
             if (!blocks[i].mixture()) continue;
-            const auto layer = static_cast<std::size_t>(blocks[i].moeIndex);
+            const auto layer  = static_cast<std::size_t>(blocks[i].moeIndex);
+            const auto cached = cache.slotsOf(layer);
             if (!inArena.empty()) store->locate(static_cast<std::uint32_t>(layer * g.experts), inArena);
             for (std::size_t e = 0; e < g.experts; ++e) {
-                auto slot = static_cast<std::uint32_t>(cache.slotOf(layer, e));   // -1: noSlot
+                auto slot = cached.empty() ? compute::Device::noSlot : static_cast<std::uint32_t>(cached[e]);   // -1: noSlot
                 if (slot == compute::Device::noSlot && !inArena.empty() && inArena[e] != expertcache::noKey) slot = arenaSlots[inArena[e]];
                 table[i * g.experts + e] = std::bit_cast<float>(slot);
             }
@@ -2757,7 +2768,7 @@ namespace {
     bool NemoChonk::passOnDevicePossible(std::size_t count) const {
         // A pass may ask for the experts of all its tokens at once: the arena has to hold them together.
         const bool reachable = deviceHoldsEveryExpert() || (missingExperts == MissingExperts::inPlace && arenaSlots.size() >= count * g.expertsPerToken);
-        return drafter && count >= 1 && count <= passTokens && count < compute::Device::preparedPlaces && reachable && !fixed && !insight && wholeTokenOnDevice(count);
+        return drafter && count >= 1 && count <= passTokens && count <= passRuns.size() && reachable && !fixed && !insight && wholeTokenOnDevice(count);
     }
 
     /// The program of a pass from move `from` of block `next` on. `first`: the streams of its tokens are on the host. `later`: as for appendAttention().
@@ -2851,37 +2862,47 @@ namespace {
     }
 
     void NemoChonk::preparePasses(std::size_t count, const execution::Ticket& running, double since) {
-        passRecorded.fill(false);
+        for (auto& ready : passesReady) ready.count = 0;
         if (passesAhead == 0 || readingPrompt || journal.onHost || missingExperts != MissingExperts::inPlace) return;
-        for (std::size_t n = 1; n <= std::min(passesAhead, passTokens); ++n) {
-            const auto room = [&](const Block& b) { return b.recurrent() || b.keys.rows() + count + n <= deviceCapacity; };
-            if (n > 1 + journalStores.size() || !std::ranges::all_of(blocks, room)) return;
-            // A recording that outlasts the pass delays the one that follows, which may not even use it.
-            const double began = util::seconds();
-            if (began - since + recordingSeconds[n - 1] > passSeconds[count - 1] || device->complete(running)) return;
-            device->prepare(composePass(n, passRuns[n - 1][1], 0, 0, true, count), static_cast<std::uint32_t>(n));
-            recordingSeconds[n - 1] = util::seconds() - began;
-            passRecorded[n - 1]     = true;
+        std::size_t       place = 0;
+        const std::size_t rows  = fed.size();
+        // Of those that follow a refusal, only the last token refused: it is the one the drafter was the least sure of.
+        for (std::size_t kept = count; kept > 0 && kept + 1 >= count; --kept)
+            for (std::size_t n = 1; n <= std::min(passesAhead, passTokens) && place < passesReady.size(); ++n) {
+                const auto room = [&](const Block& b) { return b.recurrent() || b.keys.rows() + kept + n <= deviceCapacity; };
+                if (n > 1 + journalStores.size() || !std::ranges::all_of(blocks, room)) break;
+                // A recording that outlasts the pass delays the one that follows, which may not even use it.
+                const double began = util::seconds();
+                if (began - since + recordingSeconds[n - 1] > passSeconds[count - 1] || device->complete(running)) return;
+                PassAhead& ready = passesReady[place++];
+                device->prepare(composePass(n, ready.run, 0, 0, true, kept), static_cast<std::uint32_t>(place));
+                recordingSeconds[n - 1] = util::seconds() - began;
+                ready.count             = n;
+                ready.rows              = rows + kept;
+            }
+    }
+
+    std::optional<std::size_t> NemoChonk::passAhead(std::size_t count) const {
+        if (readingPrompt || journal.onHost) return std::nullopt;
+        for (std::size_t p = 0; p < passesReady.size(); ++p) {
+            const PassAhead& ready  = passesReady[p];
+            const auto       stands = [&](std::size_t i) { return blocks[i].recurrent() || (blocks[i].keys.rows() == ready.run.attending[i].base && blocks[i].deviceRows == blocks[i].keys.rows()); };
+            if (ready.count == count && ready.rows == fed.size() && std::ranges::all_of(std::views::iota(std::size_t{0}, blocks.size()), stands)) return p;
         }
+        return std::nullopt;
     }
 
-    bool NemoChonk::passStands(std::size_t count) const {
-        if (readingPrompt || journal.onHost) return false;
-        for (std::size_t i = 0; i < blocks.size(); ++i)
-            if (!blocks[i].recurrent() && (blocks[i].keys.rows() != passRuns[count - 1][1].attending[i].base || blocks[i].deviceRows != blocks[i].keys.rows())) return false;
-        return true;
-    }
-
-    void NemoChonk::passOnDevice(std::size_t count, float* state) {
+    void NemoChonk::passOnDevice(std::size_t count, float* state, const std::function<void(const float*)>& computed) {
         const auto        k     = static_cast<std::uint32_t>(g.expertsPerToken);
         const std::size_t row   = 3 * std::size_t{k};
         const bool        ahead = helper.has_value();   // the order of the moves of tokenOnDevice(): the journal and the caches do not depend on it
-        const bool        recorded = std::exchange(passRecorded[count - 1], false) && passStands(count);
+        const auto        recorded = passAhead(count);
+        PassRun&          run      = passRuns[count - 1];
         if (recorded) {
-            std::swap(passRuns[count - 1][0], passRuns[count - 1][1]);
+            std::swap(run, passesReady[*recorded].run);
+            passesReady[*recorded].count = 0;
             ++counters.programsAhead;
         }
-        PassRun& run = passRuns[count - 1][0];
         run.state.assign(state, state + count * streams * g.dim);
         const auto movesOfBlock = [&](const Block& b) -> const std::vector<Move>& { return ahead ? b.movesEarly : b.movesInTurn; };
         const auto orderOf = [&](std::size_t i, std::size_t t, std::vector<std::uint32_t>* cached = nullptr, std::vector<std::uint32_t>* missing = nullptr) {
@@ -2900,7 +2921,7 @@ namespace {
             run.table.resize(g.experts * blocks.size());
             locateExperts(next, blocks.size(), run.table);
             const double began = util::seconds();
-            const auto   sent  = first && recorded ? device->submitPrepared(static_cast<std::uint32_t>(count)) : device->submit(composePass(count, run, next, from, first, 0));
+            const auto   sent  = first && recorded ? device->submitPrepared(static_cast<std::uint32_t>(*recorded + 1)) : device->submit(composePass(count, run, next, from, first, 0));
             const double sentAt = util::seconds();
             if (first) preparePasses(count, sent, sentAt);
             countProgram(waitFor(sent));
@@ -2910,6 +2931,7 @@ namespace {
 
             const std::uint32_t stopped = std::bit_cast<std::uint32_t>(run.flag[0]);
             const std::size_t   halted  = stopped == 0 ? blocks.size() : (stopped - 1) / count;
+            if (halted == blocks.size()) computed(run.state.data());
             for (std::size_t i = next; i < blocks.size() && (ahead ? i < halted : i <= halted); ++i) {
                 Block& b = blocks[i];
                 if (!b.recurrent() && (!rerouted || i != next || ahead)) finishAttention(b, run.attending[i]);
@@ -2971,7 +2993,7 @@ namespace {
     bool NemoChonk::roomForNext() const {
         return std::ranges::all_of(blocks, [&](const Block& b) { return b.recurrent() || b.keys.rows() + 2 <= deviceCapacity; });
     }
-    void NemoChonk::tokenOnDevice(std::optional<std::size_t> keep, std::size_t chunk) {
+    void NemoChonk::tokenOnDevice(std::optional<std::size_t> keep, std::size_t chunk, bool wantLogits) {
         const auto partOf = [](Sublayer::Kind kind) {
             switch (kind) {
             case Sublayer::Kind::linearAttention: return linearPart;
@@ -3126,6 +3148,14 @@ namespace {
 
             const std::uint32_t stoppedAt = std::bit_cast<std::uint32_t>(flag[0]);
             const std::size_t   halted    = stoppedAt == 0 ? end : stoppedAt - 1;
+            if (halted == blocks.size() && onCard && wantLogits && head.onDevice.valid() && g.dim + g.vocabulary <= deviceScratchFloats) {
+                readOut(residual.data(), normed.data());
+                compute::Program last;
+                last.upload(normed.data(), deviceScratch, dim);
+                last.matvec(head.onDevice, deviceScratch, deviceScratch + dim);
+                last.download(deviceScratch + dim, this->logits.data(), static_cast<std::uint32_t>(this->logits.size()));
+                headed = device->submit(last);
+            }
             for (std::size_t i = next; insight && i < halted; ++i) show(routing, i, seen.data() + i * width);
             // What the blocks that ran asked of the host, in their order. With `ahead` the block of the stop has only routed.
             for (std::size_t i = next; i < end && (ahead ? i < halted : i <= halted); ++i) {
@@ -3674,7 +3704,8 @@ namespace {
         if (insight) showTokens({&token, 1});
 
         const bool whole = wholeTokenOnDevice(1);
-        if (whole) tokenOnDevice(keep, chunk);
+        headed.reset();
+        if (whole) tokenOnDevice(keep, chunk, wantLogits);
         else layerByLayer(1, residual.data(), false);
         if (insight) insight->end();
         if (drafter) readOut(residual.data(), drafter->hidden.data());
@@ -3685,6 +3716,10 @@ namespace {
         if (!wantLogits) return nullptr;
         const Timer timer(counters.headSeconds);
         const auto  span = probe.part(timeline::Segment::head);
+        if (headed) {
+            waitFor(*std::exchange(headed, std::nullopt));
+            return &logits;
+        }
         readOut(residual.data(), normed.data());
         products({{&head, normed.data(), logits.data()}});   // the head works in FP32
         return &logits;
@@ -3852,7 +3887,37 @@ namespace {
                 for (std::size_t i = 0; i < g.dim; ++i) state[t * width + s * g.dim + i] = bf16ToFloat(row[i]);
         }
         if (insight) showTokens(chunk);
-        if (together) passOnDevice(count, state.data());
+        std::vector<float> read;   // of each token, by the head and the drafter
+        const auto         readAll = [&](const float* from) {
+            read.resize(count * g.dim);
+            for (std::size_t t = 0; t < count; ++t) readOut(from + t * width, read.data() + t * g.dim);
+        };
+        // The head is the largest matrix, read once for all the tokens. The device computes it while the host does the accounts of the pass.
+        const auto       u         = [](std::size_t v) { return static_cast<std::uint32_t>(v); };
+        const bool       headAhead = together && head.onDevice.valid() && count * (g.dim + g.vocabulary) <= deviceScratchFloats;
+        compute::Program heads;
+        execution::Ticket headsSent;
+        const auto        startHead = [&](const float* from) {
+            readAll(from);
+            if (!headAhead) return;
+            const compute::Address outAt = deviceScratch + u(count * g.dim);
+            if (logitsOut->size() < count) logitsOut->resize(count);
+            heads.upload(read.data(), deviceScratch, u(read.size()));
+            heads.matmat(head.onDevice, deviceScratch, outAt, u(count));
+            for (std::size_t t = 0; t < count; ++t) {
+                (*logitsOut)[t].resize(g.vocabulary);
+                heads.download(outAt + u(t * g.vocabulary), (*logitsOut)[t].data(), u(g.vocabulary));
+            }
+            headsSent = device->submit(heads);
+        };
+        if (together) {
+            passOnDevice(count, state.data(), startHead);
+            if (headAhead) {
+                const Timer timer(counters.headSeconds);
+                const auto  span = probe.part(timeline::Segment::head);
+                waitFor(headsSent);
+            }
+        }
         else if (!layerByLayer(count, state.data(), logitsOut != nullptr)) return false;
         if (insight) insight->end();
         if (drafter) {
@@ -3866,7 +3931,8 @@ namespace {
                     drafterJoin(chunk[t], drafter->hidden.data(), joined.data() + rows * 2 * g.dim);
                     if (++rows == atOnce || t + 1 == count) drafterCacheRows(std::exchange(rows, 0), joined.data());
                 }
-                readOut(state.data() + t * width, drafter->hidden.data());
+                if (together) std::copy_n(read.data() + t * g.dim, g.dim, drafter->hidden.data());
+                else readOut(state.data() + t * width, drafter->hidden.data());
                 journal.hidden[t] = drafter->hidden;
             }
         }
@@ -3876,24 +3942,16 @@ namespace {
         for (const Block* b : cachedBlocks()) counters.attentionCacheBytes += b->keys.bytes() + b->values.bytes() + b->indexKeys.bytes();
         if (logitsOut == nullptr) return true;
 
+        journal.tokens = count;
+        if (headAhead) return true;
         const Timer        timer(counters.headSeconds);
-        const auto         head_ = probe.part(timeline::Segment::head);
-        std::vector<float> read(count * g.dim), all(count * g.vocabulary);
-        for (std::size_t t = 0; t < count; ++t) readOut(state.data() + t * width, read.data() + t * g.dim);
-        const auto u = [](std::size_t v) { return static_cast<std::uint32_t>(v); };
-        if (together && head.onDevice.valid() && count * (g.dim + g.vocabulary) <= deviceScratchFloats) {   // the head is the largest matrix: read once for all of them
-            compute::Program       program;
-            const compute::Address outAt = deviceScratch + u(count * g.dim);
-            program.upload(read.data(), deviceScratch, u(read.size()));
-            program.matmat(head.onDevice, deviceScratch, outAt, u(count));
-            program.download(outAt, all.data(), u(all.size()));
-            submit(program);
-        }
-        else productsChunk(count, {{&head, read.data(), all.data()}});
+        const auto         span = probe.part(timeline::Segment::head);
+        std::vector<float> all(count * g.vocabulary);
+        if (!together) readAll(state.data());
+        productsChunk(count, {{&head, read.data(), all.data()}});
         logitsOut->resize(count);
         for (std::size_t t = 0; t < count; ++t)
             (*logitsOut)[t].assign(all.begin() + static_cast<std::ptrdiff_t>(t * g.vocabulary), all.begin() + static_cast<std::ptrdiff_t>((t + 1) * g.vocabulary));
-        journal.tokens = count;
         return true;
     }
 
@@ -4047,7 +4105,7 @@ namespace {
 
     /// The probability of the most likely token.
     double likelihoodOfBest(const std::vector<float>& logits) {
-        const float best = *std::ranges::max_element(logits);
+        const float best = logits[placeOfLargest(logits)];
         double      sum  = 0;
         for (const float l : logits)
             if (l > best - 20) sum += std::exp(static_cast<double>(l - best));   // the others weigh nothing
@@ -4265,7 +4323,8 @@ namespace {
                     id = draw(distribution(*next, options), random);
                     continue;
                 }
-                const auto   after  = forwardMany(chunk);
+                forwardChunk(chunk, &judged);
+                const auto&  after  = judged;   // by the place in the chunk: it may hold more, of a longer one before
                 std::size_t  kept   = 1;   // `id`, then the proposals the trunk agrees with
                 bool         refused = false, stopped = reply.cancelled();
                 std::int32_t following = 0;
@@ -4282,7 +4341,7 @@ namespace {
                         else ++kept;
                     }
                 }
-                if (!stopped && !refused) following = draw(distribution(after.back(), options), random);
+                if (!stopped && !refused) following = draw(distribution(after[chunk.size() - 1], options), random);
                 rollBack(kept);
                 if (stopped) break;
                 id = following;

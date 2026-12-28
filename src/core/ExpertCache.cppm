@@ -87,6 +87,8 @@ public:
     bool        holdsAll() const { return owner.size() >= layers * experts; }
     /// The slot of an expert, -1 when it is not held.
     std::int32_t slotOf(std::size_t layer, std::size_t expert) const { return enabled() ? slotOfKey[layer][expert] : -1; }
+    /// slotOf() of every expert of a layer; empty when the cache is not enabled.
+    std::span<const std::int32_t> slotsOf(std::size_t layer) const { return enabled() ? std::span<const std::int32_t>(slotOfKey[layer]) : std::span<const std::int32_t>{}; }
     bool         holds(std::uint32_t key) const { return enabled() && slotOfKey[key / experts][key % experts] >= 0; }
     /// The key held by each slot, noKey for a free one.
     const std::vector<std::uint32_t>& owners() const { return owner; }

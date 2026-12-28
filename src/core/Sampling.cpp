@@ -105,9 +105,22 @@ double Distribution::probability(std::int32_t token) const {
     return 0;
 }
 
+std::size_t placeOfLargest(std::span<const float> values) {
+    if (values.empty() || std::isnan(values.front())) return 0;   // as a search from first to last: nothing is found larger than it
+    constexpr std::size_t lanes = 32;
+    float                 largest[lanes];
+    std::fill_n(largest, lanes, values.front());   // so that a NaN further on is passed over, in every lane
+    std::size_t i = 0;
+    for (; i + lanes <= values.size(); i += lanes)
+        for (std::size_t l = 0; l < lanes; ++l) largest[l] = values[i + l] > largest[l] ? values[i + l] : largest[l];
+    float best = *std::max_element(largest, largest + lanes);
+    for (; i < values.size(); ++i) best = values[i] > best ? values[i] : best;
+    return static_cast<std::size_t>(std::find(values.begin(), values.end(), best) - values.begin());
+}
+
 Distribution distribution(const std::vector<float>& logits, const SamplingOptions& options) {
     Distribution d;
-    const auto   best = static_cast<std::int32_t>(std::max_element(logits.begin(), logits.end()) - logits.begin());
+    const auto   best = static_cast<std::int32_t>(placeOfLargest(logits));
     if (options.temperature <= 0) {
         d.greedy     = true;
         d.candidates = {{1.0F, best}};
