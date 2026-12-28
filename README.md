@@ -73,7 +73,7 @@ The interface is currently in French.
 | CUDA engine for NVIDIA cards, chosen with `--device-api cuda` ([measurements](docs/inference/cuda.md), in French) | optional, Linux and Windows, built with `-DLOCALMIND_CUDA=ON`; tried on a GeForce RTX 4060 Ti alone; goes back to Vulkan, and says why, when it cannot run |
 | Metal engine for Apple silicon, chosen with `--device-api metal` ([measurements](docs/inference/metal.md), in French) | built by default on macOS 15 and later; tried on an M2 alone; goes back to Vulkan, and says why, when it cannot run |
 | Direct3D 12 engine for Windows, chosen with `--device-api d3d12` ([measurements](docs/inference/d3d12.md), in French) | built by default on Windows; tried on a GeForce RTX 4060 Ti alone; goes back to Vulkan, and says why, when it cannot run |
-| Multi-token prediction (MTP): three drafted tokens judged by the trunk | works; faster on the CPU, no gain on the GPU, where it is therefore not loaded ([ADR 0010](docs/adr/0010-charger-le-drafter-la-ou-il-accelere.md), [ADR 0025](docs/adr/0025-mtp-quand-la-carte-ne-garde-qu-une-partie-des-experts.md)) |
+| Multi-token prediction (MTP): three drafted tokens judged by the trunk | works; faster on the CPU, and with Vulkan on a graphics card that reads every expert in RAM; not loaded elsewhere ([ADR 0122](docs/adr/0122-charger-le-drafter-a-cote-d-une-carte-qui-lit-tous-les-experts.md), [ADR 0010](docs/adr/0010-charger-le-drafter-la-ou-il-accelere.md), [ADR 0025](docs/adr/0025-mtp-quand-la-carte-ne-garde-qu-une-partie-des-experts.md)) |
 | SSD tier: experts that do not fit in RAM read with direct I/O into a RAM arena ([ADR 0013](docs/adr/0013-lectures-directes-des-experts.md)) | works on Linux, Windows and macOS |
 | Expert usage profile kept from one session to the next used by the planner and to fill the expert caches at load ([ADR 0014](docs/adr/0014-profil-d-usage-des-experts.md)) | works |
 | Routed experts of a block started before its mixer, while generating ([ADR 0015](docs/adr/0015-experts-lances-avant-le-melangeur.md)) | works; 8 to 14 % more tokens/s with a GPU, no gain without |
@@ -103,6 +103,8 @@ With multi-token prediction (same machine, greedy generation of 120 tokens, thre
 
 The GPU figures above are older: measured again since on the same machine (160 tokens, two prompts), multi-token prediction
 there is between 7 % slower and 11 % faster, within the spread of the runs ([ADR 0036](docs/adr/0036-mtp-sur-gpu-mesures-et-seuil.md)).
+Since then, a pass is one program of the card: 46 tokens/s without it, 49 to 54 with it on three texts of 256 tokens
+([ADR 0122](docs/adr/0122-charger-le-drafter-a-cote-d-une-carte-qui-lit-tous-les-experts.md)).
 
 On a GeForce RTX 4060 Ti 16 GB, whose memory holds a sixth of the experts, a pass goes layer by layer with a single
 proposal: multi-token prediction there is level with reading one token at a time (3.5 to 3.9 tokens/s either way), where it

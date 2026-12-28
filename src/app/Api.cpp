@@ -300,6 +300,13 @@ namespace {
             options.expertArenaBytes     = usable ? arenaOf(placement, info) : 0;
             options.expertArenaForDevice = forDevice && usable;
         }
+        // Beside a card the drafter only pays with whole programs and an arena of every expert (docs/adr/0122), which the settings may refuse.
+        const bool readsAll = options.devicePrograms && options.missingExperts != engine::MissingExperts::processor && !options.integerExperts &&
+                              options.expertArenaBytes >= std::uint64_t{info.weights.expertCount} * info.weights.bytesPerExpert;
+        if (const auto v = values.get("mtp"); options.gpu >= 0 && (!v.isString() || v.str() == "auto")) {
+            options.drafter          = options.drafter && readsAll;
+            options.drafterIfInPlace = true;   // the engine may still find that the device cannot read there, or that the processor is faster
+        }
         options.vramLimitBytes = deviceLimit(s, info, placement, options.gpu, options.expertArenaBytes);
         return options;
     }
