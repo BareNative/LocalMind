@@ -95,7 +95,7 @@ public:
     void save(Address from, StoreId store, std::uint32_t offset, std::uint32_t count) { add({.kind = Kind::save, .store = store, .at = {from, offset}, .count = count}); }
     void restore(StoreId store, std::uint32_t offset, Address to, std::uint32_t count) { add({.kind = Kind::restore, .store = store, .at = {offset, to}, .count = count}); }
     /// y = W x, both in the working memory. `rounded`: each result to BF16, the bits of a roundBf16 step that would follow, without
-    /// its dispatch and the barrier before it. `rows`, when not zero: only the first ones, of a BF16 matrix.
+    /// its dispatch and the barrier before it. `rows`, when not zero: only the first ones, of a matrix in BF16 or in whole numbers.
     void matvec(MatrixId matrix, Address x, Address y, bool rounded = false, std::uint32_t rows = 0) {
         add({.kind = Kind::matvec, .matrix = matrix, .at = {x, y, rounded ? 1U : 0U}, .count = rows});
     }

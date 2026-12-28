@@ -29,6 +29,7 @@ layout(push_constant) uniform Parameters {
     uint rounded;        // 1: the results to BF16
     uint inputStride;    // between two tokens, when there are several
     uint outputStride;
+    uint skipped;        // rows at the end of the matrix that are not computed: `rows` also tells where the scales are
 } p;
 
 shared float partial[ROWS * TOKENS * 64u];   // [row][token][invocation]: 16 KiB at most, what every Vulkan device provides
@@ -56,7 +57,7 @@ void main() {
     if (HALTABLE != 0u && floatBitsToUint(x[0]) != 0u) return;
     const uint me       = gl_LocalInvocationID.x;
     const uint firstRow = gl_WorkGroupID.x * ROWS;
-    const uint rows     = min(ROWS, p.rows - firstRow);
+    const uint rows     = min(ROWS, p.rows - p.skipped - firstRow);
     const uint pairs    = p.columns / 2u;
     const uint share    = (pairs + 63u) / 64u;
     const uint begin = min(pairs, me * share), end = min(pairs, begin + share);

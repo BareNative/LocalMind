@@ -1462,8 +1462,8 @@ void reorderedProducts(lm::compute::Device& device) {
             auto rounded = all;
             for (auto& v : rounded) v = roundBf16(v);
             expect(same(products(0, most, 5, true, true), rounded), "rounded in the step as roundBf16 rounds");
-            if (k != 1) {   // the drafter chooses among the first tokens of the vocabulary
-                constexpr std::uint32_t some = 128;
+            for (const std::uint32_t some : {128U, 77U, rows - 3}) {   // the drafter chooses among the first tokens of the vocabulary
+                if (k == 1) break;   // which no FP8 matrix holds
                 std::vector<float>      few(some + 1), whole(rows);
                 Program                 program;
                 program.upload(x.data(), xAt, columns);

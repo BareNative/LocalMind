@@ -1908,7 +1908,18 @@ namespace {
                 return first;
             }
         };
-        /// The pipelines of the cooperative matrix products. A driver that refuses one leaves the device without any.
+        void closeMatrixProduct(StepShader& step) {
+            std::erase_if(haltingOf, [&](const auto& pair) {
+                if (step.pipeline == VK_NULL_HANDLE || pair.first != step.pipeline) return false;
+                vkDestroyPipeline(device, pair.second, nullptr);
+                return true;
+            });
+            if (step.pipeline != VK_NULL_HANDLE) vkDestroyPipeline(device, step.pipeline, nullptr);
+            if (step.module != VK_NULL_HANDLE) vkDestroyShaderModule(device, step.module, nullptr);
+            step = {};
+        }
+        /// The pipelines of the cooperative matrix products. A driver that refuses one leaves the device without any, but for that of the whole
+        /// numbers, which the others do without.
         void openMatrixProducts(std::uint32_t subgroup, bool sums, bool wholes) {
             const std::uint32_t* const code[4]  = {coopmatBf16Code, coopmatFp8Code, coopmatInt8Code, gdpRecurWideCode};
             const std::size_t          bytes[4] = {sizeof coopmatBf16Code, sizeof coopmatFp8Code, sizeof coopmatInt8Code, sizeof gdpRecurWideCode};
@@ -1918,7 +1929,7 @@ namespace {
             size.requiredSubgroupSize = subgroup;
             bool refused = false;
             for (std::size_t k = 0; k < (sums ? 4 : 3) && !refused; ++k) {
-                if (k == 2 && !wholes) continue;   // those of BF16 and FP8 do without
+                if (k == 2 && !wholes) continue;
                 VkShaderModuleCreateInfo moduleInfo{};
                 moduleInfo.sType    = VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO;
                 moduleInfo.codeSize = bytes[k];
@@ -1943,21 +1954,13 @@ namespace {
                     if (stops == 0) coopmatStep[k].pipeline = out;
                     else haltingOf.emplace_back(coopmatStep[k].pipeline, out);
                 }
+                if (k == 2 && std::exchange(refused, false)) closeMatrixProduct(coopmatStep[k]);
             }
             if (!refused) {
                 subgroupLanes = sums ? subgroup : 0;
                 return;
             }
-            for (StepShader& step : coopmatStep) {
-                std::erase_if(haltingOf, [&](const auto& pair) {
-                    if (step.pipeline == VK_NULL_HANDLE || pair.first != step.pipeline) return false;
-                    vkDestroyPipeline(device, pair.second, nullptr);
-                    return true;
-                });
-                if (step.pipeline != VK_NULL_HANDLE) vkDestroyPipeline(device, step.pipeline, nullptr);
-                if (step.module != VK_NULL_HANDLE) vkDestroyShaderModule(device, step.module, nullptr);
-                step = {};
-            }
+            for (StepShader& step : coopmatStep) closeMatrixProduct(step);
         }
 #endif
         struct Store {
@@ -2032,7 +2035,7 @@ namespace {
             std::size_t         bytes;
         };
         struct Push {
-            std::uint32_t rows, columns, weightOffset, inputOffset, outputOffset, rounded;
+            std::uint32_t rows, columns, weightOffset, inputOffset, outputOffset, rounded, inputStride = 0, outputStride = 0, skipped = 0;
         };
         struct ExpertPush {
             std::uint32_t rows, groups, codeOffset, scaleOffset, inputOffset, outputOffset, mode;
@@ -2258,8 +2261,7 @@ namespace {
             }
             case Kind::matvec: {
                 const Matrix& head = matrices.at(step.matrix.value);
-                // The scales of the whole numbers lie after all the rows, whose count the shader needs: it then computes whole groups.
-                if (n != 0 && ((head.kind != 0 && (head.kind != 2 || n % maxRowsPerGroup != 0)) || n > head.wholeRows)) throw std::runtime_error("this matrix does not give its first rows");
+                if (n != 0 && ((head.kind != 0 && head.kind != 2) || n > head.wholeRows)) throw std::runtime_error("this matrix does not give its first rows");
                 std::uint32_t left = n != 0 ? n : head.wholeRows;
                 apart(in(at[1], left), {in(at[0], head.columns)});
                 order(recording, {in(at[0], head.columns)}, {in(at[1], left)});
@@ -2268,7 +2270,9 @@ namespace {
                     if (left == 0) break;
                     const std::uint32_t whole = m.rows;
                     m.rows = std::min(m.rows, left);
-                    dispatchGroups(recording, pipelineOf(m), m.arena, {m.kind == 0 ? m.rows : whole, m.columns, m.wordOffset, at[0], out, at[2]}, groupsOf(m));
+                    // The scales on one byte lie after all the rows of the segment: the shader is given these, and the ones to leave.
+                    const bool scaled = m.kind == 1 || m.kind == 2;
+                    dispatchGroups(recording, pipelineOf(m), m.arena, {scaled ? whole : m.rows, m.columns, m.wordOffset, at[0], out, at[2], 0, 0, scaled ? whole - m.rows : 0}, groupsOf(m));
                     out += m.rows;
                     left -= m.rows;
                 }
