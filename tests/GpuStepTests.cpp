@@ -5,7 +5,7 @@
 // LocalMind — tests
 // Role: Scenarios of the programs of the GPU devices, whatever drives them: each step, and their chaining in one submission, against the CPU kernels.
 // Thread: main thread | Alloc: heap
-// LLM: LOCALMIND_TEST_SOFTWARE_GPU=1 runs them on lavapipe and fails when none is found (the CI does); name a new scenario in ci.yml
+// LLM: LOCALMIND_TEST_SOFTWARE_GPU=1 runs them on lavapipe and fails when none is found (the CI does); name a new scenario in .github/scripts/test-lavapipe.sh
 
 #include <algorithm>
 #include <bit>
@@ -1303,7 +1303,7 @@ void productsOfSeveralTokens(lm::compute::Device& device) {
     using lm::compute::Program;
     constexpr std::uint32_t rows = 201, columns = 192, inputStride = columns + 8, outputStride = rows + 5, most = 40;
     constexpr std::uint32_t tallRows[2] = {3000, 6000}, tallTokens = 33;   // 1.1 MiB of BF16 rows, and of FP8 ones
-    // What the CI looks for; the thresholds are those the adapter measured for itself.
+    // What the CI looks for; the thresholds are those the adapter measured for itself, or the one CTest gives (docs/adr/0124).
     if (device.productTiles()) std::printf("GPU tiles on %s, from %u tokens (BF16) and %u (FP8), 0: never\n", device.name().c_str(), device.tilesFrom(false), device.tilesFrom(true));
     std::mt19937 random(61);
     const auto   weights = halves(random, std::size_t{rows} * columns, 0.5F);
@@ -1637,6 +1637,45 @@ namespace {
 const Scenario gpuSeveralTokens{"The products of several tokens in one GPU step are those of the CPU for each token", [] {
     given("every adapter, BF16 and FP8 matrices whose rows end inside a tile, and up to 40 tokens", [] {
         then("each token gets the product of the CPU kernel, with or without strides between the tokens", [] { onEveryAdapter(productsOfSeveralTokens); });
+    });
+}};
+
+/// Takes back the threshold of the tiles that CTest gives (docs/adr/0124) while it lives: an empty value is as good as none.
+class TimedTiles {
+public:
+    TimedTiles() {
+        if (const char* const value = std::getenv(name)) given = value;
+        set("");
+    }
+    ~TimedTiles() { set(given.c_str()); }
+    TimedTiles(const TimedTiles&)            = delete;
+    TimedTiles& operator=(const TimedTiles&) = delete;
+
+private:
+    static constexpr const char* name = "LOCALMIND_TILES_FROM";
+    std::string                  given;
+
+    static void set(const char* value) {
+#if defined(_WIN32)
+        ::_putenv_s(name, value);
+#else
+        ::setenv(name, value, 1);
+#endif
+    }
+};
+
+const Scenario timedTiles{"An adapter that times its tiles starts them within a tile, with the products of the CPU", [] {
+    given("every adapter, opened without a threshold for the tiles", [] {
+        then("the tiles start between 2 and 32 tokens or never, and each token gets the product of the CPU kernel", [] {
+            const TimedTiles timed;
+            onEveryAdapter([](lm::compute::Device& device) {
+                for (const bool fp8 : {false, true}) {
+                    const std::uint32_t from = device.tilesFrom(fp8);
+                    expect(from == 0 || (from >= 2 && from <= 32), "the tiles start at 2 to 32 tokens, or never");
+                }
+                productsOfSeveralTokens(device);
+            });
+        });
     });
 }};
 

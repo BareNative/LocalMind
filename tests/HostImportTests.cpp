@@ -5,7 +5,7 @@
 // LocalMind — tests
 // Role: Scenarios of host memory given to a Vulkan device: what the adapter reports, the bytes it copies from it.
 // Thread: main thread | Alloc: heap
-// LLM: LOCALMIND_TEST_SOFTWARE_GPU=1 runs them on lavapipe and fails when none is found (the CI does); name a new scenario in ci.yml
+// LLM: LOCALMIND_TEST_SOFTWARE_GPU=1 runs them on lavapipe and fails when none is found (the CI does); name a new scenario in .github/scripts/test-lavapipe.sh
 
 #include <cstdio>
 #include <cstdlib>

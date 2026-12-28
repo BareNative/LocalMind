@@ -9,7 +9,7 @@ sont dans [docs/adr](docs/adr) ; les spécifications du modèle sont dans [docs/
 ```sh
 cmake -S . -B build -G Ninja
 cmake --build build
-ctest --test-dir build --output-on-failure
+ctest --test-dir build --output-on-failure -j 4
 ```
 
 - Il faut CMake ≥ 3.31, Ninja et un compilateur qui analyse les modules C++23 : GCC 16, Clang 20+ (celui de Homebrew sous

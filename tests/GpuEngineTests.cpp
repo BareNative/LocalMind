@@ -5,7 +5,7 @@
 // LocalMind — tests
 // Role: Scenarios of the engine whose sublayers run as programs on a GPU, against the CPU engine, on the synthetic checkpoint of TinyModel.hpp.
 // Thread: main thread | Alloc: heap
-// LLM: LOCALMIND_TEST_SOFTWARE_GPU=1 runs them on lavapipe and fails when none is found (the CI does); name a new scenario in ci.yml
+// LLM: LOCALMIND_TEST_SOFTWARE_GPU=1 runs them on lavapipe and fails when none is found (the CI does); name a new scenario in .github/scripts/test-lavapipe.sh
 
 // Every standard header TinyModel.hpp uses comes before the first import (GCC rejects them after it).
 #include <algorithm>
