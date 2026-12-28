@@ -188,6 +188,7 @@ namespace {
         struct Commands {
             std::size_t                received = 0;   // floats of its downloads
             std::vector<std::uint32_t> marked;         // the part of each of its timestamps
+            std::uint32_t              place = 0;      // whose spare frame has them, when they were prepared
         };
 
     public:
@@ -269,7 +270,7 @@ namespace {
                 queryInfo.queryType  = VK_QUERY_TYPE_TIMESTAMP;
                 queryInfo.queryCount = maxMarks;
                 check(vkCreateQueryPool(device, &queryInfo, nullptr, &queryPool), "vkCreateQueryPool");
-                check(vkCreateQueryPool(device, &queryInfo, nullptr, &spare.queryPool), "vkCreateQueryPool");
+                for (Frame& spare : spares) check(vkCreateQueryPool(device, &queryInfo, nullptr, &spare.queryPool), "vkCreateQueryPool");
                 tickSeconds = static_cast<double>(properties.limits.timestampPeriod) * 1e-9;
                 const std::uint32_t valid = families[family].timestampValidBits;
                 tickMask                  = valid >= 64 ? ~std::uint64_t{0} : (std::uint64_t{1} << valid) - 1;
@@ -287,12 +288,12 @@ namespace {
             commandInfo.commandBufferCount = 1;
             check(vkAllocateCommandBuffers(device, &commandInfo, &command), "vkAllocateCommandBuffers");
             check(vkAllocateCommandBuffers(device, &commandInfo, &expertCommand), "vkAllocateCommandBuffers");
-            check(vkAllocateCommandBuffers(device, &commandInfo, &spare.command), "vkAllocateCommandBuffers");
+            for (Frame& spare : spares) check(vkAllocateCommandBuffers(device, &commandInfo, &spare.command), "vkAllocateCommandBuffers");
             VkFenceCreateInfo fenceInfo{};
             fenceInfo.sType = VK_STRUCTURE_TYPE_FENCE_CREATE_INFO;
             check(vkCreateFence(device, &fenceInfo, nullptr, &fence), "vkCreateFence");
             check(vkCreateFence(device, &fenceInfo, nullptr, &expertFence), "vkCreateFence");
-            check(vkCreateFence(device, &fenceInfo, nullptr, &spare.fence), "vkCreateFence");
+            for (Frame& spare : spares) check(vkCreateFence(device, &fenceInfo, nullptr, &spare.fence), "vkCreateFence");
 
             // Pipeline: three storage buffers (weights, inputs, outputs) and the geometry as push constants.
             // A fourth one for the table of the activation, which the shaders that compute one read.
@@ -625,8 +626,12 @@ namespace {
             destroy(work);
             destroy(hostUpload);
             destroy(hostDownload);
-            destroy(spare.hostUpload);
-            destroy(spare.hostDownload);
+            for (Frame& spare : spares) {
+                destroy(spare.hostUpload);
+                destroy(spare.hostDownload);
+                if (spare.queryPool != VK_NULL_HANDLE) vkDestroyQueryPool(device, spare.queryPool, nullptr);
+                if (spare.fence != VK_NULL_HANDLE) vkDestroyFence(device, spare.fence, nullptr);
+            }
             for (auto& store : stores) destroy(store.buffer);
             for (const StepShader& step : {weaveStep, tileStep[0], tileStep[1], packStep, coopmatStep[0], coopmatStep[1], coopmatStep[2], roundStep, quantStep, convolveStep, recurStep, gateStep, mixStep, writeStep, normStep, activationStep, addStep, rowsStep, layerStep, scoreStep, topStep, attendStep, blockQuantStep, routeStep, mixExpertsStep, expertStep, groupedStep, argsStep, matmulStep, encoderAttendStep}) {
                 if (step.pipeline != VK_NULL_HANDLE) vkDestroyPipeline(device, step.pipeline, nullptr);
@@ -639,8 +644,7 @@ namespace {
             for (const auto& [plain, halting] : haltingOf) vkDestroyPipeline(device, halting, nullptr);
             for (const auto& ofFormat : fewPipeline)
                 for (const VkPipeline few : ofFormat) vkDestroyPipeline(device, few, nullptr);
-            for (const VkQueryPool pool : {queryPool, spare.queryPool})
-                if (pool != VK_NULL_HANDLE) vkDestroyQueryPool(device, pool, nullptr);
+            if (queryPool != VK_NULL_HANDLE) vkDestroyQueryPool(device, queryPool, nullptr);
             destroy(scratch);
             for (const VkPipeline p : {expertMatvec, expertQuant, integerMatvec, integerQuant})
                 if (p != VK_NULL_HANDLE) vkDestroyPipeline(device, p, nullptr);
@@ -666,8 +670,7 @@ namespace {
             }
             if (pipelineLayout != VK_NULL_HANDLE) vkDestroyPipelineLayout(device, pipelineLayout, nullptr);
             if (setLayout != VK_NULL_HANDLE) vkDestroyDescriptorSetLayout(device, setLayout, nullptr);
-            for (const VkFence f : {fence, spare.fence})
-                if (f != VK_NULL_HANDLE) vkDestroyFence(device, f, nullptr);
+            if (fence != VK_NULL_HANDLE) vkDestroyFence(device, fence, nullptr);
             if (commandPool != VK_NULL_HANDLE) vkDestroyCommandPool(device, commandPool, nullptr);
             vkDestroyDevice(device, nullptr);
         }
@@ -858,31 +861,34 @@ namespace {
             return dispatchProgram(program, nullptr);
         }
 
-        /// Records the program in the spare frame, which nothing in flight uses.
-        void prepare(Program program) override {
-            ready.reset();
+        /// Records the program in the spare frame of its place, which nothing in flight uses.
+        void prepare(Program program, std::uint32_t place) override {
+            auto& waiting = ready.at(place);
+            waiting.reset();
             if (work.buffer == VK_NULL_HANDLE) throw std::runtime_error("the working memory is not allocated");
             makeTables(program);
             const double began = util::seconds();
-            swapFrames();
+            swapFrames(place);
             Commands commands;
             try {
                 commands = recorded(program);
             }
             catch (...) {
-                swapFrames();
+                swapFrames(place);
                 throw;
             }
-            swapFrames();
-            ready.emplace(std::move(program), std::move(commands));
+            swapFrames(place);
+            commands.place = place;
+            waiting.emplace(std::move(program), std::move(commands));
             done.recording += util::seconds() - began;
         }
 
-        execution::Ticket submitPrepared() override {
-            if (!ready) throw std::runtime_error("no program was prepared");
-            holdable(ready->program);   // refused, it can be sent later
-            const Prepared taken = std::move(*ready);
-            ready.reset();
+        execution::Ticket submitPrepared(std::uint32_t place) override {
+            auto& waiting = ready.at(place);
+            if (!waiting) throw std::runtime_error("no program was prepared");
+            holdable(waiting->program);   // refused, it can be sent later
+            const Prepared taken = std::move(*waiting);
+            waiting.reset();
             return taken.program.empty() ? execution::Ticket{} : dispatchProgram(taken.program, &taken.commands);
         }
 
@@ -1286,7 +1292,7 @@ namespace {
                 throw;
             }
             close(command);
-            return {received, marked};
+            return {received, marked, 0};
         }
 
         /// The steps of a program that stops at its flag, in waves: between two steps that may raise it, each pass of a step goes with
@@ -1379,14 +1385,14 @@ namespace {
             }
         }
 
-        /// Hands a program to the queue, recorded now or already in the spare frame; finishProgram() is what follows its fence.
+        /// Hands a program to the queue, recorded now or already in a spare frame; finishProgram() is what follows its fence.
         void start(const execution::Ticket& ticket, const Program& program, const Commands* prepared) {
             keep();   // one program in flight: the one before is over and its results are safe
             if (work.buffer == VK_NULL_HANDLE) throw std::runtime_error("the working memory is not allocated");
             if (prepared == nullptr) makeTables(program);
             const double began = util::seconds();
             Run          run;
-            if (prepared != nullptr) swapFrames();
+            if (prepared != nullptr) swapFrames(prepared->place);
             const Commands commands = prepared != nullptr ? *prepared : recorded(program);
             std::size_t    sent     = 0;
             for (const auto& step : program.steps()) {
@@ -1407,8 +1413,9 @@ namespace {
             current      = std::move(run);
         }
 
-        /// The spare frame takes the place of the one the submissions use, and back.
-        void swapFrames() {
+        /// A spare frame takes the place of the one the submissions use, and back.
+        void swapFrames(std::uint32_t place) {
+            Frame& spare = spares[place];
             std::swap(command, spare.command);
             std::swap(fence, spare.fence);
             std::swap(queryPool, spare.queryPool);
@@ -1587,7 +1594,7 @@ namespace {
                 throw std::runtime_error("too many programs with downloads are waiting to be waited for");
         }
 
-        /// `commands`: those of the program when they are in the spare frame, or none: it is recorded now.
+        /// `commands`: those of the program when they are in a spare frame, or none: it is recorded now.
         execution::Ticket dispatchProgram(const Program& program, const Commands* commands) {
             auto run      = std::make_shared<ProgramRun>();
             run->program  = &program;
@@ -1903,7 +1910,7 @@ namespace {
             std::uint32_t values[16];
         };
         /// What a program needs of its own to be recorded while another one is in flight. The members of the same names are those of
-        /// the submissions; the spare one is the other, and swapFrames() exchanges them.
+        /// the submissions; swapFrames() exchanges them with those of a spare one.
         struct Frame {
             VkCommandBuffer command   = VK_NULL_HANDLE;
             VkFence         fence     = VK_NULL_HANDLE;
@@ -1919,7 +1926,7 @@ namespace {
         /// What a ticket of each queue runs. The pointers are read while submit() launches it, which it does at once.
         struct ProgramRun final : execution::Executable {
             const Program*  program  = nullptr;
-            const Commands* commands = nullptr;   // already in the spare frame
+            const Commands* commands = nullptr;   // already in a spare frame
         };
         struct ExpertRun final : execution::Executable {
             std::span<const std::uint32_t> slots;
@@ -2913,8 +2920,8 @@ namespace {
         Buffer                           work, hostUpload, hostDownload;
         float *                          uploadData = nullptr, *downloadData = nullptr;
         std::size_t                      workFloats = 0, uploadFloats = 0, downloadFloats = 0;
-        Frame                            spare;
-        std::optional<Prepared>          ready;   // in the spare frame
+        std::array<Frame, preparedPlaces>                   spares;
+        std::array<std::optional<Prepared>, preparedPlaces> ready;   // in the spare frames
         VkDescriptorSet                  plainSet = VK_NULL_HANDLE;
         /// Each pipeline a program runs, and its variant that stops at the flag.
         std::vector<std::pair<VkPipeline, VkPipeline>> haltingOf;

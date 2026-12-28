@@ -959,6 +959,30 @@ void preparedPrograms(lm::compute::Device& device) {
     device.wait(device.submitPrepared());
     expect(gotLater == std::vector<float>(4, 15) && gotFirst == std::vector<float>(4, -1), "a program prepared after another takes its place");
 
+    // One in each place, recorded in one order and sent in another; one is never sent.
+    std::vector<std::vector<float>> values, results;
+    for (std::uint32_t place = 0; place < lm::compute::Device::preparedPlaces; ++place) {
+        values.emplace_back(4, -1.0F);
+        results.emplace_back(4, -1.0F);
+    }
+    const auto running = device.submit(one);
+    for (std::uint32_t place = 0; place < lm::compute::Device::preparedPlaces; ++place) {
+        lm::compute::Program p;
+        p.upload(values[place].data(), 64, 4);
+        p.add(8, 64, 4);
+        p.download(64, results[place].data(), 4);
+        device.prepare(std::move(p), place);
+    }
+    device.wait(running);
+    bool apart = true;
+    for (const std::uint32_t place : {3U, 0U, 4U, 1U}) {
+        values[place].assign(4, static_cast<float>(10 * place));
+        device.wait(device.submitPrepared(place));
+        apart = apart && results[place] == std::vector<float>(4, static_cast<float>(10 * place) + first[0]);
+    }
+    expect(apart && results[2] == std::vector<float>(4, -1), "each place keeps its own program, sent in any order or never");
+    expect(throws([&] { (void)device.submitPrepared(3); }), "a place is empty once its program is sent");
+
     lm::compute::Program faulty;
     faulty.copy(0, 2, 4);
     expect(throws([&] {
