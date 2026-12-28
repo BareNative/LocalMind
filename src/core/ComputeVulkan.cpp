@@ -349,6 +349,21 @@ namespace {
             };
             variant(shader, pipeline);
             variant(fp8Shader, fp8Pipeline);
+            // The same for the few tokens of a pass of multi-token prediction: the weights are read once, the order of the sums is kept.
+            for (std::uint32_t k = 0; k < 2; ++k)
+                for (std::uint32_t tokens = 2; tokens <= fewTokens; ++tokens) {
+                    const Constants            going{0, 0, rowsOfFew(tokens), columnsInTurn(), tokens}, stopped{1, 0, rowsOfFew(tokens), columnsInTurn(), tokens};
+                    const VkSpecializationInfo goes = specialisation(going), stops = specialisation(stopped);
+                    VkPipeline&                plain = fewPipeline[k][tokens - 2];
+                    VkPipeline                 halts = VK_NULL_HANDLE;
+                    pipelineInfo.stage.module              = k == 0 ? shader : fp8Shader;
+                    pipelineInfo.stage.pSpecializationInfo = &goes;
+                    check(vkCreateComputePipelines(device, VK_NULL_HANDLE, 1, &pipelineInfo, nullptr, &plain), "vkCreateComputePipelines");
+                    pipelineInfo.stage.pSpecializationInfo = &stops;
+                    check(vkCreateComputePipelines(device, VK_NULL_HANDLE, 1, &pipelineInfo, nullptr, &halts), "vkCreateComputePipelines");
+                    pipelineInfo.stage.pSpecializationInfo = &plainly;
+                    haltingOf.emplace_back(plain, halts);
+                }
             // The products with the blocks of a GGUF file: one pipeline per format, in the order of BlockFormat.
             const std::uint32_t* const blockCode[3]  = {matvecQ8Code, matvecQ6Code, matvecQ4Code};
             const std::size_t          blockBytes[3] = {sizeof matvecQ8Code, sizeof matvecQ6Code, sizeof matvecQ4Code};
@@ -622,6 +637,8 @@ namespace {
             destroy(passing.buffer);
             for (auto& piece : hostRegions) destroy(piece.buffer);
             for (const auto& [plain, halting] : haltingOf) vkDestroyPipeline(device, halting, nullptr);
+            for (const auto& ofFormat : fewPipeline)
+                for (const VkPipeline few : ofFormat) vkDestroyPipeline(device, few, nullptr);
             for (const VkQueryPool pool : {queryPool, spare.queryPool})
                 if (pool != VK_NULL_HANDLE) vkDestroyQueryPool(device, pool, nullptr);
             destroy(scratch);
@@ -1569,18 +1586,20 @@ namespace {
         /// The constants of the shaders, by their constant_id. `inTurn` is part of the arithmetic of a product, since it orders its sums; the
         /// others are free: they change no bit (docs/adr/0083).
         struct Constants {
-            std::uint32_t stops, activationAt, rows, inTurn;
+            std::uint32_t stops, activationAt, rows, inTurn, tokens = 1;
         };
         /// How the invocations of a product share its columns: in turn, unless a workgroup computes the 64 rows that ranges were measured with
         /// (docs/inference/lignes.md). So every count of rows below 64 gives the same bits.
         std::uint32_t columnsInTurn() const { return rowsOfGroup < maxRowsPerGroup ? 1U : 0U; }
         static VkSpecializationInfo specialisation(const Constants& constants) {   // points at `constants`
-            static constexpr VkSpecializationMapEntry entries[4] = {{0, offsetof(Constants, stops), sizeof(std::uint32_t)}, {1, offsetof(Constants, activationAt), sizeof(std::uint32_t)},
-                                                                    {2, offsetof(Constants, rows), sizeof(std::uint32_t)}, {3, offsetof(Constants, inTurn), sizeof(std::uint32_t)}};
-            return {4, entries, sizeof constants, &constants};
+            static constexpr VkSpecializationMapEntry entries[5] = {{0, offsetof(Constants, stops), sizeof(std::uint32_t)}, {1, offsetof(Constants, activationAt), sizeof(std::uint32_t)},
+                                                                    {2, offsetof(Constants, rows), sizeof(std::uint32_t)}, {3, offsetof(Constants, inTurn), sizeof(std::uint32_t)}, {4, offsetof(Constants, tokens), sizeof(std::uint32_t)}};
+            return {5, entries, sizeof constants, &constants};
         }
         /// Workgroups of a product. Every dispatch of a shader that has the constant ROWS takes its count from here: more groups than its rows
         /// fill would read and write far outside the matrix.
+        /// Rows of a workgroup that computes them for a few tokens: its shared memory holds 64 sums.
+        std::uint32_t rowsOfFew(std::uint32_t tokens) const { return std::min(rowsOfGroup, 64 / tokens); }
         std::uint32_t groupsOfRows(std::uint32_t rows) const { return (rows + rowsOfGroup - 1) / rowsOfGroup; }
         std::uint32_t groupsOf(const Matrix& m) const { return m.kind < 2 ? groupsOfRows(m.rows) : (m.rows + 63) / 64; }   // one row per invocation for the blocks of a GGUF file
         std::span<const Matrix> segmentsOf(MatrixId id) const {
@@ -2092,8 +2111,14 @@ namespace {
                 }
                 order(recording, {in(at[0], read)}, {in(at[1], written)});
                 Address out = at[1];
-                for (const Matrix& m : segmentsOf(step.matrix)) {   // a product per token
-                    for (std::uint32_t t = 0; t < n; ++t) dispatchGroups(recording, pipelineOf(m), m.arena, {m.rows, m.columns, m.wordOffset, at[0] + t * inputStride, out + t * stride, at[5]}, groupsOf(m));
+                for (const Matrix& m : segmentsOf(step.matrix)) {   // a few tokens at a time, which share the weights; those of a GGUF file one by one
+                    const auto groupsFor = [&](std::uint32_t tokens) { return tokens == 1 ? groupsOf(m) : (m.rows + rowsOfFew(tokens) - 1) / rowsOfFew(tokens); };
+                    for (std::uint32_t t = 0, few = 1; t < n; t += few) {
+                        few = m.kind < 2 ? std::min(n - t, fewTokens) : 1;
+                        if (groupsFor(few) > maxGroups) few = 1;   // which the segments of a matrix are cut for
+                        dispatchGroups(recording, few == 1 ? pipelineOf(m) : fewPipeline[m.kind][few - 2], m.arena, {m.rows, m.columns, m.wordOffset, at[0] + t * inputStride, out + t * stride, at[5], inputStride, stride},
+                                       groupsFor(few));
+                    }
                     out += m.rows;
                 }
                 return;
@@ -2687,6 +2712,8 @@ namespace {
         VkPipeline                       pipeline       = VK_NULL_HANDLE;
         VkShaderModule                   fp8Shader      = VK_NULL_HANDLE;
         VkPipeline                       fp8Pipeline    = VK_NULL_HANDLE;
+        static constexpr std::uint32_t   fewTokens = 4;
+        VkPipeline                       fewPipeline[2][fewTokens - 1]{};   // of the products for 2 to fewTokens tokens: BF16, FP8
         VkShaderModule                   blockShader[3]   = {VK_NULL_HANDLE, VK_NULL_HANDLE, VK_NULL_HANDLE};
         VkPipeline                       blockPipeline[3] = {VK_NULL_HANDLE, VK_NULL_HANDLE, VK_NULL_HANDLE};
         VkDescriptorPool                 descriptorPool = VK_NULL_HANDLE;
