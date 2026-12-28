@@ -3952,6 +3952,17 @@ namespace {
             for (auto& [block, run] : attending) finishAttention(*block, run);
             attending.clear();
         };
+        // Stopped or failed, it leaves no copy reading the arena, which the host may write once it returns.
+        struct Copies {
+            compute::Device& device;
+            ~Copies() {
+                try {
+                    device.awaitExperts();
+                }
+                catch (...) {   // the device is lost: it reads nothing more, and what is asked of it next says so
+                }
+            }
+        } const copies{*device};
         for (Block& b : blocks) {
             if (stopPrompt && stopPrompt()) return false;
             for (const Move& move : b.movesInTurn) {
