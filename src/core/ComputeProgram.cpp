@@ -112,7 +112,7 @@ Footprint footprint(const Program::Step& step, const Geometry& geometry, bool st
         break;
     case Kind::rmsNorm:
         rewrite(at[0], at[1], n);
-        write(work(at[2], (n + 63) / 64));
+        write(work(at[2], (step.exact ? 2 : 1) * ((n + 63) / 64)));
         break;
     case Kind::layerNorm:
         rewrite(at[0], at[1], n);

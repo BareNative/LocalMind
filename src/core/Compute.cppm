@@ -86,6 +86,7 @@ public:
         float         factors[6]{};   // of the residual streams
         const float*  from    = nullptr;
         float*        to      = nullptr;
+        bool          exact   = false;   // of a norm: the bits of the host
         std::uint32_t abreast = 1;   // of the first of as many steps of one kind that share nothing: abreast()
     };
 
@@ -170,9 +171,9 @@ public:
         add({.kind = Kind::writeStreams, .at = {update, streams}, .count = dim, .factors = {write[0], write[1], write[2], retention[0], retention[1], retention[2]}});
     }
     /// lm::kernels::rmsNorm, its sum of squares in floats: `gain` holds `count` BF16 values, `partials` is room for one float
-    /// per 64 values. `out` may be `in`.
-    void rmsNorm(MatrixId gain, Address in, Address out, Address partials, std::uint32_t count, float epsilon) {
-        add({.kind = Kind::rmsNorm, .matrix = gain, .at = {in, out, partials}, .count = count, .epsilon = epsilon});
+    /// per 64 values. `out` may be `in`. `exact`: the bits of the kernel, on a device with exactNorms(); two floats per 64 values then.
+    void rmsNorm(MatrixId gain, Address in, Address out, Address partials, std::uint32_t count, float epsilon, bool exact = false) {
+        add({.kind = Kind::rmsNorm, .matrix = gain, .at = {in, out, partials}, .count = count, .epsilon = epsilon, .exact = exact});
     }
     /// lm::kernels::clampedRelu2, in place, on BF16 values (what a product and roundBf16() leave): the bits of the CPU.
     void clampedRelu2(Address at, std::uint32_t count, float scale) { add({.kind = Kind::clampedRelu2, .at = {at}, .count = count, .epsilon = scale}); }
@@ -345,6 +346,8 @@ public:
     /// The same for a matrix held as whole numbers on one byte (lm::kernels::packWhole8), laid out as FP8 is. Its products give the bits of
     /// those of the same numbers in BF16, which holds them all. Only a device that takesWhole8() has them.
     virtual bool     takesWhole8() const { return false; }
+    /// Whether Program::rmsNorm() may be `exact`.
+    virtual bool     exactNorms() const { return false; }
     virtual MatrixId addMatrixWhole8(const std::int8_t*, const std::uint8_t*, std::size_t, std::size_t) { throw std::runtime_error("this device has no products of whole numbers"); }
     /// The same for a matrix of GGUF blocks, as the file holds them (rows one after the other, `columns` a whole number of blocks). Its
     /// products are those of lm::kernels::matvecQuant up to the order of the sums.
