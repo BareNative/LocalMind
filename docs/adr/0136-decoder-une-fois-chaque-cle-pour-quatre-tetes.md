@@ -2,7 +2,7 @@
 
 - **Statut** : proposée
 - **Date** : 2026-12-28
-- **Tickets et PR liés** : #424 ; prolonge les ADR [0084](0084-lire-avant-d-additionner.md) et [0121](0121-charger-une-fois-par-tete-ce-que-ses-valeurs-ponderees-partagent.md)
+- **Tickets et PR liés** : #424 ; prolonge les ADR [0084](0084-lire-avant-d-additionner.md) et [0121](0121-charger-une-fois-par-tete-ce-que-ses-valeurs-partagent.md)
 
 ## Contexte
 
