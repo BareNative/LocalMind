@@ -143,7 +143,7 @@ struct Stats {
     std::uint32_t cacheSlots = 0, cacheUsed = 0;
     // Programs that computed whole tokens on the device: one per token when the router never asked for an expert it lacked.
     std::uint64_t tokenPrograms = 0;
-    std::uint64_t programsAhead = 0;   // of them, those recorded while the device computed the token before
+    std::uint64_t programsAhead = 0;   // of them, those recorded while the device computed the token or the pass before
     // Sparse attention: bytes of the attention cache (FP8 keys, values and indexer keys), selections made by the indexer
     // (only when the context is longer than dsa.topk), and those that were not topK distinct cached positions.
     std::uint64_t attentionCacheBytes = 0, indexerRuns = 0, selectionFaults = 0;

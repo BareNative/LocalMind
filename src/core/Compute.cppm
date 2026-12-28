@@ -346,12 +346,14 @@ public:
     /// unwaited: submit() throws beyond, until one is waited for or cancelled.
     virtual execution::Ticket submit(const Program& program) = 0;
     /// Gets a program ready while another one runs, so that submitPrepared() has little left to do before the device starts
-    /// (docs/adr/0093). The device keeps the program, one at a time: another prepare() replaces it, and submit() leaves it alone.
+    /// (docs/adr/0093). The device keeps the program in `place`, below preparedPlaces, one in each: another prepare() there replaces it, and
+    /// submit() leaves it alone.
     /// What it uploads is only read by submitPrepared(): the pointers have to be valid then, and the values written.
     /// A step the device refuses throws in one or the other.
-    virtual void prepare(Program program) = 0;
-    /// submit() of the program prepare() was given, once. Throws when there is none.
-    virtual execution::Ticket submitPrepared() = 0;
+    virtual void prepare(Program program, std::uint32_t place = 0) = 0;
+    /// submit() of the program prepare() was given for this place, once. Throws when there is none.
+    virtual execution::Ticket submitPrepared(std::uint32_t place = 0) = 0;
+    static constexpr std::uint32_t preparedPlaces = 5;
     /// Whether the work of a ticket is over, without waiting. Throws when it failed or was cancelled.
     virtual bool complete(const execution::Ticket& ticket) = 0;
     virtual void wait(const execution::Ticket& ticket)     = 0;

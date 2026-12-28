@@ -414,6 +414,22 @@ namespace {
         /// reads each matrix once for all of them: the bits tokenOnDevice() gives each. The journal receives the state after each.
         void        passOnDevice(std::size_t count, float* state);
         bool        passOnDevicePossible(std::size_t count) const;
+        /// What the program of a pass reads from the host and gives back to it, as a TokenRun: for each count of tokens, that of the program that
+        /// runs, and that of one recorded ahead for the pass that may follow.
+        struct PassRun {
+            std::vector<float>     table, chosen, kept, flag, state, firstPlaces;
+            std::vector<Attending> attending;
+        };
+        std::array<std::array<PassRun, 2>, compute::Device::preparedPlaces - 1> passRuns;   // by the count, less one
+        std::array<bool, compute::Device::preparedPlaces - 1>                   passRecorded{};
+        std::array<double, compute::Device::preparedPlaces - 1>                 recordingSeconds{}, passSeconds{};   // the last time each took
+        std::size_t                                                             passesAhead = 0;   // tokens of the largest pass worth recording ahead; 0: none is
+        compute::Program composePass(std::size_t count, PassRun& run, std::size_t next, std::size_t from, bool first, std::size_t later);
+        /// While the pass of `count` tokens of `running` is computed, records those that may follow if all its tokens are kept, the smallest first.
+        /// (docs/adr/0118).
+        void preparePasses(std::size_t count, const execution::Ticket& running, double since);
+        /// Whether the pass of `count` tokens recorded ahead is the one to come: its caches hold what it was recorded for.
+        bool passStands(std::size_t count) const;
         /// Floats a token keeps in the working memory across the sublayers.
         std::size_t tokenFloats() const;
         std::size_t passTokens = 1;   // that the working memory has room for
@@ -2741,10 +2757,11 @@ namespace {
     bool NemoChonk::passOnDevicePossible(std::size_t count) const {
         // A pass may ask for the experts of all its tokens at once: the arena has to hold them together.
         const bool reachable = deviceHoldsEveryExpert() || (missingExperts == MissingExperts::inPlace && arenaSlots.size() >= count * g.expertsPerToken);
-        return count > 1 && count <= passTokens && reachable && !fixed && !insight && wholeTokenOnDevice(count);
+        return drafter && count >= 1 && count <= passTokens && count < compute::Device::preparedPlaces && reachable && !fixed && !insight && wholeTokenOnDevice(count);
     }
 
-    void NemoChonk::passOnDevice(std::size_t count, float* state) {
+    /// The program of a pass from move `from` of block `next` on. `first`: the streams of its tokens are on the host. `later`: as for appendAttention().
+    compute::Program NemoChonk::composePass(std::size_t count, PassRun& run, std::size_t next, std::size_t from, bool first, std::size_t later) {
         const auto u   = [](std::size_t v) { return static_cast<std::uint32_t>(v); };
         const auto n = u(count), dim = u(g.dim), width = u(streams * g.dim), experts = u(g.experts), k = u(g.expertsPerToken), latent = u(g.latent), hidden = u(g.expertHidden);
         compute::Address at = deviceToken;
@@ -2760,23 +2777,28 @@ namespace {
         const auto logitsAt = take(experts), tableAt = take(experts), chosenAt = take(3 * k), hiddenAt = take(k * hidden), outputsAt = take(k * latent), latentAt = take(latent), mixedAt = take(latent),
                    latentNormedAt = take(latent), latentQuantAt = take(latent), latentPartialsAt = take(latentPartials), expertScratchAt = take(room), keptAt = take(k), keptCountAt = take(1);
 
-        const bool             ahead = helper.has_value();   // the order of the moves of tokenOnDevice(): the journal and the caches do not depend on it
-        const std::size_t      row   = 3 * std::size_t{k};
-        std::vector<float>     table(g.experts * blocks.size()), chosen(row * count * blocks.size()), kept(keepsRead ? k * count * blocks.size() : 0), flag(1);
-        std::vector<Attending> attending(blocks.size());
-        const float            lowered = 0;
+        const std::size_t row = 3 * std::size_t{k};
+        const bool        ahead = helper.has_value();   // as passOnDevice()
+        const auto        movesOfBlock = [&](const Block& b) -> const std::vector<Move>& { return ahead ? b.movesEarly : b.movesInTurn; };
+        static constexpr float lowered = 0;
         // Each token has its share of the places where experts of the host are kept: with one count for all, their experts would be computed one
         // token after the other (docs/adr/0116).
         const std::uint32_t keptPlaces = keepsRead ? device->keptExperts() : 0;
         const auto          placesFrom = [&](std::uint32_t t) { return static_cast<std::uint32_t>(std::uint64_t{keptPlaces} * t / n); };
-        std::vector<float>  firstPlaces(count);
+        run.table.resize(g.experts * blocks.size());
+        run.chosen.resize(row * count * blocks.size());
+        run.kept.resize(keepsRead ? k * count * blocks.size() : 0);
+        run.flag.resize(1);
+        run.state.resize(count * width);
+        run.attending.resize(blocks.size());
+        run.firstPlaces.resize(count);
         for (std::uint32_t t = 0; t < n; ++t)   // a share may be empty, when the device had little room: noSlot is past every end
-            firstPlaces[t] = std::bit_cast<float>(placesFrom(t) == placesFrom(t + 1) ? compute::Device::noSlot : placesFrom(t));
+            run.firstPlaces[t] = std::bit_cast<float>(placesFrom(t) == placesFrom(t + 1) ? compute::Device::noSlot : placesFrom(t));
         const auto             routed  = [&](compute::Program& program, const Block& b, std::size_t i, compute::Address in, compute::Address out) {
             program.matmat(b.gate.onDevice, in, logitsAt, n);
             program.matmat(b.down.onDevice, in, latentAt, n, 0, 0, 0, true);
             if (quantize) program.fakeQuantFp8(latentAt, latentAt, n * latent);
-            program.upload(table.data() + i * g.experts, tableAt, experts);
+            program.upload(run.table.data() + i * g.experts, tableAt, experts);
             // The flag says which token of which block lacks an expert, the first one.
             program.route(b.biases, logitsAt, experts, k, g.biasOnScores, g.routedScale, tableAt, chosenAt, u(i) * n + 1, false, n);
             for (std::uint32_t t = 0; t < n; ++t) program.routedProducts(chosenAt + t * 3 * k, k, latentAt + t * latent, hiddenAt + t * k * hidden, outputsAt + t * k * latent, expertScratchAt + t * room, keepsRead ? keptAt + t * k : 0, keptCountAt + t, placesFrom(t + 1));
@@ -2786,10 +2808,9 @@ namespace {
             const bool rounded = b.up.scaled && quantize;
             if (rounded) program.fakeQuantFp8(latentNormedAt, latentQuantAt, n * latent);
             program.matmat(b.up.onDevice, rounded ? latentQuantAt : latentNormedAt, out, n, 0, 0, 0, true);
-            program.download(chosenAt, chosen.data() + i * row * count, n * 3 * k);
-            if (keepsRead) program.download(keptAt, kept.data() + i * k * count, n * k);
+            program.download(chosenAt, run.chosen.data() + i * row * count, n * 3 * k);
+            if (keepsRead) program.download(keptAt, run.kept.data() + i * k * count, n * k);
         };
-        const auto movesOfBlock = [&](const Block& b) -> const std::vector<Move>& { return ahead ? b.movesEarly : b.movesInTurn; };
         const auto partOf       = [](Sublayer::Kind kind) {
             switch (kind) {
             case Sublayer::Kind::linearAttention: return linearPart;
@@ -2799,8 +2820,72 @@ namespace {
             }
             return sharedPart;
         };
+        compute::Program program;
+        program.upload(&lowered, 0, 1);
+        if (first) program.upload(run.state.data(), places.streams, n * width);
+        if (first && keepsRead) program.upload(run.firstPlaces.data(), keptCountAt, n);
+        program.stopAtFlag();
+        for (std::size_t i = next; i < blocks.size(); ++i) {
+            Block&              b = blocks[i];
+            std::optional<Part> marked;
+            const auto&         moves = movesOfBlock(b);
+            for (std::size_t m = i == next ? from : 0; m < moves.size(); ++m) {
+                const Part part = moves[m].kind != Move::Kind::compute ? residualPart : partOf(b.sublayers[moves[m].sublayer].kind);
+                if (marked != part) program.mark(part);
+                marked = part;
+                appendMove(program, b, moves[m], places, [&](std::size_t s) {
+                    const compute::Address in = places.in[s], out = places.out[s];
+                    switch (b.sublayers[s].kind) {
+                    case Sublayer::Kind::linearAttention: return appendMixer(program, b, count, in, out, deviceScratch, 0, count);
+                    case Sublayer::Kind::sparseAttention: return appendAttention(program, b, count, in, out, deviceScratch, run.attending[i] = {}, later);
+                    case Sublayer::Kind::routedExperts: return routed(program, b, i, in, out);
+                    case Sublayer::Kind::feedForward: return appendFeedForward(program, b, n, in, out, deviceScratch);
+                    }
+                });
+            }
+        }
+        program.mark(residualPart);
+        program.download(0, run.flag.data(), 1);
+        program.download(places.streams, run.state.data(), n * width);
+        return program;
+    }
+
+    void NemoChonk::preparePasses(std::size_t count, const execution::Ticket& running, double since) {
+        passRecorded.fill(false);
+        if (passesAhead == 0 || readingPrompt || journal.onHost || missingExperts != MissingExperts::inPlace) return;
+        for (std::size_t n = 1; n <= std::min(passesAhead, passTokens); ++n) {
+            const auto room = [&](const Block& b) { return b.recurrent() || b.keys.rows() + count + n <= deviceCapacity; };
+            if (n > 1 + journalStores.size() || !std::ranges::all_of(blocks, room)) return;
+            // A recording that outlasts the pass delays the one that follows, which may not even use it.
+            const double began = util::seconds();
+            if (began - since + recordingSeconds[n - 1] > passSeconds[count - 1] || device->complete(running)) return;
+            device->prepare(composePass(n, passRuns[n - 1][1], 0, 0, true, count), static_cast<std::uint32_t>(n));
+            recordingSeconds[n - 1] = util::seconds() - began;
+            passRecorded[n - 1]     = true;
+        }
+    }
+
+    bool NemoChonk::passStands(std::size_t count) const {
+        if (readingPrompt || journal.onHost) return false;
+        for (std::size_t i = 0; i < blocks.size(); ++i)
+            if (!blocks[i].recurrent() && (blocks[i].keys.rows() != passRuns[count - 1][1].attending[i].base || blocks[i].deviceRows != blocks[i].keys.rows())) return false;
+        return true;
+    }
+
+    void NemoChonk::passOnDevice(std::size_t count, float* state) {
+        const auto        k     = static_cast<std::uint32_t>(g.expertsPerToken);
+        const std::size_t row   = 3 * std::size_t{k};
+        const bool        ahead = helper.has_value();   // the order of the moves of tokenOnDevice(): the journal and the caches do not depend on it
+        const bool        recorded = std::exchange(passRecorded[count - 1], false) && passStands(count);
+        if (recorded) {
+            std::swap(passRuns[count - 1][0], passRuns[count - 1][1]);
+            ++counters.programsAhead;
+        }
+        PassRun& run = passRuns[count - 1][0];
+        run.state.assign(state, state + count * streams * g.dim);
+        const auto movesOfBlock = [&](const Block& b) -> const std::vector<Move>& { return ahead ? b.movesEarly : b.movesInTurn; };
         const auto orderOf = [&](std::size_t i, std::size_t t, std::vector<std::uint32_t>* cached = nullptr, std::vector<std::uint32_t>* missing = nullptr) {
-            const float*               from = chosen.data() + (i * count + t) * row;
+            const float*               from = run.chosen.data() + (i * count + t) * row;
             std::vector<std::uint32_t> order(k);
             for (std::uint32_t j = 0; j < k; ++j) {
                 order[j] = std::bit_cast<std::uint32_t>(from[j]);
@@ -2812,42 +2897,22 @@ namespace {
         std::size_t next = 0, from = 0;   // where a program starts: a block, and a move of it when that block lacked an expert
         bool        first = true, rerouted = false;
         while (next < blocks.size()) {
-            locateExperts(next, blocks.size(), table);
-            compute::Program program;
-            program.upload(&lowered, 0, 1);
-            if (first) program.upload(state, places.streams, n * width);
-            if (first && keepsRead) program.upload(firstPlaces.data(), keptCountAt, n);
+            run.table.resize(g.experts * blocks.size());
+            locateExperts(next, blocks.size(), run.table);
+            const double began = util::seconds();
+            const auto   sent  = first && recorded ? device->submitPrepared(static_cast<std::uint32_t>(count)) : device->submit(composePass(count, run, next, from, first, 0));
+            const double sentAt = util::seconds();
+            if (first) preparePasses(count, sent, sentAt);
+            countProgram(waitFor(sent));
+            if (first) passSeconds[count - 1] = util::seconds() - sentAt;
+            if (first && !recorded) recordingSeconds[count - 1] = sentAt - began;
             first = false;
-            program.stopAtFlag();
-            for (std::size_t i = next; i < blocks.size(); ++i) {
-                Block&              b = blocks[i];
-                std::optional<Part> marked;
-                const auto&         moves = movesOfBlock(b);
-                for (std::size_t m = i == next ? from : 0; m < moves.size(); ++m) {
-                    const Part part = moves[m].kind != Move::Kind::compute ? residualPart : partOf(b.sublayers[moves[m].sublayer].kind);
-                    if (marked != part) program.mark(part);
-                    marked = part;
-                    appendMove(program, b, moves[m], places, [&](std::size_t s) {
-                        const compute::Address in = places.in[s], out = places.out[s];
-                        switch (b.sublayers[s].kind) {
-                        case Sublayer::Kind::linearAttention: return appendMixer(program, b, count, in, out, deviceScratch, 0, count);
-                        case Sublayer::Kind::sparseAttention: return appendAttention(program, b, count, in, out, deviceScratch, attending[i] = {});
-                        case Sublayer::Kind::routedExperts: return routed(program, b, i, in, out);
-                        case Sublayer::Kind::feedForward: return appendFeedForward(program, b, n, in, out, deviceScratch);
-                        }
-                    });
-                }
-            }
-            program.mark(residualPart);
-            program.download(0, flag.data(), 1);
-            program.download(places.streams, state, n * width);
-            countProgram(submit(program));
 
-            const std::uint32_t stopped = std::bit_cast<std::uint32_t>(flag[0]);
+            const std::uint32_t stopped = std::bit_cast<std::uint32_t>(run.flag[0]);
             const std::size_t   halted  = stopped == 0 ? blocks.size() : (stopped - 1) / count;
             for (std::size_t i = next; i < blocks.size() && (ahead ? i < halted : i <= halted); ++i) {
                 Block& b = blocks[i];
-                if (!b.recurrent() && (!rerouted || i != next || ahead)) finishAttention(b, attending[i]);
+                if (!b.recurrent() && (!rerouted || i != next || ahead)) finishAttention(b, run.attending[i]);
                 if (!b.mixture() || i == halted) continue;
                 const auto layer = static_cast<std::size_t>(b.moeIndex);
                 for (std::size_t t = 0; t < count; ++t) {
@@ -2886,12 +2951,13 @@ namespace {
                     if (!blocks[i].mixture()) continue;
                     std::vector<std::uint32_t> missing;
                     const auto                 order = orderOf(i, t, nullptr, &missing);
-                    if (!missing.empty()) admitFromArena(static_cast<std::size_t>(blocks[i].moeIndex), order, missing, keepsRead ? std::span<const float>(kept).subspan((i * count + t) * k, k) : std::span<const float>{});
+                    if (!missing.empty()) admitFromArena(static_cast<std::size_t>(blocks[i].moeIndex), order, missing, keepsRead ? std::span<const float>(run.kept).subspan((i * count + t) * k, k) : std::span<const float>{});
                 }
             }
             settleExchanges();
             ageUses(count);
         }
+        std::ranges::copy(run.state, state);
         counters.cacheSlots = static_cast<std::uint32_t>(cache.slots());
         counters.cacheUsed  = static_cast<std::uint32_t>(cache.used());
         countStorageReads();
@@ -4176,6 +4242,7 @@ namespace {
             const bool        partial    = device && !deviceHoldsEveryExpert(), byProgram = partial && passOnDevicePossible(2);
             const bool        likelyOnly = byProgram && !options.draftUnlikely;
             const std::size_t depth      = partial && !byProgram ? std::min<std::size_t>(draftDepth, 1) : draftDepth;
+            passesAhead                  = byProgram && options.draftTokens > 0 ? 1 + std::min<std::size_t>(options.draftTokens, depth) : 0;
             while (reply.emit(id) && fed.size() < g.maxPositions) {   // the window is full: a length stop
                 // The drafter proposes what follows `id`; the trunk reads `id` and the proposals in one pass, and judges them.
                 const std::size_t wanted = std::min<std::size_t>({drafter ? options.draftTokens : 0U, depth, options.maxTokens - counters.generatedTokens,
@@ -4192,7 +4259,7 @@ namespace {
                     const Timer timer(counters.draftSeconds);
                     propose(id, wanted, likelyOnly, options, random, chunk, drafts);
                 }
-                if (chunk.size() == 1) {   // nothing worth judging
+                if (chunk.size() == 1 && !byProgram) {   // nothing worth judging: a pass of one token otherwise, which may be recorded ahead
                     next = forward(id, true);
                     if (reply.cancelled()) break;
                     id = draw(distribution(*next, options), random);

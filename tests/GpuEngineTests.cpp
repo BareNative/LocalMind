@@ -408,6 +408,8 @@ void passesOfSeveralTokens(const lm::model::ModelInfo& info, const Adapter& gpu)
         const auto all = greedy(*engine, 3, true);
         expect(all.first == plain && all.second > 0, "the generation is the same when every proposal is judged");
         expect(greedy(*engine, 3, false).first == plain, "and when only those likely to be right are");
+        // How many depends on the time a recording takes beside that of a pass: none may be worth it on a model this small.
+        std::printf("%s: %llu passes recorded ahead of %llu\n", gpu.name.c_str(), static_cast<unsigned long long>(engine->stats().programsAhead), static_cast<unsigned long long>(engine->stats().tokenPrograms));
         lm::routes::Recorder recorder;
         engine->setRouteRecorder(&recorder);
         bool                  stopped = false;
