@@ -488,14 +488,18 @@ void promptsByGroups(const lm::model::ModelInfo& info, const Adapter& gpu) {
         lm::routes::Recorder recorder;
         engine->setRouteRecorder(&recorder);
         std::uint64_t ahead = 0;
+        bool          lent  = false;
         for (const std::size_t chunk : {0U, 1U, 7U, 33U, 100U}) {
             const auto next = after(*engine, chunk);
             if (reference.empty()) reference = next;
             expect(next == reference, "the same bits whatever the chunks and the cache");
             ahead += engine->stats().expertsAhead;
+            expect(engine->stats().cacheSlots >= told["expertSlots"].asInt() && engine->stats().cacheSlots <= slots, "between two prompts the cache may use the room of the copies, never more than was asked for");
+            lent = lent || engine->stats().cacheSlots > told["expertSlots"].asInt();
         }
         if (gpu.api == lm::compute::Api::vulkan) expect((ahead > 0) == (slots >= 8 && lm::compute::open(gpu.vulkanIndex)->bringsExperts()), "some were copied before their router spoke, where the device has queues for that and the cache is not too small");
         expect(told["expertSlots"].asInt() + (ahead > 0 ? 1 : 0) <= static_cast<std::int64_t>(slots), "the room for them is part of what was asked for");
+        expect(lent == (ahead > 0), "and it does wherever there is such a room");
         // Who watches the layers has the streams brought back to the host between them (docs/adr/0123).
         lm::insight::Probe watched(1);
         engine->setProbe(&watched);

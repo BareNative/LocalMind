@@ -131,7 +131,7 @@ The model itself is not included: LocalMind downloads it from Hugging Face.
 
 - **Linux**: built on Ubuntu 26.04, so it needs a glibc at least as recent, the Vulkan loader (`libvulkan1`) and, for the
   native window, WebKitGTK 6.0.
-  With an AMD card, starting LocalMind with `RADV_PERFTEST=transfer_queue`, an experimental option of the Mesa driver, lets
+  With an AMD card, starting LocalMind with `RADV_EXPERIMENTAL=transfer_queue`, an experimental option of the Mesa driver, lets
   it use the copy engines of the card and reads prompts 5 to 10% faster ([ADR 0134](docs/adr/0134-copier-les-experts-par-les-moteurs-de-copie.md)).
 - **macOS**: the LLVM libraries, the Vulkan loader and MoltenVK are in the archive. The binaries are not notarised; after
   unpacking, run `xattr -dr com.apple.quarantine .` in that folder.

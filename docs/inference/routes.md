@@ -35,6 +35,7 @@ Chacun porte `e` (sa nature) et `t`, les secondes depuis le départ, qui ne serv
 | `age` | | Le poids des usages récents est divisé par deux |
 | `arena` | `k` clés demandées, `r` liste de `[emplacement, clé, clé évincée]` | Une demande à l'arène et ce qu'elle a dû lire |
 | `exchange` | `k` : `[clé, clé évincée]` | Un expert de l'arène a pris un emplacement de la carte, et celui qui l'occupait a pris sa place dans l'arène (`-1` : personne ; ADR 0101) |
+| `resize` | `n` : nombre d'emplacements | Le cache de la carte a désormais `n` emplacements : ceux ajoutés sont libres, les experts de ceux retirés sont oubliés (ADR 0135) |
 | `put` | `k` clés | Experts mis dans des emplacements libres de la carte avant qu'on les demande |
 | `forget` | | Le cache de la carte est vidé |
 | `restart` | `forget` | Retour à l'état d'un chargement (`Engine::restartCaches`) |

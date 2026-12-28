@@ -8,6 +8,7 @@
 
 Pendant que la carte calcule un bloc, elle copie déjà les experts que le suivant demandera probablement (ADR 0125), par des files de calcul séparées : ce pilote ne montrait aucune file de transfert.
 Il en a pourtant deux, celles des moteurs de copie de la carte, et les montre quand `RADV_PERFTEST=transfer_queue` est dans l'environnement (RADV, Mesa 26.2.4).
+Mesa annonce que `RADV_EXPERIMENTAL=transfer_queue` remplacera cette écriture : c'est celle que donne le README.
 
 ## Décision
 

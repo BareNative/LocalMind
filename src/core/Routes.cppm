@@ -93,6 +93,8 @@ public:
     void exchange(std::uint32_t held, std::uint32_t instead);
     /// Experts put in free slots of the device before anything asks for them.
     void put(std::span<const std::uint32_t> keys);
+    /// The cache of the device has `slots` slots from now on.
+    void resize(std::size_t slots);
     /// The cache of the device was emptied.
     void forget();
     /// The caches and the counts of use went back to what a fresh load leaves (Engine::restartCaches).
@@ -285,6 +287,7 @@ void Recorder::exchange(std::uint32_t held, std::uint32_t instead) {
 }
 
 void Recorder::put(std::span<const std::uint32_t> experts) { add(Json::object().set("e", "put").set("k", list(experts))); }
+void Recorder::resize(std::size_t slots) { add(Json::object().set("e", "resize").set("n", slots)); }
 void Recorder::forget() { add(Json::object().set("e", "forget")); }
 void Recorder::restart(bool deviceForgets) { add(Json::object().set("e", "restart").set("forget", deviceForgets)); }
 
@@ -404,6 +407,11 @@ namespace {
             else if (kind == "put") {
                 for (const auto key : numbers(event["k"], keyCount))
                     if (!device.holds(key)) device.put(key);
+            }
+            else if (kind == "resize") {
+                const auto slots = event["n"].asInt(-1);
+                if (!device.enabled() || slots <= 0 || static_cast<std::size_t>(slots) > keyCount) throw std::runtime_error("a recorded size of the cache has no sense");
+                device.resize(static_cast<std::size_t>(slots));
             }
             else if (kind == "forget")
                 device.forget();

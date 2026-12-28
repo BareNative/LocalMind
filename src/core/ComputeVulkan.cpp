@@ -1240,6 +1240,7 @@ const std::uint32_t groupedCoopmatCode[] = {
 
         void bringExperts(std::span<const ExpertBrought> experts) override {
             awaitExperts();
+            waitKept();   // it may still write a slot that these take, from another queue
             const VkDeviceSize bytes = VkDeviceSize{slotWords} * 4;
             for (const auto& e : experts)
                 if (e.slot >= slotCount || hostSlot(e.block) == noSlot) throw std::runtime_error("an expert is brought from a block of the host to a slot of the cache");

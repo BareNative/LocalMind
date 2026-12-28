@@ -660,6 +660,13 @@ namespace {
         void        routedExpertsGrouped(Block& b, std::size_t count, const float* in, float* out, std::size_t first, const InMemory* there = nullptr);
         /// Has the experts that `count` tokens will probably ask of a block, and that the cache lacks, copied beside the programs (docs/adr/0125).
         void        bringAhead(const Block& b, std::size_t count);
+        /// How many experts bringAhead() has room for in a chunk of `count` tokens: as many as the time the programs leave.
+        std::size_t aheadRoom(std::size_t count) const {
+            const std::size_t whole = std::max<std::size_t>(groupedChunk, 1);
+            return (aheadSlots * std::min(count, whole) + whole - 1) / whole;
+        }
+        /// The cache has all the room of bringAhead() but what a chunk of `count` tokens needs; 0: all of it.
+        void        lendAhead(std::size_t count);
         /// The scores of the router for `count` rows from `from` on, into the host, and the latents of the experts: to the host as they are, or
         /// without `latentsTo` left at latentsPlace() as the experts read them. `from` is then out of the scratch.
         void        appendRouting(compute::Program& program, const Block& b, std::size_t count, compute::Address from, float* logitsTo, float* latentsTo) const;
@@ -772,7 +779,7 @@ namespace {
         std::size_t                                       tokenWindow   = 0;   // blocks a program of tokenOnDevice records ahead; 0: all of them
         std::vector<compute::StoreId>                     journalStores;       // reserved at load: the journal of multi-token prediction
         std::unique_ptr<experts::Store>                   store;   // none: the experts are read from the mapped files
-        std::uint32_t                                     aheadSlots = 0, aheadFrom = 0;   // of the device, after those of the cache: for bringAhead()
+        std::uint32_t                                     aheadSlots = 0, aheadFrom = 0;   // of the device, the last ones: for bringAhead() while a prompt is read, else for the cache (docs/adr/0135)
         std::vector<std::uint32_t>                        brought;         // by it: the slot of each expert of its block, or noSlot
         std::size_t                                       broughtCount = 0;
         std::vector<std::uint8_t*>                        arenaBlocks;   // the slots of the arena, when the driver gave them
@@ -1265,6 +1272,7 @@ namespace {
         // A device that holds every expert was filled at load and keeps them: there is nothing it could hold differently.
         const bool emptied = cache.slots() > 0 && !cache.holdsAll();
         if (emptied) cache.forget();
+        lendAhead(groupedChunk);   // as after a load
         if (store) store->clear();
         for (auto& layer : usage) std::fill(layer.begin(), layer.end(), 0);
         std::ranges::fill(recent, 0U);
@@ -2764,7 +2772,9 @@ namespace {
         for (const auto& t : taken) {
             std::uint32_t slot = expertcache::noKey;
             store->locate(t.key, {&slot, 1});
-            const bool back = t.evicted == expertcache::noKey || !inArena(t.evicted);   // else it stays there: only the newcomer moves
+            // Else it stays there: only the newcomer moves. So it does into a slot lent by bringAhead(), which is taken back without a copy.
+            const bool lent = aheadSlots > 0 && t.slot >= aheadFrom;
+            const bool back = t.evicted == expertcache::noKey ? !lent : !inArena(t.evicted);
             arrivals.push_back({t.slot, arenaBlocks[slot], back});
             if (!back) continue;
             store->exchange(t.key, t.evicted);
@@ -3598,11 +3608,20 @@ namespace {
                         count * (4 * g.latent + g.dim + partials) + woven(g.latent) + 6 * uses + std::min(uses, groupedUses) * g.expertHidden + uses * g.latent + 48);   // and what aligns each area
     }
 
+    void NemoChonk::lendAhead(std::size_t count) {
+        const std::size_t slots = aheadFrom + aheadSlots - aheadRoom(count);
+        if (aheadSlots == 0 || slots == cache.slots()) return;
+        if (slots < cache.slots()) settleExchanges();   // none may arrive once its slot is taken back
+        cache.resize(slots);
+        if (recorder) recorder->resize(slots);
+        counters.cacheSlots = static_cast<std::uint32_t>(cache.slots());
+        counters.cacheUsed  = static_cast<std::uint32_t>(cache.used());
+    }
+
     void NemoChonk::bringAhead(const Block& b, std::size_t count) {
         brought.assign(g.experts, compute::Device::noSlot);
         broughtCount = 0;
-        // As many as the time the programs leave: fewer tokens ask for fewer experts, and are over sooner.
-        const std::size_t whole = std::max<std::size_t>(groupedChunk, 1), room = (aheadSlots * std::min(count, whole) + whole - 1) / whole;
+        const std::size_t room = std::min(aheadRoom(count), aheadFrom + aheadSlots - cache.slots());   // fewer tokens ask for fewer experts, and are over sooner
         if (room == 0) return;
         const std::size_t          first = static_cast<std::size_t>(b.moeIndex) * g.experts;
         std::vector<std::uint32_t> where(g.experts), likely;
@@ -3616,7 +3635,7 @@ namespace {
         });
         std::vector<compute::Device::ExpertBrought> experts;
         for (std::size_t i = 0; i < some; ++i) {
-            brought[likely[i]] = aheadFrom + static_cast<std::uint32_t>(i);
+            brought[likely[i]] = static_cast<std::uint32_t>(cache.slots() + i);
             experts.push_back({brought[likely[i]], arenaBlocks[where[likely[i]]]});
         }
         device->bringExperts(experts);
@@ -4574,6 +4593,7 @@ namespace {
             ~Reading() {
                 engine.readingPrompt = engine.groupedPrompt = engine.promptTokens = false;
                 engine.stopPrompt                           = {};
+                engine.lendAhead(0);
             }
         } reading{*this};
         promptTokens = true;
@@ -4582,12 +4602,14 @@ namespace {
         std::vector<std::vector<std::uint32_t>> asked;    // of the experts, before this prompt
         std::vector<float>                      before;   // the recurrent state at the start of a chunk
         if (byGroups) asked = usage;
+        if (byGroups && promptRoom != 0 && from + 1 < n) lendAhead(std::min(chunkOfPrompt(byGroups), n - 1 - from));
         while (done < n) {
             readingPrompt = device && device->reorderedProducts() && done + 1 < n;
             groupedPrompt = byGroups && done + 1 < n;
             if (options.cancelled && options.cancelled()) return;
             if (boundary != 0 && done == boundary) takeSnapshot(prompt, boundary);
             if (done + 1 == n) {
+                lendAhead(0);
                 if (byGroups) admitPrompt(asked);
                 // The next turn starts with this prompt, but not with what follows: the chat format drops the reasoning
                 // from the history. Saved before the last token, so that the same prompt can also be answered again.
