@@ -98,9 +98,9 @@ const Scenario reading{"The file tools list and read the shared folder", [] {
             const auto root = tools.run("list_directory", "{}");
             expect(root.ok && root.content == "hello.txt\nnotes/\n", "the listing of the folder itself needs no path");
             const auto notes = tools.run("list_directory", arguments("notes"));
-            expect(notes.content == "a.md\n", "a subfolder is listed by its path; the answer was: " + notes.content + "; now " + box.state("notes"));
+            expect(notes.content == "a.md\n", ("a subfolder is listed by its path; the answer was: " + notes.content + "; now " + box.state("notes")).c_str());
             const auto file = tools.run("read_file", arguments("hello.txt"));
-            expect(file.ok && !file.truncated && file.content == "Bonjour, \xC3\xA9t\xC3\xA9\n", "the file is given as it is; the answer was: " + file.content + "; now " + box.state("hello.txt"));
+            expect(file.ok && !file.truncated && file.content == "Bonjour, \xC3\xA9t\xC3\xA9\n", ("the file is given as it is; the answer was: " + file.content + "; now " + box.state("hello.txt")).c_str());
         });
     });
 }};
