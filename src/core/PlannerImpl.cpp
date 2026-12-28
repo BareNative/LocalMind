@@ -194,7 +194,11 @@ Choice choose(const model::ModelInfo& model, const std::vector<Machine>& candida
 void apply(const settings::Values& values, Request& request) {
     request.contextTokens = static_cast<std::uint64_t>(values.get("contextTokens").asInt(static_cast<std::int64_t>(request.contextTokens)));
     if (const auto v = values.get("mtp"); v.isString() && v.str() != "auto") request.drafter = v.str() == "on";
-    if (const auto v = values.get("deviceApi"); v.isString() && v.str() != "auto") request.deviceDrafts = v.str() == "vulkan";
+    // What a load refuses the drafter for, beside a card (docs/adr/0122): the choice of the card and its budget must know it too.
+    const auto api = values.get("deviceApi"), missing = values.get("missingExperts");
+    request.deviceDrafts = (!api.isString() || api.str() == "auto" || api.str() == "vulkan") && !(missing.isString() && missing.str() == "processor") && values.get("devicePrograms").asBool(true) &&
+                           !values.get("integerExperts").asBool(false);
+    if (const auto v = values.get("expertRamGiB"); v.isNumber()) request.arenaLimitBytes = static_cast<std::uint64_t>(std::clamp(v.asNumber(), 0.0, 1.0e6) * static_cast<double>(std::uint64_t{1} << 30));
     request.trainedQuantization = values.get("fp8Emulation").asBool(request.trainedQuantization);
     if (const auto v = values.get("vramGiB"); v.isNumber()) request.vramLimitBytes = static_cast<std::uint64_t>(v.asNumber() * static_cast<double>(std::uint64_t{1} << 30));
 }
@@ -367,7 +371,7 @@ Plan place(const model::ModelInfo& model, const Machine& machine, const Request&
         const bool              readsHost  = trunkOnGpu && !machine.unified && linkRate > expertRate;
         // The engine keeps every expert of the drafter on the card beside at least five layers of the others.
         const std::uint64_t     besides    = a.moeLayers > 0 ? 5 * std::uint64_t{w.expertCount} / a.moeLayers * per : 0;
-        const bool              draftsHere = request.deviceDrafts && readsHost && arenaFits(w.expertCount) && vram >= drafterCost + journal + besides && (vram - drafterCost - journal) / per < w.expertCount;
+        const bool              draftsHere = request.deviceDrafts && per > 0 && readsHost && arenaFits(w.expertCount) && request.arenaLimitBytes >= std::uint64_t{w.expertCount} * per && vram >= drafterCost + journal + besides && (vram - drafterCost - journal) / per < w.expertCount;
         if (request.drafter && a.drafter && plan.fits && draftsHere && take(vram, drafterCost)) {
             plan.drafter = true;
             if (journal > 0 && take(vram, journal)) add("Journal de la prédiction multi-tokens", Tier::vram, journal, "un instantané par proposition");

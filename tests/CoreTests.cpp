@@ -256,6 +256,15 @@ const Scenario deviceDrafter{"A plan loads the drafter beside a card that reads 
             values.set("deviceApi", "hip");
             lm::plan::apply(values, request);
             expect(!request.deviceDrafts, "which HIP is");
+            const auto drafts = [&](const char* id, const lm::Json& value) {
+                lm::settings::Values one;
+                one.set(id, value);
+                lm::plan::Request asked;
+                lm::plan::apply(one, asked);
+                return lm::plan::place(info, machine, asked).drafter;
+            };
+            expect(!drafts("devicePrograms", false) && !drafts("integerExperts", true) && !drafts("missingExperts", "processor"), "nor with the settings a load refuses it for");
+            expect(!drafts("expertRamGiB", 10) && drafts("expertRamGiB", 60), "nor with an arena too small for every expert");
             auto slow     = machine;
             slow.pcieGBps = 5;
             expect(!lm::plan::place(info, slow).drafter, "not behind a link slower than the processor");
