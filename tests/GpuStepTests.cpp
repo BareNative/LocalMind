@@ -1303,7 +1303,7 @@ void productsOfSeveralTokens(lm::compute::Device& device) {
     using lm::compute::Program;
     constexpr std::uint32_t rows = 201, columns = 192, inputStride = columns + 8, outputStride = rows + 5, most = 40;
     constexpr std::uint32_t tallRows[2] = {3000, 6000}, tallTokens = 33;   // 1.1 MiB of BF16 rows, and of FP8 ones
-    // What the CI looks for; the thresholds are those the adapter measured for itself, or the one CTest gives (docs/adr/0124).
+    // What the CI looks for; the thresholds are those the adapter measured for itself, or the one CTest gives (docs/adr/0127).
     if (device.productTiles()) std::printf("GPU tiles on %s, from %u tokens (BF16) and %u (FP8), 0: never\n", device.name().c_str(), device.tilesFrom(false), device.tilesFrom(true));
     std::mt19937 random(61);
     const auto   weights = halves(random, std::size_t{rows} * columns, 0.5F);
@@ -1640,7 +1640,7 @@ const Scenario gpuSeveralTokens{"The products of several tokens in one GPU step 
     });
 }};
 
-/// Takes back the threshold of the tiles that CTest gives (docs/adr/0124) while it lives: an empty value is as good as none.
+/// Takes back the threshold of the tiles that CTest gives (docs/adr/0127) while it lives: an empty value is as good as none.
 class TimedTiles {
 public:
     TimedTiles() {
