@@ -18,6 +18,7 @@
 #include <memory>
 #include <numeric>
 #include <random>
+#include <set>
 #include <span>
 #include <stdexcept>
 #include <string>
@@ -441,8 +442,8 @@ void routedSublayer(lm::compute::Device& device) {
     const auto biases = device.addData(bias.data(), bias.size() * 4);
     constexpr lm::compute::Address logitsAt = 1, tableAt = logitsAt + experts, chosenAt = tableAt + experts, inputAt = chosenAt + 3 * chosen, hiddenAt = inputAt + latent,
                                    outputsAt = hiddenAt + chosen * hidden, mixedAt = outputsAt + chosen * latent, sentinelAt = mixedAt + latent,
-                                   scratchAt = sentinelAt + 32;
-    device.reserveWorkingMemory(scratchAt + lm::compute::Program::routedScratch(chosen));
+                                   scratchAt = sentinelAt + 32, keptAt = scratchAt + lm::compute::Program::routedScratch(chosen), keptCountAt = keptAt + chosen;
+    device.reserveWorkingMemory(keptCountAt + 1);
     device.configureExperts(latent, hidden, clamp, true, slots, false);
     expect(device.expertSlots() == slots, "the cache holds the experts of the test");
     std::vector<lm::compute::Device::ExpertUpload> uploads;
@@ -451,9 +452,9 @@ void routedSublayer(lm::compute::Device& device) {
 
     std::vector<std::uint32_t> table(experts);
     std::iota(table.begin(), table.end(), 0U);
-    std::vector<float> tableBits(experts), got(latent), gotChosen(3 * chosen), flag(1), sentinel(32, 3.0F), gotSentinel(32);
+    std::vector<float> tableBits(experts), got(latent), gotChosen(3 * chosen), flag(1), sentinel(32, 3.0F), gotSentinel(32), kept(chosen);
     const float        zero = 0;
-    const auto         runWith = [&](std::uint32_t halt) {
+    const auto         runWith = [&](std::uint32_t halt, bool keeps = false) {
         std::memcpy(tableBits.data(), table.data(), experts * 4);
         lm::compute::Program program;
         program.upload(&zero, 0, 1);
@@ -465,7 +466,9 @@ void routedSublayer(lm::compute::Device& device) {
         program.mark(0);
         program.route(biases, logitsAt, experts, chosen, true, scale, tableAt, chosenAt, halt);
         program.mark(1);
-        program.routedProducts(chosenAt, chosen, inputAt, hiddenAt, outputsAt, scratchAt);
+        if (keeps) program.zero(keptCountAt, 1);
+        program.routedProducts(chosenAt, chosen, inputAt, hiddenAt, outputsAt, scratchAt, keeps ? keptAt : 0, keptCountAt);
+        if (keeps) program.download(keptAt, kept.data(), chosen);
         program.mixExperts(chosenAt, outputsAt, chosen, latent, mixedAt);
         program.roundBf16(sentinelAt, 32);
         program.fakeQuantFp8(sentinelAt, sentinelAt, 32);
@@ -557,9 +560,33 @@ void routedSublayer(lm::compute::Device& device) {
     expect(std::ranges::equal(whole(weights[order[0]]), std::span(blocks[order[1]], bytesOfOne)), "an exchange sees those before it");
     runWith(9);
     expect(got == fromCache, "and the experts exchanged give the same bits from the cache");
+    // Kept as they are read: one is in the cache already, the others come to it, the last one in the place of the one before it.
+    if (device.keptExperts() >= chosen) {
+        for (std::uint32_t e = 0; e < experts; ++e) std::ranges::copy(whole(weights[e]), blocks[e]), table[e] = device.hostSlot(blocks[e]);
+        device.storeExperts(wrong);
+        device.storeExperts(std::span(&uploads[order[0]], 1));
+        table[order[0]] = order[0];
+        runWith(9, true);
+        expect(got == fromCache, "an expert kept as it is read gives the same bits");
+        std::set<std::uint32_t> places;
+        for (std::uint32_t k = 1; k < chosen; ++k) places.insert(std::bit_cast<std::uint32_t>(kept[k]));
+        expect(std::bit_cast<std::uint32_t>(kept[0]) == lm::compute::Device::noSlot && places.size() == chosen - 1 && *places.rbegin() < device.keptExperts(), "each expert of the host has a place of its own, one of the cache none");
+        std::vector<lm::compute::Device::KeptExpert> stay;
+        for (std::uint32_t k = 1; k < chosen; ++k) stay.push_back({std::bit_cast<std::uint32_t>(kept[k]), order[k], k == 1 ? blocks[order[1]] : nullptr});
+        stay.push_back({std::bit_cast<std::uint32_t>(kept[2]), order[1], blocks[order[2]]});
+        stay.push_back({std::bit_cast<std::uint32_t>(kept[1]), order[2], nullptr});
+        device.keepExperts(stay);
+        expect(std::ranges::equal(whole(weights[(order[1] + 1) % experts]), std::span(blocks[order[1]], bytesOfOne)), "what the slot held is in the block given for it");
+        expect(std::ranges::equal(whole(weights[order[1]]), std::span(blocks[order[2]], bytesOfOne)), "and what came just before, when the slot is taken again");
+        for (std::uint32_t k = 3; k < chosen; ++k) table[order[k]] = order[k];
+        table[order[1]] = order[2];
+        table[order[2]] = order[1];
+        runWith(9);
+        expect(got == fromCache, "and they give the same bits from the cache");
+    }
     bool refused = false;
     try {
-        device.exchangeExperts(std::vector<lm::compute::Device::ExpertExchange>{{table[order[0]], blocks[0]}});
+        device.exchangeExperts(std::vector<lm::compute::Device::ExpertExchange>{{device.hostSlot(blocks[order[0]]), blocks[0]}});
     }
     catch (const std::exception&) {
         refused = true;

@@ -30,6 +30,11 @@ export namespace lm::routes {
 inline constexpr const char* formatName = "localmind.routes";
 inline constexpr int         formatVersion = 1;
 
+/// What one use by a generated token adds to the worth of an expert, on top of the count of its uses, and how many tokens halve it. A
+/// prompt or a profile only counts uses, so that 256 of them weigh as much as a fresh one (docs/adr/0113).
+inline constexpr std::uint32_t recentUse = 256;
+inline constexpr std::size_t   recentTokens = 256;
+
 /// What the replay starts from: the shape of the mixtures, the caches as they stand and the figures the choice of a victim
 /// reads. `key` is layer * experts + expert.
 struct Start {
@@ -46,6 +51,8 @@ struct Start {
 
     std::vector<std::uint32_t> usage;   // [key]: how often each expert was chosen
     std::vector<std::uint32_t> prior;   // [key], from the saved profile; empty: none
+    std::vector<std::uint32_t> recent;  // [key], what the generated tokens used of late; empty: it is not told apart
+    std::size_t                aged = 0;   // tokens since `recent` was halved
     /// Where the weights of each expert are, [key]: shard, offset, bytes. Empty without an arena.
     struct Extent {
         std::uint32_t shard = 0;
@@ -77,7 +84,9 @@ public:
     /// The experts of `wanted` (keys) were offered to the cache together, `most` of them at most; `taken` came in.
     void together(std::span<const std::uint32_t> wanted, std::size_t most, std::span<const expertcache::Taken> taken);
     /// The experts of `order` are counted as used.
-    void use(std::size_t layer, std::span<const std::uint32_t> order);
+    void use(std::size_t layer, std::span<const std::uint32_t> order, bool recent = false);
+    /// The recent uses were halved.
+    void age();
     /// The arena was asked for `asked` (keys) and had to read `read`.
     void arena(std::span<const std::uint32_t> asked, std::span<const ArenaRead> read);
     /// The slot of the arena that held `held` now holds `instead`, which was in the device (lm::expertcache::noKey: nothing).
@@ -220,7 +229,7 @@ void Recorder::begin(const Start& start) {
     header.set("model", Json::object().set("layers", start.layers).set("experts", start.experts).set("expertsPerToken", start.expertsPerToken).set("expertBytes", start.expertBytes));
     header.set("cache", Json::object().set("slots", start.slots).set("used", start.used).set("drawn", start.drawn).set("owners", keys(start.owners)));
     header.set("arena", Json::object().set("slots", start.arenaSlots).set("used", start.arenaUsed).set("drawn", start.arenaDrawn).set("experts", keys(start.arena)));
-    header.set("usage", list(start.usage)).set("prior", list(start.prior));
+    header.set("usage", list(start.usage)).set("prior", list(start.prior)).set("recent", list(start.recent)).set("aged", start.aged);
     Json extents = Json::array();
     for (const auto& e : start.extents) extents.push(Json::array().push(e.shard).push(e.offset).push(e.bytes));
     header.set("extents", std::move(extents));
@@ -258,7 +267,12 @@ void Recorder::together(std::span<const std::uint32_t> wanted, std::size_t most,
     add(Json::object().set("e", "together").set("x", list(wanted)).set("b", most).set("k", std::move(out)));
 }
 
-void Recorder::use(std::size_t layer, std::span<const std::uint32_t> order) { add(Json::object().set("e", "use").set("l", layer).set("x", list(order))); }
+void Recorder::use(std::size_t layer, std::span<const std::uint32_t> order, bool recent) {
+    auto event = Json::object().set("e", "use").set("l", layer).set("x", list(order));
+    if (recent) event.set("recent", true);
+    add(std::move(event));
+}
+void Recorder::age() { add(Json::object().set("e", "age")); }
 
 void Recorder::arena(std::span<const std::uint32_t> asked, std::span<const ArenaRead> read) {
     Json out = Json::array();
@@ -305,7 +319,8 @@ namespace {
             keyCount = layers * experts;
             usage    = numbers(header["usage"], UINT32_MAX);
             prior    = numbers(header["prior"], UINT32_MAX);
-            if (usage.size() != keyCount || (!prior.empty() && prior.size() != keyCount)) throw std::runtime_error("the recorded counts do not match the model");
+            recent   = numbers(header["recent"], UINT32_MAX);
+            if (usage.size() != keyCount || (!prior.empty() && prior.size() != keyCount) || (!recent.empty() && recent.size() != keyCount)) throw std::runtime_error("the recorded counts do not match the model");
 
             const auto& recorded = header["cache"];
             const auto  slots    = static_cast<std::size_t>(recorded["slots"].asInt());
@@ -366,8 +381,16 @@ namespace {
             }
             else if (kind == "use") {
                 const auto layer = layerOf();
-                for (const auto e : orderOf()) ++usage[layer * experts + e];
+                for (const auto e : orderOf()) {
+                    ++usage[layer * experts + e];
+                    if (event["recent"].asBool(false)) {
+                        if (recent.empty()) recent.resize(keyCount);
+                        recent[layer * experts + e] += recentUse;
+                    }
+                }
             }
+            else if (kind == "age")
+                for (auto& uses : recent) uses /= 2;
             else if (kind == "arena") request(numbers(event["k"], keyCount), event["r"], out, differ);
             else if (kind == "exchange") {
                 const auto swapped = numbers(event["k"], keyCount, true);
@@ -390,6 +413,7 @@ namespace {
                 std::fill(residents.begin(), residents.end(), expertcache::noKey);
                 std::fill(slotOfResident.begin(), slotOfResident.end(), expertcache::noSlot);
                 std::fill(usage.begin(), usage.end(), 0U);
+                std::fill(recent.begin(), recent.end(), 0U);
                 arenaUsed = 0;
                 draws.restart();
             }
@@ -398,7 +422,7 @@ namespace {
         }
 
     private:
-        std::uint64_t worth(std::uint32_t key) const { return (prior.empty() ? 0 : prior[key]) + std::uint64_t{usage[key]}; }
+        std::uint64_t worth(std::uint32_t key) const { return (prior.empty() ? 0 : prior[key]) + std::uint64_t{usage[key]} + (recent.empty() ? 0 : recent[key]); }
 
         /// Counts what the cache took, and says whether the recording took the same.
         static bool sameAs(const std::vector<expertcache::Taken>& taken, const Json& list, Outcome& out) {
@@ -457,7 +481,7 @@ namespace {
 
         std::size_t                layers = 0, experts = 0, perToken = 0, keyCount = 0, arenaUsed = 0;
         std::uint64_t              expertBytes = 0;
-        std::vector<std::uint32_t> usage, prior, residents;
+        std::vector<std::uint32_t> usage, prior, recent, residents;
         std::vector<std::size_t>   slotOfResident;
         expertcache::DeviceCache   device;
         expertcache::Draws         draws{97};
