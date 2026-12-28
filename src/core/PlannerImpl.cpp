@@ -367,9 +367,10 @@ Plan place(const model::ModelInfo& model, const Machine& machine, const Request&
         const bool              readsHost  = trunkOnGpu && !machine.unified && linkRate > expertRate;
         // The engine keeps every expert of the drafter on the card beside at least five layers of the others.
         const std::uint64_t     besides    = a.moeLayers > 0 ? 5 * std::uint64_t{w.expertCount} / a.moeLayers * per : 0;
-        const bool              draftsHere = request.deviceDrafts && readsHost && arenaFits(w.expertCount) && vram >= drafterCost + besides && (vram - drafterCost) / per < w.expertCount;
+        const bool              draftsHere = request.deviceDrafts && readsHost && arenaFits(w.expertCount) && vram >= drafterCost + journal + besides && (vram - drafterCost - journal) / per < w.expertCount;
         if (request.drafter && a.drafter && plan.fits && draftsHere && take(vram, drafterCost)) {
             plan.drafter = true;
+            if (journal > 0 && take(vram, journal)) add("Journal de la prédiction multi-tokens", Tier::vram, journal, "un instantané par proposition");
             add("Tête MTP (prédiction multi-tokens)", Tier::vram, drafterCost, "au plus " + std::to_string(a.drafterDepth) + " tokens proposés, vérifiés en une passe");
         }
         else if (request.drafter && a.drafter && !machine.hasGpu && plan.fits && ram >= drafterCost + journal + std::uint64_t{w.expertCount} * per && take(ram, drafterCost)) {
