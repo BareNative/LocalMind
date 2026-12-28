@@ -486,11 +486,14 @@ void promptsByGroups(const lm::model::ModelInfo& info, const Adapter& gpu) {
         expect(lm::engine::inUse(options, *engine)["promptChunk"].asInt() == told["groupedTokens"].asInt(), "nobody asked: as many tokens at once as there is room for");
         lm::routes::Recorder recorder;
         engine->setRouteRecorder(&recorder);
+        std::uint64_t ahead = 0;
         for (const std::size_t chunk : {0U, 1U, 7U, 33U, 100U}) {
             const auto next = after(*engine, chunk);
             if (reference.empty()) reference = next;
             expect(next == reference, "the same bits whatever the chunks and the cache");
+            ahead += engine->stats().expertsAhead;
         }
+        if (gpu.api == lm::compute::Api::vulkan) expect((ahead > 0) == lm::compute::open(gpu.vulkanIndex)->bringsExperts(), "some were copied before their router spoke, where the device has queues for that");
         // Who watches the layers has the streams brought back to the host between them (docs/adr/0123).
         lm::insight::Probe watched(1);
         engine->setProbe(&watched);

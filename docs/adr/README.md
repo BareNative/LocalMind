@@ -143,3 +143,4 @@ qui suit les choix existants n'en demande pas.
 | [0122](0122-charger-le-drafter-a-cote-d-une-carte-qui-lit-tous-les-experts.md) | Charger le drafter à côté d'une carte qui lit tous les experts | proposée |
 | [0123](0123-garder-sur-la-carte-les-flux-d-un-prompt.md) | Garder sur la carte les flux résiduels d'un prompt | proposée |
 | [0124](0124-enregistrer-la-suite-d-un-bloc-pendant-le-calcul-de-ses-experts.md) | Enregistrer la suite d'un bloc pendant le calcul de ses experts | proposée |
+| [0125](0125-copier-d-avance-les-experts-probables-du-bloc-suivant.md) | Copier d'avance les experts probables du bloc suivant, sur d'autres files de la carte | proposée |

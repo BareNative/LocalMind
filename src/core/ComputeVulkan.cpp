@@ -264,8 +264,21 @@ namespace {
                 deviceInfo.pNext = matrixFeatures.chain(const_cast<void*>(deviceInfo.pNext));
             }
 #endif
-            deviceInfo.queueCreateInfoCount    = 1;
-            deviceInfo.pQueueCreateInfos       = &queueInfo;
+            // A family that computes without drawing has queues of its own: copies there go beside the programs, which one queue would do in turn.
+            VkDeviceQueueCreateInfo queueInfos[2] = {queueInfo, queueInfo};
+            const float             priorities[]  = {1.0F, 1.0F};
+            static_assert(std::size(priorities) == Beside::most);
+            for (std::uint32_t i = 0; i < familyCount && properties.deviceType == VK_PHYSICAL_DEVICE_TYPE_DISCRETE_GPU && beside.queues == 0; ++i)
+                if (i != family && (families[i].queueFlags & VK_QUEUE_COMPUTE_BIT) != 0 && (families[i].queueFlags & VK_QUEUE_GRAPHICS_BIT) == 0) {
+                    beside.family                  = i;
+                    beside.queues                  = std::min(families[i].queueCount, Beside::most);
+                    queueInfos[1].queueFamilyIndex = i;
+                    queueInfos[1].queueCount       = beside.queues;
+                    queueInfos[1].pQueuePriorities = priorities;
+                }
+            programFamily                      = family;
+            deviceInfo.queueCreateInfoCount    = beside.queues > 0 ? 2 : 1;
+            deviceInfo.pQueueCreateInfos       = queueInfos;
             deviceInfo.enabledExtensionCount   = static_cast<std::uint32_t>(extensions.size());
             deviceInfo.ppEnabledExtensionNames = extensions.data();
             check(vkCreateDevice(physical, &deviceInfo, nullptr, &device), "vkCreateDevice");
@@ -300,6 +313,16 @@ namespace {
             fenceInfo.sType = VK_STRUCTURE_TYPE_FENCE_CREATE_INFO;
             check(vkCreateFence(device, &fenceInfo, nullptr, &fence), "vkCreateFence");
             check(vkCreateFence(device, &fenceInfo, nullptr, &expertFence), "vkCreateFence");
+            if (beside.queues > 0) {
+                poolInfo.queueFamilyIndex = beside.family;
+                check(vkCreateCommandPool(device, &poolInfo, nullptr, &beside.pool), "vkCreateCommandPool");
+                commandInfo.commandPool = beside.pool;
+                for (std::uint32_t q = 0; q < beside.queues; ++q) {
+                    vkGetDeviceQueue(device, beside.family, q, &beside.queue[q]);
+                    check(vkAllocateCommandBuffers(device, &commandInfo, &beside.command[q]), "vkAllocateCommandBuffers");
+                    check(vkCreateFence(device, &fenceInfo, nullptr, &beside.fence[q]), "vkCreateFence");
+                }
+            }
             check(vkCreateFence(device, &fenceInfo, nullptr, &keeping.fence), "vkCreateFence");
             for (Frame& spare : spares) check(vkCreateFence(device, &fenceInfo, nullptr, &spare.fence), "vkCreateFence");
 
@@ -704,6 +727,9 @@ namespace {
             if (setLayout != VK_NULL_HANDLE) vkDestroyDescriptorSetLayout(device, setLayout, nullptr);
             if (fence != VK_NULL_HANDLE) vkDestroyFence(device, fence, nullptr);
             if (keeping.fence != VK_NULL_HANDLE) vkDestroyFence(device, keeping.fence, nullptr);
+            for (const VkFence over : beside.fence)
+                if (over != VK_NULL_HANDLE) vkDestroyFence(device, over, nullptr);
+            if (beside.pool != VK_NULL_HANDLE) vkDestroyCommandPool(device, beside.pool, nullptr);
             if (commandPool != VK_NULL_HANDLE) vkDestroyCommandPool(device, commandPool, nullptr);
             vkDestroyDevice(device, nullptr);
         }
@@ -1004,7 +1030,7 @@ namespace {
                 arena.size = VkDeviceSize{wanted} * slotBytes;
                 try {
                     arena.buffer = makeBuffer(arena.size, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_SRC_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT,
-                                              VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT);
+                                              VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT, 0, true);
                 }
                 catch (const std::exception&) {
                     break;   // the device memory is full: the cache is as large as it could get
@@ -1060,7 +1086,7 @@ namespace {
                     auto&             piece = hostRegions.emplace_back();
                     piece.bytes             = here * bytes;
                     // The memory of a discrete card seen through the bus is not where its overflow goes.
-                    piece.buffer = makeBuffer(piece.bytes, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_SRC_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT, kind, kind, discrete ? VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT : 0);
+                    piece.buffer = makeBuffer(piece.bytes, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_SRC_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT, kind, kind, discrete ? VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT : 0, true);
                     void* at = nullptr;
                     check(vkMapMemory(device, piece.buffer.memory, 0, VK_WHOLE_SIZE, 0, &at), "vkMapMemory");
                     piece.at = static_cast<std::uint8_t*>(at);
@@ -1132,6 +1158,7 @@ namespace {
         }
 
         void exchangeExperts(std::span<const ExpertExchange> exchanges) override {
+            awaitExperts();   // a reading that was stopped leaves copies on their way from these blocks
             const VkDeviceSize bytes = VkDeviceSize{slotWords} * 4;
             for (std::size_t first = 0; first < exchanges.size();) {
                 // Those of one submission are copied side by side: one that takes a slot or a block again waits for the next.
@@ -1167,7 +1194,46 @@ namespace {
 
         std::uint32_t keptExperts() const override { return hostArenas ? passingSlots : 0; }
 
+        bool bringsExperts() const override { return beside.queues > 0; }
+
+        void bringExperts(std::span<const ExpertBrought> experts) override {
+            awaitExperts();
+            const VkDeviceSize bytes = VkDeviceSize{slotWords} * 4;
+            for (const auto& e : experts)
+                if (e.slot >= slotCount || hostSlot(e.block) == noSlot) throw std::runtime_error("an expert is brought from a block of the host to a slot of the cache");
+            for (std::uint32_t q = 0; q < beside.queues; ++q) {   // a queue alone does not fill the link
+                const std::size_t first = experts.size() * q / beside.queues, end = experts.size() * (q + 1) / beside.queues;
+                if (first == end) continue;
+                VkCommandBufferBeginInfo info{};
+                info.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO;
+                info.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
+                check(vkBeginCommandBuffer(beside.command[q], &info), "vkBeginCommandBuffer");
+                for (const auto& e : experts.subspan(first, end - first)) {
+                    const std::uint32_t from = hostSlot(e.block);
+                    const VkBufferCopy  region{VkDeviceSize{from % slotsPerArena} * bytes, VkDeviceSize{e.slot % slotsPerArena} * bytes, bytes};
+                    vkCmdCopyBuffer(beside.command[q], expertArenas.at(from / slotsPerArena).buffer.buffer, expertArenas.at(e.slot / slotsPerArena).buffer.buffer, 1, &region);
+                }
+                check(vkEndCommandBuffer(beside.command[q]), "vkEndCommandBuffer");
+                VkSubmitInfo submit{};
+                submit.sType              = VK_STRUCTURE_TYPE_SUBMIT_INFO;
+                submit.commandBufferCount = 1;
+                submit.pCommandBuffers    = &beside.command[q];
+                check(vkResetFences(device, 1, &beside.fence[q]), "vkResetFences");
+                const VkResult result = vkQueueSubmit(beside.queue[q], 1, &submit, beside.fence[q]);
+                lostWhen(result);
+                check(result, "vkQueueSubmit");
+                beside.out[q] = true;
+            }
+            done.straight += experts.size();
+        }
+
+        void awaitExperts() override {   // the first barrier of the next program makes what they wrote visible to it
+            for (std::uint32_t q = 0; q < beside.queues; ++q)
+                if (std::exchange(beside.out[q], false)) waitFor(beside.fence[q], done.expertWait);
+        }
+
         void keepExperts(std::span<const KeptExpert> experts) override {
+            awaitExperts();
             if (experts.empty()) return;
             const VkDeviceSize bytes = VkDeviceSize{slotWords} * 4;
             const auto         place = [&](std::uint32_t slot) { return std::pair{expertArenas.at(slot / slotsPerArena).buffer.buffer, VkDeviceSize{slot % slotsPerArena} * bytes}; };
@@ -1213,6 +1279,7 @@ namespace {
         }
 
         void storeExperts(std::span<const ExpertUpload> uploads) override {
+            awaitExperts();
             for (const ExpertUpload& u : uploads)
                 if (u.slot >= slotCount) throw std::runtime_error("an expert goes to a slot of the cache");
             const std::size_t slotBytes = std::size_t{slotWords} * 4, perBatch = static_cast<std::size_t>(stagingBytes / slotBytes);
@@ -2846,13 +2913,15 @@ namespace {
         }
 
         /// A type with a property of `excluded` is never taken.
-        Buffer makeBuffer(VkDeviceSize size, VkBufferUsageFlags usage, VkMemoryPropertyFlags preferred, VkMemoryPropertyFlags required, VkMemoryPropertyFlags excluded = 0) {
+        Buffer makeBuffer(VkDeviceSize size, VkBufferUsageFlags usage, VkMemoryPropertyFlags preferred, VkMemoryPropertyFlags required, VkMemoryPropertyFlags excluded = 0, bool ofExperts = false) {
             Buffer             out;
             VkBufferCreateInfo info{};
             info.sType       = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO;
             info.size        = size;
             info.usage       = usage;
             info.sharingMode = VK_SHARING_MODE_EXCLUSIVE;
+            const std::uint32_t both[] = {programFamily, beside.family};
+            if (ofExperts && beside.queues > 0) info.sharingMode = VK_SHARING_MODE_CONCURRENT, info.queueFamilyIndexCount = 2, info.pQueueFamilyIndices = both;
             check(vkCreateBuffer(device, &info, nullptr, &out.buffer), "vkCreateBuffer");
             VkMemoryRequirements requirements{};
             vkGetBufferMemoryRequirements(device, out.buffer, &requirements);
@@ -2969,6 +3038,18 @@ namespace {
         std::vector<HostRegion>          hostRegions;   // of hostBlocks()
         std::optional<std::size_t>       hostArenas;    // the first of them among the arenas of experts, when the shaders read them
         std::uint32_t                    passingSlots = 0;
+        /// Queues beside that of the programs, for the copies of bringExperts().
+        struct Beside {
+            static constexpr std::uint32_t most = 2;   // as fast as four, on the card it was measured on (docs/adr/0125)
+            std::uint32_t                  family = 0, queues = 0;
+            VkQueue                        queue[most]{};
+            VkCommandPool                  pool = VK_NULL_HANDLE;
+            VkCommandBuffer                command[most]{};
+            VkFence                        fence[most]{};
+            bool                           out[most]{};
+        };
+        Beside                           beside;
+        std::uint32_t                    programFamily = 0;
         Arena                            passing;       // experts on their way between the two memories: in two halves, one computed while the other fills
         bool                             discrete = false;
         std::uint32_t                    latent = 0, hidden = 0, codeWords = 0, scaleWords1 = 0, scaleWords2 = 0, slotWords = 0, slotsPerArena = 0, slotCount = 0;
