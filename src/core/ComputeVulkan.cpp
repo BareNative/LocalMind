@@ -2724,12 +2724,14 @@ const std::uint32_t groupedCoopmatCode[] = {
                         std::uint64_t{next} + word(j, 2) > n || (j + 1 == jobCount && next + word(j, 2) != n))
                         throw std::runtime_error("a job of grouped experts is out of range, or out of order");
                 constexpr std::uint32_t asListed = UINT32_MAX;
+                // The cooperative matrices take their inputs in BF16, which holds what the FP8 rounding of the activations leaves and nothing finer.
+                const VkPipeline by = step.reordered && quantize && groupedWideStep.pipeline != VK_NULL_HANDLE ? groupedWideStep.pipeline : groupedStep.pipeline;
                 /// Jobs of one arena; `slot`: where all of them find their expert, if not where the table says.
                 const auto product = [&](bool second, std::uint32_t arena, std::uint32_t first, std::uint32_t some, std::uint32_t slot) {
                     const std::uint32_t rows = second ? latent : hidden, columns = second ? hidden : latent;
                     for (const std::uint32_t end = first + some; first < end; first += some) {
                         some = std::min(end - first, maxGroupsDown);
-                        bind(recording, step.reordered && groupedWideStep.pipeline != VK_NULL_HANDLE ? groupedWideStep.pipeline : groupedStep.pipeline, arena, {rows, columns / 32, at[0] + 3 * first, at[1] + (second ? n : 0), slotsPerArena, slotWords, second ? codeWords + scaleWords1 : 0,
+                        bind(recording, by, arena, {rows, columns / 32, at[0] + 3 * first, at[1] + (second ? n : 0), slotsPerArena, slotWords, second ? codeWords + scaleWords1 : 0,
                                                                       second ? 2 * codeWords + scaleWords1 : codeWords, second ? at[3] : at[2], second ? at[4] : at[3], second, slot});
                         ++done.steps;
                         vkCmdDispatch(command, (rows + 63) / 64, some, 1);

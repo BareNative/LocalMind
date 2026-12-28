@@ -231,7 +231,8 @@ public:
     /// `jobsAt`. `usesAt`: for each use the row of `latents` it reads, then for each the row of `outputs` it writes. `hidden` is
     /// room for the hidden values of every use; `latents` and `hidden` are multiples of 4.
     /// `reordered`: as for matmat, the device may order the sums its own way (docs/adr/0128). The bits of a use are then others, which
-    /// still depend on nothing it is grouped with; on a device without such products, nothing changes.
+    /// still depend on nothing it is grouped with. Nothing changes on a device without such products, nor for experts whose activations
+    /// are not rounded to FP8 (Device::configureExperts): the others also expect `latents` so rounded.
     void groupedProducts(const float* jobs, std::uint32_t jobCount, Address jobsAt, Address usesAt, std::uint32_t uses, Address latents, std::uint32_t tokens, Address hidden, Address outputs,
                          std::uint32_t places, bool reordered = false) {
         add({.kind = Kind::groupedProducts, .at = {jobsAt, usesAt, latents, hidden, outputs, jobCount, tokens, places}, .count = uses, .from = jobs, .reordered = reordered});
