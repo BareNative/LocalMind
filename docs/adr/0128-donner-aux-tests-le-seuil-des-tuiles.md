@@ -23,7 +23,8 @@ compilation sous la même clé : le premier fini gardait le sien, les autres le 
 - **CTest donne le seuil** : chaque scénario reçoit `LOCALMIND_TILES_FROM=8`, le défaut du moteur (`Program::tilesFrom`). Le seuil
   choisit entre deux chemins qui donnent les mêmes bits : il ne change aucun résultat.
 - **Un scénario garde la mesure** : il retire le seuil, laisse chaque adaptateur chronométrer ses tuiles, et compare les produits à
-  ceux du processeur.
+  ceux du processeur. CTest le lance seul (`RUN_SERIAL`) : à côté d'autres scénarios, ses temps ne veulent rien dire, et macOS a
+  une fois interrompu sa mesure, trop longue pour une carte occupée (`ImpactingInteractivity`) ; le périphérique était perdu.
 - **Quatre scénarios à la fois** dans tous les jobs, et de même sur lavapipe (`.github/scripts/test-lavapipe.sh`).
 - **Un cache de compilation par job.**
 

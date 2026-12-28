@@ -312,6 +312,12 @@ if(LOCALMIND_BUILD_TESTS)
     # A Vulkan device times its tiles when it opens (docs/adr/0076), and most GPU scenarios open several: they are given the default
     # threshold (Program::tilesFrom), which changes no result, and one scenario takes it back to test the timing (docs/adr/0128).
     webfront_bdd_discover_tests(localmind_tests TEST_PREFIX "LocalMind." PROPERTIES TIMEOUT 7200 ENVIRONMENT LOCALMIND_TILES_FROM=8)
+    # That scenario runs alone: its times mean nothing beside others, and macOS aborts a submission that keeps a busy card too long
+    # (kIOGPUCommandBufferCallbackErrorImpactingInteractivity), which loses the device. CTest reads this after the discovered cases,
+    # and ignores a name it does not know: keep it the title in tests/GpuStepTests.cpp.
+    file(WRITE "${CMAKE_CURRENT_BINARY_DIR}/localmind_tests_alone.cmake"
+        "set_tests_properties([==[LocalMind.Scenario: An adapter that times its tiles starts them within a tile, with the products of the CPU]==] PROPERTIES RUN_SERIAL TRUE)\n")
+    set_property(DIRECTORY APPEND PROPERTY TEST_INCLUDE_FILES "${CMAKE_CURRENT_BINARY_DIR}/localmind_tests_alone.cmake")
 
     # The native window on the real application (tests/window/WindowCheck.cpp). It needs a display and a web engine, so it is
     # no CTest scenario: run it by hand, as the CI does.
