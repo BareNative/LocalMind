@@ -36,4 +36,4 @@ Les réponses sont les mêmes.
 ## Conséquences
 
 - Un envoi de plus par bloc, et la mémoire d'un programme préparé de plus.
-- L'enregistrement d'une attention creuse peut rester plus long que la suite précédente. Réduire son nombre d'étapes est la prochaine piste.
+- L'enregistrement d'une attention creuse peut rester plus long que la suite précédente : l'ADR [0138](0138-une-plage-pour-des-etapes-regulieres.md) en traite la cause.
