@@ -6,7 +6,7 @@
 // Role: The k highest of n scores, ties to the lowest index, written as indices in increasing order: a radix selection of the k-th score byte by byte, then a compaction by blocks of 64.
 // Thread: GPU invocations (64 per workgroup) | Alloc: none
 // LLM: The selection of lm::kernels::indexerSelect; needs n >= k > 0, and scratch of 259 + 2 blocks words. No vkCmdFillBuffer within a program: MoltenVK then lost
-// the dispatches that followed
+// the dispatches that followed. The loads of a loop come before what uses them (docs/adr/0115)
 
 #version 450
 layout(local_size_x = 64) in;
@@ -29,7 +29,9 @@ uint key(uint index) {
     return (bits & 0x80000000u) != 0u ? ~bits : bits | 0x80000000u;
 }
 
-shared uint bins[256];   // the histogram, for the invocation that walks it
+shared uint bins[256];    // the histogram, for the invocation that walks it
+shared uint fours[64];    // and its sums by four bins
+const uint ahead = 16u;   // loads made together, so that the invocation waits once for them all
 
 void main() {
     if (HALTABLE != 0u && s[0] != 0u) return;
@@ -49,12 +51,20 @@ void main() {
         return;
     }
     if (p.pass == 1u) {
-        for (uint b = i; b < 256u; b += 64u) bins[b] = s[p.scratchAt + b];
-        for (uint b = i; b < 256u; b += 64u) s[p.scratchAt + b] = 0u;
+        uint mine[4];
+        for (uint b = 0u; b < 4u; ++b) mine[b] = s[p.scratchAt + 4u * i + b];
+        for (uint b = 0u; b < 4u; ++b) bins[4u * i + b] = mine[b];
+        for (uint b = 0u; b < 4u; ++b) s[p.scratchAt + 4u * i + b] = 0u;
+        fours[i] = mine[0] + mine[1] + mine[2] + mine[3];
         barrier();
         if (i != 0u) return;
         uint left = p.byteIndex == 3u ? p.k : s[remaining];
-        uint bin  = 255u;
+        uint four = 63u;
+        while (four > 0u && fours[four] < left) {
+            left -= fours[four];
+            --four;
+        }
+        uint bin = 4u * four + 3u;
         while (bin > 0u && bins[bin] < left) {
             left -= bins[bin];
             --bin;
@@ -67,10 +77,13 @@ void main() {
     if (p.pass == 2u) {
         if (i >= blocks) return;
         uint above = 0u, equal = 0u;
-        for (uint j = i * 64u; j < min(p.count, i * 64u + 64u); ++j) {
-            const uint value = key(j);
-            above += uint(value > threshold);
-            equal += uint(value == threshold);
+        for (uint first = i * 64u; first < min(p.count, i * 64u + 64u); first += ahead) {
+            uint value[ahead];
+            for (uint j = 0u; j < ahead; ++j) value[j] = key(min(first + j, p.count - 1u));
+            for (uint j = 0u; j < ahead; ++j) {   // no branch: it would send each load back to its use
+                above += uint(value[j] > threshold && first + j < p.count);
+                equal += uint(value[j] == threshold && first + j < p.count);
+            }
         }
         s[blocksAt + 2u * i]      = above;
         s[blocksAt + 2u * i + 1u] = equal;
@@ -79,24 +92,32 @@ void main() {
     if (p.pass == 3u) {
         if (i != 0u) return;
         uint ties = s[remaining], taken = 0u, seen = 0u;
-        for (uint b = 0u; b < blocks; ++b) {
-            const uint above = s[blocksAt + 2u * b], equal = s[blocksAt + 2u * b + 1u];
-            const uint here = seen < ties ? min(equal, ties - seen) : 0u;
-            s[blocksAt + 2u * b]      = taken;   // where the block writes
-            s[blocksAt + 2u * b + 1u] = here;    // how many of its ties it takes
-            taken += above + here;
-            seen += equal;
+        for (uint first = 0u; first < blocks; first += ahead) {
+            uvec2 counts[ahead];
+            for (uint n = 0u; n < ahead; ++n) {
+                const uint b = min(first + n, blocks - 1u);
+                counts[n] = uvec2(s[blocksAt + 2u * b], s[blocksAt + 2u * b + 1u]);
+            }
+            for (uint n = 0u; n < ahead && first + n < blocks; ++n) {
+                const uint here = seen < ties ? min(counts[n].y, ties - seen) : 0u;
+                s[blocksAt + 2u * (first + n)]      = taken;   // where the block writes
+                s[blocksAt + 2u * (first + n) + 1u] = here;    // how many of its ties it takes
+                taken += counts[n].x + here;
+                seen += counts[n].y;
+            }
         }
         return;
     }
     if (i >= blocks) return;
     uint to = p.outputAt + s[blocksAt + 2u * i], ties = s[blocksAt + 2u * i + 1u];
-    for (uint j = i * 64u; j < min(p.count, i * 64u + 64u); ++j) {
-        const uint value = key(j);
-        if (value > threshold) s[to++] = j;
-        else if (value == threshold && ties > 0u) {
-            s[to++] = j;
-            --ties;
-        }
+    for (uint first = i * 64u; first < min(p.count, i * 64u + 64u); first += ahead) {
+        uint value[ahead];
+        for (uint j = 0u; j < ahead; ++j) value[j] = key(min(first + j, p.count - 1u));
+        for (uint j = 0u; j < ahead && first + j < p.count; ++j)
+            if (value[j] > threshold) s[to++] = first + j;
+            else if (value[j] == threshold && ties > 0u) {
+                s[to++] = first + j;
+                --ties;
+            }
     }
 }

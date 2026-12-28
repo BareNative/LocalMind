@@ -5,8 +5,8 @@
 // LocalMind — shaders
 // Role: The router of a mixture of experts: the k experts of highest biased score, best first, their slots in the device cache and their weights. A missing one raises the flag that stops the program.
 // Thread: GPU invocations (one workgroup of 64) | Alloc: none
-// LLM: The selection and weights of lm::kernels::routeExperts; scores in shared memory and each pick reduced by the whole workgroup (one
-// invocation reading the working memory in turn cost more than the experts themselves); at most 1024 experts
+// LLM: The selection and weights of lm::kernels::routeExperts; each invocation keeps the scores of its share and offers its best, and each pick is
+// reduced by the whole workgroup (docs/adr/0115); at most 1024 experts
 
 #version 450
 layout(local_size_x = 64) in;
@@ -27,53 +27,72 @@ layout(push_constant) uniform Parameters {
 
 float sigmoid(float x) { return 1.0 / (1.0 + exp(-x)); }
 
-shared float logits[1024];
-shared float scores[1024];
-shared uint candidates[64];   // the best of each invocation's share for one pick
-shared uint finalists[8];     // the best of eight candidates: one invocation reading the 64 was most of the time of a pick
+const uint none  = 0xFFFFFFFFu;
+const uint share = 16u;        // experts of an invocation, at most
+shared float scoreOf[64];      // the best of each invocation's share, of those not picked yet
+shared float logitOf[64];
+shared uint  expertOf[64];     // `none` when all are
+shared uint  finalist[8];      // the invocation that has the best of eight: one reading the 64 was most of the time of a pick
+shared float picked[1024];     // the logits, for experts that are given
 
-// `e` comes before `of` in the order of decreasing scores, then increasing indices.
-bool before(uint e, uint of) { return scores[e] > scores[of] || (scores[e] == scores[of] && e < of); }
+// Decreasing scores, then increasing indices; an expert that is `none` comes last.
+bool before(float score, uint e, float ofScore, uint of) { return e != none && (of == none || score > ofScore || (score == ofScore && e < of)); }
 
 void main() {
     if (HALTABLE != 0u && s[0] != 0u) return;
-    const uint me = gl_LocalInvocationID.x;
-    for (uint e = me; e < p.experts; e += 64u) {
-        const float logit = uintBitsToFloat(s[p.logitsAt + e]);
-        logits[e] = logit;
-        scores[e] = ((p.scoreSpace & 1u) != 0u ? sigmoid(logit) : logit) + uintBitsToFloat(w[p.biasOffset + e]);
-    }
-    barrier();
-    const uint none    = 0xFFFFFFFFu;
-    uint       lastAt  = none;
-    float      total   = 0.0;
-    bool       missing = false;
+    const uint me    = gl_LocalInvocationID.x;
+    const bool given = (p.scoreSpace & 2u) != 0u;
+    float logits[share], scores[share];
+    const uint mine = me < p.experts ? (p.experts - me + 63u) / 64u : 0u;
+    for (uint i = 0u; i < mine; ++i) logits[i] = uintBitsToFloat(s[p.logitsAt + me + 64u * i]);
+    for (uint i = 0u; i < mine; ++i) scores[i] = ((p.scoreSpace & 1u) != 0u ? sigmoid(logits[i]) : logits[i]) + uintBitsToFloat(w[p.biasOffset + me + 64u * i]);
+    if (given)
+        for (uint i = 0u; i < mine; ++i) picked[me + 64u * i] = logits[i];
+    uint left = (1u << mine) - 1u;   // those of its share not picked yet
+    uint held = none;
+    bool stale = true;
+    float total   = 0.0;
+    bool  missing = false;
     for (uint pick = 0u; pick < p.k; ++pick) {
-        uint best = none;
-        for (uint e = me; e < p.experts; e += 64u)
-            if ((lastAt == none || before(lastAt, e)) && (best == none || before(e, best))) best = e;
-        candidates[me] = best;
-        barrier();
-        if (me < 8u) {
-            uint first = none;
-            for (uint i = me * 8u; i < me * 8u + 8u; ++i)
-                if (candidates[i] != none && (first == none || before(candidates[i], first))) first = candidates[i];
-            finalists[me] = first;
+        if (stale) {   // only the invocation whose expert was picked looks again
+            held = none;
+            for (uint i = 0u; i < mine; ++i)
+                if ((left & (1u << i)) != 0u && (held == none || scores[i] > scores[held])) held = i;
+            expertOf[me] = held == none ? none : me + 64u * held;
+            if (held != none) scoreOf[me] = scores[held], logitOf[me] = logits[held];
+            stale = false;
         }
         barrier();
-        uint bestAt = none;
-        for (uint i = 0u; i < 8u; ++i)
-            if (finalists[i] != none && (bestAt == none || before(finalists[i], bestAt))) bestAt = finalists[i];
-        barrier();   // the finalists are read before the next pick writes them
-        lastAt = bestAt;
+        if (me < 8u) {
+            uint  first = me * 8u, e = expertOf[first];
+            float score = scoreOf[first];
+            for (uint i = me * 8u + 1u; i < me * 8u + 8u; ++i) {
+                const uint  other      = expertOf[i];
+                const float otherScore = scoreOf[i];
+                if (before(otherScore, other, score, e)) first = i, e = other, score = otherScore;
+            }
+            finalist[me] = first;
+        }
+        barrier();
+        uint  winner = finalist[0], best = expertOf[winner];
+        float score  = scoreOf[winner];
+        for (uint i = 1u; i < 8u; ++i) {
+            const uint  at         = finalist[i], other = expertOf[at];
+            const float otherScore = scoreOf[at];
+            if (before(otherScore, other, score, best)) winner = at, best = other, score = otherScore;
+        }
+        float logit = logitOf[winner];
+        barrier();   // all of it is read before the next pick writes it
+        if (winner == me) left &= ~(1u << held), stale = true;
         if (me != 0u) continue;
-        if ((p.scoreSpace & 2u) != 0u) bestAt = s[p.chosenAt + pick];
-        const float weight = sigmoid(logits[bestAt]);
+        if (given) best = s[p.chosenAt + pick], logit = picked[best];
+        const float weight = sigmoid(logit);
+        const uint  slot   = s[p.tableAt + best];
         total += weight;
-        s[p.chosenAt + pick]            = bestAt;
-        s[p.chosenAt + p.k + pick]      = s[p.tableAt + bestAt];
+        s[p.chosenAt + pick]            = best;
+        s[p.chosenAt + p.k + pick]      = slot;
         s[p.chosenAt + 2u * p.k + pick] = floatBitsToUint(weight);
-        missing = missing || s[p.tableAt + bestAt] == none;
+        missing = missing || slot == none;
     }
     if (me != 0u) return;
     for (uint pick = 0u; pick < p.k; ++pick)

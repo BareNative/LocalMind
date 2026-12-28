@@ -5,7 +5,8 @@
 // LocalMind — shaders
 // Role: A LayerNorm with BF16 gain and bias, rounded to BF16, in three passes: sums of blocks of 64 values, sums of their squared distances to the mean, then the values.
 // Thread: GPU invocations (64 per workgroup) | Alloc: none
-// LLM: The arithmetic of lm::kernels::layerNorm, its mean and variance in floats
+// LLM: The arithmetic of lm::kernels::layerNorm, its mean and variance in floats.
+// The loads of a loop come before its sums, which keep their order: no bit may change (docs/adr/0084, 0115)
 
 #version 450
 layout(local_size_x = 64) in;
@@ -36,6 +37,8 @@ float constant(uint i) {
     return uintBitsToFloat((i & 1u) == 0u ? pair << 16 : pair & 0xFFFF0000u);
 }
 
+const uint ahead = 16u;   // loads made together before the sums that take them in their order
+
 void main() {
     if (HALTABLE != 0u && s[0] != 0u) return;
     const uint i = gl_GlobalInvocationID.x;
@@ -44,22 +47,37 @@ void main() {
         if (i >= blocks) return;
         float mean = 0.0;
         if (p.pass == 1u) {
-            for (uint b = 0u; b < blocks; ++b) mean += load(p.partialsAt + b);
+            for (uint first = 0u; first < blocks; first += ahead) {
+                float x[ahead];
+                for (uint n = 0u; n < ahead; ++n) x[n] = load(p.partialsAt + min(first + n, blocks - 1u));
+                for (uint n = 0u; n < ahead; ++n) mean += first + n < blocks ? x[n] : 0.0;
+            }
             mean /= float(p.count);
         }
         float sum = 0.0;
-        for (uint v = i * 64u; v < min(p.count, i * 64u + 64u); ++v) {
-            const float x = load(p.inputAt + v) - mean;
-            sum += p.pass == 0u ? x : x * x;
+        for (uint first = i * 64u; first < min(p.count, i * 64u + 64u); first += ahead) {
+            float values[ahead];
+            for (uint n = 0u; n < ahead; ++n) values[n] = load(p.inputAt + min(first + n, p.count - 1u));
+            for (uint n = 0u; n < ahead; ++n) {   // no branch: it would send each load back to its use
+                const float x = first + n < p.count ? values[n] - mean : 0.0;
+                sum += p.pass == 0u ? x : x * x;
+            }
         }
         store(p.partialsAt + p.pass * blocks + i, sum);
         return;
     }
     if (i >= p.count) return;
     float mean = 0.0, variance = 0.0;
-    for (uint b = 0u; b < blocks; ++b) {
-        mean += load(p.partialsAt + b);
-        variance += load(p.partialsAt + blocks + b);
+    for (uint first = 0u; first < blocks; first += ahead) {
+        vec2 x[ahead];
+        for (uint n = 0u; n < ahead; ++n) {
+            const uint b = p.partialsAt + min(first + n, blocks - 1u);
+            x[n] = vec2(load(b), load(b + blocks));
+        }
+        for (uint n = 0u; n < ahead; ++n) {
+            mean += first + n < blocks ? x[n].x : 0.0;
+            variance += first + n < blocks ? x[n].y : 0.0;
+        }
     }
     mean /= float(p.count);
     const float inverse = inversesqrt(variance / float(p.count) + p.epsilon);

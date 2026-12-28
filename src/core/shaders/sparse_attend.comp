@@ -6,7 +6,7 @@
 // Role: Sparse attention over FP8 cached keys and values, for the selected positions: the logits of every head, their softmax with BF16 weights, then the weighted values, in three passes.
 // Thread: GPU invocations (64 per workgroup) | Alloc: none
 // LLM: The arithmetic of lm::kernels::attendHead; the order of its sums differs, so may the last bit.
-// The loads of a loop come before its sums, which keep their order: no bit may change (docs/adr/0084)
+// The loads of a loop come before its sums, which keep their order: no bit may change (docs/adr/0084, 0115)
 
 #version 450
 layout(local_size_x = 64) in;
@@ -43,13 +43,86 @@ float roundBf16(float value) {
 
 uint position(uint n) { return p.selectedAt == 0xFFFFFFFFu ? n : s[p.selectedAt + n]; }
 
-// A sum in order waits for each of its terms: the loads go sixteen at a time before it, so that it waits once for them all.
+// A sum in order waits for each of its terms: the loads go sixteen at a time before it, so that it waits once for them all. No branch may
+// stand between the loads and the sums: the compiler would move each load down to its use (docs/adr/0115). What is past the end is added as 0.
 const uint ahead = 16u;
+
+const uint segment = 2048u;
+shared float best[64];         // the largest logit of each invocation's share
+shared float terms[segment];   // the exponentials of a segment, for the invocation that adds them in their order
+
+/// The weights of one head, by a workgroup: only their sum, whose order counts, is left to one invocation.
+void weigh() {
+    const uint me = gl_LocalInvocationID.x, h = gl_WorkGroupID.x;
+    if (h >= p.heads) return;
+    const uint row = p.scratchAt + h * p.count;
+    float maximum = load(row);
+    for (uint first = me; first < p.count; first += 64u * ahead) {
+        float x[ahead];
+        for (uint i = 0u; i < ahead; ++i) x[i] = load(row + (first + 64u * i < p.count ? first + 64u * i : first));
+        for (uint i = 0u; i < ahead; ++i) maximum = max(maximum, x[i]);
+    }
+    best[me] = maximum;
+    barrier();
+    for (uint i = 0u; i < 64u; ++i) maximum = max(maximum, best[i]);
+    float total = 0.0;
+    for (uint base = 0u; base < p.count; base += segment) {
+        const uint end = min(base + segment, p.count);
+        for (uint first = base + me; first < end; first += 64u * ahead) {
+            uint  j[ahead];
+            float w[ahead];
+            for (uint i = 0u; i < ahead; ++i) j[i] = first + 64u * i < end ? first + 64u * i : first;
+            for (uint i = 0u; i < ahead; ++i) w[i] = load(row + j[i]);
+            for (uint i = 0u; i < ahead; ++i) w[i] = exp(w[i] - maximum);
+            for (uint i = 0u; i < ahead; ++i) terms[j[i] - base] = w[i];
+            for (uint i = 0u; i < ahead; ++i) store(row + j[i], roundBf16(w[i]));
+        }
+        barrier();
+        if (me == 0u)
+            for (uint first = 0u; first < end - base; first += ahead) {
+                float w[ahead];
+                for (uint i = 0u; i < ahead; ++i) w[i] = terms[min(first + i, segment - 1u)];
+                for (uint i = 0u; i < ahead; ++i) total += first + i < end - base ? w[i] : 0.0;
+            }
+        barrier();   // the terms are read before those of the next segment take their place
+    }
+    if (me == 0u) store(p.scratchAt + p.heads * p.count + h, total);
+}
+
+shared float valueOf[256];   // of an E4M3 code: a table costs less than its decoding, three times out of four
+
+/// The weighted values: four of them, a word of codes, for each invocation, since they share all they read.
+void average() {
+    const uint me = gl_LocalInvocationID.x, words = p.width / 4u, index = gl_GlobalInvocationID.x;
+    for (uint c = me; c < 256u; c += 64u) valueOf[c] = e4m3(c);
+    barrier();
+    if (index >= p.heads * words) return;
+    const uint h = index / words, word = index % words, weightsAt = p.scratchAt + h * p.count, half_ = uint(word >= p.width / 8u);
+    vec4 sum = vec4(0.0);
+    for (uint first = 0u; first < p.count; first += ahead) {
+        float weight[ahead], scale[ahead];
+        uint  at[ahead], code[ahead];
+        for (uint n = 0u; n < ahead; ++n) weight[n] = load(weightsAt + min(first + n, p.count - 1u));
+        for (uint n = 0u; n < ahead; ++n) at[n] = position(min(first + n, p.count - 1u));
+        for (uint n = 0u; n < ahead; ++n) code[n] = s[p.valueCodesAt + at[n] * words + word];
+        for (uint n = 0u; n < ahead; ++n) scale[n] = load(p.valueScalesAt + 2u * at[n] + half_);
+        for (uint n = 0u; n < ahead; ++n) weight[n] = first + n < p.count ? weight[n] : 0.0;
+        for (uint n = 0u; n < ahead; ++n) {
+            const vec4 value = vec4(valueOf[code[n] & 0xFFu], valueOf[(code[n] >> 8) & 0xFFu], valueOf[(code[n] >> 16) & 0xFFu], valueOf[code[n] >> 24]);
+            sum += weight[n] * (value * scale[n]);
+        }
+    }
+    const float inverse = 1.0 / load(p.scratchAt + p.heads * p.count + h);
+    for (uint i = 0u; i < 4u; ++i) store(p.outputAt + 4u * index + i, roundBf16(sum[i] * inverse));
+}
 
 void main() {
     if (HALTABLE != 0u && s[0] != 0u) return;
-    const uint index  = gl_GlobalInvocationID.x;
-    const uint totals = p.scratchAt + p.heads * p.count;
+    if (p.pass == 1u) {
+        weigh();
+        return;
+    }
+    const uint index = gl_GlobalInvocationID.x;
     if (p.pass == 0u) {
         if (index >= p.heads * p.count) return;
         const uint h = index / p.count, j = position(index % p.count), queryAt = p.queryAt + h * p.width, codesAt = p.keyCodesAt + j * (p.width / 4u);
@@ -64,40 +137,5 @@ void main() {
         store(p.scratchAt + index, dot * (1.0 / sqrt(float(p.width))));
         return;
     }
-    if (p.pass == 1u) {
-        if (index >= p.heads) return;
-        const uint row = p.scratchAt + index * p.count;
-        float maximum = load(row);
-        for (uint first = 0u; first < p.count; first += ahead) {
-            float x[ahead];
-            for (uint i = 0u; i < ahead; ++i) x[i] = load(row + min(first + i, p.count - 1u));
-            for (uint i = 0u; i < ahead; ++i) maximum = max(maximum, x[i]);
-        }
-        float total = 0.0;
-        for (uint first = 0u; first < p.count; first += ahead) {
-            float x[ahead];
-            for (uint i = 0u; i < ahead; ++i) x[i] = load(row + min(first + i, p.count - 1u));
-            for (uint i = 0u; i < ahead && first + i < p.count; ++i) {
-                const float w = exp(x[i] - maximum);
-                total += w;
-                store(row + first + i, roundBf16(w));
-            }
-        }
-        store(totals + index, total);
-        return;
-    }
-    if (index >= p.heads * p.width) return;
-    const uint h = index / p.width, i = index % p.width, weightsAt = p.scratchAt + h * p.count, word = i / 4u, shift = 8u * (i % 4u), half_ = uint(i >= p.width / 2u);
-    float sum = 0.0;
-    for (uint first = 0u; first < p.count; first += ahead) {
-        float weight[ahead], scale[ahead];
-        uint  at[ahead], code[ahead];
-        for (uint n = 0u; n < ahead; ++n) weight[n] = load(weightsAt + min(first + n, p.count - 1u));
-        for (uint n = 0u; n < ahead; ++n) at[n] = position(min(first + n, p.count - 1u));
-        for (uint n = 0u; n < ahead; ++n) code[n] = s[p.valueCodesAt + at[n] * (p.width / 4u) + word];
-        for (uint n = 0u; n < ahead; ++n) scale[n] = load(p.valueScalesAt + 2u * at[n] + half_);
-        for (uint n = 0u; n < ahead; ++n)
-            if (weight[n] != 0.0 && first + n < p.count) sum += weight[n] * (e4m3((code[n] >> shift) & 0xFFu) * scale[n]);
-    }
-    store(p.outputAt + index, roundBf16(sum * (1.0 / load(totals + h))));
+    average();
 }
