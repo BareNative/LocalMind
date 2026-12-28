@@ -39,7 +39,8 @@ const uint R = 16u, T = TOGETHER;
 #define SUMS coopmat<float, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator>
 #define TOKENS coopmat<bfloat16_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseB>
 shared float result[R * T];   // [token][row]
-shared float scale[512u * R];   // [32 columns][row]: 16384 columns at most
+const uint RUN = 32u;           // blocks whose scales are held at a time: what a workgroup reserves decides how many run together (docs/adr/0139)
+shared float scale[RUN * R];   // [block of the run][row]
 
 /// lm::kernels::roundBf16, when the program asks for it (Program::matmat).
 float stored(float value) {
@@ -54,13 +55,16 @@ void main() {
     // The last workgroup starts sixteen rows before the end, and only writes the rows the one before does not have.
     const uint first = gl_WorkGroupID.x * R, row = min(first, p.rows - R), firstToken = gl_WorkGroupID.y * T;
     const uint codes = 4u * p.weightOffset, blocks = p.columns / 32u;
-    for (uint i = gl_LocalInvocationID.x; i < blocks * R; i += gl_WorkGroupSize.x)
-        scale[i] = uintBitsToFloat(uint(exponents[codes + p.rows * p.columns + (row + i % R) * blocks + i / R]) << 23);
-    barrier();
     const uint inputs = 2u * p.inputOffset;
     SUMS sums[T / 16u];
     for (uint m = 0u; m < T / 16u; ++m) sums[m] = SUMS(0.0);
     for (uint block = 0u; block < blocks; ++block) {
+        if (block % RUN == 0u) {
+            barrier();   // those of the run before are read
+            for (uint i = gl_LocalInvocationID.x; i < min(RUN, blocks - block) * R; i += gl_WorkGroupSize.x)
+                scale[i] = uintBitsToFloat(uint(exponents[codes + p.rows * p.columns + (row + i % R) * blocks + block + i / R]) << 23);
+            barrier();
+        }
         SUMS part[T / 16u];
         for (uint m = 0u; m < T / 16u; ++m) part[m] = SUMS(0.0);
         for (uint k = 32u * block; k < 32u * block + 32u; k += 16u) {
@@ -74,7 +78,7 @@ void main() {
             }
         }
         SUMS ofRows;   // read again for each token: a stride of zero
-        coopMatLoad(ofRows, scale, block * R, 0u, gl_CooperativeMatrixLayoutColumnMajor);
+        coopMatLoad(ofRows, scale, block % RUN * R, 0u, gl_CooperativeMatrixLayoutColumnMajor);
         for (uint m = 0u; m < T / 16u; ++m) sums[m] += part[m] * ofRows;
     }
     for (uint m = 0u; m < T / 16u; ++m) coopMatStore(sums[m], result, 16u * m * R, R, gl_CooperativeMatrixLayoutColumnMajor);
