@@ -447,7 +447,7 @@ namespace {
             std::size_t count = 0, rows = 0;   // 0 tokens: there is none
         };
         std::array<PassRun, 4>                                      passRuns;   // of the programs that run, by their count, less one
-        std::array<PassAhead, compute::Device::preparedPlaces - 1>  passesReady;   // each in the place of its number, plus one
+        std::array<PassAhead, compute::Device::preparedPlaces - 2>  passesReady;   // each in the place of its number, plus one; the last place is for promptOnDevice()
         std::array<double, 4>                                       recordingSeconds{}, passSeconds{};   // the last time each count took
         std::size_t                                                 passesAhead = 0;   // tokens of the largest pass worth recording ahead; 0: none is
         compute::Program composePass(std::size_t count, PassRun& run, std::size_t next, std::size_t from, bool first, std::size_t later);
@@ -654,7 +654,6 @@ namespace {
         struct InMemory {
             Scored*                                       scored = nullptr;   // what appendRouting() left, already received
             compute::Address                              out    = 0;
-            const std::function<void(compute::Program&)>& rest;               // what follows the experts, up to the next router
             const std::function<void()>&                  over;               // once they are computed: what they were read from is free
         };
         void        routedExpertsGrouped(Block& b, std::size_t count, const float* in, float* out, std::size_t first, const InMemory* there = nullptr);
@@ -3838,7 +3837,6 @@ namespace {
             };
             const auto follow = [&] {
                 if (!ends || there == nullptr) return;
-                there->rest(ending);
                 device->prepare(std::move(after));
             };
             const auto send = [&] {
@@ -3971,15 +3969,32 @@ namespace {
         pieceOf.partials = take(devicePiece * 2 * ((g.dim + 63) / 64));
         pieceOf.exact    = true;
 
-        // The host only has to choose the experts: one program goes from those of a block to the router of the next.
+        // The host only has to choose the experts: a program goes from those of a block to the router of the next. None depends on what is
+        // chosen, so each is recorded while the one before runs: with a sparse attention it takes longer than the experts (docs/adr/0137).
         struct Due {
             Block*      block = nullptr;
             const Move* move  = nullptr;
         };
-        std::vector<Due>                         due;   // since the last experts
-        std::deque<std::pair<Block*, Attending>> attending;
-        bool                                     begun = false;
-        const auto appendDue = [&](compute::Program& program) {
+        struct Section {
+            compute::Program                         program;
+            std::deque<std::pair<Block*, Attending>> attending;
+            Block*                                   routed = nullptr;   // whose router ends it; none: the end of the blocks
+        };
+        const auto routes = [](const Due& d) { return d.move->kind == Move::Kind::compute && d.block->sublayers[d.move->sublayer].kind == Sublayer::Kind::routedExperts; };
+        std::vector<Due> all;
+        for (Block& b : blocks)
+            for (const Move& move : b.movesInTurn) all.push_back({&b, &move});
+        Scored scored[2];   // of the block whose experts are computed, and of the next
+        for (Scored& of : scored) of.logits.resize(count * g.experts);
+        std::size_t        next = 0, turn = 0;   // of `all`, and of `scored`: where the next section begins and leaves what its router says
+        std::vector<float> embedded;             // of the token after each
+        const auto lastSection = [&] { return std::none_of(all.begin() + static_cast<std::ptrdiff_t>(next), all.end(), routes); };
+        const auto section     = [&] {
+            Section             made;
+            compute::Program&   program = made.program;
+            const std::size_t   from    = next;
+            while (next < all.size() && !routes(all[next])) ++next;
+            const auto          due     = std::span<const Due>(all).subspan(from, next - from);
             std::optional<Part> marked;
             const auto          mark = [&](Part part) {
                 if (marked != part) program.mark(part);
@@ -3994,46 +4009,38 @@ namespace {
                 places.in[1]             = routedIn + u(first * g.dim);
                 places.in[2]             = sharedIn + u(first * g.dim);
                 places.out[1]            = routedOut + u(first * g.dim);
-                if (!begun) program.upload(state + first * width, places.streams, u(n * width));
+                if (from == 0) program.upload(state + first * width, places.streams, u(n * width));
                 for (const auto& [block, move] : due) {
                     mark(move->kind != Move::Kind::compute ? residualPart : partOf(block->sublayers[move->sublayer].kind));
                     appendMove(program, *block, *move, places, [&](std::size_t s) {
                         switch (block->sublayers[s].kind) {
                         case Sublayer::Kind::linearAttention: return appendMixer(program, *block, n, places.in[s], places.out[s], deviceScratch, std::nullopt, count);
-                        case Sublayer::Kind::sparseAttention: return appendAttention(program, *block, n, places.in[s], places.out[s], deviceScratch, attending.emplace_back(block, Attending{}).second, first);
+                        case Sublayer::Kind::sparseAttention: return appendAttention(program, *block, n, places.in[s], places.out[s], deviceScratch, made.attending.emplace_back(block, Attending{}).second, first);
                         case Sublayer::Kind::feedForward: return appendFeedForward(program, *block, u(n), places.in[s], places.out[s], deviceScratch);
                         case Sublayer::Kind::routedExperts: return;   // apart
                         }
                     });
                 }
             }
-            due.clear();
-            begun = true;
-        };
-        Scored scored[2];   // of the block whose experts are computed, and of the next
-        for (Scored& of : scored) of.logits.resize(count * g.experts);
-        std::size_t turn = 0;
-        Block*      chosen = nullptr;   // the last block whose router has spoken
-        /// The experts of that block, if any, then what is due, then `last`.
-        const auto goOn = [&](const std::function<void(compute::Program&)>& last, const std::function<void()>& beside) {
-            const std::function<void(compute::Program&)> rest = [&](compute::Program& program) {
-                appendDue(program);
-                last(program);
-            };
-            if (chosen == nullptr) {
-                compute::Program program;
-                rest(program);
-                const auto sent = device->submit(program);
-                beside();
-                countParts(waitFor(sent));
+            if (next < all.size()) {
+                made.routed = all[next++].block;
+                program.mark(routedPart);
+                appendRouting(program, *made.routed, count, routedIn, scored[turn].logits.data(), nullptr);
+                turn = 1 - turn;
+                return made;
             }
-            else {
-                const auto     span = probe.part(timeline::Segment::routedExperts, static_cast<std::int32_t>(chosen - blocks.data()));
-                const InMemory there{&scored[turn], routedOut, rest, beside};
-                routedExpertsGrouped(*chosen, count, nullptr, nullptr, 0, &there);
+            // Nothing but the drafter reads the streams of a prompt: where it is on the device, they stay there.
+            if (drafter && drafter->onDevice) {
+                if (!fed.empty()) drafterCommit(chunk[0], drafter->hidden.data());
+                embedded.resize((count - 1) * g.dim);
+                kernels::parallelFor(count - 1, 8, [&](std::size_t begin, std::size_t end) {
+                    for (std::size_t t = begin; t < end; ++t) std::copy_n(state + (t + 1) * width, g.dim, embedded.data() + t * g.dim);   // `state` still holds them, in every stream
+                });
             }
-            for (auto& [block, run] : attending) finishAttention(*block, run);
-            attending.clear();
+            program.mark(residualPart);
+            if (drafter && drafter->onDevice) appendDrafterRows(program, count, streamsAt, embedded.data(), made.attending);
+            else if (drafter) program.download(streamsAt, state, u(count * width));
+            return made;
         };
         // Stopped or failed, it leaves no copy reading the arena, which the host may write once it returns.
         struct Copies {
@@ -4046,36 +4053,39 @@ namespace {
                 }
             }
         } const copies{*device};
-        for (Block& b : blocks) {
+        constexpr std::uint32_t place   = compute::Device::preparedPlaces - 1;
+        Section                 running = section();
+        auto                    sent    = device->submit(running.program);
+        if (running.routed != nullptr) bringAhead(*running.routed, count);
+        while (true) {
+            std::optional<Section> following;
+            if (running.routed != nullptr && !lastSection()) {   // the last one asks the drafter for work of its own first
+                following = section();
+                device->prepare(std::move(following->program), place);
+            }
+            countParts(waitFor(sent));
+            for (auto& [block, run] : running.attending) finishAttention(*block, run);
+            if (running.routed == nullptr) break;
             if (stopPrompt && stopPrompt()) return false;
-            for (const Move& move : b.movesInTurn) {
-                if (move.kind != Move::Kind::compute || b.sublayers[move.sublayer].kind != Sublayer::Kind::routedExperts) {
-                    due.push_back({&b, &move});
-                    continue;
-                }
-                Scored& next = scored[1 - turn];
-                goOn([&](compute::Program& program) {
-                    program.mark(routedPart);
-                    appendRouting(program, b, count, routedIn, next.logits.data(), nullptr);
-                }, [&] { bringAhead(b, count); });
-                turn    = 1 - turn;
-                chosen = &b;
+            {
+                const std::size_t           said = following ? turn : 1 - turn;   // `turn` has moved on once for each section recorded
+                const Block* const          then = following ? following->routed : nullptr;
+                const std::function<void()> over = [&] {
+                    if (then != nullptr) bringAhead(*then, count);
+                };
+                const auto     span = probe.part(timeline::Segment::routedExperts, static_cast<std::int32_t>(running.routed - blocks.data()));
+                const InMemory there{&scored[said], routedOut, over};
+                routedExpertsGrouped(*running.routed, count, nullptr, nullptr, 0, &there);
+            }
+            if (following) {
+                running = std::move(*following);
+                sent    = device->submitPrepared(place);
+            }
+            else {
+                running = section();
+                sent    = device->submit(running.program);
             }
         }
-        // Nothing but the drafter reads the streams of a prompt: where it is on the device, they stay there.
-        std::vector<float> embedded;   // of the token after each
-        if (drafter && drafter->onDevice) {
-            if (!fed.empty()) drafterCommit(chunk[0], drafter->hidden.data());
-            embedded.resize((count - 1) * g.dim);
-            kernels::parallelFor(count - 1, 8, [&](std::size_t begin, std::size_t end) {
-                for (std::size_t t = begin; t < end; ++t) std::copy_n(state + (t + 1) * width, g.dim, embedded.data() + t * g.dim);   // `state` still holds them, in every stream
-            });
-        }
-        goOn([&](compute::Program& program) {
-            program.mark(residualPart);
-            if (drafter && drafter->onDevice) appendDrafterRows(program, count, streamsAt, embedded.data(), attending);
-            else if (drafter) program.download(streamsAt, state, u(count * width));
-        }, [] {});
         return true;
     }
 

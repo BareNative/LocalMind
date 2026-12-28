@@ -155,3 +155,4 @@ qui suit les choix existants n'en demande pas.
 | [0134](0134-copier-les-experts-par-les-moteurs-de-copie.md) | Copier les experts attendus par les moteurs de copie, quand le pilote les montre | proposée |
 | [0135](0135-preter-au-cache-la-place-des-copies-entre-deux-prompts.md) | Prêter au cache, entre deux prompts, la place réservée aux copies | proposée |
 | [0136](0136-decoder-une-fois-chaque-cle-pour-quatre-tetes.md) | Décoder une fois chaque clé pour quatre têtes de l'attention creuse | proposée |
+| [0137](0137-enregistrer-la-suite-d-un-bloc-pendant-le-precedent.md) | Enregistrer la suite d'un bloc pendant que la carte calcule le précédent | proposée |
