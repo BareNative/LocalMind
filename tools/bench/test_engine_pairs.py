@@ -217,7 +217,7 @@ class Comparison(unittest.TestCase):
             third = {**earlier, "texts": earlier["texts"] + [{**t, "arm": "third"} for t in control]}
             self.assertRaisesRegex(SystemExit, why, pairs.with_earlier, {**later, "texts": few + new}, third, ("other", "mine"))
         for wrong in ({"regret": control[0]["regret"] + 1e-9}, {"right": not control[0]["right"]}):
-            self.assertRaisesRegex(SystemExit, "does not give", pairs.with_earlier, {**later, "texts": [{**control[0], **wrong}, *new]}, earlier, ("other", "mine"))
+            self.assertRaisesRegex(SystemExit, "does not give", pairs.with_earlier, {**later, "texts": [{**control[0], **wrong}, *control[1:], *new]}, earlier, ("other", "mine"))
 
     def test_only_the_added_questions_are_asked_and_a_control_goes_with_them(self):
         content, kept = pairs.extended(json.loads(pairs.WORKLOAD.read_text(encoding="utf-8")))
