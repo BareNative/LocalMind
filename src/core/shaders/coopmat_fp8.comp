@@ -3,9 +3,9 @@
 // Created: 2026-12-26
 //
 // LocalMind — shaders
-// Role: Y = W X for the tokens of a prompt, W a FP8 matrix, by the cooperative matrices of the driver: 16 rows and 32 tokens per workgroup.
+// Role: Y = W X for the tokens of a prompt, W a FP8 matrix, by the cooperative matrices of the driver: 16 rows and 32, 64 or 128 tokens per workgroup.
 // Thread: GPU invocations (one subgroup per workgroup) | Alloc: none
-// LLM: The order of the sums belongs to the driver: these are not the bits of matvec_fp8.comp, but those of a token must depend neither on its place nor on the tokens beside it (tests/GpuStepTests.cpp, docs/adr/0099). The inputs come from pack_tokens.comp
+// LLM: The order of the sums belongs to the driver: these are not the bits of matvec_fp8.comp, but those of a token must depend neither on its place nor on the tokens beside it (tests/GpuStepTests.cpp, docs/adr/0099), nor on TOGETHER (docs/adr/0127). The inputs come from pack_tokens.comp
 //
 // The weights are E4M3 codes with one exponent byte per 32 weights of a row. BF16 holds every code, so the codes are converted as
 // they are, multiplied by the inputs in BF16, and each sum of 32 columns then takes the scale of its row.
@@ -19,6 +19,7 @@
 #extension GL_EXT_float_e4m3 : require
 layout(local_size_x_id = 4) in;                       // the invocations of a subgroup
 layout(constant_id = 0) const uint HALTABLE = 0u;   // of a program that stops at its flag
+layout(constant_id = 5) const uint TOGETHER = 32u;  // the tokens of a workgroup, which read the weights once: a multiple of 16
 layout(std430, set = 0, binding = 0) readonly buffer Codes { floate4m3_t w[]; };
 layout(std430, set = 0, binding = 0) readonly buffer Exponents { uint8_t exponents[]; };
 layout(std430, set = 0, binding = 1) readonly buffer Input { bfloat16_t x[]; };
@@ -34,7 +35,7 @@ layout(push_constant) uniform Parameters {
     uint rounded;        // 1: the results to BF16
 } p;
 
-const uint R = 16u, T = 32u;
+const uint R = 16u, T = TOGETHER;
 #define SUMS coopmat<float, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator>
 #define TOKENS coopmat<bfloat16_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseB>
 shared float result[R * T];   // [token][row]

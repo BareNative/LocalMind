@@ -1475,7 +1475,7 @@ void reorderedProducts(lm::compute::Device& device) {
     using namespace lm::kernels;
     using lm::compute::Program;
     // Rows that end inside a workgroup of sixteen, and a matrix that an adapter with small bindings cuts in runs of rows.
-    constexpr std::uint32_t columns = 192, most = 70, inputStride = columns + 8, rowsOf[2] = {201, 6000};
+    constexpr std::uint32_t columns = 192, most = 230, inputStride = columns + 8, rowsOf[2] = {201, 6000};
     if (device.reorderedProducts()) std::printf("GPU cooperative matrices on %s\n", device.name().c_str());
     std::mt19937 random(73);
     std::vector<float> x(std::size_t{inputStride} * most);
@@ -1520,7 +1520,7 @@ void reorderedProducts(lm::compute::Device& device) {
             expect(difference(expected.data(), all.data(), all.size()) < 1e-4, "the products of the CPU for every token, and nothing between two outputs");
             if (!device.reorderedProducts()) expect(same(products(0, most, 5, false, false), all), "a device without them gives the bits of matvec");
             bool alike = true;
-            for (const auto& [first, n] : {std::pair{0U, 1U}, {69U, 1U}, {3U, 2U}, {31U, 33U}, {5U, 64U}, {38U, 32U}}) {
+            for (const auto& [first, n] : {std::pair{0U, 1U}, {69U, 1U}, {3U, 2U}, {31U, 33U}, {5U, 64U}, {38U, 32U}, {7U, 96U}, {9U, 128U}, {1U, 200U}}) {
                 const auto part = products(first, n, 5, false, true);
                 for (std::uint32_t t = 0; t < n; ++t) alike = alike && same(row(all, first + t, rows + 5), row(part, t, rows + 5));
             }
@@ -1560,7 +1560,7 @@ void reorderedProducts(lm::compute::Device& device) {
 }
 
 const Scenario gpuReorderedProducts{"The products of a prompt on a GPU give a token the same bits in any chunk", [] {
-    given("every Vulkan adapter, matrices of BF16, of FP8 and of whole numbers, and chunks of one to seventy tokens", [] {
+    given("every Vulkan adapter, matrices of BF16, of FP8 and of whole numbers, and chunks of one to 230 tokens", [] {
         then("they are the products of the CPU, and depend neither on the place of a token nor on those beside it", [&] { onEveryAdapter(reorderedProducts); });
     });
 }};
