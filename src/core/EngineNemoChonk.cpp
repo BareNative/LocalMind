@@ -3679,7 +3679,7 @@ namespace {
                 const auto jobsHere = jobsAt + u(3 * jobsPlaced), usesHere = usesAt + u(2 * usesPlaced);
                 program.upload(job.data(), jobsHere, u(job.size()));
                 program.upload(rows.data(), usesHere, u(rows.size()));
-                program.groupedProducts(job.data(), u(job.size() / 3), jobsHere, usesHere, u(places.size()), latentsAt, u(count), hiddenAt, outputsAt, u(uses));
+                program.groupedProducts(job.data(), u(job.size() / 3), jobsHere, usesHere, u(places.size()), latentsAt, u(count), hiddenAt, outputsAt, u(uses), readingPrompt);
                 jobsPlaced += job.size() / 3;
                 usesPlaced += places.size();
                 jobs = {};

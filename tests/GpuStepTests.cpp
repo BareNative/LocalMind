@@ -1259,7 +1259,7 @@ void groupedExperts(lm::compute::Device& device) {
         device.run(program);
     }
     /// The first `some` tokens together.
-    const auto together = [&](std::uint32_t some, bool backwards = false, Address elsewhere = 0) {
+    const auto together = [&](std::uint32_t some, bool backwards = false, Address elsewhere = 0, bool reordered = false) {
         const Address toAt = elsewhere != 0 ? elsewhere : outputsAt;
         std::vector<std::vector<std::uint32_t>> places(experts);
         for (std::uint32_t i = 0; i < some * chosen; ++i) places[choice[i]].push_back(i);
@@ -1280,7 +1280,7 @@ void groupedExperts(lm::compute::Device& device) {
         program.upload(latents.data(), latentsAt, some * latent);
         program.upload(jobBits.data(), jobsAt, static_cast<std::uint32_t>(jobBits.size()));
         program.upload(useBits.data(), usesAt, static_cast<std::uint32_t>(useBits.size()));
-        program.groupedProducts(jobBits.data(), static_cast<std::uint32_t>(jobs.size() / 3), jobsAt, usesAt, some * chosen, latentsAt, some, hiddenAt, toAt, some * chosen);
+        program.groupedProducts(jobBits.data(), static_cast<std::uint32_t>(jobs.size() / 3), jobsAt, usesAt, some * chosen, latentsAt, some, hiddenAt, toAt, some * chosen, reordered);
         program.download(toAt, got.data(), some * chosen * latent);
         device.run(program);
         return got;
@@ -1290,6 +1290,13 @@ void groupedExperts(lm::compute::Device& device) {
     expect(all == expected, "each token gets the bits it has alone, from either memory");
     const auto few = together(3);
     expect(std::ranges::equal(few, std::span(expected).first(few.size())), "whichever tokens share its group");
+    const auto reordered = together(tokens, false, 0, true);
+    expect(difference(expected.data(), reordered.data(), reordered.size()) < 1e-4, "with sums in the order of the device, the same values within a tolerance");
+    if (!device.reorderedProducts()) expect(reordered == expected, "and the same bits on a device without such products");
+    for (const std::uint32_t some : {1U, 3U, tokens - 1}) {
+        const auto part = together(some, false, 0, true);
+        expect(std::ranges::equal(part, std::span(reordered).first(part.size())), "each token then has the same bits whichever tokens share its group");
+    }
     bool refused = false;
     try {
         (void)together(tokens, false, latentsAt);
