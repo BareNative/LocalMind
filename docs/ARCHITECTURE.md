@@ -235,7 +235,7 @@ experts, chacun une fois pour les tokens qui l'ont choisi, les absents passant p
 d'experts ne change qu'une fois par prompt (ADR 0102). Le tronc avance par 256 tokens au plus à l'intérieur d'un bloc, moins si la carte est petite. Les flux
 résiduels y restent alors sur la carte du premier bloc du modèle au dernier, et l'hôte ne fait que choisir les experts (ADR 0123). Ce qui suit les experts d'un bloc est enregistré
 pendant que la carte les calcule (ADR 0124). Sur une carte dédiée qui a d'autres files de calcul, les experts que
-le bloc suivant demandera probablement y sont copiés pendant ce temps (ADR 0125), par les moteurs de copie si le pilote les montre (ADR 0134) ; elle calcule ceux de son cache sans
+le bloc suivant demandera probablement y sont copiés pendant ce temps (ADR 0125), par les moteurs de copie si le pilote les montre (ADR 0134), dans une place que le cache reprend entre deux prompts (ADR 0135) ; elle calcule ceux de son cache sans
 attendre la fin de ces copies (ADR 0126). Les produits du tronc prennent jusqu'à 128 tokens par groupe de travail (ADR 0127), et les experts se calculent eux aussi par les matrices coopératives (ADR 0128). Le dernier programme du prompt écrit aussi le cache d'attention du drafter (ADR 0131).
 
 **Préfixes gardés.** Ce que toutes les conversations d'un client ont en commun (prompt système, outils, réglages : tout ce

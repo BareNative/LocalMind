@@ -94,6 +94,14 @@ public:
     const std::vector<std::uint32_t>& owners() const { return owner; }
     std::uint64_t                     drawn() const { return random.drawn(); }
 
+    /// Has `slotCount` slots from now on: those added are free, and the experts of those taken away are forgotten.
+    void resize(std::size_t slotCount) {
+        for (std::size_t slot = slotCount; slot < owner.size(); ++slot)
+            if (owner[slot] != noKey) slotOfKey[owner[slot] / experts][owner[slot] % experts] = -1;
+        owner.resize(slotCount, noKey);
+        taken = std::min(taken, slotCount);
+    }
+
     /// Empties the slots; the generator goes on.
     void forget() {
         for (auto& layer : slotOfKey) std::fill(layer.begin(), layer.end(), -1);

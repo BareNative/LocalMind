@@ -114,6 +114,23 @@ const Scenario policy{"The device cache takes free slots first, then those of le
     });
 }};
 
+const Scenario resized{"A device cache that gives slots back forgets their experts alone, and takes them again as free ones", [] {
+    given("a cache of four slots, all taken, over two layers of four experts", [&] {
+        lm::expertcache::DeviceCache cache;
+        cache.configure(2, 4, 4);
+        for (const std::uint32_t key : {0U, 5U, 2U, 7U}) (void)cache.put(key);
+        then("the experts of the slots left stay where they were", [&] {
+            cache.resize(2);
+            expect(cache.slots() == 2 && cache.used() == 2, "two slots, both taken");
+            expect(cache.slotOf(0, 0) == 0 && cache.slotOf(1, 1) == 1, "the first two experts have not moved");
+            expect(!cache.holds(2) && !cache.holds(7), "the last two are forgotten");
+            cache.resize(3);
+            expect(cache.slots() == 3 && cache.used() == 2 && cache.owners()[2] == lm::expertcache::noKey, "a slot given again is free");
+            expect(cache.put(7) == 2 && cache.slotOf(1, 3) == 2, "and is the next one taken");
+        });
+    });
+}};
+
 const Scenario recentUses{"What generated tokens used of late weighs more than what a prompt used, and less with time", [] {
     given("a cache of one slot over a layer of four experts, one of which a prompt used often", [] {
         then("a recording replays its admissions, before and after the recent uses are halved", [] {
