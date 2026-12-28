@@ -1886,7 +1886,7 @@ namespace {
                 };
                 if (!has(VK_COMPONENT_TYPE_BFLOAT16_KHR) || !has(VK_COMPONENT_TYPE_FLOAT8_E4M3_EXT)) return 0;
                 // The products of whole numbers load int8 matrices to convert them: some combination has to take them at this size.
-                wholes = std::ranges::any_of(kinds, [](const VkCooperativeMatrixPropertiesKHR& k) { return k.MSize == 16 && k.KSize == 16 && k.AType == VK_COMPONENT_TYPE_SINT8_KHR && k.scope == VK_SCOPE_SUBGROUP_KHR; });
+                wholes = v12.shaderInt8 != VK_FALSE && std::ranges::any_of(kinds, [](const VkCooperativeMatrixPropertiesKHR& k) { return k.MSize == 16 && k.KSize == 16 && k.AType == VK_COMPONENT_TYPE_SINT8_KHR && k.scope == VK_SCOPE_SUBGROUP_KHR; });
                 VkPhysicalDeviceSubgroupSizeControlPropertiesEXT range{};
                 range.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SUBGROUP_SIZE_CONTROL_PROPERTIES_EXT;
                 VkPhysicalDeviceSubgroupProperties operations{};
@@ -1905,6 +1905,7 @@ namespace {
                 void* const first = link(next);
                 v11.storageBuffer16BitAccess = v12.storageBuffer8BitAccess = v12.vulkanMemoryModel = sizes.subgroupSizeControl = sizes.computeFullSubgroups = matrices.cooperativeMatrix = VK_TRUE;
                 bf16.shaderBFloat16Type = bf16.shaderBFloat16CooperativeMatrix = fp8.shaderFloat8 = fp8.shaderFloat8CooperativeMatrix = VK_TRUE;
+                v12.shaderInt8 = wholes ? VK_TRUE : VK_FALSE;
                 return first;
             }
         };
