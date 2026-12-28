@@ -2051,12 +2051,17 @@ namespace {
             }
             case Kind::matvec: {
                 const Matrix& head = matrices.at(step.matrix.value);
-                apart(in(at[1], head.wholeRows), {in(at[0], head.columns)});
-                order(recording, {in(at[0], head.columns)}, {in(at[1], head.wholeRows)});
+                if (n != 0 && (head.kind != 0 || n > head.wholeRows)) throw std::runtime_error("only a BF16 matrix gives its first rows");
+                std::uint32_t left = n != 0 ? n : head.wholeRows;
+                apart(in(at[1], left), {in(at[0], head.columns)});
+                order(recording, {in(at[0], head.columns)}, {in(at[1], left)});
                 Address out = at[1];
-                for (const Matrix& m : segmentsOf(step.matrix)) {
+                for (Matrix m : segmentsOf(step.matrix)) {
+                    if (left == 0) break;
+                    m.rows = std::min(m.rows, left);
                     dispatchGroups(recording, pipelineOf(m), m.arena, {m.rows, m.columns, m.wordOffset, at[0], out, at[2]}, groupsOf(m));
                     out += m.rows;
+                    left -= m.rows;
                 }
                 return;
             }

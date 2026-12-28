@@ -155,7 +155,7 @@ namespace {
     struct Block {
         static constexpr std::size_t mostSublayers = 3;
         std::vector<Sublayer> sublayers;   // the mixer, then the routed experts if any, then the feed-forward or the shared expert if any
-        int  moeIndex        = -1;   // of a mixture of experts of the trunk; -1: none, or the drafter's (kept off the device)
+        int  moeIndex        = -1;   // of a mixture of experts of the trunk; -1: none, or the drafter's (whose experts are apart from those of the trunk)
         bool drafter         = false;
 
         const Sublayer* find(Sublayer::Kind kind) const {
@@ -220,6 +220,12 @@ namespace {
         Matrix               input;
         Block                block;
         std::vector<float>   hidden;   // the trunk's at the last token fed, not in the cache yet
+        std::optional<std::int32_t> cachedFor;   // the token its last row was written for, ahead of the trunk that has not read it
+        // On the device: a proposal is one program, with every expert of the block in slots of its own.
+        bool                 onDevice = false;
+        std::vector<float>   slots;    // of its experts, as route() reads them
+        compute::MatrixId    lastNorm;
+        std::uint32_t        vocabulary = 0;   // the tokens it proposes there: the first ids, which are those of the most common ones
     };
 
     class NemoChonk final : public Engine {
@@ -276,7 +282,8 @@ namespace {
                 .set("threads", kernels::threads())
                 .set("integerExperts", integerExperts)
                 .set("integerKernel", integerExperts ? kernels::integerPathName(kernels::integerPath()) : "")
-                .set("drafter", drafter != nullptr);
+                .set("drafter", drafter != nullptr)
+                .set("drafterOnDevice", drafter != nullptr && !drafter->slots.empty());
         }
         const std::vector<std::vector<std::uint32_t>>& expertUsage() const override { return usage; }
         bool                                           warm(std::size_t experts) override;
@@ -613,14 +620,24 @@ namespace {
         void readOut(const float* of, float* out);
         /// The input of the drafter at a position: what its mixer reads (`normed`) and its residual stream (`stream`).
         void drafterInput(std::int32_t following, const float* hidden, std::vector<float>& stream, std::vector<float>& normed);
+        /// What its input projection reads: the embedding of the token and the hidden state, each normalised.
+        void drafterJoin(std::int32_t following, const float* hidden, float* joined);
         /// Writes the drafter's attention cache at a position, without computing what it would propose there.
         void drafterCommit(std::int32_t following, const float* hidden);
+        /// The same at the positions that follow, from what drafterJoin() gives at each.
+        void drafterCacheRows(std::size_t count, const float* joined);
         /// Appends to `chunk` the `count` tokens the drafter proposes after `next`, each drawn as `options` say, and to `from`
-        /// what each was drawn from. Leaves the state as it was.
-        void propose(std::int32_t next, std::size_t count, const SamplingOptions& options, std::mt19937_64& random, std::vector<std::int32_t>& chunk, std::vector<Distribution>& from);
+        /// what each was drawn from; `likelyOnly`: none, or fewer, when the trunk would probably refuse them. Leaves the state as it was,
+        /// but for the drafter's row of `next`, which is kept in case it comes.
+        void propose(std::int32_t next, std::size_t count, bool likelyOnly, const SamplingOptions& options, std::mt19937_64& random, std::vector<std::int32_t>& chunk, std::vector<Distribution>& from);
         /// A full pass of the drafter at a position (its cache included): its hidden state there, which the trunk's head reads.
         void drafterPass(std::int32_t following, const float* hidden, float* out);
+        /// The same and the logits of the head, in one program of the device.
+        void drafterOnDevice(std::int32_t following, const float* hidden, float* out, float* logits);
+        /// Its rows past those of the tokens fed go away.
+        void drafterForgetsAhead();
         std::size_t                draftDepth = 0;
+        bool                       draftsByProgram = false;   // asked: its cache is then FP8, as the programs read it
         std::vector<std::uint32_t> allowance;   // replacements each token of the chunk may still make in the expert cache
 
         Geometry                                          g;
@@ -915,7 +932,7 @@ namespace {
         b.wv                    = matrix(attention + ".wv");
         b.wo                    = matrix(attention + ".wo");
         // params.json asks for a full-precision attention cache in the drafter (docs/spec, G-12).
-        loadSparseAttention(b, attention, quantize && dsa["fp8_kv_cache"].asBool(true));
+        loadSparseAttention(b, attention, quantize && (draftsByProgram || dsa["fp8_kv_cache"].asBool(true)));
         loadExperts(b, layer);
         b.sublayers.push_back({Sublayer::Kind::feedForward, Sublayer::State::none, 1, {.gain = vector16(layer + ".ffn_norm.weight", g.dim)}, Write{}});
         drafter = std::move(d);
@@ -1332,6 +1349,7 @@ namespace {
         head      = matrix("output");
         const auto read = floats("wide_residual_readout.read_logit");
         for (std::size_t s = 0; s < streams; ++s) readout[s] = roundBf16(kernels::sigmoid(read[s]));
+        draftsByProgram = options.gpu >= 0 && devicePrograms && !integerExperts;
         if (options.drafter && has("mtp_linear.weight")) loadDrafter(p);
         seedProfile(options.expertProfile);
         if (options.prefetch) helper.emplace();
@@ -1358,7 +1376,7 @@ namespace {
                 for (Matrix* m : {&b.wq, &b.wk, &b.wv, &b.wo, &b.woGate, &b.wDecay, &b.wBeta, &b.indexQuery, &b.indexKey, &b.indexHeadWeights, &b.w1, &b.w2, &b.gate, &b.down, &b.up})
                     upload(*m, budget);
             }
-            if (drafter) {   // its matrices too; its experts stay on the CPU
+            if (drafter) {   // its matrices too; its experts wait for the cache of those of the trunk
                 Block& b = drafter->block;
                 for (Matrix* m : {&drafter->input, &b.wq, &b.wk, &b.wv, &b.wo, &b.indexQuery, &b.indexKey, &b.indexHeadWeights, &b.w1, &b.w2, &b.gate, &b.down, &b.up}) upload(*m, budget);
             }
@@ -1368,13 +1386,30 @@ namespace {
             // What is left of the budget becomes the expert cache. Unless it holds every expert, it starts empty and
             // fills as the router asks: no waiting at load, and the cache holds what this conversation uses.
             const std::uint64_t expertBytes = g.expertHidden * g.latent + g.expertHidden * g.latent / 16;
-            const auto          wanted      = static_cast<std::uint32_t>(std::min<std::uint64_t>({budget / expertBytes, usage.size() * g.experts, options.deviceExperts}));
+            const std::uint64_t affordable  = budget / expertBytes;
+            // The drafter asks for its experts at every proposal: all of them there, unless they would take much from the trunk.
+            const std::uint64_t trunk       = usage.size() * g.experts;
+            const bool          roomy       = affordable >= 6 * g.experts && (affordable < trunk || affordable >= trunk + g.experts);
+            const std::uint64_t drafting    = drafter && drafter->onDevice && roomy ? g.experts : 0;
+            const auto          wanted      = static_cast<std::uint32_t>(drafting + std::min<std::uint64_t>({affordable - drafting, trunk, options.deviceExperts}));
             if (wanted > 0 && g.expertsPerToken <= 16) {
                 // A device without integer dot products runs the float shader: the CPU then computes in floats too, so that
                 // what is computed does not depend on what the cache holds.
                 if (integerExperts && !device->integerDotProduct()) integerExperts = false;
                 device->configureExperts(g.latent, g.expertHidden, g.clampScale, quantize, wanted, integerExperts);
-                cache.configure(usage.size(), g.experts, device->expertSlots());
+                const auto given = device->expertSlots();
+                if (drafting > 0 && given > drafting) {
+                    drafter->slots.resize(g.experts);
+                    std::vector<compute::Device::ExpertUpload> uploads;
+                    for (std::uint32_t e = 0; e < g.experts; ++e) {
+                        const Expert&       expert = drafter->block.experts[e];
+                        const std::uint32_t slot   = given - static_cast<std::uint32_t>(drafting) + e;
+                        uploads.push_back({slot, expert.w1, expert.s1, expert.w2, expert.s2});
+                        drafter->slots[e] = std::bit_cast<float>(slot);
+                    }
+                    device->storeExperts(uploads);
+                }
+                cache.configure(usage.size(), g.experts, given - (drafter ? drafter->slots.size() : 0));
                 // When every expert fits there is nothing to choose: copy them all now, rather than have the CPU compute
                 // each one the first time the router asks for it.
                 if (cache.holdsAll()) {
@@ -1423,6 +1458,7 @@ namespace {
             program.zero(0, static_cast<std::uint32_t>(deviceStateSize));
             submit(program);
         }
+        if (drafter) drafter->cachedFor.reset();
         for (Block* b : cachedBlocks()) {
             b->keys.clear();
             b->values.clear();
@@ -1484,6 +1520,7 @@ namespace {
     }
 
     void NemoChonk::truncateCaches(std::size_t length) {
+        if (drafter) drafterForgetsAhead();
         for (Block* b : cachedBlocks()) {
             // The drafter's row of a position needs the token that follows it: the last one is not written yet.
             const std::size_t rows = b->drafter && length > 0 ? length - 1 : length;
@@ -1504,6 +1541,7 @@ namespace {
 
     /// Keeps the state after the first `length` tokens of the prompt (the state holds exactly them), unless it is already kept.
     void NemoChonk::takeSnapshot(const std::vector<std::int32_t>& prompt, std::size_t length) {
+        if (drafter) drafterForgetsAhead();
         for (auto& s : snapshots)
             if (s.tokens.size() == length && std::equal(s.tokens.begin(), s.tokens.end(), prompt.begin())) {
                 s.lastUse = ++clock;
@@ -1538,6 +1576,7 @@ namespace {
         }
         if (best != nullptr) {
             restoreRecurrent(best->recurrent.data());
+            if (drafter) drafter->cachedFor.reset();
             std::size_t cache = 0;
             for (Block* b : cachedBlocks()) {
                 b->keys      = best->caches[cache++];
@@ -1756,6 +1795,15 @@ namespace {
                                return fed && routable;
                            });
         if (whole) constants += blocks.size() * (g.dim * 4 + g.latent * 2 + g.experts * 4);
+        Block*     drafting = drafter && draftsByProgram ? &drafter->block : nullptr;
+        const bool drafts   = whole && drafting != nullptr && attendable && drafting->keys.fp8() && head.onDevice.valid() && rounds(drafter->input) && rounds(drafting->w1) && rounds(drafting->w2) && rounds(drafting->up) &&
+                            there({&drafter->input, &drafting->wq, &drafting->wk, &drafting->wv, &drafting->wo, &drafting->indexQuery, &drafting->indexKey, &drafting->indexHeadWeights, &drafting->w1, &drafting->w2,
+                                   &drafting->gate, &drafting->down, &drafting->up});
+        if (drafts) {
+            attentions.push_back(drafting);
+            constants += g.indexDim * 4 + g.dim * 12 + g.latent * 2 + g.experts * 4;
+            states += capacity * cacheRowFloats();
+        }
         passTokens = whole && drafter ? 1 + draftDepth : 1;
         const std::size_t resident = whole ? passTokens * tokenFloats() : 0;
         // The journal of multi-token prediction keeps the states of the mixers, not the caches, which only grow.
@@ -1818,6 +1866,12 @@ namespace {
                 b.latentGain   = device->addData(b.latentNorm, g.latent * 2);
                 b.biases       = device->addData(b.routerBias, g.experts * 4);
             }
+            if (drafts) {
+                for (Sublayer& sublayer : drafting->sublayers) sublayer.read.onDevice = device->addData(sublayer.read.gain, g.dim * 2);
+                drafter->lastNorm    = device->addData(drafter->norm, g.dim * 2);
+                drafting->latentGain = device->addData(drafting->latentNorm, g.latent * 2);
+                drafting->biases     = device->addData(drafting->routerBias, g.experts * 4);
+            }
             // One float before the states: the flag that stops a program.
             device->reserveWorkingMemory(1 + states + resident + piece);
             for (std::size_t i = 0; i < kept && recurrent > 0; ++i) journalStores.push_back(device->addStore(1 + recurrent));
@@ -1849,7 +1903,11 @@ namespace {
         for (Block& b : blocks) b.movesEarly = movesOf(b, true), b.movesInTurn = movesOf(b, false);
         mixersOnDevice       = mixers.size();
         feedForwardsOnDevice = feedForwards.size();
-        attentionsOnDevice   = attentions.size();
+        attentionsOnDevice   = attentions.size() - (drafts ? 1 : 0);   // of the trunk
+        if (drafts) {
+            drafter->vocabulary = static_cast<std::uint32_t>(head.packed() ? g.vocabulary : std::min<std::size_t>(g.vocabulary, 65536));
+            drafter->onDevice   = piece >= drafter->vocabulary;
+        }
         deviceCapacity       = capacity;
         deviceStateSize      = 1 + recurrent;
         deviceToken          = at;
@@ -3588,8 +3646,15 @@ namespace {
         if (insight) insight->end();
         if (drafter) {
             journal.hidden.resize(count);
+            constexpr std::size_t atOnce = 128;
+            std::vector<float>    joined(std::min(atOnce, count) * 2 * g.dim);
+            std::size_t           rows = 0;
             for (std::size_t t = 0; t < count; ++t) {
-                if (!fed.empty() || t > 0) drafterCommit(chunk[t], drafter->hidden.data());
+                if (t == 0 && !fed.empty()) drafterCommit(chunk[t], drafter->hidden.data());
+                if (t > 0) {   // the others together: they are the whole of a prompt
+                    drafterJoin(chunk[t], drafter->hidden.data(), joined.data() + rows * 2 * g.dim);
+                    if (++rows == atOnce || t + 1 == count) drafterCacheRows(std::exchange(rows, 0), joined.data());
+                }
                 readOut(state.data() + t * width, drafter->hidden.data());
                 journal.hidden[t] = drafter->hidden;
             }
@@ -3650,28 +3715,106 @@ namespace {
         readNorm(of, readout, finalNorm, out);
     }
 
-    void NemoChonk::drafterInput(std::int32_t following, const float* hidden, std::vector<float>& stream, std::vector<float>& mixerInput) {
+    void NemoChonk::drafterJoin(std::int32_t following, const float* hidden, float* joined) {
         const std::uint16_t* row = embeddingOf(following);
-        std::vector<float>   embedded(g.dim), joined(2 * g.dim);
+        std::vector<float>   embedded(g.dim);
         for (std::size_t i = 0; i < g.dim; ++i) embedded[i] = bf16ToFloat(row[i]);
-        kernels::rmsNorm(embedded.data(), drafter->embeddingNorm, g.dim, g.normEpsilon, joined.data());   // [embedding | hidden state]
-        kernels::rmsNorm(hidden, drafter->hiddenNorm, g.dim, g.normEpsilon, joined.data() + g.dim);
+        kernels::rmsNorm(embedded.data(), drafter->embeddingNorm, g.dim, g.normEpsilon, joined);   // [embedding | hidden state]
+        kernels::rmsNorm(hidden, drafter->hiddenNorm, g.dim, g.normEpsilon, joined + g.dim);
+    }
+
+    void NemoChonk::drafterInput(std::int32_t following, const float* hidden, std::vector<float>& stream, std::vector<float>& mixerInput) {
+        std::vector<float> joined(2 * g.dim);
+        drafterJoin(following, hidden, joined.data());
         stream.resize(g.dim);
         mixerInput.resize(g.dim);
         linear(drafter->input, joined.data(), stream.data());
         kernels::rmsNorm(stream.data(), drafter->block.sublayers.front().read.gain, g.dim, g.normEpsilon, mixerInput.data());
     }
 
+    void NemoChonk::drafterForgetsAhead() {
+        if (!std::exchange(drafter->cachedFor, std::nullopt)) return;
+        Block&            b    = drafter->block;
+        const std::size_t rows = b.keys.rows() - 1;
+        b.keys.truncate(rows);
+        b.values.truncate(rows);
+        b.indexKeys.truncate(rows);
+        b.deviceRows = std::min(b.deviceRows, rows);
+    }
+
+    void NemoChonk::drafterOnDevice(std::int32_t following, const float* hidden, float* out, float* logitsOut) {
+        const auto u   = [](std::size_t v) { return static_cast<std::uint32_t>(v); };
+        const auto dim = u(g.dim), experts = u(g.experts), k = u(g.expertsPerToken), latent = u(g.latent);
+        Block&     b   = drafter->block;
+        std::vector<float> joined(2 * g.dim);
+        drafterJoin(following, hidden, joined.data());
+        compute::Address at   = deviceToken;
+        const auto       take = [&](std::size_t floats) {
+            const compute::Address here = at;
+            at += u(floats);
+            return here;
+        };
+        const auto joinedAt = take(2 * dim), joinedQuantAt = take(2 * dim), streamAt = take(dim), partialsAt = take((g.dim + 63) / 64), attendsAt = take(dim), attendedAt = take(dim), routesAt = take(dim), routedAt = take(dim),
+                   feedsAt = take(dim), fedAt = take(dim), outAt = take(dim), routerAt = take(experts), tableAt = take(experts), chosenAt = take(3 * k), hiddenAt = take(k * g.expertHidden), outputsAt = take(k * latent),
+                   latentAt = take(latent), mixedAt = take(latent), latentNormedAt = take(latent), latentQuantAt = take(latent), latentPartialsAt = take(2 * ((g.latent + 63) / 64)), expertScratchAt = take(compute::Program::routedScratch(k));
+        const Sublayer &   attention = *b.find(Sublayer::Kind::sparseAttention), &routed = *b.find(Sublayer::Kind::routedExperts), &shared = *b.find(Sublayer::Kind::feedForward);
+        compute::Program   program;
+        Attending          attending;
+        const auto         normedBy = [&](compute::MatrixId gain, compute::Address to) { program.rmsNorm(gain, streamAt, to, partialsAt, dim, g.normEpsilon); };
+        program.upload(joined.data(), joinedAt, 2 * dim);
+        program.upload(drafter->slots.data(), tableAt, experts);
+        appendLinear(program, drafter->input, joinedAt, joinedQuantAt, streamAt);
+        normedBy(attention.read.onDevice, attendsAt);
+        normedBy(routed.read.onDevice, routesAt);
+
+        program.matvec(b.gate.onDevice, routesAt, routerAt);
+        program.matvec(b.down.onDevice, routesAt, latentAt, true);
+        if (quantize) program.fakeQuantFp8(latentAt, latentAt, latent);
+        program.route(b.biases, routerAt, experts, k, g.biasOnScores, g.routedScale, tableAt, chosenAt, 0);
+        program.routedProducts(chosenAt, k, latentAt, hiddenAt, outputsAt, expertScratchAt);
+        program.mixExperts(chosenAt, outputsAt, k, latent, mixedAt);
+        program.rmsNorm(b.latentGain, mixedAt, latentNormedAt, latentPartialsAt, latent, g.normEpsilon);
+        appendLinear(program, b.up, latentNormedAt, latentQuantAt, routedAt);
+
+        appendAttention(program, b, 1, attendsAt, attendedAt, deviceScratch, attending);
+        program.add(attendedAt, streamAt, dim);
+        program.roundBf16(streamAt, dim);
+        normedBy(shared.read.onDevice, feedsAt);
+        appendFeedForward(program, b, 1, feedsAt, fedAt, deviceScratch);
+        program.add(routedAt, fedAt, dim);
+        program.roundBf16(fedAt, dim);
+        program.add(fedAt, streamAt, dim);   // the last update is not rounded again
+        normedBy(drafter->lastNorm, outAt);
+        program.matvec(head.onDevice, outAt, deviceScratch, false, drafter->vocabulary == g.vocabulary ? 0 : drafter->vocabulary);
+        program.download(outAt, out, dim);
+        program.download(deviceScratch, logitsOut, drafter->vocabulary);
+        submit(program);
+        finishAttention(b, attending);
+    }
+
     void NemoChonk::drafterCommit(std::int32_t following, const float* hidden) {
-        std::vector<float> stream, mixerInput;
-        drafterInput(following, hidden, stream, mixerInput);
+        if (drafter->cachedFor == following) {   // proposing what follows this token wrote its row
+            drafter->cachedFor.reset();
+            return;
+        }
+        drafterForgetsAhead();
+        std::vector<float> joined(2 * g.dim);
+        drafterJoin(following, hidden, joined.data());
+        drafterCacheRows(1, joined.data());
+    }
+
+    void NemoChonk::drafterCacheRows(std::size_t count, const float* joined) {
         Block&             b = drafter->block;
-        std::vector<float> key(g.headDim), value(g.headDim), indexed(g.indexDim + g.indexHeads), quantizedInput(mixerInput);
-        if (quantize && b.wq.scaled) kernels::fakeQuantFp8(quantizedInput.data(), g.dim, 32);
-        products({{&b.wk, quantizedInput.data(), key.data()}, {&b.wv, quantizedInput.data(), value.data()}, {&b.indexKey, mixerInput.data(), indexed.data()}});
-        for (auto* v : {&key, &value, &indexed})
+        const std::size_t  d = g.headDim, indexed = b.indexKey.rows;
+        std::vector<float> stream(count * g.dim), input(count * g.dim), keys(count * d), values(count * d), indexKeys(count * indexed);
+        linearChunk(drafter->input, count, joined, stream.data());
+        for (std::size_t t = 0; t < count; ++t) kernels::rmsNorm(stream.data() + t * g.dim, b.sublayers.front().read.gain, g.dim, g.normEpsilon, input.data() + t * g.dim);
+        std::vector<float> quantizedInput(input);
+        for (std::size_t t = 0; quantize && b.wq.scaled && t < count; ++t) kernels::fakeQuantFp8(quantizedInput.data() + t * g.dim, g.dim, 32);
+        productsChunk(count, {{&b.wk, quantizedInput.data(), keys.data()}, {&b.wv, quantizedInput.data(), values.data()}, {&b.indexKey, input.data(), indexKeys.data()}});
+        for (auto* v : {&keys, &values, &indexKeys})
             for (auto& e : *v) e = roundBf16(e);
-        cacheAttention(b, key.data(), value.data(), indexed.data());
+        for (std::size_t t = 0; t < count; ++t) cacheAttention(b, keys.data() + t * d, values.data() + t * d, indexKeys.data() + t * indexed);
     }
 
     void NemoChonk::drafterPass(std::int32_t following, const float* hidden, float* out) {
@@ -3682,32 +3825,61 @@ namespace {
         kernels::rmsNorm(stream.data(), drafter->norm, g.dim, g.normEpsilon, out);
     }
 
-    void NemoChonk::propose(std::int32_t next, std::size_t count, const SamplingOptions& options, std::mt19937_64& random, std::vector<std::int32_t>& chunk, std::vector<Distribution>& from) {
+    // Measured on Mistral 5 Nano (docs/adr/0111): below the first, a proposal is refused too often to pay for its place in the pass; below
+    // the second, the next one is not worth computing.
+    constexpr double worthJudging = 0.6, worthFollowing = 0.9;
+
+    /// The probability of the most likely token.
+    double likelihoodOfBest(const std::vector<float>& logits) {
+        const float best = *std::ranges::max_element(logits);
+        double      sum  = 0;
+        for (const float l : logits)
+            if (l > best - 20) sum += std::exp(static_cast<double>(l - best));   // the others weigh nothing
+        return 1 / sum;
+    }
+
+    void NemoChonk::propose(std::int32_t next, std::size_t count, bool likelyOnly, const SamplingOptions& options, std::mt19937_64& random, std::vector<std::int32_t>& chunk, std::vector<Distribution>& from) {
         const auto         part   = probe.part(timeline::Segment::draft, timeline::noLayer, fed.size());
         std::vector<float> hidden = drafter->hidden, out(g.dim);
+        drafterForgetsAhead();
         Block&             b      = drafter->block;
         const std::size_t  rows   = b.keys.rows();
         std::int32_t       token  = next;
-        draftLogits.resize(g.vocabulary);
+        std::size_t        made   = 0;
+        double             sure   = 1;   // that the trunk chooses every token so far
         for (std::size_t i = 0; i < count; ++i) {
-            drafterPass(token, hidden.data(), out.data());
-            products({{&head, out.data(), draftLogits.data()}});
+            const bool byProgram = drafter->onDevice && !drafter->slots.empty() && b.keys.rows() < deviceCapacity;
+            draftLogits.resize(byProgram ? drafter->vocabulary : g.vocabulary);
+            if (byProgram) drafterOnDevice(token, hidden.data(), out.data(), draftLogits.data());
+            else {
+                drafterPass(token, hidden.data(), out.data());
+                products({{&head, out.data(), draftLogits.data()}});
+            }
+            // Decided before the draw, on what the drafter knows alone: what is drawn of the trunk keeps its distribution.
+            if (likelyOnly) sure *= likelihoodOfBest(draftLogits);
+            if (sure < worthJudging) break;
             auto proposed = distribution(draftLogits, options);
             token         = draw(proposed, random);
             chunk.push_back(token);
             from.push_back(std::move(proposed));
+            ++made;
+            if (sure < worthFollowing) break;
             hidden = out;   // the drafter feeds itself at the positions the trunk has not reached
         }
-        // What it cached rests on proposals: the positions are written again once the trunk has been there.
-        b.keys.truncate(rows);
-        b.values.truncate(rows);
-        b.indexKeys.truncate(rows);
-        if (options.reviseDraft && options.temperature <= 0) {
-            std::vector<std::int32_t> revised(chunk.end() - static_cast<std::ptrdiff_t>(count), chunk.end());
+        if (b.keys.rows() == rows) return;
+        // The first row it cached rests on `next`, and stays for it. The others rest on proposals: their positions are written again once the
+        // trunk has been there.
+        b.keys.truncate(rows + 1);
+        b.values.truncate(rows + 1);
+        b.indexKeys.truncate(rows + 1);
+        b.deviceRows       = std::min(b.deviceRows, rows + 1);
+        drafter->cachedFor = next;
+        if (made > 0 && options.reviseDraft && options.temperature <= 0) {
+            std::vector<std::int32_t> revised(chunk.end() - static_cast<std::ptrdiff_t>(made), chunk.end());
             options.reviseDraft(revised);
-            for (std::size_t i = 0; i < count && i < revised.size(); ++i) {
-                chunk[chunk.size() - count + i]       = revised[i];
-                from[from.size() - count + i].candidates = {{1.0F, revised[i]}};
+            for (std::size_t i = 0; i < made && i < revised.size(); ++i) {
+                chunk[chunk.size() - made + i]       = revised[i];
+                from[from.size() - made + i].candidates = {{1.0F, revised[i]}};
             }
         }
     }
@@ -3720,7 +3892,7 @@ namespace {
         std::mt19937_64           unused;
         std::vector<std::int32_t> chunk;
         std::vector<Distribution> from;
-        propose(next, std::min<std::size_t>(draftDepth, g.maxPositions - fed.size()), greedy, unused, chunk, from);
+        propose(next, std::min<std::size_t>(draftDepth, g.maxPositions - fed.size()), false, greedy, unused, chunk, from);
         return chunk;
     }
 
@@ -3848,8 +4020,11 @@ namespace {
         if (options.maxTokens > 0 && !reply.cancelled()) {
             id = draw(distribution(*next, options), random);
             // Each proposal that the CPU has to judge costs the experts of a whole token, refused or not: beside a device that holds
-            // only part of them, one proposal at a time, the one most often right, is what pays (ADR 0025).
-            const std::size_t depth = device && !deviceHoldsEveryExpert() ? std::min<std::size_t>(draftDepth, 1) : draftDepth;
+            // only part of them, one proposal at a time, the one most often right, is what pays (ADR 0025). A device that reads the
+            // others itself judges several in one program, but only those likely to be right pay for their experts (ADR 0111).
+            const bool        partial    = device && !deviceHoldsEveryExpert(), byProgram = partial && passOnDevicePossible(2);
+            const bool        likelyOnly = byProgram && !options.draftUnlikely;
+            const std::size_t depth      = partial && !byProgram ? std::min<std::size_t>(draftDepth, 1) : draftDepth;
             while (reply.emit(id) && fed.size() < g.maxPositions) {   // the window is full: a length stop
                 // The drafter proposes what follows `id`; the trunk reads `id` and the proposals in one pass, and judges them.
                 const std::size_t wanted = std::min<std::size_t>({drafter ? options.draftTokens : 0U, depth, options.maxTokens - counters.generatedTokens,
@@ -3864,7 +4039,13 @@ namespace {
                 std::vector<Distribution> drafts;
                 {
                     const Timer timer(counters.draftSeconds);
-                    propose(id, wanted, options, random, chunk, drafts);
+                    propose(id, wanted, likelyOnly, options, random, chunk, drafts);
+                }
+                if (chunk.size() == 1) {   // nothing worth judging
+                    next = forward(id, true);
+                    if (reply.cancelled()) break;
+                    id = draw(distribution(*next, options), random);
+                    continue;
                 }
                 const auto   after  = forwardMany(chunk);
                 std::size_t  kept   = 1;   // `id`, then the proposals the trunk agrees with

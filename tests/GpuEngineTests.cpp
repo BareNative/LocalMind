@@ -321,6 +321,22 @@ void passesOfSeveralTokens(const lm::model::ModelInfo& info, const Adapter& gpu)
         reference.draft = whole->draft(afterwards.front());
         reference.after = feed(*whole, afterwards);
     }
+    const auto greedy = [](lm::engine::Engine& engine, std::uint32_t draftTokens, bool unlikely) {
+        lm::engine::SamplingOptions sampling;
+        sampling.temperature   = 0;
+        sampling.maxTokens     = 16;
+        sampling.draftTokens   = draftTokens;
+        sampling.draftUnlikely = unlikely;
+        std::vector<std::int32_t> ids;
+        engine.reset();
+        const auto stats = engine.generate({{"user", "When is the library open?"}}, sampling, [&](const lm::engine::TokenEvent& event) {
+            ids.push_back(event.id);
+            return true;
+        });
+        return std::make_pair(ids, stats.draftedTokens);
+    };
+    const auto          plain    = greedy(*whole, 0, false).first;
+    int                 onDevice = 0;   // engines whose drafter is
     const std::uint64_t few = 8 * 8192;   // bytes: the eight experts four tokens may ask of a block, each in pages of its own, of the sixteen of the checkpoint
     struct Way {
         std::size_t   slots;   // of the cache; 0: every expert
@@ -337,6 +353,10 @@ void passesOfSeveralTokens(const lm::model::ModelInfo& info, const Adapter& gpu)
         const auto engine = loadAsAsked(info, asked);
         const auto told   = engine->description();
         if (!told["wholeTokenOnDevice"].asBool(false) || (way.slots > 0 && !told["expertArenaFromDriver"].asBool(false))) continue;
+        onDevice += told["drafterOnDevice"].asBool(false) ? 1 : 0;
+        const auto all = greedy(*engine, 3, true);
+        expect(all.first == plain && all.second > 0, "the generation is the same when every proposal is judged");
+        expect(greedy(*engine, 3, false).first == plain, "and when only those likely to be right are");
         lm::routes::Recorder recorder;
         engine->setRouteRecorder(&recorder);
         bool                  stopped = false;
@@ -365,6 +385,7 @@ void passesOfSeveralTokens(const lm::model::ModelInfo& info, const Adapter& gpu)
         engine->setRouteRecorder(nullptr);
         expect(lm::routes::replay(recorder.text()).differences == 0, "what the cache and the arena did replays");
     }
+    expect(onDevice > 0 || !whole->description()["wholeTokenOnDevice"].asBool(false), "the drafter proposes on the device where there is room for its experts");
 }
 
 /// The device computes every expert of a prompt, each once for the tokens of a chunk that chose it: what follows depends neither on the
