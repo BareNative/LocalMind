@@ -26,8 +26,8 @@ Radeon AI PRO R9700, Ryzen 9 3900X, Mistral 5 Nano, les deux versions en alterna
 |---|---:|---:|
 | Français, 2 077 jetons | 684 | 764 |
 | Prose, 2 077 jetons | 690 | 760 |
-| Code, 2 077 jetons (prototype) | 678 | 766 |
-| Prose, 11 439 jetons (prototype) | 648 | 703 |
+| Code, 2 077 jetons | 675 | 767 |
+| Prose, 11 439 jetons | 644 | 696 |
 
 Par les horodatages de la carte, sur le texte français, le second produit des experts du cache passe de 0,53 à 0,25 s, le premier de 0,27 à 0,20 s.
 
