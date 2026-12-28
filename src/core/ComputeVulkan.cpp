@@ -86,6 +86,9 @@ namespace {
     const std::uint32_t gdpRecurWideCode[] = {
 #include "gdp_recur_wide.spv.inc"
     };
+const std::uint32_t groupedCoopmatCode[] = {
+#include "grouped_coopmat.spv.inc"
+};
 #endif
     const std::uint32_t matvecQ8Code[] = {
 #include "matvec_q8_0.spv.inc"
@@ -714,7 +717,7 @@ namespace {
                 if (spare.fence != VK_NULL_HANDLE) vkDestroyFence(device, spare.fence, nullptr);
             }
             for (auto& store : stores) destroy(store.buffer);
-            for (const StepShader& step : {weaveStep, tileStep[0], tileStep[1], tileStep[2], packStep, coopmatStep[0], coopmatStep[1], coopmatStep[2], coopmatStep[3], widerStep[0][0], widerStep[0][1], widerStep[1][0], widerStep[1][1], roundStep, quantStep, convolveStep, recurStep, gateStep, mixStep, writeStep, normStep, exactNormStep, activationStep, addStep, rowsStep, layerStep, scoreStep, topStep, attendStep, blockQuantStep, routeStep, mixExpertsStep, expertStep, groupedStep, argsStep, matmulStep, encoderAttendStep}) {
+            for (const StepShader& step : {weaveStep, tileStep[0], tileStep[1], tileStep[2], packStep, coopmatStep[0], coopmatStep[1], coopmatStep[2], coopmatStep[3], widerStep[0][0], widerStep[0][1], widerStep[1][0], widerStep[1][1], roundStep, quantStep, convolveStep, recurStep, gateStep, mixStep, writeStep, normStep, exactNormStep, activationStep, addStep, rowsStep, layerStep, scoreStep, topStep, attendStep, blockQuantStep, routeStep, mixExpertsStep, expertStep, groupedStep, groupedWideStep, argsStep, matmulStep, encoderAttendStep}) {
                 if (step.pipeline != VK_NULL_HANDLE) vkDestroyPipeline(device, step.pipeline, nullptr);
                 if (step.module != VK_NULL_HANDLE) vkDestroyShaderModule(device, step.module, nullptr);
             }
@@ -1095,6 +1098,9 @@ namespace {
             };
             make(expertStep, routedExpertCode, sizeof routedExpertCode, rowsOfExpert());
             make(groupedStep, groupedExpertCode, sizeof groupedExpertCode, rowsOfGroup);
+#if defined(LOCALMIND_COOPMAT)
+            if (matrixLanes != 0 && !openSubgroupStep(groupedWideStep, groupedCoopmatCode, sizeof groupedCoopmatCode, matrixLanes, 32, activationAt)) closeMatrixProduct(groupedWideStep);
+#endif
         }
 
         bool          groupedExperts(std::size_t latentSize, std::size_t hiddenSize) const override { return std::max(latentSize, hiddenSize) <= maxGroups; }   // a row each
@@ -2074,49 +2080,53 @@ namespace {
             if (step.module != VK_NULL_HANDLE) vkDestroyShaderModule(device, step.module, nullptr);
             step = {};
         }
+        /// A shader that runs one whole subgroup of `lanes` invocations per workgroup, plain and for the programs that stop. `together`: the
+        /// tokens of a workgroup, `activation`: where the table of the experts lies, for the shaders that have the constant. False when the driver refuses it.
+        bool openSubgroupStep(StepShader& step, const std::uint32_t* code, std::size_t bytes, std::uint32_t lanes, std::uint32_t together = 32, std::uint32_t activation = 0) {
+            constexpr std::uint32_t        word = sizeof(std::uint32_t);
+            const VkSpecializationMapEntry entries[4] = {{0, 0, word}, {4, word, word}, {5, 2 * word, word}, {1, 3 * word, word}};
+            VkPipelineShaderStageRequiredSubgroupSizeCreateInfoEXT size{};
+            size.sType                = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_REQUIRED_SUBGROUP_SIZE_CREATE_INFO_EXT;
+            size.requiredSubgroupSize = lanes;
+            VkShaderModuleCreateInfo moduleInfo{};
+            moduleInfo.sType    = VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO;
+            moduleInfo.codeSize = bytes;
+            moduleInfo.pCode    = code;
+            if (vkCreateShaderModule(device, &moduleInfo, nullptr, &step.module) != VK_SUCCESS) return false;
+            for (std::uint32_t stops = 0; stops < 2; ++stops) {
+                const std::uint32_t         constants[4] = {stops, lanes, together, activation};
+                const VkSpecializationInfo  specialised{4, entries, sizeof constants, constants};
+                VkComputePipelineCreateInfo info{};
+                info.sType                     = VK_STRUCTURE_TYPE_COMPUTE_PIPELINE_CREATE_INFO;
+                info.stage.sType               = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO;
+                info.stage.pNext               = &size;
+                info.stage.flags               = VK_PIPELINE_SHADER_STAGE_CREATE_REQUIRE_FULL_SUBGROUPS_BIT_EXT;
+                info.stage.stage               = VK_SHADER_STAGE_COMPUTE_BIT;
+                info.stage.module              = step.module;
+                info.stage.pName               = "main";
+                info.stage.pSpecializationInfo = &specialised;
+                info.layout                    = pipelineLayout;
+                VkPipeline out                 = VK_NULL_HANDLE;
+                if (vkCreateComputePipelines(device, VK_NULL_HANDLE, 1, &info, nullptr, &out) != VK_SUCCESS) return false;
+                if (stops == 0) step.pipeline = out;
+                else haltingOf.emplace_back(step.pipeline, out);
+            }
+            return true;
+        }
         /// The pipelines of the cooperative matrix products. A driver that refuses one leaves the device without any, but for that of the whole
         /// numbers, which the others do without.
         void openMatrixProducts(std::uint32_t subgroup, bool sums, bool wholes) {
             const std::uint32_t* const code[4]  = {coopmatBf16Code, coopmatFp8Code, coopmatInt8Code, gdpRecurWideCode};
             const std::size_t          bytes[4] = {sizeof coopmatBf16Code, sizeof coopmatFp8Code, sizeof coopmatInt8Code, sizeof gdpRecurWideCode};
-            const VkSpecializationMapEntry entries[3] = {{0, 0, sizeof(std::uint32_t)}, {4, sizeof(std::uint32_t), sizeof(std::uint32_t)}, {5, 2 * sizeof(std::uint32_t), sizeof(std::uint32_t)}};
-            VkPipelineShaderStageRequiredSubgroupSizeCreateInfoEXT size{};
-            size.sType                = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_REQUIRED_SUBGROUP_SIZE_CREATE_INFO_EXT;
-            size.requiredSubgroupSize = subgroup;
-            bool refused = false;
-            const auto open = [&](StepShader& step, std::size_t k, std::uint32_t together) {   // tokens per workgroup, of the shaders that have the constant
-                VkShaderModuleCreateInfo moduleInfo{};
-                moduleInfo.sType    = VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO;
-                moduleInfo.codeSize = bytes[k];
-                moduleInfo.pCode    = code[k];
-                refused = vkCreateShaderModule(device, &moduleInfo, nullptr, &step.module) != VK_SUCCESS;
-                for (std::uint32_t stops = 0; stops < 2 && !refused; ++stops) {
-                    const std::uint32_t         constants[3] = {stops, subgroup, together};
-                    const VkSpecializationInfo  specialised{3, entries, sizeof constants, constants};
-                    VkComputePipelineCreateInfo info{};
-                    info.sType                     = VK_STRUCTURE_TYPE_COMPUTE_PIPELINE_CREATE_INFO;
-                    info.stage.sType               = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO;
-                    info.stage.pNext               = &size;
-                    info.stage.flags               = VK_PIPELINE_SHADER_STAGE_CREATE_REQUIRE_FULL_SUBGROUPS_BIT_EXT;
-                    info.stage.stage               = VK_SHADER_STAGE_COMPUTE_BIT;
-                    info.stage.module              = step.module;
-                    info.stage.pName               = "main";
-                    info.stage.pSpecializationInfo = &specialised;
-                    info.layout                    = pipelineLayout;
-                    VkPipeline out                 = VK_NULL_HANDLE;
-                    refused = vkCreateComputePipelines(device, VK_NULL_HANDLE, 1, &info, nullptr, &out) != VK_SUCCESS;
-                    if (refused) break;
-                    if (stops == 0) step.pipeline = out;
-                    else haltingOf.emplace_back(step.pipeline, out);
-                }
-            };
-            for (std::size_t k = 0; k < (sums ? 4 : 3) && !refused; ++k) {
+            bool                       opened   = true;
+            for (std::size_t k = 0; k < (sums ? 4 : 3) && opened; ++k) {
                 if (k == 2 && !wholes) continue;
-                open(coopmatStep[k], k, 32);
-                for (std::uint32_t wider = 0; wider < 2 && k < 2 && !refused; ++wider) open(widerStep[k][wider], k, 64U << wider);
-                if (k == 2 && std::exchange(refused, false)) closeMatrixProduct(coopmatStep[k]);
+                opened = openSubgroupStep(coopmatStep[k], code[k], bytes[k], subgroup);
+                for (std::uint32_t wider = 0; wider < 2 && k < 2 && opened; ++wider) opened = openSubgroupStep(widerStep[k][wider], code[k], bytes[k], subgroup, 64U << wider);
+                if (k == 2 && !std::exchange(opened, true)) closeMatrixProduct(coopmatStep[k]);
             }
-            if (!refused) {
+            if (opened) {
+                matrixLanes   = subgroup;
                 subgroupLanes = sums ? subgroup : 0;
                 return;
             }
@@ -2714,12 +2724,14 @@ namespace {
                         std::uint64_t{next} + word(j, 2) > n || (j + 1 == jobCount && next + word(j, 2) != n))
                         throw std::runtime_error("a job of grouped experts is out of range, or out of order");
                 constexpr std::uint32_t asListed = UINT32_MAX;
+                // The cooperative matrices take their inputs in BF16, which holds what the FP8 rounding of the activations leaves and nothing finer.
+                const VkPipeline by = step.reordered && quantize && groupedWideStep.pipeline != VK_NULL_HANDLE ? groupedWideStep.pipeline : groupedStep.pipeline;
                 /// Jobs of one arena; `slot`: where all of them find their expert, if not where the table says.
                 const auto product = [&](bool second, std::uint32_t arena, std::uint32_t first, std::uint32_t some, std::uint32_t slot) {
                     const std::uint32_t rows = second ? latent : hidden, columns = second ? hidden : latent;
                     for (const std::uint32_t end = first + some; first < end; first += some) {
                         some = std::min(end - first, maxGroupsDown);
-                        bind(recording, groupedStep.pipeline, arena, {rows, columns / 32, at[0] + 3 * first, at[1] + (second ? n : 0), slotsPerArena, slotWords, second ? codeWords + scaleWords1 : 0,
+                        bind(recording, by, arena, {rows, columns / 32, at[0] + 3 * first, at[1] + (second ? n : 0), slotsPerArena, slotWords, second ? codeWords + scaleWords1 : 0,
                                                                       second ? 2 * codeWords + scaleWords1 : codeWords, second ? at[3] : at[2], second ? at[4] : at[3], second, slot});
                         ++done.steps;
                         vkCmdDispatch(command, (rows + 63) / 64, some, 1);
@@ -3193,9 +3205,10 @@ namespace {
         bool                             hasTiles = true;         // off with LOCALMIND_NO_TILES
         StepShader                       packStep, coopmatStep[4];   // pack_tokens, then coopmat_bf16, coopmat_fp8, coopmat_int8 and gdp_recur_wide: none where the driver lacks their types
         StepShader                       widerStep[2][2];            // coopmat_bf16 and coopmat_fp8 again, for 64 and 128 tokens per workgroup instead of 32
+        std::uint32_t                    matrixLanes = 0;             // the invocations of a subgroup of the cooperative matrices; 0: none
         std::uint32_t                    subgroupLanes = 0;           // the invocations of a subgroup of those
         std::uint32_t                    tilesFromOf[3] = {Program::tilesFrom, Program::tilesFrom, Program::tilesFrom};   // BF16, FP8, whole numbers: the fewest tokens of a tile; 0: never
-        StepShader                       roundStep, quantStep, convolveStep, recurStep, gateStep, mixStep, writeStep, normStep, exactNormStep, activationStep, addStep, rowsStep, layerStep, scoreStep, topStep, attendStep, blockQuantStep, routeStep, mixExpertsStep, expertStep, groupedStep, argsStep, matmulStep, encoderAttendStep;
+        StepShader                       roundStep, quantStep, convolveStep, recurStep, gateStep, mixStep, writeStep, normStep, exactNormStep, activationStep, addStep, rowsStep, layerStep, scoreStep, topStep, attendStep, blockQuantStep, routeStep, mixExpertsStep, expertStep, groupedStep, groupedWideStep, argsStep, matmulStep, encoderAttendStep;   // groupedWideStep: grouped_coopmat, if the driver has its types
         Buffer                           encoder, encoderUpload, encoderDownload;
         std::uint8_t *                   encoderSent = nullptr, *encoderReceived = nullptr;
         VkDescriptorSet                  encoderSet = VK_NULL_HANDLE;

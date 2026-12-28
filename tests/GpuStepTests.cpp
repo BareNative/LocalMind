@@ -1210,11 +1210,11 @@ const Scenario gpuRoutedSublayer{"Routed experts in one GPU program compute what
 }};
 
 /// Experts computed each once for all the tokens that chose it, against the same experts computed token by token (routedProducts).
-template <std::uint32_t experts, std::uint32_t latent, std::uint32_t hidden, std::uint32_t tokens>
+template <std::uint32_t experts, std::uint32_t latent, std::uint32_t hidden, std::uint32_t tokens, bool rounded = true>
 void groupedExperts(lm::compute::Device& device) {
     constexpr std::uint32_t chosen = 5, uses = tokens * chosen;
     std::mt19937 random(29);
-    device.configureExperts(latent, hidden, 4.0F, true, experts, false);
+    device.configureExperts(latent, hidden, 4.0F, rounded, experts, false);
     if (!device.groupedExperts(latent, hidden)) {
         std::printf("grouped experts: not on this device\n");
         return;
@@ -1238,7 +1238,7 @@ void groupedExperts(lm::compute::Device& device) {
         }
     std::printf("grouped experts: those of the host %s\n", slotOf[1] != 1 ? "in its memory" : "stored as the others");
     auto latents = drawn(random, std::size_t{tokens} * latent, 4.0F);
-    lm::kernels::fakeQuantFp8(latents.data(), latents.size(), 32);
+    if (rounded) lm::kernels::fakeQuantFp8(latents.data(), latents.size(), 32);
     std::vector<std::uint32_t> choice;   // expert 0 for every token: more uses than a job takes
     for (std::uint32_t t = 0; t < tokens; ++t)
         for (std::uint32_t k = 0; k < chosen; ++k) choice.push_back(k == 0 ? 0 : (1 + t * 7 + k * 5) % experts);
@@ -1259,7 +1259,7 @@ void groupedExperts(lm::compute::Device& device) {
         device.run(program);
     }
     /// The first `some` tokens together.
-    const auto together = [&](std::uint32_t some, bool backwards = false, Address elsewhere = 0) {
+    const auto together = [&](std::uint32_t some, bool backwards = false, Address elsewhere = 0, bool reordered = false) {
         const Address toAt = elsewhere != 0 ? elsewhere : outputsAt;
         std::vector<std::vector<std::uint32_t>> places(experts);
         for (std::uint32_t i = 0; i < some * chosen; ++i) places[choice[i]].push_back(i);
@@ -1280,7 +1280,7 @@ void groupedExperts(lm::compute::Device& device) {
         program.upload(latents.data(), latentsAt, some * latent);
         program.upload(jobBits.data(), jobsAt, static_cast<std::uint32_t>(jobBits.size()));
         program.upload(useBits.data(), usesAt, static_cast<std::uint32_t>(useBits.size()));
-        program.groupedProducts(jobBits.data(), static_cast<std::uint32_t>(jobs.size() / 3), jobsAt, usesAt, some * chosen, latentsAt, some, hiddenAt, toAt, some * chosen);
+        program.groupedProducts(jobBits.data(), static_cast<std::uint32_t>(jobs.size() / 3), jobsAt, usesAt, some * chosen, latentsAt, some, hiddenAt, toAt, some * chosen, reordered);
         program.download(toAt, got.data(), some * chosen * latent);
         device.run(program);
         return got;
@@ -1290,6 +1290,13 @@ void groupedExperts(lm::compute::Device& device) {
     expect(all == expected, "each token gets the bits it has alone, from either memory");
     const auto few = together(3);
     expect(std::ranges::equal(few, std::span(expected).first(few.size())), "whichever tokens share its group");
+    const auto reordered = together(tokens, false, 0, true);
+    expect(difference(expected.data(), reordered.data(), reordered.size()) < 1e-4, "with sums in the order of the device, the same values within a tolerance");
+    if (!device.reorderedProducts() || !rounded) expect(reordered == expected, "and the same bits on a device without such products, or for activations that BF16 does not hold");
+    for (const std::uint32_t some : {1U, 3U, tokens - 1}) {
+        const auto part = together(some, false, 0, true);
+        expect(std::ranges::equal(part, std::span(reordered).first(part.size())), "each token then has the same bits whichever tokens share its group");
+    }
     bool refused = false;
     try {
         (void)together(tokens, false, latentsAt);
@@ -1313,6 +1320,7 @@ const Scenario gpuGroupedExperts{"Experts grouped by token in a GPU program give
     given("every Vulkan adapter, experts in its cache and in the memory of the host, and tokens that share them", [] {
         then("a token gets the same bits whatever it is grouped with", [&] { onEveryAdapter(groupedExperts<24, 64, 96, 70>); });
         then("nor how many times the room of the experts of the host is filled", [&] { onEveryAdapter(groupedExperts<150, 64, 96, 70>); });
+        then("nor when their activations are not rounded to FP8", [&] { onEveryAdapter(groupedExperts<24, 64, 96, 70, false>); });
         then("nor does it matter that a binding holds a single expert", [&] { onEveryAdapter(groupedExperts<6, 1024, 768, 20>, std::uint64_t{1} << 20); });
     });
 }};

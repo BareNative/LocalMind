@@ -167,3 +167,13 @@ Une réponse de chaque moteur aux six prompts et aux 24 questions, 27 décembre 
 - Ce travail ne dit rien des autres genres de textes, et une seule réponse de Strata a été jugée par texte alors que les siennes varient d'un essai à l'autre.
 
 Les chiffres de chaque texte sont dans [`donnees/justesse-2026-12-27.json`](donnees/justesse-2026-12-27.json).
+
+### Avec les experts par matrices coopératives, 28 décembre 2026
+
+Le prompt se lit maintenant avec les experts de l'[ADR 0128](../adr/0128-calculer-les-experts-d-un-prompt-par-les-matrices-cooperatives.md). Même travail, même juge, mêmes réponses de Strata ; seules celles de Vulkan sont nouvelles. Verdict : **`undecided`**.
+
+- Le regret moyen est de 0,00687 contre 0,00757 pour Strata, écart −0,0007 [−0,0037 ; **0,0022**] : le haut de l'intervalle dépasse la marge de 0,002.
+- Les deux autres mesures tiennent : 97,0 % de jetons que le juge aurait choisis (écart de −0,18 point, au pire −0,87), et 23 questions justes contre 22.
+- `french-6`, où le moteur raisonne jusqu'à la limite sans répondre, fait à lui seul un quart du regret total.
+
+Les chiffres sont dans [`donnees/justesse-2026-12-28.json`](donnees/justesse-2026-12-28.json).
