@@ -232,6 +232,22 @@ const Scenario nanoPlacement{"Placement of Mistral 5 Nano", [] {
     });
 }};
 
+const Scenario matrixBlocks{"The last block of matrices on a card is no larger than what is left to add", [] {
+    given("blocks of 1 GiB, and matrices of 1.5 GiB announced", [] {
+        then("the first block is whole, and the second holds what is left and the data of the programs", [] {
+            constexpr std::uint64_t  GiB = std::uint64_t{1} << 30, besides = lm::compute::MatrixRoom::besides;
+            lm::compute::MatrixRoom  silent, room{GiB + GiB / 2};
+            silent.add(4 * GiB);
+            expect(silent.block(GiB) == GiB, "whole blocks when nothing was announced");
+            expect(room.block(GiB) == GiB, "a whole block first");
+            room.add(GiB);
+            expect(room.block(GiB) == GiB / 2 + besides, "then what is left");
+            room.add(GiB);
+            expect(room.block(GiB) == besides, "more than announced may be added");
+        });
+    });
+}};
+
 const Scenario deviceArena{"A plan gives the card an arena where it reads the experts it lacks, when the memory and the link allow it", [] {
     given("Mistral 5 Nano and a 32 GiB card beside a processor that computes experts at 6 GB/s", [] {
         then("the arena holds every expert, or those the card lacks, or is not asked for", [] {
