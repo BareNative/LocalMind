@@ -264,11 +264,21 @@ namespace {
                 deviceInfo.pNext = matrixFeatures.chain(const_cast<void*>(deviceInfo.pNext));
             }
 #endif
+            // Their copies are followed by a semaphore that counts: one that does not could be signalled again only once its last wait is over.
+            VkPhysicalDeviceTimelineSemaphoreFeatures counting{};
+            counting.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_TIMELINE_SEMAPHORE_FEATURES;
+            if (properties.apiVersion >= VK_API_VERSION_1_2) {
+                VkPhysicalDeviceFeatures2 features{};
+                features.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2;
+                features.pNext = &counting;
+                vkGetPhysicalDeviceFeatures2(physical, &features);
+            }
+            const bool besidePrograms = properties.deviceType == VK_PHYSICAL_DEVICE_TYPE_DISCRETE_GPU && counting.timelineSemaphore == VK_TRUE;
             // A family that computes without drawing has queues of its own: copies there go beside the programs, which one queue would do in turn.
             VkDeviceQueueCreateInfo queueInfos[2] = {queueInfo, queueInfo};
             const float             priorities[]  = {1.0F, 1.0F};
             static_assert(std::size(priorities) == Beside::most);
-            for (std::uint32_t i = 0; i < familyCount && properties.deviceType == VK_PHYSICAL_DEVICE_TYPE_DISCRETE_GPU && beside.queues == 0; ++i)
+            for (std::uint32_t i = 0; i < familyCount && besidePrograms && beside.queues == 0; ++i)
                 if (i != family && (families[i].queueFlags & VK_QUEUE_COMPUTE_BIT) != 0 && (families[i].queueFlags & VK_QUEUE_GRAPHICS_BIT) == 0) {
                     beside.family                  = i;
                     beside.queues                  = std::min(families[i].queueCount, Beside::most);
@@ -276,6 +286,16 @@ namespace {
                     queueInfos[1].queueCount       = beside.queues;
                     queueInfos[1].pQueuePriorities = priorities;
                 }
+            if (beside.queues > 0) {
+                bool asked = false;
+#if defined(LOCALMIND_COOPMAT)
+                if (matrixSubgroup != 0) matrixFeatures.v12.timelineSemaphore = VK_TRUE, asked = true;   // a feature is asked for in one structure only
+#endif
+                if (!asked) {
+                    counting.pNext   = const_cast<void*>(deviceInfo.pNext);
+                    deviceInfo.pNext = &counting;
+                }
+            }
             programFamily                      = family;
             deviceInfo.queueCreateInfoCount    = beside.queues > 0 ? 2 : 1;
             deviceInfo.pQueueCreateInfos       = queueInfos;
@@ -323,6 +343,10 @@ namespace {
                     check(vkCreateFence(device, &fenceInfo, nullptr, &beside.fence[q]), "vkCreateFence");
                     VkSemaphoreCreateInfo semaphoreInfo{};
                     semaphoreInfo.sType = VK_STRUCTURE_TYPE_SEMAPHORE_CREATE_INFO;
+                    VkSemaphoreTypeCreateInfo counted{};
+                    counted.sType         = VK_STRUCTURE_TYPE_SEMAPHORE_TYPE_CREATE_INFO;
+                    counted.semaphoreType = VK_SEMAPHORE_TYPE_TIMELINE;
+                    semaphoreInfo.pNext   = &counted;
                     check(vkCreateSemaphore(device, &semaphoreInfo, nullptr, &beside.copied[q]), "vkCreateSemaphore");
                 }
             }
@@ -1203,16 +1227,6 @@ namespace {
 
         void bringExperts(std::span<const ExpertBrought> experts) override {
             awaitExperts();
-            if (std::ranges::any_of(beside.unseen, std::identity{})) {   // nothing was submitted since the last copies: a semaphore is waited for before it is signalled again
-                Seen         seen(*this);
-                VkSubmitInfo submit{};
-                submit.sType = VK_STRUCTURE_TYPE_SUBMIT_INFO;
-                seen.into(submit);
-                const VkResult result = vkQueueSubmit(queue, 1, &submit, VK_NULL_HANDLE);
-                lostWhen(result);
-                check(result, "vkQueueSubmit");
-                seen.sent();
-            }
             const VkDeviceSize bytes = VkDeviceSize{slotWords} * 4;
             for (const auto& e : experts)
                 if (e.slot >= slotCount || hostSlot(e.block) == noSlot) throw std::runtime_error("an expert is brought from a block of the host to a slot of the cache");
@@ -1235,11 +1249,18 @@ namespace {
                 submit.pCommandBuffers    = &beside.command[q];
                 submit.signalSemaphoreCount = 1;
                 submit.pSignalSemaphores    = &beside.copied[q];
+                const std::uint64_t           next = beside.made[q] + 1;
+                VkTimelineSemaphoreSubmitInfo counted{};
+                counted.sType                     = VK_STRUCTURE_TYPE_TIMELINE_SEMAPHORE_SUBMIT_INFO;
+                counted.signalSemaphoreValueCount = 1;
+                counted.pSignalSemaphoreValues    = &next;
+                submit.pNext                      = &counted;
                 check(vkResetFences(device, 1, &beside.fence[q]), "vkResetFences");
                 const VkResult result = vkQueueSubmit(beside.queue[q], 1, &submit, beside.fence[q]);
                 lostWhen(result);
                 check(result, "vkQueueSubmit");
-                beside.out[q] = beside.unseen[q] = true;
+                beside.made[q] = next;
+                beside.out[q]  = true;
             }
             done.straight += experts.size();
         }
@@ -1711,37 +1732,57 @@ namespace {
             if (what == command) toHost(what);
             check(vkEndCommandBuffer(what), "vkEndCommandBuffer");
         }
+        /// Queues beside that of the programs, for the copies of bringExperts().
+        struct Beside {
+            static constexpr std::uint32_t most = 2;   // as fast as four, on the card it was measured on (docs/adr/0125)
+            std::uint32_t                  family = 0, queues = 0;
+            VkQueue                        queue[most]{};
+            VkCommandPool                  pool = VK_NULL_HANDLE;
+            VkCommandBuffer                command[most]{};
+            VkFence                        fence[most]{};
+            VkSemaphore                    copied[most]{};
+            bool                           out[most]{};   // the host has not waited for them
+            std::uint64_t                  made[most]{}, seen[most]{};   // copies submitted, and those the queue of the programs has waited for
+        };
         /// The copies of the other queues that no submission of this one has waited for: a fence says to the host that they are over, only a
         /// semaphore makes what they wrote visible here.
         struct Seen {
-            explicit Seen(VulkanDevice& of) : device(of) {
-                for (std::uint32_t q = 0; q < of.beside.queues; ++q)
-                    if (of.beside.unseen[q]) semaphores[count++] = of.beside.copied[q];
+            explicit Seen(const Beside& beside) {
+                for (std::uint32_t q = 0; q < beside.queues; ++q)
+                    if (beside.seen[q] != beside.made[q]) semaphores[count] = beside.copied[q], values[count++] = beside.made[q];
+                counted.sType                   = VK_STRUCTURE_TYPE_TIMELINE_SEMAPHORE_SUBMIT_INFO;
+                counted.waitSemaphoreValueCount = count;
+                counted.pWaitSemaphoreValues    = values;
             }
+            Seen(const Seen&)            = delete;   // it points into itself
+            Seen& operator=(const Seen&) = delete;
             void into(VkSubmitInfo& submit) const {
+                if (count == 0) return;
+                submit.pNext              = &counted;
                 submit.waitSemaphoreCount = count;
                 submit.pWaitSemaphores    = semaphores;
                 submit.pWaitDstStageMask  = stages;
             }
-            void sent() const { std::ranges::fill(device.beside.unseen, false); }
 
-            VulkanDevice&        device;
-            VkSemaphore          semaphores[2]{};
-            VkPipelineStageFlags stages[2] = {VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT};
-            std::uint32_t        count     = 0;
+            VkSemaphore                   semaphores[Beside::most]{};
+            std::uint64_t                 values[Beside::most]{};
+            VkPipelineStageFlags          stages[2] = {VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT};
+            std::uint32_t                 count     = 0;
+            VkTimelineSemaphoreSubmitInfo counted{};
+            static_assert(Beside::most == 2, "a stage for each");
         };
         void enqueue(VkCommandBuffer what, VkFence over) {
             VkSubmitInfo submit{};
             submit.sType              = VK_STRUCTURE_TYPE_SUBMIT_INFO;
             submit.commandBufferCount = 1;
             submit.pCommandBuffers    = &what;
-            Seen seen(*this);
+            const Seen seen(beside);
             seen.into(submit);
             check(vkResetFences(device, 1, &over), "vkResetFences");
             const VkResult result = vkQueueSubmit(queue, 1, &submit, over);
             lostWhen(result);
             check(result, "vkQueueSubmit");
-            seen.sent();
+            std::ranges::copy(beside.made, beside.seen);
             if (!programOut && !expertsOut && idleSince > 0) done.idle += util::seconds() - idleSince;
             (what == command ? programOut : expertsOut) = true;
         }
@@ -3077,19 +3118,6 @@ namespace {
         std::vector<HostRegion>          hostRegions;   // of hostBlocks()
         std::optional<std::size_t>       hostArenas;    // the first of them among the arenas of experts, when the shaders read them
         std::uint32_t                    passingSlots = 0;
-        /// Queues beside that of the programs, for the copies of bringExperts().
-        struct Beside {
-            static constexpr std::uint32_t most = 2;   // as fast as four, on the card it was measured on (docs/adr/0125)
-            std::uint32_t                  family = 0, queues = 0;
-            VkQueue                        queue[most]{};
-            VkCommandPool                  pool = VK_NULL_HANDLE;
-            VkCommandBuffer                command[most]{};
-            VkFence                        fence[most]{};
-            VkSemaphore                    copied[most]{};
-            bool                           out[most]{};      // the host has not waited for them
-            bool                           unseen[most]{};   // nor the queue of the programs
-            static_assert(most == 2, "Seen has room for two");
-        };
         Beside                           beside;
         std::uint32_t                    programFamily = 0;
         Arena                            passing;       // experts on their way between the two memories: in two halves, one computed while the other fills
