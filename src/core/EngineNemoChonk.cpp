@@ -4206,7 +4206,7 @@ namespace {
             return true;
         }
         const std::size_t   width = streams * g.dim;
-        std::vector<float>  state(count * width);
+        const auto          state = std::make_unique_for_overwrite<float[]>(count * width);   // the threads that fill it touch it first: zeros would cost a long prompt more than its embeddings
         kernels::parallelFor(count, 8, [&](std::size_t begin, std::size_t end) {
             for (std::size_t t = begin; t < end; ++t) {
                 const std::uint16_t* row = embeddingOf(chunk[t]);
@@ -4241,17 +4241,17 @@ namespace {
             headsSent = device->submit(heads);
         };
         if (together) {
-            passOnDevice(count, state.data(), startHead);
+            passOnDevice(count, state.get(), startHead);
             if (headAhead) {
                 const Timer timer(counters.headSeconds);
                 const auto  span = probe.part(timeline::Segment::head);
                 waitFor(headsSent);
             }
         }
-        else if (!(prompted ? promptOnDevice(chunk, state.data()) : layerByLayer(count, state.data(), logitsOut != nullptr))) return false;
+        else if (!(prompted ? promptOnDevice(chunk, state.get()) : layerByLayer(count, state.get(), logitsOut != nullptr))) return false;
         if (insight) insight->end();
         if (drafter && !(prompted && drafter->onDevice)) {   // its last program did it there
-            if (!together) readAll(state.data());
+            if (!together) readAll(state.get());
             if (logitsOut != nullptr) journal.hidden.resize(count);
             if (!fed.empty()) drafterCommit(chunk[0], drafter->hidden.data());
             constexpr std::size_t atOnce = 128;   // of the others, each with the hidden state before it: they are the whole of a prompt
@@ -4277,7 +4277,7 @@ namespace {
         const Timer        timer(counters.headSeconds);
         const auto         span = probe.part(timeline::Segment::head);
         std::vector<float> all(count * g.vocabulary);
-        if (!together) readAll(state.data());
+        if (!together) readAll(state.get());
         productsChunk(count, {{&head, read.data(), all.data()}});
         logitsOut->resize(count);
         for (std::size_t t = 0; t < count; ++t)
