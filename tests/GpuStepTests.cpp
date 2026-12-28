@@ -910,13 +910,14 @@ void preparedPrograms(lm::compute::Device& device) {
 void stepSpeed(lm::compute::Device& device) {
     constexpr std::uint32_t dim = 3072, heads = 24, keyDim = 128, valueDim = 64, updates = 3, times = 100;
     constexpr std::uint32_t q = heads * keyDim, k = q * updates, v = heads * valueDim * updates, channels = q + k + v, out = heads * valueDim, decays = heads * (1 + updates);
-    constexpr std::uint32_t positions = 2048, width = 256, indexWidth = 128, indexHeads = 4, queryHeads = 16;
+    constexpr std::uint32_t positions = 2048, width = 256, indexWidth = 128, indexHeads = 4, queryHeads = 16, experts = 512, chosen = 10;
     std::mt19937            random(17);
     const auto              filter = halves(random, std::size_t{channels} * 4, 0.5F), gain = halves(random, dim, 0.2F, 1.0F);
     std::vector<std::uint16_t> normed = halves(random, 2 * std::size_t{indexWidth}, 0.2F, 1.0F);
     std::vector<float>         parameters(2 * heads, -1.0F);
+    const auto                 biases = drawn(random, experts, 0.1F);
     const auto filterId = device.addData(filter.data(), filter.size() * 2), gainId = device.addData(gain.data(), gain.size() * 2), parametersId = device.addData(parameters.data(), parameters.size() * 4),
-               layerId = device.addData(normed.data(), normed.size() * 2);
+               layerId = device.addData(normed.data(), normed.size() * 2), biasId = device.addData(biases.data(), biases.size() * 4);
     lm::compute::Address at   = 0;
     const auto           take = [&](std::uint32_t floats) {
         const auto here = at;
@@ -927,7 +928,8 @@ void stepSpeed(lm::compute::Device& device) {
                convAt = take(channels), logitsAt = take(decays), memoryAt = take(heads * valueDim * keyDim), readAt = take(out), gateAt = take(out), queriesAt = take(queryHeads * width), weightsAt = take(indexHeads);
     const auto inputs = at;
     const lm::compute::CacheAt keyRows{take(positions * width / 4), take(positions * 2)}, indexRows{take(positions * indexWidth / 4), take(positions)};
-    const auto scoresAt = take(positions), attendAt = take(queryHeads * (positions + 1)), attendedAt = take(queryHeads * width);
+    const auto scoresAt = take(positions), attendAt = take(queryHeads * (positions + 1)), attendedAt = take(queryHeads * width),
+               topAt = take(lm::compute::Program::topKScratch(positions)), selectedAt = take(positions), routedAt = take(3 * chosen);
     device.reserveWorkingMemory(at);
     const auto               values = drawn(random, inputs, 1.0F);
     const float              factors[3] = {0.7F, 0.2F, 0.4F}, retention[3] = {0.8F, 0.6F, 0.9F};
@@ -968,6 +970,9 @@ void stepSpeed(lm::compute::Device& device) {
     measure("fp8Rows", keyRows.scales, positions * 2, [&](auto& p) { p.fp8Rows(rowsAt, keyRows, positions * 2, width / 2); });
     measure("indexerScores", scoresAt, positions, [&](auto& p) { p.indexerScores(indexRows, positions, queriesAt, weightsAt, indexHeads, indexWidth, 0.125F, scoresAt); });
     measure("sparseAttend", attendedAt, queryHeads * width, [&](auto& p) { p.sparseAttend(queriesAt, keyRows, keyRows, lm::compute::Program::everyPosition, positions, positions, queryHeads, width, attendAt, attendedAt); });
+    measure("topK", selectedAt, positions / 2, [&](auto& p) { p.topK(streamsAt, positions, positions / 2, topAt, selectedAt); });
+    measure("sparseAttend, selected", attendedAt, queryHeads * width, [&](auto& p) { p.sparseAttend(queriesAt, keyRows, keyRows, selectedAt, positions / 2, positions, queryHeads, width, attendAt, attendedAt); });
+    measure("route", routedAt + 2 * chosen, chosen, [&](auto& p) { p.route(biasId, streamsAt, experts, chosen, true, 3.16F, valuesAt, routedAt, 0); });
 }
 
 const Scenario gpuStepSpeed{"Speed of the steps of a GPU program", [] {
