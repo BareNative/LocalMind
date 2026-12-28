@@ -172,6 +172,14 @@ const Scenario tinyWarmUp{"The expert caches are filled from the profile before 
             }
             expect(ask(*mapped, "When is the library open?").ids == reference.ids, "with mapped files, whose pages are brought in, too");
 
+            // An arena that only a device would read is not taken where none does.
+            options.expertArenaBytes     = std::uint64_t{1} << 24;
+            options.expertArenaForDevice = true;
+            const auto alone             = loadAsAsked(info, options);
+            expect(alone->description()["expertArenaSlots"].asInt() == 0, "without a device, the files stay mapped");
+            expect(ask(*alone, "When is the library open?").ids == reference.ids, "and the generation is the same");
+            options.expertArenaForDevice = false;
+
             // A checkpoint whose experts are not in one piece cannot go through the arena: it stays mapped, and warms up too.
             tiny::Shape shape;
             shape.scattered = true;

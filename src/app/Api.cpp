@@ -257,8 +257,10 @@ namespace {
         return machines[plan::choose(info, machines, profiled(info, request)).selected].vulkanIndex;
     }
 
-    /// The memory of the expert arena: none while every routed expert fits in memory, else what the plan leaves for them.
+    /// The memory of the expert arena: while every routed expert fits in memory, what the device reads them in, if anything; else what the plan
+    /// leaves for them.
     std::uint64_t arenaOf(const plan::Plan& plan, const model::ModelInfo& info) {
+        if (plan.deviceArenaBytes > 0) return plan.deviceArenaBytes;
         if (plan.expertsSsd == 0 || info.architecture.family == model::Family::mistralMixture) return 0;   // its engine reads the mapped files
         return std::max<std::uint64_t>(std::uint64_t{plan.expertsRam} * info.weights.bytesPerExpert, 1);
     }
@@ -292,7 +294,12 @@ namespace {
         if (placement.deviceUnusable && !values.has("device")) options.gpu = -1;
         if (const auto v = values.get("mtp"); !v.isString() || v.str() == "auto") options.drafter = placement.drafter;
         if (const auto saved = profile::load(profilePath(info.repository))) options.expertProfile = saved->weight;
-        if (!values.has("expertRamGiB")) options.expertArenaBytes = arenaOf(placement, info);
+        if (!values.has("expertRamGiB")) {
+            const bool forDevice         = placement.deviceArenaBytes > 0;
+            const bool usable            = !forDevice || (options.missingExperts != engine::MissingExperts::processor && !options.integerExperts && options.gpu >= 0);
+            options.expertArenaBytes     = usable ? arenaOf(placement, info) : 0;
+            options.expertArenaForDevice = forDevice && usable;
+        }
         options.vramLimitBytes = deviceLimit(s, info, placement, options.gpu, options.expertArenaBytes);
         return options;
     }

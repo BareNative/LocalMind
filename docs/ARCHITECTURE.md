@@ -155,7 +155,8 @@ Ordre de remplissage : tête, tronc et état d'attention sur le niveau le plus r
 puis les experts, les plus sollicités d'abord, en VRAM, en RAM, enfin sur le SSD. En mémoire
 unifiée, l'arène des experts lus sur le SSD garde 1 Gio avant le cache du GPU, et un tronc trop grand va sur le GPU
 autant qu'il y tient (ADR 0027). Un expert absent de la VRAM est
-calculé sur place par le CPU, au débit mesuré pour ses produits. La tête MTP n'est chargée que là où
+calculé sur place par le CPU, au débit mesuré pour ses produits, ou par une carte dédiée qui le lit dans une arène de la
+mémoire vive, demandée quand le lien est plus rapide et qu'un quart de la mémoire disponible reste libre (ADR 0114). La tête MTP n'est chargée que là où
 elle accélère : calcul sur CPU et tous les experts en mémoire avec elle (ADR 0010). Sur une machine à mémoire unifiée, VRAM et RAM puisent dans le même budget.
 
 La vitesse annoncée est une estimation : octets de poids lus par token sur chaque niveau, divisés par le débit du
@@ -206,7 +207,7 @@ un GPU dont le pilote expose ces produits, un second shader les calcule sur la c
 - un expert manquant prend un emplacement libre, sinon celui d'un expert moins sollicité (le moins utilisé parmi
   huit tirés au hasard), dans la limite de 24 remplacements par token pour qu'un changement de sujet ne sature pas
   le lien PCIe ;
-- quand l'arène des experts est dans la mémoire du pilote (`--expert-ram`, ADR 0100), la carte peut calculer elle-même les
+- quand l'arène des experts est dans la mémoire du pilote (ADR 0100, ADR 0114), la carte peut calculer elle-même les
   experts absents en les lisant par le lien : le programme du jeton ne s'arrête plus pour eux. Le chargement mesure si c'est
   plus rapide que le processeur (`missingExperts`, ADR 0101). Les experts admis échangent alors leur place avec les évincés,
   une fois le jeton calculé ;

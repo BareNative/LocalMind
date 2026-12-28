@@ -175,7 +175,8 @@ Models are looked up in the Hugging Face cache (`~/.cache/huggingface/hub`) and 
 or `LOCALMIND_MODELS`). An `HF_TOKEN` is passed on for gated repositories.
 
 When the routed experts do not all fit in memory, they are read with direct I/O, as the placement plan says;
-`--expert-ram <GiB>` sets the size of that arena for `--run` (0: leave the weight files memory-mapped).
+`--expert-ram <GiB>` sets the size of that arena for `--run` (0: leave the weight files memory-mapped). When memory allows, a
+discrete card reads the experts it lacks in such an arena, locked in memory: about 45 GiB with Mistral 5 Nano.
 
 `--vram <GiB>` limits the device memory `--run` gives to the weights; what does not fit stays on the CPU.
 

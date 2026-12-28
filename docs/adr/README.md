@@ -132,3 +132,4 @@ qui suit les choix existants n'en demande pas.
 | [0111](0111-ne-proposer-que-ce-qui-sera-sans-doute-accepte.md) | Proposer sur la carte, et seulement ce qui sera sans doute accepté | proposée |
 | [0112](0112-enregistrer-le-jeton-suivant-et-calculer-les-experts-a-cote-du-mixeur.md) | Enregistrer le programme du jeton suivant pendant le calcul, et calculer les experts à côté du mixeur | proposée |
 | [0113](0113-garder-sur-la-carte-les-experts-qu-elle-vient-de-lire.md) | Garder sur la carte les experts qu'elle vient de lire | proposée |
+| [0114](0114-demander-l-arene-des-experts-quand-la-memoire-le-permet.md) | Demander l'arène des experts quand la mémoire le permet | proposée |

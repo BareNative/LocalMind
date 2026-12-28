@@ -70,6 +70,7 @@ struct Plan {
     std::uint64_t            vramBytes = 0, ramBytes = 0, ssdBytes = 0;          // what the plan uses
     std::uint64_t            vramBudget = 0, ramBudget = 0;                        // what it may use
     std::uint32_t            expertsVram = 0, expertsRam = 0, expertsSsd = 0;
+    std::uint64_t            deviceArenaBytes = 0;   // memory of the host in which the device reads the experts it lacks (docs/adr/0114); 0: they stay in the mapped files
     double                   hitVram = 0, hitRam = 0, hitSsd = 0;                  // share of expert reads served per tier
     bool                     profiled = false;                                     // those shares come from the measured profile
     double                   tokensPerSecond = 0;                                  // estimate, decode
