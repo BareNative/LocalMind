@@ -2180,6 +2180,7 @@ namespace {
             bool               stops    = false;
             Footprint          declared{};   // of the step being recorded
             std::uint32_t      pass = everyPass;   // the only one to record, of a step among steps abreast
+            std::array<std::uint64_t, 5> packed{};   // the inputs the step before packed for the cooperative matrices: from, tokens, columns, stride, to
 
             bool makes(std::uint32_t which) const { return pass == everyPass || pass == which; }
         };
@@ -2376,6 +2377,7 @@ namespace {
             const auto         n  = step.count;
             const auto         in = [](std::uint64_t begin, std::uint64_t count) { return Range{0, begin, begin + count}; };
             const std::uint32_t any = recording.arena < expertArenaBase ? recording.arena : noConstants;   // any set of the trunk does for them
+            const auto          packedBefore = std::exchange(recording.packed, {});
             switch (step.kind) {
             case Kind::upload: {
                 if (n == 0) return;
@@ -2458,8 +2460,12 @@ namespace {
                     if (area > UINT32_MAX || groups > maxGroupsDown) throw std::runtime_error("a step of the program is larger than the device dispatches at once");
                     apart(in(at[4], area), {in(at[0], read)});
                     apart(in(at[1], written), {in(at[4], area)});
-                    order(recording, {in(at[0], read)}, {in(packedAt, packed)});
-                    dispatch(recording, packStep.pipeline, any, {static_cast<std::uint32_t>(packed), at[0], packedAt, n, head.columns, inputStride}, static_cast<std::uint32_t>(packed));
+                    // Products of the same inputs, one after the other, pack them once: a product writes neither its inputs nor their area.
+                    recording.packed = {at[0], n, head.columns, inputStride, packedAt};
+                    if (recording.packed != packedBefore) {
+                        order(recording, {in(at[0], read)}, {in(packedAt, packed)});
+                        dispatch(recording, packStep.pipeline, any, {static_cast<std::uint32_t>(packed), at[0], packedAt, n, head.columns, inputStride}, static_cast<std::uint32_t>(packed));
+                    }
                     order(recording, {in(packedAt, packed)}, {in(at[1], written)});
                     done.reordered += n;
                     Address out = at[1];
