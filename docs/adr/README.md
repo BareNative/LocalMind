@@ -135,3 +135,4 @@ qui suit les choix existants n'en demande pas.
 | [0114](0114-demander-l-arene-des-experts-quand-la-memoire-le-permet.md) | Demander l'arène des experts quand la mémoire le permet | proposée |
 | [0115](0115-partager-dans-un-groupe-ce-qui-n-est-pas-une-somme.md) | Partager dans un groupe d'invocations tout ce qui n'est pas une somme dans l'ordre | proposée |
 | [0116](0116-calculer-cote-a-cote-les-experts-des-jetons-d-une-passe.md) | Calculer côte à côte les experts des jetons d'une passe | proposée |
+| [0117](0117-garder-les-entrees-des-experts-pour-plusieurs-lignes.md) | Garder dans les registres les entrées des experts pour plusieurs lignes | proposée |

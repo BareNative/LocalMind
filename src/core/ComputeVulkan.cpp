@@ -965,14 +965,14 @@ namespace {
                 total += arena.size;
             }
             // The products of the experts a program routes to: where the table of their activation lies is a constant of the pipeline.
-            const auto make = [&](StepShader& step, const std::uint32_t* code, std::size_t bytes) {
+            const auto make = [&](StepShader& step, const std::uint32_t* code, std::size_t bytes, std::uint32_t rowsPer) {
                 VkShaderModuleCreateInfo moduleInfo{};
                 moduleInfo.sType    = VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO;
                 moduleInfo.codeSize = bytes;
                 moduleInfo.pCode    = code;
                 check(vkCreateShaderModule(device, &moduleInfo, nullptr, &step.module), "vkCreateShaderModule");
                 for (std::uint32_t stops = 0; stops < 2; ++stops) {
-                    const Constants             constants{stops, activationAt, rowsOfGroup, columnsInTurn()};
+                    const Constants             constants{stops, activationAt, rowsPer, columnsInTurn()};
                     const VkSpecializationInfo  specialised = specialisation(constants);
                     VkComputePipelineCreateInfo info{};
                     info.sType                     = VK_STRUCTURE_TYPE_COMPUTE_PIPELINE_CREATE_INFO;
@@ -988,8 +988,8 @@ namespace {
                     else haltingOf.emplace_back(step.pipeline, out);
                 }
             };
-            make(expertStep, routedExpertCode, sizeof routedExpertCode);
-            make(groupedStep, groupedExpertCode, sizeof groupedExpertCode);
+            make(expertStep, routedExpertCode, sizeof routedExpertCode, rowsOfExpert());
+            make(groupedStep, groupedExpertCode, sizeof groupedExpertCode, rowsOfGroup);
         }
 
         bool          groupedExperts(std::size_t latentSize, std::size_t hiddenSize) const override { return std::max(latentSize, hiddenSize) <= maxGroups; }   // a row each
@@ -1738,6 +1738,10 @@ namespace {
         /// fill would read and write far outside the matrix.
         /// Rows of a workgroup that computes them for a few tokens: its shared memory holds 64 sums.
         std::uint32_t rowsOfFew(std::uint32_t tokens) const { return std::min(rowsOfGroup, 64 / tokens); }
+        /// Rows of a workgroup in the products of the routed experts: an invocation loads its inputs once for all of them. The bits do not depend on
+        /// it (docs/adr/0117).
+        std::uint32_t rowsOfExpert() const { return columnsInTurn() != 0 ? std::max(rowsOfGroup, 8U) : rowsOfGroup; }
+        std::uint32_t groupsOfExpert(std::uint32_t rows) const { return (rows + rowsOfExpert() - 1) / rowsOfExpert(); }
         std::uint32_t groupsOfRows(std::uint32_t rows) const { return (rows + rowsOfGroup - 1) / rowsOfGroup; }
         std::uint32_t groupsOf(const Matrix& m) const { return m.kind < 2 ? groupsOfRows(m.rows) : (m.rows + 63) / 64; }   // one row per invocation for the blocks of a GGUF file
         std::span<const Matrix> segmentsOf(MatrixId id) const {
@@ -2419,7 +2423,7 @@ namespace {
                 if (recording.makes(0)) {
                     order(recording, {chosen, count}, {scratch_, kept, count});
                     dispatch(recording, argsStep.pipeline, any,
-                             {at[0], n, arenaCount, slotsPerArena, groupsOfRows(hidden), groupsOfRows(latent), at[4], listAt, recording.stops ? 1U : 0U, at[5], at[6], at[7] == 0 ? keptExperts() : std::min(at[7], keptExperts()),
+                             {at[0], n, arenaCount, slotsPerArena, groupsOfExpert(hidden), groupsOfExpert(latent), at[4], listAt, recording.stops ? 1U : 0U, at[5], at[6], at[7] == 0 ? keptExperts() : std::min(at[7], keptExperts()),
                               hostArenas ? static_cast<std::uint32_t>(*hostArenas) * slotsPerArena : noSlot},
                              1);
                 }

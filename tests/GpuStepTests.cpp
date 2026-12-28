@@ -977,7 +977,7 @@ void preparedPrograms(lm::compute::Device& device) {
 void stepSpeed(lm::compute::Device& device) {
     constexpr std::uint32_t dim = 3072, heads = 24, keyDim = 128, valueDim = 64, updates = 3, times = 100;
     constexpr std::uint32_t q = heads * keyDim, k = q * updates, v = heads * valueDim * updates, channels = q + k + v, out = heads * valueDim, decays = heads * (1 + updates);
-    constexpr std::uint32_t positions = 2048, width = 256, indexWidth = 128, indexHeads = 4, queryHeads = 16, experts = 512, chosen = 10;
+    constexpr std::uint32_t positions = 2048, width = 256, indexWidth = 128, indexHeads = 4, queryHeads = 16, experts = 512, chosen = 10, latent = 768, hidden = 4096, layers = 12;
     std::mt19937            random(17);
     const auto              filter = halves(random, std::size_t{channels} * 4, 0.5F), gain = halves(random, dim, 0.2F, 1.0F);
     std::vector<std::uint16_t> normed = halves(random, 2 * std::size_t{indexWidth}, 0.2F, 1.0F);
@@ -996,17 +996,30 @@ void stepSpeed(lm::compute::Device& device) {
     const auto inputs = at;
     const lm::compute::CacheAt keyRows{take(positions * width / 4), take(positions * 2)}, indexRows{take(positions * indexWidth / 4), take(positions)};
     const auto scoresAt = take(positions), attendAt = take(queryHeads * (positions + 1)), attendedAt = take(queryHeads * width),
-               topAt = take(lm::compute::Program::topKScratch(positions)), selectedAt = take(positions), routedAt = take(3 * chosen);
+               topAt = take(lm::compute::Program::topKScratch(positions)), selectedAt = take(positions), routedAt = take(3 * chosen), hiddenAt = take(chosen * hidden), outputsAt = take(chosen * latent), listAt = take(lm::compute::Program::routedScratch(chosen)), expertsAt = take(layers * 3 * chosen);
     device.reserveWorkingMemory(at);
     const auto               values = drawn(random, inputs, 1.0F);
     const float              factors[3] = {0.7F, 0.2F, 0.4F}, retention[3] = {0.8F, 0.6F, 0.9F};
     const lm::compute::GdpSizes sizes{heads, keyDim, valueDim, updates};
     lm::compute::Program     fill;
     fill.upload(values.data(), 0, inputs);
+    // The experts of several layers, of random codes, and those each layer chose: ten alone would stay in the last cache of a card.
+    device.configureExperts(latent, hidden, 16.0F, true, layers * chosen, false);
+    std::vector<std::uint8_t> codes(std::size_t{hidden} * latent / 2 + layers * chosen), scales(std::size_t{hidden} * latent / 32 + layers * chosen);
+    for (auto& c : codes) c = static_cast<std::uint8_t>(random());
+    for (auto& e : scales) e = static_cast<std::uint8_t>(118 + random() % 4);
+    std::vector<lm::compute::Device::ExpertUpload> uploads;
+    std::vector<float>                             slots(layers * 3 * chosen);
+    for (std::uint32_t e = 0; e < layers * chosen; ++e) {
+        uploads.push_back({e, codes.data() + e, scales.data() + e, codes.data() + e, scales.data() + e});
+        slots[e / chosen * 3 * chosen + chosen + e % chosen] = std::bit_cast<float>(e);
+    }
+    device.storeExperts(uploads);
+    fill.upload(slots.data(), expertsAt, layers * 3 * chosen);
     fill.fp8Rows(rowsAt, keyRows, positions * 2, width / 2);
     fill.fp8Rows(rowsAt, indexRows, positions, indexWidth);
 
-    const auto measure = [&](const char* name, lm::compute::Address gives, std::uint32_t count, const auto& step) {
+    const auto measure = [&](const char* name, lm::compute::Address gives, std::uint32_t count, auto step) {
         std::vector<float>   got(count);
         lm::compute::Program once, many;
         step(once);
@@ -1039,6 +1052,7 @@ void stepSpeed(lm::compute::Device& device) {
     measure("sparseAttend", attendedAt, queryHeads * width, [&](auto& p) { p.sparseAttend(queriesAt, keyRows, keyRows, lm::compute::Program::everyPosition, positions, positions, queryHeads, width, attendAt, attendedAt); });
     measure("topK", selectedAt, positions / 2, [&](auto& p) { p.topK(streamsAt, positions, positions / 2, topAt, selectedAt); });
     measure("sparseAttend, selected", attendedAt, queryHeads * width, [&](auto& p) { p.sparseAttend(queriesAt, keyRows, keyRows, selectedAt, positions / 2, positions, queryHeads, width, attendAt, attendedAt); });
+    measure("routedProducts", outputsAt, chosen * latent, [&, layer = 0U](auto& p) mutable { p.routedProducts(expertsAt + layer++ % layers * 3 * chosen, chosen, valuesAt, hiddenAt, outputsAt, listAt); });
     measure("route", routedAt + 2 * chosen, chosen, [&](auto& p) { p.route(biasId, streamsAt, experts, chosen, true, 3.16F, valuesAt, routedAt, 0); });
 }
 

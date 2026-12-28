@@ -52,6 +52,12 @@ float activation(float x) {
 /// The scale of a group of 32 codes: 0 for a group of zeros.
 float scaleOf(uint at, uint group) { return uintBitsToFloat(((w[at + (group >> 2)] >> (8u * (group & 3u))) & 0xFFu) << 23); }
 
+/// Eight codes of a word by eight inputs held in registers.
+float held(uint word, float x[32], uint xi) {
+    return E2M1[word & 15u] * x[xi] + E2M1[(word >> 4) & 15u] * x[xi + 1u] + E2M1[(word >> 8) & 15u] * x[xi + 2u] + E2M1[(word >> 12) & 15u] * x[xi + 3u] +
+           E2M1[(word >> 16) & 15u] * x[xi + 4u] + E2M1[(word >> 20) & 15u] * x[xi + 5u] + E2M1[(word >> 24) & 15u] * x[xi + 6u] + E2M1[(word >> 28) & 15u] * x[xi + 7u];
+}
+
 /// Eight codes of a word by the eight inputs from `xi` on.
 float eight(uint word, uint xi) {
     return E2M1[word & 15u] * s[xi] + E2M1[(word >> 4) & 15u] * s[xi + 1u] + E2M1[(word >> 8) & 15u] * s[xi + 2u] + E2M1[(word >> 12) & 15u] * s[xi + 3u] +
@@ -79,30 +85,43 @@ void main() {
         for (uint r = 0u; r < rows; ++r)
             // A word of scales goes with the row of its first byte.
             for (uint i = ((firstRow + r) * p.groups + 3u) / 4u + me, end = ((firstRow + r + 1u) * p.groups + 3u) / 4u; i < end; i += 64u) k[into + p.scaleBase + i] = w[base + p.scaleBase + i];
-    for (uint r = 0u; r < rows; ++r) {
-        const uint codes  = base + p.codeBase + (firstRow + r) * words;
-        const uint scales = (firstRow + r) * p.groups;
-        float sum = 0.0;
-        if (inTurn)
-            for (uint g = me; g < p.groups; g += 64u) {
-                const uvec4 block = w4[codes / 4u + g];
-                if (keeps) k4[(codes - base + into) / 4u + g] = block;
-                const uint  xi    = input_ + g * 32u;
-                sum += (eight(block.x, xi) + eight(block.y, xi + 8u) + eight(block.z, xi + 16u) + eight(block.w, xi + 24u)) * scaleOf(base + p.scaleBase, scales + g);
-            }
-        else
+    if (inTurn) {
+        // An invocation takes a group of 32 columns over several rows, whose inputs it loads once: they weigh eight times what the codes of a row
+        // do. No branch stands between the loads and the sums (docs/adr/0115, 0117): rows past the end are computed as the last one.
+        float sum[ROWS];
+        for (uint r = 0u; r < ROWS; ++r) sum[r] = 0.0;
+        for (uint g = me; g < p.groups; g += 64u) {
+            float x[32];
+            uvec4 block[ROWS];
+            uint  scale[ROWS];
+            for (uint i = 0u; i < 32u; ++i) x[i] = s[input_ + g * 32u + i];
+            for (uint r = 0u; r < ROWS; ++r) block[r] = w4[(base + p.codeBase + min(firstRow + r, p.rows - 1u) * words) / 4u + g];
+            for (uint r = 0u; r < ROWS; ++r) scale[r] = w[base + p.scaleBase + ((min(firstRow + r, p.rows - 1u) * p.groups + g) >> 2)];
+            for (uint r = 0u; r < ROWS; ++r)
+                sum[r] += (held(block[r].x, x, 0u) + held(block[r].y, x, 8u) + held(block[r].z, x, 16u) + held(block[r].w, x, 24u)) *
+                          uintBitsToFloat(((scale[r] >> (8u * ((min(firstRow + r, p.rows - 1u) * p.groups + g) & 3u))) & 0xFFu) << 23);
+            if (keeps)
+                for (uint r = 0u; r < rows; ++r) k4[(into + p.codeBase + (firstRow + r) * words) / 4u + g] = block[r];
+        }
+        for (uint r = 0u; r < ROWS; ++r) partial[r * 64u + me] = sum[r];
+    }
+    else
+        for (uint r = 0u; r < rows; ++r) {
+            const uint codes  = base + p.codeBase + (firstRow + r) * words;
+            const uint scales = (firstRow + r) * p.groups;
+            float sum = 0.0;
             for (uint i = begin; i < end; ++i) {
                 const float scale = scaleOf(base + p.scaleBase, scales + (i >> 2));
                 if (keeps) k[codes - base + into + i] = w[codes + i];
                 if (scale == 0.0) continue;
                 sum += eight(w[codes + i], input_ + i * 8u) * scale;
             }
-        partial[r * 64u + me] = sum;
-    }
+            partial[r * 64u + me] = sum;
+        }
     barrier();
     if (me >= rows) return;
     float total = 0.0;
-    for (uint i = 0u; i < 64u; ++i) total += partial[me * 64u + i];
+    for (uint i = 0u; i < (inTurn ? min(p.groups, 64u) : 64u); ++i) total += partial[me * 64u + i];
     if (p.mode == 1u) {
         total = activation(roundBf16(total));
     }
