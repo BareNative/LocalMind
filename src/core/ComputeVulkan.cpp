@@ -5,7 +5,7 @@
 // LocalMind — core
 // Role: Vulkan compute device: arenas of weights, matrix products, programs of chained steps, routed experts, device submissions.
 // Thread: single (the engine serialises its calls) | Alloc: heap-init (arenas at load)
-// LLM: Shaders are in shaders/*.comp and compiled to SPIR-V by cmake/Shaders.cmake; a submission of run(operations) holds at most 2^20 floats of inputs and outputs; run(Program) records the barriers its steps need from the ranges they read and write
+// LLM: Shaders are in shaders/*.comp and compiled to SPIR-V by cmake/Shaders.cmake; a submission of run(operations) holds at most 2^20 floats of inputs and outputs; run(Program) records the barriers its steps need from the ranges they read and write, and orders those of a stopping program by them
 
 module;
 #include <stop_token>
@@ -1223,7 +1223,8 @@ namespace {
             std::size_t sent = 0, received = 0;
             try {
                 const auto& steps = program.steps();
-                for (std::size_t first = 0; first < steps.size(); first += steps[first].abreast) {
+                if (recording.stops) recordInWaves(steps, shapes, recording, received);
+                else for (std::size_t first = 0; first < steps.size(); first += steps[first].abreast) {
                     const std::uint32_t passes = steps[first].abreast > 1 ? passesOf(steps[first].kind) : 1;
                     for (std::uint32_t pass = 0; pass < passes; ++pass)
                         for (std::size_t i = first; i < first + steps[first].abreast; ++i) {
@@ -1239,6 +1240,96 @@ namespace {
             }
             close(command);
             return {received, marked};
+        }
+
+        /// The steps of a program that stops at its flag, in waves: between two steps that may raise it, each pass of a step goes with
+        /// the first wave where all it needs is over, so that the experts are computed beside the mixer (docs/adr/0112). The time
+        /// of a wave counts for the part of its first step.
+        void recordInWaves(const std::vector<Program::Step>& steps, const Geometry& shapes, auto& recording, std::size_t& received) {
+            using Kind = Program::Kind;
+            struct Touched {
+                std::uint32_t space;
+                std::uint64_t begin, end;
+            };
+            struct Member {
+                Footprint                  declared;
+                std::vector<Touched>       reads, writes;
+                std::vector<std::uint32_t> then;   // the members that wait for it
+                const Program::Step*       step = nullptr;
+                std::uint32_t              waiting = 0, pass = 0, part = 0;
+                std::size_t                sent = 0, received = 0;   // where its transfer goes in the buffers of the host: in the order of the program
+            };
+            const auto list = [](std::span<const Place> places, std::vector<Touched>& into) {
+                into.clear();
+                for (const Place& place : places)
+                    if (place.space != Place::Space::host) into.push_back({place.space == Place::Space::work ? 0 : 1 + place.store.value, place.begin, place.end});
+            };
+            const auto meet = [](const std::vector<Touched>& a, const std::vector<Touched>& b) {
+                for (const Touched& x : a)
+                    for (const Touched& y : b)
+                        if (x.begin < y.end && y.begin < x.end && x.space == y.space) return true;
+                return false;
+            };
+            const auto mayStop = [](const Program::Step& step) { return step.kind == Kind::route && step.gdp.valueDim != 0; };
+            std::vector<Member>        members;
+            std::vector<std::uint32_t> over;
+            std::uint32_t              part = Program::parts, timed = Program::parts;   // none yet
+            std::size_t                sent = 0;
+            for (std::size_t first = 0, end = 0; first < steps.size(); first = end) {
+                for (end = first; end < steps.size() && !mayStop(steps[end]); ++end) {}
+                if (end < steps.size()) ++end;
+                std::uint32_t count = 0;
+                for (std::size_t s = first; s < end; ++s) {
+                    const Program::Step& step = steps[s];
+                    if (step.kind == Kind::mark) {
+                        part = step.count;
+                        continue;
+                    }
+                    if (count == members.size()) members.emplace_back();
+                    Member& member  = members[count];
+                    member.declared = footprint(step, shapes, recording.stops);
+                    list(member.declared.read(), member.reads);
+                    list(member.declared.written(), member.writes);
+                    member.then.clear();
+                    member.waiting = member.pass = 0;
+                    member.part     = part;
+                    member.sent     = sent;
+                    member.received = received;
+                    member.step     = &step;
+                    if (step.kind == Kind::upload) sent += step.count;
+                    if (step.kind == Kind::download) received += step.count;
+                    for (std::uint32_t j = 0; j < count; ++j)
+                        if (meet(members[j].writes, member.reads) || meet(members[j].writes, member.writes) || meet(members[j].reads, member.writes)) {
+                            members[j].then.push_back(count);
+                            ++member.waiting;
+                        }
+                    ++count;
+                }
+                for (std::uint32_t left = count; left > 0;) {
+                    over.clear();
+                    bool begun = false;
+                    for (std::uint32_t i = 0; i < count; ++i) {
+                        Member&             member = members[i];
+                        const std::uint32_t passes = passesOf(member.step->kind);
+                        if (member.waiting != 0 || member.pass == passes) continue;
+                        if (!std::exchange(begun, true) && member.part != timed && member.part < Program::parts) {
+                            Program::Step mark;
+                            mark.kind  = Kind::mark;
+                            mark.count = timed = member.part;
+                            std::size_t none = 0;
+                            record(mark, recording, none, none);
+                        }
+                        recording.declared = member.declared;
+                        recording.pass     = passes > 1 ? member.pass : everyPass;
+                        std::size_t to = member.sent, from = member.received;
+                        record(*member.step, recording, to, from);
+                        if (++member.pass == passes) over.push_back(i);
+                    }
+                    left -= static_cast<std::uint32_t>(over.size());
+                    for (const auto i : over)
+                        for (const auto j : members[i].then) --members[j].waiting;
+                }
+            }
         }
 
         /// Hands a program to the queue, recorded now or already in the spare frame; finishProgram() is what follows its fence.
@@ -1994,7 +2085,7 @@ namespace {
         /// The dispatches a step makes one after the other, for those that steps abreast interleave.
         static std::uint32_t passesOf(Program::Kind kind) {
             using Kind = Program::Kind;
-            return kind == Kind::rmsNorm ? 2 : kind == Kind::layerNorm || kind == Kind::sparseAttend ? 3 : kind == Kind::topK ? 12 : 1;
+            return kind == Kind::rmsNorm ? 2 : kind == Kind::layerNorm || kind == Kind::sparseAttend ? 3 : kind == Kind::topK ? 12 : kind == Kind::routedProducts ? 4 : 1;
         }
 
         void record(const Program::Step& step, Recording& recording, std::size_t& sent, std::size_t& received) {
@@ -2278,8 +2369,10 @@ namespace {
                 apart(outputs, {activations, scratch_});
                 apart(activations, {scratch_});
                 const std::uint32_t listAt = at[4] + 6 * Program::maxExpertArenas;
-                order(recording, {chosen}, {scratch_});
-                dispatch(recording, argsStep.pipeline, any, {at[0], n, arenaCount, slotsPerArena, groupsOfRows(hidden), groupsOfRows(latent), at[4], listAt, recording.stops ? 1U : 0U}, 1);
+                if (recording.makes(0)) {
+                    order(recording, {chosen}, {scratch_});
+                    dispatch(recording, argsStep.pipeline, any, {at[0], n, arenaCount, slotsPerArena, groupsOfRows(hidden), groupsOfRows(latent), at[4], listAt, recording.stops ? 1U : 0U}, 1);
+                }
                 const auto products = [&](std::uint32_t matrix, std::uint32_t rows, std::uint32_t columns, std::uint32_t codeBase, std::uint32_t scaleBase, Address from, std::uint32_t stride, Address to,
                                           std::uint32_t mode) {
                     for (std::uint32_t a = 0; a < arenaCount; ++a) {
@@ -2288,12 +2381,15 @@ namespace {
                         vkCmdDispatchIndirect(command, work.buffer, VkDeviceSize{at[4] + 6 * a + 3 * matrix} * sizeof(float));
                     }
                 };
-                order(recording, {chosen, input, scratch_}, {activations});
-                products(0, hidden, latent, 0, codeWords, at[1], 0, at[2], 1);
-                if (quantize) {
+                if (recording.makes(1)) {
+                    order(recording, {chosen, input, scratch_}, {activations});
+                    products(0, hidden, latent, 0, codeWords, at[1], 0, at[2], 1);
+                }
+                if (quantize && recording.makes(2)) {
                     order(recording, {activations}, {activations});
                     dispatch(recording, quantStep.pipeline, noConstants, {n * hidden / 32, at[2], at[2]}, n * hidden / 32);
                 }
+                if (!recording.makes(3)) return;
                 order(recording, {chosen, activations, scratch_}, {outputs});
                 products(1, latent, hidden, codeWords + scaleWords1, 2 * codeWords + scaleWords1, at[2], hidden, at[3], 0);
                 return;

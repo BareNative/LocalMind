@@ -172,7 +172,8 @@ octet d'échelle pour 32 (ADR 0017), sur le CPU comme sur le GPU. Il génère un
 avec le drafter, juge en une passe jusqu'à quatre tokens : le dernier retenu et trois proposés (`Sampling.cpp` pour
 l'acceptation, ADR 0009 pour le retour en arrière). À côté d'un GPU qui ne garde qu'une partie des experts, la passe
 tient dans un programme si la carte lit les autres dans l'arène (ADR 0110), et seules les propositions probables y sont
-jugées (ADR 0111) ; sinon, une seule proposition, et la passe va couche par couche (ADR 0025).
+jugées (ADR 0111) ; sinon, une seule proposition, et la passe va couche par couche (ADR 0025). Sous Vulkan, les étapes
+d'un jeton généré vont par vagues, et le programme du jeton suivant s'enregistre pendant le calcul (ADR 0112).
 
 Le cache des couches d'attention sparse est stocké en FP8 comme pendant l'entraînement : un octet par valeur et un octet
 d'échelle (puissance de 2) par demi-vecteur de clé ou de valeur et par clé d'indexeur, soit 645 octets par token et par
