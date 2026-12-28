@@ -2460,7 +2460,7 @@ namespace {
                             chosen = in(all ? 0 : at[5], all ? 0 : n);
                 for (const Range& written : {scratch, out}) apart(written, {queries, keyCodes, keyScales, valueCodes, valueScales, chosen});
                 apart(out, {scratch});
-                const std::uint32_t items[3] = {heads * n, heads * 64, heads * width / 4};
+                const std::uint32_t items[3] = {heads * n, heads * 64, heads * ((width / 4 + 63) / 64) * 64};   // whole workgroups for each head, but for the logits
                 for (std::uint32_t pass = 0; pass < 3; ++pass) {
                     if (!recording.makes(pass)) continue;
                     order(recording, {queries, scratch, keyCodes, keyScales, valueCodes, valueScales, chosen}, {pass < 2 ? scratch : out});

@@ -91,29 +91,50 @@ void weigh() {
 
 shared float valueOf[256];   // of an E4M3 code: a table costs less than its decoding, three times out of four
 
-/// The weighted values: four of them, a word of codes, for each invocation, since they share all they read.
+// What a head has for each position of a run: every invocation of its workgroup needs them all, and loads a part (docs/adr/0121).
+const uint run = 256u, further = 32u;   // with the rest, under the 16 KiB of shared memory that every Vulkan device provides
+shared float weightOf[run];
+shared uint  codesOf[run];        // where the codes of the value begin
+shared float scaleOf[2u * run];   // one for each half of the value
+
+/// The weighted values of one head: four of them, a word of codes, for each invocation. A workgroup never holds two heads.
 void average() {
-    const uint me = gl_LocalInvocationID.x, words = p.width / 4u, index = gl_GlobalInvocationID.x;
+    const uint me = gl_LocalInvocationID.x, words = p.width / 4u, perHead = (words + 63u) / 64u;
+    const uint h = gl_WorkGroupID.x / perHead, word = (gl_WorkGroupID.x % perHead) * 64u + me, last = p.count - 1u;
     for (uint c = me; c < 256u; c += 64u) valueOf[c] = e4m3(c);
-    barrier();
-    if (index >= p.heads * words) return;
-    const uint h = index / words, word = index % words, weightsAt = p.scratchAt + h * p.count, half_ = uint(word >= p.width / 8u);
+    if (h >= p.heads) return;
+    const uint weightsAt = p.scratchAt + h * p.count, half_ = uint(word >= p.width / 8u);
     vec4 sum = vec4(0.0);
-    for (uint first = 0u; first < p.count; first += ahead) {
-        float weight[ahead], scale[ahead];
-        uint  at[ahead], code[ahead];
-        for (uint n = 0u; n < ahead; ++n) weight[n] = load(weightsAt + min(first + n, p.count - 1u));
-        for (uint n = 0u; n < ahead; ++n) at[n] = position(min(first + n, p.count - 1u));
-        for (uint n = 0u; n < ahead; ++n) code[n] = s[p.valueCodesAt + at[n] * words + word];
-        for (uint n = 0u; n < ahead; ++n) scale[n] = load(p.valueScalesAt + 2u * at[n] + half_);
-        for (uint n = 0u; n < ahead; ++n) weight[n] = first + n < p.count ? weight[n] : 0.0;
-        for (uint n = 0u; n < ahead; ++n) {
-            const vec4 value = vec4(valueOf[code[n] & 0xFFu], valueOf[(code[n] >> 8) & 0xFFu], valueOf[(code[n] >> 16) & 0xFFu], valueOf[code[n] >> 24]);
-            sum += weight[n] * (value * scale[n]);
+    for (uint base = 0u; base < p.count; base += run) {
+        const uint each = run / 64u;
+        uint  at[each];
+        float weight[each];
+        vec2  scale[each];
+        for (uint i = 0u; i < each; ++i) weight[i] = load(weightsAt + min(base + me + 64u * i, last));
+        for (uint i = 0u; i < each; ++i) at[i] = position(min(base + me + 64u * i, last));
+        for (uint i = 0u; i < each; ++i) scale[i] = vec2(load(p.valueScalesAt + 2u * at[i]), load(p.valueScalesAt + 2u * at[i] + 1u));
+        for (uint i = 0u; i < each; ++i) {
+            const uint n = me + 64u * i;
+            weightOf[n]          = base + n < p.count ? weight[i] : 0.0;
+            codesOf[n]           = p.valueCodesAt + at[i] * words;
+            scaleOf[2u * n]      = scale[i].x;
+            scaleOf[2u * n + 1u] = scale[i].y;
         }
+        barrier();
+        const uint end = min(run, p.count - base);
+        for (uint first = 0u; first < end; first += further) {
+            uint code[further];
+            for (uint n = 0u; n < further; ++n) code[n] = s[codesOf[first + n] + min(word, words - 1u)];
+            for (uint n = 0u; n < further; ++n) {
+                const vec4 value = vec4(valueOf[code[n] & 0xFFu], valueOf[(code[n] >> 8) & 0xFFu], valueOf[(code[n] >> 16) & 0xFFu], valueOf[code[n] >> 24]);
+                sum += weightOf[first + n] * (value * scaleOf[2u * (first + n) + half_]);
+            }
+        }
+        barrier();   // the run is read before the next one takes its place
     }
+    if (word >= words) return;
     const float inverse = 1.0 / load(p.scratchAt + p.heads * p.count + h);
-    for (uint i = 0u; i < 4u; ++i) store(p.outputAt + 4u * index + i, roundBf16(sum[i] * inverse));
+    for (uint i = 0u; i < 4u; ++i) store(p.outputAt + h * p.width + 4u * word + i, roundBf16(sum[i] * inverse));
 }
 
 void main() {
