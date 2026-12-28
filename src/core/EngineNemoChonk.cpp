@@ -766,7 +766,7 @@ namespace {
 
         std::vector<float>                      residual;   // streams x dim, BF16 values
         std::vector<float>                      logits;
-        std::vector<float>                      scratch, normed, shortcut, quantized;
+        std::vector<float>                      normed, shortcut, quantized;
         /// The temporaries of the sublayers, for the thread that runs the trunk. The largest prompt chunk (settings::maxPromptChunk)
         /// asks about a hundred MiB of it for the linear attention of Mistral 5 Nano; the limit grows with the width of the model.
         scratch::Arena                          temporaries{std::size_t{256} << 20};
@@ -1801,9 +1801,10 @@ namespace {
     }
 
     void NemoChonk::readNorm(const float* of, const float* factors, const std::uint16_t* gain, float* out) {
-        scratch.resize(g.dim);
-        kernels::mixStreams(factors, of, g.dim, scratch.data());
-        kernels::rmsNorm(scratch.data(), gain, g.dim, g.normEpsilon, out);
+        thread_local std::vector<float> mixed;   // the tokens of a prompt are read by several threads
+        mixed.resize(g.dim);
+        kernels::mixStreams(factors, of, g.dim, mixed.data());
+        kernels::rmsNorm(mixed.data(), gain, g.dim, g.normEpsilon, out);
     }
 
     void NemoChonk::write(const Write& c, const float* u, float* to) { kernels::writeStreams(u, c.factors, c.retention, g.dim, to); }
@@ -3541,13 +3542,21 @@ namespace {
         std::vector<Asked> held, away;   // by the cache, and by it not
         {
             std::vector<std::vector<std::uint32_t>> places(g.experts);
-            std::vector<float>                      weight, input;
+            const auto                              chooseFor = [&](std::size_t begin, std::size_t end) {
+                std::vector<float> weight, input;
+                for (std::size_t t = begin; t < end; ++t) {
+                    if (fixed) routing = fed.size() + firstOfChunk + t;
+                    input.assign(latents.data() + t * latent, latents.data() + (t + 1) * latent);
+                    choose(b, routerLogits.data() + t * g.experts, orders[t], weight, input);
+                    std::ranges::copy(input, latents.data() + t * latent);
+                    std::ranges::copy(weight, weights.data() + t * k);
+                }
+            };
+            if (fixed) chooseFor(0, count);   // imposed choices are taken token after token
+            else kernels::parallelFor(count, 8, chooseFor);
             for (std::size_t t = 0; t < count; ++t) {
                 routing = fed.size() + firstOfChunk + t;
-                input.assign(latents.data() + t * latent, latents.data() + (t + 1) * latent);
-                choose(b, routerLogits.data() + t * g.experts, orders[t], weight, input);
-                std::ranges::copy(input, latents.data() + t * latent);
-                std::ranges::copy(weight, weights.data() + t * k);
+                const std::span<const float> weight(weights.data() + t * k, k);
                 std::vector<std::uint32_t> cached, missing;
                 (void)findCached(layer, orders[t], cached, missing);
                 if (insight) insight->experts(routing, layer, orders[t], weight, cached);
@@ -3787,7 +3796,9 @@ namespace {
                 }
         };
         timed(counters.residualSeconds, timeline::Segment::residual, [&] {
-            for (std::size_t t = 0; t < walk.count; ++t) readDue(t);
+            kernels::parallelFor(walk.count, 8, [&](std::size_t begin, std::size_t end) {
+                for (std::size_t t = begin; t < end; ++t) readDue(t);
+            });
         });
         // The router reads the input of the block, not what the mixer makes of it: the experts can start before the mixer.
         if (walk.count == 1 && helper && !b.drafter && !groupedPrompt)
@@ -3810,11 +3821,13 @@ namespace {
                 continue;
             }
             timed(counters.residualSeconds, timeline::Segment::residual, [&] {
-                for (std::size_t t = 0; t < walk.count; ++t) {
-                    if (b.drafter) addUpdate(outputOf(s) + t * g.dim, next == b.sublayers.end(), walk.state + t * width);
-                    else write(*sublayer.write, outputOf(s) + t * g.dim, walk.state + t * width);
-                    readDue(t);
-                }
+                kernels::parallelFor(walk.count, 8, [&](std::size_t begin, std::size_t end) {
+                    for (std::size_t t = begin; t < end; ++t) {
+                        if (b.drafter) addUpdate(outputOf(s) + t * g.dim, next == b.sublayers.end(), walk.state + t * width);
+                        else write(*sublayer.write, outputOf(s) + t * g.dim, walk.state + t * width);
+                        readDue(t);
+                    }
+                });
             });
         }
         walk.routed.reset();   // and what it holds of the arena
@@ -3900,16 +3913,20 @@ namespace {
         }
         const std::size_t   width = streams * g.dim;
         std::vector<float>  state(count * width);
-        for (std::size_t t = 0; t < count; ++t) {
-            const std::uint16_t* row = embeddingOf(chunk[t]);
-            for (std::size_t s = 0; s < streams; ++s)
-                for (std::size_t i = 0; i < g.dim; ++i) state[t * width + s * g.dim + i] = bf16ToFloat(row[i]);
-        }
+        kernels::parallelFor(count, 8, [&](std::size_t begin, std::size_t end) {
+            for (std::size_t t = begin; t < end; ++t) {
+                const std::uint16_t* row = embeddingOf(chunk[t]);
+                for (std::size_t s = 0; s < streams; ++s)
+                    for (std::size_t i = 0; i < g.dim; ++i) state[t * width + s * g.dim + i] = bf16ToFloat(row[i]);
+            }
+        });
         if (insight) showTokens(chunk);
         std::vector<float> read;   // of each token, by the head and the drafter
         const auto         readAll = [&](const float* from) {
             read.resize(count * g.dim);
-            for (std::size_t t = 0; t < count; ++t) readOut(from + t * width, read.data() + t * g.dim);
+            kernels::parallelFor(count, 8, [&](std::size_t begin, std::size_t end) {
+                for (std::size_t t = begin; t < end; ++t) readOut(from + t * width, read.data() + t * g.dim);
+            });
         };
         // The head is the largest matrix, read once for all the tokens. The device computes it while the host does the accounts of the pass.
         const auto       u         = [](std::size_t v) { return static_cast<std::uint32_t>(v); };
@@ -3940,6 +3957,7 @@ namespace {
         else if (!layerByLayer(count, state.data(), logitsOut != nullptr)) return false;
         if (insight) insight->end();
         if (drafter) {
+            if (!together) readAll(state.data());
             journal.hidden.resize(count);
             constexpr std::size_t atOnce = 128;
             std::vector<float>    joined(std::min(atOnce, count) * 2 * g.dim);
@@ -3950,8 +3968,7 @@ namespace {
                     drafterJoin(chunk[t], drafter->hidden.data(), joined.data() + rows * 2 * g.dim);
                     if (++rows == atOnce || t + 1 == count) drafterCacheRows(std::exchange(rows, 0), joined.data());
                 }
-                if (together) std::copy_n(read.data() + t * g.dim, g.dim, drafter->hidden.data());
-                else readOut(state.data() + t * width, drafter->hidden.data());
+                std::copy_n(read.data() + t * g.dim, g.dim, drafter->hidden.data());
                 journal.hidden[t] = drafter->hidden;
             }
         }
