@@ -44,7 +44,21 @@ Le juge de l'[ADR 0106](0106-aussi-bon-que-strata.md) a relu les réponses aux 3
 | Questions justes, sur 24 | 22 | 22 | 23 | 1 de moins |
 
 Aucun écart mesuré ne dépasse sa marge, mais le haut de l'intervalle du regret, 0,00224, sort de la sienne. Un texte y compte plus que les autres : à `french-6`, que les trois manquent, le moteur raisonne
-maintenant jusqu'à la limite de 1 024 jetons, comme HIP le 27 décembre. Les marges et le travail ne changent pas après coup : **ce chemin n'est pas déclaré aussi juste que Strata**.
+maintenant jusqu'à la limite de 1 024 jetons, comme HIP le 27 décembre. Sur ces 30 textes, ce chemin n'est
+donc pas départagé.
+
+Trente questions ont ensuite été ajoutées au travail figé, écrites avant qu'un moteur les lise, pour un seul examen de plus et aux mêmes marges ([ADR 0129](0129-ajouter-trente-questions-au-travail-fige.md)).
+Verdict sur les 60 textes : **`pass`**.
+
+| | Strata | Vulkan, avec ces produits | Permis |
+|---|---:|---:|---:|
+| Regret moyen (nat par jeton) | 0,00706 | 0,00581 | |
+| Écart avec Strata | | −0,0013 [−0,0035 ; 0,0009] | 0,002 |
+| Jetons que le juge aurait choisis | 97,1 % | 97,3 % | |
+| Écart avec Strata, en points | | +0,16 [−0,42 ; 0,76] | −1 |
+| Questions justes, sur 54 | 51 | 53 | 1 de moins |
+
+**Ce chemin est aussi juste que Strata**, à ces marges.
 
 ## Alternatives écartées
 

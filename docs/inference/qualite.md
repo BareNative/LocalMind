@@ -177,3 +177,20 @@ Le prompt se lit maintenant avec les experts de l'[ADR 0128](../adr/0128-calcule
 - `french-6`, où le moteur raisonne jusqu'à la limite sans répondre, fait à lui seul un quart du regret total.
 
 Les chiffres sont dans [`donnees/justesse-2026-12-28.json`](donnees/justesse-2026-12-28.json).
+
+Avec les 30 questions de la version 2 du travail ([ADR 0129](../adr/0129-ajouter-trente-questions-au-travail-fige.md)), posées aux deux mêmes moteurs et jugées de la même façon, le verdict sur les 60 textes est **`pass`** :
+
+| | Strata | Vulkan, avec ces produits | Permis |
+|---|---:|---:|---:|
+| Regret moyen (nat par jeton) | 0,00706 | 0,00581 | |
+| Écart avec Strata | | −0,0013 [−0,0035 ; 0,0009] | 0,002 |
+| Jetons que le juge aurait choisis | 97,1 % | 97,3 % | |
+| Écart avec Strata, en points | | +0,16 [−0,42 ; 0,76] | −1 |
+| Questions justes, sur 54 | 51 | 53 | 1 de moins |
+
+```sh
+python3 tools/bench/engine_pairs.py answers bras.json --added --out reponses.json
+python3 tools/bench/engine_pairs.py quality juge.json --earlier docs/inference/donnees/justesse-2026-12-28.json --reference strata --candidate vulkan
+```
+
+Les chiffres sont dans [`donnees/justesse-2026-12-28-60-textes.json`](donnees/justesse-2026-12-28-60-textes.json). C'est un second examen, décidé après un premier verdict indécis : il laisse un peu plus de place au hasard qu'un seul.

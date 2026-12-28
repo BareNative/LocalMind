@@ -192,6 +192,8 @@ class Comparison(unittest.TestCase):
         self.assertEqual([pairs.as_good(judged, "strata", c)["verdict"] for c in ("vulkan", "hip")], ["pass", "undecided"])
         judged = json.loads((pairs.ROOT / "docs/inference/donnees/justesse-2026-12-28.json").read_text(encoding="utf-8"))
         self.assertEqual(pairs.as_good(judged, "strata", "vulkan")["verdict"], "undecided")
+        judged = json.loads((pairs.ROOT / "docs/inference/donnees/justesse-2026-12-28-60-textes.json").read_text(encoding="utf-8"))
+        self.assertEqual(pairs.as_good(judged, "strata", "vulkan")["verdict"], "pass")
 
     def test_what_was_judged_before_the_workload_grew_still_counts(self):
         content, kept = pairs.extended(json.loads(pairs.WORKLOAD.read_text(encoding="utf-8")))
