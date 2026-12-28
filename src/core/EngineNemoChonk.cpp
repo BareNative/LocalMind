@@ -1510,6 +1510,8 @@ namespace {
             arenaBlocks.clear();
             device->releaseHostBlocks();
         }
+        // Its room on the device is not given back: the slots of the cache are laid out before that is known.
+        if (options.drafterIfInPlace && missingExperts != MissingExperts::inPlace && !cache.holdsAll()) drafter.reset();
         loadedProfile = options.expertProfile;
         rankExperts(options.expertProfile);
         residual.resize(streams * g.dim);

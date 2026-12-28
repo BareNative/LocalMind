@@ -45,3 +45,4 @@ Les textes sont identiques avec et sans lui. La lecture du prompt ne change pas 
 - La règle s'appuie sur une seule carte mesurée. Une carte dont le lien est à peine plus rapide que le processeur la remplit aussi, sans avoir été essayée.
 - Un texte où le drafter se trompe souvent y gagne moins ; aucun des trois n'y perd.
 - Le planificateur compte 10 % de vitesse en plus, comme sur le processeur.
+- Le moteur ne sait qu'à la fin du chargement si la carte lit vraiment l'arène. Sinon, il écarte le drafter que personne n'a demandé, mais la place prise sur la carte n'est pas rendue.
