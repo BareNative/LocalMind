@@ -630,8 +630,10 @@ namespace {
         /// back to the model width reads (g.latent values).
         void endExperts(Block& b, Routed& routed, float* normed);
         void route(Block& b, const float* in, std::vector<std::uint32_t>& order, std::vector<float>& weight, std::vector<float>& latent);
-        /// The choice route() makes from the logits of its products, whose latent input is in `latent`.
-        void choose(Block& b, const float* routerLogits, std::vector<std::uint32_t>& order, std::vector<float>& weight, std::vector<float>& latent);
+        /// The choice route() makes from the logits of its product.
+        void choose(Block& b, const float* routerLogits, std::vector<std::uint32_t>& order, std::vector<float>& weight);
+        /// What the experts read of a latent, wherever they are computed.
+        void        roundLatent(std::span<float> latent) const;
         void computeExpert(const Expert& expert, const float* latent, float* hidden, float* out);
         /// Tells the experts of a token that the device cache holds, and their slots, from the others, and counts both.
         std::vector<std::uint32_t> findCached(std::size_t layer, const std::vector<std::uint32_t>& order, std::vector<std::uint32_t>& cached, std::vector<std::uint32_t>& missing);
@@ -647,7 +649,7 @@ namespace {
         /// With `there`, neither `in` nor `out`: their rows stay in the working memory. What follows the experts does not depend on
         /// which they are: it is recorded with what `there` adds while the device computes them.
         struct Scored {   // by the router, for `count` tokens
-            std::vector<float> logits, latents;
+            std::vector<float> logits;
         };
         struct InMemory {
             Scored*                                       scored = nullptr;   // what appendRouting() left, already received
@@ -658,8 +660,10 @@ namespace {
         void        routedExpertsGrouped(Block& b, std::size_t count, const float* in, float* out, std::size_t first, const InMemory* there = nullptr);
         /// Has the experts that `count` tokens will probably ask of a block, and that the cache lacks, copied beside the programs (docs/adr/0125).
         void        bringAhead(const Block& b, std::size_t count);
-        /// The scores of the router and the latents of the experts, for `count` rows from `from` on, into the host.
+        /// The scores of the router for `count` rows from `from` on, into the host, and the latents of the experts: to the host as they are, or
+        /// without `latentsTo` left at latentsPlace() as the experts read them. `from` is then out of the scratch.
         void        appendRouting(compute::Program& program, const Block& b, std::size_t count, compute::Address from, float* logitsTo, float* latentsTo) const;
+        compute::Address latentsPlace() const { return (deviceScratch + 3) / 4 * 4; }   // the products of the experts load four values at a time
         /// The experts a prompt missed are offered to the cache once, by what the whole of it asked of them.
         void admitPrompt(const std::vector<std::vector<std::uint32_t>>& before);
         /// Takes into the cache those of the missed experts of a layer it admits: each changes places with the expert whose slot it takes,
@@ -2579,11 +2583,11 @@ namespace {
         const auto            routerLogits = frame.floats(g.experts);
         latent.resize(g.latent);
         products({{&b.gate, in, routerLogits.data()}, {&b.down, in, latent.data()}});   // router logits stay FP32
-        choose(b, routerLogits.data(), order, weight, latent);
+        choose(b, routerLogits.data(), order, weight);
+        roundLatent(latent);
     }
 
-    void NemoChonk::choose(Block& b, const float* routerLogits, std::vector<std::uint32_t>& order, std::vector<float>& weight, std::vector<float>& latent) {
-        for (auto& e : latent) e = roundBf16(e);
+    void NemoChonk::choose(Block& b, const float* routerLogits, std::vector<std::uint32_t>& order, std::vector<float>& weight) {
         order.resize(g.expertsPerToken);
         weight.resize(g.expertsPerToken);
         kernels::routeExperts(routerLogits, b.routerBias, g.experts, g.expertsPerToken, g.biasOnScores, g.routedScale, order.data(), weight.data());
@@ -2592,6 +2596,10 @@ namespace {
                 order = *wanted;
                 kernels::expertWeights(routerLogits, order.data(), order.size(), g.routedScale, weight.data());
             }
+    }
+
+    void NemoChonk::roundLatent(std::span<float> latent) const {
+        for (auto& e : latent) e = roundBf16(e);
         // The experts read an FP8 activation, unless they quantise it to int8 themselves: not both roundings in a row.
         if (quantize && !integerExperts) kernels::fakeQuantFp8(latent.data(), g.latent, 32);
     }
@@ -3487,7 +3495,8 @@ namespace {
             auto& r = routes[t];
             routing = fed.size() + t;
             r.latent.assign(latentsIn.data() + t * g.latent, latentsIn.data() + (t + 1) * g.latent);
-            choose(b, routerLogits.data() + t * g.experts, r.order, r.weight, r.latent);
+            choose(b, routerLogits.data() + t * g.experts, r.order, r.weight);
+            roundLatent(r.latent);
             r.outputs.assign(g.expertsPerToken * g.latent, 0.0F);
             std::vector<std::uint32_t> cached;
             if (together) {
@@ -3614,11 +3623,13 @@ namespace {
 
     void NemoChonk::appendRouting(compute::Program& program, const Block& b, std::size_t count, compute::Address from, float* logitsTo, float* latentsTo) const {
         const auto             u        = [](std::size_t v) { return static_cast<std::uint32_t>(v); };
-        const compute::Address logitsAt = deviceScratch + u(count * g.dim), downAt = logitsAt + u(count * g.experts), wovenAt = downAt + u(count * g.latent);
+        const bool             stays    = latentsTo == nullptr;
+        const compute::Address downAt   = stays ? latentsPlace() : deviceScratch + u(count * g.dim), logitsAt = downAt + u(count * g.latent), wovenAt = logitsAt + u(count * g.experts);
         program.matmat(b.gate.onDevice, from, logitsAt, u(count), 0, 0, wovenAt, false, readingPrompt);
-        program.matmat(b.down.onDevice, from, downAt, u(count), 0, 0, wovenAt, false, readingPrompt);
+        program.matmat(b.down.onDevice, from, downAt, u(count), 0, 0, wovenAt, stays, readingPrompt);
         program.download(logitsAt, logitsTo, u(count * g.experts));
-        program.download(downAt, latentsTo, u(count * g.latent));
+        if (!stays) program.download(downAt, latentsTo, u(count * g.latent));
+        else if (quantize) program.fakeQuantFp8(downAt, downAt, u(count * g.latent));   // roundLatent()
     }
 
     /// The routed experts of up to groupedTokens tokens, on the device whichever memory holds them: each expert reads its weights once for
@@ -3630,7 +3641,7 @@ namespace {
         scratch::Arena::Frame frame(temporaries);
         const auto            weights      = frame.floats(count * k);
         const auto            routerLogits = there != nullptr ? std::span<float>(there->scored->logits) : frame.floats(count * g.experts);
-        const auto            latents      = there != nullptr ? std::span<float>(there->scored->latents) : frame.floats(count * latent);
+        const auto            latents      = frame.floats(there != nullptr ? 0 : count * latent);   // with `there`, the device has them
         if (there == nullptr) {
             compute::Program program;
             program.upload(in, deviceScratch, u(count * g.dim));
@@ -3646,30 +3657,42 @@ namespace {
         {
             std::vector<std::vector<std::uint32_t>> places(g.experts);
             const auto                              chooseFor = [&](std::size_t begin, std::size_t end) {
-                std::vector<float> weight, input;
+                std::vector<float> weight;
                 for (std::size_t t = begin; t < end; ++t) {
                     if (fixed) routing = fed.size() + firstOfChunk + t;
-                    input.assign(latents.data() + t * latent, latents.data() + (t + 1) * latent);
-                    choose(b, routerLogits.data() + t * g.experts, orders[t], weight, input);
-                    std::ranges::copy(input, latents.data() + t * latent);
+                    choose(b, routerLogits.data() + t * g.experts, orders[t], weight);
+                    if (there == nullptr) roundLatent(latents.subspan(t * latent, latent));
                     std::ranges::copy(weight, weights.data() + t * k);
                 }
             };
             if (fixed) chooseFor(0, count);   // imposed choices are taken token after token
             else kernels::parallelFor(count, 8, chooseFor);
-            for (std::size_t t = 0; t < count; ++t) {
-                routing = fed.size() + firstOfChunk + t;
-                const std::span<const float> weight(weights.data() + t * k, k);
-                std::vector<std::uint32_t> cached, missing;
-                (void)findCached(layer, orders[t], cached, missing);
-                if (insight) insight->experts(routing, layer, orders[t], weight, cached);
-                for (std::size_t j = 0; j < k; ++j) places[orders[t][j]].push_back(u(t * k + j));
+            if (recorder != nullptr || insight != nullptr) {
+                for (std::size_t t = 0; t < count; ++t) {
+                    routing = fed.size() + firstOfChunk + t;
+                    std::vector<std::uint32_t> cached, missing;
+                    for (std::size_t j = 0; j < k; ++j) (cache.slotOf(layer, orders[t][j]) >= 0 ? cached : missing).push_back(u(j));
+                    if (recorder) recorder->lookup(routing, layer, orders[t], cached);
+                    if (insight) insight->experts(routing, layer, orders[t], std::span<const float>(weights.data() + t * k, k), cached);
+                }
             }
+            routing = fed.size() + firstOfChunk + count - 1;
+            std::vector<std::size_t> uses(g.experts);
+            for (const auto& order : orders)
+                for (const auto e : order) ++uses[e];
+            for (std::size_t e = 0; e < g.experts; ++e) places[e].reserve(uses[e]);
+            for (std::size_t t = 0; t < count; ++t)
+                for (std::size_t j = 0; j < k; ++j) places[orders[t][j]].push_back(u(t * k + j));
+            std::size_t hits = 0;
             for (std::uint32_t e = 0; e < g.experts; ++e) {
                 if (places[e].empty()) continue;
                 const auto slot = cache.slotOf(layer, e);
+                if (slot >= 0) hits += uses[e];
                 (slot >= 0 ? held : away).push_back({e, static_cast<std::uint32_t>(slot), std::move(places[e])});
             }
+            counters.expertHits += hits;
+            counters.expertBytesVram += hits * bytesPerExpert();
+            counters.expertMisses += cache.enabled() ? count * k - hits : 0;
         }
         counters.expertBytesRam += away.size() * bytesPerExpert();   // each is read once for the tokens that chose it
         const auto broughtAt = [&](std::uint32_t expert) { return there != nullptr && broughtCount > 0 ? brought[expert] : compute::Device::noSlot; };
@@ -3679,7 +3702,7 @@ namespace {
             counters.expertsAhead += used;
         }
 
-        compute::Address at   = deviceScratch;
+        compute::Address at   = latentsPlace();
         const auto       take = [&](std::size_t floats) {
             const compute::Address here = (at + 3) / 4 * 4;   // the products of the experts load four values at a time
             at = here + u(floats);
@@ -3726,7 +3749,7 @@ namespace {
         bool       begun = false;
         const auto begin = [&](compute::Program& program) {
             if (there != nullptr) program.mark(routedPart);   // the time of the others is that of the call
-            if (!std::exchange(begun, true)) program.upload(latents.data(), latentsAt, u(count * latent));
+            if (!std::exchange(begun, true) && there == nullptr) program.upload(latents.data(), latentsAt, u(count * latent));
         };
         // As many of the absent experts at a time as the arena holds; the device computes those it can reach while the others are read.
         compute::Program last, after;
@@ -3967,7 +3990,7 @@ namespace {
             begun = true;
         };
         Scored scored[2];   // of the block whose experts are computed, and of the next
-        for (Scored& of : scored) of.logits.resize(count * g.experts), of.latents.resize(count * g.latent);
+        for (Scored& of : scored) of.logits.resize(count * g.experts);
         std::size_t turn = 0;
         Block*      chosen = nullptr;   // the last block whose router has spoken
         /// The experts of that block, if any, then what is due, then `last`.
@@ -4012,7 +4035,7 @@ namespace {
                 Scored& next = scored[1 - turn];
                 goOn([&](compute::Program& program) {
                     program.mark(routedPart);
-                    appendRouting(program, b, count, routedIn, next.logits.data(), next.latents.data());
+                    appendRouting(program, b, count, routedIn, next.logits.data(), nullptr);
                 }, [&] { bringAhead(b, count); });
                 turn    = 1 - turn;
                 chosen = &b;

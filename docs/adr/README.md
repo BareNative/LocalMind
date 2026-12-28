@@ -150,3 +150,4 @@ qui suit les choix existants n'en demande pas.
 | [0129](0129-donner-aux-tests-le-seuil-des-tuiles.md) | Donner aux tests le seuil des tuiles, et lancer les scénarios côte à côte | proposée |
 | [0130](0130-ajouter-trente-questions-au-travail-fige.md) | Ajouter trente questions au travail figé | proposée |
 | [0131](0131-ecrire-le-cache-du-drafter-a-la-fin-du-prompt-sur-la-carte.md) | Écrire le cache du drafter à la fin du prompt, sur la carte | proposée |
+| [0132](0132-laisser-sur-la-carte-les-entrees-des-experts-d-un-prompt.md) | Laisser sur la carte les entrées des experts d'un prompt | proposée |
