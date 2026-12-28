@@ -3,7 +3,7 @@
 // Created: 2026-12-18
 //
 // LocalMind — core
-// Role: CPU kernels: the number formats of the Mistral 5 checkpoints (BF16, FP8 E4M3 and its one-byte matrices, MXFP4), those of GGUF files (Q8_0, Q6_K, Q4_K) and the products built on them; the reference the GPU is checked against.
+// Role: CPU kernels: the number formats of the Mistral 5 checkpoints (BF16, FP8 E4M3 and its one-byte matrices, BF16 rounded to whole numbers, MXFP4), those of GGUF files (Q8_0, Q6_K, Q4_K) and the products built on them; the reference the GPU is checked against.
 // Thread: worker-safe (a shared pool of worker threads) | Alloc: heap-init (the pool, at first use)
 // LLM: Portable C++ with AVX2/FMA paths (and NEON for MXFP4, in the order of AVX2: docs/adr/0057); the order of the arithmetic is part of the contract (docs/adr/0004)
 
@@ -113,6 +113,10 @@ void matvecBf16Rows(const std::uint16_t* weights, std::size_t columns, const std
 /// under the scale of its block (`scales`: rows x columns / 32 floats). Returns false, leaving the output unusable, when a
 /// positive scale is not a power of two one byte can hold.
 bool packFp8(const std::uint16_t* latent, const float* scales, std::size_t rows, std::size_t columns, std::uint8_t* codes, std::uint8_t* exponents);
+/// Rounds BF16 weights to whole numbers from -127 to 127, 32 consecutive ones of a row sharing the smallest power of two that holds them,
+/// kept as packFp8 keeps it. BF16 holds every value these stand for. Returns false, leaving the output unusable, when a weight is not
+/// finite or a scale does not fit.
+bool packWhole8(const std::uint16_t* weights, std::size_t rows, std::size_t columns, std::int8_t* codes, std::uint8_t* exponents);
 /// y = W x. The same bits as matvecBf16 gives on the same weights held in BF16: the arithmetic and its order are its own.
 void matvecFp8(const std::uint8_t* codes, const std::uint8_t* exponents, std::size_t rows, std::size_t columns, const float* x, float* y);
 /// The same for `count` vectors, as matmulBf16.
@@ -704,6 +708,31 @@ void matmulBf16(const std::uint16_t* weights, std::size_t rows, std::size_t colu
     parallelFor(rows, std::max<std::size_t>(1, 65536 / std::max<std::size_t>(1, columns)), [&](std::size_t begin, std::size_t end) {
         for (std::size_t r = begin; r < end; ++r) vectors.apply(RowBf16{weights + r * columns}, y + r, rows);
     });
+}
+
+bool packWhole8(const std::uint16_t* weights, std::size_t rows, std::size_t columns, std::int8_t* codes, std::uint8_t* exponents) {
+    const std::size_t blocks = columns / 32;
+    std::atomic<bool> fits{true};
+    parallelFor(rows, 8, [&](std::size_t begin, std::size_t end) {
+        for (std::size_t r = begin; r < end; ++r)
+            for (std::size_t block = 0; block < blocks; ++block) {
+                const std::uint16_t* const from = weights + r * columns + block * 32;
+                std::int8_t* const         to   = codes + r * columns + block * 32;
+                std::uint32_t              most = 0;   // of the magnitudes: the bits of floats without their sign are in their order
+                for (std::size_t i = 0; i < 32; ++i) most = std::max<std::uint32_t>(most, from[i] & 0x7FFFU);
+                // The largest one, 1.m x 2^e, takes the scale 2^(e - 6), or twice that when it would then round to 128.
+                std::uint32_t exponent = (most >> 7) + ((most & 0x7FU) == 0x7FU ? 1U : 0U);
+                if (exponent > 240 + 6) {   // an infinity, a NaN, or too large for the bounds of packFp8
+                    fits.store(false, std::memory_order_relaxed);
+                    exponent = 0;
+                }
+                exponent                      = exponent >= 16 + 6 ? exponent - 6 : 0;   // a block of numbers this small is kept as zeros
+                exponents[r * blocks + block] = static_cast<std::uint8_t>(exponent);
+                const float inverse = exponent == 0 ? 0.0F : std::bit_cast<float>((254U - exponent) << 23);
+                for (std::size_t i = 0; i < 32; ++i) to[i] = exponent == 0 ? std::int8_t{0} : static_cast<std::int8_t>(std::nearbyint(bf16ToFloat(from[i]) * inverse));
+            }
+    });
+    return fits.load(std::memory_order_relaxed);
 }
 
 bool packFp8(const std::uint16_t* latent, const float* scales, std::size_t rows, std::size_t columns, std::uint8_t* codes, std::uint8_t* exponents) {

@@ -827,3 +827,34 @@ const Scenario tinyPackedTrunk{"The trunk on one byte per weight computes what B
         });
     });
 }};
+
+const Scenario tinyWholeTrunk{"The matrices of the trunk rounded to whole numbers compute what those numbers compute in BF16", [] {
+    given("a synthetic checkpoint whose BF16 weights are such numbers already, so that nothing is lost", [&] {
+        then("on every device that has these products, token by token and with the drafter, every logit is the same", [&] {
+            const tiny::Checkpoint    checkpoint{tiny::Shape{.coarse = true}};
+            const auto                info = checkpoint.info();
+            std::vector<std::int32_t> ids;
+            for (std::int32_t i = 0; i < 24; ++i) ids.push_back(16 + (i * 37) % 250);
+            const bool softwareGpu = std::getenv("LOCALMIND_TEST_SOFTWARE_GPU") != nullptr;
+            bool       some        = false;
+            if (lm::compute::available())
+                for (const auto& gpu : adapters()) {
+                    if (gpu.kind == lm::hw::GpuKind::software && !softwareGpu) continue;
+                    lm::engine::LoadOptions options;
+                    options.gpu        = gpu.vulkanIndex;
+                    options.deviceApi  = gpu.api;
+                    options.drafter    = true;
+                    const auto halves  = loadAsAsked(info, options);
+                    options.wholeTrunk = true;
+                    const auto whole   = loadAsAsked(info, options);
+                    const auto before = halves->description(), after = whole->description();
+                    expect(after["matricesOnDevice"].asInt() == before["matricesOnDevice"].asInt(), "the same matrices are on the device");
+                    expect(feed(*whole, ids, true) == feed(*halves, ids, true), "token by token, the same logits and the same proposals");
+                    // A device without these products keeps BF16. A chunk has its own scenario, "The products of a prompt on a GPU…": the
+                    // cooperative matrices add these numbers in another order than those of BF16.
+                    some = some || after["matrixBytes"].asInt() < before["matrixBytes"].asInt();
+                }
+            if (!some) skip("no device with these products");
+        });
+    });
+}};

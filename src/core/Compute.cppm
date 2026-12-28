@@ -323,6 +323,10 @@ public:
     /// The same for a matrix held as FP8 (lm::kernels::packFp8): rows x columns codes and rows x columns / 32 scale
     /// exponents. `columns` must be a multiple of 32. Its products give the bits of those of the same weights in BF16.
     virtual MatrixId addMatrixFp8(const std::uint8_t* codes, const std::uint8_t* exponents, std::size_t rows, std::size_t columns) = 0;
+    /// The same for a matrix held as whole numbers on one byte (lm::kernels::packWhole8), laid out as FP8 is. Its products give the bits of
+    /// those of the same numbers in BF16, which holds them all. Only a device that takesWhole8() has them.
+    virtual bool     takesWhole8() const { return false; }
+    virtual MatrixId addMatrixWhole8(const std::int8_t*, const std::uint8_t*, std::size_t, std::size_t) { throw std::runtime_error("this device has no products of whole numbers"); }
     /// The same for a matrix of GGUF blocks, as the file holds them (rows one after the other, `columns` a whole number of blocks). Its
     /// products are those of lm::kernels::matvecQuant up to the order of the sums.
     virtual MatrixId addMatrixBlocks(BlockFormat format, const std::uint8_t* blocks, std::size_t rows, std::size_t columns) = 0;

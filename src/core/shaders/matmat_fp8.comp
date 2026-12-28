@@ -3,7 +3,7 @@
 // Created: 2026-12-23
 //
 // LocalMind — shaders
-// Role: Y = W X for the tokens of a chunk at once, W a FP8 matrix (E4M3 codes, one exponent byte per 32 weights of a row): the weights of two rows are read and decoded once for 32 tokens.
+// Role: Y = W X for the tokens of a chunk at once, W a FP8 matrix (E4M3 codes, one exponent byte per 32 weights of a row): the weights of two rows are read and decoded once for 32 tokens. WHOLE: the codes are whole numbers (docs/adr/0120).
 // Thread: GPU invocations (64 per workgroup, 2 rows x 32 tokens) | Alloc: none
 // LLM: For every token the pairs, the order and the expression of matvec_fp8.comp: the two must give the same bits (tests/GpuStepTests.cpp, docs/adr/0076). The inputs are read woven (weave_tokens.comp): read token after token, 32 streams cost sixteen times more
 
@@ -12,6 +12,7 @@
 #version 450
 layout(local_size_x = 64) in;
 layout(constant_id = 3) const bool inTurn = false;   // the columns, sixteen weights for each invocation; else a range for each: the order of the sums of matvec_fp8.comp (docs/adr/0083)
+layout(constant_id = 5) const bool WHOLE = false;   // the codes are whole numbers from -127 to 127 (lm::kernels::packWhole8), not E4M3
 layout(constant_id = 0) const uint HALTABLE = 0u;   // of a program that stops at its flag
 layout(std430, set = 0, binding = 0) readonly buffer Weights { uint w[]; };
 layout(std430, set = 0, binding = 1) readonly buffer Input { float x[]; };
@@ -32,6 +33,7 @@ shared float partial[R * T * 64u];   // [row][token][invocation]: 16 KiB, what e
 
 // The value of an E4M3 code in the low byte (as in matvec_fp8.comp).
 float value(uint code) {
+    if (WHOLE) return float(bitfieldExtract(int(code), 0, 8));
     const uint magnitude = code & 0x7Fu;
     const uint bits = magnitude < 8u ? floatBitsToUint(float(magnitude) * 0.001953125) : (magnitude << 20u) + (120u << 23u);
     return uintBitsToFloat(bits | ((code & 0x80u) << 24u));

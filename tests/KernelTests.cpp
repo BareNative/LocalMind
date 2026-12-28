@@ -753,6 +753,44 @@ const Scenario packedFp8Products{"Packed FP8 products give the bits of the BF16 
     });
 }};
 
+const Scenario wholeNumbers{"BF16 weights rounded to whole numbers on one byte", [] {
+    given("weights of every size, zeros, and blocks whose largest weight would round to 128", [] {
+        then("each is the nearest number under the smallest power of two that holds its block", [] {
+            using namespace lm::kernels;
+            constexpr std::size_t      rows = 65, columns = 96;
+            std::mt19937               random(119);
+            std::vector<std::uint16_t> weights(rows * columns);
+            for (std::size_t i = 0; i < weights.size(); ++i) {
+                const float size = std::ldexp(1.0F, static_cast<int>(i / 32 % 60) - 50);
+                weights[i]       = static_cast<std::uint16_t>(std::bit_cast<std::uint32_t>(std::normal_distribution<float>(0.0F, size)(random)) >> 16);
+                if (i / 32 % 7 == 3) weights[i] = 0;
+            }
+            weights[5] = 0x7F7F, weights[37] = 0x3FFF, weights[70] = 0xBFFF;   // the largest number of BF16; then 1.9921875, and its opposite
+            std::vector<std::int8_t>  codes(weights.size());
+            std::vector<std::uint8_t> exponents(weights.size() / 32);
+            expect(!packWhole8(weights.data(), rows, columns, codes.data(), exponents.data()), "a weight too large for the scales is refused");
+            weights[5] = 0x7F80;
+            expect(!packWhole8(weights.data(), rows, columns, codes.data(), exponents.data()), "so is an infinity");
+            weights[5] = 0;
+            expect(packWhole8(weights.data(), rows, columns, codes.data(), exponents.data()), "ordinary weights are packed");
+            bool near = true, tight = true;
+            for (std::size_t b = 0; b < exponents.size(); ++b) {
+                const float scale = exponents[b] == 0 ? 0.0F : std::ldexp(1.0F, exponents[b] - 127);
+                int         most  = 0;
+                for (std::size_t i = b * 32; i < b * 32 + 32; ++i) {
+                    const float value = bf16ToFloat(weights[i]);
+                    near = near && codes[i] >= -127 && std::fabs(static_cast<float>(codes[i]) * scale - value) <= scale / 2;
+                    if (scale == 0) near = near && value == 0;
+                    most = std::max(most, std::abs(static_cast<int>(codes[i])));
+                }
+                tight = tight && (scale == 0 || most >= 64);
+            }
+            expect(near, "every weight is within half a step of its number");
+            expect(tight, "and no smaller power of two would hold the block");
+        });
+    });
+}};
+
 const Scenario fp8AttentionCache{"FP8 attention cache", [] {
     given("every FP8 code and rows of a cache", [&] {
         then("every code round trips and a stored row reads back as fakeQuantFp8 makes it", [&] {

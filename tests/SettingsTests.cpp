@@ -46,7 +46,7 @@ namespace {
 
 /// A value of each setting that is not the one LocalMind would use.
 const std::vector<std::pair<std::string, Json>> others = {{"device", "cpu"}, {"deviceApi", "hip"}, {"rowsPerGroup", 4}, {"threads", 2}, {"vramGiB", 3}, {"expertRamGiB", 2}, {"missingExperts", "link"}, {"contextTokens", 8192},
-    {"promptChunk", 5}, {"promptThreads", 3}, {"mtp", "on"}, {"draftTokens", 1}, {"prefetch", false}, {"packedTrunk", false}, {"devicePrograms", false}, {"fp8Emulation", false},
+    {"promptChunk", 5}, {"promptThreads", 3}, {"mtp", "on"}, {"draftTokens", 1}, {"prefetch", false}, {"packedTrunk", false}, {"wholeTrunk", true}, {"devicePrograms", false}, {"fp8Emulation", false},
     {"integerExperts", true}};
 
 bool refused(const std::string& assignment) {
