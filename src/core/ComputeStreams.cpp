@@ -347,7 +347,9 @@ namespace {
 
         void releaseHostBlocks() override {
             settle();
-            passingSlots = 0;   // no slot is in it any more
+            if (passingSlots != 0) total -= passing.bytes();
+            passingSlots = 0;   // no slot is in them any more
+            passing      = {};
             hostArenas.clear();
         }
 
