@@ -15,7 +15,7 @@ intervalle dépassait la marge de 0,0002 nat ([ADR 0128](0128-calculer-les-exper
   les outils la recalculent à partir de lui.
 - **Les questions ont été écrites, et leurs réponses vérifiées, avant qu'un seul moteur les lise.** Aucune n'en sera retirée au vu des résultats.
 - **Ce qui a déjà été jugé reste valable** : `engine_pairs.py quality --earlier` reprend les 30 premiers textes si les moteurs, le modèle et les réglages du juge et ces textes sont les mêmes, et refuse sinon.
-  Deux versions du programme ne sont le même juge que si elles donnent les mêmes chiffres : `--control` lui donne quelques réponses déjà jugées, relues par le second, et les veut identiques au bit près.
+  Deux versions du programme ne sont le même juge que si elles donnent les mêmes chiffres : le second relit donc, avec les nouvelles réponses, quelques-unes des premières (`answers --control`), et l'outil veut leurs chiffres identiques au bit près.
 - **Un seul examen** : le verdict sur les 60 textes, avec les marges de l'ADR 0106, est celui qui compte, quel qu'il soit. On n'ajoute pas de textes une seconde fois pour ce chemin.
 
 ## Alternatives écartées

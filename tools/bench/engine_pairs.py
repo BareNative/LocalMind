@@ -11,14 +11,14 @@
 
     python3 tools/bench/engine_pairs.py run arms.json --out raw.json [--pairs 10] [--arm NAME]... [--prompt NAME]...
     python3 tools/bench/engine_pairs.py summary raw.json --reference NAME --candidate NAME [--quality verdict.json --quality-by build/localmind]
-    python3 tools/bench/engine_pairs.py answers arms.json --out answers.json [--arm NAME]... [--added]
-    python3 tools/bench/engine_pairs.py quality judged.json --reference NAME --candidate NAME [--earlier judged.json --control again.json] > verdict.json
+    python3 tools/bench/engine_pairs.py answers arms.json --out answers.json [--arm NAME]... [--added --control earlier-answers.json]
+    python3 tools/bench/engine_pairs.py quality judged.json --reference NAME --candidate NAME [--earlier judged.json] > verdict.json
 
 `answers` asks every prompt and every question once, for `localmind --benchmark MODEL --device cpu --quality workload.json --judge answers.json`, whose
 output is judged.json: how far the choices of each server are from those of the reference path. `quality` then says whether one is as good as another.
 A version of the workload that extends another keeps its texts: with `--added` only the new ones are asked, and `--earlier` takes what was judged of the
-others, from the same engines and by the same judge (docs/adr/0130). `--control` is some of those earlier answers, read again by the later judge: two
-builds are the same judge when they give the same figures, to the last bit.
+others, from the same engines and by the same judge (docs/adr/0130). `--control` puts some answers given earlier among the new ones, for the
+judge to read them again: it is the same judge as before when it gives them the same figures, to the last bit.
 
 One card holds one model: a round starts each server in turn, warms it up, asks every prompt once and stops it. The order of the
 arms is reversed from one round to the next, so that a drift of the machine falls on all alike. The arms file:
@@ -418,7 +418,14 @@ def answers(options):
     if options.added:
         kept = extended(workload)[1]
         asked = [a for a in asked if a[0] not in kept]
-    document = {"format": "localmind.engine-answers", "version": 1, "workloadVersion": workload["version"], "workloadSha256": hashlib.sha256(content).hexdigest(), "arms": [described(a) for a in arms], "answers": []}
+        earlier = json.loads(Path(options.control).read_text(encoding="utf-8"))
+        if earlier["workloadSha256"] != extended(workload)[0]:
+            raise SystemExit("the control answers another workload than the one this version extends")
+        short = [t["name"] for f in ("french", "prose", "code") for t in [t for t in workload["tasks"] if t["family"] == f and t["name"] in kept][:2]]
+        control = [a for a in earlier["answers"] if a["name"] in short and a["arm"] in [x["name"] for x in arms]]
+        if not control:
+            raise SystemExit("the control has no answer of these arms")
+    document = {"format": "localmind.engine-answers", "version": 1, "workloadVersion": workload["version"], "workloadSha256": hashlib.sha256(content).hexdigest(), "arms": [described(a) for a in arms], "answers": control if options.added else []}
     for arm in arms:
         server = Server(arm, Path(options.out).with_suffix(f".{arm['name']}.log"))
         try:
@@ -454,7 +461,7 @@ def extended(workload):
 FIGURES = ("tokens", "sameChoice", "regret", "worstRegret", "loss", "promptTokens", "samePrompt", "right")  # of a text that was judged
 
 
-def with_earlier(judged, earlier, names, control):
+def with_earlier(judged, earlier, names):
     """What was judged of two arms, and before that of the texts their workload already had. Nothing else may have changed."""
     content, kept = extended(json.loads(WORKLOAD.read_bytes()))
     if earlier.get("answersTo") != content or earlier.get("cancelled"):
@@ -465,19 +472,18 @@ def with_earlier(judged, earlier, names, control):
     models = [{k: document.get("context", {}).get("model", {}).get(k) for k in ("repository", "revision")} for document in (earlier, judged)]
     if models[0] != models[1] or not all(models[0].values()):
         raise SystemExit("the earlier judge had another model, or does not say which")
-    of = lambda document: (document["judge"]["inUse"], document.get("context", {}).get("model"), document.get("context", {}).get("build"))
-    if of(control) != of(judged) or control.get("cancelled"):
-        raise SystemExit("the control is not by the later judge")
+    # Nothing in these files tells one build of the judge from another: what the later one says of answers already judged does.
+    control = [t for t in judged["texts"] if t["name"] in kept]
     before = {(t["arm"], t["name"]): [t.get(k) for k in FIGURES] for t in earlier["texts"]}
-    if not control["texts"] or any(before.get((t["arm"], t["name"])) != [t.get(k) for k in FIGURES] for t in control["texts"]):
+    if not control:
+        raise SystemExit("the later judge read none of the earlier answers again")
+    if any(before.get((t["arm"], t["name"])) != [t.get(k) for k in FIGURES] for t in control):
         raise SystemExit("the later judge does not give the figures of the earlier one")
     sides = [{a["name"]: identity(a) for a in document["arms"]} for document in (earlier, judged)]
     for name in names:
         if name not in sides[0] or sides[0][name] != sides[1].get(name):
             raise SystemExit(f"{name} is not the same engine in both")
-    if twice := sorted({t["name"] for t in judged["texts"]} & set(kept)):
-        raise SystemExit(f"judged twice: {', '.join(twice)}")
-    return {**judged, "texts": [t for t in earlier["texts"] if t["arm"] in names and t["name"] in kept] + judged["texts"]}
+    return {**judged, "texts": [t for t in earlier["texts"] if t["arm"] in names and t["name"] in kept] + [t for t in judged["texts"] if t["name"] not in kept]}
 
 
 def as_good(judged, reference, candidate):
@@ -670,22 +676,21 @@ def main():
     asked.add_argument("--out", required=True)
     asked.add_argument("--arm", action="append")
     asked.add_argument("--added", action="store_true", help="only the texts that the version before did not have")
+    asked.add_argument("--control", help="with --added: the answers to the version before, some of which the judge reads again")
     good = commands.add_parser("quality")
     good.add_argument("judged")
     good.add_argument("--reference", required=True)
     good.add_argument("--candidate", required=True)
     good.add_argument("--earlier", help="what was judged of the same engines on the version that the workload extends")
-    good.add_argument("--control", help="some of those earlier answers, judged again by the later judge")
     options = parser.parse_args()
     if options.command == "answers":
+        if options.added != bool(options.control):
+            raise SystemExit("--added and --control go together")
         return answers(options)
     if options.command == "quality":
         judged = json.loads(Path(options.judged).read_text(encoding="utf-8"))
-        if bool(options.earlier) != bool(options.control):
-            raise SystemExit("--earlier and --control go together")
         if options.earlier:
-            earlier, control = (json.loads(Path(f).read_text(encoding="utf-8")) for f in (options.earlier, options.control))
-            judged = with_earlier(judged, earlier, (options.reference, options.candidate), control)
+            judged = with_earlier(judged, json.loads(Path(options.earlier).read_text(encoding="utf-8")), (options.reference, options.candidate))
         verdict = as_good(judged, options.reference, options.candidate)
         print(json.dumps(verdict, ensure_ascii=False, indent=1))
         return 0 if verdict["verdict"] == "pass" else 1

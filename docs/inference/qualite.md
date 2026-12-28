@@ -189,8 +189,8 @@ Avec les 30 questions de la version 2 du travail ([ADR 0130](../adr/0130-ajouter
 | Questions justes, sur 54 | 51 | 53 | 1 de moins |
 
 ```sh
-python3 tools/bench/engine_pairs.py answers bras.json --added --out reponses.json
-python3 tools/bench/engine_pairs.py quality juge.json --earlier docs/inference/donnees/justesse-2026-12-28.json --control controle.json --reference strata --candidate vulkan
+python3 tools/bench/engine_pairs.py answers bras.json --added --control premieres-reponses.json --out reponses.json
+python3 tools/bench/engine_pairs.py quality juge.json --earlier docs/inference/donnees/justesse-2026-12-28.json --reference strata --candidate vulkan
 ```
 
 Les chiffres sont dans [`donnees/justesse-2026-12-28-60-textes.json`](donnees/justesse-2026-12-28-60-textes.json). C'est un second examen, décidé après un premier verdict indécis : il laisse un peu plus de place au hasard qu'un seul.
