@@ -132,6 +132,8 @@ Windows. El modelo no va incluido: LocalMind lo descarga de Hugging Face.
 
 - **Linux**: compilado en Ubuntu 26.04; necesita una glibc al menos tan reciente, el cargador Vulkan (`libvulkan1`) y, para
   la ventana nativa, WebKitGTK 6.0.
+  Con una tarjeta AMD, iniciar LocalMind con `RADV_PERFTEST=transfer_queue`, una opción experimental del controlador Mesa, le
+  da los motores de copia de la tarjeta y acelera la lectura de los prompts entre un 5 y un 10 % ([ADR 0134](adr/0134-copier-les-experts-par-les-moteurs-de-copie.md)).
 - **macOS**: las bibliotecas de LLVM, el cargador Vulkan y MoltenVK van en el archivo. Los binarios no están notarizados;
   tras descomprimir, ejecute `xattr -dr com.apple.quarantine .` en esa carpeta.
 - **Windows**: el controlador Vulkan es el de la tarjeta gráfica.

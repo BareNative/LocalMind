@@ -152,3 +152,4 @@ qui suit les choix existants n'en demande pas.
 | [0131](0131-ecrire-le-cache-du-drafter-a-la-fin-du-prompt-sur-la-carte.md) | Écrire le cache du drafter à la fin du prompt, sur la carte | proposée |
 | [0132](0132-laisser-sur-la-carte-les-entrees-des-experts-d-un-prompt.md) | Laisser sur la carte les entrées des experts d'un prompt | proposée |
 | [0133](0133-lire-avec-le-dernier-bloc-les-jetons-qui-resteraient.md) | Lire avec le dernier bloc d'un prompt les quelques jetons qui resteraient | proposée |
+| [0134](0134-copier-les-experts-par-les-moteurs-de-copie.md) | Copier les experts attendus par les moteurs de copie, quand le pilote les montre | proposée |
