@@ -486,7 +486,7 @@ namespace {
         /// Floats a row of the three caches takes on the device.
         std::size_t                  cacheRowFloats() const { return 2 * (g.headDim / 4 + 2) + g.indexDim / 4 + 1; }
         std::size_t                  attentionPiece(std::size_t capacity, std::size_t tokens) const;
-        static constexpr std::size_t aheadShare = 7;      // sixteenths of the experts of a block that bringAhead() has room for
+        static constexpr std::size_t aheadShare = 7, aheadShareByEngines = 13;   // sixteenths of the experts of a block that bringAhead() has room for: more where engines that only copy bring them (docs/adr/0134)
         static constexpr std::size_t groupedUses = 4096;  // uses of experts whose hidden values the working memory holds at once
         static constexpr std::size_t leastPiece = 32, mostPiece = 256;
         std::size_t                  devicePiece = leastPiece;   // tokens a sublayer program takes at once: what the working memory holds, chosen at load
@@ -1537,7 +1537,7 @@ namespace {
             const std::uint64_t drafting    = drafter && drafter->onDevice && roomy ? g.experts : 0;
             // Among them, room for the experts of the next block of a prompt, on their way beside the programs: none when the cache may hold them all.
             const std::uint64_t most        = std::min<std::uint64_t>(affordable - drafting, options.deviceExperts);
-            const std::uint64_t coming      = groupsAsked && promptRoom != 0 && device->bringsExperts() && most < trunk ? std::min<std::uint64_t>(g.experts * aheadShare / 16, most / 8) : 0;
+            const std::uint64_t coming      = groupsAsked && promptRoom != 0 && device->bringsExperts() && most < trunk ? std::min<std::uint64_t>(g.experts * (device->copyEngines() ? aheadShareByEngines : aheadShare) / 16, most / 8) : 0;
             const auto          wanted      = static_cast<std::uint32_t>(drafting + coming + std::min<std::uint64_t>(most - coming, trunk));
             if (wanted > 0 && g.expertsPerToken <= 16) {
                 // A device without integer dot products runs the float shader: the CPU then computes in floats too, so that

@@ -277,18 +277,24 @@ const std::uint32_t groupedCoopmatCode[] = {
                 vkGetPhysicalDeviceFeatures2(physical, &features);
             }
             const bool besidePrograms = properties.deviceType == VK_PHYSICAL_DEVICE_TYPE_DISCRETE_GPU && counting.timelineSemaphore == VK_TRUE;
-            // A family that computes without drawing has queues of its own: copies there go beside the programs, which one queue would do in turn.
+            // Copies in queues of their own go beside the programs, which one queue would do in turn: those of the engines that only copy,
+            // where the driver shows them, else those of a family that computes without drawing.
+            const auto only = [&](std::uint32_t i, VkQueueFlags does, VkQueueFlags never) { return i != family && (families[i].queueFlags & does) != 0 && (families[i].queueFlags & never) == 0; };
+            std::uint32_t apartFrom = familyCount;
+            for (std::uint32_t i = familyCount; i-- > 0;)
+                if (only(i, VK_QUEUE_COMPUTE_BIT, VK_QUEUE_GRAPHICS_BIT)) apartFrom = i;
+            for (std::uint32_t i = familyCount; i-- > 0;)
+                if (only(i, VK_QUEUE_TRANSFER_BIT, VK_QUEUE_COMPUTE_BIT | VK_QUEUE_GRAPHICS_BIT | VK_QUEUE_VIDEO_DECODE_BIT_KHR | VK_QUEUE_VIDEO_ENCODE_BIT_KHR)) apartFrom = i, beside.engines = besidePrograms;
             VkDeviceQueueCreateInfo queueInfos[2] = {queueInfo, queueInfo};
             const float             priorities[]  = {1.0F, 1.0F};
             static_assert(std::size(priorities) == Beside::most);
-            for (std::uint32_t i = 0; i < familyCount && besidePrograms && beside.queues == 0; ++i)
-                if (i != family && (families[i].queueFlags & VK_QUEUE_COMPUTE_BIT) != 0 && (families[i].queueFlags & VK_QUEUE_GRAPHICS_BIT) == 0) {
-                    beside.family                  = i;
-                    beside.queues                  = std::min(families[i].queueCount, Beside::most);
-                    queueInfos[1].queueFamilyIndex = i;
-                    queueInfos[1].queueCount       = beside.queues;
-                    queueInfos[1].pQueuePriorities = priorities;
-                }
+            if (besidePrograms && apartFrom < familyCount) {
+                beside.family                  = apartFrom;
+                beside.queues                  = std::min(families[apartFrom].queueCount, Beside::most);
+                queueInfos[1].queueFamilyIndex = apartFrom;
+                queueInfos[1].queueCount       = beside.queues;
+                queueInfos[1].pQueuePriorities = priorities;
+            }
             if (beside.queues > 0) {
                 bool asked = false;
 #if defined(LOCALMIND_COOPMAT)
@@ -1230,6 +1236,7 @@ const std::uint32_t groupedCoopmatCode[] = {
         std::uint32_t keptExperts() const override { return hostArenas ? passingSlots : 0; }
 
         bool bringsExperts() const override { return beside.queues > 0; }
+        bool copyEngines() const override { return beside.engines; }
 
         void bringExperts(std::span<const ExpertBrought> experts) override {
             awaitExperts();
@@ -1745,6 +1752,7 @@ const std::uint32_t groupedCoopmatCode[] = {
         struct Beside {
             static constexpr std::uint32_t most = 2;   // as fast as four, on the card it was measured on (docs/adr/0125)
             std::uint32_t                  family = 0, queues = 0;
+            bool                           engines = false;   // they only copy
             VkQueue                        queue[most]{};
             VkCommandPool                  pool = VK_NULL_HANDLE;
             VkCommandBuffer                command[most]{};
