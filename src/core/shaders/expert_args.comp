@@ -28,12 +28,16 @@ layout(push_constant) uniform Parameters {
 
 void main() {
     const bool stopped = p.stops != 0u && s[0] != 0u;
-    if (p.keptAt != 0u && !stopped)
+    if (p.keptAt != 0u && !stopped) {
+        uint taken = s[p.countAt];   // counted here: on a virtual Apple GPU, a count read again from the buffer gave several experts one place
         for (uint j = 0u; j < p.k; ++j) {
             const uint slot  = s[p.chosenAt + p.k + j];
-            const bool keeps = slot >= p.hostFrom && slot != 0xFFFFFFFFu && s[p.countAt] < p.most;
-            s[p.keptAt + j]  = keeps ? s[p.countAt]++ : 0xFFFFFFFFu;
+            const bool keeps = slot >= p.hostFrom && slot != 0xFFFFFFFFu && taken < p.most;
+            s[p.keptAt + j]  = keeps ? taken : 0xFFFFFFFFu;
+            taken += uint(keeps);
         }
+        s[p.countAt] = taken;
+    }
     for (uint a = 0u; a < p.arenas; ++a) {
         uint held = 0u;
         for (uint j = 0u; j < p.k && !stopped; ++j)
