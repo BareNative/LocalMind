@@ -232,6 +232,35 @@ const Scenario nanoPlacement{"Placement of Mistral 5 Nano", [] {
     });
 }};
 
+const Scenario deviceArena{"A plan gives the card an arena where it reads the experts it lacks, when the memory and the link allow it", [] {
+    given("Mistral 5 Nano and a 32 GiB card beside a processor that computes experts at 6 GB/s", [] {
+        then("the arena holds every expert, or those the card lacks, or is not asked for", [] {
+            constexpr std::uint64_t GiB  = std::uint64_t{1} << 30;
+            const auto              info = nano();
+            const std::uint64_t     every = std::uint64_t{info.weights.expertCount} * info.weights.bytesPerExpert;
+            lm::plan::Machine       machine;
+            machine.hasGpu = true, machine.vramBytes = 32 * GiB, machine.ramBytes = 80 * GiB;
+            machine.ramGBps = 40, machine.gpuGBps = 150, machine.ssdGBps = 3, machine.expertGBps = 6, machine.pcieGBps = 22;
+            const auto roomy = lm::plan::place(info, machine);
+            expect(roomy.expertsSsd == 0 && roomy.deviceArenaBytes >= every && roomy.deviceArenaBytes < every + GiB, "every expert, with 80 GiB available");
+            expect(roomy.fits && roomy.ramBytes >= roomy.deviceArenaBytes && roomy.ramBytes + machine.ramBytes / 4 <= machine.ramBytes, "counted in the plan, a quarter of the memory left");
+            auto slow     = machine;
+            slow.pcieGBps = 5;
+            const auto link = lm::plan::place(info, slow);
+            expect(link.deviceArenaBytes == 0 && link.tokensPerSecond < roomy.tokensPerSecond, "none behind a link slower than the processor");
+            machine.ramBytes = 52 * GiB;
+            const auto tight = lm::plan::place(info, machine);
+            expect(tight.expertsSsd == 0 && tight.deviceArenaBytes > std::uint64_t{tight.expertsRam} * info.weights.bytesPerExpert && tight.deviceArenaBytes < every, "those the card lacks, with 52 GiB");
+            machine.ramBytes = 34 * GiB;
+            expect(lm::plan::place(info, machine).deviceArenaBytes == 0, "none when it would leave less than a quarter");
+            machine.ramBytes = 80 * GiB, machine.unified = true;
+            expect(lm::plan::place(info, machine).deviceArenaBytes == 0, "none on a unified memory");
+            machine.unified = false, machine.hasGpu = false;
+            expect(lm::plan::place(info, machine).deviceArenaBytes == 0, "and none without a card");
+        });
+    });
+}};
+
 const Scenario expertComputeRate{"The planner counts the time the processor takes to compute experts", [] {
     given("a 16 GiB card beside a processor that computes experts much slower than its memory delivers them", [&] {
         then("the estimate follows the expert rate, never faster than the memory, and a probe measures it", [&] {

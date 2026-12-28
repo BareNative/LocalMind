@@ -176,6 +176,8 @@ Los modelos se buscan en la caché de Hugging Face (`~/.cache/huggingface/hub`) 
 
 Cuando los expertos enrutados no caben todos en la memoria, se leen con E/S directa, según el plan de colocación;
 `--expert-ram <GiB>` fija el tamaño de esa arena para `--run` (0: los ficheros de pesos quedan proyectados en memoria).
+Cuando la memoria lo permite, una tarjeta dedicada lee los expertos que le faltan en una arena así, bloqueada en memoria:
+unos 45 GiB con Mistral 5 Nano.
 
 `--vram <GiB>` limita la memoria del dispositivo que `--run` dedica a los pesos; lo que no cabe se queda en la CPU.
 

@@ -374,10 +374,20 @@ Plan place(const model::ModelInfo& model, const Machine& machine, const Request&
         plan.expertsVram = static_cast<std::uint32_t>(std::min<std::uint64_t>(w.expertCount, cacheBudget / per));
         take(vram, std::uint64_t{plan.expertsVram} * per);
         plan.expertsRam = static_cast<std::uint32_t>(std::min<std::uint64_t>(w.expertCount - plan.expertsVram, ram / per));
-        take(ram, std::uint64_t{plan.expertsRam} * per);
         plan.expertsSsd = w.expertCount - plan.expertsVram - plan.expertsRam;
+        // A discrete card computes the experts it lacks where they are in the host, when its link delivers them faster than the processor
+        // computes them. That memory cannot be paged out: a quarter of what is available stays free. An arena of every expert
+        // lets the card keep those it reads (docs/adr/0113); else one of those it lacks, and an eighth more for what the engine places otherwise.
+        const double            linkRate   = machine.pcieGBps * 1.0e9;
+        constexpr std::uint64_t slotMargin = 2 * 4096;   // the arena counts its slots with the whole pages a direct read takes around an expert
+        if (trunkOnGpu && !machine.unified && plan.expertsVram > 0 && plan.expertsRam > 0 && plan.expertsSsd == 0 && linkRate > expertRate)
+            for (const std::uint64_t held : {std::uint64_t{w.expertCount}, std::min<std::uint64_t>(w.expertCount, plan.expertsRam + plan.expertsRam / 8)})
+                if (const auto bytes = held * (per + slotMargin); plan.deviceArenaBytes == 0 && bytes <= ram && ram - bytes >= machine.ramBytes / 4) plan.deviceArenaBytes = bytes;
+        take(ram, std::max(plan.deviceArenaBytes, std::uint64_t{plan.expertsRam} * per));
         add("Experts routés · cache GPU", Tier::vram, std::uint64_t{plan.expertsVram} * per, std::to_string(plan.expertsVram) + " experts les plus sollicités");
-        add("Experts routés · arène RAM", Tier::ram, std::uint64_t{plan.expertsRam} * per, std::to_string(plan.expertsRam) + " experts");
+        if (plan.deviceArenaBytes > 0)
+            add("Experts routés · arène RAM", Tier::ram, plan.deviceArenaBytes, std::to_string(plan.deviceArenaBytes / (per + slotMargin)) + " experts, que le GPU lit par son lien");
+        else add("Experts routés · arène RAM", Tier::ram, std::uint64_t{plan.expertsRam} * per, std::to_string(plan.expertsRam) + " experts");
         add("Experts routés · SSD", Tier::ssd, std::uint64_t{plan.expertsSsd} * per, std::to_string(plan.expertsSsd) + " experts, lecture directe");
 
         const double fVram = static_cast<double>(plan.expertsVram) / w.expertCount;
@@ -397,9 +407,9 @@ Plan place(const model::ModelInfo& model, const Machine& machine, const Request&
         if (trunkOnGpu) {
             plan.bytesPerTokenVram = trunkReads + expertReads * plan.hitVram;
             seconds += plan.bytesPerTokenVram / gpuRate;
-            // The engine computes a miss in place on the CPU; what it then uploads serves later tokens.
+            // A miss is computed by the card through its link, or by the processor; what the card then takes in serves later tokens.
             plan.bytesPerTokenRam = expertReads * (plan.hitRam + plan.hitSsd);
-            seconds += plan.bytesPerTokenRam / expertRate;
+            seconds += plan.bytesPerTokenRam / (plan.deviceArenaBytes > 0 ? linkRate : expertRate);
         }
         else {
             const double routed   = expertReads * (plan.hitVram + plan.hitRam + plan.hitSsd);
@@ -570,6 +580,7 @@ Json toJson(const Plan& plan) {
         .set("expertsVram", plan.expertsVram)
         .set("expertsRam", plan.expertsRam)
         .set("expertsSsd", plan.expertsSsd)
+        .set("deviceArenaBytes", plan.deviceArenaBytes)
         .set("hitVram", plan.hitVram)
         .set("hitRam", plan.hitRam)
         .set("hitSsd", plan.hitSsd)

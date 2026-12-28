@@ -345,6 +345,14 @@ namespace {
             tellArenas();
         }
 
+        void releaseHostBlocks() override {
+            settle();
+            if (passingSlots != 0) total -= passing.bytes();
+            passingSlots = 0;   // no slot is in them any more
+            passing      = {};
+            hostArenas.clear();
+        }
+
         std::vector<std::uint8_t*> hostBlocks(std::size_t bytes, std::size_t count) override {
             if (!context->traits().groupedExperts || bytes == 0 || count == 0 || !hostArenas.empty() || std::getenv("LOCALMIND_NO_DRIVER_ARENA") != nullptr) return {};
             // Blocks of the size of a slot are laid out as an arena of the cache, for the kernels to find the experts where they are.

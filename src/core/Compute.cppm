@@ -397,6 +397,8 @@ public:
     /// another there without the copy into the transfer buffer. The memory cannot be paged out, holds as long as the device, and a
     /// direct read into it may fail. Empty, and nothing held, when the device has none to give; asked for once, after configureExperts().
     virtual std::vector<std::uint8_t*> hostBlocks(std::size_t /*bytes*/, std::size_t /*count*/) { return {}; }
+    /// Gives that memory back, with the slots hostSlot() made of it. No program that reads it may be used after.
+    virtual void releaseHostBlocks() {}
     /// The slot by which the products of the experts (Program::routedProducts, submitExperts) read an expert from `block`, one of those
     /// hostBlocks() gave, over the link and without a copy in device memory (docs/adr/0101). storeExperts() does not take it.
     /// noSlot when the device cannot. The four tensors must be there, one after the other, before the submission.

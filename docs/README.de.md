@@ -176,7 +176,8 @@ oder `LOCALMIND_MODELS`). Ein `HF_TOKEN` wird für zugangsbeschränkte Repositor
 
 Wenn nicht alle gerouteten Experten in den Speicher passen, werden sie gemäß dem Platzierungsplan per Direktzugriff
 gelesen; `--expert-ram <GiB>` legt die Größe dieser Arena für `--run` fest (0: Gewichtsdateien bleiben in den Speicher
-eingeblendet).
+eingeblendet). Reicht der Speicher, liest eine dedizierte Grafikkarte die ihr fehlenden Experten aus einer solchen, im
+Speicher gesperrten Arena: rund 45 GiB bei Mistral 5 Nano.
 
 `--vram <GiB>` begrenzt den Gerätespeicher, den `--run` für die Gewichte nutzt; was nicht hineinpasst, bleibt auf der CPU.
 

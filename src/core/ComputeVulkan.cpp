@@ -1026,6 +1026,20 @@ namespace {
             return blocks;
         }
 
+        void releaseHostBlocks() override {
+            keep();
+            vkDeviceWaitIdle(device);
+            if (hostArenas) {
+                expertArenas.resize(*hostArenas);
+                total -= VkDeviceSize{passingSlots} * slotWords * 4;
+                destroy(passing.buffer);
+                passing = {};
+            }
+            hostArenas.reset();
+            for (auto& region : hostRegions) destroy(region.buffer);
+            hostRegions.clear();
+        }
+
         /// Makes the regions of hostBlocks() arenas of experts, after those of the device; none of them when one cannot be, and the blocks only
         /// serve as the source of copies.
         void reachBlocks() {
