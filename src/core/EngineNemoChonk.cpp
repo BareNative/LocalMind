@@ -692,8 +692,13 @@ namespace {
         std::vector<std::uint32_t>                        arenaSlots;    // and what the device calls them; empty when it cannot read there
         MissingExperts                                    missingExperts = MissingExperts::processor;   // never `automatic` once loaded
         double                                            missedByProcessor = 0, missedOverLink = 0;    // seconds measured at load; 0: not measured
-        std::vector<compute::Device::ExpertExchange>      exchanges;   // decided, not made yet
-        std::vector<compute::Device::ExpertUpload>        arrivals;    // the same, of experts whose place needs no saving
+        /// An expert of the arena that goes to a slot of the device; `back`: what the slot held takes its block.
+        struct Arrival {
+            std::uint32_t slot;
+            std::uint8_t* block;
+            bool          back;
+        };
+        std::vector<Arrival>                              arrivals;      // decided, not made yet: in their order, one may undo another
         std::vector<compute::Device::KeptExpert>          keptExperts;   // the same, of experts the device kept as it read them
         bool                                              keepsRead = false;   // the arena holds every expert: the device keeps those it reads there
         std::size_t                                       groupedTokens = 0;        // what the working memory holds for routedExpertsGrouped(); 0: none
@@ -2604,12 +2609,9 @@ namespace {
         for (const auto& t : taken) {
             std::uint32_t slot = expertcache::noKey;
             store->locate(t.key, {&slot, 1});
-            if (t.evicted != expertcache::noKey && inArena(t.evicted)) {   // it stays there: only the newcomer moves
-                const Expert e = expertAt(arenaBlocks[slot]);
-                arrivals.push_back({t.slot, e.w1, e.s1, e.w2, e.s2});
-                continue;
-            }
-            exchanges.push_back({t.slot, arenaBlocks[slot]});
+            const bool back = t.evicted == expertcache::noKey || !inArena(t.evicted);   // else it stays there: only the newcomer moves
+            arrivals.push_back({t.slot, arenaBlocks[slot], back});
+            if (!back) continue;
             store->exchange(t.key, t.evicted);
             if (recorder) recorder->exchange(t.key, t.evicted);
         }
@@ -2618,16 +2620,25 @@ namespace {
     }
 
     void NemoChonk::settleExchanges() {
-        if (exchanges.empty() && arrivals.empty() && keptExperts.empty()) return;
-        const auto made = std::exchange(exchanges, {});
-        const auto come = std::exchange(arrivals, {});
+        if (arrivals.empty() && keptExperts.empty()) return;
+        const auto made = std::exchange(arrivals, {});
         const auto stay = std::exchange(keptExperts, {});
         try {
             if (!stay.empty()) device->keepExperts(stay);
-            if (made.empty() && come.empty()) return;
-            const auto sent = probe.transfer(timeline::Queue::deviceExperts, timeline::Domain::ram, timeline::Domain::vram, (made.size() + come.size()) * bytesPerExpert());
-            if (!made.empty()) device->exchangeExperts(made);   // first: a newcomer may be one they sent back to the arena
-            if (!come.empty()) device->storeExperts(come);
+            if (made.empty()) return;
+            const auto sent = probe.transfer(timeline::Queue::deviceExperts, timeline::Domain::ram, timeline::Domain::vram, made.size() * bytesPerExpert());
+            for (std::size_t first = 0, end = 0; first < made.size(); first = end) {
+                std::vector<compute::Device::ExpertExchange> both;
+                std::vector<compute::Device::ExpertUpload>   oneWay;
+                const auto again = [&](std::uint32_t slot) { return std::ranges::any_of(oneWay, [&](const auto& u) { return u.slot == slot; }); };   // the copies of one call have no order
+                for (; end < made.size() && made[end].back == made[first].back && !again(made[end].slot); ++end) {
+                    const Expert e = expertAt(made[end].block);
+                    if (made[end].back) both.push_back({made[end].slot, made[end].block});
+                    else oneWay.push_back({made[end].slot, e.w1, e.s1, e.w2, e.s2});
+                }
+                if (!both.empty()) device->exchangeExperts(both);
+                else device->storeExperts(oneWay);
+            }
         }
         catch (...) {   // neither memory holds what was decided: both start over
             forgetCachedExperts();
