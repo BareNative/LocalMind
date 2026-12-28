@@ -1562,6 +1562,11 @@ namespace {
             arenaBlocks.clear();
             device->releaseHostBlocks();
         }
+        // bringAhead() finds any expert in the arena, where the device reads it, or does not run: its room is then for the cache, still empty.
+        if (aheadSlots > 0 && (missingExperts != MissingExperts::inPlace || !store || arenaBlocks.empty() || store->capacity() < usage.size() * g.experts)) {
+            cache.configure(usage.size(), g.experts, aheadFrom + aheadSlots);
+            aheadSlots = 0;
+        }
         // Its room on the device is not given back: the slots of the cache are laid out before that is known.
         if (options.drafterIfInPlace && missingExperts != MissingExperts::inPlace && !cache.holdsAll()) drafter.reset();
         loadedProfile = options.expertProfile;
@@ -3561,7 +3566,7 @@ namespace {
         broughtCount = 0;
         // As many as the time the programs leave: fewer tokens ask for fewer experts, and are over sooner.
         const std::size_t whole = std::max<std::size_t>(groupedTokens, 1), room = (aheadSlots * std::min(count, whole) + whole - 1) / whole;
-        if (room == 0 || !store || arenaBlocks.empty() || missingExperts != MissingExperts::inPlace || store->capacity() < usage.size() * g.experts) return;
+        if (room == 0) return;
         const std::size_t          first = static_cast<std::size_t>(b.moeIndex) * g.experts;
         std::vector<std::uint32_t> where(g.experts), likely;
         store->locate(static_cast<std::uint32_t>(first), where);

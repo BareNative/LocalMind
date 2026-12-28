@@ -515,6 +515,9 @@ void promptsByGroups(const lm::model::ModelInfo& info, const Adapter& gpu) {
         const auto resumed = ask(*engine, text);
         expect(resumed.reusedTokens > 0 && Logits{*engine->forward(42, true)} == reference, "and the conversation goes on from what it held");
     }
+    options.expertArenaBytes = 8 * 8192;   // not every expert of the checkpoint: none can be brought ahead, and the cache has all the room
+    const auto small = loadAsAsked(info, options);
+    expect(small->description()["expertSlots"].asInt() == static_cast<std::int64_t>(options.deviceExperts), "no room is kept for experts that cannot be brought ahead");
 }
 
 /// What follows a prompt does not depend on the chunks it was read in, a last one of a single token included: when a device has an

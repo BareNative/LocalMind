@@ -25,7 +25,7 @@ Dans d'autres files, les copies ne ralentissent pas le calcul ; dans la même, e
 - **Une carte dédiée qui a une famille de files de calcul séparée en ouvre deux de plus**, pour les seules copies de `Device::bringExperts`. Les programmes gardent la leur.
 - **Pendant que la carte calcule la fin d'un bloc et le routeur du suivant, elle copie les experts que ce suivant demandera probablement** : ceux que le cache n'a pas, dans l'ordre d'usage dont se sert déjà le cache.
   L'hôte attend la fin des copies avant d'envoyer les produits. Un sémaphore à compteur (« timeline ») par file rend ce qu'elles ont écrit visible aux programmes, ce qu'une fence ne garantit pas. Un expert prévu à tort est ignoré ; un expert non prévu passe par la zone de transit, comme avant.
-- **Leur place est prise au cache** : 7/16 des experts d'un bloc, soit 224 emplacements sur environ 6 340, et jamais plus d'un huitième. Elle compte dans la limite d'experts demandée par l'utilisateur. Rien n'est réservé quand le cache peut tenir tous les experts.
+- **Leur place est prise au cache** : 7/16 des experts d'un bloc, soit 224 emplacements sur environ 6 340, et jamais plus d'un huitième. Elle compte dans la limite d'experts demandée par l'utilisateur. Rien n'est réservé quand le cache peut tenir tous les experts, ni quand la carte ne peut pas les lire tous dans l'arène.
 
 La prévision ne change que l'endroit où un expert est lu, jamais ce qui est calculé.
 
