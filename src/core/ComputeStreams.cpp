@@ -686,7 +686,7 @@ namespace {
             for (const auto& part : parts) bytes += part.bytes;
             const std::uint64_t words = (bytes + 3) / 4 * 4;   // the kernels read whole words
             if (arenas.empty() || arenas.back().used + words > arenas.back().memory.bytes()) {
-                Memory memory = Memory::onDevice(*context, std::max(words, arenaBytes));
+                Memory memory = Memory::onDevice(*context, std::max(words, expected.block(arenaBytes)));
                 if (!memory) memory = deviceMemory(words);   // less than an arena is left
                 arenas.push_back({std::move(memory), 0});
             }
@@ -704,6 +704,7 @@ namespace {
                     at += chunk;
                 }
             arena.used += (bytes + 255) / 256 * 256;
+            expected.add((bytes + 255) / 256 * 256);
             total += bytes;
             matrices.push_back({arena.memory.as(first), narrow(rows), narrow(columns), kind});
             return {static_cast<std::uint32_t>(matrices.size() - 1)};

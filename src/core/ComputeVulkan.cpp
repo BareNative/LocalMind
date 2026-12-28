@@ -1451,7 +1451,7 @@ namespace {
             std::size_t    sent     = 0;
             for (const auto& step : program.steps()) {
                 if (step.kind == Program::Kind::upload && step.count != 0) {
-                    std::memcpy(uploadData + sent, step.from, std::size_t{step.count} * sizeof(float));
+                    kernels::copyFloats(uploadData + sent, step.from, step.count);
                     sent += step.count;
                 }
                 if (step.kind == Program::Kind::download && step.count != 0) run.to.emplace_back(step.to, step.count);
@@ -1526,7 +1526,7 @@ namespace {
             const auto copy = [this](const Run& run, const float* from) {
                 const double began = util::seconds();
                 for (const auto& [to, count] : run.to) {
-                    std::memcpy(to, from, std::size_t{count} * sizeof(float));
+                    kernels::copyFloats(to, from, count);
                     from += count;
                 }
                 done.readback += util::seconds() - began;
@@ -2786,7 +2786,7 @@ namespace {
                 if (arenas.size() >= maxArenas) throw std::runtime_error("too many device memory arenas");
                 Arena arena;
                 // Bound whole: never larger than what a binding takes.
-                arena.size   = std::max<VkDeviceSize>(words, std::min<VkDeviceSize>(arenaBytes, maxRange / 4 * 4));
+                arena.size   = std::max<VkDeviceSize>(words, std::min<VkDeviceSize>(expected.block(arenaBytes), maxRange / 4 * 4));
                 arena.buffer = makeBuffer(arena.size, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT,
                                           VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT);
                 VkDescriptorSetAllocateInfo setInfo{};
@@ -2825,6 +2825,7 @@ namespace {
                     at += chunk;
                 }
             arena.used += (bytes + 15) / 16 * 16;
+            expected.add((bytes + 15) / 16 * 16);
             total += bytes;
             matrices.push_back({static_cast<std::uint32_t>(arenas.size() - 1), static_cast<std::uint32_t>(offset / 4), static_cast<std::uint32_t>(rows), static_cast<std::uint32_t>(columns), kind, static_cast<std::uint32_t>(rows)});
             return {static_cast<std::uint32_t>(matrices.size() - 1)};

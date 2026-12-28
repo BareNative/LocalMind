@@ -9,10 +9,12 @@
 // LLM: Implemented by ComputeVulkan.cpp and ComputeStreams.cpp, and ComputeProgram.cpp for what needs no device; a step declares in footprint() all it touches, which the Vulkan backend checks as it records it; every product and every step of a program must match the CPU kernels of Kernels.cppm (the products of GGUF blocks: up to the order of the sums) (tests/KernelTests.cpp, tests/GpuStepTests.cpp)
 
 module;
+#include <algorithm>
 #include <array>
 #include <cstddef>
 #include <cstdint>
 #include <functional>
+#include <limits>
 #include <memory>
 #include <span>
 #include <stdexcept>
@@ -312,10 +314,27 @@ segment::Segment segmentOf(const Program& program, const Geometry& geometry, std
 /// The block formats of a GGUF file that the device multiplies by (lm::kernels::QuantFormat, which this module does not import).
 enum class BlockFormat { q8_0, q6_k, q4_k };
 
+/// How large the next block of matrices is: whole, until something says how many bytes are still to come.
+struct MatrixRoom {
+    static constexpr std::uint64_t unknown = std::numeric_limits<std::uint64_t>::max(), besides = std::uint64_t{64} << 20;   // for the data of the programs
+    std::uint64_t left = unknown;
+
+    std::uint64_t block(std::uint64_t whole) const { return left >= whole ? whole : std::min(whole, left + besides); }
+    void          add(std::uint64_t bytes) {
+        if (left != unknown) left -= std::min(left, bytes);
+    }
+};
+
 class Device {
+protected:
+    MatrixRoom expected;
+
 public:
     virtual ~Device() = default;
 
+    /// Bytes of the matrices about to be added. They are kept in blocks of up to 1 GiB: the last one is then no larger than what is left to
+    /// add, and a little for the data of the programs. Without this, it is a whole block. More may be added than was said.
+    void expectMatrices(std::uint64_t bytes) { expected = {bytes}; }
     /// Copies a row-major BF16 matrix to the device memory. `columns` must be a multiple of 8. A matrix larger than one binding
     /// takes is kept in runs of rows, and its products are the same: only one row has to fit.
     /// Throws std::runtime_error when the device memory is exhausted.
