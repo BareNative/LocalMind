@@ -17,6 +17,7 @@ experts qu'elle y lit (ADR 0101), lit les prompts par blocs de 2 048 jetons grâ
 - **Elle tient tous les experts**, ou, si la mémoire manque, ceux que la carte n'a pas et un huitième de plus.
 - **Un quart de la mémoire disponible reste libre**, car celle-ci ne peut pas être paginée. Sinon, les fichiers restent projetés.
 - **Le moteur ne prend cette arène que dans la mémoire du pilote** (`LoadOptions::expertArenaForDevice`). Si le pilote la refuse, les fichiers restent projetés, au lieu d'une arène du processus qui n'apporterait rien.
+- **Il la rend quand la carte n'y lit pas** (`Device::releaseHostBlocks`), parce qu'elle n'en atteint pas les blocs ou que la mesure du chargement choisit le processeur.
 - Le réglage `expertRamGiB` (`--expert-ram`) l'emporte toujours ; `0` rend les fichiers projetés. Il en va de même quand `missingExperts` demande le processeur ou
   quand les experts sont calculés en entiers.
 

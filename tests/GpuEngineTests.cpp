@@ -291,6 +291,14 @@ void missingOnTheDevice(const lm::model::ModelInfo& info, const Adapter& gpu) {
     if (chosen["expertArenaFromDriver"].asBool(false)) {
         std::printf("missing experts on %s: %.3f ms by the processor, %.3f ms over the link\n", gpu.name.c_str(), 1e3 * measured["processorSeconds"].asNumber(), 1e3 * measured["linkSeconds"].asNumber());
         expect(measured["linkSeconds"].asNumber() > 0 && (chosen["missingExperts"].asString() == "link") == faster, "nobody asked: the faster of the two, as measured at load");
+        // An arena that only the device would read goes back when the processor computes them.
+        options.missingExperts       = MissingExperts::processor;
+        const auto             beside = loadAsAsked(info, options);
+        options.expertArenaForDevice = true;
+        const auto             without = loadAsAsked(info, options);
+        expect(beside->description()["expertArenaSlots"].asInt() > 0 && without->description()["expertArenaSlots"].asInt() == 0, "an arena asked for the device alone is given back when it does not read there");
+        const auto prompt = without->tokenizer().encode("A library opens at nine and closes at five.");
+        expect(feed(*without, prompt) == feed(*beside, prompt), "and the logits are those of the mapped files");
     }
 }
 

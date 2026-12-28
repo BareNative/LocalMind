@@ -1477,6 +1477,12 @@ namespace {
         // After the device, whose driver may give the memory of the arena.
         if (options.expertArenaBytes > 0 && !usage.empty()) openStore(info, options.expertArenaBytes, options.expertArenaForDevice);
         settleMissingExperts(options.missingExperts);
+        if (options.expertArenaForDevice && store && missingExperts != MissingExperts::inPlace) {   // the device does not read there: that memory is better used elsewhere
+            store.reset();
+            arenaSlots.clear();
+            arenaBlocks.clear();
+            device->releaseHostBlocks();
+        }
         loadedProfile = options.expertProfile;
         rankExperts(options.expertProfile);
         residual.resize(streams * g.dim);
