@@ -105,9 +105,23 @@ double Distribution::probability(std::int32_t token) const {
     return 0;
 }
 
+std::size_t placeOfLargest(std::span<const float> values) {
+    constexpr std::size_t lanes = 32;
+    if (values.size() >= lanes) {
+        float largest[lanes];
+        std::copy_n(values.data(), lanes, largest);
+        for (std::size_t i = lanes; i + lanes <= values.size(); i += lanes)
+            for (std::size_t l = 0; l < lanes; ++l) largest[l] = values[i + l] > largest[l] ? values[i + l] : largest[l];
+        float best = *std::max_element(largest, largest + lanes);
+        for (std::size_t i = values.size() / lanes * lanes; i < values.size(); ++i) best = values[i] > best ? values[i] : best;
+        if (const auto at = std::find(values.begin(), values.end(), best); at != values.end()) return static_cast<std::size_t>(at - values.begin());
+    }
+    return static_cast<std::size_t>(std::max_element(values.begin(), values.end()) - values.begin());
+}
+
 Distribution distribution(const std::vector<float>& logits, const SamplingOptions& options) {
     Distribution d;
-    const auto   best = static_cast<std::int32_t>(std::max_element(logits.begin(), logits.end()) - logits.begin());
+    const auto   best = static_cast<std::int32_t>(placeOfLargest(logits));
     if (options.temperature <= 0) {
         d.greedy     = true;
         d.candidates = {{1.0F, best}};

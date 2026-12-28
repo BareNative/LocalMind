@@ -125,6 +125,7 @@ public:
         const auto fitting = slotBytes > 0 ? static_cast<std::size_t>(arenaBytes / slotBytes) : 0;
         slots.resize(std::min(std::max({fitting, atLeast, std::size_t{1}}), std::max<std::size_t>(extents.size(), 1)));
         resident.assign(extents.size(), none);
+        readable.assign(extents.size(), expertcache::noKey);
         prepare(give);
         const auto told = [this](const reads::Completion& completion) { complete(completion); };
         route           = open ? open(paths, told) : reads::pool(readers, true, given)(paths, told);   // a direct read may refuse memory that is not of the process
@@ -160,10 +161,8 @@ public:
     /// lm::expertcache::noKey for one it does not hold, or not yet. True until the next request() or exchange().
     void locate(std::uint32_t first, std::span<std::uint32_t> out) const {
         const std::scoped_lock lock(mutex);
-        for (std::size_t i = 0; i < out.size(); ++i) {
-            const std::size_t slot = resident.at(first + i);
-            out[i]                 = slot != none && slots[slot].state == State::ready ? static_cast<std::uint32_t>(slot) : expertcache::noKey;
-        }
+        if (first > readable.size() || out.size() > readable.size() - first) throw std::out_of_range("experts the arena does not know");
+        std::ranges::copy(std::span(readable).subspan(first, out.size()), out.begin());
     }
 
     /// The slot of `held`, which nobody waits for, now holds `instead`: its owner has written it over. An expert the arena already holds
@@ -180,6 +179,8 @@ public:
         resident[held]     = none;
         resident[instead]  = slot;
         slots[slot].expert = instead;
+        readable[held]     = expertcache::noKey;
+        readable[instead]  = static_cast<std::uint32_t>(slot);
     }
     /// False when a file system refused direct reads: the reads then go through the page cache.
     bool direct() const {
@@ -232,7 +233,7 @@ public:
         const std::scoped_lock lock(mutex);
         for (auto& slot : slots) {
             if (slot.pins != 0 || slot.state == State::reading) continue;
-            if (slot.expert != noExpert) resident[slot.expert] = none;
+            if (slot.expert != noExpert) resident[slot.expert] = none, readable[slot.expert] = expertcache::noKey;
             slot.expert = noExpert;
             slot.state  = State::empty;
         }
@@ -273,7 +274,7 @@ public:
                 }
                 Slot& slot = slots[chosen];
                 read.push_back({expert, static_cast<std::uint32_t>(chosen), slot.expert});
-                if (slot.expert != noExpert) resident[slot.expert] = none;
+                if (slot.expert != noExpert) resident[slot.expert] = none, readable[slot.expert] = expertcache::noKey;
                 slot.expert      = expert;
                 resident[expert] = chosen;
             }
@@ -355,6 +356,7 @@ private:
     /// `mutex` held.
     void discard(Slot& slot) {
         resident[slot.expert] = none;
+        readable[slot.expert] = expertcache::noKey;
         slot.expert           = noExpert;
         slot.state            = State::empty;
     }
@@ -364,6 +366,7 @@ private:
         Slot&         slot   = slots[index];
         const Extent& extent = extents[slot.expert];
         slot.state           = State::reading;
+        readable[slot.expert] = expertcache::noKey;
         slot.ticket          = (++submitted << 32) | index;
         if (inFlight++ == 0) busySince = std::chrono::steady_clock::now();
         try {
@@ -382,6 +385,7 @@ private:
         Slot&      slot  = slots[index];
         const bool whole = bytes >= 0 && windowOf(extents[slot.expert])->covered(static_cast<std::uint64_t>(bytes));
         slot.state       = whole ? State::ready : State::failed;
+        if (whole) readable[slot.expert] = static_cast<std::uint32_t>(index);
         buffered             = buffered || cached;
         if (bytes > 0) {
             ++totals.reads;
@@ -451,6 +455,7 @@ private:
     std::chrono::steady_clock::time_point lastRequest;
     std::uint64_t                         wakes = 0;
     std::vector<Slot>                     slots;
+    std::vector<std::uint32_t>            readable;   // expert -> slot, once its read is over: what locate() gives
     std::vector<std::size_t>              resident;   // expert -> slot
     std::size_t                           used = 0, inFlight = 0;
     std::uint64_t                         submitted = 0;

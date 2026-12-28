@@ -498,6 +498,22 @@ const Scenario tinyRollBack{"Tokens read together can be taken back", [] {
     });
 }};
 
+const Scenario largestLogit{"The most likely token is the first of the largest logits", [] {
+    given("logits of every length around the lanes of the search, with ties and negative values", [&] {
+        then("its place is the one std::max_element gives", [&] {
+            std::mt19937_64 random(5);
+            bool            same = true;
+            for (std::size_t size = 1; size <= 200; ++size)
+                for (int round = 0; round < 20; ++round) {
+                    std::vector<float> values(size);
+                    for (auto& v : values) v = static_cast<float>(random() % 9) - 12.0F;   // few values: most lists have ties
+                    same = same && lm::engine::placeOfLargest(values) == static_cast<std::size_t>(std::ranges::max_element(values) - values.begin());
+                }
+            expect(same, "for every list");
+        });
+    });
+}};
+
 const Scenario acceptanceRule{"The acceptance rule keeps the distribution of the trunk", [] {
     given("logits of the trunk and of a drafter that disagree, filtered as a request asks", [&] {
         then("a token drawn from the drafter and judged by the rule is distributed as one drawn from the trunk", [&] {

@@ -353,7 +353,7 @@ public:
     virtual void prepare(Program program, std::uint32_t place = 0) = 0;
     /// submit() of the program prepare() was given for this place, once. Throws when there is none.
     virtual execution::Ticket submitPrepared(std::uint32_t place = 0) = 0;
-    static constexpr std::uint32_t preparedPlaces = 5;
+    static constexpr std::uint32_t preparedPlaces = 7;
     /// Whether the work of a ticket is over, without waiting. Throws when it failed or was cancelled.
     virtual bool complete(const execution::Ticket& ticket) = 0;
     virtual void wait(const execution::Ticket& ticket)     = 0;
