@@ -1267,7 +1267,10 @@ namespace {
 
         void awaitExperts() override {   // for the host; the next submission waits for them on the device, which makes what they wrote visible to it
             for (std::uint32_t q = 0; q < beside.queues; ++q)
-                if (std::exchange(beside.out[q], false)) waitFor(beside.fence[q], done.expertWait);
+                if (std::exchange(beside.out[q], false)) {
+                    waitFor(beside.fence[q], done.expertWait);
+                    beside.over[q] = beside.made[q];
+                }
         }
 
         void keepExperts(std::span<const KeptExpert> experts) override {
@@ -1742,14 +1745,14 @@ namespace {
             VkFence                        fence[most]{};
             VkSemaphore                    copied[most]{};
             bool                           out[most]{};   // the host has not waited for them
-            std::uint64_t                  made[most]{}, seen[most]{};   // copies submitted, and those the queue of the programs has waited for
+            std::uint64_t                  made[most]{}, over[most]{}, seen[most]{};   // copies submitted, those the host has waited for, and those the queue of the programs has
         };
-        /// The copies of the other queues that no submission of this one has waited for: a fence says to the host that they are over, only a
+        /// The copies of awaitExperts() that no submission of this one has waited for; those still on their way delay no program. A fence says to the host that they are over, only a
         /// semaphore makes what they wrote visible here.
         struct Seen {
             explicit Seen(const Beside& beside) {
                 for (std::uint32_t q = 0; q < beside.queues; ++q)
-                    if (beside.seen[q] != beside.made[q]) semaphores[count] = beside.copied[q], values[count++] = beside.made[q];
+                    if (beside.seen[q] != beside.over[q]) semaphores[count] = beside.copied[q], values[count++] = beside.over[q];
                 counted.sType                   = VK_STRUCTURE_TYPE_TIMELINE_SEMAPHORE_SUBMIT_INFO;
                 counted.waitSemaphoreValueCount = count;
                 counted.pWaitSemaphoreValues    = values;
@@ -1782,7 +1785,7 @@ namespace {
             const VkResult result = vkQueueSubmit(queue, 1, &submit, over);
             lostWhen(result);
             check(result, "vkQueueSubmit");
-            std::ranges::copy(beside.made, beside.seen);
+            std::ranges::copy(beside.over, beside.seen);
             if (!programOut && !expertsOut && idleSince > 0) done.idle += util::seconds() - idleSince;
             (what == command ? programOut : expertsOut) = true;
         }

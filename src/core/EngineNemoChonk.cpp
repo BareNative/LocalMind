@@ -3651,7 +3651,6 @@ namespace {
             const auto used = static_cast<std::size_t>(std::ranges::count_if(away, [&](const Asked& asked) { return broughtAt(asked.expert) != compute::Device::noSlot; }));
             counters.expertBytesRam += (broughtCount - used) * bytesPerExpert();
             counters.expertsAhead += used;
-            device->awaitExperts();
         }
 
         compute::Address at   = deviceScratch;
@@ -3715,7 +3714,7 @@ namespace {
             experts::Store::Batch batch;
             if (some > 0) batch = store->request(keys, heat());
             for (std::size_t i = 0; i < some; ++i) store->locate(keys[i], {&where[i], 1});
-            std::vector<Asked*> late;
+            std::vector<Asked*> late, coming;   // to be read, and on their way since the block before
             for (std::size_t i = 0; i < some; ++i) {
                 if (where[i] == expertcache::noKey) {
                     late.push_back(&away[from + i]);
@@ -3723,10 +3722,10 @@ namespace {
                 }
                 const auto ahead    = broughtAt(away[from + i].expert);
                 away[from + i].slot = ahead != compute::Device::noSlot ? ahead : arenaSlots[where[i]];
-                ready.push_back(&away[from + i]);
+                (ahead != compute::Device::noSlot ? coming : ready).push_back(&away[from + i]);
             }
             std::optional<execution::Ticket> sent;
-            if (!late.empty() && !ready.empty()) {
+            if (!(late.empty() && coming.empty()) && !ready.empty()) {
                 compute::Program first;
                 begin(first);
                 append(first, std::exchange(ready, {}));
@@ -3745,6 +3744,7 @@ namespace {
                 checkRead(lost);
             }
             ready.insert(ready.end(), late.begin(), late.end());
+            ready.insert(ready.end(), coming.begin(), coming.end());
             compute::Program  between;
             compute::Program& program = ends ? last : between;
             begin(program);
@@ -3766,13 +3766,25 @@ namespace {
                 const auto waited = waitFor(ticket);   // the arena may then give up what the program held
                 if (there != nullptr) countParts(waited);
             };
-            if (sent) over(*sent);
-            const auto running = device->submit(program);
-            if (ends && there != nullptr) {
+            const auto follow = [&] {
+                if (!ends || there == nullptr) return;
                 there->rest(ending);
                 device->prepare(std::move(after));
+            };
+            const auto send = [&] {
+                if (there != nullptr) device->awaitExperts();
+                return device->submit(program);
+            };
+            if (sent) {   // the device computes the others while the last copies arrive
+                follow();
+                over(*sent);
+                over(send());
             }
-            over(running);
+            else {
+                const auto running = send();
+                follow();
+                over(running);
+            }
             if (ends && there != nullptr) {
                 const auto rest = device->submitPrepared();
                 there->over();

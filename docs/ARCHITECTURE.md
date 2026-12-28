@@ -235,7 +235,8 @@ experts, chacun une fois pour les tokens qui l'ont choisi, les absents passant p
 d'experts ne change qu'une fois par prompt (ADR 0102). Le tronc avance par 256 tokens au plus à l'intérieur d'un bloc, moins si la carte est petite. Les flux
 résiduels y restent alors sur la carte du premier bloc du modèle au dernier, et l'hôte ne fait que choisir les experts (ADR 0123). Ce qui suit les experts d'un bloc est enregistré
 pendant que la carte les calcule (ADR 0124). Sur une carte dédiée qui a d'autres files de calcul, les experts que
-le bloc suivant demandera probablement y sont copiés pendant ce temps (ADR 0125).
+le bloc suivant demandera probablement y sont copiés pendant ce temps (ADR 0125) ; elle calcule ceux de son cache sans
+attendre la fin de ces copies (ADR 0126).
 
 **Préfixes gardés.** Ce que toutes les conversations d'un client ont en commun (prompt système, outils, réglages : tout ce
 qui précède le premier `[INST]`) est conservé à part, avec les mémoires GDP et les caches d'attention, pour quatre
