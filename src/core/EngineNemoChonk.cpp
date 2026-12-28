@@ -255,7 +255,7 @@ namespace {
         void                            rollBack(std::size_t kept) override;
         void                      setPromptChunk(std::size_t tokens) override { promptChunk = tokens; }
         /// Tokens of a prompt read together: as asked, or what suits the way its experts are computed.
-        std::size_t               chunkOfPrompt(bool byGroups) const { return promptChunk != 0 ? promptChunk : byGroups ? groupedTokens : settings::usualPromptChunk; }
+        std::size_t               chunkOfPrompt(bool byGroups) const { return promptChunk != 0 ? promptChunk : byGroups ? groupedChunk : settings::usualPromptChunk; }
         Stats                     generate(const std::vector<ChatMessage>& messages, const SamplingOptions& options, const std::function<bool(const TokenEvent&)>& onToken) override;
         const Tokenizer&          tokenizer() const override { return *tokens; }
         Stats                     stats() const override { return withMemory(counters); }
@@ -789,6 +789,7 @@ namespace {
         std::vector<compute::Device::KeptExpert>          keptExperts;   // the same, of experts the device kept as it read them
         bool                                              keepsRead = false;   // the arena holds every expert: the device keeps those it reads there
         std::size_t                                       groupedTokens = 0;        // what the working memory holds for routedExpertsGrouped(); 0: none
+        std::size_t                                       groupedChunk  = 0;        // the tokens of a prompt taken together, a little fewer: the last chunk takes the few that would be left
         bool                                              groupsAsked   = false;    // at load: whether that room is worth taking
         bool                                              groupedPrompt = false;    // while such a prompt is read, but for its last token
         std::function<bool()>                             stopPrompt;               // asked between two layers of a chunk; empty: it is read to its end
@@ -1995,12 +1996,13 @@ namespace {
         const std::size_t   alone = piece;
         if (!integerExperts && std::ranges::any_of(blocks, [](const Block& b) { return b.mixture(); })) piece = std::max(piece, leastPiece * expertRow());
         if (total() > budget) piece = alone;
-        groupedTokens = promptRoom = 0;
+        groupedTokens = groupedChunk = promptRoom = 0;
         if (groupsAsked && whole && device->groupedExperts(g.latent, g.expertHidden))   // the experts of a long prompt: as many tokens together as there is room for
             for (std::size_t tokens = settings::groupedPromptChunk; tokens >= leastPiece && groupedTokens == 0; tokens /= 2) {
-                const std::size_t without = std::exchange(piece, std::max(piece, groupedFloats(tokens)));
+                const std::size_t most    = tokens + tokens / settings::groupedPromptRest;
+                const std::size_t without = std::exchange(piece, std::max(piece, groupedFloats(most)));
                 // No more than a sixteenth of what the experts would have.
-                if (total() + 15 * (groupedFloats(tokens) * sizeof(float)) <= budget) groupedTokens = tokens;
+                if (total() + 15 * (groupedFloats(most) * sizeof(float)) <= budget) groupedTokens = most, groupedChunk = tokens;
                 else piece = without;
             }
         if (groupedTokens != 0 && device->exactNorms()) {   // and their streams, by the same measure
@@ -2061,7 +2063,7 @@ namespace {
         }
         catch (const std::exception&) {
             budget        = 0;   // the device is full: these steps stay on the host, and the experts too
-            groupedTokens = promptRoom = 0;
+            groupedTokens = groupedChunk = promptRoom = 0;
             return;
         }
         compute::Address at = 1;
@@ -3600,7 +3602,7 @@ namespace {
         brought.assign(g.experts, compute::Device::noSlot);
         broughtCount = 0;
         // As many as the time the programs leave: fewer tokens ask for fewer experts, and are over sooner.
-        const std::size_t whole = std::max<std::size_t>(groupedTokens, 1), room = (aheadSlots * std::min(count, whole) + whole - 1) / whole;
+        const std::size_t whole = std::max<std::size_t>(groupedChunk, 1), room = (aheadSlots * std::min(count, whole) + whole - 1) / whole;
         if (room == 0) return;
         const std::size_t          first = static_cast<std::size_t>(b.moeIndex) * g.experts;
         std::vector<std::uint32_t> where(g.experts), likely;
@@ -4596,6 +4598,7 @@ namespace {
             }
             // A caller may ask more than the settings offer: the temporaries of a chunk grow with it.
             std::size_t end = std::min<std::size_t>(done + std::clamp<std::size_t>(chunkOfPrompt(byGroups), 1, settings::maxPromptChunk), n - 1);
+            if (byGroups && promptChunk == 0 && n - 1 - done <= groupedTokens) end = n - 1;   // a few tokens alone cost as much as many
             if (boundary > done) end = std::min(end, boundary);
             const std::span<const std::int32_t> chunk(prompt.data() + done, end - done);
             if (chunk.size() == 1 && !readingPrompt && !byGroups) next = forward(prompt[done], false);   // a token alone in its chunk still goes through the products of a prompt
