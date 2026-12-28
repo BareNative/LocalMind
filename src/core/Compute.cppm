@@ -208,8 +208,10 @@ public:
     /// The k experts that route() chose, on `latent` values from `latent`, as Device::submitExperts computes them: hidden
     /// activations in `hidden` (k x the hidden size), outputs in `outputs` (k x latent). `scratch`: routedScratch(k) words, for the
     /// dispatches of the arenas that hold the chosen experts. Float experts only.
-    void routedProducts(Address chosen, std::uint32_t k, Address latent, Address hidden, Address outputs, Address scratch) {
-        add({.kind = Kind::routedProducts, .at = {chosen, latent, hidden, outputs, scratch}, .count = k});
+    /// `kept`, when not zero: for each expert read in the host, the slot of Device::keepExperts() that received it on the way, or
+    /// Device::noSlot; `count` is how many are taken, which the program sets to zero before its first use.
+    void routedProducts(Address chosen, std::uint32_t k, Address latent, Address hidden, Address outputs, Address scratch, Address kept = 0, Address count = 0) {
+        add({.kind = Kind::routedProducts, .at = {chosen, latent, hidden, outputs, scratch, kept, count}, .count = k});
     }
     /// Experts over the tokens that chose them, the weights of each read once for all the uses of a job (Device::groupedExperts); a use
     /// gets the bits routedProducts gives, whatever it is grouped with. `jobs`: three words each, the slot of the expert, its first use
@@ -409,6 +411,14 @@ public:
         std::uint8_t* block;
     };
     virtual void exchangeExperts(std::span<const ExpertExchange> /*exchanges*/) { throw std::runtime_error("this device exchanges no expert with the host"); }
+    /// An expert that the last programs read in the host and kept at `kept` goes to `slot`; what the slot held goes to `block`, if any.
+    struct KeptExpert {
+        std::uint32_t kept, slot;
+        std::uint8_t* block;
+    };
+    virtual void keepExperts(std::span<const KeptExpert> /*experts*/) { throw std::runtime_error("this device keeps no expert it reads in the host"); }
+    /// How many experts of the host a token may keep on its way (Program::routedProducts); 0: the device cannot.
+    virtual std::uint32_t keptExperts() const { return 0; }
     /// Where the four tensors of a slot can be written by the processor, or read from a file, one after the other as ExpertUpload gives
     /// them; empty when only storeExperts() reaches the slot. Nothing submitted may use the slot until they are.
     /// Slots follow one another without padding: they start on a page when their size is a whole number of pages, as that of Mistral 5 is. A

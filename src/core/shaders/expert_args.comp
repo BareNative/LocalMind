@@ -3,7 +3,7 @@
 // Created: 2026-12-19
 //
 // LocalMind — shaders
-// Role: For each arena of the expert cache, the chosen experts it holds and the dispatches that compute them: none for an arena without one.
+// Role: For each arena of the expert cache, the chosen experts it holds and the dispatches that compute them: none for an arena without one. Where each expert read in the host is kept.
 // Thread: one GPU invocation | Alloc: none
 // LLM: Writes every arena's dispatches, even in a stopped program (all empty then): they are read indirectly, and must never be left as they were
 
@@ -20,10 +20,24 @@ layout(push_constant) uniform Parameters {
     uint argsAt;     // per arena: x, y, z for the first matrix, then for the second
     uint listAt;     // per arena: k positions among the chosen
     uint stops;      // 1: the program stops at its flag
+    uint keptAt;     // where each expert of the host is kept: a slot, or none; 0: nowhere
+    uint countAt;    // the slots taken so far
+    uint most;       // of them
+    uint hostFrom;   // the first slot of the host
 } p;
 
 void main() {
     const bool stopped = p.stops != 0u && s[0] != 0u;
+    if (p.keptAt != 0u && !stopped) {
+        uint taken = s[p.countAt];   // counted here: on a virtual Apple GPU, a count read again from the buffer gave several experts one place
+        for (uint j = 0u; j < p.k; ++j) {
+            const uint slot  = s[p.chosenAt + p.k + j];
+            const bool keeps = slot >= p.hostFrom && slot != 0xFFFFFFFFu && taken < p.most;
+            s[p.keptAt + j]  = keeps ? taken : 0xFFFFFFFFu;
+            taken += uint(keeps);
+        }
+        s[p.countAt] = taken;
+    }
     for (uint a = 0u; a < p.arenas; ++a) {
         uint held = 0u;
         for (uint j = 0u; j < p.k && !stopped; ++j)

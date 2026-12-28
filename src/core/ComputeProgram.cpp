@@ -174,6 +174,11 @@ Footprint footprint(const Program::Step& step, const Geometry& geometry, bool st
         write(work(at[2], n * geometry.hidden));
         write(work(at[3], n * geometry.latent));
         write(work(at[4], Program::routedScratch(step.count)));
+        if (at[5] != 0) {
+            write(work(at[5], n));
+            update(work(at[6], 1));
+            out.inPlace = true;
+        }
         break;
     case Kind::groupedProducts:
         read(work(at[0], 3 * std::uint64_t{at[5]}));

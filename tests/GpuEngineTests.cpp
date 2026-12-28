@@ -269,6 +269,7 @@ void missingOnTheDevice(const lm::model::ModelInfo& info, const Adapter& gpu) {
                 lm::routes::Recorder recorder;
                 engine->setRouteRecorder(&recorder);
                 expect(feed(*engine, ids) == reference, "the logits of a cache that holds every expert, bit for bit");
+                if (way.missing == MissingExperts::inPlace) expect(told["keepsReadExperts"].asBool(true) == (way.arena == every && gpu.api == lm::compute::Api::vulkan), "an arena of every expert lets the device keep those it reads there");
                 const auto stats = engine->stats();
                 expect(stats.expertMisses > 0 && stats.expertUploads > 0 && stats.expertHits + stats.expertMisses == stats.expertReads, "experts were missing, and some came into the cache");
                 // What a prompt read together leaves in the two memories: the processor computes there what the cache lacks.

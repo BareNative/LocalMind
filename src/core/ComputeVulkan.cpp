@@ -835,7 +835,7 @@ namespace {
             workFloats = floats;
             total += bytes;
             for (auto& arena : arenas) bindProgramSet(arena.buffer.buffer, arena.programSet);
-            for (auto& arena : expertArenas) bindProgramSet(arena.buffer.buffer, arena.programSet);
+            for (auto& arena : expertArenas) bindProgramSet(arena.buffer.buffer, arena.programSet, arena.ofHost ? passing.buffer.buffer : VK_NULL_HANDLE);
             if (passing.buffer.buffer != VK_NULL_HANDLE) bindProgramSet(passing.buffer.buffer, passing.programSet);
             bindProgramSet(work.buffer, plainSet);   // the steps without constants run before any matrix too
         }
@@ -1099,6 +1099,39 @@ namespace {
                 done.straight += count;
                 first += count;
             }
+        }
+
+        std::uint32_t keptExperts() const override { return hostArenas ? passingSlots : 0; }
+
+        void keepExperts(std::span<const KeptExpert> experts) override {
+            if (experts.empty()) return;
+            const VkDeviceSize bytes = VkDeviceSize{slotWords} * 4;
+            const auto         place = [&](std::uint32_t slot) { return std::pair{expertArenas.at(slot / slotsPerArena).buffer.buffer, VkDeviceSize{slot % slotsPerArena} * bytes}; };
+            for (const auto& e : experts)
+                if (e.slot >= slotCount || e.kept >= passingSlots || (e.block != nullptr && hostSlot(e.block) == noSlot)) throw std::runtime_error("an expert kept goes to a slot of the cache");
+            begin();
+            bool back = false;
+            for (std::size_t first = 0, end = 0; first < experts.size(); first = end) {   // one that takes a slot again waits for those before it
+                const auto again = [&](std::uint32_t slot) { return std::ranges::any_of(experts.subspan(first, end - first), [&](const KeptExpert& o) { return o.slot == slot; }); };
+                while (end < experts.size() && !again(experts[end].slot)) ++end;
+                const auto some = experts.subspan(first, end - first);
+                barrier();   // what the programs wrote there, or the experts before
+                for (const auto& e : some) {
+                    if (e.block == nullptr) continue;
+                    const auto [slot, at]    = place(e.slot);
+                    const auto [block, into] = place(hostSlot(e.block));
+                    copyRegion(slot, at, block, into, bytes);
+                    back = true;
+                }
+                if (back) barrier();
+                for (const auto& e : some) {
+                    const auto [slot, at] = place(e.slot);
+                    copyRegion(passing.buffer.buffer, e.kept * bytes, slot, at, bytes);
+                }
+            }
+            if (back) toHost(command);
+            submitAndWait();
+            done.straight += experts.size();
         }
 
         void storeExperts(std::span<const ExpertUpload> uploads) override {
@@ -2364,25 +2397,28 @@ namespace {
                 if (expertArenas.empty() || integerExperts) throw std::runtime_error("a program computes float experts of a configured cache");
                 const auto arenaCount = static_cast<std::uint32_t>(expertArenas.size());
                 const auto chosen = in(at[0], 3 * std::uint64_t{n}), input = in(at[1], latent), activations = in(at[2], std::uint64_t{n} * hidden), outputs = in(at[3], std::uint64_t{n} * latent),
-                           scratch_ = in(at[4], Program::routedScratch(n));
+                           scratch_ = in(at[4], Program::routedScratch(n)), kept = in(at[5], at[5] != 0 ? n : 0), count = in(at[6], at[5] != 0 ? 1 : 0);
                 for (const Range& written : {activations, outputs, scratch_}) apart(written, {chosen, input});
                 apart(outputs, {activations, scratch_});
                 apart(activations, {scratch_});
                 const std::uint32_t listAt = at[4] + 6 * Program::maxExpertArenas;
                 if (recording.makes(0)) {
-                    order(recording, {chosen}, {scratch_});
-                    dispatch(recording, argsStep.pipeline, any, {at[0], n, arenaCount, slotsPerArena, groupsOfRows(hidden), groupsOfRows(latent), at[4], listAt, recording.stops ? 1U : 0U}, 1);
+                    order(recording, {chosen, count}, {scratch_, kept, count});
+                    dispatch(recording, argsStep.pipeline, any,
+                             {at[0], n, arenaCount, slotsPerArena, groupsOfRows(hidden), groupsOfRows(latent), at[4], listAt, recording.stops ? 1U : 0U, at[5], at[6], keptExperts(),
+                              hostArenas ? static_cast<std::uint32_t>(*hostArenas) * slotsPerArena : noSlot},
+                             1);
                 }
                 const auto products = [&](std::uint32_t matrix, std::uint32_t rows, std::uint32_t columns, std::uint32_t codeBase, std::uint32_t scaleBase, Address from, std::uint32_t stride, Address to,
                                           std::uint32_t mode) {
                     for (std::uint32_t a = 0; a < arenaCount; ++a) {
-                        bind(recording, expertStep.pipeline, expertArenaBase + a, {rows, columns / 32, listAt + a * n, slotsPerArena, slotWords, codeBase, scaleBase, from, stride, to, at[0] + n, mode});
+                        bind(recording, expertStep.pipeline, expertArenaBase + a, {rows, columns / 32, listAt + a * n, slotsPerArena, slotWords, codeBase, scaleBase, from, stride, to, at[0] + n, mode, hostArenas && a >= *hostArenas ? at[5] : 0});
                         ++done.steps;
                         vkCmdDispatchIndirect(command, work.buffer, VkDeviceSize{at[4] + 6 * a + 3 * matrix} * sizeof(float));
                     }
                 };
                 if (recording.makes(1)) {
-                    order(recording, {chosen, input, scratch_}, {activations});
+                    order(recording, {chosen, input, scratch_, kept}, {activations});
                     products(0, hidden, latent, 0, codeWords, at[1], 0, at[2], 1);
                 }
                 if (quantize && recording.makes(2)) {
@@ -2390,7 +2426,7 @@ namespace {
                     dispatch(recording, quantStep.pipeline, noConstants, {n * hidden / 32, at[2], at[2]}, n * hidden / 32);
                 }
                 if (!recording.makes(3)) return;
-                order(recording, {chosen, activations, scratch_}, {outputs});
+                order(recording, {chosen, activations, scratch_, kept}, {outputs});
                 products(1, latent, hidden, codeWords + scaleWords1, 2 * codeWords + scaleWords1, at[2], hidden, at[3], 0);
                 return;
             }
@@ -2598,18 +2634,18 @@ namespace {
                 writes[i].pBufferInfo     = &buffers[i];
             }
             vkUpdateDescriptorSets(device, 3, writes, 0, nullptr);
-            if (work.buffer != VK_NULL_HANDLE) bindProgramSet(arena.buffer.buffer, arena.programSet);
+            if (work.buffer != VK_NULL_HANDLE) bindProgramSet(arena.buffer.buffer, arena.programSet, arena.ofHost ? passing.buffer.buffer : VK_NULL_HANDLE);
         }
 
         /// The set of the programs for one buffer of constants: it, then the working memory twice, then the table of the activation.
-        void bindProgramSet(VkBuffer constants, VkDescriptorSet& set) {
+        void bindProgramSet(VkBuffer constants, VkDescriptorSet& set, VkBuffer kept = VK_NULL_HANDLE) {
             VkDescriptorSetAllocateInfo setInfo{};
             setInfo.sType              = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO;
             setInfo.descriptorPool     = descriptorPool;
             setInfo.descriptorSetCount = 1;
             setInfo.pSetLayouts        = &setLayout;
             check(vkAllocateDescriptorSets(device, &setInfo, &set), "vkAllocateDescriptorSets");
-            const VkDescriptorBufferInfo buffers[4] = {{constants, 0, VK_WHOLE_SIZE}, {work.buffer, 0, VK_WHOLE_SIZE}, {work.buffer, 0, VK_WHOLE_SIZE}, {activations.buffer, 0, VK_WHOLE_SIZE}};
+            const VkDescriptorBufferInfo buffers[4] = {{constants, 0, VK_WHOLE_SIZE}, {work.buffer, 0, VK_WHOLE_SIZE}, {kept != VK_NULL_HANDLE ? kept : work.buffer, 0, VK_WHOLE_SIZE}, {activations.buffer, 0, VK_WHOLE_SIZE}};
             VkWriteDescriptorSet         writes[4]{};
             for (std::uint32_t i = 0; i < 4; ++i) {
                 writes[i].sType           = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
@@ -2678,7 +2714,7 @@ namespace {
                     writes[i].pBufferInfo     = &buffers[i];
                 }
                 vkUpdateDescriptorSets(device, 3, writes, 0, nullptr);
-                if (work.buffer != VK_NULL_HANDLE) bindProgramSet(arena.buffer.buffer, arena.programSet);
+                if (work.buffer != VK_NULL_HANDLE) bindProgramSet(arena.buffer.buffer, arena.programSet, arena.ofHost ? passing.buffer.buffer : VK_NULL_HANDLE);
                 arenas.push_back(arena);
             }
             Arena&             arena  = arenas.back();

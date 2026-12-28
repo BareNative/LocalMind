@@ -114,6 +114,35 @@ const Scenario policy{"The device cache takes free slots first, then those of le
     });
 }};
 
+const Scenario recentUses{"What generated tokens used of late weighs more than what a prompt used, and less with time", [] {
+    given("a cache of one slot over a layer of four experts, one of which a prompt used often", [] {
+        then("a recording replays its admissions, before and after the recent uses are halved", [] {
+            routes::Start start;
+            start.layers = 1, start.experts = 4, start.expertsPerToken = 1, start.expertBytes = 1;
+            start.slots = 1, start.used = 1, start.owners = {0};
+            start.usage = {routes::recentUse / 2 + 50, 0, 0, 0};
+            const auto admitted = [&](bool ages) {
+                lm::expertcache::DeviceCache cache;
+                cache.configure(1, 4, 1);
+                cache.restore(start.owners, 1, 0);
+                routes::Recorder recorder;
+                recorder.begin(start);
+                const std::vector<std::uint32_t> order{2}, missed{0};
+                recorder.use(0, order, true);
+                if (ages) recorder.age();
+                const std::uint64_t worth  = 1 + routes::recentUse / (ages ? 2 : 1);
+                std::uint32_t       budget = 1;
+                const auto          taken  = cache.admit(0, order, missed, budget, [&](std::uint32_t key) { return key == 2 ? worth : start.usage[key]; });
+                recorder.admit(0, 0, order, missed, 1, taken);
+                expect(routes::replay(recorder.text()).differences == 0, "the replay weighs the experts alike");
+                return taken.size();
+            };
+            expect(admitted(false) == 1, "a fresh use outweighs them");
+            expect(admitted(true) == 0, "and no longer does once halved");
+        });
+    });
+}};
+
 const Scenario fixture{"A recording made with a device cache replays without a GPU, decision for decision", [] {
     given("the recording of the tiny checkpoint in tests/data, made with five device slots and an arena", [] {
         then("every decision of both caches is reproduced, and a changed one is found", [] {

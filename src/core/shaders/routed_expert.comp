@@ -5,7 +5,7 @@
 // LocalMind — shaders
 // Role: y = W x for a packed MXFP4 matrix of each routed expert of a program, those of one arena of the cache: two E2M1 codes per byte, one E8M0 scale per 32 weights.
 // Thread: GPU invocations (64 per workgroup) | Alloc: none
-// LLM: The arithmetic of matvec_mxfp4.comp, its expert found in the slots the router wrote
+// LLM: The arithmetic of matvec_mxfp4.comp, its expert found in the slots the router wrote. What it keeps of an expert must be every word of it, over its two matrices: the copy then serves as the expert (docs/adr/0113)
 
 #version 450
 layout(local_size_x = 64) in;
@@ -16,6 +16,8 @@ layout(constant_id = 1) const uint activationAt = 0u;
 layout(std430, set = 0, binding = 0) readonly buffer Weights { uint w[]; };   // one arena of expert slots
 layout(std430, set = 0, binding = 0) readonly buffer Blocks { uvec4 w4[]; };   // the same, 32 codes at a time
 layout(std430, set = 0, binding = 1) buffer Work { float s[]; };
+layout(std430, set = 0, binding = 2) writeonly buffer Kept { uint k[]; };   // slots of the device, for the experts of the host it keeps
+layout(std430, set = 0, binding = 2) writeonly buffer KeptBlocks { uvec4 k4[]; };
 layout(std430, set = 0, binding = 3) readonly buffer Activation { uint a[]; };   // lm::kernels::clampedRelu2 of every positive BF16 value
 layout(push_constant) uniform Parameters {
     uint rows;
@@ -30,6 +32,7 @@ layout(push_constant) uniform Parameters {
     uint outputAt;      // rows floats per expert
     uint slotsAt;       // the slot of each expert
     uint mode;          // 1: BF16 rounding, the activation of the experts, BF16 rounding
+    uint keptAt;        // where each expert is kept as it is read, a slot of Kept or none; 0: nowhere
 } p;
 
 const float E2M1[16] = float[16](0.0, 0.5, 1.0, 1.5, 2.0, 3.0, 4.0, 6.0, -0.0, -0.5, -1.0, -1.5, -2.0, -3.0, -4.0, -6.0);
@@ -69,6 +72,13 @@ void main() {
     const uint share    = (words + 63u) / 64u;
     const uint begin = min(words, me * share), end = min(words, begin + share);
     const uint input_ = p.inputAt + expert * p.inputStride;
+    const uint keptIn = p.keptAt == 0u ? 0xFFFFFFFFu : floatBitsToUint(s[p.keptAt + expert]);
+    const bool keeps  = keptIn != 0xFFFFFFFFu;
+    const uint into   = keeps ? keptIn * p.slotWords : 0u;
+    if (keeps)
+        for (uint r = 0u; r < rows; ++r)
+            // A word of scales goes with the row of its first byte.
+            for (uint i = ((firstRow + r) * p.groups + 3u) / 4u + me, end = ((firstRow + r + 1u) * p.groups + 3u) / 4u; i < end; i += 64u) k[into + p.scaleBase + i] = w[base + p.scaleBase + i];
     for (uint r = 0u; r < rows; ++r) {
         const uint codes  = base + p.codeBase + (firstRow + r) * words;
         const uint scales = (firstRow + r) * p.groups;
@@ -76,12 +86,14 @@ void main() {
         if (inTurn)
             for (uint g = me; g < p.groups; g += 64u) {
                 const uvec4 block = w4[codes / 4u + g];
+                if (keeps) k4[(codes - base + into) / 4u + g] = block;
                 const uint  xi    = input_ + g * 32u;
                 sum += (eight(block.x, xi) + eight(block.y, xi + 8u) + eight(block.z, xi + 16u) + eight(block.w, xi + 24u)) * scaleOf(base + p.scaleBase, scales + g);
             }
         else
             for (uint i = begin; i < end; ++i) {
                 const float scale = scaleOf(base + p.scaleBase, scales + (i >> 2));
+                if (keeps) k[codes - base + into + i] = w[codes + i];
                 if (scale == 0.0) continue;
                 sum += eight(w[codes + i], input_ + i * 8u) * scale;
             }
