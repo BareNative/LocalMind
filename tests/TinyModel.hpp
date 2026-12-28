@@ -43,6 +43,7 @@ struct Shape {
     std::string pattern = "M-*EME*-";
     bool        scattered = false;   // another tensor between the two matrices of each expert
     bool        variedScales = false;   // a scale drawn for each block of the scaled matrices, instead of one for all
+    bool        coarse = false;   // BF16 values with few digits, that whole numbers on one byte hold too (LoadOptions::wholeTrunk)
     /// A vision tower of one layer, and a tokeniser that cuts images into patches of 2 pixels merged two by two, 16 pixels at
     /// most. The vocabulary must then be `visionVocabulary`.
     bool        vision = false;
@@ -146,7 +147,11 @@ private:
     void half(const std::string& name, const std::vector<std::size_t>& shape, float spread, float centre = 0) {
         std::uniform_real_distribution<float> draw(centre - spread, centre + spread);
         std::vector<std::uint16_t>            values(elements(shape));
-        for (auto& v : values) v = static_cast<std::uint16_t>(std::bit_cast<std::uint32_t>(draw(random)) >> 16);
+        const float step = std::ldexp(1.0F, std::ilogb(std::fabs(centre) + spread) - 5);   // the draws are at most 64 of them
+        for (auto& v : values) {
+            const float drawn = draw(random);
+            v                 = static_cast<std::uint16_t>(std::bit_cast<std::uint32_t>(s.coarse ? std::nearbyint(drawn / step) * step : drawn) >> 16);
+        }
         add(name, "BF16", shape, values.data(), values.size() * 2);
     }
     void full(const std::string& name, const std::vector<std::size_t>& shape, float spread, float centre = 0) {

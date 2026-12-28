@@ -3,7 +3,7 @@
 // Created: 2026-12-19
 //
 // LocalMind — shaders
-// Role: y = W x for one vector, or a few that read W once; W is a matrix held as FP8: one E4M3 code per weight and one power-of-two scale per 32 weights of a row.
+// Role: y = W x for one vector, or a few that read W once; W is a matrix held as FP8: one E4M3 code per weight and one power-of-two scale per 32 weights of a row. WHOLE: the codes are whole numbers (docs/adr/0120).
 // Thread: GPU invocations (64 per workgroup) | Alloc: none
 // LLM: Same pairs, same order and same expression as matvec_bf16.comp: on the same weights the two must give the same bits (matvecFp8)
 
@@ -14,6 +14,7 @@ layout(local_size_x = 64) in;
 layout(constant_id = 2) const uint ROWS = 64u;   // of the matrix, that a workgroup computes: at most 64. Free: it changes no bit
 layout(constant_id = 3) const bool inTurn = false;   // the columns, sixteen for each invocation; else a range for each. Part of the arithmetic: the order of the sums (docs/adr/0083)
 layout(constant_id = 4) const uint TOKENS = 1u;   // whose inputs a workgroup takes, the weights read once: ROWS * TOKENS is at most 64. Free too
+layout(constant_id = 5) const bool WHOLE = false;   // the codes are whole numbers from -127 to 127 (lm::kernels::packWhole8), not E4M3
 layout(constant_id = 0) const uint HALTABLE = 0u;   // of a program that stops at its flag
 layout(std430, set = 0, binding = 0) readonly buffer Weights { uint w[]; };
 layout(std430, set = 0, binding = 0) readonly buffer Blocks { uvec4 w4[]; };   // the same, sixteen codes at a time
@@ -28,12 +29,14 @@ layout(push_constant) uniform Parameters {
     uint rounded;        // 1: the results to BF16
     uint inputStride;    // between two tokens, when there are several
     uint outputStride;
+    uint skipped;        // rows at the end of the matrix that are not computed: `rows` also tells where the scales are
 } p;
 
 shared float partial[ROWS * TOKENS * 64u];   // [row][token][invocation]: 16 KiB at most, what every Vulkan device provides
 
 // The value of an E4M3 code in the low byte: below 8 a subnormal, a multiple of 2^-9; above, only the bias moves.
 float value(uint code) {
+    if (WHOLE) return float(bitfieldExtract(int(code), 0, 8));
     const uint magnitude = code & 0x7Fu;
     const uint bits = magnitude < 8u ? floatBitsToUint(float(magnitude) * 0.001953125) : (magnitude << 20u) + (120u << 23u);
     return uintBitsToFloat(bits | ((code & 0x80u) << 24u));
@@ -54,7 +57,7 @@ void main() {
     if (HALTABLE != 0u && floatBitsToUint(x[0]) != 0u) return;
     const uint me       = gl_LocalInvocationID.x;
     const uint firstRow = gl_WorkGroupID.x * ROWS;
-    const uint rows     = min(ROWS, p.rows - firstRow);
+    const uint rows     = min(ROWS, p.rows - p.skipped - firstRow);
     const uint pairs    = p.columns / 2u;
     const uint share    = (pairs + 63u) / 64u;
     const uint begin = min(pairs, me * share), end = min(pairs, begin + share);

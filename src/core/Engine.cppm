@@ -75,6 +75,10 @@ struct LoadOptions {
     /// Hold the trunk matrices that carry FP8 scales on one byte per weight, on the CPU and on the device. Off: their
     /// FP8 rounding in BF16, twice the size and the same bits - the reference the packed products are compared with.
     bool packedTrunk = true;
+    /// Hold on the device, on one byte per weight, the matrices of the trunk and the head that the checkpoint keeps in BF16: whole numbers
+    /// that share a power of two by 32 (docs/adr/0120). They take half the memory and are read twice as fast, but they are rounded, so the
+    /// outputs differ. The host keeps them in BF16. Off: BF16 everywhere, the reference.
+    bool wholeTrunk = false;
     /// With a device: chain the steps of a sublayer there, in one submission, the recurrent state staying in its memory
     /// (docs/adr/0018). Off: only the products run on the device, the steps between them on the host - the reference.
     bool devicePrograms = true;

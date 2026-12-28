@@ -135,6 +135,9 @@ const std::vector<Setting>& all() {
                      .type = Type::boolean, .part = Part::ram, .fallback = true, .needsExperts = true,
                      .flag = "packed-trunk", .flagHelp = "on or off: hold the FP8 matrices of the trunk on one byte per weight",
                      .tries = {false}});
+        s.push_back({.id = "wholeTrunk", .label = "Attention et tête sur un octet", .description = "Arrondir sur la carte les matrices que le modèle garde en BF16 : la moitié de la place, une génération plus rapide, des réponses un peu différentes.",
+                     .type = Type::boolean, .results = Results::different, .part = Part::vram, .fallback = false, .needsGpu = true, .needsExperts = true,
+                     .flag = "whole-trunk", .flagHelp = "on or off: round the BF16 matrices of the trunk to one byte per weight on the device (Vulkan; faster, the outputs differ)"});
         s.push_back({.id = "devicePrograms", .label = "Programmes GPU", .description = "Enchaîner sur le GPU les étapes d'une sous-couche en une soumission, au lieu de n'y faire que les produits.",
                      .type = Type::boolean, .results = Results::tolerance, .part = Part::gpu, .fallback = true, .needsGpu = true, .needsExperts = true,
                      .flag = "device-programs", .flagHelp = "on or off: chain the steps of a sublayer on the device",

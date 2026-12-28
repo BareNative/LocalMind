@@ -1417,14 +1417,19 @@ void reorderedProducts(lm::compute::Device& device) {
     const std::uint32_t xAt = 8, wovenAt = xAt + inputStride * most + 1, yAt = wovenAt + Program::wovenFloats(most, columns);   // an address no shader could load from
     device.reserveWorkingMemory(yAt + (rowsOf[1] + 5) * most);
     for (const std::uint32_t rows : rowsOf)
-        for (int k = 0; k < 2; ++k) {
-            const auto                weights = halves(random, std::size_t{rows} * columns, 0.5F);
+        for (int k = 0; k < (device.takesWhole8() ? 3 : 2); ++k) {
+            auto                      weights = halves(random, std::size_t{rows} * columns, 0.5F);
             std::vector<std::uint8_t> codes(std::size_t{rows} * columns), exponents(codes.size() / 32);
             for (auto& c : codes) c = static_cast<std::uint8_t>(random());
             for (auto& c : codes)
                 if ((c & 0x7F) == 0x7F) c &= 0xF0;
             for (auto& e : exponents) e = static_cast<std::uint8_t>(random() % 7 == 0 ? 0 : 118 + random() % 10);
-            const auto id = k == 0 ? device.addMatrix(weights.data(), rows, columns) : device.addMatrixFp8(codes.data(), exponents.data(), rows, columns);
+            std::vector<std::int8_t> numbers(k == 2 ? codes.size() : 0);
+            if (k == 2) {   // the weights become what the whole numbers stand for, which BF16 holds: the products of the CPU are those of BF16
+                expect(lm::kernels::packWhole8(weights.data(), rows, columns, numbers.data(), exponents.data()), "ordinary weights fit");
+                for (std::size_t i = 0; i < numbers.size(); ++i) weights[i] = static_cast<std::uint16_t>(std::bit_cast<std::uint32_t>(std::ldexp(static_cast<float>(numbers[i]), exponents[i / 32] - 127)) >> 16);
+            }
+            const auto id = k == 0 ? device.addMatrix(weights.data(), rows, columns) : k == 1 ? device.addMatrixFp8(codes.data(), exponents.data(), rows, columns) : device.addMatrixWhole8(numbers.data(), exponents.data(), rows, columns);
             // Tokens `first` to `first` + n of x, in one step.
             const auto products = [&](std::uint32_t first, std::uint32_t n, std::uint32_t gap, bool rounded, bool reordered) {
                 const std::uint32_t out = rows + gap;
@@ -1443,7 +1448,7 @@ void reorderedProducts(lm::compute::Device& device) {
             const auto         all = products(0, most, 5, false, true);
             std::vector<float> expected(std::size_t{rows + 5} * most, 0.0F);
             for (std::uint32_t t = 0; t < most; ++t) {
-                if (k == 0) matvecBf16(weights.data(), rows, columns, x.data() + std::size_t{t} * inputStride, expected.data() + std::size_t{t} * (rows + 5));
+                if (k != 1) matvecBf16(weights.data(), rows, columns, x.data() + std::size_t{t} * inputStride, expected.data() + std::size_t{t} * (rows + 5));
                 else matvecFp8(codes.data(), exponents.data(), rows, columns, x.data() + std::size_t{t} * inputStride, expected.data() + std::size_t{t} * (rows + 5));
             }
             expect(difference(expected.data(), all.data(), all.size()) < 1e-4, "the products of the CPU for every token, and nothing between two outputs");
@@ -1457,6 +1462,19 @@ void reorderedProducts(lm::compute::Device& device) {
             auto rounded = all;
             for (auto& v : rounded) v = roundBf16(v);
             expect(same(products(0, most, 5, true, true), rounded), "rounded in the step as roundBf16 rounds");
+            for (const std::uint32_t some : {128U, 77U, rows - 3}) {   // the drafter chooses among the first tokens of the vocabulary
+                if (k == 1) break;   // which no FP8 matrix holds
+                std::vector<float>      few(some + 1), whole(rows);
+                Program                 program;
+                program.upload(x.data(), xAt, columns);
+                program.zero(yAt, some + 1);
+                program.matvec(id, xAt, yAt, false, some);
+                program.download(yAt, few.data(), some + 1);
+                program.matvec(id, xAt, yAt + some + 1);
+                program.download(yAt + some + 1, whole.data(), rows);
+                device.run(program);
+                expect(few.back() == 0.0F && same(std::span(few).first(some), std::span(whole).first(some)), "the first rows alone, and nothing after them");
+            }
 
             for (const float flag : {0.0F, 1.0F}) {   // in a program that stops at its flag
                 std::vector<float> given(all.size(), 1.0F);
@@ -1476,7 +1494,7 @@ void reorderedProducts(lm::compute::Device& device) {
 }
 
 const Scenario gpuReorderedProducts{"The products of a prompt on a GPU give a token the same bits in any chunk", [] {
-    given("every Vulkan adapter, matrices of BF16 and of FP8, and chunks of one to seventy tokens", [] {
+    given("every Vulkan adapter, matrices of BF16, of FP8 and of whole numbers, and chunks of one to seventy tokens", [] {
         then("they are the products of the CPU, and depend neither on the place of a token nor on those beside it", [&] { onEveryAdapter(reorderedProducts); });
     });
 }};

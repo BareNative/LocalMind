@@ -699,7 +699,7 @@ namespace {
         double                                            conversionSeconds = 0;
         std::vector<std::vector<std::uint16_t>>           owned;    // FP8-rounded matrices in BF16
         std::vector<std::vector<std::uint8_t>>            owned8;   // ... or on one byte per weight: codes then exponents
-        bool                                              packedTrunk = true;
+        bool                                              packedTrunk = true, wholeTrunk = false;
         std::uint64_t                                     matrixBytesOnDevice = 0;
         std::unique_ptr<compute::Device>                  device;
         compute::Api deviceApi = compute::Api::vulkan;   // what drives it
@@ -1319,6 +1319,7 @@ namespace {
         quantize       = options.trainedQuantization;
         integerExperts = options.integerExperts;
         packedTrunk    = options.packedTrunk;
+        wholeTrunk     = options.wholeTrunk;
         devicePrograms = options.devicePrograms;
         deviceCachePositions = options.deviceCachePositions;
         kernels::setThreads(options.threads);
@@ -1681,12 +1682,21 @@ namespace {
     // --- Building blocks --------------------------------------------------------------------------------------------
 
     void NemoChonk::upload(Matrix& m, std::uint64_t& budget) {
-        const std::uint64_t bytes = m.bytes();
-        if ((m.data == nullptr && !m.packed()) || bytes > budget || m.columns % 8 != 0) return;
+        if ((m.data == nullptr && !m.packed()) || m.columns % 8 != 0) return;
+        std::uint64_t taken = std::uint64_t{m.rows} * (m.columns + m.columns / 32);
         try {
-            m.onDevice = m.packed() ? device->addMatrixFp8(m.codes, m.exponents, m.rows, m.columns) : device->addMatrix(m.data, m.rows, m.columns);
-            budget -= bytes;
-            matrixBytesOnDevice += bytes;
+            if (wholeTrunk && !m.packed() && m.columns % 32 == 0 && taken <= budget && device->takesWhole8()) {
+                std::vector<std::int8_t>  codes(m.rows * m.columns);
+                std::vector<std::uint8_t> exponents(codes.size() / 32);
+                if (kernels::packWhole8(m.data, m.rows, m.columns, codes.data(), exponents.data())) m.onDevice = device->addMatrixWhole8(codes.data(), exponents.data(), m.rows, m.columns);
+            }
+            if (!m.onDevice.valid()) {
+                taken = m.bytes();
+                if (taken > budget) return;
+                m.onDevice = m.packed() ? device->addMatrixFp8(m.codes, m.exponents, m.rows, m.columns) : device->addMatrix(m.data, m.rows, m.columns);
+            }
+            budget -= taken;
+            matrixBytesOnDevice += taken;
             ++matricesOnDevice;
         }
         catch (const std::exception&) {

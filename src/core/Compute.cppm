@@ -95,7 +95,7 @@ public:
     void save(Address from, StoreId store, std::uint32_t offset, std::uint32_t count) { add({.kind = Kind::save, .store = store, .at = {from, offset}, .count = count}); }
     void restore(StoreId store, std::uint32_t offset, Address to, std::uint32_t count) { add({.kind = Kind::restore, .store = store, .at = {offset, to}, .count = count}); }
     /// y = W x, both in the working memory. `rounded`: each result to BF16, the bits of a roundBf16 step that would follow, without
-    /// its dispatch and the barrier before it. `rows`, when not zero: only the first ones, of a BF16 matrix.
+    /// its dispatch and the barrier before it. `rows`, when not zero: only the first ones, of a matrix in BF16 or in whole numbers.
     void matvec(MatrixId matrix, Address x, Address y, bool rounded = false, std::uint32_t rows = 0) {
         add({.kind = Kind::matvec, .matrix = matrix, .at = {x, y, rounded ? 1U : 0U}, .count = rows});
     }
@@ -323,6 +323,10 @@ public:
     /// The same for a matrix held as FP8 (lm::kernels::packFp8): rows x columns codes and rows x columns / 32 scale
     /// exponents. `columns` must be a multiple of 32. Its products give the bits of those of the same weights in BF16.
     virtual MatrixId addMatrixFp8(const std::uint8_t* codes, const std::uint8_t* exponents, std::size_t rows, std::size_t columns) = 0;
+    /// The same for a matrix held as whole numbers on one byte (lm::kernels::packWhole8), laid out as FP8 is. Its products give the bits of
+    /// those of the same numbers in BF16, which holds them all. Only a device that takesWhole8() has them.
+    virtual bool     takesWhole8() const { return false; }
+    virtual MatrixId addMatrixWhole8(const std::int8_t*, const std::uint8_t*, std::size_t, std::size_t) { throw std::runtime_error("this device has no products of whole numbers"); }
     /// The same for a matrix of GGUF blocks, as the file holds them (rows one after the other, `columns` a whole number of blocks). Its
     /// products are those of lm::kernels::matvecQuant up to the order of the sums.
     virtual MatrixId addMatrixBlocks(BlockFormat format, const std::uint8_t* blocks, std::size_t rows, std::size_t columns) = 0;

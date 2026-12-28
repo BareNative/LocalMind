@@ -60,6 +60,7 @@ void apply(const settings::Values& values, LoadOptions& options) {
     if (const auto v = values.get("mtp"); v.isString() && v.str() != "auto") options.drafter = v.str() == "on";
     boolean("prefetch", options.prefetch);
     boolean("packedTrunk", options.packedTrunk);
+    boolean("wholeTrunk", options.wholeTrunk);
     boolean("devicePrograms", options.devicePrograms);
     boolean("fp8Emulation", options.trainedQuantization);
     boolean("integerExperts", options.integerExperts);
@@ -84,6 +85,7 @@ Json inUse(const LoadOptions& options) {
         .set("mtp", options.drafter ? "on" : "off")
         .set("prefetch", options.prefetch)
         .set("packedTrunk", options.packedTrunk)
+        .set("wholeTrunk", options.wholeTrunk)
         .set("devicePrograms", options.devicePrograms)
         .set("fp8Emulation", options.trainedQuantization)
         .set("integerExperts", options.integerExperts);
