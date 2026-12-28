@@ -17,7 +17,7 @@ La configuration donnée est la référence ; `--against` en fait le candidat. L
 
 - **six prompts** : documentation en français, messages de commit en anglais, code C++ ; chacun à 2 077 et à 11 439 jetons, format de conversation compris ;
 - **la suite de chaque texte** dans sa source, 128 jetons que le prompt ne contient pas ;
-- **54 questions** à réponse courte, 18 par famille, dont 30 ajoutées par la version 2 ([ADR 0129](../adr/0129-ajouter-trente-questions-au-travail-fige.md)), dont la réponse se vérifie sans juge : la dernière ligne l'annonce, sans autre proposition derrière ;
+- **54 questions** à réponse courte, 18 par famille, dont 30 ajoutées par la version 2 ([ADR 0130](../adr/0130-ajouter-trente-questions-au-travail-fige.md)), dont la réponse se vérifie sans juge : la dernière ligne l'annonce, sans autre proposition derrière ;
 - **le décodage** : température 0, 256 jetons par réponse, 1 024 par question avec un raisonnement `low` ;
 - **la révision de référence** et **les marges**.
 
@@ -178,7 +178,7 @@ Le prompt se lit maintenant avec les experts de l'[ADR 0128](../adr/0128-calcule
 
 Les chiffres sont dans [`donnees/justesse-2026-12-28.json`](donnees/justesse-2026-12-28.json).
 
-Avec les 30 questions de la version 2 du travail ([ADR 0129](../adr/0129-ajouter-trente-questions-au-travail-fige.md)), posées aux deux mêmes moteurs et jugées de la même façon, le verdict sur les 60 textes est **`pass`** :
+Avec les 30 questions de la version 2 du travail ([ADR 0130](../adr/0130-ajouter-trente-questions-au-travail-fige.md)), posées aux deux mêmes moteurs et jugées de la même façon, le verdict sur les 60 textes est **`pass`** :
 
 | | Strata | Vulkan, avec ces produits | Permis |
 |---|---:|---:|---:|
@@ -190,7 +190,7 @@ Avec les 30 questions de la version 2 du travail ([ADR 0129](../adr/0129-ajouter
 
 ```sh
 python3 tools/bench/engine_pairs.py answers bras.json --added --out reponses.json
-python3 tools/bench/engine_pairs.py quality juge.json --earlier docs/inference/donnees/justesse-2026-12-28.json --reference strata --candidate vulkan
+python3 tools/bench/engine_pairs.py quality juge.json --earlier docs/inference/donnees/justesse-2026-12-28.json --control controle.json --reference strata --candidate vulkan
 ```
 
 Les chiffres sont dans [`donnees/justesse-2026-12-28-60-textes.json`](donnees/justesse-2026-12-28-60-textes.json). C'est un second examen, décidé après un premier verdict indécis : il laisse un peu plus de place au hasard qu'un seul.

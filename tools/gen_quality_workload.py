@@ -71,7 +71,7 @@ TASKS = [
     ("code", "What does this Python program print?\n\ns = 'interlacing'\nprint(s[2:9:3])", ["tli"]),
     ("code", "In C++, std::vector<int> v{1, 2, 3, 4}; std::rotate(v.begin(), v.begin() + 1, v.end()); What is v[3]?", ["1"]),
     ("code", "What does this SQL query return on a table t whose column a holds 1, NULL, 3, NULL, 5? SELECT COUNT(a) FROM t;", ["3"]),
-    # Version 2, written before any engine was asked them (docs/adr/0129): those above, and what they are asked, do not change.
+    # Version 2, written before any engine was asked them (docs/adr/0130): those above, and what they are asked, do not change.
     ("french", "Un cycliste parcourt 36 km en 1 h 30. Quelle est sa vitesse moyenne en km/h ? Donne le nombre seul.", ["24"]),
     ("french", "Quel est le féminin de l'adjectif « malin » ?", ["maligne"]),
     ("french", "Conjugue « résoudre » à la troisième personne du pluriel du présent de l'indicatif. Donne le verbe seul, sans pronom.", ["résolvent"]),

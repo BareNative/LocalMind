@@ -201,15 +201,19 @@ class Comparison(unittest.TestCase):
         whole = self.judged()
         part = lambda document, first: {**document, "texts": [t for t in document["texts"] if (t["name"] in kept) == first]}
         earlier, later = {**part(whole, True), "answersTo": content, "workload": {"version": 1}}, part(whole, False)
-        both = pairs.with_earlier(later, earlier, ("other", "mine"))
+        control = {**later, "texts": earlier["texts"][:2]}
+        both = pairs.with_earlier(later, earlier, ("other", "mine"), control)
         self.assertEqual(pairs.as_good(both, "other", "mine")["texts"], 60)
         self.assertEqual(pairs.as_good(both, "other", "mine")["verdict"], "pass")
         self.assertIn("not judged", pairs.as_good(later, "other", "mine")["undecided"][0])
         other = [{**a, "executableSha256": "another"} for a in earlier["arms"]]
         for wrong, why in (({"arms": other}, "not the same engine"), ({"answersTo": "0"}, "extends"), ({"cancelled": True}, "extends"), ({"judge": {"inUse": {**pairs.REFERENCE_PATH, "device": "gpu"}}}, "another device"),
                            ({"context": {"model": {**CHECKPOINT, "revision": "2"}}}, "another model"), ({"context": {}}, "another model")):
-            self.assertRaisesRegex(SystemExit, why, pairs.with_earlier, later, {**earlier, **wrong}, ("other", "mine"))
-        self.assertRaisesRegex(SystemExit, "judged twice", pairs.with_earlier, whole, earlier, ("other", "mine"))
+            self.assertRaisesRegex(SystemExit, why, pairs.with_earlier, later, {**earlier, **wrong}, ("other", "mine"), control)
+        self.assertRaisesRegex(SystemExit, "judged twice", pairs.with_earlier, whole, earlier, ("other", "mine"), control)
+        off = [{**control["texts"][0], "regret": control["texts"][0]["regret"] + 1e-9}]
+        for wrong, why in (({"texts": off}, "does not give"), ({"texts": []}, "does not give"), ({"context": {**later["context"], "build": "another"}}, "not by the later judge")):
+            self.assertRaisesRegex(SystemExit, why, pairs.with_earlier, later, earlier, ("other", "mine"), {**control, **wrong})
 
     def test_every_prompt_and_question_is_asked_for_the_judge(self):
         with tempfile.TemporaryDirectory() as directory:

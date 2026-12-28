@@ -47,7 +47,7 @@ Aucun écart mesuré ne dépasse sa marge, mais le haut de l'intervalle du regre
 maintenant jusqu'à la limite de 1 024 jetons, comme HIP le 27 décembre. Sur ces 30 textes, ce chemin n'est
 donc pas départagé.
 
-Trente questions ont ensuite été ajoutées au travail figé, écrites avant qu'un moteur les lise, pour un seul examen de plus et aux mêmes marges ([ADR 0129](0129-ajouter-trente-questions-au-travail-fige.md)).
+Trente questions ont ensuite été ajoutées au travail figé, écrites avant qu'un moteur les lise, pour un seul examen de plus et aux mêmes marges ([ADR 0130](0130-ajouter-trente-questions-au-travail-fige.md)).
 Verdict sur les 60 textes : **`pass`**.
 
 | | Strata | Vulkan, avec ces produits | Permis |
