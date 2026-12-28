@@ -106,7 +106,7 @@ double Distribution::probability(std::int32_t token) const {
 }
 
 std::size_t placeOfLargest(std::span<const float> values) {
-    if (values.empty() || std::isnan(values.front())) return 0;   // as std::max_element: nothing is found larger than it
+    if (values.empty() || std::isnan(values.front())) return 0;   // as a search from first to last: nothing is found larger than it
     constexpr std::size_t lanes = 32;
     float                 largest[lanes];
     std::fill_n(largest, lanes, values.front());   // so that a NaN further on is passed over, in every lane

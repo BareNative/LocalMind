@@ -500,7 +500,7 @@ const Scenario tinyRollBack{"Tokens read together can be taken back", [] {
 
 const Scenario largestLogit{"The most likely token is the first of the largest logits", [] {
     given("logits of every length around the lanes of the search, with ties, negative values and some that are not numbers", [&] {
-        then("its place is the one std::max_element gives", [&] {
+        then("its place is the one a search from first to last gives", [&] {
             std::mt19937_64 random(5);
             bool            same = true;
             for (std::size_t size = 1; size <= 200; ++size)
@@ -508,7 +508,12 @@ const Scenario largestLogit{"The most likely token is the first of the largest l
                     std::vector<float> values(size);
                     for (auto& v : values) v = static_cast<float>(random() % 9) - 12.0F;   // few values: most lists have ties
                     if (round % 4 == 0) values[random() % size] = std::numeric_limits<float>::quiet_NaN();
-                    same = same && lm::engine::placeOfLargest(values) == static_cast<std::size_t>(std::ranges::max_element(values) - values.begin());
+                    // One value after the other, as the rule reads. std::max_element promises nothing of a list with a NaN: that of MSVC,
+                    // many values at a time, gives another place.
+                    std::size_t largest = 0;
+                    for (std::size_t i = 1; i < size; ++i)
+                        if (values[i] > values[largest]) largest = i;
+                    same = same && lm::engine::placeOfLargest(values) == largest;
                 }
             expect(same, "for every list");
         });
