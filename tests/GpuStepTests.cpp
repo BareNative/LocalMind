@@ -50,7 +50,7 @@ namespace {
 
 /// Runs `check` on every Vulkan adapter, software ones only on request, and on every Metal, HIP, CUDA and Direct3D 12 device, and says how it went: the scenario
 /// is skipped without either, and fails on request without a software adapter. `bindingRange` is a limit of Vulkan alone.
-void onEveryAdapter(void (*check)(lm::compute::Device&), std::uint64_t bindingRange = 0) {
+void onEveryAdapter(const std::function<void(lm::compute::Device&)>& check, std::uint64_t bindingRange = 0) {
     const bool softwareGpu    = std::getenv("LOCALMIND_TEST_SOFTWARE_GPU") != nullptr;
     int        tested         = 0;
     int        softwareTested = 0;
@@ -1211,10 +1211,12 @@ const Scenario gpuRoutedSublayer{"Routed experts in one GPU program compute what
 
 /// Experts computed each once for all the tokens that chose it, against the same experts computed token by token (routedProducts).
 template <std::uint32_t experts, std::uint32_t latent, std::uint32_t hidden, std::uint32_t tokens, bool rounded = true>
-void groupedExperts(lm::compute::Device& device) {
+void groupedExperts(lm::compute::Device& device, bool pairs = true, std::vector<float>* reorderedBits = nullptr) {
     constexpr std::uint32_t chosen = 5, uses = tokens * chosen;
     std::mt19937 random(29);
     device.configureExperts(latent, hidden, 4.0F, rounded, experts, false);
+    device.pairExperts(pairs);
+    expect(device.pairsExperts() == (pairs && device.canPairExperts()) && (!device.canPairExperts() || (rounded && device.reorderedProducts())), "the experts are decoded by pairs only when asked, by the products that can");
     if (!device.groupedExperts(latent, hidden)) {
         std::printf("grouped experts: not on this device\n");
         return;
@@ -1292,6 +1294,7 @@ void groupedExperts(lm::compute::Device& device) {
     expect(std::ranges::equal(few, std::span(expected).first(few.size())), "whichever tokens share its group");
     const auto reordered = together(tokens, false, 0, true);
     expect(difference(expected.data(), reordered.data(), reordered.size()) < 1e-4, "with sums in the order of the device, the same values within a tolerance");
+    if (reorderedBits != nullptr) *reorderedBits = reordered;
     if (!device.reorderedProducts() || !rounded) expect(reordered == expected, "and the same bits on a device without such products, or for activations that BF16 does not hold");
     for (const std::uint32_t some : {1U, 3U, tokens - 1}) {
         const auto part = together(some, false, 0, true);
@@ -1318,10 +1321,19 @@ void groupedExperts(lm::compute::Device& device) {
 
 const Scenario gpuGroupedExperts{"Experts grouped by token in a GPU program give each token the bits it has alone", [] {
     given("every Vulkan adapter, experts in its cache and in the memory of the host, and tokens that share them", [] {
-        then("a token gets the same bits whatever it is grouped with", [&] { onEveryAdapter(groupedExperts<24, 64, 96, 70>); });
-        then("nor how many times the room of the experts of the host is filled", [&] { onEveryAdapter(groupedExperts<150, 64, 96, 70>); });
-        then("nor when their activations are not rounded to FP8", [&] { onEveryAdapter(groupedExperts<24, 64, 96, 70, false>); });
-        then("nor does it matter that a binding holds a single expert", [&] { onEveryAdapter(groupedExperts<6, 1024, 768, 20>, std::uint64_t{1} << 20); });
+        then("a token gets the same bits whatever it is grouped with", [&] { onEveryAdapter([](lm::compute::Device& device) { groupedExperts<24, 64, 96, 70>(device); }); });
+        then("nor whether their weights are decoded two at a time, where the device can", [&] {
+            std::vector<std::vector<float>> byPairs, oneByOne;
+            onEveryAdapter([&](lm::compute::Device& device) {
+                groupedExperts<24, 64, 96, 70>(device, true, &byPairs.emplace_back());
+                std::printf("grouped experts: decoded %s\n", device.pairsExperts() ? "by pairs" : "one by one");
+            });
+            onEveryAdapter([&](lm::compute::Device& device) { groupedExperts<24, 64, 96, 70>(device, false, &oneByOne.emplace_back()); });
+            expect(byPairs == oneByOne, "the same bits either way, on every adapter");
+        });
+        then("nor how many times the room of the experts of the host is filled", [&] { onEveryAdapter([](lm::compute::Device& device) { groupedExperts<150, 64, 96, 70>(device); }); });
+        then("nor when their activations are not rounded to FP8", [&] { onEveryAdapter([](lm::compute::Device& device) { groupedExperts<24, 64, 96, 70, false>(device); }); });
+        then("nor does it matter that a binding holds a single expert", [&] { onEveryAdapter([](lm::compute::Device& device) { groupedExperts<6, 1024, 768, 20>(device); }, std::uint64_t{1} << 20); });
     });
 }};
 

@@ -424,6 +424,12 @@ public:
     virtual bool          reorderedProducts() const { return false; }
     /// Whether a program can compute a float expert of these sizes for several tokens at once (Program::groupedProducts).
     virtual bool          groupedExperts(std::size_t, std::size_t) const { return false; }
+    /// Whether the reordered groupedProducts() can also decode the weights two at a time: the same bits, faster or slower with the device
+    /// (docs/adr/0140). Known after configureExperts().
+    virtual bool          canPairExperts() const { return false; }
+    /// Has them do so, where they can, in the programs recorded from now on. They do until told not to.
+    virtual void          pairExperts(bool) {}
+    virtual bool          pairsExperts() const { return false; }
     /// Whether a program can compute experts its router did not choose (Program::route, `imposed`).
     virtual bool          imposesRoutes() const { return false; }
     virtual std::uint32_t expertSlots() const = 0;

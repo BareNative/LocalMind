@@ -61,6 +61,7 @@ void apply(const settings::Values& values, LoadOptions& options) {
     boolean("prefetch", options.prefetch);
     boolean("packedTrunk", options.packedTrunk);
     boolean("wholeTrunk", options.wholeTrunk);
+    if (const auto v = values.get("pairedExperts"); v.isString() && v.str() != "auto") options.pairedExperts = v.str() == "on";
     boolean("devicePrograms", options.devicePrograms);
     boolean("fp8Emulation", options.trainedQuantization);
     boolean("integerExperts", options.integerExperts);
@@ -86,6 +87,7 @@ Json inUse(const LoadOptions& options) {
         .set("prefetch", options.prefetch)
         .set("packedTrunk", options.packedTrunk)
         .set("wholeTrunk", options.wholeTrunk)
+        .set("pairedExperts", !options.pairedExperts ? "auto" : *options.pairedExperts ? "on" : "off")
         .set("devicePrograms", options.devicePrograms)
         .set("fp8Emulation", options.trainedQuantization)
         .set("integerExperts", options.integerExperts);
@@ -95,6 +97,7 @@ Json inUse(const LoadOptions& options, const Engine& engine) {
     LoadOptions actual = options;
     if (const auto api = engine.description()["backend"].asString(); compute::nameOf(compute::apiNamed(api)) == api) actual.deviceApi = compute::apiNamed(api);
     actual.rowsPerGroup = static_cast<std::uint32_t>(engine.description()["rowsPerGroup"].asInt(actual.rowsPerGroup));
+    if (const auto paired = engine.description()["pairedExperts"]; paired.isBool()) actual.pairedExperts = paired.asBool();
     for (std::size_t m = 0; m < std::size(missingExpertsNames); ++m)
         if (engine.description()["missingExperts"].asString() == missingExpertsNames[m]) actual.missingExperts = static_cast<MissingExperts>(m);
     if (actual.promptChunk == 0) actual.promptChunk = static_cast<std::size_t>(engine.description()["promptChunk"].asInt(static_cast<std::int64_t>(settings::usualPromptChunk)));
