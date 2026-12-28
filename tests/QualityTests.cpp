@@ -85,12 +85,12 @@ const Scenario workload{"The workload of the quality gates is frozen", [] {
         then("it has every family at both lengths, the margins declared before any trial and greedy decoding", [&] {
             const auto document = frozen();
             const auto parsed   = quality::parse(document);
-            expect(parsed.version == 1 && parsed.referenceRevision.size() == 40 && parsed.maxTokens == 256, "its version, the revision of the reference and the length of the answers");
-            expect(parsed.prompts.size() == 6 && parsed.tasks.size() == 24, "the prompts and the questions");
+            expect(parsed.version == 2 && parsed.referenceRevision.size() == 40 && parsed.maxTokens == 256, "its version, the revision of the reference and the length of the answers");
+            expect(parsed.prompts.size() == 6 && parsed.tasks.size() == 54, "the prompts and the questions");
             for (const char* family : {"french", "prose", "code"}) {
                 for (const std::uint32_t tokens : {2077U, 11439U})
                     expect(std::ranges::count_if(parsed.prompts, [&](const quality::Prompt& p) { return p.family == family && p.tokens == tokens; }) == 1, "each family at each length");
-                expect(std::ranges::count(parsed.tasks, std::string(family), &quality::Task::family) == 8, "eight questions of each family");
+                expect(std::ranges::count(parsed.tasks, std::string(family), &quality::Task::family) == 18, "eighteen questions of each family");
             }
             expect(std::ranges::all_of(parsed.prompts, [](const quality::Prompt& p) { return p.continuation.size() == 128; }), "what follows each prompt in its source");
             const auto& m = parsed.margins;
@@ -112,7 +112,7 @@ const Scenario workload{"The workload of the quality gates is frozen", [] {
             expect(refused(Json(document).set("decoding", decoding.set("temperature", 0.7))) && refused(Json::object()), "greedy only, and a workload only");
             auto fewer = Json::array();
             for (std::size_t i = 1; i < document["tasks"].items().size(); ++i) fewer.push(document["tasks"].items()[i]);
-            expect(refused(Json(document).set("tasks", fewer)) && !refused(document) && refused(Json(document).set("version", 2)), "a frozen version is whole, and a version nobody froze is none");
+            expect(refused(Json(document).set("tasks", fewer)) && !refused(document) && refused(Json(document).set("version", 1)) && refused(Json(document).set("version", 3)), "a frozen version is whole, and a version nobody froze is none");
         });
     });
 }};

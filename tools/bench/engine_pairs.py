@@ -11,11 +11,13 @@
 
     python3 tools/bench/engine_pairs.py run arms.json --out raw.json [--pairs 10] [--arm NAME]... [--prompt NAME]...
     python3 tools/bench/engine_pairs.py summary raw.json --reference NAME --candidate NAME [--quality verdict.json --quality-by build/localmind]
-    python3 tools/bench/engine_pairs.py answers arms.json --out answers.json [--arm NAME]...
-    python3 tools/bench/engine_pairs.py quality judged.json --reference NAME --candidate NAME > verdict.json
+    python3 tools/bench/engine_pairs.py answers arms.json --out answers.json [--arm NAME]... [--added]
+    python3 tools/bench/engine_pairs.py quality judged.json --reference NAME --candidate NAME [--earlier judged.json] > verdict.json
 
 `answers` asks every prompt and every question once, for `localmind --benchmark MODEL --device cpu --quality workload.json --judge answers.json`, whose
 output is judged.json: how far the choices of each server are from those of the reference path. `quality` then says whether one is as good as another.
+A version of the workload that extends another keeps its texts: with `--added` only the new ones are asked, and `--earlier` takes what was judged of the
+others, from the same engines and by the same judge (docs/adr/0129).
 
 One card holds one model: a round starts each server in turn, warms it up, asks every prompt once and stops it. The order of the
 arms is reversed from one round to the next, so that a drift of the machine falls on all alike. The arms file:
@@ -412,6 +414,9 @@ def answers(options):
         raise SystemExit("no arm of that name")
     asked = [(p["name"], p["text"], decoding["maxTokens"], decoding["reasoningEffort"]) for p in workload["prompts"]]
     asked += [(t["name"], t["question"], decoding["taskTokens"], decoding["taskReasoningEffort"]) for t in workload["tasks"]]
+    if options.added:
+        kept = extended(workload)[1]
+        asked = [a for a in asked if a[0] not in kept]
     document = {"format": "localmind.engine-answers", "version": 1, "workloadVersion": workload["version"], "workloadSha256": hashlib.sha256(content).hexdigest(), "arms": [described(a) for a in arms], "answers": []}
     for arm in arms:
         server = Server(arm, Path(options.out).with_suffix(f".{arm['name']}.log"))
@@ -432,6 +437,36 @@ def identity(arm):
     return {k: arm.get(k) for k in ("name", "executableSha256", "revision", "settings", "checkpoint", "weights", "precision", "request", "launchSha256")}
 
 
+def extended(workload):
+    """The version that a workload extends, as the hash of its file and the names of its texts: written again from this one, so that a text
+    that changed since is seen."""
+    before = workload.get("extends")
+    if not before:
+        raise SystemExit("this version of the workload extends none")
+    first = {k: v for k, v in workload.items() if k != "extends"}
+    first = {**first, "version": before["version"], "tasks": workload["tasks"][:before["tasks"]]}
+    if hashlib.sha256((json.dumps(first, ensure_ascii=False, indent=1) + "\n").encode()).hexdigest() != before["sha256"]:
+        raise SystemExit(f"the workload no longer holds version {before['version']} as it was")
+    return before["sha256"], [x["name"] for x in first["prompts"] + first["tasks"]]
+
+
+def with_earlier(judged, earlier, names):
+    """What was judged of two arms, and before that of the texts their workload already had. Nothing else may have changed."""
+    content, kept = extended(json.loads(WORKLOAD.read_bytes()))
+    if earlier.get("answersTo") != content or earlier.get("cancelled"):
+        raise SystemExit("the earlier answers are not all those to the version this workload extends")
+    for key in REFERENCE_PATH:
+        if earlier["judge"]["inUse"].get(key) != judged["judge"]["inUse"].get(key):
+            raise SystemExit(f"the earlier judge had another {key}")
+    sides = [{a["name"]: identity(a) for a in document["arms"]} for document in (earlier, judged)]
+    for name in names:
+        if name not in sides[0] or sides[0][name] != sides[1].get(name):
+            raise SystemExit(f"{name} is not the same engine in both")
+    if twice := sorted({t["name"] for t in judged["texts"]} & set(kept)):
+        raise SystemExit(f"judged twice: {', '.join(twice)}")
+    return {**judged, "texts": [t for t in earlier["texts"] if t["arm"] in names and t["name"] in kept] + judged["texts"]}
+
+
 def as_good(judged, reference, candidate):
     """Whether the choices of the candidate are as close to those of the judge as the reference's are. The texts are drawn again, not the
     positions: those of one text go together."""
@@ -440,7 +475,11 @@ def as_good(judged, reference, candidate):
         raise SystemExit(f"the arms are {', '.join(sorted(arms))}")
     content = WORKLOAD.read_bytes()
     workload = json.loads(content)
-    names = [x["name"] for x in workload["prompts"] + workload["tasks"]]
+    names, asked = [x["name"] for x in workload["prompts"] + workload["tasks"]], hashlib.sha256(content).hexdigest()
+    if judged["workload"]["version"] == workload.get("extends", {}).get("version"):  # a verdict on the version before still reads as it was
+        asked, names = extended(workload)
+    elif judged["workload"]["version"] != workload["version"]:
+        asked = None
     sides = [{t["name"]: t for t in judged["texts"] if t["arm"] == arm} for arm in (reference, candidate)]
     both = [n for n in names if all(side.get(n, {}).get("tokens") for side in sides)]
     if not both:
@@ -476,7 +515,7 @@ def as_good(judged, reference, candidate):
         open_.append("the judge was stopped")
     if any(judged["judge"]["inUse"].get(k) != v for k, v in REFERENCE_PATH.items()):  # what it ran with, defaults included
         open_.append("the judge is not the reference path")
-    if judged["workload"]["version"] != workload["version"] or judged.get("answersTo") != hashlib.sha256(content).hexdigest():
+    if asked is None or judged.get("answersTo") != asked:
         open_.append("the answers are to another workload")
     arm = arms[candidate]
     judge = {k: judged.get("context", {}).get("model", {}).get(k) for k in ("repository", "revision")}
@@ -617,15 +656,20 @@ def main():
     asked.add_argument("arms")
     asked.add_argument("--out", required=True)
     asked.add_argument("--arm", action="append")
+    asked.add_argument("--added", action="store_true", help="only the texts that the version before did not have")
     good = commands.add_parser("quality")
     good.add_argument("judged")
     good.add_argument("--reference", required=True)
     good.add_argument("--candidate", required=True)
+    good.add_argument("--earlier", help="what was judged of the same engines on the version that the workload extends")
     options = parser.parse_args()
     if options.command == "answers":
         return answers(options)
     if options.command == "quality":
-        verdict = as_good(json.loads(Path(options.judged).read_text(encoding="utf-8")), options.reference, options.candidate)
+        judged = json.loads(Path(options.judged).read_text(encoding="utf-8"))
+        if options.earlier:
+            judged = with_earlier(judged, json.loads(Path(options.earlier).read_text(encoding="utf-8")), (options.reference, options.candidate))
+        verdict = as_good(judged, options.reference, options.candidate)
         print(json.dumps(verdict, ensure_ascii=False, indent=1))
         return 0 if verdict["verdict"] == "pass" else 1
     if options.command == "run":

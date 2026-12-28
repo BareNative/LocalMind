@@ -17,11 +17,11 @@ La configuration donnée est la référence ; `--against` en fait le candidat. L
 
 - **six prompts** : documentation en français, messages de commit en anglais, code C++ ; chacun à 2 077 et à 11 439 jetons, format de conversation compris ;
 - **la suite de chaque texte** dans sa source, 128 jetons que le prompt ne contient pas ;
-- **24 questions** à réponse courte, huit par famille, dont la réponse se vérifie sans juge : la dernière ligne l'annonce, sans autre proposition derrière ;
+- **54 questions** à réponse courte, 18 par famille, dont 30 ajoutées par la version 2 ([ADR 0129](../adr/0129-ajouter-trente-questions-au-travail-fige.md)), dont la réponse se vérifie sans juge : la dernière ligne l'annonce, sans autre proposition derrière ;
 - **le décodage** : température 0, 256 jetons par réponse, 1 024 par question avec un raisonnement `low` ;
 - **la révision de référence** et **les marges**.
 
-Les textes sont ceux du dépôt à la révision `bd575d5`. Changer un texte, une marge ou un réglage, c'est écrire une nouvelle `version`. Un fichier qui se dit de la version 1 sans en avoir tout le contenu est refusé, comme une version que LocalMind ne connaît pas : son empreinte s'ajoute dans `Quality.cppm`.
+Les textes sont ceux du dépôt à la révision `bd575d5`. Changer un texte, une marge ou un réglage, c'est écrire une nouvelle `version`. Un fichier qui se dit d'une version sans en avoir tout le contenu est refusé, comme une version que LocalMind ne connaît pas : son empreinte s'ajoute dans `Quality.cppm`.
 
 ## Le déroulement
 

@@ -190,14 +190,31 @@ class Comparison(unittest.TestCase):
     def test_the_published_figures_give_the_published_verdicts(self):
         judged = json.loads((pairs.ROOT / "docs/inference/donnees/justesse-2026-12-27.json").read_text(encoding="utf-8"))
         self.assertEqual([pairs.as_good(judged, "strata", c)["verdict"] for c in ("vulkan", "hip")], ["pass", "undecided"])
+        judged = json.loads((pairs.ROOT / "docs/inference/donnees/justesse-2026-12-28.json").read_text(encoding="utf-8"))
+        self.assertEqual(pairs.as_good(judged, "strata", "vulkan")["verdict"], "undecided")
+
+    def test_what_was_judged_before_the_workload_grew_still_counts(self):
+        content, kept = pairs.extended(json.loads(pairs.WORKLOAD.read_text(encoding="utf-8")))
+        self.assertEqual(len(kept), 30)
+        whole = self.judged()
+        part = lambda document, first: {**document, "texts": [t for t in document["texts"] if (t["name"] in kept) == first]}
+        earlier, later = {**part(whole, True), "answersTo": content, "workload": {"version": 1}}, part(whole, False)
+        both = pairs.with_earlier(later, earlier, ("other", "mine"))
+        self.assertEqual(pairs.as_good(both, "other", "mine")["texts"], 60)
+        self.assertEqual(pairs.as_good(both, "other", "mine")["verdict"], "pass")
+        self.assertIn("not judged", pairs.as_good(later, "other", "mine")["undecided"][0])
+        other = [{**a, "executableSha256": "another"} for a in earlier["arms"]]
+        for wrong, why in (({"arms": other}, "not the same engine"), ({"answersTo": "0"}, "extends"), ({"cancelled": True}, "extends"), ({"judge": {"inUse": {**pairs.REFERENCE_PATH, "device": "gpu"}}}, "another device")):
+            self.assertRaisesRegex(SystemExit, why, pairs.with_earlier, later, {**earlier, **wrong}, ("other", "mine"))
+        self.assertRaisesRegex(SystemExit, "judged twice", pairs.with_earlier, whole, earlier, ("other", "mine"))
 
     def test_every_prompt_and_question_is_asked_for_the_judge(self):
         with tempfile.TemporaryDirectory() as directory:
             file, out = Path(directory) / "arms.json", Path(directory) / "answers.json"
             file.write_text(json.dumps({"arms": [arm(directory, "a", 0.0001)]}))
-            pairs.answers(types.SimpleNamespace(arms=str(file), arm=None, out=str(out)))
+            pairs.answers(types.SimpleNamespace(arms=str(file), arm=None, out=str(out), added=False))
             told = json.loads(out.read_text())
-            self.assertEqual(len(told["answers"]), 30)
+            self.assertEqual(len(told["answers"]), 60)
             self.assertEqual({k: told["answers"][0][k] for k in ("arm", "reasoning", "content", "finish")}, {"arm": "a", "reasoning": "01", "content": "234", "finish": "stop"})
 
     def test_the_first_token_belongs_to_the_reading(self):

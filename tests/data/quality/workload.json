@@ -1,6 +1,11 @@
 {
  "format": "localmind.quality",
- "version": 1,
+ "version": 2,
+ "extends": {
+  "version": 1,
+  "tasks": 24,
+  "sha256": "5a1517bd914e90e0f0a8a740a7744ddbd76e1aca654e215f1e936cec7081335c"
+ },
  "generator": "tools/gen_quality_workload.py",
  "sourceRevision": "bd575d5dbc8372ec13e15bdd8f76de3b034effa3",
  "referenceRevision": "bd575d5dbc8372ec13e15bdd8f76de3b034effa3",
@@ -1074,6 +1079,253 @@
    "question": "What does this SQL query return on a table t whose column a holds 1, NULL, 3, NULL, 5? SELECT COUNT(a) FROM t;\n\nEnd with a last line of the form 'Answer: …', with the answer alone.",
    "answers": [
     "3"
+   ]
+  },
+  {
+   "name": "french-25",
+   "family": "french",
+   "question": "Un cycliste parcourt 36 km en 1 h 30. Quelle est sa vitesse moyenne en km/h ? Donne le nombre seul.\n\nTermine par une dernière ligne de la forme « Réponse : … », avec la réponse seule.",
+   "answers": [
+    "24"
+   ]
+  },
+  {
+   "name": "french-26",
+   "family": "french",
+   "question": "Quel est le féminin de l'adjectif « malin » ?\n\nTermine par une dernière ligne de la forme « Réponse : … », avec la réponse seule.",
+   "answers": [
+    "maligne"
+   ]
+  },
+  {
+   "name": "french-27",
+   "family": "french",
+   "question": "Conjugue « résoudre » à la troisième personne du pluriel du présent de l'indicatif. Donne le verbe seul, sans pronom.\n\nTermine par une dernière ligne de la forme « Réponse : … », avec la réponse seule.",
+   "answers": [
+    "résolvent"
+   ]
+  },
+  {
+   "name": "french-28",
+   "family": "french",
+   "question": "Nous sommes un mardi. Quel jour de la semaine serons-nous dans 100 jours ?\n\nTermine par une dernière ligne de la forme « Réponse : … », avec la réponse seule.",
+   "answers": [
+    "jeudi"
+   ]
+  },
+  {
+   "name": "french-29",
+   "family": "french",
+   "question": "Dans une classe de 28 élèves, les trois quarts font du sport, et un tiers de ceux-là font du judo. Combien d'élèves font du judo ? Donne le nombre seul.\n\nTermine par une dernière ligne de la forme « Réponse : … », avec la réponse seule.",
+   "answers": [
+    "7",
+    "sept"
+   ]
+  },
+  {
+   "name": "french-30",
+   "family": "french",
+   "question": "Quel mot est l'intrus : chêne, hêtre, bouleau, tulipe, érable ?\n\nTermine par une dernière ligne de la forme « Réponse : … », avec la réponse seule.",
+   "answers": [
+    "tulipe"
+   ]
+  },
+  {
+   "name": "french-31",
+   "family": "french",
+   "question": "Un rectangle a un périmètre de 50 cm et une longueur de 16 cm. Quelle est son aire en cm² ? Donne le nombre seul.\n\nTermine par une dernière ligne de la forme « Réponse : … », avec la réponse seule.",
+   "answers": [
+    "144"
+   ]
+  },
+  {
+   "name": "french-32",
+   "family": "french",
+   "question": "Quelle heure est-il 200 minutes après 22 h 15 ? Écris l'heure comme dans « 7 h 05 ».\n\nTermine par une dernière ligne de la forme « Réponse : … », avec la réponse seule.",
+   "answers": [
+    "1 h 35",
+    "1h35",
+    "01 h 35",
+    "01h35"
+   ]
+  },
+  {
+   "name": "french-33",
+   "family": "french",
+   "question": "Tous les membres de la chorale portent une écharpe. Nadia porte une écharpe. Peut-on en déduire que Nadia est membre de la chorale ? Réponds par oui ou non.\n\nTermine par une dernière ligne de la forme « Réponse : … », avec la réponse seule.",
+   "answers": [
+    "non"
+   ]
+  },
+  {
+   "name": "french-34",
+   "family": "french",
+   "question": "Écris en chiffres, sans espace : quatre mille quatre-vingt-dix-sept.\n\nTermine par une dernière ligne de la forme « Réponse : … », avec la réponse seule.",
+   "answers": [
+    "4097"
+   ]
+  },
+  {
+   "name": "prose-35",
+   "family": "prose",
+   "question": "The sum of three consecutive whole numbers is 111. What is the largest of them?\n\nEnd with a last line of the form 'Answer: …', with the answer alone.",
+   "answers": [
+    "38"
+   ]
+  },
+  {
+   "name": "prose-36",
+   "family": "prose",
+   "question": "What is the plural of the noun 'criterion'?\n\nEnd with a last line of the form 'Answer: …', with the answer alone.",
+   "answers": [
+    "criteria"
+   ]
+  },
+  {
+   "name": "prose-37",
+   "family": "prose",
+   "question": "A car uses 6.5 litres of fuel per 100 km. How many litres does it use for 320 km?\n\nEnd with a last line of the form 'Answer: …', with the answer alone.",
+   "answers": [
+    "20.8"
+   ]
+  },
+  {
+   "name": "prose-38",
+   "family": "prose",
+   "question": "It is 15:40 in a city that is 7 hours ahead of New York. What time is it in New York, on a 24-hour clock?\n\nEnd with a last line of the form 'Answer: …', with the answer alone.",
+   "answers": [
+    "08:40",
+    "8:40"
+   ]
+  },
+  {
+   "name": "prose-39",
+   "family": "prose",
+   "question": "Ann finished the race before Bob. Bob finished before Dev. Dev finished before Cara. Who finished last?\n\nEnd with a last line of the form 'Answer: …', with the answer alone.",
+   "answers": [
+    "cara"
+   ]
+  },
+  {
+   "name": "prose-40",
+   "family": "prose",
+   "question": "How many edges does a triangular prism have?\n\nEnd with a last line of the form 'Answer: …', with the answer alone.",
+   "answers": [
+    "9",
+    "nine"
+   ]
+  },
+  {
+   "name": "prose-41",
+   "family": "prose",
+   "question": "Which number comes next: 2, 6, 12, 20, 30?\n\nEnd with a last line of the form 'Answer: …', with the answer alone.",
+   "answers": [
+    "42"
+   ]
+  },
+  {
+   "name": "prose-42",
+   "family": "prose",
+   "question": "A shirt costs 36 dollars after a discount of 25%. What was its price in dollars before the discount? Give the number alone.\n\nEnd with a last line of the form 'Answer: …', with the answer alone.",
+   "answers": [
+    "48"
+   ]
+  },
+  {
+   "name": "prose-43",
+   "family": "prose",
+   "question": "Write the word 'drawer' backwards.\n\nEnd with a last line of the form 'Answer: …', with the answer alone.",
+   "answers": [
+    "reward"
+   ]
+  },
+  {
+   "name": "prose-44",
+   "family": "prose",
+   "question": "A box holds 12 eggs. How many boxes are needed to pack 150 eggs? Give the number alone.\n\nEnd with a last line of the form 'Answer: …', with the answer alone.",
+   "answers": [
+    "13"
+   ]
+  },
+  {
+   "name": "code-45",
+   "family": "code",
+   "question": "What does this Python program print?\n\nd = {}\nfor w in 'a b a c b a'.split():\n    d[w] = d.get(w, 0) + 1\nprint(max(d, key=d.get), d['b'])\n\nEnd with a last line of the form 'Answer: …', with the answer alone.",
+   "answers": [
+    "a 2"
+   ]
+  },
+  {
+   "name": "code-46",
+   "family": "code",
+   "question": "What does this Python program print?\n\nprint(-7 // 2, -7 % 2)\n\nEnd with a last line of the form 'Answer: …', with the answer alone.",
+   "answers": [
+    "-4 1"
+   ]
+  },
+  {
+   "name": "code-47",
+   "family": "code",
+   "question": "In C++, what is the value of d after these lines, as a whole number?\n\nint a = 7, b = 2;\ndouble d = a / b;\n\nEnd with a last line of the form 'Answer: …', with the answer alone.",
+   "answers": [
+    "3",
+    "3.0"
+   ]
+  },
+  {
+   "name": "code-48",
+   "family": "code",
+   "question": "What does this JavaScript expression give? [1, 2, 3, 4].reduce((a, b) => a * b) - '5'\n\nEnd with a last line of the form 'Answer: …', with the answer alone.",
+   "answers": [
+    "19"
+   ]
+  },
+  {
+   "name": "code-49",
+   "family": "code",
+   "question": "What does this Python program print?\n\nprint(len([x for x in range(20) if x % 4 == 3]))\n\nEnd with a last line of the form 'Answer: …', with the answer alone.",
+   "answers": [
+    "5"
+   ]
+  },
+  {
+   "name": "code-50",
+   "family": "code",
+   "question": "What does this SQL query return on a table t whose column a holds 4, 8, 15, 16, 23, 42? SELECT COUNT(*) FROM t WHERE a > (SELECT AVG(a) FROM t);\n\nEnd with a last line of the form 'Answer: …', with the answer alone.",
+   "answers": [
+    "2"
+   ]
+  },
+  {
+   "name": "code-51",
+   "family": "code",
+   "question": "What does this shell command print? echo 'one two three four' | cut -d' ' -f2-3\n\nEnd with a last line of the form 'Answer: …', with the answer alone.",
+   "answers": [
+    "two three"
+   ]
+  },
+  {
+   "name": "code-52",
+   "family": "code",
+   "question": "Write the hexadecimal number 0x2A in binary, without a prefix or leading zeros.\n\nEnd with a last line of the form 'Answer: …', with the answer alone.",
+   "answers": [
+    "101010"
+   ]
+  },
+  {
+   "name": "code-53",
+   "family": "code",
+   "question": "In Rust, let v: Vec<i32> = (1..=5).filter(|n| n % 2 == 1).map(|n| n * n).collect(); What is the sum of the elements of v?\n\nEnd with a last line of the form 'Answer: …', with the answer alone.",
+   "answers": [
+    "35"
+   ]
+  },
+  {
+   "name": "code-54",
+   "family": "code",
+   "question": "What does this Python program print?\n\ndef g(s):\n    return s if len(s) < 2 else g(s[1:]) + s[0]\nprint(g('strand'))\n\nEnd with a last line of the form 'Answer: …', with the answer alone.",
+   "answers": [
+    "dnarts"
    ]
   }
  ]

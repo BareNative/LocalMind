@@ -217,8 +217,8 @@ namespace {
 
 }   // namespace
 
-/// Of the whole file of version 1, as this program writes it back.
-constexpr std::string_view frozenVersion1 = "9aab7ac800b12b6a";
+/// Of the whole file of versions 1 and 2, as this program writes them back.
+constexpr std::string_view frozenVersions[] = {"9aab7ac800b12b6a", "0542239edd10ae17"};
 
 std::string fingerprint(std::span<const std::int32_t> ids) {
     std::uint64_t hash = 0xcbf29ce484222325;
@@ -263,12 +263,12 @@ Workload parse(const Json& document) {
     }
     if (out.prompts.empty()) throw std::invalid_argument("the workload has no prompt");
     // A file that says it is a frozen version is that version, whole: a prompt, a question or a margin less is another workload.
-    if (out.version != 1) throw std::invalid_argument("this LocalMind does not know version " + std::to_string(out.version) + " of the frozen workload");
+    if (out.version < 1 || out.version > static_cast<int>(std::size(frozenVersions))) throw std::invalid_argument("this LocalMind does not know version " + std::to_string(out.version) + " of the frozen workload");
     const std::string text = document.dump();
     std::vector<std::int32_t> bytes;
     for (const char c : text) bytes.push_back(static_cast<unsigned char>(c));   // `char` has no sign on some processors
     const std::string seen = fingerprint(bytes);
-    if (seen != frozenVersion1) throw std::invalid_argument("this is not version 1 of the frozen workload: its content is " + seen);
+    if (seen != frozenVersions[out.version - 1]) throw std::invalid_argument("this is not version " + std::to_string(out.version) + " of the frozen workload: its content is " + seen);
     return out;
 }
 
