@@ -483,7 +483,8 @@ void promptsByGroups(const lm::model::ModelInfo& info, const Adapter& gpu) {
             expect(told["missingExperts"].asString() != "link", "a device that reads the arena has room for the prompts");
             return;
         }
-        expect(lm::engine::inUse(options, *engine)["promptChunk"].asInt() == told["groupedTokens"].asInt(), "nobody asked: as many tokens at once as there is room for");
+        const std::int64_t together = lm::engine::inUse(options, *engine)["promptChunk"].asInt(), room = told["groupedTokens"].asInt();
+        expect(together > 0 && together < room, "nobody asked: as many tokens at once as there is room for, but for a few");
         lm::routes::Recorder recorder;
         engine->setRouteRecorder(&recorder);
         std::uint64_t ahead = 0;
@@ -514,6 +515,23 @@ void promptsByGroups(const lm::model::ModelInfo& info, const Adapter& gpu) {
         expect(stopped.stopReason == "cancelled" && stopped.promptTokens == stopped.reusedTokens, "a stop between two layers takes back the chunk");
         const auto resumed = ask(*engine, text);
         expect(resumed.reusedTokens > 0 && Logits{*engine->forward(42, true)} == reference, "and the conversation goes on from what it held");
+    }
+    // The few tokens that would be left after a whole chunk are read with it: the engine asks whether to stop as often as for any prompt of one chunk.
+    {
+        const auto        engine = loadAsAsked(info, options);
+        const std::size_t room   = static_cast<std::size_t>(engine->description()["groupedTokens"].asInt());
+        const std::size_t around = ask(*engine, "a").promptTokens - 1;   // a token for each letter, and those of the format
+        const auto        asked  = [&](std::size_t tokens, std::size_t chunk) {   // `tokens` before the last, which is read alone
+            engine->reset();
+            engine->setPromptChunk(chunk);
+            std::size_t times = 0;
+            const auto  stats = ask(*engine, std::string(tokens + 1 - around, 'a'), [&times] { return ++times == 0; });
+            expect(stats.promptTokens == tokens + 1, "the prompt has the tokens it was given");
+            return std::pair{times, Logits{*engine->forward(42, true)}};
+        };
+        const auto most = asked(room, 0);
+        expect(most.first == asked(100, 0).first, "a few tokens more take no chunk of their own");
+        expect(most.second == asked(room, 100).second, "the same bits as in small chunks");
     }
     // What a prompt leaves the drafter is computed where its streams are: it proposes the same whatever the chunks, and when they go through the host.
     options.drafter       = true;
