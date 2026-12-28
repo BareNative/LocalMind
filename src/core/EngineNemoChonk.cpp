@@ -382,8 +382,10 @@ namespace {
             std::size_t        base = 0, count = 0, first = 0;   // rows before, tokens, and the first of them that selects
             std::vector<float> stale[6], fresh[6], picked;
         };
-        /// The steps of the sparse attention of `count` tokens; `run` lives until finishAttention(), which takes what they gave.
-        void appendAttention(compute::Program& program, Block& b, std::size_t count, compute::Address x, compute::Address out, compute::Address scratch, Attending& run);
+        /// The steps of the sparse attention of `count` tokens; `run` lives until finishAttention(), which takes what they gave. `later`:
+        /// for a program sent once the cache has that many more rows, which the device will hold too.
+        void appendAttention(compute::Program& program, Block& b, std::size_t count, compute::Address x, compute::Address out, compute::Address scratch, Attending& run,
+                             std::size_t later = 0);
         void finishAttention(Block& b, const Attending& run);
         /// A token computed by one program over all the blocks, the residual streams staying on the device: the host comes in only
         /// where the router asks for an expert the device does not hold. `residual` receives the streams after the last block.
@@ -391,6 +393,19 @@ namespace {
         bool        deviceHoldsEveryExpert() const;
         /// With `keep`: the state of the mixers after this token, number *keep of a chunk of `chunk`, goes to the journal.
         void        tokenOnDevice(std::optional<std::size_t> keep, std::size_t chunk);
+        /// What the programs of a token read from the host and give back to it. Two of them: the program of the next token is
+        /// recorded while the device computes this one (docs/adr/0112), with pointers into the other.
+        struct TokenRun {
+            std::vector<float>     table, chosen, flag, logits, latentIn, mixedHere;
+            std::vector<float>     imposed, itsLogits;   // with recorded routes: the experts of each block, and the logits of its router, whose own choice is counted against them
+            std::vector<float>     seen;                 // the streams after each block
+            std::vector<Attending> attending;
+        };
+        TokenRun tokenRuns[2];
+        bool     nextRecorded = false;   // the device has the program of the token after the last one, over tokenRuns[1]
+        /// Whether that program is the one of the token to come: its caches hold what it was recorded for.
+        bool nextStands() const;
+        bool roomForNext() const;
         /// The body of forward(), its token number *keep of a chunk whose journal is being kept, if any.
         const std::vector<float>* readToken(std::int32_t token, bool wantLogits, std::optional<std::size_t> keep, std::size_t chunk);
         enum Part : std::uint32_t { residualPart, linearPart, sparsePart, routedPart, sharedPart };   // of a program, whose times are apart
@@ -2033,11 +2048,12 @@ namespace {
         finishAttention(b, run);
     }
 
-    void NemoChonk::appendAttention(compute::Program& program, Block& b, std::size_t count, compute::Address xAt, compute::Address outAt, compute::Address scratch, Attending& run) {
+    void NemoChonk::appendAttention(compute::Program& program, Block& b, std::size_t count, compute::Address xAt, compute::Address outAt, compute::Address scratch, Attending& run,
+                                    std::size_t later) {
         const auto u = [](std::size_t v) { return static_cast<std::uint32_t>(v); };
         const auto n = u(count), dim = u(g.dim), d = u(g.headDim), queryDim = u(g.queryHeads * g.headDim), indexDim = u(g.indexDim), indexHeads = u(g.indexHeads), topK = u(g.topK),
                    heads = u(g.queryHeads);
-        const std::size_t rows = b.keys.rows(), base = rows;
+        const std::size_t rows = b.keys.rows() + later, base = rows;
         const auto        partials = u(2 * ((g.dim + 63) / 64) + 2 * ((g.indexDim + 63) / 64)), topRoom = compute::Program::topKScratch(u(deviceCapacity)), attendRoom = heads * (topK + 1), capacity = u(deviceCapacity);
         compute::Address  at   = scratch;
         const auto        take = [&](std::size_t floats) {
@@ -2065,7 +2081,7 @@ namespace {
         run.first = base >= g.topK ? 0 : std::min<std::size_t>(count, g.topK - base);   // the first token that selects
         auto& stale = run.stale;
         auto& fresh = run.fresh;
-        for (std::size_t c = 0; c < 3 && b.deviceRows < rows; ++c) {   // the rows the device has not, or has no longer
+        for (std::size_t c = 0; c < 3 && later == 0 && b.deviceRows < rows; ++c) {   // the rows the device has not, or has no longer
             const Column&     column  = columns[c];
             const std::size_t missing = rows - b.deviceRows;
             auto&             codes   = stale[2 * c];
@@ -2783,6 +2799,14 @@ namespace {
         countStorageReads();
     }
 
+    bool NemoChonk::nextStands() const {
+        for (std::size_t i = 0; i < blocks.size(); ++i)
+            if (!blocks[i].recurrent() && (blocks[i].keys.rows() != tokenRuns[1].attending[i].base || blocks[i].deviceRows != blocks[i].keys.rows())) return false;
+        return true;
+    }
+    bool NemoChonk::roomForNext() const {
+        return std::ranges::all_of(blocks, [&](const Block& b) { return b.recurrent() || b.keys.rows() + 2 <= deviceCapacity; });
+    }
     void NemoChonk::tokenOnDevice(std::optional<std::size_t> keep, std::size_t chunk) {
         const auto partOf = [](Sublayer::Kind kind) {
             switch (kind) {
@@ -2819,9 +2843,28 @@ namespace {
         // Or, when the device computes every expert, that block starts again from its router, with the experts it lacked in reach.
         const bool                      onCard   = missingExperts == MissingExperts::inPlace;
         bool                            rerouted = false;
-        std::vector<float>              table(g.experts * blocks.size()), chosen(3 * std::size_t{k} * blocks.size()), flag(1), logits(ahead ? experts : 0), latentIn(ahead ? latent : 0), mixedHere(latent);
-        // With recorded routes: the experts of each block, and the logits of its router, whose own choice is counted against them.
-        std::vector<float>              imposed(fixed ? std::size_t{k} * blocks.size() : 0), itsLogits(fixed ? g.experts * blocks.size() : 0);
+        // A program records the blocks it may run, and one that stops ran few of them: when the last token stopped, a program takes
+        // about twice the blocks it ran between two stops, and another follows if none came (docs/adr/0080).
+        const std::size_t               window   = tokenWindow == 0 ? blocks.size() : tokenWindow;
+        const bool                      foreseen = std::exchange(nextRecorded, false) && !keep && !insight && !fixed && !readingPrompt && window >= blocks.size() && nextStands();
+        if (foreseen) {
+            std::swap(tokenRuns[0], tokenRuns[1]);
+            ++counters.programsAhead;
+        }
+        const auto sized = [&](TokenRun& run) {
+            run.table.resize(g.experts * blocks.size());
+            run.chosen.resize(3 * std::size_t{k} * blocks.size());
+            run.flag.resize(1);
+            run.logits.resize(ahead ? experts : 0);
+            run.latentIn.resize(ahead ? latent : 0);
+            run.mixedHere.resize(latent);
+            run.imposed.resize(fixed ? std::size_t{k} * blocks.size() : 0);
+            run.itsLogits.resize(fixed ? g.experts * blocks.size() : 0);
+            run.seen.resize(insight ? blocks.size() * width : 0);
+            run.attending.resize(blocks.size());
+        };
+        sized(tokenRuns[0]);
+        auto& [table, chosen, flag, logits, latentIn, mixedHere, imposed, itsLogits, seen, attending] = tokenRuns[0];
         for (std::size_t i = 0; fixed && i < blocks.size(); ++i)
             if (blocks[i].mixture())
                 std::ranges::transform(*fixed->at(routing, static_cast<std::size_t>(blocks[i].moeIndex)), imposed.begin() + static_cast<std::ptrdiff_t>(i * k), [](std::uint32_t e) { return std::bit_cast<float>(e); });
@@ -2832,39 +2875,34 @@ namespace {
             kernels::routeExperts(itsLogits.data() + i * g.experts, blocks[i].routerBias, g.experts, k, g.biasOnScores, g.routedScale, own.data(), unused.data());
             (void)fixed->take(routing, static_cast<std::size_t>(blocks[i].moeIndex), own);
         };
-        std::vector<float>              seen(insight ? blocks.size() * width : 0);   // the streams after each block
-        std::vector<Attending>          attending(blocks.size());
-        const float                     lowered = 0;   // the flag
-        // A program records the blocks it may run, and one that stops ran few of them: when the last token stopped, a program takes
-        // about twice the blocks it ran between two stops, and another follows if none came (docs/adr/0080).
-        const std::size_t               window  = tokenWindow == 0 ? blocks.size() : tokenWindow;
+        static constexpr float          lowered = 0;   // the flag
         std::size_t                     stops   = 0;
         bool                            first   = true;   // no program of this token has run yet: the streams are on the host
-        const auto routedOf = [&](compute::Program& program, Block& b, std::size_t i, compute::Address in, compute::Address out) {
+        const auto routedOf = [&](compute::Program& program, TokenRun& run, Block& b, std::size_t i, compute::Address in, compute::Address out) {
             // As route(): the router and the latent projection read the input as it is.
             program.matvec(b.gate.onDevice, in, logitsAt);
             program.matvec(b.down.onDevice, in, latentAt);
             program.roundBf16(latentAt, latent);
             if (quantize) program.fakeQuantFp8(latentAt, latentAt, latent);
-            program.upload(table.data() + i * g.experts, tableAt, experts);   // locate() fills it when the program is sent
-            if (fixed) program.upload(imposed.data() + i * k, chosenAt, k);
+            program.upload(run.table.data() + i * g.experts, tableAt, experts);   // locate() fills it when the program is sent
+            if (fixed) program.upload(run.imposed.data() + i * k, chosenAt, k);
             program.route(b.biases, logitsAt, experts, k, g.biasOnScores, g.routedScale, tableAt, chosenAt, u(i + 1), fixed != nullptr);
-            if (fixed) program.download(logitsAt, itsLogits.data() + i * g.experts, experts);
+            if (fixed) program.download(logitsAt, run.itsLogits.data() + i * g.experts, experts);
             program.routedProducts(chosenAt, k, latentAt, hiddenAt, outputsAt, expertScratchAt);
             program.mixExperts(chosenAt, outputsAt, k, latent, mixedAt);
             program.rmsNorm(b.latentGain, mixedAt, latentNormedAt, latentPartialsAt, latent, g.normEpsilon);
             appendLinear(program, b.up, latentNormedAt, latentQuantAt, out);
-            program.download(chosenAt, chosen.data() + i * 3 * k, 3 * k);
+            program.download(chosenAt, run.chosen.data() + i * 3 * k, 3 * k);
         };
         /// The moves [first, last) of block `i`. Its time goes to its sublayers, and what moves the residual apart from them.
-        const auto append = [&](compute::Program& program, std::size_t i, std::size_t first, std::size_t last) {
+        const auto append = [&](compute::Program& program, TokenRun& run, std::size_t i, std::size_t first, std::size_t last) {
             Block&     b     = blocks[i];
             const auto steps = [&](std::size_t s) {
                 const compute::Address in = places.in[s], out = places.out[s];
                 switch (b.sublayers[s].kind) {
                 case Sublayer::Kind::linearAttention: return appendMixer(program, b, 1, in, out, deviceScratch, keep, chunk);
-                case Sublayer::Kind::sparseAttention: return appendAttention(program, b, 1, in, out, deviceScratch, attending[i] = {});
-                case Sublayer::Kind::routedExperts: return routedOf(program, b, i, in, out);
+                case Sublayer::Kind::sparseAttention: return appendAttention(program, b, 1, in, out, deviceScratch, run.attending[i] = {}, &run == &tokenRuns[0] ? 0 : 1);
+                case Sublayer::Kind::routedExperts: return routedOf(program, run, b, i, in, out);
                 case Sublayer::Kind::feedForward: return appendFeedForward(program, b, 1, in, out, deviceScratch);
                 }
             };
@@ -2879,40 +2917,45 @@ namespace {
         };
         const auto lastOf = [&](std::size_t begin) { return std::min(blocks.size(), begin + window); };
         /// The program that takes the token on from move `move` of block `block`.
-        const auto compose = [&](std::size_t block, std::size_t move) {
+        const auto compose = [&](TokenRun& run, std::size_t block, std::size_t move, bool begins) {
             compute::Program program;
             program.upload(&lowered, 0, 1);
             // The streams of the host only go there once: after a program, those of the card are ahead of them.
-            if (first) program.upload(residual.data(), places.streams, width);
-            first = false;
+            if (begins) program.upload(residual.data(), places.streams, width);
             if (move != 0 && !rerouted) {   // the experts of the host: their projection goes with what follows rather than in a submission of its own
                 program.mark(routedPart);
-                program.upload(mixedHere.data(), latentNormedAt, latent);
+                program.upload(run.mixedHere.data(), latentNormedAt, latent);
                 appendLinear(program, blocks[block].up, latentNormedAt, latentQuantAt, places.out[1]);
             }
             program.stopAtFlag();
             for (std::size_t i = block, end = lastOf(block); i < end; ++i) {
-                append(program, i, i == block ? move : 0, movesOfBlock(blocks[i]).size());
-                if (insight) program.download(places.streams, seen.data() + i * width, width);
+                append(program, run, i, i == block ? move : 0, movesOfBlock(blocks[i]).size());
+                if (insight) program.download(places.streams, run.seen.data() + i * width, width);
             }
             program.mark(residualPart);
-            program.download(0, flag.data(), 1);
+            program.download(0, run.flag.data(), 1);
             program.download(places.streams, residual.data(), width);
             // Of the block the program stopped at, if any: what its router read and made, which the steps after it left alone.
             if (ahead) {
-                program.download(logitsAt, logits.data(), experts);
-                program.download(latentAt, latentIn.data(), latent);
+                program.download(logitsAt, run.logits.data(), experts);
+                program.download(latentAt, run.latentIn.data(), latent);
             }
             else program.download(places.in[1], shortcut.data(), dim);
             return program;
         };
-        bool prepared = false;   // the device already has the program that starts at `next`
+        bool prepared = foreseen;   // the device already has the program that starts at `next`
         while (next < blocks.size()) {
             const std::size_t end = lastOf(next);
             locateExperts(next, end, table);
-            if (!prepared) countProgram(submit(compose(next, from)));
-            else countProgram(waitFor(device->submitPrepared()));
+            const auto sent = prepared ? device->submitPrepared() : device->submit(compose(tokenRuns[0], next, from, first));
+            // While the device computes, the program of the token that may follow: all of it is known but the values it is sent with.
+            if (std::exchange(first, false) && onCard && !keep && !drafter && !insight && !fixed && !readingPrompt && end == blocks.size() && roomForNext()) {
+                sized(tokenRuns[1]);
+                device->prepare(compose(tokenRuns[1], 0, 0, true));
+                nextRecorded = true;
+            }
             prepared = false;
+            countProgram(waitFor(sent));
 
             const std::uint32_t stoppedAt = std::bit_cast<std::uint32_t>(flag[0]);
             const std::size_t   halted    = stoppedAt == 0 ? end : stoppedAt - 1;
@@ -2984,11 +3027,11 @@ namespace {
                 }
                 // Beside the helper: what the block does until the output of the experts joins it, its mixer and its shared expert.
                 compute::Program beside;
-                append(beside, halted, after, join);
+                append(beside, tokenRuns[0], halted, after, join);
                 const auto ticket = device->submit(beside);
                 // While the card computes that, the program that follows is made ready: it only lacks what the host mixes of the
                 // experts and where they are by then (docs/adr/0093).
-                device->prepare(compose(halted, join));
+                device->prepare(compose(tokenRuns[0], halted, join, false));
                 prepared = true;
                 countProgram(waitFor(ticket));
                 if (!b.recurrent()) finishAttention(b, attending[halted]);
@@ -4109,6 +4152,7 @@ Json toJson(const Stats& s) {
         .set("ssdReads", s.ssdReads)
         .set("ssdReadSeconds", s.ssdReadSeconds)
         .set("tokenPrograms", s.tokenPrograms)
+        .set("programsAhead", s.programsAhead)
         .set("distinctExperts", s.distinctExperts)
         .set("expertHits", s.expertHits)
         .set("expertMisses", s.expertMisses)

@@ -293,6 +293,48 @@ void missingOnTheDevice(const lm::model::ModelInfo& info, const Adapter& gpu) {
     }
 }
 
+/// The program of a token recorded while the device computes the one before: it serves when that token is the next one, and is left
+/// aside when the conversation went elsewhere in between.
+void programsRecordedAhead(const lm::model::ModelInfo& info, const Adapter& gpu) {
+    lm::engine::LoadOptions options;
+    options.gpu         = gpu.vulkanIndex;
+    options.deviceApi   = gpu.api;
+    const auto   whole  = loadAsAsked(info, options);
+    const auto   ids    = whole->tokenizer().encode("A library opens at nine and closes at five; a book is lent for three weeks and renewed once.");
+    const auto   others = whole->tokenizer().encode("Rivers carry stones to the sea, and the winter carries them back.");
+    const Logits first = feed(*whole, ids);
+    whole->reset();
+    const Logits second = feed(*whole, others);
+    whole->reset();
+    const std::size_t some = 5;
+    whole->forwardMany(std::span(others).first(some + 1));
+    const Logits third = feed(*whole, std::span(ids).subspan(some + 1));
+
+    options.missingExperts   = lm::engine::MissingExperts::inPlace;
+    options.expertArenaBytes = std::uint64_t{1} << 24;
+    options.deviceExperts    = 9;
+    const auto engine        = loadAsAsked(info, options);
+    if (engine->description()["missingExperts"].asString() != "link") return;
+    const auto ahead = [&] { return engine->stats().programsAhead; };
+    expect(feed(*engine, ids) == first, "the logits of a cache that holds every expert, bit for bit");
+    engine->reset();
+    (void)feed(*engine, others);   // the arena has every expert from here on: no program stops for one
+    engine->reset();
+    auto before = ahead();
+    expect(feed(*engine, ids) == first, "the same from other caches");
+    expect(ahead() - before == ids.size() - 1, "every program but the first was recorded ahead");
+    engine->reset();
+    before = ahead();
+    expect(feed(*engine, others) == second, "another conversation does not take the program of the one before");
+    expect(ahead() - before == others.size() - 1, "its first program is its own");
+    // As many rows as the program recorded ahead was made for, but of another text and read otherwise.
+    engine->reset();
+    (void)feed(*engine, std::span(ids).first(some));
+    engine->reset();
+    engine->forwardMany(std::span(others).first(some + 1));
+    expect(feed(*engine, std::span(ids).subspan(some + 1)) == third, "nor does one that is as long by then");
+}
+
 /// The tokens of a pass of multi-token prediction go through every block in one program: each gets the logits it gets alone, bit for bit,
 /// whether its experts are cached, read in the arena or fetched when the program stops, and any number of them can be taken back.
 void passesOfSeveralTokens(const lm::model::ModelInfo& info, const Adapter& gpu) {
@@ -490,6 +532,12 @@ const Scenario promptChunksOnGpu{"What follows a prompt read on a GPU does not d
 const Scenario missingExpertsOnGpu{"A GPU that computes the experts its cache lacks gives the same tokens whatever the size of the cache", [] {
     given("every Vulkan adapter and a NemoChonk checkpoint of random weights", [&] {
         then("the logits are those of a cache that holds every expert, bit for bit", [&] { onEveryAdapter(missingOnTheDevice); });
+    });
+}};
+
+const Scenario programsAheadOnGpu{"A GPU program recorded before its token is known gives the same tokens", [] {
+    given("every Vulkan adapter and a NemoChonk checkpoint of random weights", [&] {
+        then("it follows the token it was made for, and is left aside when the conversation changes", [&] { onEveryAdapter(programsRecordedAhead); });
     });
 }};
 
