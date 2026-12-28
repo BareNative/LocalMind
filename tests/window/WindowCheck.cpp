@@ -49,7 +49,7 @@ bool discreetWindow() {
 }
 
 /// How long the web engine may take to start. The 30 s of WebFront are for a person who waits; the first start of WebView2 on a
-/// runner took up to 25 s and still succeeded, and a slow engine is not what this check looks for.
+/// runner takes about 6 s, once took nearly 30 and still succeeded, and a slow engine is not what this check looks for.
 constexpr auto engineStart = 120s;
 
 /// The window of the application, opened as the application opens it but for the time its engine has to start, and unless it was
