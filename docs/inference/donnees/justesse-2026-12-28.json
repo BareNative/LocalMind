@@ -841,7 +841,7 @@
     "repository": "mistralai/NemoChonk-Nano-95B-A7B-Preview",
     "revision": "734979ee6f2e51b194a223139ce58b00f7a6dde2"
    },
-   "revision": "d852d28",
+   "revision": "74fb82c",
    "weights": "mistralai/NemoChonk-Nano-95B-A7B-Preview, 59 GiB",
    "precision": "experts MXFP4, trunk FP8 and BF16",
    "driver": "RADV, Mesa 26.2.4",
