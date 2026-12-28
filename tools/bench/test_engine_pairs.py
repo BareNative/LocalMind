@@ -190,14 +190,57 @@ class Comparison(unittest.TestCase):
     def test_the_published_figures_give_the_published_verdicts(self):
         judged = json.loads((pairs.ROOT / "docs/inference/donnees/justesse-2026-12-27.json").read_text(encoding="utf-8"))
         self.assertEqual([pairs.as_good(judged, "strata", c)["verdict"] for c in ("vulkan", "hip")], ["pass", "undecided"])
+        judged = json.loads((pairs.ROOT / "docs/inference/donnees/justesse-2026-12-28.json").read_text(encoding="utf-8"))
+        self.assertEqual(pairs.as_good(judged, "strata", "vulkan")["verdict"], "undecided")
+        judged = json.loads((pairs.ROOT / "docs/inference/donnees/justesse-2026-12-28-60-textes.json").read_text(encoding="utf-8"))
+        self.assertEqual(pairs.as_good(judged, "strata", "vulkan")["verdict"], "pass")
+
+    def test_what_was_judged_before_the_workload_grew_still_counts(self):
+        content, kept = pairs.extended(json.loads(pairs.WORKLOAD.read_text(encoding="utf-8")))
+        self.assertEqual(len(kept), 30)
+        whole = self.judged()
+        part = lambda document, first: {**document, "texts": [t for t in document["texts"] if (t["name"] in kept) == first]}
+        earlier, later = {**part(whole, True), "answersTo": content, "workload": {"version": 1}}, part(whole, False)
+        control = [t for t in whole["texts"] if t["name"] in ("french-1", "prose-9", "code-17")]
+        later["texts"] = control + later["texts"]
+        both = pairs.with_earlier(later, earlier, ("other", "mine"))
+        self.assertEqual(pairs.as_good(both, "other", "mine")["texts"], 60)
+        self.assertEqual(len(both["texts"]), 120)  # what was read again counts once
+        self.assertEqual(pairs.as_good(both, "other", "mine")["verdict"], "pass")
+        self.assertIn("not judged", pairs.as_good(later, "other", "mine")["undecided"][0])
+        other = [{**a, "executableSha256": "another"} for a in earlier["arms"]]
+        for wrong, why in (({"arms": other}, "not the same engine"), ({"answersTo": "0"}, "extends"), ({"cancelled": True}, "extends"), ({"judge": {"inUse": {**pairs.REFERENCE_PATH, "device": "gpu"}}}, "another device"),
+                           ({"context": {"model": {**CHECKPOINT, "revision": "2"}}}, "another model"), ({"context": {}}, "another model")):
+            self.assertRaisesRegex(SystemExit, why, pairs.with_earlier, later, {**earlier, **wrong}, ("other", "mine"))
+        new = later["texts"][len(control):]
+        for few, why in (([], "code, french, prose"), ([t for t in control if t["name"] != "prose-9"], "in: prose"), ([{**t, "arm": "third"} for t in control], "code, french, prose")):
+            third = {**earlier, "texts": earlier["texts"] + [{**t, "arm": "third"} for t in control]}
+            self.assertRaisesRegex(SystemExit, why, pairs.with_earlier, {**later, "texts": few + new}, third, ("other", "mine"))
+        for wrong in ({"regret": control[0]["regret"] + 1e-9}, {"right": not control[0]["right"]}):
+            self.assertRaisesRegex(SystemExit, "does not give", pairs.with_earlier, {**later, "texts": [{**control[0], **wrong}, *control[1:], *new]}, earlier, ("other", "mine"))
+
+    def test_only_the_added_questions_are_asked_and_a_control_goes_with_them(self):
+        content, kept = pairs.extended(json.loads(pairs.WORKLOAD.read_text(encoding="utf-8")))
+        with tempfile.TemporaryDirectory() as directory:
+            file, out, before = (Path(directory) / f for f in ("arms.json", "answers.json", "before.json"))
+            file.write_text(json.dumps({"arms": [arm(directory, "a", 0.0001)]}))
+            earlier = {"workloadSha256": content, "answers": [{"arm": "a", "name": n, "content": "before"} for n in kept]}
+            before.write_text(json.dumps(earlier))
+            options = types.SimpleNamespace(arms=str(file), arm=None, out=str(out), added=True, control=str(before))
+            pairs.answers(options)
+            told = json.loads(out.read_text())["answers"]
+            self.assertEqual(sorted(a["name"] for a in told if a["name"] in kept), ["code-17", "code-18", "french-1", "french-2", "prose-10", "prose-9"])
+            self.assertEqual(len([a for a in told if a["name"] not in kept]), 30)
+            before.write_text(json.dumps({**earlier, "workloadSha256": "0"}))
+            self.assertRaisesRegex(SystemExit, "another workload", pairs.answers, options)
 
     def test_every_prompt_and_question_is_asked_for_the_judge(self):
         with tempfile.TemporaryDirectory() as directory:
             file, out = Path(directory) / "arms.json", Path(directory) / "answers.json"
             file.write_text(json.dumps({"arms": [arm(directory, "a", 0.0001)]}))
-            pairs.answers(types.SimpleNamespace(arms=str(file), arm=None, out=str(out)))
+            pairs.answers(types.SimpleNamespace(arms=str(file), arm=None, out=str(out), added=False))
             told = json.loads(out.read_text())
-            self.assertEqual(len(told["answers"]), 30)
+            self.assertEqual(len(told["answers"]), 60)
             self.assertEqual({k: told["answers"][0][k] for k in ("arm", "reasoning", "content", "finish")}, {"arm": "a", "reasoning": "01", "content": "234", "finish": "stop"})
 
     def test_the_first_token_belongs_to_the_reading(self):

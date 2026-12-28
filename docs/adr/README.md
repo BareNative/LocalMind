@@ -148,3 +148,4 @@ qui suit les choix existants n'en demande pas.
 | [0127](0127-prendre-jusqu-a-128-jetons-par-groupe-dans-les-produits-du-prompt.md) | Prendre jusqu'à 128 jetons par groupe dans les produits d'un prompt | proposée |
 | [0128](0128-calculer-les-experts-d-un-prompt-par-les-matrices-cooperatives.md) | Calculer les experts d'un prompt par les matrices coopératives | proposée |
 | [0129](0129-donner-aux-tests-le-seuil-des-tuiles.md) | Donner aux tests le seuil des tuiles, et lancer les scénarios côte à côte | proposée |
+| [0130](0130-ajouter-trente-questions-au-travail-fige.md) | Ajouter trente questions au travail figé | proposée |

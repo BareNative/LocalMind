@@ -42,6 +42,9 @@ INSTRUCTIONS = {
     "code": "Here is an excerpt from a C++ source file. Continue it in the same style, and add nothing else.\n\n",
 }
 
+# What a later version keeps of the one before: its texts and what they are asked, so that what was judged of them still holds.
+EXTENDS = {"version": 1, "tasks": 24, "sha256": "5a1517bd914e90e0f0a8a740a7744ddbd76e1aca654e215f1e936cec7081335c"}
+
 # One right answer each, asked for on the last line. None is taken from a public benchmark.
 TASKS = [
     ("french", "Dans la phrase « Les lettres que Camille a écrites sont arrivées hier », quel est l'infinitif du verbe conjugué au passé composé avec l'auxiliaire avoir ?", ["écrire"]),
@@ -68,6 +71,37 @@ TASKS = [
     ("code", "What does this Python program print?\n\ns = 'interlacing'\nprint(s[2:9:3])", ["tli"]),
     ("code", "In C++, std::vector<int> v{1, 2, 3, 4}; std::rotate(v.begin(), v.begin() + 1, v.end()); What is v[3]?", ["1"]),
     ("code", "What does this SQL query return on a table t whose column a holds 1, NULL, 3, NULL, 5? SELECT COUNT(a) FROM t;", ["3"]),
+    # Version 2, written before any engine was asked them (docs/adr/0130): those above, and what they are asked, do not change.
+    ("french", "Un cycliste parcourt 36 km en 1 h 30. Quelle est sa vitesse moyenne en km/h ? Donne le nombre seul.", ["24"]),
+    ("french", "Quel est le féminin de l'adjectif « malin » ?", ["maligne"]),
+    ("french", "Conjugue « résoudre » à la troisième personne du pluriel du présent de l'indicatif. Donne le verbe seul, sans pronom.", ["résolvent"]),
+    ("french", "Nous sommes un mardi. Quel jour de la semaine serons-nous dans 100 jours ?", ["jeudi"]),
+    ("french", "Dans une classe de 28 élèves, les trois quarts font du sport, et un tiers de ceux-là font du judo. Combien d'élèves font du judo ? Donne le nombre seul.", ["7", "sept"]),
+    ("french", "Quel mot est l'intrus : chêne, hêtre, bouleau, tulipe, érable ?", ["tulipe"]),
+    ("french", "Un rectangle a un périmètre de 50 cm et une longueur de 16 cm. Quelle est son aire en cm² ? Donne le nombre seul.", ["144"]),
+    ("french", "Quelle heure est-il 200 minutes après 22 h 15 ? Écris l'heure comme dans « 7 h 05 ».", ["1 h 35", "1h35", "01 h 35", "01h35"]),
+    ("french", "Tous les membres de la chorale portent une écharpe. Nadia porte une écharpe. Peut-on en déduire que Nadia est membre de la chorale ? Réponds par oui ou non.", ["non"]),
+    ("french", "Écris en chiffres, sans espace : quatre mille quatre-vingt-dix-sept.", ["4097"]),
+    ("prose", "The sum of three consecutive whole numbers is 111. What is the largest of them?", ["38"]),
+    ("prose", "What is the plural of the noun 'criterion'?", ["criteria"]),
+    ("prose", "A car uses 6.5 litres of fuel per 100 km. How many litres does it use for 320 km?", ["20.8"]),
+    ("prose", "It is 15:40 in a city that is 7 hours ahead of New York. What time is it in New York, on a 24-hour clock?", ["08:40", "8:40"]),
+    ("prose", "Ann finished the race before Bob. Bob finished before Dev. Dev finished before Cara. Who finished last?", ["cara"]),
+    ("prose", "How many edges does a triangular prism have?", ["9", "nine"]),
+    ("prose", "Which number comes next: 2, 6, 12, 20, 30?", ["42"]),
+    ("prose", "A shirt costs 36 dollars after a discount of 25%. What was its price in dollars before the discount? Give the number alone.", ["48"]),
+    ("prose", "Write the word 'drawer' backwards.", ["reward"]),
+    ("prose", "A box holds 12 eggs. How many boxes are needed to pack 150 eggs? Give the number alone.", ["13"]),
+    ("code", "What does this Python program print?\n\nd = {}\nfor w in 'a b a c b a'.split():\n    d[w] = d.get(w, 0) + 1\nprint(max(d, key=d.get), d['b'])", ["a 2"]),
+    ("code", "What does this Python program print?\n\nprint(-7 // 2, -7 % 2)", ["-4 1"]),
+    ("code", "In C++, what is the value of d after these lines, as a whole number?\n\nint a = 7, b = 2;\ndouble d = a / b;", ["3", "3.0"]),
+    ("code", "What does this JavaScript expression give? [1, 2, 3, 4].reduce((a, b) => a * b) - '5'", ["19"]),
+    ("code", "What does this Python program print?\n\nprint(len([x for x in range(20) if x % 4 == 3]))", ["5"]),
+    ("code", "What does this SQL query return on a table t whose column a holds 4, 8, 15, 16, 23, 42? SELECT COUNT(*) FROM t WHERE a > (SELECT AVG(a) FROM t);", ["2"]),
+    ("code", "What does this shell command print? echo 'one two three four' | cut -d' ' -f2-3", ["two three"]),
+    ("code", "Write the hexadecimal number 0x2A in binary, without a prefix or leading zeros.", ["101010"]),
+    ("code", "In Rust, let v: Vec<i32> = (1..=5).filter(|n| n % 2 == 1).map(|n| n * n).collect(); What is the sum of the elements of v?", ["35"]),
+    ("code", "What does this Python program print?\n\ndef g(s):\n    return s if len(s) < 2 else g(s[1:]) + s[0]\nprint(g('strand'))", ["dnarts"]),
 ]
 ASK = {
     "french": "\n\nTermine par une dernière ligne de la forme « Réponse : … », avec la réponse seule.",
@@ -140,7 +174,8 @@ def main():
             prompts.append({"name": f"{family}-{name}", "family": family, "tokens": wanted, "sha256": hashlib.sha256(",".join(map(str, whole)).encode()).hexdigest(), "fingerprint": fingerprint(whole), "text": text, "lead": [raw.get_special_token(name) for name in LEAD], "continuation": following})
     document = {
         "format": "localmind.quality",
-        "version": 1,
+        "version": 2,
+        "extends": EXTENDS,
         "generator": "tools/gen_quality_workload.py",
         "sourceRevision": revision,
         "referenceRevision": revision,
