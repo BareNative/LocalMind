@@ -468,6 +468,7 @@ namespace {
             budget -= std::min<std::uint64_t>(budget / 2, std::uint64_t{1} << 30);
         }
         if (options.vramLimitBytes > 0) budget = std::min(budget, options.vramLimitBytes);
+        device->expectMatrices(budget);
         const auto place = [&](DenseMatrix& m) {
             if (m.bytes() > budget || m.columns % 8 != 0) return false;
             try {

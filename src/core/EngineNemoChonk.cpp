@@ -1442,6 +1442,15 @@ namespace {
                 budget -= std::min<std::uint64_t>(budget / 2, (std::uint64_t{1} << 30) + (seesImages ? std::uint64_t{512} << 20 : 0));
             }
             if (options.vramLimitBytes > 0) budget = std::min(budget, options.vramLimitBytes);
+            // The experts take what the matrices leave: the device keeps no empty room behind those.
+            std::uint64_t matrixBytes = head.bytes();
+            for (Block& b : blocks)
+                for (const Matrix* m : {&b.wq, &b.wk, &b.wv, &b.wo, &b.woGate, &b.wDecay, &b.wBeta, &b.indexQuery, &b.indexKey, &b.indexHeadWeights, &b.w1, &b.w2, &b.gate, &b.down, &b.up}) matrixBytes += m->bytes();
+            if (drafter) {
+                Block& b = drafter->block;
+                for (const Matrix* m : {&drafter->input, &b.wq, &b.wk, &b.wv, &b.wo, &b.indexQuery, &b.indexKey, &b.indexHeadWeights, &b.w1, &b.w2, &b.gate, &b.down, &b.up}) matrixBytes += m->bytes();
+            }
+            device->expectMatrices(std::min(matrixBytes, budget));
             upload(head, budget);
             for (std::size_t i = 0; i < blocks.size(); ++i) {
                 if (progress) progress(static_cast<double>(i) / static_cast<double>(blocks.size()), "copying the trunk to the GPU");
