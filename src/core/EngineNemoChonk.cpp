@@ -266,6 +266,7 @@ namespace {
                 .set("device", device ? device->name() : std::string("CPU"))
                 .set("deviceFallback", deviceFallback)
                 .set("rowsPerGroup", device ? device->rowsPerGroup() : 0)
+                .set("pairedExperts", device && device->pairsExperts())
                 .set("vramBytes", device ? device->allocatedBytes() : 0)
                 .set("matricesOnDevice", matricesOnDevice)
                 .set("mixersOnDevice", static_cast<std::uint64_t>(mixersOnDevice))
@@ -279,6 +280,7 @@ namespace {
                 .set("expertArenaFromDriver", store && store->inGivenMemory())
                 .set("keepsReadExperts", keepsRead)
                 .set("missingExperts", missingExpertsNames[static_cast<std::size_t>(missingExperts)])
+                .set("pairedExpertsMeasured", Json::object().set("pairsSeconds", decodedByPairs).set("oneByOneSeconds", decodedOneByOne))
                 .set("missingExpertsMeasured", Json::object().set("processorSeconds", missedByProcessor).set("linkSeconds", missedOverLink))
                 .set("promptChunk", static_cast<std::uint64_t>(chunkOfPrompt(groups())))
                 .set("groupedTokens", static_cast<std::uint64_t>(groups() ? groupedTokens : 0))
@@ -311,6 +313,10 @@ namespace {
         void                 settleMissingExperts(MissingExperts asked);
         /// Seconds that `count` experts take, the processor computing them with the stop of a program, and the device reading them in the arena.
         std::pair<double, double> timeMissingExperts(std::size_t count);
+        /// Whether the experts of a prompt are decoded by pairs: as asked, or the faster way on this device (docs/adr/0140).
+        void                      settlePairedExperts(std::optional<bool> asked);
+        /// Seconds the grouped products of many experts take by pairs, then one weight at a time; 0 and 0 without room for them.
+        std::pair<double, double> timePairedExperts();
         /// The four tensors of an expert, at `base`: the start of its first one, in the mapped file or in the arena.
         Expert               expertAt(const std::uint8_t* base) const;
         /// Says that the storage failed the engine; called on the thread of the engine, never in a kernel worker.
@@ -784,6 +790,7 @@ namespace {
         std::vector<std::uint8_t*>                        arenaBlocks;   // the slots of the arena, when the driver gave them
         std::vector<std::uint32_t>                        arenaSlots;    // and what the device calls them; empty when it cannot read there
         MissingExperts                                    missingExperts = MissingExperts::processor;   // never `automatic` once loaded
+        double                                            decodedByPairs = 0, decodedOneByOne = 0;       // seconds measured at load; 0: not measured
         double                                            missedByProcessor = 0, missedOverLink = 0;    // seconds measured at load; 0: not measured
         /// An expert of the arena that goes to a slot of the device; `back`: what the slot held takes its block.
         struct Arrival {
@@ -1111,6 +1118,42 @@ namespace {
         missingExperts = MissingExperts::inPlace;
         keepsRead      = device->keptExperts() > 0 && store->capacity() >= usage.size() * g.experts;
         if (keepsRead) recent.assign(usage.size() * g.experts, 0);
+    }
+
+    void NemoChonk::settlePairedExperts(std::optional<bool> asked) {
+        if (!device || !device->canPairExperts()) return;
+        if (!asked && groups()) std::tie(decodedByPairs, decodedOneByOne) = timePairedExperts();
+        device->pairExperts(asked.value_or(decodedByPairs <= decodedOneByOne));   // the same bits: either way will do when they are as fast
+    }
+
+    std::pair<double, double> NemoChonk::timePairedExperts() {
+        constexpr std::size_t rounds = 9, each = compute::Program::usesPerJob;
+        const auto            u    = [](std::size_t v) { return static_cast<std::uint32_t>(v); };
+        // Other experts in every job, as in a prompt: none waits in a cache of the device. Within the room of routedExpertsGrouped().
+        const std::size_t     jobs = std::min({groupedUses / each, groupedTokens * g.expertsPerToken / each, static_cast<std::size_t>(device->expertSlots())}), uses = jobs * each, count = std::min<std::size_t>(groupedTokens, 256);
+        if (jobs == 0) return {};
+        const compute::Address latentsAt = latentsPlace(), hiddenAt = (latentsAt + u(count * g.latent) + 3) / 4 * 4, outputsAt = hiddenAt + u(uses * g.expertHidden), jobsAt = outputsAt + u(uses * g.latent), usesAt = jobsAt + u(3 * jobs);
+        const std::vector<float> latents(count * g.latent, 0.5F);
+        std::vector<float>       table, rows;
+        for (std::size_t j = 0; j < jobs; ++j)
+            for (const std::size_t word : {j, j * each, each}) table.push_back(std::bit_cast<float>(u(word)));
+        for (std::size_t i = 0; i < uses; ++i) rows.push_back(std::bit_cast<float>(u(i % count)));
+        for (std::size_t i = 0; i < uses; ++i) rows.push_back(std::bit_cast<float>(u(i)));
+        compute::Program program;
+        program.upload(latents.data(), latentsAt, u(latents.size()));
+        program.upload(table.data(), jobsAt, u(table.size()));
+        program.upload(rows.data(), usesAt, u(rows.size()));
+        program.groupedProducts(table.data(), u(jobs), jobsAt, usesAt, u(uses), latentsAt, u(count), hiddenAt, outputsAt, u(uses), true);
+        std::vector<double> seconds[2];   // one by one, by pairs
+        for (std::size_t round = 0; round <= rounds; ++round)
+            for (const bool pairs : {false, true}) {
+                device->pairExperts(pairs);
+                const double began = util::seconds();
+                device->run(program);
+                if (round > 0) seconds[pairs ? 1 : 0].push_back(util::seconds() - began);   // the first round wakes the device
+            }
+        for (auto& of : seconds) std::ranges::nth_element(of, of.begin() + rounds / 2);
+        return {seconds[1][rounds / 2], seconds[0][rounds / 2]};
     }
 
     std::pair<double, double> NemoChonk::timeMissingExperts(std::size_t count) {
@@ -1588,6 +1631,7 @@ namespace {
         // After the device, whose driver may give the memory of the arena.
         if (options.expertArenaBytes > 0 && !usage.empty()) openStore(info, options.expertArenaBytes, options.expertArenaForDevice);
         settleMissingExperts(options.missingExperts);
+        settlePairedExperts(options.pairedExperts);
         if (options.expertArenaForDevice && store && missingExperts != MissingExperts::inPlace) {   // the device does not read there: that memory is better used elsewhere
             store.reset();
             arenaSlots.clear();

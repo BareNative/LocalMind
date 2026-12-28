@@ -29,7 +29,7 @@ function(localmind_add_shaders target)
 endfunction()
 
 # The shaders of the cooperative matrices need a glslc that knows BF16 and E4M3 components, which that of an older SDK does not: they
-# are tried first, and left out when it refuses one. LOCALMIND_COOPMAT_SHADERS tells the code that they are there.
+# are tried first, and left out when it refuses one. `<source>@<NAME>` compiles it with that macro defined, to <source>_<name>. LOCALMIND_COOPMAT_SHADERS tells the code that they are there.
 function(localmind_add_matrix_shaders target)
     find_program(LOCALMIND_GLSLC glslc HINTS "$ENV{VULKAN_SDK}/bin" "$ENV{VULKAN_SDK}/Bin")
     if(NOT LOCALMIND_GLSLC)
@@ -37,8 +37,10 @@ function(localmind_add_matrix_shaders target)
     endif()
     set(directory "${CMAKE_CURRENT_BINARY_DIR}/shaders")
     file(MAKE_DIRECTORY "${directory}")
-    foreach(source IN LISTS ARGN)
-        execute_process(COMMAND "${LOCALMIND_GLSLC}" --target-env=vulkan1.2 -fshader-stage=compute -o "${directory}/trial.spv" "${CMAKE_CURRENT_SOURCE_DIR}/${source}"
+    foreach(variant IN LISTS ARGN)
+        string(REPLACE "@" ";-D" macros "${variant}")
+        list(POP_FRONT macros source)
+        execute_process(COMMAND "${LOCALMIND_GLSLC}" ${macros} --target-env=vulkan1.2 -fshader-stage=compute -o "${directory}/trial.spv" "${CMAKE_CURRENT_SOURCE_DIR}/${source}"
                         RESULT_VARIABLE refused OUTPUT_QUIET ERROR_QUIET)
         if(refused)
             message(STATUS "LocalMind: this glslc has no BF16 or FP8 cooperative matrices, prompts are read without them")
@@ -46,13 +48,18 @@ function(localmind_add_matrix_shaders target)
         endif()
     endforeach()
     set(outputs "")
-    foreach(source IN LISTS ARGN)
+    foreach(variant IN LISTS ARGN)
+        string(REPLACE "@" ";-D" macros "${variant}")
+        list(POP_FRONT macros source)
         get_filename_component(name "${source}" NAME_WE)
+        if(variant MATCHES "@(.+)$")
+            string(TOLOWER "${name}_${CMAKE_MATCH_1}" name)
+        endif()
         set(spirv "${directory}/${name}.spv")
         set(include "${directory}/${name}.spv.inc")
         add_custom_command(
             OUTPUT "${include}"
-            COMMAND "${LOCALMIND_GLSLC}" -O --target-env=vulkan1.2 -fshader-stage=compute -o "${spirv}" "${CMAKE_CURRENT_SOURCE_DIR}/${source}"
+            COMMAND "${LOCALMIND_GLSLC}" ${macros} -O --target-env=vulkan1.2 -fshader-stage=compute -o "${spirv}" "${CMAKE_CURRENT_SOURCE_DIR}/${source}"
             COMMAND "${CMAKE_COMMAND}" -DINPUT=${spirv} -DOUTPUT=${include} -P "${CMAKE_CURRENT_FUNCTION_LIST_DIR}/EmbedSpirv.cmake"
             DEPENDS "${source}" "${CMAKE_CURRENT_FUNCTION_LIST_DIR}/EmbedSpirv.cmake"
             COMMENT "Compiling shader ${name}"

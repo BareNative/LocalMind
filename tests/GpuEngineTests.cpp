@@ -222,9 +222,11 @@ void everyReading(const lm::model::ModelInfo& info, const Adapter& gpu) {
     lm::engine::LoadOptions narrow = options;
     narrow.devicePrograms          = true;
     narrow.rowsPerGroup            = 1;
+    narrow.pairedExperts           = false;
     const auto split               = loadAsAsked(info, narrow);
     if (gpu.api == lm::compute::Api::vulkan) {
         expect(split->description()["rowsPerGroup"].asNumber() == 1 && lm::engine::inUse(narrow, *split)["rowsPerGroup"].asNumber() == 1, "the engine says how many rows a workgroup computes");
+        expect(lm::engine::inUse(narrow, *split)["pairedExperts"].asString() == "off", "and that it does not decode the experts by pairs when told not to");
         expect(difference(reference, feed(*split, ids)) < 1e-3, "and the logits are those of the CPU engine");
     }
 
@@ -473,6 +475,20 @@ void promptsByGroups(const lm::model::ModelInfo& info, const Adapter& gpu) {
         (void)ask(of, text);
         return Logits{*of.forward(42, true)};
     };
+    {   // Whether experts are decoded by pairs is the faster way on this adapter, unless one is asked for.
+        const auto paired = [&](std::optional<bool> asked) {
+            auto choice          = options;
+            choice.deviceExperts = 11;
+            choice.pairedExperts = asked;
+            return lm::engine::load(info, choice)->description();
+        };
+        const auto   measured = paired({}), told = paired(false);
+        const double pairs = measured["pairedExpertsMeasured"]["pairsSeconds"].asNumber(), oneByOne = measured["pairedExpertsMeasured"]["oneByOneSeconds"].asNumber();
+        std::printf("grouped experts: %.3f ms by pairs, %.3f ms one by one\n", pairs * 1e3, oneByOne * 1e3);
+        expect(!measured["pairedExperts"].asBool(true) || pairs <= oneByOne, "the experts are decoded by pairs only where that was measured to be no slower");
+        expect(pairs == 0 || measured["pairedExperts"].asBool(false) == (pairs <= oneByOne), "and are where it is faster");
+        expect(!told["pairedExperts"].asBool(true) && told["pairedExpertsMeasured"]["pairsSeconds"].asNumber() == 0, "a choice that was made is followed, without a measurement");
+    }
     Logits reference;
     for (const std::size_t slots : {5U, 11U}) {
         options.deviceExperts = slots;

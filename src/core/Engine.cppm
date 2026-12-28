@@ -81,6 +81,9 @@ struct LoadOptions {
     /// that share a power of two by 32 (docs/adr/0120). They take half the memory and are read twice as fast, but they are rounded, so the
     /// outputs differ. The host keeps them in BF16. Off: BF16 everywhere, the reference.
     bool wholeTrunk = false;
+    /// Decode the weights of the experts of a prompt two at a time where the device can (compute::Device::pairExperts()): the same bits.
+    /// Without a value, the faster way, measured on the device at load.
+    std::optional<bool> pairedExperts;
     /// With a device: chain the steps of a sublayer there, in one submission, the recurrent state staying in its memory
     /// (docs/adr/0018). Off: only the products run on the device, the steps between them on the host - the reference.
     bool devicePrograms = true;
