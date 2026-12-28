@@ -310,7 +310,7 @@ if(LOCALMIND_BUILD_TESTS)
     endif()
     # The run with the real model (LOCALMIND_TEST_MODEL) reads thousands of tokens on the CPU by default: the timeout lets it finish.
     # A Vulkan device times its tiles when it opens (docs/adr/0076), and most GPU scenarios open several: they are given the default
-    # threshold (Program::tilesFrom), which changes no result, and one scenario takes it back to test the timing (docs/adr/0128).
+    # threshold (Program::tilesFrom), which changes no result, and one scenario takes it back to test the timing (docs/adr/0129).
     webfront_bdd_discover_tests(localmind_tests TEST_PREFIX "LocalMind." PROPERTIES TIMEOUT 7200 ENVIRONMENT LOCALMIND_TILES_FROM=8)
     # That scenario runs alone: its times mean nothing beside others, and macOS aborts a submission that keeps a busy card too long
     # (kIOGPUCommandBufferCallbackErrorImpactingInteractivity), which loses the device. CTest reads this after the discovered cases,
