@@ -212,7 +212,8 @@ class Comparison(unittest.TestCase):
             self.assertRaisesRegex(SystemExit, why, pairs.with_earlier, later, {**earlier, **wrong}, ("other", "mine"), control)
         self.assertRaisesRegex(SystemExit, "judged twice", pairs.with_earlier, whole, earlier, ("other", "mine"), control)
         off = [{**control["texts"][0], "regret": control["texts"][0]["regret"] + 1e-9}]
-        for wrong, why in (({"texts": off}, "does not give"), ({"texts": []}, "does not give"), ({"context": {**later["context"], "build": "another"}}, "not by the later judge")):
+        other = [{**control["texts"][0], "right": not control["texts"][0]["right"]}]
+        for wrong, why in (({"texts": off}, "does not give"), ({"texts": other}, "does not give"), ({"texts": []}, "does not give"), ({"context": {**later["context"], "build": "another"}}, "not by the later judge")):
             self.assertRaisesRegex(SystemExit, why, pairs.with_earlier, later, earlier, ("other", "mine"), {**control, **wrong})
 
     def test_every_prompt_and_question_is_asked_for_the_judge(self):

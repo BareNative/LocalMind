@@ -451,7 +451,7 @@ def extended(workload):
     return before["sha256"], [x["name"] for x in first["prompts"] + first["tasks"]]
 
 
-FIGURES = ("tokens", "sameChoice", "regret", "worstRegret", "loss", "promptTokens")  # of a text that was judged
+FIGURES = ("tokens", "sameChoice", "regret", "worstRegret", "loss", "promptTokens", "samePrompt", "right")  # of a text that was judged
 
 
 def with_earlier(judged, earlier, names, control):
