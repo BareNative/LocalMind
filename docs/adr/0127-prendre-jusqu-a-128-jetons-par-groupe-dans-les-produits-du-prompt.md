@@ -16,6 +16,9 @@ fois.
 - **Un morceau est découpé en groupes de 128 jetons, puis de 64, puis de 32 pour ceux qui restent.** Un petit morceau ne paie pas un grand groupe, et aucun groupe ne lit au-delà des entrées rangées.
 - **Les bits d'un jeton ne changent pas** : le calcul de ses sommes est le même quel que soit le nombre de ses voisins. `tests/GpuStepTests.cpp` le vérifie pour des morceaux de 1 à 230 jetons.
 
+- **Des produits qui se suivent et lisent les mêmes entrées ne les rangent qu'une fois** : les six projections d'un mixeur rangeaient six fois les mêmes. Toute autre étape entre deux produits fait
+  ranger à nouveau.
+
 128 est le plus grand nombre que permet la mémoire partagée déjà exigée (40 Kio) : 32 Kio d'échelles et 8 Kio de résultats.
 
 ## Mesures
@@ -30,6 +33,8 @@ Radeon AI PRO R9700, Ryzen 9 3900X, Mistral 5 Nano, les deux versions en alterna
 | Prose, 11 439 jetons (trois courses) | 544, 542 et 547 | 635, 634 et 641 |
 
 La génération ne change pas.
+
+Le rangement unique a été mesuré à part, par les horodatages de la carte parce que l'ordinateur était chargé : 1,68 et 1,70 s de calcul pour les 2 077 jetons du texte français, contre 1,78 et 1,76 s, soit 3 à 5 %.
 
 ## Alternatives écartées
 

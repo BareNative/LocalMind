@@ -1525,6 +1525,23 @@ void reorderedProducts(lm::compute::Device& device) {
                 for (std::uint32_t t = 0; t < n; ++t) alike = alike && same(row(all, first + t, rows + 5), row(part, t, rows + 5));
             }
             expect(alike, "a token has the same bits in any chunk, alone included");
+            {   // products of the same inputs one after the other, then of inputs written in between, at the same place
+                constexpr std::uint32_t few = 40;
+                const std::uint32_t     out = rows + 5, size = out * few;
+                std::vector<float>      given(std::size_t{size} * 3);
+                Program                 program;
+                program.upload(x.data(), xAt, inputStride * few);
+                program.zero(yAt, 3 * size);
+                program.matmat(id, xAt, yAt, few, out, inputStride, wovenAt, false, true);
+                program.matmat(id, xAt, yAt + size, few, out, inputStride, wovenAt, false, true);
+                program.upload(x.data() + std::size_t{few} * inputStride, xAt, inputStride * few);
+                program.matmat(id, xAt, yAt + 2 * size, few, out, inputStride, wovenAt, false, true);
+                program.download(yAt, given.data(), 3 * size);
+                device.run(program);
+                const auto part = [&](std::uint32_t k) { return std::span<const float>(given).subspan(std::size_t{k} * size, size); };
+                expect(same(part(0), std::span(all).first(size)) && same(part(1), part(0)), "two products of the same inputs give the same");
+                expect(same(part(2), std::span(all).subspan(size, size)), "a product takes the inputs written since the one before");
+            }
             auto rounded = all;
             for (auto& v : rounded) v = roundBf16(v);
             expect(same(products(0, most, 5, true, true), rounded), "rounded in the step as roundBf16 rounds");
