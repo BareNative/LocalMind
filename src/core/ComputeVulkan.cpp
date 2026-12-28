@@ -1105,7 +1105,7 @@ const std::uint32_t groupedCoopmatCode[] = {
             make(expertStep, routedExpertCode, sizeof routedExpertCode, rowsOfExpert());
             make(groupedStep, groupedExpertCode, sizeof groupedExpertCode, rowsOfGroup);
 #if defined(LOCALMIND_COOPMAT)
-            if (matrixLanes != 0 && !openSubgroupStep(groupedWideStep, groupedCoopmatCode, sizeof groupedCoopmatCode, matrixLanes, 32, activationAt)) closeMatrixProduct(groupedWideStep);
+            if (matrixLanes != 0 && keepsHalves() && !openSubgroupStep(groupedWideStep, groupedCoopmatCode, sizeof groupedCoopmatCode, matrixLanes, 32, activationAt)) closeMatrixProduct(groupedWideStep);
 #endif
         }
 
@@ -2089,6 +2089,17 @@ const std::uint32_t groupedCoopmatCode[] = {
             if (step.pipeline != VK_NULL_HANDLE) vkDestroyPipeline(device, step.pipeline, nullptr);
             if (step.module != VK_NULL_HANDLE) vkDestroyShaderModule(device, step.module, nullptr);
             step = {};
+        }
+        /// Whether a shader may ask that subnormal halves keep their value, as grouped_coopmat.comp does to decode its weights (docs/adr/0140).
+        bool keepsHalves() const {
+            VkPhysicalDeviceFloatControlsProperties floats{};
+            floats.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FLOAT_CONTROLS_PROPERTIES;
+            VkPhysicalDeviceProperties2 properties{};
+            properties.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2;
+            properties.pNext = &floats;
+            vkGetPhysicalDeviceProperties2(physical, &properties);
+            // Without independence, asking it of the halves alone is not allowed.
+            return floats.shaderDenormPreserveFloat16 != VK_FALSE && floats.denormBehaviorIndependence != VK_SHADER_FLOAT_CONTROLS_INDEPENDENCE_NONE;
         }
         /// A shader that runs one whole subgroup of `lanes` invocations per workgroup, plain and for the programs that stop. `together`: the
         /// tokens of a workgroup, `activation`: where the table of the experts lies, for the shaders that have the constant. False when the driver refuses it.

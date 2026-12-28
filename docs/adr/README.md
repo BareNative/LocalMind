@@ -158,3 +158,4 @@ qui suit les choix existants n'en demande pas.
 | [0137](0137-enregistrer-la-suite-d-un-bloc-pendant-le-precedent.md) | Enregistrer la suite d'un bloc pendant que la carte calcule le précédent | proposée |
 | [0138](0138-une-plage-pour-des-etapes-regulieres.md) | Une seule plage pour des étapes côte à côte et régulières | proposée |
 | [0139](0139-ne-reserver-que-peu-de-memoire-partagee.md) | Ne réserver que peu de mémoire partagée dans les produits du prompt | proposée |
+| [0140](0140-decoder-les-poids-d-un-expert-deux-par-deux.md) | Décoder les poids d'un expert deux par deux | proposée |

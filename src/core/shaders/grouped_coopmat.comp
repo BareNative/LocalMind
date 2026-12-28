@@ -7,7 +7,7 @@
 // Thread: GPU invocations (one subgroup per workgroup) | Alloc: none
 // LLM: The parameters are those of grouped_expert.comp, not its bits: the order of the sums belongs to the driver. Those of a token must depend neither on its place in a job nor on the tokens beside it (tests/GpuStepTests.cpp, docs/adr/0128)
 //
-// The E2M1 codes are converted to BF16, which holds each of them, and multiplied by the inputs in BF16, which the FP8 rounding of the
+// The E2M1 codes are converted to BF16, which holds each of them, two at a time (docs/adr/0140), and multiplied by the inputs in BF16, which the FP8 rounding of the
 // engine leaves unchanged. Each sum of 32 columns then takes the scale of its row.
 #version 460
 #extension GL_KHR_cooperative_matrix : require
@@ -15,6 +15,8 @@
 #extension GL_EXT_shader_explicit_arithmetic_types : require
 #extension GL_EXT_shader_16bit_storage : require
 #extension GL_EXT_bfloat16 : require
+#extension GL_EXT_spirv_intrinsics : require
+spirv_execution_mode(extensions = ["SPV_KHR_float_controls"], capabilities = [4464], 4459, 16);   // DenormPreserve: valuesOf() reads subnormal halves
 layout(local_size_x_id = 4) in;                       // the invocations of a subgroup
 layout(constant_id = 0) const uint HALTABLE = 0u;   // of a program that stops at its flag
 layout(constant_id = 1) const uint activationAt = 0u;
@@ -60,11 +62,8 @@ float activation(float x) {
 
 bfloat16_t packed(uint bits) { return uintBitsToBFloat16EXT(uint16_t((bits + 0x7FFFu + ((bits >> 16) & 1u)) >> 16)); }
 
-/// The value of an E2M1 code: in halves, 0 1 2 3 4 6 8 12, a digit of the constant each.
-bfloat16_t valueOf(uint code) {
-    const uint magnitude = floatBitsToUint(float((0xC8643210u >> ((code & 7u) * 4u)) & 15u) * 0.5);
-    return uintBitsToBFloat16EXT(uint16_t((magnitude >> 16) | ((code & 8u) << 12)));
-}
+/// The values of the codes in bits 0 to 3 and 16 to 19: their bits, in their place among those of two halves, make them 2^14 times too small.
+uvec2 valuesOf(uint two) { return floatBitsToUint(unpackHalf2x16(((two & 0x00070007u) << 9) | ((two & 0x00080008u) << 12)) * 16384.0); }
 
 void main() {
     if (HALTABLE != 0u && floatBitsToUint(s[0]) != 0u) return;
@@ -86,7 +85,10 @@ void main() {
         }
         for (uint i = me; i < R * N * 4u; i += lanes) {   // eight codes each; past the last row, that row again
             const uint word = w[codes + (min(first + (i >> 2), last) * p.groups + group) * 4u + (i & 3u)];
-            for (uint k = 0u; k < 8u; ++k) weights[8u * i + k] = valueOf(word >> (4u * k));
+            uvec2 two[4];
+            for (uint k = 0u; k < 4u; ++k) two[k] = valuesOf(word >> (4u * k));
+            for (uint k = 0u; k < 4u; ++k) weights[8u * i + k] = uintBitsToBFloat16EXT(uint16_t(two[k].x >> 16));
+            for (uint k = 0u; k < 4u; ++k) weights[8u * i + 4u + k] = uintBitsToBFloat16EXT(uint16_t(two[k].y >> 16));
         }
         for (uint r = me; r < R * N; r += lanes) {
             const uint of = min(first + r, last) * p.groups + group;
