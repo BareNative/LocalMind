@@ -493,7 +493,8 @@ void promptsByGroups(const lm::model::ModelInfo& info, const Adapter& gpu) {
             expect(next == reference, "the same bits whatever the chunks and the cache");
             ahead += engine->stats().expertsAhead;
         }
-        if (gpu.api == lm::compute::Api::vulkan) expect((ahead > 0) == lm::compute::open(gpu.vulkanIndex)->bringsExperts(), "some were copied before their router spoke, where the device has queues for that");
+        if (gpu.api == lm::compute::Api::vulkan) expect((ahead > 0) == (slots >= 8 && lm::compute::open(gpu.vulkanIndex)->bringsExperts()), "some were copied before their router spoke, where the device has queues for that and the cache is not too small");
+        expect(told["expertSlots"].asInt() + (ahead > 0 ? 1 : 0) <= static_cast<std::int64_t>(slots), "the room for them is part of what was asked for");
         // Who watches the layers has the streams brought back to the host between them (docs/adr/0123).
         lm::insight::Probe watched(1);
         engine->setProbe(&watched);

@@ -1510,10 +1510,10 @@ namespace {
             const std::uint64_t trunk       = usage.size() * g.experts;
             const bool          roomy       = affordable >= 6 * g.experts && (affordable < trunk || affordable >= trunk + g.experts);
             const std::uint64_t drafting    = drafter && drafter->onDevice && roomy ? g.experts : 0;
-            // For the experts of the next block of a prompt, on their way beside the programs: nothing when the cache may hold them all.
-            const std::uint64_t left        = affordable - drafting;
-            const std::uint64_t coming      = groupsAsked && promptRoom != 0 && device->bringsExperts() && std::min<std::uint64_t>(left, options.deviceExperts) < trunk ? std::min<std::uint64_t>(g.experts * aheadShare / 16, left / 16) : 0;
-            const auto          wanted      = static_cast<std::uint32_t>(drafting + coming + std::min<std::uint64_t>({left - coming, trunk, options.deviceExperts}));
+            // Among them, room for the experts of the next block of a prompt, on their way beside the programs: none when the cache may hold them all.
+            const std::uint64_t most        = std::min<std::uint64_t>(affordable - drafting, options.deviceExperts);
+            const std::uint64_t coming      = groupsAsked && promptRoom != 0 && device->bringsExperts() && most < trunk ? std::min<std::uint64_t>(g.experts * aheadShare / 16, most / 8) : 0;
+            const auto          wanted      = static_cast<std::uint32_t>(drafting + coming + std::min<std::uint64_t>(most - coming, trunk));
             if (wanted > 0 && g.expertsPerToken <= 16) {
                 // A device without integer dot products runs the float shader: the CPU then computes in floats too, so that
                 // what is computed does not depend on what the cache holds.
