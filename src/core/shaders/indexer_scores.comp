@@ -39,16 +39,17 @@ void main() {
     const uint  codesAt = p.codesAt + j * (p.width / 4u);
     const float scale   = load(p.scalesAt + j);
     float score = 0.0;
-    for (uint h = 0u; h < p.heads; ++h) {
-        const uint queryAt = p.queryAt + h * p.width;
-        float dot = 0.0;
-        for (uint first = 0u; first < p.width; first += 4u) {   // a word of codes and its four values of the query
+    // Every head reads the same key: it is decoded once for four of them, whose sums do not wait for one another.
+    for (uint h = 0u; h < p.heads; h += 4u) {
+        const uvec4 head = min(uvec4(h, h + 1u, h + 2u, h + 3u), uvec4(p.heads - 1u)), queryAt = p.queryAt + head * p.width;
+        vec4 dots = vec4(0.0);
+        for (uint first = 0u; first < p.width; first += 4u) {   // a word of codes and its four values of each query
             const uint codes = s[codesAt + first / 4u];
-            float q[4];
-            for (uint i = 0u; i < 4u; ++i) q[i] = load(queryAt + first + i);
-            for (uint i = 0u; i < 4u; ++i) dot += q[i] * (e4m3((codes >> (8u * i)) & 0xFFu) * scale);
+            vec4 q[4];
+            for (uint i = 0u; i < 4u; ++i) q[i] = vec4(load(queryAt.x + first + i), load(queryAt.y + first + i), load(queryAt.z + first + i), load(queryAt.w + first + i));
+            for (uint i = 0u; i < 4u; ++i) dots += q[i] * (e4m3((codes >> (8u * i)) & 0xFFu) * scale);
         }
-        score += (load(p.weightsAt + h) * p.headScale) * max(0.0, dot);
+        for (uint i = 0u; i < 4u && h + i < p.heads; ++i) score += (load(p.weightsAt + h + i) * p.headScale) * max(0.0, dots[i]);
     }
     store(p.outputAt + j, score);
 }

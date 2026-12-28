@@ -154,3 +154,4 @@ qui suit les choix existants n'en demande pas.
 | [0133](0133-lire-avec-le-dernier-bloc-les-jetons-qui-resteraient.md) | Lire avec le dernier bloc d'un prompt les quelques jetons qui resteraient | proposée |
 | [0134](0134-copier-les-experts-par-les-moteurs-de-copie.md) | Copier les experts attendus par les moteurs de copie, quand le pilote les montre | proposée |
 | [0135](0135-preter-au-cache-la-place-des-copies-entre-deux-prompts.md) | Prêter au cache, entre deux prompts, la place réservée aux copies | proposée |
+| [0136](0136-decoder-une-fois-chaque-cle-pour-quatre-tetes.md) | Décoder une fois chaque clé pour quatre têtes de l'attention creuse | proposée |
