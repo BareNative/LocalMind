@@ -15,6 +15,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <functional>
 #include <memory>
 #include <numeric>
 #include <random>
@@ -486,7 +487,7 @@ void routedSublayer(lm::compute::Device& device) {
     std::iota(table.begin(), table.end(), 0U);
     std::vector<float> tableBits(experts), got(latent), gotChosen(3 * chosen), flag(1), sentinel(32, 3.0F), gotSentinel(32), kept(chosen);
     const float        zero = 0;
-    const auto         runWith = [&](std::uint32_t halt, bool keeps = false) {
+    const auto         runWith = [&](std::uint32_t halt, bool keeps = false, const std::function<void()>& beside = [] {}) {
         std::memcpy(tableBits.data(), table.data(), experts * 4);
         lm::compute::Program program;
         program.upload(&zero, 0, 1);
@@ -510,7 +511,9 @@ void routedSublayer(lm::compute::Device& device) {
         program.download(chosenAt, gotChosen.data(), 3 * chosen);
         program.download(mixedAt, got.data(), latent);
         program.download(sentinelAt, gotSentinel.data(), 32);
-        device.run(program);
+        const auto sent = device.submit(program);
+        beside();
+        device.wait(sent);
     };
     runWith(9);
     std::size_t same = 0;
@@ -623,9 +626,9 @@ void routedSublayer(lm::compute::Device& device) {
         std::vector<lm::compute::Device::ExpertBrought> coming;
         for (std::uint32_t e = 0; e < experts; ++e) coming.push_back({e, blocks[e]});
         const auto inHost = table;
-        device.bringExperts(coming);
-        runWith(9);
+        runWith(9, false, [&] { device.bringExperts(coming); });
         expect(got == fromCache, "a program that runs beside the copies gives the same bits");
+        device.bringExperts(coming);   // again, with nothing submitted since the first ones
         device.awaitExperts();
         for (std::uint32_t e = 0; e < experts; ++e) table[e] = e;
         runWith(9);

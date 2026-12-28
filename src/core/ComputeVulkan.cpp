@@ -321,6 +321,9 @@ namespace {
                     vkGetDeviceQueue(device, beside.family, q, &beside.queue[q]);
                     check(vkAllocateCommandBuffers(device, &commandInfo, &beside.command[q]), "vkAllocateCommandBuffers");
                     check(vkCreateFence(device, &fenceInfo, nullptr, &beside.fence[q]), "vkCreateFence");
+                    VkSemaphoreCreateInfo semaphoreInfo{};
+                    semaphoreInfo.sType = VK_STRUCTURE_TYPE_SEMAPHORE_CREATE_INFO;
+                    check(vkCreateSemaphore(device, &semaphoreInfo, nullptr, &beside.copied[q]), "vkCreateSemaphore");
                 }
             }
             check(vkCreateFence(device, &fenceInfo, nullptr, &keeping.fence), "vkCreateFence");
@@ -729,6 +732,8 @@ namespace {
             if (keeping.fence != VK_NULL_HANDLE) vkDestroyFence(device, keeping.fence, nullptr);
             for (const VkFence over : beside.fence)
                 if (over != VK_NULL_HANDLE) vkDestroyFence(device, over, nullptr);
+            for (const VkSemaphore copied : beside.copied)
+                if (copied != VK_NULL_HANDLE) vkDestroySemaphore(device, copied, nullptr);
             if (beside.pool != VK_NULL_HANDLE) vkDestroyCommandPool(device, beside.pool, nullptr);
             if (commandPool != VK_NULL_HANDLE) vkDestroyCommandPool(device, commandPool, nullptr);
             vkDestroyDevice(device, nullptr);
@@ -1198,6 +1203,16 @@ namespace {
 
         void bringExperts(std::span<const ExpertBrought> experts) override {
             awaitExperts();
+            if (std::ranges::any_of(beside.unseen, std::identity{})) {   // nothing was submitted since the last copies: a semaphore is waited for before it is signalled again
+                Seen         seen(*this);
+                VkSubmitInfo submit{};
+                submit.sType = VK_STRUCTURE_TYPE_SUBMIT_INFO;
+                seen.into(submit);
+                const VkResult result = vkQueueSubmit(queue, 1, &submit, VK_NULL_HANDLE);
+                lostWhen(result);
+                check(result, "vkQueueSubmit");
+                seen.sent();
+            }
             const VkDeviceSize bytes = VkDeviceSize{slotWords} * 4;
             for (const auto& e : experts)
                 if (e.slot >= slotCount || hostSlot(e.block) == noSlot) throw std::runtime_error("an expert is brought from a block of the host to a slot of the cache");
@@ -1218,16 +1233,18 @@ namespace {
                 submit.sType              = VK_STRUCTURE_TYPE_SUBMIT_INFO;
                 submit.commandBufferCount = 1;
                 submit.pCommandBuffers    = &beside.command[q];
+                submit.signalSemaphoreCount = 1;
+                submit.pSignalSemaphores    = &beside.copied[q];
                 check(vkResetFences(device, 1, &beside.fence[q]), "vkResetFences");
                 const VkResult result = vkQueueSubmit(beside.queue[q], 1, &submit, beside.fence[q]);
                 lostWhen(result);
                 check(result, "vkQueueSubmit");
-                beside.out[q] = true;
+                beside.out[q] = beside.unseen[q] = true;
             }
             done.straight += experts.size();
         }
 
-        void awaitExperts() override {   // the first barrier of the next program makes what they wrote visible to it
+        void awaitExperts() override {   // for the host; the next submission waits for them on the device, which makes what they wrote visible to it
             for (std::uint32_t q = 0; q < beside.queues; ++q)
                 if (std::exchange(beside.out[q], false)) waitFor(beside.fence[q], done.expertWait);
         }
@@ -1694,15 +1711,37 @@ namespace {
             if (what == command) toHost(what);
             check(vkEndCommandBuffer(what), "vkEndCommandBuffer");
         }
+        /// The copies of the other queues that no submission of this one has waited for: a fence says to the host that they are over, only a
+        /// semaphore makes what they wrote visible here.
+        struct Seen {
+            explicit Seen(VulkanDevice& of) : device(of) {
+                for (std::uint32_t q = 0; q < of.beside.queues; ++q)
+                    if (of.beside.unseen[q]) semaphores[count++] = of.beside.copied[q];
+            }
+            void into(VkSubmitInfo& submit) const {
+                submit.waitSemaphoreCount = count;
+                submit.pWaitSemaphores    = semaphores;
+                submit.pWaitDstStageMask  = stages;
+            }
+            void sent() const { std::ranges::fill(device.beside.unseen, false); }
+
+            VulkanDevice&        device;
+            VkSemaphore          semaphores[2]{};
+            VkPipelineStageFlags stages[2] = {VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT};
+            std::uint32_t        count     = 0;
+        };
         void enqueue(VkCommandBuffer what, VkFence over) {
             VkSubmitInfo submit{};
             submit.sType              = VK_STRUCTURE_TYPE_SUBMIT_INFO;
             submit.commandBufferCount = 1;
             submit.pCommandBuffers    = &what;
+            Seen seen(*this);
+            seen.into(submit);
             check(vkResetFences(device, 1, &over), "vkResetFences");
             const VkResult result = vkQueueSubmit(queue, 1, &submit, over);
             lostWhen(result);
             check(result, "vkQueueSubmit");
+            seen.sent();
             if (!programOut && !expertsOut && idleSince > 0) done.idle += util::seconds() - idleSince;
             (what == command ? programOut : expertsOut) = true;
         }
@@ -3046,7 +3085,10 @@ namespace {
             VkCommandPool                  pool = VK_NULL_HANDLE;
             VkCommandBuffer                command[most]{};
             VkFence                        fence[most]{};
-            bool                           out[most]{};
+            VkSemaphore                    copied[most]{};
+            bool                           out[most]{};      // the host has not waited for them
+            bool                           unseen[most]{};   // nor the queue of the programs
+            static_assert(most == 2, "Seen has room for two");
         };
         Beside                           beside;
         std::uint32_t                    programFamily = 0;
