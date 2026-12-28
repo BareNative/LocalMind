@@ -1731,6 +1731,7 @@ private:
 };
 
 // Not one of .github/scripts/test-lavapipe.sh: a software adapter keeps the default threshold and times nothing (measureTiles).
+// CTest runs it alone, by its title (CMakeLists.txt).
 const Scenario timedTiles{"An adapter that times its tiles starts them within a tile, with the products of the CPU", [] {
     given("every adapter, opened without a threshold for the tiles", [] {
         then("the tiles start between 2 and 32 tokens or never, and each token gets the product of the CPU kernel", [] {
