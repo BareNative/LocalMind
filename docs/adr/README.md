@@ -145,4 +145,5 @@ qui suit les choix existants n'en demande pas.
 | [0124](0124-enregistrer-la-suite-d-un-bloc-pendant-le-calcul-de-ses-experts.md) | Enregistrer la suite d'un bloc pendant le calcul de ses experts | proposée |
 | [0125](0125-copier-d-avance-les-experts-probables-du-bloc-suivant.md) | Copier d'avance les experts probables du bloc suivant, sur d'autres files de la carte | proposée |
 | [0126](0126-calculer-les-experts-du-cache-pendant-que-les-autres-arrivent.md) | Calculer les experts du cache pendant que les derniers arrivent | proposée |
-| [0128](0128-donner-aux-tests-le-seuil-des-tuiles.md) | Donner aux tests le seuil des tuiles, et lancer les scénarios côte à côte | proposée |
+| [0127](0127-prendre-jusqu-a-128-jetons-par-groupe-dans-les-produits-du-prompt.md) | Prendre jusqu'à 128 jetons par groupe dans les produits d'un prompt | proposée |
+| [0129](0129-donner-aux-tests-le-seuil-des-tuiles.md) | Donner aux tests le seuil des tuiles, et lancer les scénarios côte à côte | proposée |
