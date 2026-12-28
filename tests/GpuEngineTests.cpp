@@ -44,6 +44,7 @@ import lm.hip;
 import lm.json;
 import lm.metal;
 import lm.hw;
+import lm.insight;
 import lm.routes;
 import lm.tokenizer;
 
@@ -482,6 +483,11 @@ void promptsByGroups(const lm::model::ModelInfo& info, const Adapter& gpu) {
             if (reference.empty()) reference = next;
             expect(next == reference, "the same bits whatever the chunks and the cache");
         }
+        // Who watches the layers has the streams brought back to the host between them (docs/adr/0123).
+        lm::insight::Probe watched(1);
+        engine->setProbe(&watched);
+        expect(after(*engine, 0) == reference, "the same bits when the streams go through the host");
+        engine->setProbe(nullptr);
         engine->setRouteRecorder(nullptr);
         expect(lm::routes::replay(recorder.text()).differences == 0, "what the cache and the arena did replays");
         const auto stats = engine->stats();

@@ -152,7 +152,7 @@ if(LOCALMIND_VULKAN)
     localmind_add_shaders(localmind_core src/core/shaders/matvec_bf16.comp src/core/shaders/matvec_fp8.comp src/core/shaders/matmat_bf16.comp src/core/shaders/matmat_fp8.comp src/core/shaders/weave_tokens.comp src/core/shaders/matvec_q8_0.comp src/core/shaders/matvec_q6_k.comp src/core/shaders/matvec_q4_k.comp src/core/shaders/matvec_mxfp4.comp src/core/shaders/fake_quant_fp8.comp
         src/core/shaders/matvec_w4a8.comp src/core/shaders/quantize_int8.comp src/core/shaders/round_bf16.comp src/core/shaders/gdp_convolve.comp src/core/shaders/gdp_recur.comp
         src/core/shaders/gdp_gate.comp src/core/shaders/mix_streams.comp src/core/shaders/write_streams.comp
-        src/core/shaders/rms_norm.comp src/core/shaders/clamped_relu2.comp src/core/shaders/add.comp
+        src/core/shaders/rms_norm.comp src/core/shaders/rms_norm_exact.comp src/core/shaders/clamped_relu2.comp src/core/shaders/add.comp
         src/core/shaders/fp8_rows.comp src/core/shaders/layer_norm.comp src/core/shaders/indexer_scores.comp src/core/shaders/top_k.comp
         src/core/shaders/sparse_attend.comp src/core/shaders/fake_quant_blocks.comp
         src/core/shaders/route.comp src/core/shaders/routed_expert.comp src/core/shaders/grouped_expert.comp src/core/shaders/mix_experts.comp src/core/shaders/expert_args.comp

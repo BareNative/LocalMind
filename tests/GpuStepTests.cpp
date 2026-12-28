@@ -265,6 +265,38 @@ void feedForwardSublayer(lm::compute::Device& device) {
     expect(out < 1e-2, "the streams written back are those of the CPU");
 }
 
+/// The exact norm of a device, bit for bit that of the CPU kernel: what a prompt whose streams stay on the device relies on (docs/adr/0123).
+void exactNorms(lm::compute::Device& device) {
+    if (!device.exactNorms()) return;
+    std::mt19937                          random(19);
+    std::uniform_real_distribution<float> value(-1.0F, 1.0F);
+    constexpr std::uint32_t rows = 1024;
+    device.reserveWorkingMemory(rows * (2 * 3072 + 2 * 48));
+    for (const std::uint32_t dim : {64U, 200U, 3072U}) {
+        std::vector<std::uint16_t> gain(dim);
+        for (auto& h : gain) h = static_cast<std::uint16_t>(std::bit_cast<std::uint32_t>(lm::kernels::roundBf16(value(random) * 3.0F)) >> 16);
+        std::vector<float> in(std::size_t{rows} * dim), expected(in.size()), got(in.size());
+        for (std::uint32_t r = 0; r < rows; ++r)
+            for (std::uint32_t i = 0; i < dim; ++i) {
+                const float x = value(random);   // a few values far above the others, as in the streams of a model
+                in[std::size_t{r} * dim + i] = lm::kernels::roundBf16(x * x * x * std::ldexp(1.0F, static_cast<int>(r % 24) - 12) * (i % 97 == 0 ? 300.0F : 1.0F));
+            }
+        for (std::uint32_t r = 0; r < rows; ++r) lm::kernels::rmsNorm(in.data() + std::size_t{r} * dim, gain.data(), dim, 1e-5F, expected.data() + std::size_t{r} * dim);
+        const auto          gains = device.addData(gain.data(), gain.size() * 2);
+        const std::uint32_t all = rows * dim, sums = 2 * ((dim + 63) / 64);
+        lm::compute::Program program;
+        program.upload(in.data(), 0, all);
+        for (std::uint32_t r = 0; r < rows; ++r) program.rmsNorm(gains, r * dim, all + r * dim, 2 * all + r * sums, dim, 1e-5F, true);
+        program.abreast(rows);
+        program.download(all, got.data(), all);
+        device.run(program);
+        std::size_t apart = 0;
+        for (std::size_t i = 0; i < got.size(); ++i) apart += std::bit_cast<std::uint32_t>(got[i]) != std::bit_cast<std::uint32_t>(expected[i]);
+        std::printf("exact norm of %u values: %zu of %zu differ\n", dim, apart, got.size());
+        expect(apart == 0, "the exact norm has the bits of the CPU");
+    }
+}
+
 /// The sparse attention of one token as one program: the cache rows written in FP8, the indexer's LayerNorm, scores and
 /// selection, then the attention, against the CPU kernels. `topK` below the positions runs the selection.
 void sparseAttention(lm::compute::Device& device) {
@@ -1128,6 +1160,12 @@ const Scenario gpuActivation{"The activation in a GPU program gives the bits of 
 const Scenario gpuFeedForward{"A feed-forward sublayer in one GPU program computes what the CPU computes", [] {
     given("every Vulkan adapter, random residual streams and weights", [] {
         then("read, RMSNorm, products, activation and write give the streams of the CPU kernels", [&] { onEveryAdapter(feedForwardSublayer); });
+    });
+}};
+
+const Scenario gpuExactNorm{"The exact norm of a GPU program gives the bits of the CPU", [] {
+    given("every Vulkan adapter, random rows of very different sizes", [] {
+        then("no value of the RMSNorm differs from that of the CPU kernel", [&] { onEveryAdapter(exactNorms); });
     });
 }};
 
