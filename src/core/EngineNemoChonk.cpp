@@ -774,6 +774,7 @@ namespace {
         /// (compute::Device::reorderedProducts(), docs/adr/0099). Every one of them does, so that an answer does not depend on how its prompt
         /// was cut; the last token of a prompt and those generated keep the order of matvec.
         bool                                    readingPrompt = false;
+        bool                                    promptTokens  = false;   // all of a prompt, its last token too: what they use is no recent use of generated ones
         std::size_t                             promptChunk = settings::defaultPromptChunk;   // tokens of the prompt processed together; 0: chunkOfPrompt() chooses
         /// The state after a prefix every conversation of a client starts with (the system prompt, the tools, the settings), kept
         /// to come back to when another conversation, or this one again, starts with it.
@@ -2566,13 +2567,14 @@ namespace {
 
     void NemoChonk::countUse(std::size_t layer, const std::vector<std::uint32_t>& order) {
         for (const auto e : order) ++usage[layer][e];
+        const bool lately = keepsRead && !promptTokens;
         for (const auto e : order)
-            if (keepsRead) recent[layer * g.experts + e] += routes::recentUse;
-        if (recorder) recorder->use(layer, order, keepsRead);
+            if (lately) recent[layer * g.experts + e] += routes::recentUse;
+        if (recorder) recorder->use(layer, order, lately);
     }
 
     void NemoChonk::ageUses(std::size_t count) {
-        if (!keepsRead || (aged += count) < routes::recentTokens) return;
+        if (!keepsRead || promptTokens || (aged += count) < routes::recentTokens) return;
         aged = 0;
         for (auto& uses : recent) uses /= 2;
         if (recorder) recorder->age();
@@ -4038,10 +4040,11 @@ namespace {
         const struct Reading {   // also when a chunk throws
             NemoChonk& engine;
             ~Reading() {
-                engine.readingPrompt = engine.groupedPrompt = false;
+                engine.readingPrompt = engine.groupedPrompt = engine.promptTokens = false;
                 engine.stopPrompt                           = {};
             }
         } reading{*this};
+        promptTokens = true;
         // Short prompts too: where the link beats the processor for the experts of one token, it does for those that several share.
         const bool                              byGroups = groups();
         std::vector<std::vector<std::uint32_t>> asked;    // of the experts, before this prompt
