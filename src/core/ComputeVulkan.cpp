@@ -1464,6 +1464,7 @@ const std::uint32_t groupedCoopmatCode[] = {
                         for (std::size_t i = first; i < first + steps[first].abreast; ++i) {
                             recording.declared = footprint(steps[i], shapes, recording.stops);
                             recording.pass     = passes > 1 ? pass : everyPass;
+                            recording.follows  = i != first;
                             record(steps[i], recording, sent, received);
                         }
                 }
@@ -2199,6 +2200,7 @@ const std::uint32_t groupedCoopmatCode[] = {
             bool               stops    = false;
             Footprint          declared{};   // of the step being recorded
             std::uint32_t      pass = everyPass;   // the only one to record, of a step among steps abreast
+            bool               follows = false;     // the step before is abreast with this one, and the same but for its addresses
             std::array<std::uint64_t, 5> packed{};   // the inputs the step before packed for the cooperative matrices: from, tokens, columns, stride, to
 
             bool makes(std::uint32_t which) const { return pass == everyPass || pass == which; }
@@ -2339,13 +2341,24 @@ const std::uint32_t groupedCoopmatCode[] = {
                 recording.read.clear();
                 recording.written.clear();
             }
-            const auto keep_ = [](std::vector<Range>& list, const Range& r) {   // steps abreast touch runs that follow each other
+            const auto keep_ = [&recording](std::vector<Range>& list, const Range& r) {   // steps abreast touch runs that follow each other
                 for (std::size_t i = list.size(); i-- > 0 && list.size() - i <= 8;)
                     if (list[i].space == r.space && list[i].begin <= r.end && r.begin <= list[i].end) {
                         list[i].begin = std::min(list[i].begin, r.begin);
                         list[i].end   = std::max(list[i].end, r.end);
                         return;
                     }
+                // Those that leave a gap from one step to the next are kept as one range over them all, or the list of a prompt would be walked
+                // whole for each of its tokens. It covers more than was touched: at worst a barrier too many (docs/adr/0138).
+                if (recording.follows) {
+                    Range* before = nullptr;
+                    for (std::size_t i = list.size(); i-- > 0 && list.size() - i <= 8;)
+                        if (list[i].space == r.space && list[i].end <= r.begin && (before == nullptr || list[i].end > before->end)) before = &list[i];
+                    if (before != nullptr) {
+                        before->end = r.end;
+                        return;
+                    }
+                }
                 list.push_back(r);
             };
             for (const auto& r : reads) keep_(recording.read, r);
