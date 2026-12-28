@@ -515,6 +515,24 @@ void promptsByGroups(const lm::model::ModelInfo& info, const Adapter& gpu) {
         const auto resumed = ask(*engine, text);
         expect(resumed.reusedTokens > 0 && Logits{*engine->forward(42, true)} == reference, "and the conversation goes on from what it held");
     }
+    // What a prompt leaves the drafter is computed where its streams are: it proposes the same whatever the chunks, and when they go through the host.
+    options.drafter       = true;
+    options.deviceExperts = 11;
+    const auto drafting   = loadAsAsked(info, options);
+    expect(drafting->description()["groupedTokens"].asInt() > 0 && drafting->description()["drafter"].asBool(false), "a drafter beside the prompts by groups");
+    const auto proposed = [&](std::size_t chunk) {
+        expect(after(*drafting, chunk) == reference, "the bits of the trunk do not depend on the drafter");
+        std::vector<std::vector<std::int32_t>> all;
+        for (const std::int32_t next : {3, 42, 77, 101, 150, 200}) all.push_back(drafting->draft(next));
+        return all;
+    };
+    lm::insight::Probe through(1);
+    drafting->setProbe(&through);
+    const auto byHost = proposed(0);
+    drafting->setProbe(nullptr);
+    expect(std::ranges::none_of(byHost, [](const auto& tokens) { return tokens.empty(); }), "it proposes after every token");
+    for (const std::size_t chunk : {0U, 1U, 7U, 33U, 100U}) expect(proposed(chunk) == byHost, "the drafter proposes the same whatever the chunks and where its rows were computed");
+    options.drafter = false;
     options.expertArenaBytes = 8 * 8192;   // not every expert of the checkpoint: none can be brought ahead, and the cache has all the room
     const auto small = loadAsAsked(info, options);
     expect(small->description()["expertSlots"].asInt() == static_cast<std::int64_t>(options.deviceExperts), "no room is kept for experts that cannot be brought ahead");

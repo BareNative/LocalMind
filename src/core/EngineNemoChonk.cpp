@@ -21,6 +21,7 @@
 //     cache and the indexer are rounded to it, as during training.
 module;
 #include <algorithm>
+#include <array>
 #include <atomic>
 #include <bit>
 #include <chrono>
@@ -225,7 +226,7 @@ namespace {
         // On the device: a proposal is one program, with every expert of the block in slots of its own.
         bool                 onDevice = false;
         std::vector<float>   slots;    // of its experts, as route() reads them
-        compute::MatrixId    lastNorm;
+        compute::MatrixId    lastNorm, embeddingGain, hiddenGain, readoutGain;   // the last: of the trunk's hidden state
         std::uint32_t        vocabulary = 0;   // the tokens it proposes there: the first ids, which are those of the most common ones
     };
 
@@ -390,6 +391,22 @@ namespace {
         void appendAttention(compute::Program& program, Block& b, std::size_t count, compute::Address x, compute::Address out, compute::Address scratch, Attending& run,
                              std::size_t later = 0);
         void finishAttention(Block& b, const Attending& run);
+        /// A column of an attention cache: the codes (four per float) and the scales (one float each, the host keeping their exponents).
+        struct Column {
+            kernels::QuantizedRows* host;
+            compute::CacheAt        device;
+            std::uint32_t           codes, blocks;   // floats of codes and of scales a row takes
+        };
+        std::array<Column, 3> columnsOf(Block& b) const {
+            const auto d = static_cast<std::uint32_t>(g.headDim), indexDim = static_cast<std::uint32_t>(g.indexDim);
+            return {{{&b.keys, b.keysAt, d / 4, 2}, {&b.values, b.valuesAt, d / 4, 2}, {&b.indexKeys, b.indexAt, indexDim / 4, 1}}};
+        }
+        /// Sends the rows of the host's cache that the device has not, or has no longer.
+        void appendStaleRows(compute::Program& program, Block& b, Attending& run) const;
+        /// Writes the rows of the tokens of `run`, whose key, value and normed indexer key are at `sources`, in the cache of the device.
+        void appendRows(compute::Program& program, Block& b, const Attending& run, const compute::Address (&sources)[3]) const;
+        /// Has them come back, for finishAttention().
+        void downloadRows(compute::Program& program, Block& b, Attending& run) const;
         /// A token computed by one program over all the blocks, the residual streams staying on the device: the host comes in only
         /// where the router asks for an expert the device does not hold. `residual` receives the streams after the last block.
         bool        wholeTokenOnDevice(std::size_t tokens) const;
@@ -483,7 +500,7 @@ namespace {
         bool        layerByLayer(std::size_t count, float* state, bool journaled);
         /// The same for the tokens of a prompt whose streams stay on the device from the first block to the last: the host only chooses the
         /// experts (docs/adr/0123). False when stopPrompt asked to stop.
-        bool        promptOnDevice(std::size_t count, float* state);
+        bool        promptOnDevice(std::span<const std::int32_t> chunk, float* state);
         bool        promptOnDevicePossible(std::size_t count) const { return promptRoom != 0 && groupedPrompt && count <= groupedTokens && !insight && !fixed && wholeTokenOnDevice(count); }
         /// What it keeps of `tokens` tokens beside the scratch of the programs, in floats.
         std::size_t promptFloats(std::size_t tokens) const { return tokens * (streams + 3) * g.dim + devicePiece * (4 * g.dim + 2 * ((g.dim + 63) / 64)) + 32; }   // and what aligns each area
@@ -708,6 +725,9 @@ namespace {
         void drafterCommit(std::int32_t following, const float* hidden);
         /// The same at the positions that follow, from what drafterJoin() gives at each.
         void drafterCacheRows(std::size_t count, const float* joined);
+        /// The same in the last program of a prompt, from the streams of its `count` tokens at `streamsAt`: a row for each token that another one
+        /// follows (`embedded`: the embeddings of those), and the hidden state of the last token to the host. `runs` live until finishAttention().
+        void appendDrafterRows(compute::Program& program, std::size_t count, compute::Address streamsAt, const float* embedded, std::deque<std::pair<Block*, Attending>>& runs);
         /// Appends to `chunk` the `count` tokens the drafter proposes after `next`, each drawn as `options` say, and to `from`
         /// what each was drawn from; `likelyOnly`: none, or fewer, when the trunk would probably refuse them. Leaves the state as it was,
         /// but for the drafter's row of `next`, which is kept in case it comes.
@@ -1953,7 +1973,7 @@ namespace {
                                    &drafting->gate, &drafting->down, &drafting->up});
         if (drafts) {
             attentions.push_back(drafting);
-            constants += g.indexDim * 4 + g.dim * 12 + g.latent * 2 + g.experts * 4;
+            constants += g.indexDim * 4 + g.dim * 14 + g.latent * 2 + g.experts * 4;
             states += capacity * cacheRowFloats();
         }
         passTokens = whole && drafter ? 1 + draftDepth : 1;
@@ -2024,7 +2044,10 @@ namespace {
             }
             if (drafts) {
                 for (Sublayer& sublayer : drafting->sublayers) sublayer.read.onDevice = device->addData(sublayer.read.gain, g.dim * 2);
-                drafter->lastNorm    = device->addData(drafter->norm, g.dim * 2);
+                drafter->lastNorm      = device->addData(drafter->norm, g.dim * 2);
+                drafter->embeddingGain = device->addData(drafter->embeddingNorm, g.dim * 2);
+                drafter->hiddenGain    = device->addData(drafter->hiddenNorm, g.dim * 2);
+                drafter->readoutGain   = device->addData(finalNorm, g.dim * 2);
                 drafting->latentGain = device->addData(drafting->latentNorm, g.latent * 2);
                 drafting->biases     = device->addData(drafting->routerBias, g.experts * 4);
             }
@@ -2210,33 +2233,10 @@ namespace {
         // Room for the tiles of matmat to weave the inputs of a product, when the piece has tokens enough for them.
         const compute::Address woven = n >= compute::Program::tilesFrom || readingPrompt ? take(compute::Program::wovenFloats(n, std::max(dim, queryDim))) : 0;
 
-        // A column of a cache: the codes (four per float) and the scales (one float each, the host keeping their exponents).
-        struct Column {
-            kernels::QuantizedRows* host;
-            compute::CacheAt        device;
-            std::uint32_t           codes, blocks;   // floats of codes and of scales a row takes
-        };
-        const Column columns[] = {{&b.keys, b.keysAt, d / 4, 2}, {&b.values, b.valuesAt, d / 4, 2}, {&b.indexKeys, b.indexAt, indexDim / 4, 1}};
-
         run.base  = rows;
         run.count = count;
         run.first = base >= g.topK ? 0 : std::min<std::size_t>(count, g.topK - base);   // the first token that selects
-        auto& stale = run.stale;
-        auto& fresh = run.fresh;
-        for (std::size_t c = 0; c < 3 && later == 0 && b.deviceRows < rows; ++c) {   // the rows the device has not, or has no longer
-            const Column&     column  = columns[c];
-            const std::size_t missing = rows - b.deviceRows;
-            auto&             codes   = stale[2 * c];
-            auto&             scales  = stale[2 * c + 1];
-            codes.resize(missing * column.codes);
-            scales.resize(missing * column.blocks);
-            for (std::size_t j = 0; j < missing; ++j) {
-                std::memcpy(codes.data() + j * column.codes, column.host->codesOf(b.deviceRows + j), column.codes * 4);
-                for (std::size_t s = 0; s < column.blocks; ++s) scales[j * column.blocks + s] = std::bit_cast<float>(std::uint32_t{column.host->scalesOf(b.deviceRows + j)[s]} << 23);
-            }
-            program.upload(codes.data(), column.device.codes + u(b.deviceRows * column.codes), u(codes.size()));
-            program.upload(scales.data(), column.device.scales + u(b.deviceRows * column.blocks), u(scales.size()));
-        }
+        if (later == 0) appendStaleRows(program, b, run);
 
         // The projections: q, k and v share one quantisation of the input, the indexer reads it as it is.
         compute::Address input = xAt;
@@ -2252,11 +2252,7 @@ namespace {
         program.matmat(b.indexHeadWeights.onDevice, xAt, headAt, n, 0, 0, woven, true, readingPrompt);
         for (std::uint32_t t = 0; t < n; ++t) program.layerNorm(b.indexKeyNorm, indexKeyAt + t * indexDim, normedAt + t * indexDim, partialsAt + t * partials, indexDim, g.indexEpsilon);
         program.abreast(n);
-        const compute::Address sources[] = {keyAt, valueAt, normedAt};
-        for (std::size_t c = 0; c < 3; ++c) {
-            const Column& column = columns[c];
-            program.fp8Rows(sources[c], {column.device.codes + u(base * column.codes), column.device.scales + u(base * column.blocks)}, n * column.blocks, column.codes * 4 / column.blocks);
-        }
+        appendRows(program, b, run, {keyAt, valueAt, normedAt});
 
         const float headScale = 1.0F / std::sqrt(static_cast<float>(g.indexDim)) / std::sqrt(static_cast<float>(g.indexHeads));
         // Every key of the piece is in the cache, and a token only looks at those before it and its own: the tokens go side by side.
@@ -2292,13 +2288,7 @@ namespace {
             woIn = roundedAt;
         }
         program.matmat(b.wo.onDevice, woIn, outAt, n, 0, 0, woven, true, readingPrompt);
-        for (std::size_t c = 0; c < 3; ++c) {
-            const Column& column = columns[c];
-            fresh[2 * c].resize(std::size_t{n} * column.codes);
-            fresh[2 * c + 1].resize(std::size_t{n} * column.blocks);
-            program.download(column.device.codes + u(base * column.codes), fresh[2 * c].data(), n * column.codes);
-            program.download(column.device.scales + u(base * column.blocks), fresh[2 * c + 1].data(), n * column.blocks);
-        }
+        downloadRows(program, b, run);
         // The selections come back to be checked, as those of the CPU are.
         if (run.first < count) {
             run.picked.resize((count - run.first) * g.topK);
@@ -2306,16 +2296,52 @@ namespace {
         }
     }
 
+    void NemoChonk::appendStaleRows(compute::Program& program, Block& b, Attending& run) const {
+        const auto        u       = [](std::size_t v) { return static_cast<std::uint32_t>(v); };
+        const auto        columns = columnsOf(b);
+        const std::size_t rows    = b.keys.rows();
+        for (std::size_t c = 0; c < 3 && b.deviceRows < rows; ++c) {
+            const Column&     column  = columns[c];
+            const std::size_t missing = rows - b.deviceRows;
+            auto&             codes   = run.stale[2 * c];
+            auto&             scales  = run.stale[2 * c + 1];
+            codes.resize(missing * column.codes);
+            scales.resize(missing * column.blocks);
+            for (std::size_t j = 0; j < missing; ++j) {
+                std::memcpy(codes.data() + j * column.codes, column.host->codesOf(b.deviceRows + j), column.codes * 4);
+                for (std::size_t s = 0; s < column.blocks; ++s) scales[j * column.blocks + s] = std::bit_cast<float>(std::uint32_t{column.host->scalesOf(b.deviceRows + j)[s]} << 23);
+            }
+            program.upload(codes.data(), column.device.codes + u(b.deviceRows * column.codes), u(codes.size()));
+            program.upload(scales.data(), column.device.scales + u(b.deviceRows * column.blocks), u(scales.size()));
+        }
+    }
+
+    void NemoChonk::appendRows(compute::Program& program, Block& b, const Attending& run, const compute::Address (&sources)[3]) const {
+        const auto u       = [](std::size_t v) { return static_cast<std::uint32_t>(v); };
+        const auto columns = columnsOf(b);
+        for (std::size_t c = 0; c < 3; ++c) {
+            const Column& column = columns[c];
+            program.fp8Rows(sources[c], {column.device.codes + u(run.base * column.codes), column.device.scales + u(run.base * column.blocks)}, u(run.count) * column.blocks, column.codes * 4 / column.blocks);
+        }
+    }
+
+    void NemoChonk::downloadRows(compute::Program& program, Block& b, Attending& run) const {
+        const auto u       = [](std::size_t v) { return static_cast<std::uint32_t>(v); };
+        const auto columns = columnsOf(b);
+        for (std::size_t c = 0; c < 3; ++c) {
+            const Column& column = columns[c];
+            run.fresh[2 * c].resize(run.count * column.codes);
+            run.fresh[2 * c + 1].resize(run.count * column.blocks);
+            program.download(column.device.codes + u(run.base * column.codes), run.fresh[2 * c].data(), u(run.count * column.codes));
+            program.download(column.device.scales + u(run.base * column.blocks), run.fresh[2 * c + 1].data(), u(run.count * column.blocks));
+        }
+    }
+
     void NemoChonk::finishAttention(Block& b, const Attending& run) {
         const std::size_t count = run.count, base = run.base, first = run.first;
         const auto&       fresh  = run.fresh;
         const auto&       picked = run.picked;
-        const auto        d = static_cast<std::uint32_t>(g.headDim), indexDim = static_cast<std::uint32_t>(g.indexDim);
-        struct Column {
-            kernels::QuantizedRows* host;
-            std::uint32_t           codes, blocks;
-        };
-        const Column columns[] = {{&b.keys, d / 4, 2}, {&b.values, d / 4, 2}, {&b.indexKeys, indexDim / 4, 1}};
+        const auto        columns = columnsOf(b);
 
         for (std::size_t c = 0; c < 3; ++c) {
             const Column&             column = columns[c];
@@ -3881,7 +3907,8 @@ namespace {
         return true;
     }
 
-    bool NemoChonk::promptOnDevice(std::size_t count, float* state) {
+    bool NemoChonk::promptOnDevice(std::span<const std::int32_t> chunk, float* state) {
+        const std::size_t count = chunk.size();
         const auto        u     = [](std::size_t v) { return static_cast<std::uint32_t>(v); };
         const std::size_t width = streams * g.dim;
         compute::Address  at    = deviceScratch + u(deviceScratchFloats);
@@ -3991,9 +4018,19 @@ namespace {
                 chosen = &b;
             }
         }
+        // Nothing but the drafter reads the streams of a prompt: where it is on the device, they stay there.
+        std::vector<float> embedded;   // of the token after each
+        if (drafter && drafter->onDevice) {
+            if (!fed.empty()) drafterCommit(chunk[0], drafter->hidden.data());
+            embedded.resize((count - 1) * g.dim);
+            kernels::parallelFor(count - 1, 8, [&](std::size_t begin, std::size_t end) {
+                for (std::size_t t = begin; t < end; ++t) std::copy_n(state + (t + 1) * width, g.dim, embedded.data() + t * g.dim);   // `state` still holds them, in every stream
+            });
+        }
         goOn([&](compute::Program& program) {
             program.mark(residualPart);
-            program.download(streamsAt, state, u(count * width));
+            if (drafter && drafter->onDevice) appendDrafterRows(program, count, streamsAt, embedded.data(), attending);
+            else if (drafter) program.download(streamsAt, state, u(count * width));
         }, [] {});
         return true;
     }
@@ -4131,6 +4168,7 @@ namespace {
         // it, with the arithmetic of forward(). Otherwise they go layer by layer like a prompt, the experts that the CPU computes
         // read once for all of them: a program per token stops at almost every layer, and a pass cost more than its tokens.
         const bool together = logitsOut != nullptr && passOnDevicePossible(count);
+        const bool prompted = logitsOut == nullptr && promptOnDevicePossible(count);
         if (logitsOut != nullptr && !together && wholeTokenOnDevice(count) && deviceHoldsEveryExpert()) {
             logitsOut->resize(count);
             if (drafter) journal.hidden.resize(count);
@@ -4185,9 +4223,9 @@ namespace {
                 waitFor(headsSent);
             }
         }
-        else if (!(logitsOut == nullptr && promptOnDevicePossible(count) ? promptOnDevice(count, state.data()) : layerByLayer(count, state.data(), logitsOut != nullptr))) return false;
+        else if (!(prompted ? promptOnDevice(chunk, state.data()) : layerByLayer(count, state.data(), logitsOut != nullptr))) return false;
         if (insight) insight->end();
-        if (drafter) {
+        if (drafter && !(prompted && drafter->onDevice)) {   // its last program did it there
             if (!together) readAll(state.data());
             if (logitsOut != nullptr) journal.hidden.resize(count);
             if (!fed.empty()) drafterCommit(chunk[0], drafter->hidden.data());
@@ -4362,6 +4400,54 @@ namespace {
         for (auto* v : {&keys, &values, &indexKeys})
             for (auto& e : *v) e = roundBf16(e);
         for (std::size_t t = 0; t < count; ++t) cacheAttention(b, keys.data() + t * d, values.data() + t * d, indexKeys.data() + t * indexed);
+    }
+
+    void NemoChonk::appendDrafterRows(compute::Program& program, std::size_t count, compute::Address streamsAt, const float* embedded, std::deque<std::pair<Block*, Attending>>& runs) {
+        const auto        u        = [](std::size_t v) { return static_cast<std::uint32_t>(v); };
+        const auto        dim      = u(g.dim), d = u(g.headDim), indexDim = u(g.indexDim), partials = 2 * u((std::max(g.dim, g.indexDim) + 63) / 64);
+        Block&            b        = drafter->block;
+        const Sublayer&   sublayer = *b.find(Sublayer::Kind::sparseAttention);
+        // What a token takes of the working memory, the widest input woven for the tiles of matmat included.
+        const auto        floats   = [&](std::size_t n) { return n * (5 * g.dim + 2 * g.headDim + 2 * g.indexDim + partials) + compute::Program::wovenFloats(u(n), 2 * dim); };
+        std::size_t       piece    = devicePiece;
+        while (piece > 1 && floats(piece) > deviceScratchFloats) piece /= 2;
+        for (std::size_t first = 0; first < count; first += piece) {
+            const auto       n = u(std::min(piece, count - first)), rows = u(std::min<std::size_t>(n, count - 1 - first));   // no token follows the last
+            compute::Address at   = deviceScratch;
+            const auto       take = [&](std::size_t size) {
+                const compute::Address here = at;
+                at += u(size);
+                return here;
+            };
+            const auto hiddenAt = take(n * dim), embeddedAt = take(n * dim), joinedAt = take(n * 2 * dim), inputAt = take(n * dim), keyAt = take(n * d), valueAt = take(n * d), indexKeyAt = take(n * indexDim),
+                       normedAt = take(n * indexDim), partialsAt = take(n * partials), wovenAt = at;
+            const auto normed = [&](compute::MatrixId gain, std::uint32_t tokens, compute::Address from, compute::Address to, std::uint32_t stride) {   // with the bits of the host
+                for (std::uint32_t t = 0; t < tokens; ++t) program.rmsNorm(gain, from + t * dim, to + t * stride, partialsAt + t * partials, dim, g.normEpsilon, true);
+                program.abreast(tokens);
+            };
+            for (std::uint32_t t = 0; t < n; ++t) program.mixStreams(streamsAt + u((first + t) * streams * g.dim), readout, hiddenAt + t * dim, dim);
+            normed(drafter->readoutGain, n, hiddenAt, hiddenAt, dim);
+            if (first + n == count) program.download(hiddenAt + (n - 1) * dim, drafter->hidden.data(), dim);
+            if (rows == 0) continue;
+            program.upload(embedded + first * g.dim, embeddedAt, rows * dim);
+            normed(drafter->embeddingGain, rows, embeddedAt, joinedAt, 2 * dim);   // [embedding | hidden state]
+            normed(drafter->hiddenGain, rows, hiddenAt, joinedAt + dim, 2 * dim);
+            if (drafter->input.scaled && quantize) program.fakeQuantFp8(joinedAt, joinedAt, rows * 2 * dim);
+            program.matmat(drafter->input.onDevice, joinedAt, inputAt, rows, 0, 0, wovenAt, true, readingPrompt);
+            normed(sublayer.read.onDevice, rows, inputAt, inputAt, dim);
+            program.matmat(b.indexKey.onDevice, inputAt, indexKeyAt, rows, 0, 0, wovenAt, true, readingPrompt);
+            if (b.wq.scaled && quantize) program.fakeQuantFp8(inputAt, inputAt, rows * dim);
+            program.matmat(b.wk.onDevice, inputAt, keyAt, rows, 0, 0, wovenAt, true, readingPrompt);
+            program.matmat(b.wv.onDevice, inputAt, valueAt, rows, 0, 0, wovenAt, true, readingPrompt);
+            for (std::uint32_t t = 0; t < rows; ++t) program.layerNorm(b.indexKeyNorm, indexKeyAt + t * indexDim, normedAt + t * indexDim, partialsAt + t * partials, indexDim, g.indexEpsilon);
+            program.abreast(rows);
+            Attending& run = runs.emplace_back(&b, Attending{}).second;
+            run.base       = b.keys.rows() + first;
+            run.count = run.first = rows;   // none selects: nobody asks what the drafter would propose there
+            if (first == 0) appendStaleRows(program, b, run);
+            appendRows(program, b, run, {keyAt, valueAt, normedAt});
+            downloadRows(program, b, run);
+        }
     }
 
     void NemoChonk::drafterPass(std::int32_t following, const float* hidden, float* out) {
