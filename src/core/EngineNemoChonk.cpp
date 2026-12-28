@@ -2765,14 +2765,19 @@ namespace {
         std::vector<float>     table(g.experts * blocks.size()), chosen(row * count * blocks.size()), kept(keepsRead ? k * count * blocks.size() : 0), flag(1);
         std::vector<Attending> attending(blocks.size());
         const float            lowered = 0;
+        // Each token has its share of the places where experts of the host are kept: with one count for all, their experts would be computed one
+        // token after the other (docs/adr/0116).
+        const std::uint32_t keptPerToken = keepsRead ? device->keptExperts() / n : 0;
+        std::vector<float>  firstPlaces(count);
+        for (std::uint32_t t = 0; t < n; ++t) firstPlaces[t] = std::bit_cast<float>(t * keptPerToken);
         const auto             routed  = [&](compute::Program& program, const Block& b, std::size_t i, compute::Address in, compute::Address out) {
             program.matmat(b.gate.onDevice, in, logitsAt, n);
             program.matmat(b.down.onDevice, in, latentAt, n, 0, 0, 0, true);
             if (quantize) program.fakeQuantFp8(latentAt, latentAt, n * latent);
             program.upload(table.data() + i * g.experts, tableAt, experts);
-            // The flag says which token of which block lacks an expert; the routers after it do not choose.
-            for (std::uint32_t t = 0; t < n; ++t) program.route(b.biases, logitsAt + t * experts, experts, k, g.biasOnScores, g.routedScale, tableAt, chosenAt + t * 3 * k, u(i) * n + t + 1);
-            for (std::uint32_t t = 0; t < n; ++t) program.routedProducts(chosenAt + t * 3 * k, k, latentAt + t * latent, hiddenAt + t * k * hidden, outputsAt + t * k * latent, expertScratchAt + t * room, keepsRead ? keptAt + t * k : 0, keptCountAt);
+            // The flag says which token of which block lacks an expert, the first one.
+            program.route(b.biases, logitsAt, experts, k, g.biasOnScores, g.routedScale, tableAt, chosenAt, u(i) * n + 1, false, n);
+            for (std::uint32_t t = 0; t < n; ++t) program.routedProducts(chosenAt + t * 3 * k, k, latentAt + t * latent, hiddenAt + t * k * hidden, outputsAt + t * k * latent, expertScratchAt + t * room, keepsRead ? keptAt + t * k : 0, keptCountAt + t, (t + 1) * keptPerToken);
             for (std::uint32_t t = 0; t < n; ++t) program.mixExperts(chosenAt + t * 3 * k, outputsAt + t * k * latent, k, latent, mixedAt + t * latent);
             for (std::uint32_t t = 0; t < n; ++t) program.rmsNorm(b.latentGain, mixedAt + t * latent, latentNormedAt + t * latent, latentPartialsAt + t * latentPartials, latent, g.normEpsilon);
             program.abreast(n);
@@ -2809,7 +2814,7 @@ namespace {
             compute::Program program;
             program.upload(&lowered, 0, 1);
             if (first) program.upload(state, places.streams, n * width);
-            if (first && keepsRead) program.upload(&lowered, keptCountAt, 1);
+            if (first && keepsRead) program.upload(firstPlaces.data(), keptCountAt, n);
             first = false;
             program.stopAtFlag();
             for (std::size_t i = next; i < blocks.size(); ++i) {
@@ -3899,6 +3904,11 @@ namespace {
         compute::Program   program;
         Attending          attending;
         const auto         normedBy = [&](compute::MatrixId gain, compute::Address to) { program.rmsNorm(gain, streamAt, to, partialsAt, dim, g.normEpsilon); };
+        // No expert is missing, so nothing raises the flag: it lets the device take in one wave the steps that share nothing, the experts beside the
+        // attention (docs/adr/0112).
+        static constexpr float lowered = 0;
+        program.upload(&lowered, 0, 1);
+        program.stopAtFlag();
         program.upload(joined.data(), joinedAt, 2 * dim);
         program.upload(drafter->slots.data(), tableAt, experts);
         appendLinear(program, drafter->input, joinedAt, joinedQuantAt, streamAt);

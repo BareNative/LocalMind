@@ -156,9 +156,9 @@ Footprint footprint(const Program::Step& step, const Geometry& geometry, bool st
         break;
     }
     case Kind::route:
-        read(work(at[0], n));
+        read(work(at[0], n * step.tokens));
         read(work(at[1], n));
-        write(work(at[2], 3 * std::uint64_t{step.gdp.heads}));
+        write(work(at[2], 3 * std::uint64_t{step.gdp.heads} * step.tokens));
         if ((step.gdp.keyDim & Program::routeImposed) != 0) {
             read(work(at[2], step.gdp.heads));
             out.inPlace = true;
@@ -241,7 +241,10 @@ void verify(const Program::Step& step, const Geometry& geometry, bool stopping) 
         need(n != 0 && step.gdp.valueDim != 0 && step.gdp.valueDim % 8 == 0, "sparse attention needs positions, and keys of a multiple of 8 values");
         need(at[5] == Program::everyPosition ? n == step.gdp.updates : n <= step.gdp.updates, "sparse attention over more positions than the cache holds");
         break;
-    case Kind::route: need(step.gdp.heads != 0 && step.gdp.heads <= n && n <= 1024, "a router chooses between one and all of its experts, at most 1024"); break;
+    case Kind::route:
+        need(step.gdp.heads != 0 && step.gdp.heads <= n && n <= 1024, "a router chooses between one and all of its experts, at most 1024");
+        need(step.tokens == 1 || (step.gdp.keyDim & Program::routeImposed) == 0, "the experts are given for one token at a time");
+        break;
     case Kind::gdpRecur: need(step.gdp.keyDim != 0 && step.gdp.keyDim <= 256 && step.gdp.keyDim % 8 == 0, "a recurrence needs keys of a multiple of 8 values, at most 256"); break;
     case Kind::groupedProducts: need(at[5] != 0 && n != 0 && step.from != nullptr, "grouped experts need a job and a use"); break;
     case Kind::mark: need(n < Program::parts, "a program marks too many parts"); break;

@@ -2394,11 +2394,11 @@ namespace {
                 const Matrix&       m      = constants(step.matrix);
                 const std::uint32_t k      = step.gdp.heads;
                 if (k == 0 || k > n || n > 1024) throw std::runtime_error("a router chooses between one and all of its experts, at most 1024");
-                const auto logits = in(at[0], n), table = in(at[1], n), chosen = in(at[2], 3 * std::uint64_t{k});
+                const auto logits = in(at[0], std::uint64_t{n} * step.tokens), table = in(at[1], n), chosen = in(at[2], 3 * std::uint64_t{k} * step.tokens);
                 const auto imposed = in(at[2], (step.gdp.keyDim & Program::routeImposed) != 0 ? k : 0);
                 apart(chosen, {logits, table});
                 order(recording, {logits, table, imposed}, {chosen, in(0, step.gdp.valueDim != 0 ? 1 : 0)});
-                dispatch(recording, routeStep.pipeline, m.arena, {n, k, m.wordOffset, at[0], at[1], at[2], step.gdp.keyDim, bits(step.epsilon), step.gdp.valueDim}, 1);
+                dispatch(recording, routeStep.pipeline, m.arena, {n, k, m.wordOffset, at[0], at[1], at[2], step.gdp.keyDim, bits(step.epsilon), step.gdp.valueDim, step.tokens}, 64 * step.tokens);
                 if (step.gdp.valueDim != 0) {   // every step after this one reads the flag, whatever else it reads
                     barrier();
                     ++done.barriers;
@@ -2419,7 +2419,7 @@ namespace {
                 if (recording.makes(0)) {
                     order(recording, {chosen, count}, {scratch_, kept, count});
                     dispatch(recording, argsStep.pipeline, any,
-                             {at[0], n, arenaCount, slotsPerArena, groupsOfRows(hidden), groupsOfRows(latent), at[4], listAt, recording.stops ? 1U : 0U, at[5], at[6], keptExperts(),
+                             {at[0], n, arenaCount, slotsPerArena, groupsOfRows(hidden), groupsOfRows(latent), at[4], listAt, recording.stops ? 1U : 0U, at[5], at[6], at[7] == 0 ? keptExperts() : std::min(at[7], keptExperts()),
                               hostArenas ? static_cast<std::uint32_t>(*hostArenas) * slotsPerArena : noSlot},
                              1);
                 }

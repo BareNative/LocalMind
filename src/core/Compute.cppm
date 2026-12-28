@@ -78,7 +78,7 @@ public:
         StoreId       store{};
         Address       at[8]{};
         std::uint32_t count = 0;
-        std::uint32_t tokens = 1;   // of the steps of a GDP mixer: alone() is the step of one of them
+        std::uint32_t tokens = 1;   // of the steps of a GDP mixer and of a router: alone() is the step of one of them
         GdpSizes      gdp{};
         float         epsilon = 0;    // or the scale of an activation
         float         factors[6]{};   // of the residual streams
@@ -136,7 +136,7 @@ public:
     }
     /// The step of token `t` of a step of several, for a device whose kernels take one.
     static Step alone(Step step, std::uint32_t t) {
-        const std::uint32_t values = step.gdp.heads * step.gdp.valueDim;
+        const std::uint32_t values = step.gdp.heads * step.gdp.valueDim;   // of a GDP step
         const auto          move   = [&](std::initializer_list<int> places, std::uint32_t floats) {
             for (const int i : places) step.at[i] += t * floats;
         };
@@ -148,6 +148,11 @@ public:
             move({5}, values);
             break;
         case Kind::gdpGate: move({0, 1, 2}, values); break;
+        case Kind::route:
+            move({0}, step.count);
+            move({2}, 3 * step.gdp.heads);
+            if (step.gdp.valueDim != 0) step.gdp.valueDim += t;
+            break;
         default: break;
         }
         step.tokens = 1;
@@ -201,17 +206,20 @@ public:
     /// integers (0xFFFFFFFF: absent). `chosen` receives 3 k words: the k experts, their slots, their weights. A chosen expert
     /// that is absent writes `halt`, when not zero, in the flag of the program (stopAtFlag). `imposed`: the k experts are already in
     /// `chosen`, and only get their slots and weights (Device::imposesRoutes).
-    void route(MatrixId bias, Address logits, std::uint32_t experts, std::uint32_t k, bool scoreSpace, float scale, Address table, Address chosen, std::uint32_t halt, bool imposed = false) {
-        add({.kind = Kind::route, .matrix = bias, .at = {logits, table, chosen}, .count = experts, .gdp = {.heads = k, .keyDim = (scoreSpace ? 1U : 0U) | (imposed ? routeImposed : 0U), .valueDim = halt}, .epsilon = scale});
+    /// `tokens`: as many routers, their logits and choices one after the other. Token t that lacks an expert writes `halt` + t, and the flag
+    /// keeps the lowest; those after that one may have chosen or not.
+    void route(MatrixId bias, Address logits, std::uint32_t experts, std::uint32_t k, bool scoreSpace, float scale, Address table, Address chosen, std::uint32_t halt, bool imposed = false, std::uint32_t tokens = 1) {
+        add({.kind = Kind::route, .matrix = bias, .at = {logits, table, chosen}, .count = experts, .tokens = tokens, .gdp = {.heads = k, .keyDim = (scoreSpace ? 1U : 0U) | (imposed ? routeImposed : 0U), .valueDim = halt}, .epsilon = scale});
     }
     static constexpr std::uint32_t routeImposed = 2;   // of the keyDim of a route step
     /// The k experts that route() chose, on `latent` values from `latent`, as Device::submitExperts computes them: hidden
     /// activations in `hidden` (k x the hidden size), outputs in `outputs` (k x latent). `scratch`: routedScratch(k) words, for the
     /// dispatches of the arenas that hold the chosen experts. Float experts only.
     /// `kept`, when not zero: for each expert read in the host, the slot of Device::keepExperts() that received it on the way, or
-    /// Device::noSlot; `count` is how many are taken, which the program sets to zero before its first use.
-    void routedProducts(Address chosen, std::uint32_t k, Address latent, Address hidden, Address outputs, Address scratch, Address kept = 0, Address count = 0) {
-        add({.kind = Kind::routedProducts, .at = {chosen, latent, hidden, outputs, scratch, kept, count}, .count = k});
+    /// Device::noSlot; `next` is the first one free, which the program sets before its first use, and `end` where they stop (0: at the last
+    /// one, Device::keptExperts()). Steps that share a `next` run one after the other: tokens computed together each have their own.
+    void routedProducts(Address chosen, std::uint32_t k, Address latent, Address hidden, Address outputs, Address scratch, Address kept = 0, Address next = 0, std::uint32_t end = 0) {
+        add({.kind = Kind::routedProducts, .at = {chosen, latent, hidden, outputs, scratch, kept, next, end}, .count = k});
     }
     /// Experts over the tokens that chose them, the weights of each read once for all the uses of a job (Device::groupedExperts); a use
     /// gets the bits routedProducts gives, whatever it is grouped with. `jobs`: three words each, the slot of the expert, its first use
