@@ -469,6 +469,7 @@ namespace {
         /// Floats a row of the three caches takes on the device.
         std::size_t                  cacheRowFloats() const { return 2 * (g.headDim / 4 + 2) + g.indexDim / 4 + 1; }
         std::size_t                  attentionPiece(std::size_t capacity, std::size_t tokens) const;
+        static constexpr std::size_t aheadShare = 7;      // sixteenths of the experts of a block that bringAhead() has room for
         static constexpr std::size_t groupedUses = 4096;  // uses of experts whose hidden values the working memory holds at once
         static constexpr std::size_t leastPiece = 32, mostPiece = 256;
         std::size_t                  devicePiece = leastPiece;   // tokens a sublayer program takes at once: what the working memory holds, chosen at load
@@ -635,8 +636,11 @@ namespace {
             Scored*                                       scored = nullptr;   // what appendRouting() left, already received
             compute::Address                              out    = 0;
             const std::function<void(compute::Program&)>& rest;               // what follows the experts, up to the next router
+            const std::function<void()>&                  over;               // once they are computed: what they were read from is free
         };
         void        routedExpertsGrouped(Block& b, std::size_t count, const float* in, float* out, std::size_t first, const InMemory* there = nullptr);
+        /// Has the experts that `count` tokens will probably ask of a block, and that the cache lacks, copied beside the programs (docs/adr/0125).
+        void        bringAhead(const Block& b, std::size_t count);
         /// The scores of the router and the latents of the experts, for `count` rows from `from` on, into the host.
         void        appendRouting(compute::Program& program, const Block& b, std::size_t count, compute::Address from, float* logitsTo, float* latentsTo) const;
         /// The experts a prompt missed are offered to the cache once, by what the whole of it asked of them.
@@ -744,6 +748,9 @@ namespace {
         std::size_t                                       tokenWindow   = 0;   // blocks a program of tokenOnDevice records ahead; 0: all of them
         std::vector<compute::StoreId>                     journalStores;       // reserved at load: the journal of multi-token prediction
         std::unique_ptr<experts::Store>                   store;   // none: the experts are read from the mapped files
+        std::uint32_t                                     aheadSlots = 0, aheadFrom = 0;   // of the device, after those of the cache: for bringAhead()
+        std::vector<std::uint32_t>                        brought;         // by it: the slot of each expert of its block, or noSlot
+        std::size_t                                       broughtCount = 0;
         std::vector<std::uint8_t*>                        arenaBlocks;   // the slots of the arena, when the driver gave them
         std::vector<std::uint32_t>                        arenaSlots;    // and what the device calls them; empty when it cannot read there
         MissingExperts                                    missingExperts = MissingExperts::processor;   // never `automatic` once loaded
@@ -1503,7 +1510,10 @@ namespace {
             const std::uint64_t trunk       = usage.size() * g.experts;
             const bool          roomy       = affordable >= 6 * g.experts && (affordable < trunk || affordable >= trunk + g.experts);
             const std::uint64_t drafting    = drafter && drafter->onDevice && roomy ? g.experts : 0;
-            const auto          wanted      = static_cast<std::uint32_t>(drafting + std::min<std::uint64_t>({affordable - drafting, trunk, options.deviceExperts}));
+            // Among them, room for the experts of the next block of a prompt, on their way beside the programs: none when the cache may hold them all.
+            const std::uint64_t most        = std::min<std::uint64_t>(affordable - drafting, options.deviceExperts);
+            const std::uint64_t coming      = groupsAsked && promptRoom != 0 && device->bringsExperts() && most < trunk ? std::min<std::uint64_t>(g.experts * aheadShare / 16, most / 8) : 0;
+            const auto          wanted      = static_cast<std::uint32_t>(drafting + coming + std::min<std::uint64_t>(most - coming, trunk));
             if (wanted > 0 && g.expertsPerToken <= 16) {
                 // A device without integer dot products runs the float shader: the CPU then computes in floats too, so that
                 // what is computed does not depend on what the cache holds.
@@ -1521,7 +1531,10 @@ namespace {
                     }
                     device->storeExperts(uploads);
                 }
-                cache.configure(usage.size(), g.experts, given - (drafter ? drafter->slots.size() : 0));
+                const auto forTrunk = given - static_cast<std::uint32_t>(drafter ? drafter->slots.size() : 0);
+                aheadSlots          = given == wanted ? static_cast<std::uint32_t>(coming) : 0;   // fewer slots than asked: all for the cache
+                aheadFrom           = forTrunk - aheadSlots;
+                cache.configure(usage.size(), g.experts, aheadFrom);
                 // When every expert fits there is nothing to choose: copy them all now, rather than have the CPU compute
                 // each one the first time the router asks for it.
                 if (cache.holdsAll()) {
@@ -1548,6 +1561,11 @@ namespace {
             arenaSlots.clear();
             arenaBlocks.clear();
             device->releaseHostBlocks();
+        }
+        // bringAhead() finds any expert in the arena, where the device reads it, or does not run: its room is then for the cache, still empty.
+        if (aheadSlots > 0 && (missingExperts != MissingExperts::inPlace || !store || arenaBlocks.empty() || store->capacity() < usage.size() * g.experts)) {
+            cache.configure(usage.size(), g.experts, aheadFrom + aheadSlots);
+            aheadSlots = 0;
         }
         // Its room on the device is not given back: the slots of the cache are laid out before that is known.
         if (options.drafterIfInPlace && missingExperts != MissingExperts::inPlace && !cache.holdsAll()) drafter.reset();
@@ -3543,6 +3561,31 @@ namespace {
                         count * (4 * g.latent + g.dim + partials) + woven(g.latent) + 6 * uses + std::min(uses, groupedUses) * g.expertHidden + uses * g.latent + 48);   // and what aligns each area
     }
 
+    void NemoChonk::bringAhead(const Block& b, std::size_t count) {
+        brought.assign(g.experts, compute::Device::noSlot);
+        broughtCount = 0;
+        // As many as the time the programs leave: fewer tokens ask for fewer experts, and are over sooner.
+        const std::size_t whole = std::max<std::size_t>(groupedTokens, 1), room = (aheadSlots * std::min(count, whole) + whole - 1) / whole;
+        if (room == 0) return;
+        const std::size_t          first = static_cast<std::size_t>(b.moeIndex) * g.experts;
+        std::vector<std::uint32_t> where(g.experts), likely;
+        store->locate(static_cast<std::uint32_t>(first), where);
+        for (std::uint32_t e = 0; e < g.experts; ++e)
+            if (where[e] != expertcache::noKey && !cache.holds(static_cast<std::uint32_t>(first + e))) likely.push_back(e);
+        const std::size_t some = std::min(room, likely.size());
+        std::ranges::partial_sort(likely, likely.begin() + static_cast<std::ptrdiff_t>(some), [&](std::uint32_t x, std::uint32_t y) {
+            const auto a = worth(first + x), c = worth(first + y);
+            return a != c ? a > c : x < y;
+        });
+        std::vector<compute::Device::ExpertBrought> experts;
+        for (std::size_t i = 0; i < some; ++i) {
+            brought[likely[i]] = aheadFrom + static_cast<std::uint32_t>(i);
+            experts.push_back({brought[likely[i]], arenaBlocks[where[likely[i]]]});
+        }
+        device->bringExperts(experts);
+        broughtCount = some;
+    }
+
     void NemoChonk::appendRouting(compute::Program& program, const Block& b, std::size_t count, compute::Address from, float* logitsTo, float* latentsTo) const {
         const auto             u        = [](std::size_t v) { return static_cast<std::uint32_t>(v); };
         const compute::Address logitsAt = deviceScratch + u(count * g.dim), downAt = logitsAt + u(count * g.experts), wovenAt = downAt + u(count * g.latent);
@@ -3603,6 +3646,13 @@ namespace {
             }
         }
         counters.expertBytesRam += away.size() * bytesPerExpert();   // each is read once for the tokens that chose it
+        const auto broughtAt = [&](std::uint32_t expert) { return there != nullptr && broughtCount > 0 ? brought[expert] : compute::Device::noSlot; };
+        if (there != nullptr) {
+            const auto used = static_cast<std::size_t>(std::ranges::count_if(away, [&](const Asked& asked) { return broughtAt(asked.expert) != compute::Device::noSlot; }));
+            counters.expertBytesRam += (broughtCount - used) * bytesPerExpert();
+            counters.expertsAhead += used;
+            device->awaitExperts();
+        }
 
         compute::Address at   = deviceScratch;
         const auto       take = [&](std::size_t floats) {
@@ -3671,7 +3721,8 @@ namespace {
                     late.push_back(&away[from + i]);
                     continue;
                 }
-                away[from + i].slot = arenaSlots[where[i]];
+                const auto ahead    = broughtAt(away[from + i].expert);
+                away[from + i].slot = ahead != compute::Device::noSlot ? ahead : arenaSlots[where[i]];
                 ready.push_back(&away[from + i]);
             }
             std::optional<execution::Ticket> sent;
@@ -3722,7 +3773,11 @@ namespace {
                 device->prepare(std::move(after));
             }
             over(running);
-            if (ends && there != nullptr) over(device->submitPrepared());
+            if (ends && there != nullptr) {
+                const auto rest = device->submitPrepared();
+                there->over();
+                over(rest);
+            }
             from += some;
         } while (from < away.size());
 
@@ -3877,7 +3932,7 @@ namespace {
         std::size_t turn = 0;
         Block*      chosen = nullptr;   // the last block whose router has spoken
         /// The experts of that block, if any, then what is due, then `last`.
-        const auto goOn = [&](const std::function<void(compute::Program&)>& last) {
+        const auto goOn = [&](const std::function<void(compute::Program&)>& last, const std::function<void()>& beside) {
             const std::function<void(compute::Program&)> rest = [&](compute::Program& program) {
                 appendDue(program);
                 last(program);
@@ -3885,16 +3940,29 @@ namespace {
             if (chosen == nullptr) {
                 compute::Program program;
                 rest(program);
-                countParts(submit(program));
+                const auto sent = device->submit(program);
+                beside();
+                countParts(waitFor(sent));
             }
             else {
                 const auto     span = probe.part(timeline::Segment::routedExperts, static_cast<std::int32_t>(chosen - blocks.data()));
-                const InMemory there{&scored[turn], routedOut, rest};
+                const InMemory there{&scored[turn], routedOut, rest, beside};
                 routedExpertsGrouped(*chosen, count, nullptr, nullptr, 0, &there);
             }
             for (auto& [block, run] : attending) finishAttention(*block, run);
             attending.clear();
         };
+        // Stopped or failed, it leaves no copy reading the arena, which the host may write once it returns.
+        struct Copies {
+            compute::Device& device;
+            ~Copies() {
+                try {
+                    device.awaitExperts();
+                }
+                catch (...) {   // the device is lost: it reads nothing more, and what is asked of it next says so
+                }
+            }
+        } const copies{*device};
         for (Block& b : blocks) {
             if (stopPrompt && stopPrompt()) return false;
             for (const Move& move : b.movesInTurn) {
@@ -3906,7 +3974,7 @@ namespace {
                 goOn([&](compute::Program& program) {
                     program.mark(routedPart);
                     appendRouting(program, b, count, routedIn, next.logits.data(), next.latents.data());
-                });
+                }, [&] { bringAhead(b, count); });
                 turn    = 1 - turn;
                 chosen = &b;
             }
@@ -3914,7 +3982,7 @@ namespace {
         goOn([&](compute::Program& program) {
             program.mark(residualPart);
             program.download(streamsAt, state, u(count * width));
-        });
+        }, [] {});
         return true;
     }
 
@@ -4585,6 +4653,7 @@ Json toJson(const Stats& s) {
         .set("expertMisses", s.expertMisses)
         .set("expertUploads", s.expertUploads)
         .set("expertUploadBytes", s.expertUploadBytes)
+        .set("expertsAhead", s.expertsAhead)
         .set("cacheSlots", s.cacheSlots)
         .set("cacheUsed", s.cacheUsed)
         .set("attentionCacheBytes", s.attentionCacheBytes)
