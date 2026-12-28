@@ -206,7 +206,8 @@ class Comparison(unittest.TestCase):
         self.assertEqual(pairs.as_good(both, "other", "mine")["verdict"], "pass")
         self.assertIn("not judged", pairs.as_good(later, "other", "mine")["undecided"][0])
         other = [{**a, "executableSha256": "another"} for a in earlier["arms"]]
-        for wrong, why in (({"arms": other}, "not the same engine"), ({"answersTo": "0"}, "extends"), ({"cancelled": True}, "extends"), ({"judge": {"inUse": {**pairs.REFERENCE_PATH, "device": "gpu"}}}, "another device")):
+        for wrong, why in (({"arms": other}, "not the same engine"), ({"answersTo": "0"}, "extends"), ({"cancelled": True}, "extends"), ({"judge": {"inUse": {**pairs.REFERENCE_PATH, "device": "gpu"}}}, "another device"),
+                           ({"context": {"model": {**CHECKPOINT, "revision": "2"}}}, "another model"), ({"context": {}}, "another model")):
             self.assertRaisesRegex(SystemExit, why, pairs.with_earlier, later, {**earlier, **wrong}, ("other", "mine"))
         self.assertRaisesRegex(SystemExit, "judged twice", pairs.with_earlier, whole, earlier, ("other", "mine"))
 

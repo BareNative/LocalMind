@@ -458,6 +458,9 @@ def with_earlier(judged, earlier, names):
     for key in REFERENCE_PATH:
         if earlier["judge"]["inUse"].get(key) != judged["judge"]["inUse"].get(key):
             raise SystemExit(f"the earlier judge had another {key}")
+    models = [{k: document.get("context", {}).get("model", {}).get(k) for k in ("repository", "revision")} for document in (earlier, judged)]
+    if models[0] != models[1] or not all(models[0].values()):
+        raise SystemExit("the earlier judge had another model, or does not say which")
     sides = [{a["name"]: identity(a) for a in document["arms"]} for document in (earlier, judged)]
     for name in names:
         if name not in sides[0] or sides[0][name] != sides[1].get(name):
