@@ -143,6 +143,23 @@ const Scenario resized{"A device cache that gives slots back forgets their exper
     });
 }};
 
+const Scenario lastingExperts{"A device cache names an expert it will keep for long among those it is allowed to", [] {
+    given("a cache of four slots, three of them taken, over a layer of eight experts", [&] {
+        lm::expertcache::DeviceCache cache;
+        cache.configure(1, 8, 4);
+        for (const std::uint32_t key : {6U, 1U, 3U}) (void)cache.put(key);
+        const auto worth = [](std::uint32_t key) -> std::uint64_t { return key == 3 ? 0 : key; };
+        then("it is the worthiest of those held", [&] {
+            const auto drawn = cache.drawn();
+            expect(cache.lasting([](std::uint32_t) { return true; }, worth) == 6, "of all");
+            expect(cache.lasting([](std::uint32_t key) { return key != 6; }, worth) == 1, "of those allowed");
+            expect(cache.lasting([](std::uint32_t key) { return key == 3; }, worth) == 3, "even when it is worth nothing");
+            expect(cache.lasting([](std::uint32_t) { return false; }, worth) == lm::expertcache::noKey, "none when none is allowed");
+            expect(cache.drawn() == drawn, "and what admit() draws next does not change");
+        });
+    });
+}};
+
 const Scenario recentUses{"What generated tokens used of late weighs more than what a prompt used, and less with time", [] {
     given("a cache of one slot over a layer of four experts, one of which a prompt used often", [] {
         then("a recording replays its admissions, before and after the recent uses are halved", [] {

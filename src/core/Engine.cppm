@@ -160,6 +160,7 @@ struct Stats {
     // Expert cache in device memory (zero on the CPU engine)
     std::uint64_t expertHits = 0, expertMisses = 0;   // reads served by the cache / computed by the CPU
     std::uint64_t expertUploads = 0, expertUploadBytes = 0;   // experts copied to the device
+    std::uint64_t expertWriteBacks = 0;   // those that left it for an arena that had no copy of them
     std::uint64_t expertsAhead = 0;                           // copied for a block of a prompt before its router spoke, and then asked for
     std::uint32_t cacheSlots = 0, cacheUsed = 0;
     // Programs that computed whole tokens on the device: one per token when the router never asked for an expert it lacked.

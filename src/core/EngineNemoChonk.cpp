@@ -690,8 +690,8 @@ namespace {
         compute::Address latentsPlace() const { return (deviceScratch + 3) / 4 * 4; }   // the products of the experts load four values at a time
         /// The experts a prompt missed are offered to the cache once, by what the whole of it asked of them.
         void admitPrompt(const std::vector<std::vector<std::uint32_t>>& before);
-        /// Takes into the cache those of the missed experts of a layer it admits: each changes places with the expert whose slot it takes,
-        /// so that the arena and the cache together lose none. The device makes the exchanges at settleExchanges().
+        /// Takes into the cache those of the missed experts of a layer it admits. The expert whose slot one takes goes to the arena, unless it is
+        /// there, in the place of one that the cache holds: the arena and the cache together lose none. The device makes the exchanges at settleExchanges().
         /// `kept`: where the device kept each expert of `order` as it read it (Program::routedProducts); only those are then admitted.
         void admitFromArena(std::size_t layer, const std::vector<std::uint32_t>& order, const std::vector<std::uint32_t>& missing, std::span<const float> kept = {});
         /// Whether the arena holds an expert, or no expert is asked about.
@@ -2896,11 +2896,22 @@ namespace {
         for (const auto& t : taken) {
             std::uint8_t* leaves = nullptr;   // where the expert whose slot is taken goes: nowhere when the arena has it
             if (!inArena(t.evicted)) {
-                std::uint32_t slot = expertcache::noKey;
-                store->locate(t.key, {&slot, 1});
+                // It takes the place of an expert that the device will keep for long. The newcomer may leave soon: without its copy, it would
+                // have to be written back in its turn (docs/adr/0157). A slot lent to the cache goes back at the next prompt: its expert keeps its copy.
+                // So do the newcomers of this call, whose own place may be needed.
+                const auto spare = cache.lasting(
+                    [&](std::uint32_t key) {
+                        const auto held = static_cast<std::uint32_t>(cache.slotOf(key / g.experts, key % g.experts));
+                        return (aheadSlots == 0 || held < aheadFrom) && std::ranges::find(taken, key, &expertcache::Taken::key) == taken.end() && inArena(key);
+                    },
+                    [this](std::uint32_t key) { return worth(key); });
+                const std::uint32_t gives = spare == expertcache::noKey ? t.key : spare;
+                std::uint32_t       slot  = expertcache::noKey;
+                store->locate(gives, {&slot, 1});
                 leaves = arenaBlocks[slot];
-                store->exchange(t.key, t.evicted);
-                if (recorder) recorder->exchange(t.key, t.evicted);
+                store->exchange(gives, t.evicted);
+                if (recorder) recorder->exchange(gives, t.evicted);
+                ++counters.expertWriteBacks;
             }
             keptExperts.push_back({keptAt(there[t.missed]), t.slot, leaves});
         }
@@ -2916,6 +2927,7 @@ namespace {
             const bool back = t.evicted == expertcache::noKey ? !lent : !inArena(t.evicted);
             arrivals.push_back({t.slot, arenaBlocks[slot], back});
             if (!back) continue;
+            if (t.evicted != expertcache::noKey) ++counters.expertWriteBacks;
             store->exchange(t.key, t.evicted);
             if (recorder) recorder->exchange(t.key, t.evicted);
         }
@@ -4975,6 +4987,7 @@ Json toJson(const Stats& s) {
         .set("expertMisses", s.expertMisses)
         .set("expertUploads", s.expertUploads)
         .set("expertUploadBytes", s.expertUploadBytes)
+        .set("expertWriteBacks", s.expertWriteBacks)
         .set("expertsAhead", s.expertsAhead)
         .set("cacheSlots", s.cacheSlots)
         .set("cacheUsed", s.cacheUsed)
