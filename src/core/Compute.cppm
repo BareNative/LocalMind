@@ -443,6 +443,11 @@ public:
     /// Has them do so, where they can, in the programs recorded from now on. They do until told not to.
     virtual void          pairExperts(bool) {}
     virtual bool          pairsExperts() const { return false; }
+    /// The rows that a workgroup of the reordered matmat() computes together, for a matrix of BF16 (0), of FP8 (1) or of whole numbers (2) that
+    /// has as many: what the device was measured to do faster, the same bits either way (docs/adr/0162). 0: no such products.
+    virtual std::uint32_t productRows(int) const { return 0; }
+    /// Has them take the most rows, or the fewest, in the programs recorded from now on, whatever was measured.
+    virtual void          tallProducts(bool) {}
     /// Whether a program can compute experts its router did not choose (Program::route, `imposed`).
     virtual bool          imposesRoutes() const { return false; }
     virtual std::uint32_t expertSlots() const = 0;
