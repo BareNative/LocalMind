@@ -44,9 +44,10 @@ private:
 };
 
 /// Whether an arena of `held` experts and a cache of `slots` on the device hold all the `experts` between them. The arena gives up first those
-/// that the device has; when it lacks no more than a quarter of what the device holds, few of the experts that leave the cache have to be
-/// written back to it, and none is read from the storage again (docs/adr/0151).
-constexpr bool coverAll(std::uint64_t held, std::uint64_t slots, std::uint64_t experts) { return held + slots / 4 >= experts; }
+/// that the device has. It may lack as many as three quarters of what the device holds: the fewer it has, the more of the experts that leave the
+/// cache are written back to it, which costs less than going without the drafter (docs/adr/0153). The last quarter is for the slots that a
+/// prompt borrows from the cache.
+constexpr bool coverAll(std::uint64_t held, std::uint64_t slots, std::uint64_t experts) { return held + slots / 4 * 3 >= experts; }
 
 inline constexpr std::size_t   noSlot = static_cast<std::size_t>(-1);
 inline constexpr std::uint32_t noKey  = UINT32_MAX;

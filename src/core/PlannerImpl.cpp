@@ -375,7 +375,7 @@ Plan place(const model::ModelInfo& model, const Machine& machine, const Request&
         const bool              readsHost  = trunkOnGpu && !machine.unified && linkRate > expertRate;
         // The engine keeps every expert of the drafter on the card beside at least five layers of the others.
         const std::uint64_t     besides    = a.moeLayers > 0 ? 5 * std::uint64_t{w.expertCount} / a.moeLayers * per : 0;
-        // The arena may lack a few of the experts that the card holds (docs/adr/0151).
+        // The arena may lack some of the experts that the card holds (docs/adr/0151, 0153).
         const std::uint64_t     cached     = per > 0 && vram > drafterCost + journal ? (vram - drafterCost - journal) / per : 0, inArena = per > 0 ? std::min(reached, request.arenaLimitBytes / per) : 0;
         const bool              draftsHere = request.deviceDrafts && per > 0 && readsHost && expertcache::coverAll(inArena, cached, w.expertCount) && arenaFits(inArena) && vram >= drafterCost + journal + besides && (vram - drafterCost - journal) / per < w.expertCount;
         if (request.drafter && a.drafter && plan.fits && draftsHere && take(vram, drafterCost)) {
