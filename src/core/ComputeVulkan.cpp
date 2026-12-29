@@ -1206,7 +1206,7 @@ const std::uint32_t groupedCoopmatPairsCode[] = {
             if (integerExperts || own + hostRegions.size() > Program::maxExpertArenas || arenas.size() + own + hostRegions.size() >= 2 * maxArenas - 1) return;
             if ((own + hostRegions.size()) * std::uint64_t{slotsPerArena} >= noSlot) return;   // a slot is a 32-bit number
             // Two halves, or a single slot where a binding or the memory takes no more.
-            for (passingSlots = slotsPerArena == 1 ? 1 : std::min(slotsPerArena, passingExperts) / 2 * 2; passing.buffer.buffer == VK_NULL_HANDLE; passingSlots = passingSlots == 2 ? 1 : passingSlots / 4 * 2) {
+            for (passingSlots = slotsPerArena == 1 ? 1 : std::min(slotsPerArena, passingBeside(slotCount)) / 2 * 2; passing.buffer.buffer == VK_NULL_HANDLE; passingSlots = passingSlots == 2 ? 1 : passingSlots / 4 * 2) {
                 if (passingSlots == 0) return;
                 try {
                     passing.buffer = makeBuffer(VkDeviceSize{passingSlots} * slotWords * 4, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_SRC_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT,
@@ -1276,6 +1276,11 @@ const std::uint32_t groupedCoopmatPairsCode[] = {
             }
         }
 
+        std::uint32_t passingBeside(std::uint64_t slots) const override {
+            // A pass keeps no more of the experts it lacked than there are places, and the next one reads the others again: a pass of eight
+            // tokens lacked 148 with Mistral 5 Nano. One place for 56 slots takes less than 2 % of the cache (docs/adr/0147).
+            return static_cast<std::uint32_t>(std::clamp<std::uint64_t>(slots / 56, passingExperts, 128));
+        }
         std::uint32_t keptExperts() const override { return hostArenas ? passingSlots : 0; }
 
         bool bringsExperts() const override { return beside.queues > 0; }

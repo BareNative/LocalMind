@@ -365,9 +365,9 @@ void passesOfSeveralTokens(const lm::model::ModelInfo& info, const Adapter& gpu)
     options.drafter        = true;
     const auto whole       = loadAsAsked(info, options);
     const auto prefix      = whole->tokenizer().encode("The library opens at nine.");
-    const auto together    = whole->tokenizer().encode("Shut");
+    const auto together    = whole->tokenizer().encode("Shutters");
     const auto afterwards  = whole->tokenizer().encode("on Sunday.");
-    expect(together.size() == 4, "four tokens: the one that is known, and three proposals");
+    expect(together.size() == 8, "eight tokens: the one that is known, and as many as may be copied from an earlier passage");
 
     struct Kept {
         Logits                    pass, after;
@@ -419,13 +419,33 @@ void passesOfSeveralTokens(const lm::model::ModelInfo& info, const Adapter& gpu)
         const auto all = greedy(*engine, 3, true);
         expect(all.first == plain && all.second > 0, "the generation is the same when every proposal is judged");
         expect(greedy(*engine, 3, false).first == plain, "and when only those likely to be right are");
+        const auto copying = [&](std::uint32_t most) {
+            lm::engine::SamplingOptions sampling;
+            sampling.temperature  = 0;
+            sampling.maxTokens    = 40;
+            sampling.repeatLength = 0;   // this model seldom repeats itself: what followed any token already read is proposed
+            sampling.repeatTokens = most;
+            std::vector<std::int32_t> ids;
+            engine->reset();
+            const auto stats = engine->generate({{"user", "one two three four five one two three four five one two three four five"}}, sampling, [&](const lm::engine::TokenEvent& event) {
+                ids.push_back(event.id);
+                return true;
+            });
+            return std::make_pair(ids, stats);
+        };
+        const auto [longIds, longStats]   = copying(7);
+        const auto [shortIds, shortStats] = copying(3);
+        std::printf("%s: %llu long copies, %llu tokens copied\n", gpu.name.c_str(), static_cast<unsigned long long>(longStats.longRepeats), static_cast<unsigned long long>(longStats.repeatedTokens));
+        expect(longIds == shortIds && shortStats.longRepeats == 0, "copies of any length give the same tokens, and none is longer than asked");
+        expect(way.arena == few || longStats.longRepeats > 0, "seven tokens are copied at once where a pass takes them");
         // How many depends on the time a recording takes beside that of a pass: none may be worth it on a model this small.
         std::printf("%s: %llu passes recorded ahead of %llu\n", gpu.name.c_str(), static_cast<unsigned long long>(engine->stats().programsAhead), static_cast<unsigned long long>(engine->stats().tokenPrograms));
         lm::routes::Recorder recorder;
         engine->setRouteRecorder(&recorder);
         bool                  stopped = false;
         std::set<std::string> positions;   // of the pass, that admissions into the cache were recorded at
-        for (std::size_t count = 2; count <= together.size(); ++count)
+        for (const std::size_t count : {2, 3, 4, 8}) {
+            if (count == 8 && way.arena == few) continue;   // it cannot hold what eight tokens may ask of a block: they go one by one
             for (std::size_t kept = 1; kept <= count; ++kept) {
                 engine->reset();
                 feed(*engine, prefix);
@@ -444,6 +464,7 @@ void passesOfSeveralTokens(const lm::model::ModelInfo& info, const Adapter& gpu)
                 found.after = feed(*engine, afterwards);
                 expect(found == references[kept - 1], way.says);
             }
+        }
         expect(way.slots == 0 || positions.size() > 1, "what each token brings into the cache is recorded at its position");
         expect(stopped == (way.arena == few), "a small arena stops some passes, and nothing else does");
         engine->setRouteRecorder(nullptr);
@@ -633,7 +654,7 @@ const Scenario programsAheadOnGpu{"A GPU program recorded before its token is kn
 
 const Scenario passesOnGpu{"A GPU gives the tokens it judges together the logits each has alone", [] {
     given("every Vulkan adapter and a NemoChonk checkpoint with its drafter", [&] {
-        then("two to four tokens, all kept or partly taken back, leave the same bits", [&] { onEveryAdapter(passesOfSeveralTokens); });
+        then("two to eight tokens, all kept or partly taken back, leave the same bits", [&] { onEveryAdapter(passesOfSeveralTokens); });
     });
 }};
 

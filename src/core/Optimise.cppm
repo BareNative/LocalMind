@@ -128,7 +128,7 @@ Json search(bench::Session& session, const settings::Context& context, const set
             if (!settings::unavailable(setting, context, chosen).empty()) break;
             const bool onCpu = best["inUse"]["device"].asString() == "cpu";
             if (setting.needsGpu && setting.type != settings::Type::device && onCpu) break;
-            if ((id == "draftTokens" || id == "draftRepeats") && best["inUse"]["mtp"].asString() == "off") break;   // no drafter is loaded
+            if ((id == "draftTokens" || id == "draftRepeats" || id == "repeatTokens") && best["inUse"]["mtp"].asString() == "off") break;   // no drafter is loaded
             if (const auto api = best["inUse"]["deviceApi"].asString(); id == "rowsPerGroup" && api != "" && api != "vulkan") break;   // they have their own count
             // A thread count of 0 already is the physical cores; the prompt reads with those of the rest.
             if (id == "threads" && current.asInt() == 0 && candidate.asInt() == static_cast<std::int64_t>(context.cores)) continue;

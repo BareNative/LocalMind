@@ -32,6 +32,8 @@ inline constexpr std::size_t   groupedPromptChunk   = 2048;  // when the device 
 inline constexpr std::size_t   groupedPromptRest    = 16;    // one token more for so many of them, in the last chunk of a prompt rather than in one of their own
 inline constexpr std::size_t   maxPromptChunk       = 4096;
 inline constexpr std::uint32_t defaultDraftTokens   = 3;
+/// Tokens copied at once from an earlier passage: with the one they follow, a pass of eight, as many as share a read of the weights (docs/adr/0146).
+inline constexpr std::uint32_t mostRepeatTokens = 7;
 inline constexpr std::uint32_t maxRowsPerGroup      = 64;   // compute::maxRowsPerGroup
 inline constexpr std::uint64_t defaultContextTokens = 32768;
 
@@ -133,6 +135,11 @@ const std::vector<Setting>& all() {
                      .needsDrafter = true, .dependsOn = "mtp", .dependsOff = "off",
                      .flag = "draft-repeats", .flagHelp = "on or off: where the text repeats itself, propose what followed the first time",
                      .use = Use::generation, .tries = {false}});
+        s.push_back({.id = "repeatTokens", .label = "Longueur des reprises", .description = "Tokens repris d'un coup d'un passage déjà lu. Au-delà de 3, seulement après un long passage identique et quand la carte calcule le tronc entier.",
+                     .type = Type::integer, .results = Results::tolerance, .part = Part::cpu, .fallback = static_cast<double>(mostRepeatTokens), .minimum = 1, .maximum = static_cast<double>(mostRepeatTokens), .unit = "tokens", .reload = false,
+                     .needsDrafter = true, .dependsOn = "draftRepeats", .dependsOff = false,
+                     .flag = "repeat-tokens", .flagHelp = "tokens copied at once from a passage already read (1 to 7)",
+                     .use = Use::generation, .tries = {3}});
         s.push_back({.id = "prefetch", .label = "Experts lancés avant le mélangeur", .description = "Démarrer les experts routés d'un bloc pendant que son attention calcule.",
                      .type = Type::boolean, .part = Part::cpu, .fallback = true, .needsExperts = true,
                      .flag = "no-prefetch", .flagValue = false, .flagHelp = "start the routed experts after the mixer of their block, not beside it",

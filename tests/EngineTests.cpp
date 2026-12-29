@@ -533,6 +533,7 @@ const Scenario repeats{"A passage already read proposes what followed it", [] {
             expect(next({1, 2, 3, 4, 50, 1, 2, 3, 4, 60, 1, 2, 3}, 4) == Ids{60}, "the latest passage, of two as long");
             expect(next({7, 1, 2, 3, 4, 50, 51, 1, 2, 3, 4, 60, 7, 1, 2, 3}, 4) == Ids{50, 51}, "the longest, wherever it is");
             expect(next({5, 5, 5, 5, 5, 5}, 5) == Ids{5, 5, 5} && next({5, 6, 5, 6, 5, 6, 5}, 6) == Ids{5, 6, 5}, "a passage goes on into itself");
+            expect(lm::engine::afterRepeat(Ids{4, 50, 51, 52, 3}, 4, 3, 1000, 0) == Ids{50, 51, 52}, "without a least length, as many as asked after one token");
             expect(next({8, 9, 1, 2, 3, 4, 50, 1000, 52, 8, 9, 1, 2, 3}, 4) == Ids{50}, "not the pieces of an image");
         });
     });

@@ -71,6 +71,7 @@ void apply(const settings::Values& values, LoadOptions& options) {
 void apply(const settings::Values& values, SamplingOptions& options) {
     options.draftTokens   = static_cast<std::uint32_t>(values.get("draftTokens").asInt(options.draftTokens));
     options.draftRepeats  = values.get("draftRepeats").asBool(options.draftRepeats);
+    options.repeatTokens  = static_cast<std::uint32_t>(values.get("repeatTokens").asInt(options.repeatTokens));
     options.promptThreads = static_cast<unsigned>(values.get("promptThreads").asInt(options.promptThreads));
 }
 
@@ -202,7 +203,7 @@ std::vector<std::int32_t> afterRepeat(std::span<const std::int32_t> read, std::i
     }
     std::vector<std::int32_t> out;
     if (same == 0 || same < least) return out;
-    while (out.size() < std::min(most, same - least + 1)) {
+    while (out.size() < std::min(most, least == 0 ? most : same - least + 1)) {
         const std::size_t  i     = after + out.size();   // past what is read, the passage goes on into itself: a row of dashes
         const std::int32_t token = i < n ? read[i] : i == n ? next : out[i - n - 1];
         if (token < 0 || static_cast<std::size_t>(token) >= vocabulary) break;
