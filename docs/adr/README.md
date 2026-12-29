@@ -171,3 +171,4 @@ qui suit les choix existants n'en demande pas.
 | [0150](0150-laisser-de-la-memoire-partagee-aux-autres-programmes.md) | Laisser de la mémoire partagée aux autres programmes | proposée |
 | [0151](0151-couvrir-les-experts-avec-l-arene-et-la-carte.md) | Couvrir les experts avec l'arène et la carte | proposée |
 | [0152](0152-arrondir-par-defaut-les-matrices-bf16-de-la-carte.md) | Arrondir par défaut les matrices BF16 de la carte | proposée |
+| [0153](0153-laisser-l-arene-manquer-plus-d-experts.md) | Laisser l'arène manquer plus d'experts que la carte tient | proposée |

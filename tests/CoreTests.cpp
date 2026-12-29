@@ -320,7 +320,9 @@ const Scenario deviceArena{"A plan gives the card an arena where it reads the ex
             expect(reached.deviceArenaBytes > 39 * GiB && reached.deviceArenaBytes <= bounded.sharedBytes, "no more than what the driver lets the card reach, less a margin");
             expect(reached.drafter, "with the drafter: the card holds the few experts that the arena lacks");
             bounded.sharedBytes = 32 * GiB;
-            expect(!lm::plan::place(info, bounded).drafter && lm::plan::place(info, bounded).deviceArenaBytes > 0, "not when it lacks many");
+            expect(lm::plan::place(info, bounded).drafter, "nor when it lacks half as many as the card holds");
+            bounded.sharedBytes = 26 * GiB;
+            expect(!lm::plan::place(info, bounded).drafter && lm::plan::place(info, bounded).deviceArenaBytes > 0, "but not when it lacks nearly as many as the card holds");
             expect(reached.expertsSsd == 0 && reached.notes.size() == roomy.notes.size() + 1, "which the plan says");
             bounded.sharedBytes = 8 * GiB;
             expect(lm::plan::place(info, bounded).deviceArenaBytes == 0, "none when it would lack experts that the card does not hold");
