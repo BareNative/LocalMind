@@ -4768,7 +4768,13 @@ namespace {
                 std::vector<Distribution> drafts;
                 {
                     const Timer timer(counters.draftSeconds);
-                    propose(id, wanted, likelyOnly, options, random, chunk, drafts);
+                    if (options.draftRepeats && !options.reviseDraft)
+                        for (const auto token : afterRepeat(fed, id, wanted, g.vocabulary, options.repeatLength)) {
+                            chunk.push_back(token);
+                            drafts.push_back({.candidates = {{1.0F, token}}, .total = 1});   // proposed for certain: the rule then keeps it as often as the trunk would draw it
+                            ++counters.repeatedTokens;
+                        }
+                    if (drafts.empty()) propose(id, wanted, likelyOnly, options, random, chunk, drafts);
                 }
                 if (chunk.size() == 1 && !byProgram) {   // nothing worth judging: a pass of one token otherwise, which may be recorded ahead
                     next = forward(id, true);
@@ -4853,6 +4859,7 @@ Json toJson(const Stats& s) {
         .set("selectionFaults", s.selectionFaults)
         .set("draftedTokens", s.draftedTokens)
         .set("acceptedTokens", s.acceptedTokens)
+        .set("repeatedTokens", s.repeatedTokens)
         .set("draftSeconds", s.draftSeconds)
         .set("scratchPeakBytes", s.scratchPeakBytes)
         .set("scratchPaddingBytes", s.scratchPaddingBytes)
