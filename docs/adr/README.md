@@ -178,3 +178,4 @@ qui suit les choix existants n'en demande pas.
 | [0157](0157-garder-dans-l-arene-les-doubles-des-experts-de-passage.md) | Garder dans l'arène les doubles des experts de passage | proposée |
 | [0158](0158-ecrire-les-lignes-du-drafter-avec-la-proposition-suivante.md) | Écrire les lignes du drafter avec la proposition suivante | proposée |
 | [0159](0159-lire-les-premiers-resultats-d-un-programme-avant-sa-fin.md) | Lire les premiers résultats d'un programme avant sa fin | proposée |
+| [0160](0160-calculer-les-scores-dans-le-programme-de-la-passe.md) | Calculer les scores dans le programme de la passe | proposée |
