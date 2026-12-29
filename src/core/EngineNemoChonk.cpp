@@ -4582,9 +4582,9 @@ namespace {
         kernels::rmsNorm(stream.data(), drafter->norm, g.dim, g.normEpsilon, out);
     }
 
-    // Measured on Mistral 5 Nano (docs/adr/0111): below the first, a proposal is refused too often to pay for its place in the pass; below
+    // Measured on Mistral 5 Nano (docs/adr/0111, 0148): below the first, a proposal is refused too often to pay for its place in the pass; below
     // the second, the next one is not worth computing.
-    constexpr double worthJudging = 0.6, worthFollowing = 0.9;
+    constexpr double worthJudging = 0.5, worthFollowing = 0.9;
 
     void NemoChonk::propose(std::int32_t next, std::size_t count, bool likelyOnly, const SamplingOptions& options, std::mt19937_64& random, std::vector<std::int32_t>& chunk, std::vector<Distribution>& from) {
         const auto         part   = probe.part(timeline::Segment::draft, timeline::noLayer, fed.size());
