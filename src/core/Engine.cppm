@@ -81,7 +81,8 @@ struct LoadOptions {
     bool packedTrunk = true;
     /// Hold on the device, on one byte per weight, the matrices of the trunk and the head that the checkpoint keeps in BF16: whole numbers
     /// that share a power of two by 32 (docs/adr/0120). They take half the memory and are read twice as fast, but they are rounded, so the
-    /// outputs differ. The host keeps them in BF16. Off: BF16 everywhere, the reference.
+    /// outputs differ. The host keeps them in BF16. Off: BF16 everywhere, the reference, and what an engine does
+    /// unless it is asked; LocalMind asks for it when nobody chose (docs/adr/0152).
     bool wholeTrunk = false;
     /// Decode the weights of the experts of a prompt two at a time where the device can (compute::Device::pairExperts()): the same bits.
     /// Without a value, the faster way, measured on the device at load.

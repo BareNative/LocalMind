@@ -287,7 +287,8 @@ namespace {
     engine::LoadOptions loadOptions(Services& s, const model::ModelInfo& info, const settings::Values& values, plan::Request request) {
         engine::LoadOptions options;
         plan::apply(values, request);
-        options.gpu = gpuFor(s, info, request);
+        options.gpu        = gpuFor(s, info, request);
+        options.wholeTrunk = settings::defaultWholeTrunk;
         engine::apply(values, options);
         const auto placement = planFor(s, info, request, options.gpu);
         if (options.gpu >= 0) options.deviceHostBytes = s.machineOn(options.gpu).sharedBytes;

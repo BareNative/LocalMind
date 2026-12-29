@@ -34,6 +34,7 @@ inline constexpr std::size_t   maxPromptChunk       = 4096;
 inline constexpr std::uint32_t defaultDraftTokens   = 3;
 /// For the conversations left for another (docs/adr/0149): one of 100,000 tokens of Mistral 5 Nano takes about 600.
 inline constexpr std::uint32_t defaultKeptMiB = 1024;
+inline constexpr bool          defaultWholeTrunk = true;   // docs/adr/0152
 /// Tokens copied at once from an earlier passage: with the one they follow, a pass of eight, as many as share a read of the weights (docs/adr/0146).
 inline constexpr std::uint32_t mostRepeatTokens = 7;
 inline constexpr std::uint32_t maxRowsPerGroup      = 64;   // compute::maxRowsPerGroup
@@ -154,9 +155,9 @@ const std::vector<Setting>& all() {
                      .type = Type::boolean, .part = Part::ram, .fallback = true, .needsExperts = true,
                      .flag = "packed-trunk", .flagHelp = "on or off: hold the FP8 matrices of the trunk on one byte per weight",
                      .tries = {false}});
-        s.push_back({.id = "wholeTrunk", .label = "Attention et tête sur un octet", .description = "Arrondir sur la carte les matrices que le modèle garde en BF16 : la moitié de la place, une génération plus rapide, des réponses un peu différentes.",
-                     .type = Type::boolean, .results = Results::different, .part = Part::vram, .fallback = false, .needsGpu = true, .needsExperts = true,
-                     .flag = "whole-trunk", .flagHelp = "on or off: round the BF16 matrices of the trunk to one byte per weight on the device (Vulkan; faster, the outputs differ)"});
+        s.push_back({.id = "wholeTrunk", .label = "Attention et tête sur un octet", .description = "Arrondir sur la carte les matrices que le modèle garde en BF16 : la moitié de la place, une génération plus rapide, des réponses un peu différentes. Désactivé : les valeurs du modèle.",
+                     .type = Type::boolean, .results = Results::different, .part = Part::vram, .fallback = defaultWholeTrunk, .needsGpu = true, .needsExperts = true,
+                     .flag = "whole-trunk", .flagHelp = "on or off: round the BF16 matrices of the trunk to one byte per weight on the device (Vulkan; faster, the outputs differ; default: on)"});
         s.push_back({.id = "pairedExperts", .label = "Experts décodés par paires", .description = "Pendant la lecture d'un prompt, décoder les poids des experts deux par deux sur le GPU : plus rapide sur certaines cartes, plus lent ou impossible sur d'autres. auto : mesuré au chargement.",
                      .type = Type::choice, .part = Part::gpu, .fallback = "auto", .choices = {"auto", "on", "off"}, .needsGpu = true, .needsExperts = true,
                      .dependsOn = "device", .dependsOff = "cpu",
