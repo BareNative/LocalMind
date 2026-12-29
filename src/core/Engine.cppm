@@ -58,7 +58,7 @@ struct LoadOptions {
     std::uint64_t vramLimitBytes = 0;
     /// Load the drafter of multi-token prediction when the checkpoint has one.
     bool          drafter = false;
-    /// Nobody asked for it: it is dropped when the device turns out not to compute the experts its cache lacks (docs/adr/0122).
+    /// Nobody asked for it: it is dropped when the device turns out not to compute the experts its cache lacks, or not to reach them all (docs/adr/0122).
     bool          drafterIfInPlace = false;
     /// System memory for the routed experts that do not all fit in it: they are read from the weight files with direct I/O
     /// into an arena of this size (docs/adr/0013). 0: the weight files stay mapped, and the page cache is the RAM tier.

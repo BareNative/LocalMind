@@ -1217,8 +1217,8 @@ std::uint64_t sharedLeft(int vulkanIndex) {
     }
 #endif
     std::uint64_t deviceUsed = 0, deviceTotal = 0, used = 0, budget = 0;
-    if (!vulkanMemoryBudget(vulkanIndex, deviceUsed, deviceTotal, used, &budget)) return UINT64_MAX;
-    return sharedRoom(budget, used);
+    if (!vulkanMemoryBudget(vulkanIndex, deviceUsed, deviceTotal, used, &budget) || budget == UINT64_MAX) return UINT64_MAX;
+    return budget == 0 ? 0 : sharedRoom(budget, used);   // a budget of nothing is known: sharedRoom() would take it for no answer
 }
 
 }   // namespace lm::hw

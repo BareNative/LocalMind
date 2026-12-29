@@ -1674,7 +1674,8 @@ namespace {
             aheadSlots = 0;
         }
         // Its room on the device is not given back: the slots of the cache are laid out before that is known.
-        if (options.drafterIfInPlace && missingExperts != MissingExperts::inPlace && !cache.holdsAll()) drafter.reset();
+        const bool judgesAtOnce = missingExperts == MissingExperts::inPlace && store && store->capacity() >= usage.size() * g.experts;
+        if (options.drafterIfInPlace && !judgesAtOnce && !cache.holdsAll()) drafter.reset();
         loadedProfile = options.expertProfile;
         rankExperts(options.expertProfile);
         residual.resize(streams * g.dim);

@@ -306,6 +306,9 @@ void missingOnTheDevice(const lm::model::ModelInfo& info, const Adapter& gpu) {
         const auto less              = loadAsAsked(info, options);
         expect(less->description()["expertArenaFromDriver"].asBool(false) && less->description()["expertArenaSlots"].asInt() < bounded->description()["expertArenaSlots"].asInt(), "with a little less room, a smaller arena");
         expect(feed(*less, ids) == reference, "and the same logits again");
+        options.drafter = options.drafterIfInPlace = true;
+        expect(!loadAsAsked(info, options)->description()["drafter"].asBool(true), "a drafter nobody asked for does not stay beside an arena that lacks experts");
+        options.drafter = options.drafterIfInPlace = false;
         options.expertArenaForDevice = false;
         options.deviceHostBytes      = UINT64_MAX;
         // An arena that only the device would read goes back when the processor computes them.

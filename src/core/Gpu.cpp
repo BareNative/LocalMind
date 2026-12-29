@@ -266,7 +266,7 @@ bool vulkanMemoryBudget(int vulkanIndex, std::uint64_t& deviceUsed, std::uint64_
     memory.pNext = &budget;
     vkGetPhysicalDeviceMemoryProperties2(device, &memory);
     deviceUsed = deviceBudget = sharedUsed = 0;
-    if (sharedBudget != nullptr) *sharedBudget = 0;
+    if (sharedBudget != nullptr) *sharedBudget = UINT64_MAX;   // no such heap
     for (std::uint32_t h = 0; h < memory.memoryProperties.memoryHeapCount; ++h) {
         if (memory.memoryProperties.memoryHeaps[h].flags & VK_MEMORY_HEAP_DEVICE_LOCAL_BIT) {
             deviceUsed += budget.heapUsage[h];
@@ -274,7 +274,7 @@ bool vulkanMemoryBudget(int vulkanIndex, std::uint64_t& deviceUsed, std::uint64_
         }
         else {
             sharedUsed += budget.heapUsage[h];
-            if (sharedBudget != nullptr) *sharedBudget += budget.heapBudget[h];
+            if (sharedBudget != nullptr) *sharedBudget = (*sharedBudget == UINT64_MAX ? 0 : *sharedBudget) + budget.heapBudget[h];
         }
     }
     return true;

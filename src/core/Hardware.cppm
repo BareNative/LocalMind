@@ -306,7 +306,8 @@ std::vector<BackgroundLoad> backgroundLoads(const Inventory& inventory, const st
 std::vector<Gpu> enumerateVulkan();
 /// Why Vulkan shows no adapter (not built in, no loader, no driver); empty when it shows some.
 std::string vulkanUnavailable();
-/// Fills the memory budget (used / total) of the adapter from VK_EXT_memory_budget; false when not available.
+/// Fills the memory budget (used / total) of the adapter from VK_EXT_memory_budget; false when not available. `sharedBudget`: UINT64_MAX
+/// when all its memory is local to it.
 bool vulkanMemoryBudget(int vulkanIndex, std::uint64_t& deviceUsed, std::uint64_t& deviceBudget, std::uint64_t& sharedUsed, std::uint64_t* sharedBudget = nullptr);
 
 /// The process-wide Vulkan instance and one of its physical devices, as opaque handles (VkInstance, VkPhysicalDevice)
