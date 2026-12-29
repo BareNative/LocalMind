@@ -1185,6 +1185,7 @@ void stepSpeed(lm::compute::Device& device) {
     measure("topK", selectedAt, positions / 2, [&](auto& p) { p.topK(streamsAt, positions, positions / 2, topAt, selectedAt); });
     measure("sparseAttend, selected", attendedAt, queryHeads * width, [&](auto& p) { p.sparseAttend(queriesAt, keyRows, keyRows, selectedAt, positions / 2, positions, queryHeads, width, attendAt, attendedAt); });
     measure("routedProducts", outputsAt, chosen * latent, [&, layer = 0U](auto& p) mutable { p.routedProducts(expertsAt + layer++ % layers * 3 * chosen, chosen, valuesAt, hiddenAt, outputsAt, listAt); });
+    measure("mixExperts", readAt, latent, [&](auto& p) { p.mixExperts(expertsAt, outputsAt, chosen, latent, readAt); });
     measure("route", routedAt + 2 * chosen, chosen, [&](auto& p) { p.route(biasId, streamsAt, experts, chosen, true, 3.16F, valuesAt, routedAt, 0); });
 }
 
