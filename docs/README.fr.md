@@ -82,28 +82,18 @@ la répartition sur trois niveaux de stockage praticable. Il exécute aussi les 
 ## Performances
 
 Mesuré sur la machine de développement (Ryzen 9 3900X, 96 Gio de DDR4, Radeon AI PRO R9700 32 Go, Linux, RADV), Mistral 5
-Nano, génération gloutonne de 400 tokens :
+Nano, 256 tokens à température 0 par l'API, avec les réglages par défaut de la version 0.4 et les moteurs de copie de la
+carte (deux courses chacun) :
 
-| Configuration | tokens/s |
-| --- | --- |
-| CPU seul (12 cœurs) | 3,8 |
-| Tronc et tête sur le GPU, experts routés sur le CPU | 10,8 |
-| Tronc, tête et cache de 6 680 experts (47 % du modèle) sur le GPU | 14,0 |
-
-Avec 47 % des experts en cache, 91 % des lectures d'experts sont servies par le GPU.
-
-Avec la prédiction multi-tokens (même machine, génération gloutonne de 120 tokens, trois prompts) :
-
-| Calcul | sans MTP (tokens/s) | avec MTP (tokens/s) |
+| Prompt | Premier token | Génération (tokens/s) |
 | --- | --- | --- |
-| CPU seul | 3,0 à 3,2 | 3,3 à 3,8 (+5 à +26 %) |
-| GPU | 9,1 à 9,8 | 5,1 à 6,4 (−35 à −43 %) |
+| Prose, 2 077 tokens | 1,9 s | 76 à 79 |
+| Code, 2 077 tokens | 1,9 s | 80 à 82 |
+| Prose, 11 439 tokens | 10,3 à 10,5 s | 80 à 82 |
 
-Les chiffres GPU ci-dessus sont anciens : mesurée de nouveau depuis sur la même machine (160 tokens, deux prompts), la
-prédiction multi-tokens y va de 7 % plus lente à 11 % plus rapide, soit la dispersion des essais ([ADR 0036](adr/0036-mtp-sur-gpu-mesures-et-seuil.md)).
-Depuis, une passe est un seul programme de la carte : 46 tokens/s sans elle, 49 à 54 avec elle sur trois textes de
-256 tokens
-([ADR 0122](adr/0122-charger-le-drafter-a-cote-d-une-carte-qui-lit-tous-les-experts.md)).
+Par défaut, certaines matrices de la carte sont arrondies à un octet par poids, ce qui change les réponses ;
+`--whole-trunk off` rend les valeurs du modèle, à 59 à 68 tokens/s ([ADR 0152](adr/0152-arrondir-par-defaut-les-matrices-bf16-de-la-carte.md)).
+Le CPU seul (12 cœurs) donne 3,0 à 3,2 tokens/s, et 3,3 à 3,8 avec la prédiction multi-tokens.
 
 Sur une GeForce RTX 4060 Ti 16 Go, dont la mémoire tient un sixième des experts, une passe va couche par couche avec une
 seule proposition : la prédiction multi-tokens y fait jeu égal avec la lecture token par token (3,5 à 3,9 tokens/s dans les
@@ -117,7 +107,7 @@ Mistral 5 Nano, génération gloutonne. Les courses diffèrent par leur longueur
 
 | Machine | tokens/s | Ce qui a été exécuté |
 | --- | --- | --- |
-| Ryzen 9 3900X, 96 Gio, Radeon AI PRO R9700 32 Go (Linux) | 14,0 | 400 tokens, 6 680 experts en cache sur le GPU |
+| Ryzen 9 3900X, 96 Gio, Radeon AI PRO R9700 32 Go (Linux) | 76 à 82 | 256 tokens, environ 7 000 experts en cache sur le GPU, les autres lus en RAM |
 | Core i7-8700, 16 Go, GeForce RTX 4060 Ti 16 Go (Windows) | 3,6 | 100 tokens, environ 2 300 experts en cache sur le GPU, le reste depuis la RAM et le SSD |
 | MacBook Air M2, 16 Go (macOS, MoltenVK) | 0,86 | 200 tokens, 5,8 Go du tronc et de la tête sur le GPU, sans cache d'experts |
 

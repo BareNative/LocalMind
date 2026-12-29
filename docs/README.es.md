@@ -84,28 +84,18 @@ La interfaz está por ahora en francés.
 ## Rendimiento
 
 Medido en la máquina de desarrollo (Ryzen 9 3900X, 96 GiB de DDR4, Radeon AI PRO R9700 de 32 GB, Linux, RADV), Mistral 5
-Nano, generación voraz de 400 tokens:
+Nano, 256 tokens a temperatura 0 por la API, con los ajustes por defecto de la versión 0.4 y los motores de copia de la
+tarjeta (dos ejecuciones cada uno):
 
-| Configuración | tokens/s |
-| --- | --- |
-| Solo CPU (12 núcleos) | 3,8 |
-| Tronco y cabeza en la GPU, expertos enrutados en la CPU | 10,8 |
-| Tronco, cabeza y caché de 6.680 expertos (47 % del modelo) en la GPU | 14,0 |
-
-Con el 47 % de los expertos en caché, la GPU atiende el 91 % de las lecturas de expertos.
-
-Con predicción multitoken (misma máquina, generación voraz de 120 tokens, tres prompts):
-
-| Cálculo | sin MTP (tokens/s) | con MTP (tokens/s) |
+| Prompt | Primer token | Generación (tokens/s) |
 | --- | --- | --- |
-| Solo CPU | 3,0 a 3,2 | 3,3 a 3,8 (+5 a +26 %) |
-| GPU | 9,1 a 9,8 | 5,1 a 6,4 (−35 a −43 %) |
+| Prosa, 2.077 tokens | 1,9 s | de 76 a 79 |
+| Código, 2.077 tokens | 1,9 s | de 80 a 82 |
+| Prosa, 11.439 tokens | de 10,3 a 10,5 s | de 80 a 82 |
 
-Las cifras de GPU anteriores son antiguas: medida de nuevo desde entonces en la misma máquina (160 tokens, dos prompts), la
-predicción multitoken va allí de un 7 % más lenta a un 11 % más rápida, dentro de la dispersión de las pruebas ([ADR 0036](adr/0036-mtp-sur-gpu-mesures-et-seuil.md)).
-Desde entonces, una pasada es un solo programa de la tarjeta: 46 tokens/s sin ella, de 49 a 54 con ella en tres textos de
-256 tokens
-([ADR 0122](adr/0122-charger-le-drafter-a-cote-d-une-carte-qui-lit-tous-les-experts.md)).
+Por defecto, algunas matrices de la tarjeta se redondean a un byte por peso, lo que cambia las respuestas;
+`--whole-trunk off` devuelve los valores del modelo, a entre 59 y 68 tokens/s ([ADR 0152](adr/0152-arrondir-par-defaut-les-matrices-bf16-de-la-carte.md)).
+La CPU sola (12 núcleos) da de 3,0 a 3,2 tokens/s, y de 3,3 a 3,8 con la predicción multitoken.
 
 En una GeForce RTX 4060 Ti de 16 GB, cuya memoria contiene la sexta parte de los expertos, una pasada va capa por capa con
 una sola propuesta: la predicción multitoken iguala allí a la lectura token a token (de 3,5 a 3,9 tokens/s en ambos casos),
@@ -119,7 +109,7 @@ Mistral 5 Nano, generación voraz. Las ejecuciones difieren en longitud y en pro
 
 | Máquina | tokens/s | Qué se ejecutó |
 | --- | --- | --- |
-| Ryzen 9 3900X, 96 GiB, Radeon AI PRO R9700 de 32 GB (Linux) | 14,0 | 400 tokens, 6.680 expertos en la caché de la GPU |
+| Ryzen 9 3900X, 96 GiB, Radeon AI PRO R9700 de 32 GB (Linux) | de 76 a 82 | 256 tokens, unos 7.000 expertos en la caché de la GPU, los demás leídos de la RAM |
 | Core i7-8700, 16 GB, GeForce RTX 4060 Ti de 16 GB (Windows) | 3,6 | 100 tokens, unos 2300 expertos en la caché de la GPU, el resto desde la RAM y el SSD |
 | MacBook Air M2, 16 GB (macOS, MoltenVK) | 0,86 | 200 tokens, 5,8 GB del tronco y la cabeza en la GPU, sin caché de expertos |
 
