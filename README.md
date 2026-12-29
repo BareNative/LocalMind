@@ -84,27 +84,18 @@ The interface is currently in French.
 ## Performance
 
 Measured on the development machine (Ryzen 9 3900X, 96 GiB of DDR4, Radeon AI PRO R9700 32 GB, Linux, RADV), Mistral 5
-Nano, greedy generation of 400 tokens:
+Nano, 256 tokens at temperature 0 through the API, with the default settings of version 0.4 and the copy engines of the card
+(two runs each):
 
-| Configuration | tokens/s |
-| --- | --- |
-| CPU only (12 cores) | 3.8 |
-| Trunk and head on the GPU, routed experts on the CPU | 10.8 |
-| Trunk, head and a cache of 6,680 experts (47% of the model) on the GPU | 14.0 |
-
-With 47% of the experts cached, the GPU serves 91% of the expert reads.
-
-With multi-token prediction (same machine, greedy generation of 120 tokens, three prompts):
-
-| Compute | without MTP (tokens/s) | with MTP (tokens/s) |
+| Prompt | First token | Generation (tokens/s) |
 | --- | --- | --- |
-| CPU only | 3.0 to 3.2 | 3.3 to 3.8 (+5 to +26%) |
-| GPU | 9.1 to 9.8 | 5.1 to 6.4 (−35 to −43%) |
+| Prose, 2,077 tokens | 1.9 s | 76 to 79 |
+| Code, 2,077 tokens | 1.9 s | 80 to 82 |
+| Prose, 11,439 tokens | 10.3 to 10.5 s | 80 to 82 |
 
-The GPU figures above are older: measured again since on the same machine (160 tokens, two prompts), multi-token prediction
-there is between 7 % slower and 11 % faster, within the spread of the runs ([ADR 0036](docs/adr/0036-mtp-sur-gpu-mesures-et-seuil.md)).
-Since then, a pass is one program of the card: 46 tokens/s without it, 49 to 54 with it on three texts of 256 tokens
-([ADR 0122](docs/adr/0122-charger-le-drafter-a-cote-d-une-carte-qui-lit-tous-les-experts.md)).
+The defaults round some matrices of the card to one byte per weight, which changes the answers; `--whole-trunk off` gives the
+values of the model back, at 59 to 68 tokens/s ([ADR 0152](docs/adr/0152-arrondir-par-defaut-les-matrices-bf16-de-la-carte.md)).
+The CPU alone (12 cores) gives 3.0 to 3.2 tokens/s, and 3.3 to 3.8 with multi-token prediction.
 
 On a GeForce RTX 4060 Ti 16 GB, whose memory holds a sixth of the experts, a pass goes layer by layer with a single
 proposal: multi-token prediction there is level with reading one token at a time (3.5 to 3.9 tokens/s either way), where it
@@ -118,7 +109,7 @@ Mistral 5 Nano, greedy generation. The runs differ in length and prompt: read th
 
 | Machine | tokens/s | What was run |
 | --- | --- | --- |
-| Ryzen 9 3900X, 96 GiB, Radeon AI PRO R9700 32 GB (Linux) | 14.0 | 400 tokens, 6,680 experts cached on the GPU |
+| Ryzen 9 3900X, 96 GiB, Radeon AI PRO R9700 32 GB (Linux) | 76 to 82 | 256 tokens, about 7,000 experts cached on the GPU, the others read from RAM |
 | Core i7-8700, 16 GB, GeForce RTX 4060 Ti 16 GB (Windows) | 3.6 | 100 tokens, about 2,300 experts cached on the GPU, the rest from RAM and SSD |
 | MacBook Air M2, 16 GB (macOS, MoltenVK) | 0.86 | 200 tokens, 5.8 GB of the trunk and head on the GPU, no expert cache |
 

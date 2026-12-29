@@ -84,28 +84,18 @@ Die Oberfläche ist derzeit auf Französisch.
 ## Leistung
 
 Gemessen auf dem Entwicklungsrechner (Ryzen 9 3900X, 96 GiB DDR4, Radeon AI PRO R9700 32 GB, Linux, RADV), Mistral 5 Nano,
-Greedy-Erzeugung von 400 Token:
+256 Token bei Temperatur 0 über die API, mit den Standardeinstellungen der Version 0.4 und den Kopiereinheiten der Karte
+(je zwei Läufe):
 
-| Konfiguration | Token/s |
-| --- | --- |
-| Nur CPU (12 Kerne) | 3,8 |
-| Rumpf und Kopf auf der GPU, geroutete Experten auf der CPU | 10,8 |
-| Rumpf, Kopf und Cache mit 6.680 Experten (47 % des Modells) auf der GPU | 14,0 |
-
-Mit 47 % der Experten im Cache bedient die GPU 91 % der Experten-Lesezugriffe.
-
-Mit Multi-Token-Vorhersage (gleiche Maschine, Greedy-Erzeugung von 120 Token, drei Prompts):
-
-| Berechnung | ohne MTP (Token/s) | mit MTP (Token/s) |
+| Prompt | Erstes Token | Erzeugung (Token/s) |
 | --- | --- | --- |
-| Nur CPU | 3,0 bis 3,2 | 3,3 bis 3,8 (+5 bis +26 %) |
-| GPU | 9,1 bis 9,8 | 5,1 bis 6,4 (−35 bis −43 %) |
+| Prosa, 2.077 Token | 1,9 s | 76 bis 79 |
+| Code, 2.077 Token | 1,9 s | 80 bis 82 |
+| Prosa, 11.439 Token | 10,3 bis 10,5 s | 80 bis 82 |
 
-Die GPU-Werte oben sind älter: Seither auf demselben Rechner neu gemessen (160 Token, zwei Prompts), ist die
-Multi-Token-Vorhersage dort zwischen 7 % langsamer und 11 % schneller, also innerhalb der Streuung ([ADR 0036](adr/0036-mtp-sur-gpu-mesures-et-seuil.md)).
-Seitdem ist ein Durchgang ein einziges Programm der Karte: 46 Token/s ohne sie, 49 bis 54 mit ihr bei drei Texten von
-256 Token
-([ADR 0122](adr/0122-charger-le-drafter-a-cote-d-une-carte-qui-lit-tous-les-experts.md)).
+Standardmäßig werden einige Matrizen der Karte auf ein Byte pro Gewicht gerundet, was die Antworten ändert;
+`--whole-trunk off` stellt die Werte des Modells wieder her, bei 59 bis 68 Token/s ([ADR 0152](adr/0152-arrondir-par-defaut-les-matrices-bf16-de-la-carte.md)).
+Die CPU allein (12 Kerne) erreicht 3,0 bis 3,2 Token/s, mit Multi-Token-Vorhersage 3,3 bis 3,8.
 
 Auf einer GeForce RTX 4060 Ti mit 16 GB, deren Speicher ein Sechstel der Experten fasst, läuft ein Durchgang Schicht für
 Schicht mit einem einzigen Vorschlag: Die Multi-Token-Vorhersage ist dort gleichauf mit dem Lesen Token für Token (jeweils
@@ -119,7 +109,7 @@ Mistral 5 Nano, Greedy-Erzeugung. Die Läufe unterscheiden sich in Länge und Pr
 
 | Rechner | Token/s | Was ausgeführt wurde |
 | --- | --- | --- |
-| Ryzen 9 3900X, 96 GiB, Radeon AI PRO R9700 32 GB (Linux) | 14,0 | 400 Token, 6.680 Experten im Cache der GPU |
+| Ryzen 9 3900X, 96 GiB, Radeon AI PRO R9700 32 GB (Linux) | 76 bis 82 | 256 Token, etwa 7.000 Experten im Cache der GPU, die übrigen aus dem RAM gelesen |
 | Core i7-8700, 16 GB, GeForce RTX 4060 Ti 16 GB (Windows) | 3,6 | 100 Token, etwa 2.300 Experten im Cache der GPU, der Rest aus RAM und SSD |
 | MacBook Air M2, 16 GB (macOS, MoltenVK) | 0,86 | 200 Token, 5,8 GB von Rumpf und Kopf auf der GPU, ohne Experten-Cache |
 
