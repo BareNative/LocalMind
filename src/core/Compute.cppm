@@ -466,7 +466,9 @@ public:
         std::uint32_t kept, slot;
         std::uint8_t* block;
     };
+    /// Does not wait for the copies: whatever the device does next comes after them, and the host calls awaitKept() before it touches a block.
     virtual void keepExperts(std::span<const KeptExpert> /*experts*/) { throw std::runtime_error("this device keeps no expert it reads in the host"); }
+    virtual void awaitKept() {}
     /// Copies the experts of blocks that have a hostSlot() into slots, beside the programs that run: no program may use those slots until
     /// awaitExperts(), nor anything write the blocks. Only for a device with bringsExperts(), which says whether it has queues for that.
     struct ExpertBrought {

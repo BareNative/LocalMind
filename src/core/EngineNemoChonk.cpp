@@ -703,6 +703,8 @@ namespace {
         void settleExchanges();
         /// The experts of a stopped program that the cache lacks are brought into the arena, where the device reads them.
         void fetchMissing(std::size_t block, const std::vector<std::uint32_t>& order);
+        /// Store::request(), once the device has written back what left its cache: the host may read or replace any block from then on.
+        experts::Store::Batch requestExperts(const std::vector<std::uint32_t>& keys);
         /// The weighted sum of the outputs of the experts and its norm: the input of the projection back to the model width.
         void mixExperts(Block& b, const std::vector<std::uint32_t>& order, const std::vector<float>& weight, const std::vector<float>& outputs, float* normed);
         /// Floats of the working memory that a token of a chunk takes for its experts on the device.
@@ -1388,7 +1390,7 @@ namespace {
 
         experts::Store::Batch      held;
         std::vector<Expert>        sources(keys.size());
-        if (store) held = store->request(keys, heat());
+        if (store) held = requestExperts(keys);
         std::atomic<bool> lost{false};
         kernels::parallelFor(keys.size(), 1, [&](std::size_t begin, std::size_t end) {
             for (std::size_t i = begin; i < end; ++i) {
@@ -2822,7 +2824,7 @@ namespace {
             }
             experts::Store::Batch again;
             if (store && !uploads.empty()) {   // the mapped pointers are replaced by those of the arena
-                if (held == nullptr) again = store->request(keys, heat());
+                if (held == nullptr) again = requestExperts(keys);
                 for (std::size_t u = 0; u < uploads.size(); ++u) {
                     const auto          wait = probe.wait(timeline::Queue::storage);
                     const std::uint8_t* read = held != nullptr ? held->wait(taken[u].missed) : again.wait(u);
@@ -2940,12 +2942,17 @@ namespace {
         }
     }
 
+    experts::Store::Batch NemoChonk::requestExperts(const std::vector<std::uint32_t>& keys) {
+        if (device) device->awaitKept();
+        return store->request(keys, heat());
+    }
+
     void NemoChonk::fetchMissing(std::size_t block, const std::vector<std::uint32_t>& order) {
         const auto                 layer = static_cast<std::size_t>(blocks[block].moeIndex);
         std::vector<std::uint32_t> keys;   // those already there are asked for too, so that they do not make room for the others
         for (const auto expert : order)
             if (cache.slotOf(layer, expert) < 0) keys.push_back(static_cast<std::uint32_t>(layer * g.experts + expert));
-        const auto held = store->request(keys, heat());
+        const auto held = requestExperts(keys);
         const auto wait = probe.wait(timeline::Queue::storage);
         bool       lost = false;
         for (std::size_t i = 0; i < keys.size(); ++i) lost = held.wait(i) == nullptr || lost;
@@ -3535,7 +3542,7 @@ namespace {
             if (fromStore) {
                 std::vector<std::uint32_t> keys;
                 for (const auto k : r.missing) keys.push_back(static_cast<std::uint32_t>(static_cast<std::size_t>(b.moeIndex) * g.experts + r.order[k]));
-                r.held = store->request(keys, heat());
+                r.held = requestExperts(keys);
             }
             kernels::parallelFor(r.missing.size(), 1, [&](std::size_t begin, std::size_t end) {
                 std::vector<float> hidden(g.expertHidden);
@@ -3676,7 +3683,7 @@ namespace {
             if (store) {
                 std::vector<std::uint32_t> keys;
                 for (std::size_t j = first; j < first + some; ++j) keys.push_back(static_cast<std::uint32_t>(layer * g.experts + jobs[j]->first));
-                held = store->request(keys, heat());
+                held = requestExperts(keys);
             }
             std::atomic<bool> lost{false};
             // The engine waits for this fan-out: with the arena, its reads included (see beginExperts()).
@@ -3924,7 +3931,7 @@ namespace {
             std::vector<std::uint32_t> keys, where(some);
             for (std::size_t i = 0; i < some; ++i) keys.push_back(u(layer * g.experts + away[from + i].expert));
             experts::Store::Batch batch;
-            if (some > 0) batch = store->request(keys, heat());
+            if (some > 0) batch = requestExperts(keys);
             for (std::size_t i = 0; i < some; ++i) store->locate(keys[i], {&where[i], 1});
             std::vector<Asked*> late, coming;   // to be read, and on their way since the block before
             for (std::size_t i = 0; i < some; ++i) {
