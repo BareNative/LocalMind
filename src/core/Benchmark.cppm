@@ -645,6 +645,7 @@ Json compare(const settings::Values& first, const settings::Values& second, cons
                                   .set("immediate", d.immediate)
                                   .set("steps", d.steps)
                                   .set("barriers", d.barriers)
+                                  .set("reused", d.reused)
                                   .set("recordingSeconds", d.recording)
                                   .set("programWaitSeconds", d.programWait)
                                   .set("expertWaitSeconds", d.expertWait)

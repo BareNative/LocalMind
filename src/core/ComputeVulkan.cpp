@@ -5,7 +5,7 @@
 // LocalMind — core
 // Role: Vulkan compute device: arenas of weights, matrix products, programs of chained steps, routed experts, device submissions.
 // Thread: single (the engine serialises its calls) | Alloc: heap-init (arenas at load)
-// LLM: Shaders are in shaders/*.comp and compiled to SPIR-V by cmake/Shaders.cmake; a submission of run(operations) holds at most 2^20 floats of inputs and outputs; run(Program) records the barriers its steps need from the ranges they read and write, and orders those of a stopping program by them
+// LLM: Shaders are in shaders/*.comp and compiled to SPIR-V by cmake/Shaders.cmake; a submission of run(operations) holds at most 2^20 floats of inputs and outputs; run(Program) records the barriers its steps need from the ranges they read and write, and orders those of a stopping program by them; the commands of a program that stops are kept for the next one like it, so whatever they name beside its steps must move `epoch` when it changes
 
 module;
 #include <stop_token>
@@ -25,6 +25,7 @@ module;
 #include <span>
 #include <stdexcept>
 #include <string>
+#include <tuple>
 #include <utility>
 #include <vector>
 #if defined(LOCALMIND_GPU_ENGINE)
@@ -196,6 +197,9 @@ const std::uint32_t groupedCoopmatPairsCode[] = {
     }
 
     class VulkanDevice final : public Device, private execution::Driver {
+        struct Frame;
+        struct Recording;
+        struct Section;
         /// What the commands of a program will leave to read.
         struct Commands {
             std::size_t                received = 0;   // floats of its downloads
@@ -227,6 +231,7 @@ const std::uint32_t groupedCoopmatPairsCode[] = {
             }
             if (const char* forced = std::getenv("LOCALMIND_EXPERT_ARENA_MIB"); forced != nullptr && *forced != 0)   // to compare speeds
                 largestArena = std::clamp(VkDeviceSize{std::strtoul(forced, nullptr, 10)} << 20, VkDeviceSize{1} << 20, largestArena);
+            if (const char* anew = std::getenv("LOCALMIND_RECORD_ANEW"); anew != nullptr && *anew != 0 && *anew != '0') recordAnew = true;
             offsetAlignment = std::max<VkDeviceSize>(properties.limits.minStorageBufferOffsetAlignment, 1);
             maxGroups  = properties.limits.maxComputeWorkGroupCount[0];
             maxGroupsDown = properties.limits.maxComputeWorkGroupCount[1];
@@ -333,7 +338,7 @@ const std::uint32_t groupedCoopmatPairsCode[] = {
                 queryInfo.queryType  = VK_QUERY_TYPE_TIMESTAMP;
                 queryInfo.queryCount = maxMarks;
                 check(vkCreateQueryPool(device, &queryInfo, nullptr, &queryPool), "vkCreateQueryPool");
-                for (Frame& spare : spares) check(vkCreateQueryPool(device, &queryInfo, nullptr, &spare.queryPool), "vkCreateQueryPool");
+                for (Frame* spare : frames()) check(vkCreateQueryPool(device, &queryInfo, nullptr, &spare->queryPool), "vkCreateQueryPool");
                 tickSeconds = static_cast<double>(properties.limits.timestampPeriod) * 1e-9;
                 const std::uint32_t valid = families[family].timestampValidBits;
                 tickMask                  = valid >= 64 ? ~std::uint64_t{0} : (std::uint64_t{1} << valid) - 1;
@@ -351,7 +356,7 @@ const std::uint32_t groupedCoopmatPairsCode[] = {
             commandInfo.commandBufferCount = 1;
             check(vkAllocateCommandBuffers(device, &commandInfo, &command), "vkAllocateCommandBuffers");
             check(vkAllocateCommandBuffers(device, &commandInfo, &expertCommand), "vkAllocateCommandBuffers");
-            for (Frame& spare : spares) check(vkAllocateCommandBuffers(device, &commandInfo, &spare.command), "vkAllocateCommandBuffers");
+            for (Frame* spare : frames()) check(vkAllocateCommandBuffers(device, &commandInfo, &spare->command), "vkAllocateCommandBuffers");
             check(vkAllocateCommandBuffers(device, &commandInfo, &keeping.command), "vkAllocateCommandBuffers");
             VkFenceCreateInfo fenceInfo{};
             fenceInfo.sType = VK_STRUCTURE_TYPE_FENCE_CREATE_INFO;
@@ -375,7 +380,7 @@ const std::uint32_t groupedCoopmatPairsCode[] = {
                 }
             }
             check(vkCreateFence(device, &fenceInfo, nullptr, &keeping.fence), "vkCreateFence");
-            for (Frame& spare : spares) check(vkCreateFence(device, &fenceInfo, nullptr, &spare.fence), "vkCreateFence");
+            for (Frame* spare : frames()) check(vkCreateFence(device, &fenceInfo, nullptr, &spare->fence), "vkCreateFence");
 
             // Pipeline: three storage buffers (weights, inputs, outputs) and the geometry as push constants.
             // A fourth one for the table of the activation, which the shaders that compute one read.
@@ -731,11 +736,11 @@ const std::uint32_t groupedCoopmatPairsCode[] = {
             destroy(work);
             destroy(hostUpload);
             destroy(hostDownload);
-            for (Frame& spare : spares) {
-                destroy(spare.hostUpload);
-                destroy(spare.hostDownload);
-                if (spare.queryPool != VK_NULL_HANDLE) vkDestroyQueryPool(device, spare.queryPool, nullptr);
-                if (spare.fence != VK_NULL_HANDLE) vkDestroyFence(device, spare.fence, nullptr);
+            for (Frame* spare : frames()) {
+                destroy(spare->hostUpload);
+                destroy(spare->hostDownload);
+                if (spare->queryPool != VK_NULL_HANDLE) vkDestroyQueryPool(device, spare->queryPool, nullptr);
+                if (spare->fence != VK_NULL_HANDLE) vkDestroyFence(device, spare->fence, nullptr);
             }
             for (auto& store : stores) destroy(store.buffer);
             for (const StepShader& step : {weaveStep, tileStep[0], tileStep[1], tileStep[2], packStep, coopmatStep[0], coopmatStep[1], coopmatStep[2], coopmatStep[3], widerStep[0][0], widerStep[0][1], widerStep[1][0], widerStep[1][1], roundStep, quantStep, convolveStep, recurStep, gateStep, mixStep, writeStep, normStep, exactNormStep, activationStep, addStep, rowsStep, layerStep, scoreStep, topStep, attendStep, blockQuantStep, routeStep, mixExpertsStep, expertStep, groupedStep, groupedWideStep, groupedPairsStep, argsStep, matmulStep, encoderAttendStep}) {
@@ -991,6 +996,7 @@ const std::uint32_t groupedCoopmatPairsCode[] = {
             makeTables(program);
             const double began = util::seconds();
             swapFrames(place);
+            chooseFrame(program);
             Commands commands;
             try {
                 commands = recorded(program);
@@ -1221,6 +1227,7 @@ const std::uint32_t groupedCoopmatPairsCode[] = {
                 expertArenas.push_back(arena);
             }
             hostArenas = own;
+            ++epoch;
         }
 
         std::uint32_t hostSlot(const std::uint8_t* block) const override {
@@ -1506,6 +1513,8 @@ const std::uint32_t groupedCoopmatPairsCode[] = {
                 }
             }
             catch (...) {   // a refused step: the command buffer must not stay in the recording state
+                if (primary != VK_NULL_HANDLE) command = std::exchange(primary, VK_NULL_HANDLE);
+                for (Section& section : sections) section.epoch = 0;
                 vkResetCommandBuffer(command, 0);
                 throw;
             }
@@ -1545,10 +1554,30 @@ const std::uint32_t groupedCoopmatPairsCode[] = {
             std::vector<Member>        members;
             std::vector<std::uint32_t> over;
             std::uint32_t              part = Program::parts, timed = Program::parts;   // none yet
-            std::size_t                sent = 0;
+            std::size_t                sent = 0, number = 0;
             for (std::size_t first = 0, end = 0; first < steps.size(); first = end) {
                 for (end = first; end < steps.size() && !mayStop(steps[end]); ++end) {}
                 if (end < steps.size()) ++end;
+                if (number == sections.size()) sections.emplace_back();
+                Section&             section = sections[number++];
+                const Section::State before{sent, received, marked.size(), part, timed};
+                const bool           again = !recordAnew && section.epoch == epoch && section.before == before && std::ranges::equal(section.steps, std::span(steps).subspan(first, end - first), alike);
+                if (again && section.held) {
+                    replay(section, recording);
+                    marked.insert(marked.end(), section.marked.begin(), section.marked.end());
+                    done += section.counted;
+                    done.reused += section.counted.steps;
+                    std::tie(sent, received, part, timed) = std::tuple(section.after.sent, section.after.received, section.after.part, section.after.timed);
+                    continue;
+                }
+                section.held = false;
+                if (!again) {
+                    section.steps.assign(steps.begin() + static_cast<std::ptrdiff_t>(first), steps.begin() + static_cast<std::ptrdiff_t>(end));
+                    section.before = before;
+                    section.epoch  = epoch;
+                }
+                timeline::DeviceActivity uncounted = done;
+                if (again) beginSection(section, recording);
                 std::uint32_t count = 0;
                 for (std::size_t s = first; s < end; ++s) {
                     const Program::Step& step = steps[s];
@@ -1600,7 +1629,66 @@ const std::uint32_t groupedCoopmatPairsCode[] = {
                     for (const auto i : over)
                         for (const auto j : members[i].then) --members[j].waiting;
                 }
+                if (again) {
+                    endSection(section);
+                    section.after = {sent, received, marked.size(), part, timed};
+                    section.marked.assign(marked.begin() + static_cast<std::ptrdiff_t>(before.marks), marked.end());
+                    section.counted = done;
+                    section.counted -= uncounted;
+                    replay(section, recording);
+                }
             }
+        }
+
+        /// Whether two steps are recorded the same: the memory of the host they name is only read or written around the program.
+        static bool alike(const Program::Step& a, const Program::Step& b) {
+            return a.kind == b.kind && a.matrix.value == b.matrix.value && a.store.value == b.store.value && std::ranges::equal(a.at, b.at) && a.count == b.count && a.tokens == b.tokens && a.gdp.heads == b.gdp.heads &&
+                   a.gdp.keyDim == b.gdp.keyDim && a.gdp.valueDim == b.gdp.valueDim && a.gdp.updates == b.gdp.updates && a.epsilon == b.epsilon && std::ranges::equal(a.factors, b.factors) && a.exact == b.exact &&
+                   a.reordered == b.reordered && a.abreast == b.abreast && a.kind != Program::Kind::groupedProducts;   // whose jobs are in the memory of the host
+        }
+
+        /// The commands that follow are those of the section, in a buffer of its own.
+        void beginSection(Section& section, Recording& recording) {
+            if (section.commands == VK_NULL_HANDLE) {
+                VkCommandBufferAllocateInfo info{};
+                info.sType              = VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO;
+                info.commandPool        = commandPool;
+                info.level              = VK_COMMAND_BUFFER_LEVEL_SECONDARY;
+                info.commandBufferCount = 1;
+                check(vkAllocateCommandBuffers(device, &info, &section.commands), "vkAllocateCommandBuffers");
+            }
+            VkCommandBufferInheritanceInfo inherited{};
+            inherited.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_INHERITANCE_INFO;
+            VkCommandBufferBeginInfo info{};
+            info.sType            = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO;
+            info.pInheritanceInfo = &inherited;
+            check(vkBeginCommandBuffer(section.commands, &info), "vkBeginCommandBuffer");
+            apartFrom(recording);
+            primary = std::exchange(command, section.commands);
+        }
+        void endSection(Section& section) {
+            command = std::exchange(primary, VK_NULL_HANDLE);
+            check(vkEndCommandBuffer(section.commands), "vkEndCommandBuffer");
+            section.held = true;
+        }
+        void replay(const Section& section, Recording& recording) {
+            apartFrom(recording);
+            vkCmdExecuteCommands(command, 1, &section.commands);
+            barrier();   // the lists do not say what it wrote
+            ++done.barriers;
+            recording.read.clear();
+            recording.written.clear();
+        }
+        /// Nothing recorded so far is known to what follows, neither what it touched nor what it bound.
+        void apartFrom(Recording& recording) {
+            if (!recording.read.empty() || !recording.written.empty()) {
+                barrier();
+                ++done.barriers;
+            }
+            recording.read.clear();
+            recording.written.clear();
+            recording.pipeline = VK_NULL_HANDLE;
+            recording.arena    = UINT32_MAX;
         }
 
         /// Hands a program to the queue, recorded now or already in a spare frame; finishProgram() is what follows its fence.
@@ -1611,6 +1699,7 @@ const std::uint32_t groupedCoopmatPairsCode[] = {
             const double began = util::seconds();
             Run          run;
             if (prepared != nullptr) swapFrames(prepared->place);
+            else chooseFrame(program);
             const Commands commands = prepared != nullptr ? *prepared : recorded(program);
             std::size_t    sent     = 0;
             for (const auto& step : program.steps()) {
@@ -1632,8 +1721,8 @@ const std::uint32_t groupedCoopmatPairsCode[] = {
         }
 
         /// A spare frame takes the place of the one the submissions use, and back.
-        void swapFrames(std::uint32_t place) {
-            Frame& spare = spares[place];
+        void swapFrames(std::uint32_t place) { swapFrames(spares[place]); }
+        void swapFrames(Frame& spare) {
             std::swap(command, spare.command);
             std::swap(fence, spare.fence);
             std::swap(queryPool, spare.queryPool);
@@ -1643,6 +1732,25 @@ const std::uint32_t groupedCoopmatPairsCode[] = {
             std::swap(downloadData, spare.downloadData);
             std::swap(uploadFloats, spare.uploadFloats);
             std::swap(downloadFloats, spare.downloadFloats);
+            std::swap(sections, spare.sections);
+            std::swap(shape, spare.shape);
+            std::swap(lastRecorded, spare.lastRecorded);
+        }
+
+        /// Before a program that stops at its flag is recorded: gives the submissions a frame at rest that recorded one of its shape, whose
+        /// commands may serve again (docs/adr/0142); else one that recorded none, or the one that has rested the longest.
+        void chooseFrame(const Program& program) {
+            if (!program.stops()) return;   // of a prompt: hardly two are alike
+            std::uint64_t wanted = program.steps().size();
+            for (const auto& step : program.steps())
+                if (step.kind == Program::Kind::upload || step.kind == Program::Kind::download) wanted = wanted * 31 + step.count;
+            if (shape != wanted) {
+                const auto like = std::ranges::find(resting, wanted, &Frame::shape);
+                if (like != resting.end()) swapFrames(*like);
+                else if (shape != 0) swapFrames(*std::ranges::min_element(resting, {}, &Frame::lastRecorded));
+            }
+            shape        = wanted;
+            lastRecorded = ++recordings;
         }
 
         /// The fence of the current program has been waited for: its figures are read and its ticket is over.
@@ -2200,6 +2308,22 @@ const std::uint32_t groupedCoopmatPairsCode[] = {
         struct StepPush {
             std::uint32_t values[16];
         };
+        /// A run of steps of a program that stops at its flag, up to one that may raise it. Its commands serve again as long as the steps,
+        /// what precedes them and the buffers stay what they were: from one token to the next, only those of an attention change (docs/adr/0142).
+        struct Section {
+            struct State {
+                std::size_t   sent = 0, received = 0, marks = 0;
+                std::uint32_t part = Program::parts, timed = Program::parts;   // none yet
+                bool          operator==(const State&) const = default;
+            };
+            std::vector<Program::Step> steps;
+            State                      before, after;
+            std::uint64_t              epoch = 0;
+            VkCommandBuffer            commands = VK_NULL_HANDLE;   // secondary; made when the steps come a second time
+            bool                       held = false;                // it has them
+            std::vector<std::uint32_t> marked;                      // the parts of its timestamps
+            timeline::DeviceActivity   counted;
+        };
         /// What a program needs of its own to be recorded while another one is in flight. The members of the same names are those of
         /// the submissions; swapFrames() exchanges them with those of a spare one.
         struct Frame {
@@ -2209,6 +2333,8 @@ const std::uint32_t groupedCoopmatPairsCode[] = {
             Buffer          hostUpload, hostDownload;
             float *         uploadData = nullptr, *downloadData = nullptr;
             std::size_t     uploadFloats = 0, downloadFloats = 0;
+            std::vector<Section> sections;           // of the last program that stops recorded here
+            std::uint64_t        shape = 0, lastRecorded = 0;   // of that program: 0, there is none
         };
         struct Prepared {
             Program  program;
@@ -3102,6 +3228,7 @@ const std::uint32_t groupedCoopmatPairsCode[] = {
 
         /// A type with a property of `excluded` is never taken.
         Buffer makeBuffer(VkDeviceSize size, VkBufferUsageFlags usage, VkMemoryPropertyFlags preferred, VkMemoryPropertyFlags required, VkMemoryPropertyFlags excluded = 0, bool ofExperts = false) {
+            ++epoch;
             Buffer             out;
             VkBufferCreateInfo info{};
             info.sType       = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO;
@@ -3169,6 +3296,7 @@ const std::uint32_t groupedCoopmatPairsCode[] = {
             if (b.buffer != VK_NULL_HANDLE) vkDestroyBuffer(device, b.buffer, nullptr);
             if (b.memory != VK_NULL_HANDLE) vkFreeMemory(device, b.memory, nullptr);
             b = {};
+            ++epoch;
         }
         /// The copies of keepExperts() are over.
         void waitKept() {
@@ -3201,7 +3329,7 @@ const std::uint32_t groupedCoopmatPairsCode[] = {
         VkDevice                         device = VK_NULL_HANDLE;
         VkQueue                          queue  = VK_NULL_HANDLE;
         VkCommandPool                    commandPool = VK_NULL_HANDLE;
-        VkCommandBuffer                  command     = VK_NULL_HANDLE;
+        VkCommandBuffer                  command     = VK_NULL_HANDLE, primary = VK_NULL_HANDLE;   // primary: that of the program, while a section is recorded in its own
         VkFence                          fence       = VK_NULL_HANDLE;
         VkDescriptorSetLayout            setLayout   = VK_NULL_HANDLE;
         VkPipelineLayout                 pipelineLayout = VK_NULL_HANDLE;
@@ -3261,6 +3389,19 @@ const std::uint32_t groupedCoopmatPairsCode[] = {
         Frame                                               keeping;   // of keepExperts(): its commands and their fence, no buffers
         bool                                                keptOut = false;
         std::array<Frame, preparedPlaces>                   spares;
+        std::array<Frame, 6>                                resting;   // for chooseFrame(): they hold no program to send
+        std::vector<Section>                                sections;  // these three: of the frame of the submissions, as in Frame
+        std::uint64_t                                       shape = 0, lastRecorded = 0;
+        std::uint64_t                                       recordings = 0;
+        bool                                                recordAnew = false;   // with LOCALMIND_RECORD_ANEW, to compare speeds
+        std::uint64_t                                       epoch = 1;   // changes with whatever recorded commands name beside the steps: buffers, descriptor sets, experts
+        /// Every frame but that of the submissions.
+        std::vector<Frame*> frames() {
+            std::vector<Frame*> all;
+            for (Frame& frame : spares) all.push_back(&frame);
+            for (Frame& frame : resting) all.push_back(&frame);
+            return all;
+        }
         std::array<std::optional<Prepared>, preparedPlaces> ready;   // in the spare frames
         VkDescriptorSet                  plainSet = VK_NULL_HANDLE;
         /// Each pipeline a program runs, and its variant that stops at the flag.
