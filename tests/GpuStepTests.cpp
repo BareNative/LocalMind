@@ -703,6 +703,7 @@ void routedSublayer(lm::compute::Device& device) {
         stay.push_back({std::bit_cast<std::uint32_t>(kept[2]), order[1], blocks[order[2]]});
         stay.push_back({std::bit_cast<std::uint32_t>(kept[1]), order[2], nullptr});
         device.keepExperts(stay);
+        device.awaitKept();
         expect(std::ranges::equal(whole(weights[(order[1] + 1) % experts]), std::span(blocks[order[1]], bytesOfOne)), "what the slot held is in the block given for it");
         expect(std::ranges::equal(whole(weights[order[1]]), std::span(blocks[order[2]], bytesOfOne)), "and what came just before, when the slot is taken again");
         for (std::uint32_t k = 3; k < chosen; ++k) table[order[k]] = order[k];

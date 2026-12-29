@@ -1342,8 +1342,8 @@ const std::uint32_t groupedCoopmatPairsCode[] = {
             const auto         place = [&](std::uint32_t slot) { return std::pair{expertArenas.at(slot / slotsPerArena).buffer.buffer, VkDeviceSize{slot % slotsPerArena} * bytes}; };
             for (const auto& e : experts)
                 if (e.slot >= slotCount || e.kept >= passingSlots || (e.block != nullptr && hostSlot(e.block) == noSlot)) throw std::runtime_error("an expert kept goes to a slot of the cache");
-            // In a frame of its own, waited for only when something comes back to the host: the programs that follow on the queue start with a
-            // barrier, and every other work of the host waits for it (docs/adr/0119).
+            // In a frame of its own, which nobody waits for here: the programs that follow on the queue start with a barrier, and every other work
+            // of the host waits for it, awaitKept() before it reads or replaces a block (docs/adr/0119, 0154).
             waitKept();
             std::swap(command, keeping.command);
             const struct Back {
@@ -1371,6 +1371,7 @@ const std::uint32_t groupedCoopmatPairsCode[] = {
                     copyRegion(passing.buffer.buffer, e.kept * bytes, slot, at, bytes);
                 }
             }
+            if (back) toHost(command);
             const bool idle = !programOut;
             send(command, keeping.fence);
             if (idle) ended(programOut);
@@ -1378,8 +1379,8 @@ const std::uint32_t groupedCoopmatPairsCode[] = {
             done.recording += util::seconds() - began;
             ++done.immediate;
             done.straight += experts.size();
-            if (back) waitKept();
         }
+        void awaitKept() override { waitKept(); }
 
         void storeExperts(std::span<const ExpertUpload> uploads) override {
             awaitExperts();
