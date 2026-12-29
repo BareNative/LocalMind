@@ -109,6 +109,70 @@ std::pair<std::vector<std::vector<float>>, std::vector<std::vector<std::int32_t>
     return {logits, drafts};
 }
 
+const Scenario keptConversations{"A conversation left for another is taken up again without being read", [] {
+    given("a synthetic checkpoint, two long conversations and a short question in between", [&] {
+        then("each goes on from its last prompt, with the tokens of a full reading", [&] {
+            const tiny::Checkpoint checkpoint;
+            std::string            shelves;
+            for (int i = 0; i < 24; ++i) shelves += "Shelf " + std::to_string(i * 7) + " holds the books on rivers and stones. ";
+            const auto check = [&](const lm::engine::LoadOptions& load) {
+                const auto engine = loadAsAsked(checkpoint.info(), load);
+                const auto ask = [&](const std::string& first, bool goesOn, std::uint32_t keptMiB) {
+                    std::vector<lm::ChatMessage> messages{{"user", first}};
+                    if (goesOn) messages.push_back({"assistant", "Yes."}), messages.push_back({"user", "And the others?"});
+                    lm::engine::SamplingOptions options;
+                    options.temperature = 0;
+                    options.maxTokens   = 10;
+                    options.keptMiB     = keptMiB;
+                    Generation g;
+                    g.stats = engine->generate(messages, options, [&](const lm::engine::TokenEvent& event) {
+                        g.ids.push_back(event.id);
+                        return true;
+                    });
+                    return g;
+                };
+                const std::string one = shelves + "Is that all?", other = "Hello. " + shelves + "Which is the first?";
+                engine->reset();
+                const auto reference = ask(one, true, 0);
+                engine->reset();
+                const auto otherReference = ask(other, true, 0);
+                expect(reference.stats.promptTokens > 600, "the prompts are long enough to be kept");
+
+                engine->reset();
+                const auto read = ask(one, false, 64);
+                ask(other, false, 64);
+                expect(ask("What is the capital?", false, 64).stats.reusedTokens == 0, "a question that starts like none of them is read from its start");
+                const auto again = ask(one, true, 64);
+                expect(again.stats.reusedTokens + 1 == read.stats.promptTokens, "the first goes on after all of its last prompt but one token");
+                expect(again.ids == reference.ids, "and gives the tokens of a full reading");
+                const auto second = ask(other, true, 64);
+                expect(second.stats.reusedTokens > 600 && second.ids == otherReference.ids, "so does the second");
+                const auto more = ask(one, true, 64);
+                expect(more.stats.reusedTokens + 1 == again.stats.promptTokens || more.stats.reusedTokens + 1 == read.stats.promptTokens, "its latest turn is the one kept");
+                expect(more.ids == reference.ids, "and the same prompt gives the same answer");
+
+                ask(other, false, 0);
+                expect(ask(one, true, 0).stats.reusedTokens == 0, "without memory for them, a conversation left is read again");
+                engine->reset();
+                ask(one, false, 64);
+                engine->reset();
+                expect(ask(one, true, 64).stats.reusedTokens == 0, "a reset forgets them");
+            };
+            check({});
+            const bool softwareGpu = std::getenv("LOCALMIND_TEST_SOFTWARE_GPU") != nullptr;
+            if (lm::compute::available())
+                for (const auto& gpu : adapters()) {
+                    if (gpu.kind == lm::hw::GpuKind::software && !softwareGpu) continue;
+                    lm::engine::LoadOptions load;
+                    load.gpu       = gpu.vulkanIndex;
+                    load.deviceApi = gpu.api;
+                    load.drafter   = true;
+                    check(load);
+                }
+        });
+    });
+}};
+
 const Scenario misalignedCheckpoint{"A checkpoint whose tensors are at odd addresses computes the same", [] {
     given("the same synthetic checkpoint written on a multiple of 8 and one byte off it", [] {
         then("both load and generate the same tokens with the same experts", [] {
