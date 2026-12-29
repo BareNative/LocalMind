@@ -294,6 +294,17 @@ void missingOnTheDevice(const lm::model::ModelInfo& info, const Adapter& gpu) {
     if (chosen["expertArenaFromDriver"].asBool(false)) {
         std::printf("missing experts on %s: %.3f ms by the processor, %.3f ms over the link\n", gpu.name.c_str(), 1e3 * measured["processorSeconds"].asNumber(), 1e3 * measured["linkSeconds"].asNumber());
         expect(measured["linkSeconds"].asNumber() > 0 && (chosen["missingExperts"].asString() == "link") == faster, "nobody asked: the faster of the two, as measured at load");
+        // Without a profile, every expert is brought in before anyone asks for it (docs/adr/0156).
+        options.missingExperts = MissingExperts::inPlace;
+        const auto fresh       = loadAsAsked(info, options);
+        while (fresh->warm(5)) {
+        }
+        fresh->reset();   // the figures start over: what warm() read is not counted
+        expect(feed(*fresh, ids) == reference && fresh->stats().expertReads > 0 && fresh->stats().ssdReads == 0, "a first use reads no expert from the storage");
+        options.expertArenaBytes = 1;
+        expect(!loadAsAsked(info, options)->warm(5), "unless the two memories cannot hold them all");
+        options.expertArenaBytes = every;
+        options.missingExperts = MissingExperts::automatic;
         // Memory that the driver has to share with the other programs is not taken beyond the room left there (docs/adr/0150).
         options.deviceHostBytes = 1;
         const auto bounded      = loadAsAsked(info, options);

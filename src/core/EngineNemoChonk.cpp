@@ -331,7 +331,8 @@ namespace {
         std::uint64_t        worth(std::size_t key) const { return (prior.empty() ? 0 : prior[key]) + std::uint64_t{usage[key / g.experts][key % g.experts]} + (recent.empty() ? 0 : recent[key]); }
         /// The saved profile, scaled to the weight of a couple of hundred tokens, so that a new workload soon overtakes it.
         void                 seedProfile(const std::vector<float>& profile);
-        /// The experts warm() brings in, the most used of the saved profile first: as many as the caches hold.
+        /// The experts warm() brings in, the most used of the saved profile first: as many as the caches hold. Those
+        /// it does not name come too when the device reads what it lacks in an arena with room for all.
         void                 rankExperts(const std::vector<float>& profile);
         void                 forgetCachedExperts();
         /// Starts the figures of a generation over, those of the store included.
@@ -1356,12 +1357,20 @@ namespace {
     }
 
     void NemoChonk::rankExperts(const std::vector<float>& profile) {
-        if (profile.size() != usage.size() * g.experts) return;
-        for (std::size_t key = 0; key < profile.size(); ++key)
-            if (profile[key] > 0) ranking.push_back(static_cast<std::uint32_t>(key));
+        const std::size_t every = usage.size() * g.experts;
+        const auto        used  = [&](std::size_t key) { return profile.size() == every && profile[key] > 0; };   // no profile, or that of another model: none is
+        for (std::size_t key = 0; key < every; ++key)
+            if (used(key)) ranking.push_back(static_cast<std::uint32_t>(key));
         std::stable_sort(ranking.begin(), ranking.end(), [&](std::uint32_t l, std::uint32_t r) { return profile[l] > profile[r]; });
+        // Where the device reads the experts it lacks in the arena, one that is not there stops a pass until the storage gives it: those nobody
+        // has asked for yet come after the others, a few of every layer at a time (docs/adr/0156). Only with room for all of them: they would
+        // otherwise take the place of experts that a request has brought in.
+        if (store && missingExperts == MissingExperts::inPlace && cache.slots() + store->capacity() >= every)
+            for (std::size_t e = 0; e < g.experts; ++e)
+                for (std::size_t layer = 0; layer < usage.size(); ++layer)
+                    if (const std::size_t key = layer * g.experts + e; !used(key)) ranking.push_back(static_cast<std::uint32_t>(key));
         // A device that holds every expert was filled at load. Mapped files have no size of their own: the page cache takes them.
-        if (cache.slots() > 0 && cache.slots() >= profile.size()) ranking.clear();
+        if (cache.slots() > 0 && cache.slots() >= every) ranking.clear();
         else if (store) ranking.resize(std::min(ranking.size(), cache.slots() + store->capacity()));
     }
 

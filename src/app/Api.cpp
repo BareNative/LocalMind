@@ -1573,7 +1573,7 @@ std::string run(const RunOptions& options, const std::function<void(const std::s
         const auto loading   = util::seconds();
         const auto model     = engine::load(info, load, progress);
         // One prompt is all this run has: the caches are filled before it rather than beside it.
-        if (progress) progress(1.0, "filling the expert caches from the profile");
+        if (progress) progress(1.0, "filling the expert caches");
         while (model->warm(64)) {
         }
         const double             loadSeconds = util::seconds() - loading;
