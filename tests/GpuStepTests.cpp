@@ -1056,6 +1056,54 @@ void preparedPrograms(lm::compute::Device& device) {
     expect(gotLater == std::vector<float>(4, 15), "and leaves the device usable");
 }
 
+/// Programs that stop at their flag, as those of a token: what a device keeps of the commands of the last ones changes no result, whatever changes
+/// between two of them.
+void repeatedPrograms(lm::compute::Device& device) {
+    device.reserveWorkingMemory(1U << 18);
+    std::vector<float> flag(1, 0), given(4), other(4), sum(4, -1);
+    // Twice `given`, plus `other`, in runs of steps cut at a step that may raise the flag.
+    const auto program = [&](std::uint32_t at) {
+        lm::compute::Program p;
+        p.upload(flag.data(), 0, 1);
+        p.upload(given.data(), 16, 4);
+        p.upload(other.data(), 32, 4);
+        p.stopAtFlag();
+        p.mark(1);
+        p.copy(16, at, 4);
+        p.add(16, at, 4);
+        p.add(32, at, 4);
+        p.download(at, sum.data(), 4);
+        return p;
+    };
+    float      value = 0;
+    const auto right = [&](std::uint32_t at, bool ahead) {
+        given.assign(4, ++value);
+        other.assign(4, 100 * value);
+        sum.assign(4, -1);
+        if (ahead) {
+            device.prepare(program(at), 1);
+            given.assign(4, ++value);
+            device.wait(device.submitPrepared(1));
+        }
+        else device.run(program(at));
+        return sum == std::vector<float>(4, 2 * given[0] + other[0]);
+    };
+    bool same = true;
+    for (int round = 0; round < 8; ++round) same = right(48, false) && same;
+    expect(same, "the same steps again take the values of their own uploads");
+    for (int round = 0; round < 8; ++round) same = right(round % 3 == 0 ? 64 : 48, round % 2 == 0) && same;
+    expect(same, "nor do they mind another address in between, nor being prepared");
+    for (int round = 0; round < 4; ++round) same = right(48, false) && same;   // whose commands are kept where the next program is recorded
+    std::vector<float>   large(1U << 17, 3), back(large.size());
+    lm::compute::Program between;
+    between.upload(large.data(), 1U << 17, static_cast<std::uint32_t>(large.size()));
+    between.download(1U << 17, back.data(), static_cast<std::uint32_t>(large.size()));
+    device.run(between);
+    for (int round = 0; round < 8; ++round) same = right(48, round >= 4 && round % 2 == 0) && same;
+    expect(same && back == large, "nor transfer buffers that grew");
+    std::printf("repeated programs: %llu of %llu steps recorded before\n", static_cast<unsigned long long>(device.activity().reused), static_cast<unsigned long long>(device.activity().steps));
+}
+
 /// What each step of a token costs at the sizes of Mistral 5 Nano, a hundred times in order, and a digest of the bits it gave: two versions of a
 /// shader that make the same sums print the same digest.
 void stepSpeed(lm::compute::Device& device) {
@@ -1158,6 +1206,7 @@ const Scenario gpuTickets{"Programs submitted without waiting give their downloa
 const Scenario gpuPrepared{"A GPU program prepared while another one runs gives what it gives when submitted at once", [] {
     given("an adapter", [] {
         then("it takes the values its uploads have when it is submitted, whatever ran in between", [&] { onEveryAdapter(preparedPrograms); });
+        then("programs that repeat give the results of their own values, whatever changed since the last one", [&] { onEveryAdapter(repeatedPrograms); });
     });
 }};
 

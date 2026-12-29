@@ -54,6 +54,7 @@ struct DeviceActivity {
     std::uint64_t programs = 0, expertBatches = 0, immediate = 0;   // submissions: programs, experts, those waited for at once
     std::uint64_t steps = 0, barriers = 0;   // of the programs: dispatches (on HIP and CUDA the copies too, which are launches there), and
                                              // those that wait for what came before (Vulkan only: a stream runs in order)
+    std::uint64_t reused = 0;                // of the steps, those whose commands an earlier program recorded (Vulkan only, docs/adr/0142)
     std::uint64_t reordered = 0;             // products, one per matrix and token, made in the order of the device (docs/adr/0099)
     std::uint64_t straight = 0;        // experts copied to the device from where they were, without the transfer buffer (docs/adr/0100)
     std::uint64_t passed = 0;          // experts copied from the host for the program that computes them, and kept no longer (docs/adr/0105)
@@ -71,7 +72,7 @@ struct DeviceActivity {
     DeviceActivity& operator-=(const DeviceActivity& other) { return combine(other, -1); }
     DeviceActivity& combine(const DeviceActivity& o, int sign) {
         programs += sign * o.programs, expertBatches += sign * o.expertBatches, immediate += sign * o.immediate;
-        steps += sign * o.steps, barriers += sign * o.barriers, reordered += sign * o.reordered, straight += sign * o.straight, passed += sign * o.passed;
+        steps += sign * o.steps, barriers += sign * o.barriers, reused += sign * o.reused, reordered += sign * o.reordered, straight += sign * o.straight, passed += sign * o.passed;
         recording += sign * o.recording, programWait += sign * o.programWait, expertWait += sign * o.expertWait;
         copyWait += sign * o.copyWait, immediateWait += sign * o.immediateWait, readback += sign * o.readback, idle += sign * o.idle;
         return *this;

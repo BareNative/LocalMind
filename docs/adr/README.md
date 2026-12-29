@@ -160,3 +160,4 @@ qui suit les choix existants n'en demande pas.
 | [0139](0139-ne-reserver-que-peu-de-memoire-partagee.md) | Ne réserver que peu de mémoire partagée dans les produits du prompt | proposée |
 | [0140](0140-decoder-les-poids-d-un-expert-deux-par-deux.md) | Décoder les poids d'un expert deux par deux | proposée |
 | [0141](0141-de-grandes-reserves-d-experts.md) | De grandes réserves d'experts | proposée |
+| [0142](0142-garder-les-commandes-d-une-passe-a-l-autre.md) | Garder les commandes d'une passe à l'autre | proposée |
