@@ -280,6 +280,7 @@ namespace {
                 .set("expertArenaSlots", store ? static_cast<std::uint64_t>(store->capacity()) : 0)
                 .set("expertArenaFromDriver", store && store->inGivenMemory())
                 .set("keepsReadExperts", keepsRead)
+                .set("placesOfReadExperts", keepsRead ? device->keptExperts() : 0U)
                 .set("missingExperts", missingExpertsNames[static_cast<std::size_t>(missingExperts)])
                 .set("pairedExpertsMeasured", Json::object().set("pairsSeconds", decodedByPairs).set("oneByOneSeconds", decodedOneByOne))
                 .set("missingExpertsMeasured", Json::object().set("processorSeconds", missedByProcessor).set("linkSeconds", missedOverLink))
@@ -433,6 +434,9 @@ namespace {
         TokenRun tokenRuns[2];
         bool     nextRecorded = false;   // the device has the program of the token after the last one, over tokenRuns[1]
         /// Whether that program is the one of the token to come: its caches hold what it was recorded for.
+        /// Whether a pass as long as a copy may be takes less time for each token than one of the drafter's, by those this machine ran. Now and
+        /// then true all the same, to measure again.
+        bool longPassPays();
         bool nextStands() const;
         bool roomForNext() const;
         /// The body of forward(), its token number *keep of a chunk whose journal is being kept, if any.
@@ -453,9 +457,11 @@ namespace {
             PassRun     run;
             std::size_t count = 0, rows = 0;   // 0 tokens: there is none
         };
-        std::array<PassRun, 4>                                      passRuns;   // of the programs that run, by their count, less one
+        std::array<PassRun, 8>                                      passRuns;   // of the programs that run, by their count, less one
         std::array<PassAhead, compute::Device::preparedPlaces - 2>  passesReady;   // each in the place of its number, plus one; the last place is for promptOnDevice()
-        std::array<double, 4>                                       recordingSeconds{}, passSeconds{};   // the last time each count took
+        std::array<double, 8>                                       recordingSeconds{}, passSeconds{};   // the last time each count took
+        std::array<double, 8>                                       passMeans{};                         // of whole passes, the latest weighing most
+        std::size_t                                                 longDeclined = 0;
         std::size_t                                                 passesAhead = 0;   // tokens of the largest pass worth recording ahead; 0: none is
         compute::Program composePass(std::size_t count, PassRun& run, std::size_t next, std::size_t from, bool first, std::size_t later);
         /// While the pass of `count` tokens of `running` is computed, records those that may follow: if all its tokens are kept, then if the last is refused; the smallest first.
@@ -755,7 +761,7 @@ namespace {
         void drafterOnDevice(std::int32_t following, const float* hidden, float* out, float* logits);
         /// Its rows past those of the tokens fed go away.
         void drafterForgetsAhead();
-        std::size_t                draftDepth = 0;
+        std::size_t                draftDepth = 0, repeatDepth = 0;
         bool                       draftsByProgram = false;   // asked: its cache is then FP8, as the programs read it
         std::vector<std::uint32_t> allowance;   // replacements each token of the chunk may still make in the expert cache
 
@@ -1577,7 +1583,7 @@ namespace {
             }
             groupsAsked = options.expertArenaBytes > 0 && !integerExperts && (options.missingExperts == MissingExperts::automatic || options.missingExperts == MissingExperts::inPlace);
             if (devicePrograms) placePrograms(budget, std::min<std::size_t>(deviceCachePositions, g.maxPositions));
-            if (groupsAsked && groupedTokens != 0) budget -= std::min<std::uint64_t>(budget, compute::Device::passingExperts * bytesPerExpert());   // on their way from the arena
+            if (groupsAsked && groupedTokens != 0) budget -= std::min<std::uint64_t>(budget, device->passingBeside(budget / bytesPerExpert()) * bytesPerExpert());   // on their way from the arena
             // What is left of the budget becomes the expert cache. Unless it holds every expert, it starts empty and
             // fills as the router asks: no waiting at load, and the cache holds what this conversation uses.
             const std::uint64_t expertBytes = g.expertHidden * g.latent + g.expertHidden * g.latent / 16;
@@ -2033,12 +2039,13 @@ namespace {
             constants += g.indexDim * 4 + g.dim * 14 + g.latent * 2 + g.experts * 4;
             states += capacity * cacheRowFloats();
         }
-        passTokens = whole && drafter ? 1 + draftDepth : 1;
+        repeatDepth = std::max<std::size_t>(draftDepth, settings::mostRepeatTokens);
+        passTokens = whole && drafter ? 1 + repeatDepth : 1;
         const std::size_t resident = whole ? passTokens * tokenFloats() : 0;
         // The journal of multi-token prediction keeps the states of the mixers, not the caches, which only grow.
         std::size_t recurrent = 0;
         for (const Block* b : mixers) recurrent += stateSize(*b);
-        const std::size_t   kept  = drafter ? draftDepth : 0;   // journal stores of multi-token prediction
+        const std::size_t   kept  = drafter ? repeatDepth : 0;   // journal stores of multi-token prediction
         const auto          total = [&] { return (states + recurrent * (kept) + resident + piece + promptRoom) * sizeof(float) + constants; };
         // A sublayer goes faster over more tokens at once, but not at the price of the experts: a sixteenth of the budget at most.
         devicePiece = mostPiece;
@@ -3060,6 +3067,7 @@ namespace {
         const auto        k     = static_cast<std::uint32_t>(g.expertsPerToken);
         const std::size_t row   = 3 * std::size_t{k};
         const bool        ahead = helper.has_value();   // the order of the moves of tokenOnDevice(): the journal and the caches do not depend on it
+        const double      asked    = util::seconds();
         const auto        recorded = passAhead(count);
         PassRun&          run      = passRuns[count - 1];
         if (recorded) {
@@ -3147,6 +3155,15 @@ namespace {
         counters.cacheSlots = static_cast<std::uint32_t>(cache.slots());
         counters.cacheUsed  = static_cast<std::uint32_t>(cache.used());
         countStorageReads();
+        const double took = util::seconds() - asked;
+        double&      mean = passMeans[count - 1];
+        mean              = mean == 0 ? took : 0.75 * mean + 0.25 * took;
+    }
+
+    bool NemoChonk::longPassPays() {
+        const double few = passMeans[draftDepth], many = passMeans[repeatDepth];
+        if (few == 0 || many == 0 || many * static_cast<double>(draftDepth + 1) < few * static_cast<double>(repeatDepth + 1)) return true;
+        return ++longDeclined % 32 == 0;   // the first ones may have been slow for lack of their experts
     }
 
     bool NemoChonk::nextStands() const {
@@ -4769,11 +4786,18 @@ namespace {
                 bool                      copied = false;   // from an earlier passage
                 {
                     const Timer timer(counters.draftSeconds);
-                    if (options.draftRepeats && !options.reviseDraft)
-                        for (const auto token : afterRepeat(fed, id, wanted, g.vocabulary, options.repeatLength)) {
+                    if (options.draftRepeats && !options.reviseDraft) {
+                        const std::size_t shorter = std::min<std::size_t>(wanted, options.repeatTokens);
+                        const std::size_t longer  = std::min<std::size_t>({options.draftTokens > 0 ? repeatDepth : 0, options.repeatTokens, options.maxTokens - counters.generatedTokens, g.maxPositions - fed.size() - 1});
+                        // Sixteen tokens that come again are seldom a coincidence: only then does a pass longer than the drafter's pay (docs/adr/0147).
+                        const bool extended = longer > draftDepth && passOnDevicePossible(longer + 1) && !afterRepeat(fed, id, 1, g.vocabulary, 4 * options.repeatLength).empty() && longPassPays();
+                        const auto repeated = afterRepeat(fed, id, extended ? longer : shorter, g.vocabulary, options.repeatLength);
+                        if (repeated.size() > draftDepth) ++counters.longRepeats;
+                        for (const auto token : repeated) {
                             chunk.push_back(token);
                             drafts.push_back({.candidates = {{1.0F, token}}, .total = 1});   // proposed for certain: the rule then keeps it as often as the trunk would draw it
                         }
+                    }
                     copied = !drafts.empty();
                     if (!copied) propose(id, wanted, likelyOnly, options, random, chunk, drafts);
                 }
@@ -4862,6 +4886,7 @@ Json toJson(const Stats& s) {
         .set("draftedTokens", s.draftedTokens)
         .set("acceptedTokens", s.acceptedTokens)
         .set("repeatedTokens", s.repeatedTokens)
+        .set("longRepeats", s.longRepeats)
         .set("draftSeconds", s.draftSeconds)
         .set("scratchPeakBytes", s.scratchPeakBytes)
         .set("scratchPaddingBytes", s.scratchPaddingBytes)

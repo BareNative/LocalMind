@@ -451,6 +451,8 @@ public:
     virtual std::uint32_t hostSlot(const std::uint8_t* /*block*/) const { return noSlot; }
     /// Experts that the device can hold for a moment beside its cache, once it reads blocks of the host: room of its own memory.
     static constexpr std::uint32_t passingExperts = 32;
+    /// The same beside a cache of `slots`, for a device that also keeps there the experts it reads on their way (keptExperts()).
+    virtual std::uint32_t passingBeside(std::uint64_t /*slots*/) const { return passingExperts; }
     static constexpr std::uint32_t noSlot = UINT32_MAX;
     /// The expert of `block` goes to `slot`, and that of the slot to the block, in this order for exchanges that share a slot. Waits for
     /// them. Only for blocks that have a hostSlot().
