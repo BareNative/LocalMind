@@ -434,9 +434,9 @@ namespace {
         TokenRun tokenRuns[2];
         bool     nextRecorded = false;   // the device has the program of the token after the last one, over tokenRuns[1]
         /// Whether that program is the one of the token to come: its caches hold what it was recorded for.
-        /// Whether a pass as long as a copy may be takes less time for each token than one of the drafter's, by those this machine ran. Now and
+        /// Whether a pass of `many` tokens takes less time for each than those of up to `few`, by the passes this machine ran. Now and
         /// then true all the same, to measure again.
-        bool longPassPays();
+        bool longPassPays(std::size_t many, std::size_t few);
         bool nextStands() const;
         bool roomForNext() const;
         /// The body of forward(), its token number *keep of a chunk whose journal is being kept, if any.
@@ -3160,9 +3160,12 @@ namespace {
         mean              = mean == 0 ? took : 0.75 * mean + 0.25 * took;
     }
 
-    bool NemoChonk::longPassPays() {
-        const double few = passMeans[draftDepth], many = passMeans[repeatDepth];
-        if (few == 0 || many == 0 || many * static_cast<double>(draftDepth + 1) < few * static_cast<double>(repeatDepth + 1)) return true;
+    bool NemoChonk::longPassPays(std::size_t many, std::size_t few) {
+        const auto perToken = [&](std::size_t count) { return passMeans[count - 1] / static_cast<double>(count); };
+        double     best     = 0;   // of the lengths the drafter has asked for so far, which depend on the settings and on what it proposes
+        for (std::size_t n = 1; n <= few; ++n)
+            if (passMeans[n - 1] > 0 && (best == 0 || perToken(n) < best)) best = perToken(n);
+        if (best == 0 || perToken(many) < best) return true;
         return ++longDeclined % 32 == 0;   // the first ones may have been slow for lack of their experts
     }
 
@@ -4790,7 +4793,8 @@ namespace {
                         const std::size_t shorter = std::min<std::size_t>(wanted, options.repeatTokens);
                         const std::size_t longer  = std::min<std::size_t>({options.draftTokens > 0 ? repeatDepth : 0, options.repeatTokens, options.maxTokens - counters.generatedTokens, g.maxPositions - fed.size() - 1});
                         // Sixteen tokens that come again are seldom a coincidence: only then does a pass longer than the drafter's pay (docs/adr/0147).
-                        const bool extended = longer > draftDepth && passOnDevicePossible(longer + 1) && !afterRepeat(fed, id, 1, g.vocabulary, 4 * options.repeatLength).empty() && longPassPays();
+                        const bool extended = longer > draftDepth && passOnDevicePossible(longer + 1) && !afterRepeat(fed, id, 1, g.vocabulary, 4 * options.repeatLength).empty() &&
+                                               (options.temperature > 0 || longPassPays(longer + 1, shorter + 1));   // what is drawn from a seed must not depend on the time
                         const auto repeated = afterRepeat(fed, id, extended ? longer : shorter, g.vocabulary, options.repeatLength);
                         if (repeated.size() > draftDepth) ++counters.longRepeats;
                         for (const auto token : repeated) {

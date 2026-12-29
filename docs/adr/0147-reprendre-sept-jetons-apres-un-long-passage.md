@@ -13,7 +13,7 @@ Mais elle manque beaucoup d'experts. En réécriture de code, une passe de huit 
 ## Décision
 
 - **Jusqu'à sept jetons repris d'un coup, si seize jetons de suite reviennent.** En dessous, trois au plus, comme avant.
-- **Seulement si c'est rentable sur la machine.** Le moteur tient la durée moyenne de ses passes de quatre et de huit jetons. Si un jeton coûte plus cher dans les longues, il s'en tient à trois, et réessaie une fois sur 32.
+- **Seulement si c'est rentable sur la machine.** Le moteur tient la durée moyenne de ses passes, par longueur. Si un jeton coûte plus cher dans une longue que dans les courtes, il s'en tient à trois, et réessaie une fois sur 32. À température non nulle, il ne consulte pas ces durées : un tirage à graine fixée doit rester reproductible.
 - **Le réglage `repeatTokens`** (`--repeat-tokens`, 1 à 7) borne la reprise ; 3 rend le comportement précédent.
 - **Une place pour 56 experts du cache, entre 32 et 128**, garde les experts lus chez l'hôte. Les petites cartes restent à 32. `placesOfReadExperts` dit combien il y en a.
 
@@ -40,4 +40,4 @@ La première colonne vient d'une série faite quelques minutes plus tôt ; la r�
 
 - Sur cette carte, le cache perd 138 places sur 7 247 : 96 pour les experts lus chez l'hôte, le reste pour l'état de quatre jetons de plus.
 - Le rapport 1/56 et le plafond de 128 n'ont été mesurés que sur une carte de 32 Go.
-- Le nombre de propositions dépend désormais de durées mesurées. Les réponses n'en dépendent pas à température 0.
+- À température 0, le nombre de propositions dépend désormais de durées mesurées, mais pas les réponses.
