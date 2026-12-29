@@ -499,6 +499,9 @@ public:
     virtual Geometry geometry() const = 0;
 
     virtual std::uint64_t allocatedBytes() const = 0;
+    /// In how many pieces of memory the experts it reaches are, those of the host included: a program goes through them all at each layer
+    /// (docs/adr/0141). 0: it does not say.
+    virtual std::uint32_t expertPieces() const { return 0; }
     /// Rows of a BF16, FP8 or MXFP4 matrix that one workgroup computes, one after the other.
     virtual std::uint32_t rowsPerGroup() const = 0;
     virtual std::string   name() const           = 0;

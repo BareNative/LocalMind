@@ -275,6 +275,7 @@ namespace {
                 .set("wholeTokenOnDevice", tokenPrograms)
                 .set("matrixBytes", matrixBytesOnDevice)
                 .set("expertSlots", static_cast<std::uint64_t>(cache.slots()))
+                .set("expertPieces", device ? device->expertPieces() : 0)
                 .set("expertsTotal", static_cast<std::uint64_t>(usage.size() * g.experts))
                 .set("expertArenaSlots", store ? static_cast<std::uint64_t>(store->capacity()) : 0)
                 .set("expertArenaFromDriver", store && store->inGivenMemory())
