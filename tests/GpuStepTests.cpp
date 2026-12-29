@@ -1145,6 +1145,7 @@ void stepSpeed(lm::compute::Device& device) {
     for (std::uint32_t e = 0; e < layers * chosen; ++e) {
         uploads.push_back({e, codes.data() + e, scales.data() + e, codes.data() + e, scales.data() + e});
         slots[e / chosen * 3 * chosen + chosen + e % chosen] = std::bit_cast<float>(e);
+        slots[e / chosen * 3 * chosen + 2 * chosen + e % chosen] = 0.3F + 0.01F * static_cast<float>(e % chosen);   // the weights of the mix
     }
     device.storeExperts(uploads);
     fill.upload(slots.data(), expertsAt, layers * 3 * chosen);
