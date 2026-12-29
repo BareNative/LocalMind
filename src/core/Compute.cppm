@@ -73,7 +73,7 @@ struct GdpSizes {
 /// (Device::reserveWorkingMemory). The pointers given to upload() and download() must stay valid until run() returns.
 class Program {
 public:
-    enum class Kind { upload, download, zero, copy, save, restore, matvec, roundBf16, fakeQuantFp8, gdpConvolve, gdpRecur, gdpGate, mixStreams, writeStreams, rmsNorm, clampedRelu2, add, fp8Rows, layerNorm, indexerScores, topK, sparseAttend, route, routedProducts, mixExperts, mark, matmat, groupedProducts };
+    enum class Kind { upload, download, zero, copy, save, restore, matvec, roundBf16, fakeQuantFp8, gdpConvolve, gdpRecur, gdpGate, mixStreams, writeStreams, rmsNorm, clampedRelu2, add, fp8Rows, layerNorm, indexerScores, topK, sparseAttend, route, routedProducts, mixExperts, mark, matmat, groupedProducts, milestone };
     struct Step {
         Kind          kind{};
         MatrixId      matrix{};   // of a product, or the constants of a step
@@ -245,6 +245,8 @@ public:
     /// The time the device spends from here to the next mark is `part`'s (below parts): Device::partSeconds().
     void mark(std::uint32_t part) { add({.kind = Kind::mark, .count = part}); }
     static constexpr std::uint32_t parts = 8;
+    /// The host may have the downloads added so far while the device computes the steps that follow: Device::waitMilestone(). Once in a program.
+    void milestone() { add({.kind = Kind::milestone}); }
     /// Float 0 of the working memory becomes a flag: once it is not zero, the steps that follow compute nothing (their
     /// copies, saves and transfers still happen). The program must not write it otherwise, and the host clears it.
     void stopAtFlag() { stopping = true; }
@@ -383,10 +385,13 @@ public:
     virtual void prepare(Program program, std::uint32_t place = 0) = 0;
     /// submit() of the program prepare() was given for this place, once. Throws when there is none.
     virtual execution::Ticket submitPrepared(std::uint32_t place = 0) = 0;
-    static constexpr std::uint32_t preparedPlaces = 10;
+    static constexpr std::uint32_t preparedPlaces = 11;
     /// Whether the work of a ticket is over, without waiting. Throws when it failed or was cancelled.
     virtual bool complete(const execution::Ticket& ticket) = 0;
     virtual void wait(const execution::Ticket& ticket)     = 0;
+    /// Waits until the program has passed its Program::milestone(), then writes the downloads before it; wait() is still due, and writes the
+    /// others. A device that cannot tell waits for the whole program, as for one without a milestone (docs/adr/0159).
+    virtual void waitMilestone(const execution::Ticket& ticket) { wait(ticket); }
     /// The results are no longer wanted: they are never written. The work, once started, goes on.
     virtual void cancel(const execution::Ticket& ticket) = 0;
 

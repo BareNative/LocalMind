@@ -15,6 +15,7 @@ module;
 #include <algorithm>
 #include <array>
 #include <bit>
+#include <chrono>
 #include <cmath>
 #include <cstdint>
 #include <cstdlib>
@@ -25,6 +26,7 @@ module;
 #include <span>
 #include <stdexcept>
 #include <string>
+#include <thread>
 #include <tuple>
 #include <utility>
 #include <vector>
@@ -198,6 +200,7 @@ const std::uint32_t groupedCoopmatPairsCode[] = {
 
     class VulkanDevice final : public Device, private execution::Driver {
         struct Frame;
+        struct Run;
         struct Recording;
         struct Section;
         /// What the commands of a program will leave to read.
@@ -205,6 +208,7 @@ const std::uint32_t groupedCoopmatPairsCode[] = {
             std::size_t                received = 0;   // floats of its downloads
             std::vector<std::uint32_t> marked;         // the part of each of its timestamps
             std::uint32_t              place = 0;      // whose spare frame has them, when they were prepared
+            bool                       tells = false;  // they set the event of their frame at the milestone
         };
 
     public:
@@ -381,6 +385,13 @@ const std::uint32_t groupedCoopmatPairsCode[] = {
             }
             check(vkCreateFence(device, &fenceInfo, nullptr, &keeping.fence), "vkCreateFence");
             for (Frame* spare : frames()) check(vkCreateFence(device, &fenceInfo, nullptr, &spare->fence), "vkCreateFence");
+            VkEventCreateInfo eventInfo{};
+            eventInfo.sType = VK_STRUCTURE_TYPE_EVENT_CREATE_INFO;
+            const auto make = [&](VkEvent& of) {   // some layers over other interfaces have none: the milestones are then not told
+                if (vkCreateEvent(device, &eventInfo, nullptr, &of) != VK_SUCCESS) of = VK_NULL_HANDLE;
+            };
+            make(event);
+            for (Frame* spare : frames()) make(spare->event);
 
             // Pipeline: three storage buffers (weights, inputs, outputs) and the geometry as push constants.
             // A fourth one for the table of the activation, which the shaders that compute one read.
@@ -741,6 +752,7 @@ const std::uint32_t groupedCoopmatPairsCode[] = {
                 destroy(spare->hostDownload);
                 if (spare->queryPool != VK_NULL_HANDLE) vkDestroyQueryPool(device, spare->queryPool, nullptr);
                 if (spare->fence != VK_NULL_HANDLE) vkDestroyFence(device, spare->fence, nullptr);
+                if (spare->event != VK_NULL_HANDLE) vkDestroyEvent(device, spare->event, nullptr);
             }
             for (auto& store : stores) destroy(store.buffer);
             for (const StepShader& step : {weaveStep, tileStep[0], tileStep[1], tileStep[2], packStep, coopmatStep[0], coopmatStep[1], coopmatStep[2], coopmatStep[3], widerStep[0][0], widerStep[0][1], widerStep[1][0], widerStep[1][1], roundStep, quantStep, convolveStep, recurStep, gateStep, mixStep, writeStep, normStep, exactNormStep, activationStep, addStep, rowsStep, layerStep, scoreStep, topStep, attendStep, blockQuantStep, routeStep, mixExpertsStep, expertStep, groupedStep, groupedWideStep, groupedPairsStep, argsStep, matmulStep, encoderAttendStep}) {
@@ -782,6 +794,7 @@ const std::uint32_t groupedCoopmatPairsCode[] = {
             if (pipelineLayout != VK_NULL_HANDLE) vkDestroyPipelineLayout(device, pipelineLayout, nullptr);
             if (setLayout != VK_NULL_HANDLE) vkDestroyDescriptorSetLayout(device, setLayout, nullptr);
             if (fence != VK_NULL_HANDLE) vkDestroyFence(device, fence, nullptr);
+            if (event != VK_NULL_HANDLE) vkDestroyEvent(device, event, nullptr);
             if (keeping.fence != VK_NULL_HANDLE) vkDestroyFence(device, keeping.fence, nullptr);
             for (const VkFence over : beside.fence)
                 if (over != VK_NULL_HANDLE) vkDestroyFence(device, over, nullptr);
@@ -1031,6 +1044,22 @@ const std::uint32_t groupedCoopmatPairsCode[] = {
             if (ticket.value == 0) return;
             if (const auto over = tickets.wait(ticket); !over) throw std::runtime_error(over.error().what);
             deliver(ticket);
+        }
+
+        void waitMilestone(const execution::Ticket& ticket) override {
+            if (!current || current->ticket != ticket || current->over || !current->tells || current->to.size() < current->early) return wait(ticket);   // the last: cancelled
+            const double began = util::seconds();
+            VkResult     told  = VK_EVENT_RESET;
+            // An event cannot be waited for by the host: it is asked for its state, and so is the fence, which a program that failed signals too.
+            while ((told = vkGetEventStatus(device, event)) == VK_EVENT_RESET && !signalled(fence)) std::this_thread::sleep_for(std::chrono::microseconds(10));
+            done.programWait += util::seconds() - began;
+            if (told != VK_EVENT_SET) return wait(ticket);
+            const double      gives = util::seconds();
+            std::size_t       from  = 0;
+            for (std::size_t i = 0; i < current->early; ++i) from += current->to[i].second;
+            toRead(hostDownload, 0, from * sizeof(float));
+            give(*current, downloadData, current->early);
+            done.readback += util::seconds() - gives;
         }
 
         void cancel(const execution::Ticket& ticket) override {
@@ -1525,7 +1554,7 @@ const std::uint32_t groupedCoopmatPairsCode[] = {
                 throw;
             }
             close(command);
-            return {received, marked, 0};
+            return {received, marked, 0, event != VK_NULL_HANDLE && std::ranges::find(program.steps(), Program::Kind::milestone, &Program::Step::kind) != program.steps().end()};
         }
 
         /// The steps of a program that stops at its flag, in waves: between two steps that may raise it, each pass of a step goes with
@@ -1562,11 +1591,14 @@ const std::uint32_t groupedCoopmatPairsCode[] = {
             std::uint32_t              part = Program::parts, timed = Program::parts;   // none yet
             std::size_t                sent = 0, number = 0;
             for (std::size_t first = 0, end = 0; first < steps.size(); first = end) {
-                for (end = first; end < steps.size() && !mayStop(steps[end]); ++end) {}
+                for (end = first; end < steps.size() && !mayStop(steps[end]) && steps[end].kind != Kind::milestone; ++end) {}
                 if (end < steps.size()) ++end;
                 if (number == sections.size()) sections.emplace_back();
                 Section&             section = sections[number++];
                 const Section::State before{sent, received, marked.size(), part, timed};
+                const auto           tell = [&] {   // after all that the section holds, and outside its commands
+                    if (steps[end - 1].kind == Kind::milestone) record(steps[end - 1], recording, sent, received);
+                };
                 const bool           again = !recordAnew && section.epoch == epoch && section.before == before && std::ranges::equal(section.steps, std::span(steps).subspan(first, end - first), alike);
                 if (again && section.held) {
                     replay(section, recording);
@@ -1574,6 +1606,7 @@ const std::uint32_t groupedCoopmatPairsCode[] = {
                     done += section.counted;
                     done.reused += section.counted.steps;
                     std::tie(sent, received, part, timed) = std::tuple(section.after.sent, section.after.received, section.after.part, section.after.timed);
+                    tell();
                     continue;
                 }
                 section.held = false;
@@ -1591,6 +1624,7 @@ const std::uint32_t groupedCoopmatPairsCode[] = {
                         part = step.count;
                         continue;
                     }
+                    if (step.kind == Kind::milestone) continue;
                     if (count == members.size()) members.emplace_back();
                     Member& member  = members[count];
                     member.declared = footprint(step, shapes, recording.stops);
@@ -1643,6 +1677,7 @@ const std::uint32_t groupedCoopmatPairsCode[] = {
                     section.counted -= uncounted;
                     replay(section, recording);
                 }
+                tell();
             }
         }
 
@@ -1714,7 +1749,10 @@ const std::uint32_t groupedCoopmatPairsCode[] = {
                     sent += step.count;
                 }
                 if (step.kind == Program::Kind::download && step.count != 0) run.to.emplace_back(step.to, step.count);
+                if (step.kind == Program::Kind::milestone) run.early = run.to.size();
             }
+            run.tells = commands.tells && hostDownload.coherent;   // else what is invalidated for the first results may reach what the device still writes
+            if (run.tells) check(vkResetEvent(device, event), "vkResetEvent");
             written(hostUpload, 0, sent * sizeof(float));
             seconds = {};
             enqueue(command, fence);
@@ -1731,6 +1769,7 @@ const std::uint32_t groupedCoopmatPairsCode[] = {
         void swapFrames(Frame& spare) {
             std::swap(command, spare.command);
             std::swap(fence, spare.fence);
+            std::swap(event, spare.event);
             std::swap(queryPool, spare.queryPool);
             std::swap(hostUpload, spare.hostUpload);
             std::swap(hostDownload, spare.hostDownload);
@@ -1799,14 +1838,21 @@ const std::uint32_t groupedCoopmatPairsCode[] = {
             current.reset();
         }
 
+        /// Writes the downloads of a run that are not written yet, up to `end`.
+        static void give(Run& run, const float* from, std::size_t end) {
+            for (std::size_t i = 0; i < end; ++i) {
+                const auto& [to, count] = run.to[i];
+                if (i >= run.given) kernels::copyFloats(to, from, count);
+                from += count;
+            }
+            run.given = std::max(run.given, end);
+        }
+
         /// Writes the downloads of a ticket where its program asked.
         void deliver(const execution::Ticket& ticket) {
-            const auto copy = [this](const Run& run, const float* from) {
+            const auto copy = [this](Run& run, const float* from) {
                 const double began = util::seconds();
-                for (const auto& [to, count] : run.to) {
-                    kernels::copyFloats(to, from, count);
-                    from += count;
-                }
+                give(run, from, run.to.size());
                 done.readback += util::seconds() - began;
             };
             if (current && current->ticket == ticket) {
@@ -2337,6 +2383,7 @@ const std::uint32_t groupedCoopmatPairsCode[] = {
         struct Frame {
             VkCommandBuffer command   = VK_NULL_HANDLE;
             VkFence         fence     = VK_NULL_HANDLE;
+            VkEvent         event     = VK_NULL_HANDLE;   // set at the milestone of its program; none on a device without events
             VkQueryPool     queryPool = VK_NULL_HANDLE;
             Buffer          hostUpload, hostDownload;
             float *         uploadData = nullptr, *downloadData = nullptr;
@@ -2366,6 +2413,8 @@ const std::uint32_t groupedCoopmatPairsCode[] = {
             std::vector<float>                           kept;
             std::size_t                                  received = 0;
             bool                                         over     = false;
+            bool                                         tells    = false;       // that it passed its milestone, by the event of its frame
+            std::size_t                                  early = 0, given = 0;   // of `to`: those before the milestone, and those written
         };
         static constexpr std::size_t mostUnwaited = 4;   // programs whose downloads are held
         /// Floats of the working memory (space 0) or of a store (space 1 + its number) that a step reads or writes.
@@ -3025,6 +3074,16 @@ const std::uint32_t groupedCoopmatPairsCode[] = {
                 vkCmdWriteTimestamp(command, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, queryPool, static_cast<std::uint32_t>(marked.size()));
                 marked.push_back(n);
                 return;
+            case Kind::milestone: {
+                if (event == VK_NULL_HANDLE) return;
+                VkMemoryBarrier b{};
+                b.sType         = VK_STRUCTURE_TYPE_MEMORY_BARRIER;
+                b.srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
+                b.dstAccessMask = VK_ACCESS_HOST_READ_BIT;
+                vkCmdPipelineBarrier(command, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_HOST_BIT, 0, 1, &b, 0, nullptr, 0, nullptr);
+                vkCmdSetEvent(command, event, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT);
+                return;
+            }
             case Kind::gdpConvolve: {
                 const Matrix& m = constants(step.matrix);
                 const Range state = in(at[1], std::uint64_t{n} * 3), raw = in(at[0], std::uint64_t{n} * step.tokens), out = in(at[2], std::uint64_t{n} * step.tokens);
@@ -3339,6 +3398,7 @@ const std::uint32_t groupedCoopmatPairsCode[] = {
         VkCommandPool                    commandPool = VK_NULL_HANDLE;
         VkCommandBuffer                  command     = VK_NULL_HANDLE, primary = VK_NULL_HANDLE;   // primary: that of the program, while a section is recorded in its own
         VkFence                          fence       = VK_NULL_HANDLE;
+        VkEvent                          event       = VK_NULL_HANDLE;
         VkDescriptorSetLayout            setLayout   = VK_NULL_HANDLE;
         VkPipelineLayout                 pipelineLayout = VK_NULL_HANDLE;
         VkShaderModule                   shader         = VK_NULL_HANDLE;
