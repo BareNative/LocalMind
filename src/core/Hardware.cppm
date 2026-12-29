@@ -351,6 +351,15 @@ struct DeviceBudget {
 /// memory is allocated up to `bound` to find out, and given back.
 DeviceBudget deviceBudget(int vulkanIndex, std::uint64_t bound = unknownBudgetBound);
 
+/// What LocalMind may hold of the `total` bytes of host memory that the card reaches, `used` of them taken; without limit when the total is
+/// unknown. All the programs share them, and the driver moves there what overflows the memory of the card: when nothing is left it refuses the
+/// commands of the desktop too, whose session ends (docs/adr/0150). An eighth stays free, and 4 GiB at least.
+constexpr std::uint64_t sharedRoom(std::uint64_t total, std::uint64_t used) {
+    if (total == 0) return UINT64_MAX;
+    const std::uint64_t taken = used + std::max(total / 8, std::uint64_t{4} << 30);
+    return total > taken ? total - taken : 0;
+}
+
 // --- Host memory the device reads, imported (VK_EXT_external_memory_host) or allocated by the driver, in Gpu.cpp -----
 
 struct HostImportPoint {

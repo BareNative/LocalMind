@@ -311,7 +311,7 @@ namespace {
         void                 loadExperts(Block& b, const std::string& ffn);
         void                 loadDrafter(const Json& parameters);
         /// Puts the routed experts of the trunk behind an arena filled by direct reads.
-        void                 openStore(const model::ModelInfo& info, std::uint64_t arenaBytes, bool forDevice);
+        void                 openStore(const model::ModelInfo& info, std::uint64_t arenaBytes, bool forDevice, std::uint64_t reachable);
         /// Settles where the experts the device lacks are computed: as asked where it can be, else as measured here.
         void                 settleMissingExperts(MissingExperts asked);
         /// Seconds that `count` experts take, the processor computing them with the stop of a program, and the device reading them in the arena.
@@ -1098,7 +1098,7 @@ namespace {
         return {base, base + codes, base + codes + hiddenScales, base + 2 * codes + hiddenScales};
     }
 
-    void NemoChonk::openStore(const model::ModelInfo& info, std::uint64_t arenaBytes, bool forDevice) {
+    void NemoChonk::openStore(const model::ModelInfo& info, std::uint64_t arenaBytes, bool forDevice, std::uint64_t reachable) {
         std::vector<experts::Extent> extents(usage.size() * g.experts);
         for (const Block& b : blocks) {
             if (!b.mixture()) continue;
@@ -1108,9 +1108,9 @@ namespace {
         constexpr unsigned readers = 8;   // as many as the parallel probe of the disk (lm.hw)
         // A device that lacks some experts copies them straight from memory of its driver. It cannot be paged out: only with room to spare.
         struct NoMemory {};
-        const auto memory = [this, forDevice](std::size_t bytes, std::size_t count) -> std::vector<std::uint8_t*> {
+        const auto memory = [this, forDevice, reachable](std::size_t bytes, std::size_t count) -> std::vector<std::uint8_t*> {
             const auto now = hw::memoryNow();
-            if (device && cache.enabled() && !cache.holdsAll() && experts::leavesRoom(std::uint64_t{bytes} * count, now.available, now.total)) arenaBlocks = device->hostBlocks(bytes, count);
+            if (device && cache.enabled() && !cache.holdsAll() && std::uint64_t{bytes} * count <= reachable && experts::leavesRoom(std::uint64_t{bytes} * count, now.available, now.total)) arenaBlocks = device->hostBlocks(bytes, count);
             if (forDevice && arenaBlocks.empty()) throw NoMemory{};
             return arenaBlocks;
         };
@@ -1652,7 +1652,7 @@ namespace {
         }
 
         // After the device, whose driver may give the memory of the arena.
-        if (options.expertArenaBytes > 0 && !usage.empty()) openStore(info, options.expertArenaBytes, options.expertArenaForDevice);
+        if (options.expertArenaBytes > 0 && !usage.empty()) openStore(info, options.expertArenaBytes, options.expertArenaForDevice, options.deviceHostBytes);
         settleMissingExperts(options.missingExperts);
         settlePairedExperts(options.pairedExperts);
         if (options.expertArenaForDevice && store && missingExperts != MissingExperts::inPlace) {   // the device does not read there: that memory is better used elsewhere

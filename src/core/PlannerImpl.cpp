@@ -110,6 +110,7 @@ namespace {
             }
             m.vramKnown = m.unified || known;
             m.vramBytes = m.unified ? m.ramBytes : (g.vramTotalBytes > used ? g.vramTotalBytes - used : 0);
+            if (!m.unified) m.sharedBytes = hw::sharedRoom(g.sharedTotalBytes, static_cast<std::size_t>(index) < now.gpus.size() ? now.gpus[static_cast<std::size_t>(index)].sharedUsedBytes : 0);
             // The driver may offer less than what is not taken.
             if (!m.unified && static_cast<std::size_t>(index) < now.gpus.size()) m.vramBytes = std::min(m.vramBytes, now.gpus[static_cast<std::size_t>(index)].vramBudgetLeftBytes);
             // What is free of the card is unknown: no more is counted than the engine will try to reserve.
@@ -368,10 +369,12 @@ Plan place(const model::ModelInfo& model, const Machine& machine, const Request&
         const double            linkRate   = machine.pcieGBps * 1.0e9;
         constexpr std::uint64_t slotMargin = 2 * 4096;   // the arena counts its slots with the whole pages a direct read takes around an expert
         const auto              arenaFits  = [&](std::uint64_t held) { return held * (per + slotMargin) <= ram && ram - held * (per + slotMargin) >= machine.ramBytes / 4; };
+        // Nor may the card reach more of it than its driver allows, for all the programs (docs/adr/0150).
+        const std::uint64_t     reached    = std::min<std::uint64_t>(w.expertCount, machine.sharedBytes / (per + slotMargin));
         const bool              readsHost  = trunkOnGpu && !machine.unified && linkRate > expertRate;
         // The engine keeps every expert of the drafter on the card beside at least five layers of the others.
         const std::uint64_t     besides    = a.moeLayers > 0 ? 5 * std::uint64_t{w.expertCount} / a.moeLayers * per : 0;
-        const bool              draftsHere = request.deviceDrafts && per > 0 && readsHost && arenaFits(w.expertCount) && request.arenaLimitBytes >= std::uint64_t{w.expertCount} * per && vram >= drafterCost + journal + besides && (vram - drafterCost - journal) / per < w.expertCount;
+        const bool              draftsHere = request.deviceDrafts && per > 0 && readsHost && reached >= w.expertCount && arenaFits(w.expertCount) && request.arenaLimitBytes >= std::uint64_t{w.expertCount} * per && vram >= drafterCost + journal + besides && (vram - drafterCost - journal) / per < w.expertCount;
         if (request.drafter && a.drafter && plan.fits && draftsHere && take(vram, drafterCost)) {
             plan.drafter = true;
             if (journal > 0 && take(vram, journal)) add("Journal de la prédiction multi-tokens", Tier::vram, journal, "un instantané par proposition");
@@ -395,9 +398,11 @@ Plan place(const model::ModelInfo& model, const Machine& machine, const Request&
         take(vram, std::uint64_t{plan.expertsVram} * per);
         plan.expertsRam = static_cast<std::uint32_t>(std::min<std::uint64_t>(w.expertCount - plan.expertsVram, ram / per));
         plan.expertsSsd = w.expertCount - plan.expertsVram - plan.expertsRam;
-        if (readsHost && plan.expertsVram > 0 && plan.expertsRam > 0 && plan.expertsSsd == 0)
-            for (const std::uint64_t held : {std::uint64_t{w.expertCount}, std::min<std::uint64_t>(w.expertCount, plan.expertsRam + plan.expertsRam / 8)})
+        if (readsHost && plan.expertsVram > 0 && plan.expertsRam > 0 && plan.expertsSsd == 0 && reached >= plan.expertsRam)
+            for (const std::uint64_t held : {reached, std::min<std::uint64_t>(reached, plan.expertsRam + plan.expertsRam / 8)})
                 if (plan.deviceArenaBytes == 0 && arenaFits(held)) plan.deviceArenaBytes = held * (per + slotMargin);
+        if (readsHost && reached < w.expertCount && arenaFits(w.expertCount))
+            plan.notes.push_back("Le pilote ne laisse au GPU qu'une partie de la mémoire vive, commune à tous les programmes : LocalMind en prend au plus " + gib(machine.sharedBytes) + ", pour que l'affichage garde la sienne.");
         take(ram, std::max(plan.deviceArenaBytes, std::uint64_t{plan.expertsRam} * per));
         add("Experts routés · cache GPU", Tier::vram, std::uint64_t{plan.expertsVram} * per, std::to_string(plan.expertsVram) + " experts les plus sollicités");
         if (plan.deviceArenaBytes > 0)
@@ -566,6 +571,7 @@ Json toJson(const Machine& m) {
         .set("unified", m.unified)
         .set("vramKnown", m.vramKnown)
         .set("vramBytes", m.vramBytes)
+        .set("sharedBytes", m.sharedBytes == UINT64_MAX ? Json() : Json(m.sharedBytes))
         .set("ramBytes", m.ramBytes)
         .set("ssdFreeBytes", m.ssdFreeBytes)
         .set("cores", m.cores)

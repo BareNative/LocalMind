@@ -66,6 +66,8 @@ struct LoadOptions {
     /// That arena is only worth its memory where the device reads it (docs/adr/0114): without memory of its driver for the whole of it, the
     /// weight files stay mapped.
     bool          expertArenaForDevice = false;
+    /// Host memory that may be given to the card (hw::sharedRoom). A larger arena stays in the memory of the process, where the card does not read.
+    std::uint64_t deviceHostBytes = UINT64_MAX;
     /// The usage profile saved by earlier sessions, [moeLayer * experts + expert] (profile::Profile::weight): what it
     /// ranks high is kept in the expert caches in preference. Empty, or of another size: every expert starts equal.
     std::vector<float> expertProfile;

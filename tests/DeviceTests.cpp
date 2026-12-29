@@ -263,6 +263,10 @@ const Scenario unknownBudget{"A card whose free memory nothing tells is not coun
             now.gpus[0].vramUsedKnown = true;
             const auto empty = lm::plan::describe(inventory, now, {}, {}, {}, {});
             expect(empty.vramKnown && empty.vramBytes == 24 * GiB, "nothing taken is a figure");
+            expect(empty.sharedBytes == UINT64_MAX, "nothing told how much host memory the card reaches: no limit");
+            inventory.gpus[0].sharedTotalBytes = 46 * GiB;
+            now.gpus[0].sharedUsedBytes        = GiB;
+            expect(lm::plan::describe(inventory, now, {}, {}, {}, {}).sharedBytes == 46 * GiB - 46 * GiB / 8 - GiB, "else what the others left of it, less a margin");
             now.gpus[0].vramBudgetLeftBytes = 20 * GiB;
             expect(lm::plan::describe(inventory, now, {}, {}, {}, {}).vramBytes == 20 * GiB, "a driver that offers less than the heap is believed");
         });

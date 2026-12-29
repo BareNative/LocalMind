@@ -290,6 +290,7 @@ namespace {
         options.gpu = gpuFor(s, info, request);
         engine::apply(values, options);
         const auto placement = planFor(s, info, request, options.gpu);
+        if (options.gpu >= 0) options.deviceHostBytes = s.machineOn(options.gpu).sharedBytes;
         // An adapter nobody named and that has no room at all is not opened.
         if (placement.deviceUnusable && !values.has("device")) options.gpu = -1;
         if (const auto v = values.get("mtp"); !v.isString() || v.str() == "auto") options.drafter = placement.drafter;

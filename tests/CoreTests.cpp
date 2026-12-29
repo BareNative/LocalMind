@@ -313,6 +313,16 @@ const Scenario deviceArena{"A plan gives the card an arena where it reads the ex
             slow.pcieGBps = 5;
             const auto link = lm::plan::place(info, slow);
             expect(link.deviceArenaBytes == 0 && link.tokensPerSecond < roomy.tokensPerSecond, "none behind a link slower than the processor");
+            auto bounded        = machine;
+            bounded.sharedBytes = lm::hw::sharedRoom(46 * GiB, GiB / 8);   // half of 92 GiB, as amdgpu allows by default
+            const auto reached  = lm::plan::place(info, bounded);
+            expect(reached.deviceArenaBytes > 39 * GiB && reached.deviceArenaBytes <= bounded.sharedBytes && !reached.drafter, "no more than what the driver lets the card reach, less a margin");
+            expect(reached.expertsSsd == 0 && reached.notes.size() == roomy.notes.size() + 1, "which the plan says");
+            bounded.sharedBytes = 8 * GiB;
+            expect(lm::plan::place(info, bounded).deviceArenaBytes == 0, "none when it would lack experts that the card does not hold");
+            bounded.sharedBytes = lm::hw::sharedRoom(64 * GiB, 0);
+            expect(lm::plan::place(info, bounded).drafter && lm::plan::place(info, bounded).deviceArenaBytes >= every, "every expert and the drafter where the limit is higher");
+            expect(lm::hw::sharedRoom(0, 0) == UINT64_MAX && lm::hw::sharedRoom(16 * GiB, GiB) == 11 * GiB && lm::hw::sharedRoom(8 * GiB, 5 * GiB) == 0, "the margin is an eighth, 4 GiB at least");
             machine.ramBytes = 52 * GiB;
             const auto tight = lm::plan::place(info, machine);
             expect(tight.expertsSsd == 0 && tight.deviceArenaBytes > std::uint64_t{tight.expertsRam} * info.weights.bytesPerExpert && tight.deviceArenaBytes < every, "those the card lacks, with 52 GiB");

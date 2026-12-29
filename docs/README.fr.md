@@ -181,6 +181,8 @@ Quand les experts routés ne tiennent pas tous en mémoire, ils sont lus par E/S
 `--expert-ram <Gio>` fixe la taille de cette arène pour `--run` (0 : les fichiers de poids restent projetés en mémoire).
 Quand la mémoire le permet, une carte dédiée lit les experts qu'elle n'a pas dans une telle arène, verrouillée en mémoire :
 environ 45 Gio avec Mistral 5 Nano.
+Le pilote limite la mémoire qu'une carte atteint, pour tous les programmes ensemble (la moitié par défaut avec `amdgpu`) :
+LocalMind leur en laisse un huitième, et y lit alors moins d'experts ([ADR 0150](adr/0150-laisser-de-la-memoire-partagee-aux-autres-programmes.md)).
 
 `--vram <Gio>` limite la mémoire du périphérique que `--run` donne aux poids ; ce qui n'y tient pas reste sur le CPU.
 

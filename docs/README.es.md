@@ -183,6 +183,8 @@ Cuando los expertos enrutados no caben todos en la memoria, se leen con E/S dire
 `--expert-ram <GiB>` fija el tamaño de esa arena para `--run` (0: los ficheros de pesos quedan proyectados en memoria).
 Cuando la memoria lo permite, una tarjeta dedicada lee los expertos que le faltan en una arena así, bloqueada en memoria:
 unos 45 GiB con Mistral 5 Nano.
+El controlador limita la memoria que alcanza una tarjeta, para todos los programas juntos (la mitad por defecto con
+`amdgpu`): LocalMind les deja un octavo, y entonces lee allí menos expertos ([ADR 0150](adr/0150-laisser-de-la-memoire-partagee-aux-autres-programmes.md)).
 
 `--vram <GiB>` limita la memoria del dispositivo que `--run` dedica a los pesos; lo que no cabe se queda en la CPU.
 
