@@ -2114,7 +2114,9 @@ const std::uint32_t groupedCoopmatPairsCode[] = {
         /// Workgroups of a product. Every dispatch of a shader that has the constant ROWS takes its count from here: more groups than its rows
         /// fill would read and write far outside the matrix.
         /// Rows of a workgroup that computes them for a few tokens: its shared memory holds 64 sums.
-        std::uint32_t rowsOfFew(std::uint32_t tokens) const { return std::min(rowsOfGroup, 64 / tokens); }
+/// Of a product for a few tokens: when the invocations take the columns in turn, each loads the inputs once for several rows. Four are
+        /// enough for a Radeon AI PRO R9700, where more fill the registers (docs/adr/0146).
+        std::uint32_t rowsOfFew(std::uint32_t tokens) const { return std::min(columnsInTurn() != 0 ? std::max(rowsOfGroup, 4U) : rowsOfGroup, 64 / tokens); }
         /// Rows of a workgroup in the products of the routed experts: an invocation loads its inputs once for all of them. The bits do not depend on
         /// it (docs/adr/0117).
         std::uint32_t rowsOfExpert() const { return columnsInTurn() != 0 ? std::max(rowsOfGroup, 8U) : rowsOfGroup; }
@@ -3338,7 +3340,7 @@ const std::uint32_t groupedCoopmatPairsCode[] = {
         VkShaderModule                   fp8Shader      = VK_NULL_HANDLE;
         VkPipeline                       fp8Pipeline    = VK_NULL_HANDLE;
         VkPipeline                       wholePipeline  = VK_NULL_HANDLE;   // of fp8Shader: the codes are whole numbers
-        static constexpr std::uint32_t   fewTokens = 4;
+        static constexpr std::uint32_t   fewTokens = 8;
         VkPipeline                       fewPipeline[3][fewTokens - 1]{};   // of the products for 2 to fewTokens tokens: BF16, FP8, whole numbers
         VkShaderModule                   blockShader[3]   = {VK_NULL_HANDLE, VK_NULL_HANDLE, VK_NULL_HANDLE};
         VkPipeline                       blockPipeline[3] = {VK_NULL_HANDLE, VK_NULL_HANDLE, VK_NULL_HANDLE};

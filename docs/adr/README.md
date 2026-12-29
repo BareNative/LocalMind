@@ -164,3 +164,4 @@ qui suit les choix existants n'en demande pas.
 | [0143](0143-attendre-moins-dans-l-attention-et-le-routeur.md) | Attendre moins dans l'attention et le routeur | proposée |
 | [0144](0144-tirer-plus-de-candidats-au-remplacement.md) | Tirer plus de candidats au remplacement d'un expert | proposée |
 | [0145](0145-proposer-la-suite-d-un-passage-deja-lu.md) | Proposer la suite d'un passage déjà lu | proposée |
+| [0146](0146-charger-une-fois-les-entrees-de-quelques-jetons.md) | Charger une fois les entrées de quelques jetons | proposée |

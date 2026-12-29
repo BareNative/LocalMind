@@ -59,6 +59,27 @@ void main() {
     const uint words    = p.columns / 2u;
     const uint share    = (words + 63u) / 64u;
     const uint begin = min(words, me * share), end = min(words, begin + share);
+    if (inTurn && TOKENS > 1u && p.columns % 16u == 0u) {
+        // The inputs of the tokens weigh twice the weights of a row for each of them: an invocation loads them once for all its rows. No branch
+        // stands between the loads and the sums (docs/adr/0117): rows past the end are computed as the last one.
+        precise float sum[ROWS * TOKENS];
+        for (uint i = 0u; i < ROWS * TOKENS; ++i) sum[i] = 0.0;
+        for (uint i = 2u * me; i < p.columns / 8u; i += 128u) {
+            float held[16u * TOKENS];
+            uvec4 eight[2u * ROWS];
+            for (uint t = 0u; t < TOKENS; ++t)
+                for (uint c = 0u; c < 16u; ++c) held[t * 16u + c] = x[p.inputOffset + t * p.inputStride + 8u * i + c];
+            for (uint r = 0u; r < 2u * ROWS; ++r) eight[r] = w4[(p.weightOffset + min(firstRow + r / 2u, p.rows - 1u) * words) / 4u + i + r % 2u];
+            for (uint r = 0u; r < ROWS; ++r)
+                for (uint k = 0u; k < 8u; ++k) {
+                    const uint  pair = eight[2u * r + k / 4u][k % 4u];
+                    const float w0 = uintBitsToFloat(pair << 16), w1 = uintBitsToFloat(pair & 0xFFFF0000u);
+                    for (uint t = 0u; t < TOKENS; ++t) sum[r * TOKENS + t] += w0 * held[t * 16u + 2u * k] + w1 * held[t * 16u + 2u * k + 1u];
+                }
+        }
+        for (uint i = 0u; i < ROWS * TOKENS; ++i) partial[i * 64u + me] = sum[i];
+    }
+    else
     for (uint r = 0u; r < rows; ++r) {
         const uint base = p.weightOffset + (firstRow + r) * words;
         precise float sum[TOKENS];
