@@ -239,6 +239,7 @@ localmind_enable_cache(localmind_core)
 add_library(localmind_api STATIC src/app/Api.cpp)
 target_include_directories(localmind_api PUBLIC src/app)
 target_link_libraries(localmind_api PRIVATE localmind_core)
+target_compile_definitions(localmind_api PRIVATE LOCALMIND_VERSION_TEXT="${PROJECT_VERSION}")
 localmind_enable_cache(localmind_api)
 
 # ---------------------------------------------------------------------------------------------------------------------
@@ -303,7 +304,7 @@ if(LOCALMIND_BUILD_TESTS)
         tests/ProfileTests.cpp
         tests/ModelTests.cpp)
     target_link_libraries(localmind_tests PRIVATE localmind_api localmind_core WebFront::Bdd)
-    target_compile_definitions(localmind_tests PRIVATE LOCALMIND_TEST_DATA="${CMAKE_CURRENT_SOURCE_DIR}/tests/data")
+    target_compile_definitions(localmind_tests PRIVATE LOCALMIND_TEST_DATA="${CMAKE_CURRENT_SOURCE_DIR}/tests/data" LOCALMIND_VERSION_TEXT="${PROJECT_VERSION}")
     localmind_enable_cache(localmind_tests)
     if(WIN32)
         target_sources(localmind_tests PRIVATE src/app/utf8.manifest)
