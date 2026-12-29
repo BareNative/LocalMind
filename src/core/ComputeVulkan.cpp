@@ -2563,11 +2563,11 @@ const std::uint32_t groupedCoopmatPairsCode[] = {
         void dispatch(Recording& recording, VkPipeline wanted, std::uint32_t arena, std::initializer_list<std::uint32_t> values, std::uint32_t items) {
             dispatchGroups(recording, wanted, arena, values, (std::uint64_t{items} + 63) / 64);
         }
-        void dispatchGroups(Recording& recording, VkPipeline wanted, std::uint32_t arena, std::initializer_list<std::uint32_t> values, std::uint64_t groups) {
-            if (groups > maxGroups) throw std::runtime_error("a step of the program is larger than the device dispatches at once");
+        void dispatchGroups(Recording& recording, VkPipeline wanted, std::uint32_t arena, std::initializer_list<std::uint32_t> values, std::uint64_t groups, std::uint32_t down = 1) {
+            if (groups > maxGroups || down > maxGroupsDown) throw std::runtime_error("a step of the program is larger than the device dispatches at once");
             bind(recording, wanted, arena, values);
             ++done.steps;
-            vkCmdDispatch(command, static_cast<std::uint32_t>(groups), 1, 1);
+            vkCmdDispatch(command, static_cast<std::uint32_t>(groups), down, 1);
         }
 
         /// The dispatches a step makes one after the other, for those that steps abreast interleave.
@@ -2844,11 +2844,11 @@ const std::uint32_t groupedCoopmatPairsCode[] = {
                             chosen = in(all ? 0 : at[5], all ? 0 : n);
                 for (const Range& written : {scratch, out}) apart(written, {queries, keyCodes, keyScales, valueCodes, valueScales, chosen});
                 apart(out, {scratch});
-                const std::uint32_t items[3] = {n * ((heads + 3) / 4), heads * 64, heads * ((width / 4 + 63) / 64) * 64};   // whole workgroups for each head, but for the logits
+                const std::uint64_t groups[3] = {(std::uint64_t{n} + 63) / 64, heads, std::uint64_t{heads} * ((width / 4 + 63) / 64)};   // the logits: of the positions, for four heads at a time
                 for (std::uint32_t pass = 0; pass < 3; ++pass) {
                     if (!recording.makes(pass)) continue;
                     order(recording, {queries, scratch, keyCodes, keyScales, valueCodes, valueScales, chosen}, {pass < 2 ? scratch : out});
-                    dispatch(recording, attendStep.pipeline, any, {pass, heads, width, n, at[0], at[1], at[2], at[3], at[4], at[5], at[6], at[7]}, items[pass]);
+                    dispatchGroups(recording, attendStep.pipeline, any, {pass, heads, width, n, at[0], at[1], at[2], at[3], at[4], at[5], at[6], at[7]}, groups[pass], pass == 0 ? (heads + 3) / 4 : 1);
                 }
                 return;
             }

@@ -142,8 +142,8 @@ void main() {
     if (p.pass == 0u) {
         // Every head reads the same key: it is decoded once for four of them, whose sums do not wait for one another. Four others are for another
         // invocation: a token alone does not fill a card, and would wait for them in turn (docs/adr/0143).
-        const uint index = gl_GlobalInvocationID.x % p.count, h = gl_GlobalInvocationID.x / p.count * 4u;
-        if (h >= p.heads) return;
+        const uint index = gl_GlobalInvocationID.x, h = gl_WorkGroupID.y * 4u;
+        if (index >= p.count) return;
         const uint j = position(index), codesAt = p.keyCodesAt + j * (p.width / 4u);
         const float scales[2] = {load(p.keyScalesAt + 2u * j), load(p.keyScalesAt + 2u * j + 1u)};
         const uvec4 head = min(uvec4(h, h + 1u, h + 2u, h + 3u), uvec4(p.heads - 1u)), queryAt = p.queryAt + head * p.width;
