@@ -4561,15 +4561,6 @@ namespace {
     // the second, the next one is not worth computing.
     constexpr double worthJudging = 0.6, worthFollowing = 0.9;
 
-    /// The probability of the most likely token.
-    double likelihoodOfBest(const std::vector<float>& logits) {
-        const float best = logits[placeOfLargest(logits)];
-        double      sum  = 0;
-        for (const float l : logits)
-            if (l > best - 20) sum += std::exp(static_cast<double>(l - best));   // the others weigh nothing
-        return 1 / sum;
-    }
-
     void NemoChonk::propose(std::int32_t next, std::size_t count, bool likelyOnly, const SamplingOptions& options, std::mt19937_64& random, std::vector<std::int32_t>& chunk, std::vector<Distribution>& from) {
         const auto         part   = probe.part(timeline::Segment::draft, timeline::noLayer, fed.size());
         std::vector<float> hidden = drafter->hidden, out(g.dim);

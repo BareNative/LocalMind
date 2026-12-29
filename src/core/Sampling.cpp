@@ -9,6 +9,7 @@
 
 module;
 #include <algorithm>
+#include <bit>
 #include <chrono>
 #include <cmath>
 #include <cstdint>
@@ -121,6 +122,33 @@ std::size_t placeOfLargest(std::span<const float> values) {
     float best = *std::max_element(largest, largest + lanes);
     for (; i < values.size(); ++i) best = values[i] > best ? values[i] : best;
     return static_cast<std::size_t>(std::find(values.begin(), values.end(), best) - values.begin());
+}
+
+double likelihoodOfBest(std::span<const float> logits) {
+    if (logits.empty()) return 0;
+    const float           best  = logits[placeOfLargest(logits)];
+    constexpr std::size_t lanes = 32;
+    // e^(l - best), many at a time: std::exp of a whole vocabulary took as long as a quarter of the drafter's pass. 2^n from the exponent of a
+    // float, 2^f for f between -1/2 and 1/2 from a polynomial. From 80 below the best on, and for a NaN, the weight is that of 80, which is
+    // nothing: a zero chosen at the end kept GCC from computing several at a time.
+    const auto weight = [best](float logit) {
+        constexpr float     least = -80.0F, whole = 12582912.0F;   // 1.5 x 2^23: a small number added to it is rounded to a whole one, in its last bits
+        const float         below = logit - best > least ? logit - best : least;
+        const float         power = below * 1.44269504F;
+        const float         moved = power + whole;
+        const std::int32_t  n     = std::bit_cast<std::int32_t>(moved) - std::bit_cast<std::int32_t>(whole);
+        const float         f     = (power - (moved - whole)) * 0.693147181F;
+        const float         part  = 1.0F + f * (1.0F + f * (0.5F + f * (0.166666667F + f * (0.0416666667F + f * (0.00833333333F + f * 0.00138888889F)))));
+        return part * std::bit_cast<float>((n + 127) << 23);
+    };
+    float       sums[lanes]{};
+    std::size_t i = 0;
+    for (; i + lanes <= logits.size(); i += lanes)
+        for (std::size_t l = 0; l < lanes; ++l) sums[l] += weight(logits[i + l]);
+    double sum = 0;
+    for (; i < logits.size(); ++i) sum += static_cast<double>(weight(logits[i]));
+    for (const float s : sums) sum += static_cast<double>(s);
+    return 1 / sum;
 }
 
 Distribution distribution(const std::vector<float>& logits, const SamplingOptions& options) {
