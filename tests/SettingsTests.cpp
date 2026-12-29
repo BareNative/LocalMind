@@ -45,7 +45,7 @@ namespace settings = lm::settings;
 namespace {
 
 /// A value of each setting that is not the one LocalMind would use.
-const std::vector<std::pair<std::string, Json>> others = {{"device", "cpu"}, {"deviceApi", "hip"}, {"rowsPerGroup", 4}, {"threads", 2}, {"vramGiB", 3}, {"expertRamGiB", 2}, {"missingExperts", "link"}, {"contextTokens", 8192},
+const std::vector<std::pair<std::string, Json>> others = {{"device", "cpu"}, {"deviceApi", "hip"}, {"rowsPerGroup", 4}, {"threads", 2}, {"vramGiB", 3}, {"expertRamGiB", 2}, {"missingExperts", "link"}, {"contextTokens", 8192}, {"keptMiB", 64},
     {"promptChunk", 5}, {"promptThreads", 3}, {"mtp", "on"}, {"draftTokens", 1}, {"draftRepeats", false}, {"repeatTokens", 2}, {"prefetch", false}, {"packedTrunk", false}, {"wholeTrunk", true}, {"pairedExperts", "off"}, {"devicePrograms", false}, {"fp8Emulation", false},
     {"integerExperts", true}};
 
@@ -69,7 +69,7 @@ std::string asked(const settings::Values& values) {
     lm::engine::apply(values, options);
     lm::engine::apply(values, sampling);
     lm::plan::apply(values, request);
-    return lm::engine::inUse(options).dump() + " draftTokens=" + std::to_string(sampling.draftTokens) + " draftRepeats=" + std::to_string(sampling.draftRepeats) + " repeatTokens=" + std::to_string(sampling.repeatTokens) + " promptThreads=" + std::to_string(sampling.promptThreads) + " context=" + std::to_string(request.contextTokens) +
+    return lm::engine::inUse(options).dump() + " keptMiB=" + std::to_string(sampling.keptMiB) + " draftTokens=" + std::to_string(sampling.draftTokens) + " draftRepeats=" + std::to_string(sampling.draftRepeats) + " repeatTokens=" + std::to_string(sampling.repeatTokens) + " promptThreads=" + std::to_string(sampling.promptThreads) + " context=" + std::to_string(request.contextTokens) +
            " drafter=" + std::to_string(request.drafter) + " quantized=" + std::to_string(request.trainedQuantization) + " limit=" + std::to_string(request.vramLimitBytes);
 }
 

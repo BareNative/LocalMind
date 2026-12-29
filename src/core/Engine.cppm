@@ -113,6 +113,8 @@ struct SamplingOptions {
     /// Told every token of the reply as it is chosen, those onToken never gets included: the marks of the reasoning and the end of sequence.
     std::function<void(std::int32_t)> chosen;
     Json          tools;                  // the functions the model may call, in the form Tokenizer::encodeChat takes; null: none
+    /// Host memory for the conversations that others replaced, so that a prompt that goes on with one of them does not read it again; 0: none.
+    std::uint32_t keptMiB = settings::defaultKeptMiB;
     /// With a drafter: how many tokens it proposes before each pass of the trunk (at most its depth; 0: none). The generation
     /// is distributed as without it, and with temperature 0 is the same, only faster or slower.
     std::uint32_t draftTokens = settings::defaultDraftTokens;

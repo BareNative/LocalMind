@@ -19,7 +19,7 @@ const parts = [
     ["ssd", "ssd", "Stockage", "Poids lus du SSD pendant le calcul."],
 ];
 const illustrations = {
-    device: "set-device", deviceApi: "set-device", rowsPerGroup: "set-device", threads: "set-threads", promptThreads: "set-prompt", vramGiB: "set-vram", expertRamGiB: "set-ram", missingExperts: "set-vram", contextTokens: "set-context",
+    device: "set-device", deviceApi: "set-device", rowsPerGroup: "set-device", threads: "set-threads", promptThreads: "set-prompt", vramGiB: "set-vram", expertRamGiB: "set-ram", keptMiB: "set-ram", missingExperts: "set-vram", contextTokens: "set-context",
     promptChunk: "set-chunk", mtp: "set-mtp", draftTokens: "set-draft", draftRepeats: "set-draft", repeatTokens: "set-draft", prefetch: "set-prefetch", packedTrunk: "set-pack", wholeTrunk: "set-pack", pairedExperts: "set-programs", devicePrograms: "set-programs",
     fp8Emulation: "set-precision", integerExperts: "set-int8",
 };

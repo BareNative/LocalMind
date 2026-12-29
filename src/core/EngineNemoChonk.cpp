@@ -237,6 +237,7 @@ namespace {
         void                      reset() override {
             clearState();
             snapshots.clear();   // forgets the conversation and what was kept of the others
+            left.clear();
         }
         void                      clearState();
         const std::vector<float>* forward(std::int32_t token, bool wantLogits) override;
@@ -505,7 +506,10 @@ namespace {
         std::size_t                  devicePiece = leastPiece;   // tokens a sublayer program takes at once: what the working memory holds, chosen at load
 
         /// Brings the state to the longest usable prefix of `prompt` and returns its length.
-        std::size_t resume(const std::vector<std::int32_t>& prompt);
+        std::size_t resume(const std::vector<std::int32_t>& prompt, std::uint64_t keptBytes);
+        struct Snapshot;
+        bool        keepConversation(std::uint64_t most, const Snapshot* next);
+        void        trimConversations(std::uint64_t most);
         void        saveCheckpoint();
         /// The blocks on the host path, for one token or several: each sublayer for all of them, then the next. `state` holds their
         /// residual streams, one token after the other. One token goes through the kernels of a token, which are the reference
@@ -892,8 +896,16 @@ namespace {
             std::vector<kernels::QuantizedRows> caches;   // keys, values, indexer keys of every block of cachedBlocks()
             std::vector<float>                  hidden;   // the drafter's pending hidden state
             std::uint64_t                       lastUse = 0;
+
+            std::uint64_t bytes() const {
+                std::uint64_t all = tokens.size() * sizeof(std::int32_t) + (recurrent.size() + hidden.size()) * sizeof(float);
+                for (const auto& rows : caches) all += rows.bytes();
+                return all;
+            }
         };
         std::vector<Snapshot>                   snapshots;
+        /// The same at the last prompt of the conversations that another one replaced, the oldest first to go (docs/adr/0149).
+        std::vector<Snapshot>                   left;
         std::uint64_t                           clock = 0;
         Stats                                   counters;
         std::vector<std::vector<std::uint32_t>> usage;
@@ -1788,17 +1800,70 @@ namespace {
         snapshots.push_back(std::move(snap));
     }
 
-    std::size_t NemoChonk::resume(const std::vector<std::int32_t>& prompt) {
+    /// Keeps the conversation of the live state, which the caller is about to drop: the recurrent state of its last checkpoint is moved, its
+    /// caches are copied. False when it is too short, or when `most` bytes do not hold it beside `next`, the one asked for: its checkpoint
+    /// then still stands. Otherwise only clearState() or a snapshot makes a state again.
+    bool NemoChonk::keepConversation(std::uint64_t most, const Snapshot* next) {
+        constexpr std::size_t least = 256;   // tokens: fewer are read again in a few tenths of a second, and titles or suggestions would push the others out
+        if (midToken || checkpoint.position < least) return false;
+        truncateCaches(checkpoint.position);
+        std::uint64_t bytes = checkpoint.position * sizeof(std::int32_t) + (checkpoint.recurrent.size() + checkpoint.hidden.size()) * sizeof(float);
+        for (const Block* b : cachedBlocks()) bytes += b->keys.bytes() + b->values.bytes() + b->indexKeys.bytes();
+        if (bytes + (next != nullptr ? next->bytes() : 0) > most) return false;
+        const std::uint64_t nextUse = next != nullptr ? next->lastUse : 0;
+        fed.resize(checkpoint.position);
+        std::erase_if(left, [&](const Snapshot& earlier) { return earlier.lastUse != nextUse && earlier.tokens.size() <= fed.size() && std::equal(earlier.tokens.begin(), earlier.tokens.end(), fed.begin()); });   // earlier turns of the same
+        trimConversations(most - bytes);   // before the copy: the bound holds at any time
+        Snapshot snap;
+        snap.tokens    = fed;
+        snap.recurrent = std::move(checkpoint.recurrent);
+        for (const Block* b : cachedBlocks())   // copied: those of the live state keep the room they took for the answer
+            for (const auto* rows : {&b->keys, &b->values, &b->indexKeys}) snap.caches.push_back(*rows);
+        if (drafter) snap.hidden = std::move(checkpoint.hidden);
+        checkpoint.position = 0;
+        snap.lastUse        = ++clock;
+        left.push_back(std::move(snap));
+        return true;
+    }
+
+    /// Forgets the conversations left first, until the others take `most` bytes.
+    void NemoChonk::trimConversations(std::uint64_t most) {
+        std::uint64_t all = 0;
+        for (const auto& s : left) all += s.bytes();
+        while (!left.empty() && all > most) {
+            const auto oldest = std::ranges::min_element(left, {}, &Snapshot::lastUse);
+            all -= oldest->bytes();
+            left.erase(oldest);
+        }
+    }
+
+    std::size_t NemoChonk::resume(const std::vector<std::int32_t>& prompt, std::uint64_t keptBytes) {
         std::size_t from = midToken ? 0 : resumePoint(fed, checkpoint.position, prompt);
         // What the prompt does not share with the conversation is no longer looked at, wherever the state comes from.
         if (insight) insight->truncate(static_cast<std::uint64_t>(std::ranges::mismatch(fed, prompt).in1 - fed.begin()));
         // A kept prefix that the prompt starts with, longer than what the live state offers (the last token is always fed).
-        Snapshot* best = nullptr;
-        for (auto& snap : snapshots) {
-            const std::size_t length = snap.tokens.size();
-            if (length <= from || length >= prompt.size() || !std::equal(snap.tokens.begin(), snap.tokens.end(), prompt.begin())) continue;
-            if (best == nullptr || length > best->tokens.size()) best = &snap;
+        const auto find = [&] {
+            Snapshot* longest = nullptr;
+            for (auto* some : {&snapshots, &left})
+                for (auto& snap : *some) {
+                    if (insight && some == &left) break;   // what it shows of these tokens is gone: they are read again
+                    const std::size_t length = snap.tokens.size();
+                    if (length <= from || length >= prompt.size() || !std::equal(snap.tokens.begin(), snap.tokens.end(), prompt.begin())) continue;
+                    if (longest == nullptr || length > longest->tokens.size()) longest = &snap;
+                }
+            return longest;
+        };
+        Snapshot* best = find();
+        if (best != nullptr) best->lastUse = ++clock;   // the last to give up its place
+        if (keptBytes > 0) {   // no more than a quarter of what the system has to spare: the experts may be read from files that it keeps there
+            std::uint64_t all = 0;
+            for (const auto& s : left) all += s.bytes();
+            if (const auto now = hw::memoryNow(); now.available > 0) keptBytes = std::min(keptBytes, (now.available + all) / 4);
         }
+        trimConversations(keptBytes);
+        best = find();
+        if (keptBytes > 0 && (best != nullptr || from == 0) && keepConversation(keptBytes, best)) from = 0;   // another conversation, or an earlier turn of this one
+        best = find();
         if (best != nullptr) {
             restoreRecurrent(best->recurrent.data());
             if (drafter) drafter->cachedFor.reset();
@@ -4751,7 +4816,7 @@ namespace {
             counters.stopReason = "cancelled";
             return withMemory(counters);
         }
-        const std::size_t         reused = resume(prompt);
+        const std::size_t         reused = resume(prompt, std::uint64_t{options.keptMiB} << 20);
         const std::vector<float>* next   = nullptr;
         std::size_t               done   = reused;
         {

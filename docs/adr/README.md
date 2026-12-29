@@ -167,3 +167,4 @@ qui suit les choix existants n'en demande pas.
 | [0146](0146-charger-une-fois-les-entrees-de-quelques-jetons.md) | Charger une fois les entrées de quelques jetons | proposée |
 | [0147](0147-reprendre-sept-jetons-apres-un-long-passage.md) | Reprendre sept jetons après un long passage | proposée |
 | [0148](0148-juger-une-proposition-a-une-chance-sur-deux.md) | Juger une proposition à partir d'une chance sur deux | proposée |
+| [0149](0149-garder-les-conversations-quittees.md) | Garder les conversations quittées | proposée |

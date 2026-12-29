@@ -32,6 +32,8 @@ inline constexpr std::size_t   groupedPromptChunk   = 2048;  // when the device 
 inline constexpr std::size_t   groupedPromptRest    = 16;    // one token more for so many of them, in the last chunk of a prompt rather than in one of their own
 inline constexpr std::size_t   maxPromptChunk       = 4096;
 inline constexpr std::uint32_t defaultDraftTokens   = 3;
+/// For the conversations left for another (docs/adr/0149): one of 100,000 tokens of Mistral 5 Nano takes about 600.
+inline constexpr std::uint32_t defaultKeptMiB = 1024;
 /// Tokens copied at once from an earlier passage: with the one they follow, a pass of eight, as many as share a read of the weights (docs/adr/0146).
 inline constexpr std::uint32_t mostRepeatTokens = 7;
 inline constexpr std::uint32_t maxRowsPerGroup      = 64;   // compute::maxRowsPerGroup
@@ -117,6 +119,10 @@ const std::vector<Setting>& all() {
         s.push_back({.id = "contextTokens", .label = "Taille du contexte", .description = "Tokens que le placement prévoit pour le cache d'attention : un plus grand contexte laisse moins de place aux poids.",
                      .type = Type::integer, .results = Results::tolerance, .part = Part::ram, .fallback = static_cast<double>(defaultContextTokens), .minimum = 1024, .maximum = 1048576, .unit = "tokens",
                      .flag = "context", .flagHelp = "tokens of context the placement plans for"});
+        s.push_back({.id = "keptMiB", .label = "Conversations gardées", .description = "Mémoire vive où garder l'état des conversations quittées pour une autre, afin de les reprendre sans les relire. 0 : aucune. Jamais plus du quart de la mémoire libre.",
+                     .type = Type::integer, .part = Part::ram, .fallback = static_cast<double>(defaultKeptMiB), .minimum = 0, .maximum = 65536, .unit = "Mio", .reload = false, .needsExperts = true,
+                     .flag = "kept-conversations", .flagHelp = "MiB of memory for the conversations left for another, to come back to without\n reading them again (0: none)",
+                     .use = Use::prompt});
         s.push_back({.id = "promptChunk", .label = "Lot de lecture du prompt", .description = "Tokens du prompt traités ensemble, couche par couche. 1 : un par un. 0 : le choix de LocalMind.",
                      .type = Type::integer, .part = Part::cpu, .fallback = static_cast<double>(defaultPromptChunk), .minimum = 0, .maximum = static_cast<double>(maxPromptChunk), .unit = "tokens", .reload = false,
                      .flag = "prompt-chunk", .flagHelp = "tokens of the prompt processed together (1: one by one; 0: what LocalMind chooses)",

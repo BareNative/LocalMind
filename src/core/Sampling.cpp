@@ -69,6 +69,7 @@ void apply(const settings::Values& values, LoadOptions& options) {
 }
 
 void apply(const settings::Values& values, SamplingOptions& options) {
+    options.keptMiB       = static_cast<std::uint32_t>(values.get("keptMiB").asInt(options.keptMiB));
     options.draftTokens   = static_cast<std::uint32_t>(values.get("draftTokens").asInt(options.draftTokens));
     options.draftRepeats  = values.get("draftRepeats").asBool(options.draftRepeats);
     options.repeatTokens  = static_cast<std::uint32_t>(values.get("repeatTokens").asInt(options.repeatTokens));
