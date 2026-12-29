@@ -520,6 +520,30 @@ const Scenario largestLogit{"The most likely token is the first of the largest l
     });
 }};
 
+const Scenario likelihood{"The probability of the most likely token is that of the softmax", [] {
+    given("logits of every length around the lanes of the sum, spread or close, and one that is not a number", [&] {
+        then("it is the one that std::exp gives, to a few millionths", [&] {
+            std::mt19937_64 random(7);
+            double          worst = 0;
+            for (std::size_t size = 1; size <= 200; ++size)
+                for (const float spread : {0.1F, 3.0F, 15.0F, 60.0F}) {
+                    std::uniform_real_distribution<float> value(-spread, spread);
+                    std::vector<float>                    logits(size);
+                    for (auto& v : logits) v = value(random);
+                    if (size > 40) logits[37] = std::numeric_limits<float>::quiet_NaN();
+                    const float best = logits[lm::engine::placeOfLargest(logits)];
+                    double      sum  = 0;
+                    for (const float l : logits)
+                        if (!std::isnan(l)) sum += std::exp(static_cast<double>(l) - best);
+                    worst = std::max(worst, std::fabs(lm::engine::likelihoodOfBest(logits) * sum - 1));
+                }
+            std::printf("likelihood: at most %.1e from that of std::exp\n", worst);
+            expect(worst < 5e-6, "for every list");
+            expect(lm::engine::likelihoodOfBest(std::vector<float>(65536, -3.0F)) == 1.0 / 65536, "equal logits share it");
+        });
+    });
+}};
+
 const Scenario acceptanceRule{"The acceptance rule keeps the distribution of the trunk", [] {
     given("logits of the trunk and of a drafter that disagree, filtered as a request asks", [&] {
         then("a token drawn from the drafter and judged by the rule is distributed as one drawn from the trunk", [&] {
