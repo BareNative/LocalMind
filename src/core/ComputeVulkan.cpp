@@ -215,6 +215,18 @@ const std::uint32_t groupedCoopmatPairsCode[] = {
             atom       = std::max<VkDeviceSize>(properties.limits.nonCoherentAtomSize, 1);
             maxRange   = properties.limits.maxStorageBufferRange;
             if (bindingRange != 0) maxRange = std::min<VkDeviceSize>(maxRange, bindingRange);
+            if (properties.apiVersion >= VK_API_VERSION_1_1) {
+                VkPhysicalDeviceMaintenance3Properties allocations{};
+                allocations.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MAINTENANCE_3_PROPERTIES;
+                VkPhysicalDeviceProperties2 more{};
+                more.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2;
+                more.pNext = &allocations;
+                vkGetPhysicalDeviceProperties2(physical, &more);
+                // A driver may ask a little more than the buffer has.
+                largestArena = std::clamp(allocations.maxMemoryAllocationSize - std::min<VkDeviceSize>(allocations.maxMemoryAllocationSize, 1U << 16), arenaBytes, 4 * arenaBytes - (1U << 16));
+            }
+            if (const char* forced = std::getenv("LOCALMIND_EXPERT_ARENA_MIB"); forced != nullptr && *forced != 0)   // to compare speeds
+                largestArena = std::clamp(VkDeviceSize{std::strtoul(forced, nullptr, 10)} << 20, VkDeviceSize{1} << 20, largestArena);
             offsetAlignment = std::max<VkDeviceSize>(properties.limits.minStorageBufferOffsetAlignment, 1);
             maxGroups  = properties.limits.maxComputeWorkGroupCount[0];
             maxGroupsDown = properties.limits.maxComputeWorkGroupCount[1];
@@ -1053,7 +1065,7 @@ const std::uint32_t groupedCoopmatPairsCode[] = {
             scaleWords2 = latent * (hidden / 32) / 4;
             slotWords   = 2 * codeWords + scaleWords1 + scaleWords2;
             const VkDeviceSize slotBytes = VkDeviceSize{slotWords} * 4;
-            slotsPerArena                = static_cast<std::uint32_t>(std::min<VkDeviceSize>(arenaBytes, maxRange) / slotBytes);
+            slotsPerArena                = static_cast<std::uint32_t>(std::min(largestArena, maxRange) / slotBytes);
             // An expert goes to the device through the staging buffer, whole.
             if (slotBytes > stagingBytes) throw std::runtime_error("an expert is larger than the transfer buffer");
             if (std::max(groupsOfRows(hidden), groupsOfRows(latent)) > maxGroups) throw std::runtime_error("an expert is larger than the device dispatches at once");
@@ -1066,20 +1078,25 @@ const std::uint32_t groupedCoopmatPairsCode[] = {
                                  VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_SRC_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT,
                                  VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT);
             while (slotCount < slots && arenas.size() + expertArenas.size() < 2 * maxArenas - 1 && expertArenas.size() < Program::maxExpertArenas) {
-                const std::uint32_t wanted = std::min(slotsPerArena, slots - slotCount);
+                const std::uint32_t wanted = std::min(slotsPerArena, slots - slotCount), step = static_cast<std::uint32_t>(std::max<VkDeviceSize>(arenaBytes / slotBytes, 1));
                 Arena               arena;
-                arena.size = VkDeviceSize{wanted} * slotBytes;
-                try {
-                    arena.buffer = makeBuffer(arena.size, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_SRC_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT,
-                                              VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT, 0, true);
+                std::uint32_t       given = wanted;
+                for (; given > 0; given -= std::min(given, step)) {   // where so much is not free, what is: no arena may follow one that is not whole
+                    try {
+                        arena.size   = VkDeviceSize{given} * slotBytes;
+                        arena.buffer = makeBuffer(arena.size, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_SRC_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT,
+                                                  VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT, 0, true);
+                        break;
+                    }
+                    catch (const std::exception&) {   // less, then
+                    }
                 }
-                catch (const std::exception&) {
-                    break;   // the device memory is full: the cache is as large as it could get
-                }
+                if (given == 0) break;   // the device memory is full: the cache is as large as it could get
                 bindSets(arena);
                 expertArenas.push_back(arena);
-                slotCount += wanted;
+                slotCount += given;
                 total += arena.size;
+                if (given < wanted) break;
             }
             // The products of the experts a program routes to: where the table of their activation lies is a constant of the pipeline.
             const auto make = [&](StepShader& step, const std::uint32_t* code, std::size_t bytes, std::uint32_t rowsPer) {
@@ -1125,10 +1142,21 @@ const std::uint32_t groupedCoopmatPairsCode[] = {
 
         std::vector<std::uint8_t*> hostBlocks(std::size_t bytes, std::size_t count) override {
             if (bytes == 0 || count == 0 || !hostRegions.empty() || std::getenv("LOCALMIND_NO_DRIVER_ARENA") != nullptr) return {};
-            constexpr auto        kind     = VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT | VK_MEMORY_PROPERTY_HOST_CACHED_BIT;
             // Blocks of the size of a slot are laid out as an arena of the cache, for the shaders to read the experts where they are.
             const bool            asSlots  = slotWords != 0 && bytes == std::size_t{slotWords} * 4;
-            const std::size_t     perPiece = asSlots ? slotsPerArena : std::max<std::size_t>((std::size_t{1} << 30) / bytes, 1);   // every driver allocates 1 GiB at once, not all of them 4
+            const std::size_t     small    = std::max<std::size_t>((std::size_t{1} << 30) / bytes, 1);   // every driver allocates 1 GiB at once, not all of them 4
+            // An arena of the host need not be whole: its slots keep their numbers.
+            for (std::size_t perPiece = asSlots ? slotsPerArena : small;; perPiece = small) {
+                auto blocks = hostPieces(bytes, count, perPiece);
+                if (blocks.empty() && perPiece > small) continue;
+                if (!blocks.empty() && asSlots) reachBlocks();
+                return blocks;
+            }
+        }
+
+        /// The blocks of hostBlocks(), `perPiece` of them in each allocation; none when the memory is not there.
+        std::vector<std::uint8_t*> hostPieces(std::size_t bytes, std::size_t count, std::size_t perPiece) {
+            constexpr auto             kind = VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT | VK_MEMORY_PROPERTY_HOST_CACHED_BIT;
             std::vector<std::uint8_t*> blocks;
             try {
                 while (blocks.size() < count) {
@@ -1148,7 +1176,6 @@ const std::uint32_t groupedCoopmatPairsCode[] = {
                 hostRegions.clear();
                 return {};
             }
-            if (asSlots) reachBlocks();
             return blocks;
         }
 
@@ -1934,6 +1961,7 @@ const std::uint32_t groupedCoopmatPairsCode[] = {
         }
 
         std::uint64_t allocatedBytes() const override { return total; }
+        std::uint32_t expertPieces() const override { return static_cast<std::uint32_t>(expertArenas.size()); }
         std::string   name() const override { return deviceName; }
 
     private:
@@ -3256,6 +3284,7 @@ const std::uint32_t groupedCoopmatPairsCode[] = {
         std::uint8_t *                   encoderSent = nullptr, *encoderReceived = nullptr;
         VkDescriptorSet                  encoderSet = VK_NULL_HANDLE;
         VkDeviceSize                     maxRange = 0, offsetAlignment = 1;
+        VkDeviceSize                     largestArena = arenaBytes;   // of experts. A program dispatches the products of a token for each arena, held there or not: the fewer, the faster (docs/adr/0141)
         std::uint32_t                    maxGroups = 0, maxGroupsDown = 0;
         std::uint32_t                    rowsOfGroup = maxRowsPerGroup;   // of a matrix, that a workgroup computes
         std::string                      deviceName;
