@@ -1865,7 +1865,7 @@ std::string checkSetting(const std::string& assignment) {
 }
 
 const char* version() {
-    return "0.2.0";
+    return LOCALMIND_VERSION_TEXT;   // the project's, from CMakeLists.txt: measurements of another version are out of date
 }
 
 void start(const Options& options) {
