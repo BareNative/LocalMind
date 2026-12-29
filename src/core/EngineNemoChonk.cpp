@@ -1135,7 +1135,7 @@ namespace {
             if (missedOverLink >= missedByProcessor) return;
         }
         missingExperts = MissingExperts::inPlace;
-        keepsRead      = device->keptExperts() > 0 && store->capacity() >= usage.size() * g.experts;
+        keepsRead      = device->keptExperts() > 0 && expertcache::coverAll(store->capacity(), cache.slots(), usage.size() * g.experts);
         if (keepsRead) recent.assign(usage.size() * g.experts, 0);
     }
 
@@ -1669,12 +1669,12 @@ namespace {
             device->releaseHostBlocks();
         }
         // bringAhead() finds any expert in the arena, where the device reads it, or does not run: its room is then for the cache, still empty.
-        if (aheadSlots > 0 && (missingExperts != MissingExperts::inPlace || !store || arenaBlocks.empty() || store->capacity() < usage.size() * g.experts)) {
+        if (aheadSlots > 0 && (missingExperts != MissingExperts::inPlace || !store || arenaBlocks.empty() || !expertcache::coverAll(store->capacity(), cache.slots(), usage.size() * g.experts))) {
             cache.configure(usage.size(), g.experts, aheadFrom + aheadSlots);
             aheadSlots = 0;
         }
         // Its room on the device is not given back: the slots of the cache are laid out before that is known.
-        const bool judgesAtOnce = missingExperts == MissingExperts::inPlace && store && store->capacity() >= usage.size() * g.experts;
+        const bool judgesAtOnce = missingExperts == MissingExperts::inPlace && store && expertcache::coverAll(store->capacity(), cache.slots(), usage.size() * g.experts);
         if (options.drafterIfInPlace && !judgesAtOnce && !cache.holdsAll()) drafter.reset();
         loadedProfile = options.expertProfile;
         rankExperts(options.expertProfile);

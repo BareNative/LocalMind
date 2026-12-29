@@ -169,3 +169,4 @@ qui suit les choix existants n'en demande pas.
 | [0148](0148-juger-une-proposition-a-une-chance-sur-deux.md) | Juger une proposition à partir d'une chance sur deux | proposée |
 | [0149](0149-garder-les-conversations-quittees.md) | Garder les conversations quittées | proposée |
 | [0150](0150-laisser-de-la-memoire-partagee-aux-autres-programmes.md) | Laisser de la mémoire partagée aux autres programmes | proposée |
+| [0151](0151-couvrir-les-experts-avec-l-arene-et-la-carte.md) | Couvrir les experts avec l'arène et la carte | proposée |

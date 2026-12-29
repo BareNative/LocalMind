@@ -28,6 +28,7 @@
 
 import lm.compute;
 import lm.engine;
+import lm.expertcache;
 import lm.hub;
 import lm.hw;
 import lm.io;
@@ -215,8 +216,8 @@ const Scenario nanoPlacement{"Placement of Mistral 5 Nano", [] {
             }
             for (const auto& machine : lm::plan::presets()) {
                 const auto placed = lm::plan::place(info, machine);
-                expect(!placed.drafter || placed.deviceArenaBytes >= std::uint64_t{info.weights.expertCount} * info.weights.bytesPerExpert,
-                       "no drafter beside a GPU that does not read every expert in an arena");
+                expect(!placed.drafter || lm::expertcache::coverAll(placed.deviceArenaBytes / info.weights.bytesPerExpert, placed.expertsVram, info.weights.expertCount),
+                       "no drafter beside a GPU that has not every expert in its memory or in an arena");
             }
             {
                 constexpr std::uint64_t GiB = std::uint64_t{1} << 30;
@@ -270,7 +271,7 @@ const Scenario deviceDrafter{"A plan loads the drafter beside a card that reads 
             expect(!lm::plan::place(info, slow).drafter, "not behind a link slower than the processor");
             auto tight     = machine;
             tight.ramBytes = 52 * GiB;
-            expect(!lm::plan::place(info, tight).drafter, "not when the arena lacks some experts");
+            expect(!lm::plan::place(info, tight).drafter, "not when the arena lacks many experts");
             auto small      = machine;
             small.vramBytes = 12 * GiB;
             expect(!lm::plan::place(info, small).drafter, "not on a card with little room for the experts");
@@ -316,7 +317,10 @@ const Scenario deviceArena{"A plan gives the card an arena where it reads the ex
             auto bounded        = machine;
             bounded.sharedBytes = lm::hw::sharedRoom(46 * GiB, GiB / 8);   // half of 92 GiB, as amdgpu allows by default
             const auto reached  = lm::plan::place(info, bounded);
-            expect(reached.deviceArenaBytes > 39 * GiB && reached.deviceArenaBytes <= bounded.sharedBytes && !reached.drafter, "no more than what the driver lets the card reach, less a margin");
+            expect(reached.deviceArenaBytes > 39 * GiB && reached.deviceArenaBytes <= bounded.sharedBytes, "no more than what the driver lets the card reach, less a margin");
+            expect(reached.drafter, "with the drafter: the card holds the few experts that the arena lacks");
+            bounded.sharedBytes = 32 * GiB;
+            expect(!lm::plan::place(info, bounded).drafter && lm::plan::place(info, bounded).deviceArenaBytes > 0, "not when it lacks many");
             expect(reached.expertsSsd == 0 && reached.notes.size() == roomy.notes.size() + 1, "which the plan says");
             bounded.sharedBytes = 8 * GiB;
             expect(lm::plan::place(info, bounded).deviceArenaBytes == 0, "none when it would lack experts that the card does not hold");

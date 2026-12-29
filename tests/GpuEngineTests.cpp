@@ -253,8 +253,8 @@ void missingOnTheDevice(const lm::model::ModelInfo& info, const Adapter& gpu) {
         MissingExperts missing;
         std::uint64_t  arena;
     };
-    constexpr std::uint64_t some = 1, every = std::uint64_t{1} << 24;   // `some`: no more than a token asks of a layer
-    for (const Way way : {Way{MissingExperts::inPlace, some}, Way{MissingExperts::inPlace, every}})
+    constexpr std::uint64_t some = 1, most = 15 * 8192, every = std::uint64_t{1} << 24;   // `some`: no more than a token asks of a layer; `most`: 15 of the 16 experts
+    for (const Way way : {Way{MissingExperts::inPlace, some}, Way{MissingExperts::inPlace, most}, Way{MissingExperts::inPlace, every}})
         for (const std::size_t slots : {5U, 9U})
             for (const bool prefetch : {true, false}) {
                 options.deviceExperts    = slots;
@@ -272,7 +272,7 @@ void missingOnTheDevice(const lm::model::ModelInfo& info, const Adapter& gpu) {
                 lm::routes::Recorder recorder;
                 engine->setRouteRecorder(&recorder);
                 expect(feed(*engine, ids) == reference, "the logits of a cache that holds every expert, bit for bit");
-                if (way.missing == MissingExperts::inPlace) expect(told["keepsReadExperts"].asBool(true) == (way.arena == every && gpu.api == lm::compute::Api::vulkan), "an arena of every expert lets the device keep those it reads there");
+                if (way.missing == MissingExperts::inPlace) expect(told["keepsReadExperts"].asBool(true) == (way.arena != some && gpu.api == lm::compute::Api::vulkan), "an arena that lacks few experts lets the device keep those it reads there");
                 const auto stats = engine->stats();
                 expect(stats.expertMisses > 0 && stats.expertUploads > 0 && stats.expertHits + stats.expertMisses == stats.expertReads, "experts were missing, and some came into the cache");
                 // What a prompt read together leaves in the two memories: the processor computes there what the cache lacks.
