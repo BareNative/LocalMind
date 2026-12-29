@@ -68,6 +68,10 @@ struct Taken {
     std::uint32_t missed  = 0;       // index in the list of missed positions given to admit()
 };
 
+/// Slots drawn for one replacement. With 8, those given up were too often still in use: a missed expert costs a card more than the draws cost the
+/// processor, which makes them while the card computes the head (docs/adr/0144).
+inline constexpr int candidates = 64;
+
 /// How much an expert is worth keeping, by its key.
 using Worth = std::function<std::uint64_t(std::uint32_t)>;
 
@@ -122,7 +126,7 @@ public:
 
     /// Takes into the cache the experts of one token at one layer that were not in it: `order` the experts the router chose,
     /// `missed` the positions in `order` of those computed elsewhere. A free slot first, else the slot of a less used expert
-    /// (the least used of a few drawn at random), while `replacements` lasts, so that a change of subject cannot flood the
+    /// (the least used of `candidates` drawn at random), while `replacements` lasts, so that a change of subject cannot flood the
     /// link. Never one of the experts of `order`.
     std::vector<Taken> admit(std::size_t layer, std::span<const std::uint32_t> order, std::span<const std::uint32_t> missed, std::uint32_t& replacements, const Worth& worth) {
         std::vector<Taken> out;
@@ -135,7 +139,7 @@ public:
             else if (replacements > 0) {
                 std::uint32_t victim    = UINT32_MAX;
                 std::uint64_t victimUse = UINT64_MAX;
-                for (int draw = 0; draw < 8; ++draw) {
+                for (int draw = 0; draw < candidates; ++draw) {
                     const auto          candidate = static_cast<std::uint32_t>(random() % owner.size());
                     const std::uint32_t held      = owner[candidate];
                     if (held / experts == layer && std::find(order.begin(), order.end(), held % experts) != order.end()) continue;   // in use by this very token

@@ -105,6 +105,18 @@ const Scenario policy{"The device cache takes free slots first, then those of le
             const std::vector<std::uint32_t> later{2, 3};
             taken = cache.admit(0, later, missed, allowance, [](std::uint32_t key) -> std::uint64_t { return key < 4 ? 1000 : 1; });
             expect(taken.size() == 1 && allowance == 0 && taken[0].evicted != lm::expertcache::noKey, "one replacement, the allowance is spent");
+            {   // Among many, the one given up is close to the least worthy.
+                lm::expertcache::DeviceCache large;
+                large.configure(1, 2000, 1000);
+                for (std::uint32_t key = 0; key < 1000; ++key) large.put(key);
+                std::uint32_t given = 0, plenty = 100;
+                for (std::uint32_t e = 1000; e < 1100; ++e) {
+                    const std::vector<std::uint32_t> one{e}, first{0};
+                    const auto                       came = large.admit(0, one, first, plenty, [](std::uint32_t key) -> std::uint64_t { return key; });
+                    given = std::max(given, came.at(0).evicted);
+                }
+                expect(plenty == 0 && given < 300, "a hundred replacements take none of the seven hundred worthiest of a thousand");
+            }
             const auto drawn = cache.drawn();
             lm::expertcache::DeviceCache again;
             again.configure(2, 4, 3);
