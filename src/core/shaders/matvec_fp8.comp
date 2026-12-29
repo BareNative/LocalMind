@@ -3,7 +3,7 @@
 // Created: 2026-12-19
 //
 // LocalMind — shaders
-// Role: y = W x for a matrix held as FP8: one E4M3 code per weight and one power-of-two scale per 32 weights of a row.
+// Role: y = W x for one vector, or a few that read W once; W is a matrix held as FP8: one E4M3 code per weight and one power-of-two scale per 32 weights of a row. WHOLE: the codes are whole numbers (docs/adr/0120).
 // Thread: GPU invocations (64 per workgroup) | Alloc: none
 // LLM: Same pairs, same order and same expression as matvec_bf16.comp: on the same weights the two must give the same bits (matvecFp8)
 
@@ -11,8 +11,13 @@
 // workgroups share the rows and the columns as in matvec_bf16.comp.
 #version 450
 layout(local_size_x = 64) in;
+layout(constant_id = 2) const uint ROWS = 64u;   // of the matrix, that a workgroup computes: at most 64. Free: it changes no bit
+layout(constant_id = 3) const bool inTurn = false;   // the columns, sixteen for each invocation; else a range for each. Part of the arithmetic: the order of the sums (docs/adr/0083)
+layout(constant_id = 4) const uint TOKENS = 1u;   // whose inputs a workgroup takes, the weights read once: ROWS * TOKENS is at most 64. Free too
+layout(constant_id = 5) const bool WHOLE = false;   // the codes are whole numbers from -127 to 127 (lm::kernels::packWhole8), not E4M3
 layout(constant_id = 0) const uint HALTABLE = 0u;   // of a program that stops at its flag
 layout(std430, set = 0, binding = 0) readonly buffer Weights { uint w[]; };
+layout(std430, set = 0, binding = 0) readonly buffer Blocks { uvec4 w4[]; };   // the same, sixteen codes at a time
 layout(std430, set = 0, binding = 1) readonly buffer Input { float x[]; };
 layout(std430, set = 0, binding = 2) writeonly buffer Output { float y[]; };
 layout(push_constant) uniform Parameters {
@@ -21,43 +26,99 @@ layout(push_constant) uniform Parameters {
     uint weightOffset;   // in words, of the first row
     uint inputOffset;    // in floats
     uint outputOffset;   // in floats
+    uint rounded;        // 1: the results to BF16
+    uint inputStride;    // between two tokens, when there are several
+    uint outputStride;
+    uint skipped;        // rows at the end of the matrix that are not computed: `rows` also tells where the scales are
 } p;
 
-shared float partial[64 * 64];   // [row][invocation]: 16 KiB, what every Vulkan device provides
+shared float partial[ROWS * TOKENS * 64u];   // [row][token][invocation]: 16 KiB at most, what every Vulkan device provides
 
 // The value of an E4M3 code in the low byte: below 8 a subnormal, a multiple of 2^-9; above, only the bias moves.
 float value(uint code) {
+    if (WHOLE) return float(bitfieldExtract(int(code), 0, 8));
     const uint magnitude = code & 0x7Fu;
     const uint bits = magnitude < 8u ? floatBitsToUint(float(magnitude) * 0.001953125) : (magnitude << 20u) + (120u << 23u);
     return uintBitsToFloat(bits | ((code & 0x80u) << 24u));
 }
 
+/// The scale of a block of 32 weights.
+float scaleOf(uint scaleBase, uint block) { return uintBitsToFloat(((w[scaleBase + block / 4u] >> ((block % 4u) * 8u)) & 0xFFu) << 23u); }
+
+/// lm::kernels::roundBf16, when the program asks for it (Program::matvec): what a step of its own would do, without its barrier.
+float stored(float value) {
+    uint bits = floatBitsToUint(value);
+    if (p.rounded == 0u || (bits & 0x7F800000u) == 0x7F800000u) return value;
+    bits += 0x7FFFu + ((bits >> 16) & 1u);
+    return uintBitsToFloat(bits & 0xFFFF0000u);
+}
+
 void main() {
     if (HALTABLE != 0u && floatBitsToUint(x[0]) != 0u) return;
     const uint me       = gl_LocalInvocationID.x;
-    const uint firstRow = gl_WorkGroupID.x * 64u;
-    const uint rows     = min(64u, p.rows - firstRow);
+    const uint firstRow = gl_WorkGroupID.x * ROWS;
+    const uint rows     = min(ROWS, p.rows - p.skipped - firstRow);
     const uint pairs    = p.columns / 2u;
     const uint share    = (pairs + 63u) / 64u;
     const uint begin = min(pairs, me * share), end = min(pairs, begin + share);
     const uint blocks    = p.columns / 32u;
     const uint scaleBase = p.weightOffset + p.rows * (p.columns / 4u);
+    if (inTurn && TOKENS > 1u) {
+        // The inputs of the tokens weigh four times the codes of a row for each of them: an invocation loads them once for all its rows. No
+        // branch stands between the loads and the sums (docs/adr/0117): rows past the end are computed as the last one.
+        precise float sum[ROWS * TOKENS];
+        for (uint i = 0u; i < ROWS * TOKENS; ++i) sum[i] = 0.0;
+        const uint most = p.rows - p.skipped - 1u;
+        for (uint i = me; i < p.columns / 16u; i += 64u) {
+            float held[16u * TOKENS];
+            uvec4 sixteen[ROWS];
+            uint  scales[ROWS];
+            for (uint t = 0u; t < TOKENS; ++t)
+                for (uint c = 0u; c < 16u; ++c) held[t * 16u + c] = x[p.inputOffset + t * p.inputStride + 16u * i + c];
+            for (uint r = 0u; r < ROWS; ++r) sixteen[r] = w4[(p.weightOffset + min(firstRow + r, most) * (p.columns / 4u)) / 4u + i];
+            for (uint r = 0u; r < ROWS; ++r) scales[r] = w[scaleBase + (min(firstRow + r, most) * blocks + i / 2u) / 4u];
+            for (uint r = 0u; r < ROWS; ++r) {
+                const float scale = uintBitsToFloat(((scales[r] >> (((min(firstRow + r, most) * blocks + i / 2u) % 4u) * 8u)) & 0xFFu) << 23u);
+                for (uint k = 0u; k < 8u; ++k) {
+                    const uint codes = sixteen[r][k / 2u] >> ((k & 1u) * 16u);
+                    const float w0 = value(codes & 0xFFu) * scale, w1 = value((codes >> 8u) & 0xFFu) * scale;
+                    for (uint t = 0u; t < TOKENS; ++t) sum[r * TOKENS + t] += w0 * held[t * 16u + 2u * k] + w1 * held[t * 16u + 2u * k + 1u];
+                }
+            }
+        }
+        for (uint i = 0u; i < ROWS * TOKENS; ++i) partial[i * 64u + me] = sum[i];
+    }
+    else
     for (uint r = 0u; r < rows; ++r) {
         const uint base  = p.weightOffset + (firstRow + r) * (p.columns / 4u);
         const uint first = (firstRow + r) * blocks;   // the scale byte of the row's first block
-        precise float sum = 0.0;
-        for (uint i = begin; i < end; ++i) {
-            const uint  codes = w[base + i / 2u] >> ((i & 1u) * 16u);
-            const uint  block = first + i / 16u;
-            const float scale = uintBitsToFloat(((w[scaleBase + block / 4u] >> ((block % 4u) * 8u)) & 0xFFu) << 23u);
-            const uint  xi    = p.inputOffset + 2u * i;
-            sum += (value(codes & 0xFFu) * scale) * x[xi] + (value((codes >> 8u) & 0xFFu) * scale) * x[xi + 1u];
-        }
-        partial[r * 64u + me] = sum;
+        precise float sum[TOKENS];
+        for (uint t = 0u; t < TOKENS; ++t) sum[t] = 0.0;
+        if (inTurn)
+            for (uint i = me; i < p.columns / 16u; i += 64u) {
+                const uvec4 sixteen = w4[base / 4u + i];
+                const float scale   = scaleOf(scaleBase, first + i / 2u);
+                const uint  xi      = p.inputOffset + 16u * i;
+                for (uint k = 0u; k < 8u; ++k) {
+                    const uint codes = sixteen[k / 2u] >> ((k & 1u) * 16u);
+                    const float w0 = value(codes & 0xFFu) * scale, w1 = value((codes >> 8u) & 0xFFu) * scale;
+                    for (uint t = 0u; t < TOKENS; ++t) sum[t] += w0 * x[xi + t * p.inputStride + 2u * k] + w1 * x[xi + t * p.inputStride + 2u * k + 1u];
+                }
+            }
+        else
+            for (uint i = begin; i < end; ++i) {
+                const uint  codes = w[base + i / 2u] >> ((i & 1u) * 16u);
+                const float scale = scaleOf(scaleBase, first + i / 16u);
+                const uint  xi    = p.inputOffset + 2u * i;
+                const float w0 = value(codes & 0xFFu) * scale, w1 = value((codes >> 8u) & 0xFFu) * scale;
+                for (uint t = 0u; t < TOKENS; ++t) sum[t] += w0 * x[xi + t * p.inputStride] + w1 * x[xi + t * p.inputStride + 1u];
+            }
+        for (uint t = 0u; t < TOKENS; ++t) partial[(r * TOKENS + t) * 64u + me] = sum[t];
     }
     barrier();
-    if (me >= rows) return;
+    const uint r = me / TOKENS, token = me % TOKENS;   // an invocation for each sum
+    if (r >= rows) return;
     precise float total = 0.0;
     for (uint i = 0u; i < 64u; ++i) total += partial[me * 64u + i];
-    y[p.outputOffset + firstRow + me] = total;
+    y[p.outputOffset + token * p.outputStride + firstRow + r] = stored(total);
 }

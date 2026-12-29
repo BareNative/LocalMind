@@ -3,18 +3,26 @@
 // Created: 2026-12-18
 //
 // LocalMind — shaders
-// Role: y = W x for a BF16 matrix stored row-major, two weights per 32-bit word (low half first).
+// Role: y = W x for one vector, or a few that read W once; W is a BF16 matrix stored row-major, two weights per 32-bit word (low half first).
 // Thread: GPU invocations (64 per workgroup) | Alloc: none
-// LLM: A workgroup computes 64 rows one after the other so that the weights are read in order (#35); the result must match matvecBf16, and
-// matvec_fp8.comp must give its bits: change the two together (`precise` keeps the driver from reordering either)
+// LLM: A workgroup computes ROWS rows one after the other so that the weights are read in order (#35); the result must match matvecBf16, and
+// matvec_fp8.comp must give its bits: change the two together (`precise` keeps the driver from reordering either). Which weights an
+// invocation takes is part of the arithmetic: it is the order of the sums
 
-// A workgroup computes 64 rows one after the other, its 64 invocations sharing the columns, so that it reads the
+// A workgroup computes ROWS rows one after the other, its 64 invocations sharing the columns, so that it reads the
 // weights in order. With one row per invocation, the rows read at the same time by the whole GPU outgrow the L2 cache
 // of an integrated adapter, and each cache line is fetched several times.
+// With 64 rows each invocation reads a range of the columns: few workgroups run at once, held back by the 16 KiB each
+// takes. With fewer rows many more run, and those ranges would be as many distant lines: the invocations take the columns in turn
+// instead, sixteen weights each, so that they read neighbouring blocks of 16 bytes together (docs/inference/lignes.md, blocs.md).
 #version 450
 layout(local_size_x = 64) in;
+layout(constant_id = 2) const uint ROWS = 64u;   // of the matrix, that a workgroup computes: at most 64. Free: it changes no bit
+layout(constant_id = 3) const bool inTurn = false;   // the columns, sixteen for each invocation; else a range for each. Part of the arithmetic: the order of the sums (docs/adr/0083)
+layout(constant_id = 4) const uint TOKENS = 1u;   // whose inputs a workgroup takes, the weights read once: ROWS * TOKENS is at most 64. Free too
 layout(constant_id = 0) const uint HALTABLE = 0u;   // of a program that stops at its flag
 layout(std430, set = 0, binding = 0) readonly buffer Weights { uint w[]; };
+layout(std430, set = 0, binding = 0) readonly buffer Blocks { uvec4 w4[]; };   // the same, eight weights at a time
 layout(std430, set = 0, binding = 1) readonly buffer Input { float x[]; };
 layout(std430, set = 0, binding = 2) writeonly buffer Output { float y[]; };
 layout(push_constant) uniform Parameters {
@@ -23,31 +31,82 @@ layout(push_constant) uniform Parameters {
     uint weightOffset;   // in words, of the first row
     uint inputOffset;    // in floats
     uint outputOffset;   // in floats
+    uint rounded;        // 1: the results to BF16
+    uint inputStride;    // between two tokens, when there are several
+    uint outputStride;
 } p;
 
-shared float partial[64 * 64];   // [row][invocation]: 16 KiB, what every Vulkan device provides
+shared float partial[ROWS * TOKENS * 64u];   // [row][token][invocation]: 16 KiB at most, what every Vulkan device provides
+
+/// Eight weights by the eight inputs from `xi` on, pair after pair.
+void add(inout precise float sum, uvec4 block, uint xi) {
+    for (uint k = 0u; k < 4u; ++k) sum += uintBitsToFloat(block[k] << 16) * x[xi + 2u * k] + uintBitsToFloat(block[k] & 0xFFFF0000u) * x[xi + 2u * k + 1u];
+}
+
+/// lm::kernels::roundBf16, when the program asks for it (Program::matvec): what a step of its own would do, without its barrier.
+float stored(float value) {
+    uint bits = floatBitsToUint(value);
+    if (p.rounded == 0u || (bits & 0x7F800000u) == 0x7F800000u) return value;
+    bits += 0x7FFFu + ((bits >> 16) & 1u);
+    return uintBitsToFloat(bits & 0xFFFF0000u);
+}
 
 void main() {
     if (HALTABLE != 0u && floatBitsToUint(x[0]) != 0u) return;
     const uint me       = gl_LocalInvocationID.x;
-    const uint firstRow = gl_WorkGroupID.x * 64u;
-    const uint rows     = min(64u, p.rows - firstRow);
+    const uint firstRow = gl_WorkGroupID.x * ROWS;
+    const uint rows     = min(ROWS, p.rows - firstRow);
     const uint words    = p.columns / 2u;
     const uint share    = (words + 63u) / 64u;
     const uint begin = min(words, me * share), end = min(words, begin + share);
+    if (inTurn && TOKENS > 1u && p.columns % 16u == 0u) {
+        // The inputs of the tokens weigh twice the weights of a row for each of them: an invocation loads them once for all its rows. No branch
+        // stands between the loads and the sums (docs/adr/0117): rows past the end are computed as the last one.
+        precise float sum[ROWS * TOKENS];
+        for (uint i = 0u; i < ROWS * TOKENS; ++i) sum[i] = 0.0;
+        for (uint i = 2u * me; i < p.columns / 8u; i += 128u) {
+            float held[16u * TOKENS];
+            uvec4 eight[2u * ROWS];
+            for (uint t = 0u; t < TOKENS; ++t)
+                for (uint c = 0u; c < 16u; ++c) held[t * 16u + c] = x[p.inputOffset + t * p.inputStride + 8u * i + c];
+            for (uint r = 0u; r < 2u * ROWS; ++r) eight[r] = w4[(p.weightOffset + min(firstRow + r / 2u, p.rows - 1u) * words) / 4u + i + r % 2u];
+            for (uint r = 0u; r < ROWS; ++r)
+                for (uint k = 0u; k < 8u; ++k) {
+                    const uint  pair = eight[2u * r + k / 4u][k % 4u];
+                    const float w0 = uintBitsToFloat(pair << 16), w1 = uintBitsToFloat(pair & 0xFFFF0000u);
+                    for (uint t = 0u; t < TOKENS; ++t) sum[r * TOKENS + t] += w0 * held[t * 16u + 2u * k] + w1 * held[t * 16u + 2u * k + 1u];
+                }
+        }
+        for (uint i = 0u; i < ROWS * TOKENS; ++i) partial[i * 64u + me] = sum[i];
+    }
+    else
     for (uint r = 0u; r < rows; ++r) {
         const uint base = p.weightOffset + (firstRow + r) * words;
-        precise float sum = 0.0;
-        for (uint i = begin; i < end; ++i) {
-            const uint pair = w[base + i];
-            const uint xi   = p.inputOffset + 2u * i;
-            sum += uintBitsToFloat(pair << 16) * x[xi] + uintBitsToFloat(pair & 0xFFFF0000u) * x[xi + 1u];
+        precise float sum[TOKENS];
+        for (uint t = 0u; t < TOKENS; ++t) sum[t] = 0.0;
+        if (inTurn) {
+            const uint blocks = p.columns / 8u, start = base / 4u;
+            for (uint i = 2u * me; i < blocks; i += 128u) {
+                const uint xi = p.inputOffset + 8u * i;
+                const uvec4 even = w4[start + i], odd = i + 1u < blocks ? w4[start + i + 1u] : uvec4(0u);
+                for (uint t = 0u; t < TOKENS; ++t) {
+                    add(sum[t], even, xi + t * p.inputStride);
+                    if (i + 1u < blocks) add(sum[t], odd, xi + t * p.inputStride + 8u);
+                }
+            }
         }
-        partial[r * 64u + me] = sum;
+        else
+            for (uint i = begin; i < end; ++i) {
+                const uint pair = w[base + i];
+                const uint xi   = p.inputOffset + 2u * i;
+                for (uint t = 0u; t < TOKENS; ++t) sum[t] += uintBitsToFloat(pair << 16) * x[xi + t * p.inputStride] + uintBitsToFloat(pair & 0xFFFF0000u) * x[xi + t * p.inputStride + 1u];
+            }
+        for (uint t = 0u; t < TOKENS; ++t) partial[(r * TOKENS + t) * 64u + me] = sum[t];
     }
     barrier();
-    if (me >= rows) return;
+    const uint r = me / TOKENS, token = me % TOKENS;   // an invocation for each sum
+    if (r >= rows) return;
     precise float total = 0.0;
     for (uint i = 0u; i < 64u; ++i) total += partial[me * 64u + i];
-    y[p.outputOffset + firstRow + me] = total;
+    y[p.outputOffset + token * p.outputStride + firstRow + r] = stored(total);
 }

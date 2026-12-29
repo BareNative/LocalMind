@@ -18,6 +18,7 @@
 #include <exception>
 #include <filesystem>
 #include <fstream>
+#include <map>
 #include <memory>
 #include <mutex>
 #include <optional>
@@ -28,16 +29,29 @@
 #include <vector>
 
 import lm.bench;
+import lm.timeline;
 import lm.engine;
+import lm.cuda;
+import lm.d3d12;
+import lm.hip;
+import lm.metal;
 import lm.hub;
+import lm.compute;
 import lm.hw;
 import lm.image;
+import lm.insight;
 import lm.json;
 import lm.model;
 import lm.openai;
 import lm.optimise;
 import lm.plan;
 import lm.profile;
+import lm.quality;
+import lm.routes;
+import lm.readbench;
+import lm.readcaps;
+import lm.readsched;
+import lm.io;
 import lm.records;
 import lm.settings;
 import lm.tokenizer;
@@ -49,6 +63,13 @@ namespace lm::api {
 
 namespace {
 
+    /// What the head reads of a token after each layer, asked while a generation may hold the engine.
+    struct Reading {
+        std::uint64_t opened = 0, position = 0;
+        bool          done   = false;   // guarded by the mutex of the services, as the answer
+        Json          answer;
+    };
+
     struct Services {
         hw::Inventory                 inventory;
         std::unique_ptr<hw::Sampler>  sampler;
@@ -56,6 +77,7 @@ namespace {
         std::mutex                    mutex;   // guards everything below
         hw::Sample                    lastSample;
         Json                          memoryBench, gpuBench, diskBench, expertBench;
+        std::map<int, std::uint64_t>  reserved;   // by Vulkan index, of the adapters whose budget nothing tells; set at start
         std::string                   benchStage;
         double                        benchFraction = -1;   // < 0: no probe running
         std::function<void(const std::string&)> sink, generationSink;
@@ -65,6 +87,15 @@ namespace {
 
         // Engine: one model, one generation at a time.
         std::mutex                      engineMutex;        // held while loading or generating
+        // What the engine computes, while a view of the interface asks for it. Declared before the engine, which writes in it.
+        insight::Probe                  probe;
+        std::atomic<double>             probeUntil{0};      // the view counts as gone after that, in util::seconds()
+        std::atomic<bool>               probed{false};      // the loaded engine fills the probe; written with engineMutex held
+        std::atomic<bool>               probeRefused{false};   // the loaded engine cannot
+        double                          statesUntil = 0;    // as probeUntil, for the hidden states; guarded by `mutex`
+        std::vector<std::shared_ptr<Reading>> readings;     // those a view waits for, guarded by `mutex`
+        std::atomic<bool>               readingWanted{false};
+        std::condition_variable         readingDone;
         std::unique_ptr<engine::Engine> engine;
         std::string                     engineRepository;   // guarded by `mutex`
         // A copy of the tokenizer and the context window of the loaded model, to refuse a prompt that is too long before a request
@@ -75,6 +106,7 @@ namespace {
         double                          engineFraction = -1;
         bool                            generating     = false;
         std::atomic<bool>               stopGeneration{false};
+        std::atomic<bool>               tracing{false};   // the next generations record the spans of the engine
         // A benchmark owns the engine slot while it runs: the model in memory is put away, and requests are refused.
         std::atomic<bool>               benchmarking{false};
         std::atomic<bool>               stopBenchmark{false};
@@ -110,17 +142,30 @@ namespace {
 
         std::filesystem::path benchFile() const { return util::dataDirectory() / "benchmarks.json"; }
 
-        /// Vulkan index of the adapter the planner computes on, or -1.
-        int defaultGpu() {
-            const auto chosen = machine();
-            for (const auto& g : inventory.gpus)
-                if (chosen.hasGpu && g.vulkanIndex >= 0 && g.name == chosen.gpuName) return g.vulkanIndex;
-            return -1;
-        }
+        /// Vulkan index of the adapter the planner computes on when no model says otherwise, or -1.
+        int defaultGpu() { return machine().vulkanIndex; }
 
-        plan::Machine machine() {
+        /// The ways to compute on this machine (lm.plan), the default one first.
+        std::vector<plan::Machine> machines() {
             const std::scoped_lock lock(mutex);
-            return plan::describe(inventory, lastSample, memoryBench, gpuBench, diskBench, expertBench);
+            auto                   found = plan::candidates(inventory, lastSample, memoryBench, gpuBench, diskBench, expertBench);
+            // A card whose free memory nothing tells counts for what a reservation obtained at start.
+            for (auto& m : found)
+                if (const auto known = reserved.find(m.vulkanIndex); !m.vramKnown && known != reserved.end()) m.vramBytes = std::min(m.vramBytes, known->second);
+            return found;
+        }
+        plan::Machine machine() { return machines().front(); }
+
+        /// The machine computing on the adapter of that Vulkan index of this session, or on the processor alone when
+        /// negative. An index that no candidate has (a rasteriser named by hand) is planned as the default one.
+        plan::Machine machineOn(int gpu) {
+            const auto found = machines();
+            if (gpu < 0) return found.back();
+            const auto        catalogue = hw::catalogue(inventory);
+            const auto* const named     = hw::byVulkanIndex(catalogue, gpu);
+            for (const auto& m : found)
+                if (named != nullptr && m.accelerator == named->id) return m;
+            return found.front();
         }
     };
 
@@ -203,22 +248,31 @@ namespace {
 
     /// The plan for the way the engine will compute: on the adapter `gpu`, or on the CPU alone when negative.
     plan::Plan planFor(Services& s, const model::ModelInfo& info, const plan::Request& request, int gpu) {
-        auto machine = s.machine();
-        if (gpu < 0) machine.hasGpu = false, machine.unified = false;
-        return plan::place(info, machine, profiled(info, request));
+        return plan::place(info, s.machineOn(gpu), profiled(info, request));
     }
 
-    /// The memory of the expert arena: none while every routed expert fits in memory, else what the plan leaves for them.
+    /// The Vulkan index of the adapter the planner computes this model on, or -1.
+    int gpuFor(Services& s, const model::ModelInfo& info, const plan::Request& request) {
+        const auto machines = s.machines();
+        return machines[plan::choose(info, machines, profiled(info, request)).selected].vulkanIndex;
+    }
+
+    /// The memory of the expert arena: while every routed expert fits in memory, what the device reads them in, if anything; else what the plan
+    /// leaves for them.
     std::uint64_t arenaOf(const plan::Plan& plan, const model::ModelInfo& info) {
-        if (plan.expertsSsd == 0) return 0;
+        if (plan.deviceArenaBytes > 0) return plan.deviceArenaBytes;
+        if (plan.expertsSsd == 0 || info.architecture.family == model::Family::mistralMixture) return 0;   // its engine reads the mapped files
         return std::max<std::uint64_t>(std::uint64_t{plan.expertsRam} * info.weights.bytesPerExpert, 1);
     }
 
     /// What the engine may take of a unified memory: what the plan found available, less what stays on the host (the
     /// embedding table and the expert arena). The result never exceeds a limit the caller gave the plan. 0, no cap, on the CPU alone and on an adapter with a memory of its own.
     std::uint64_t deviceLimit(Services& s, const model::ModelInfo& info, const plan::Plan& placement, int gpu, std::uint64_t arenaBytes) {
-        if (gpu < 0 || !s.machine().unified) return 0;
-        const std::uint64_t host = info.weights.embeddingBytes + arenaBytes;
+        if (gpu < 0 || !s.machineOn(gpu).unified) return 0;
+        // And what the plan charges to the pool that the engine does not count against its own budget.
+        // The attention cache of a mixture read by the dense engine is on the host, and its experts would take the room of it.
+        const bool          mixture = info.architecture.family == model::Family::mistralMixture;
+        const std::uint64_t host    = (mixture ? plan::reservedOnHost(placement, info) : info.weights.embeddingBytes + arenaBytes) + compute::transferBytes;
         const std::uint64_t pool = placement.ramBudget > host ? placement.ramBudget - host : 1;   // 1: nothing fits, which 0 would not say
         return std::min(pool, std::max<std::uint64_t>(placement.vramBudget, 1));   // vramBudget holds the caller's limit
     }
@@ -228,25 +282,45 @@ namespace {
         return gib > 0 ? static_cast<std::uint64_t>(std::min(gib, 1.0e6) * static_cast<double>(std::uint64_t{1} << 30)) : 0;
     }
 
-    /// What a model is loaded with: the choices, then what the planner says of the machine for the rest. `gpu` is the adapter
-    /// used when no setting names one.
-    engine::LoadOptions loadOptions(Services& s, const model::ModelInfo& info, const settings::Values& values, plan::Request request, int gpu) {
+    /// What a model is loaded with: the choices, then what the planner says of the machine for the rest, the adapter
+    /// included when no setting names one.
+    engine::LoadOptions loadOptions(Services& s, const model::ModelInfo& info, const settings::Values& values, plan::Request request) {
         engine::LoadOptions options;
-        options.gpu = gpu;
-        engine::apply(values, options);
         plan::apply(values, request);
+        options.gpu        = gpuFor(s, info, request);
+        options.wholeTrunk = settings::defaultWholeTrunk;
+        engine::apply(values, options);
         const auto placement = planFor(s, info, request, options.gpu);
+        if (options.gpu >= 0) options.deviceHostBytes = s.machineOn(options.gpu).sharedBytes;
+        // An adapter nobody named and that has no room at all is not opened.
+        if (placement.deviceUnusable && !values.has("device")) options.gpu = -1;
         if (const auto v = values.get("mtp"); !v.isString() || v.str() == "auto") options.drafter = placement.drafter;
         if (const auto saved = profile::load(profilePath(info.repository))) options.expertProfile = saved->weight;
-        if (!values.has("expertRamGiB")) options.expertArenaBytes = arenaOf(placement, info);
+        if (!values.has("expertRamGiB")) {
+            const bool forDevice         = placement.deviceArenaBytes > 0;
+            const bool usable            = !forDevice || (options.missingExperts != engine::MissingExperts::processor && !options.integerExperts && options.gpu >= 0);
+            options.expertArenaBytes     = usable ? arenaOf(placement, info) : 0;
+            options.expertArenaForDevice = forDevice && usable;
+        }
+        // Beside a card the drafter only pays with whole programs and an arena of every expert (docs/adr/0122), which the settings may refuse.
+        const bool readsAll = options.devicePrograms && options.missingExperts != engine::MissingExperts::processor && !options.integerExperts &&
+                              options.expertArenaBytes > 0;   // the plan knows whether it is large enough
+        if (const auto v = values.get("mtp"); options.gpu >= 0 && (!v.isString() || v.str() == "auto")) {
+            options.drafter          = options.drafter && readsAll;
+            options.drafterIfInPlace = true;   // the engine may still find that the device cannot read there, or that the processor is faster
+        }
         options.vramLimitBytes = deviceLimit(s, info, placement, options.gpu, options.expertArenaBytes);
         return options;
     }
 
+    /// The version of the runtime of an API beside Vulkan, opened when it was not; empty when there is none, or none that says.
+    std::string runtimeVersion(const std::string& api) { return api == "hip" ? hip::runtime().version : api == "cuda" ? cuda::runtime().version : std::string(); }
+
     /// The choice of the last search on this model that still applies to this machine, with its date; null when there is none.
     Json measuredChoice(Services& s, const model::ModelInfo& info) {
         const auto kept = records::load(records::pathOf(util::dataDirectory(), info.repository));
-        const auto now  = records::context(s.inventory, info, version(), bench::promptSet);
+        auto       now  = records::context(s.inventory, info, version(), bench::promptSet);
+        now.set("runtimes", records::runtimesOf(kept, runtimeVersion));
         for (auto record = kept.rbegin(); record != kept.rend(); ++record)
             if (const auto& choice = (*record)["result"]["choice"]; !choice.isNull() && records::stale((*record)["context"], now).empty())
                 return Json(choice).set("date", (*record)["date"]);
@@ -290,12 +364,29 @@ namespace {
     }
 
     Json describeModel(Services& s, const model::ModelInfo& info, const plan::Request& request, bool withPresets) {
-        const auto machine  = s.machine();
+        const auto machines = s.machines();
         const auto measured = profiled(info, request);
-        Json       out      = Json::object();
+        const auto choice   = plan::choose(info, machines, measured);
+        auto       chosen   = choice.plans[choice.selected];
+        // What cannot compute is said, rather than left out without a word.
+        for (const auto& a : hw::catalogue(s.inventory).accelerators)
+            if (!a.unavailable.empty()) chosen.notes.push_back(a.name + " n'est pas utilisé : " + a.unavailable + ".");
+        Json out = Json::object();
         out.set("info", model::toJson(info));
-        out.set("machine", plan::toJson(machine));
-        out.set("plan", plan::toJson(plan::place(info, machine, measured)));
+        out.set("machine", plan::toJson(machines[choice.selected]));
+        out.set("plan", plan::toJson(chosen));
+        Json considered = Json::array();
+        for (std::size_t i = 0; i < machines.size(); ++i)
+            considered.push(Json::object()
+                                .set("accelerator", machines[i].accelerator)
+                                .set("name", machines[i].hasGpu ? machines[i].gpuName : std::string("CPU"))
+                                .set("vulkanIndex", machines[i].vulkanIndex)
+                                .set("fits", choice.plans[i].fits)
+                                .set("tokensPerSecond", choice.plans[i].tokensPerSecond)
+                                .set("vramBytes", choice.plans[i].vramBytes)
+                                .set("ramBytes", choice.plans[i].ramBytes)
+                                .set("selected", i == choice.selected));
+        out.set("candidates", std::move(considered));
         if (withPresets) {
             Json presets = Json::array();
             for (const auto& preset : plan::presets()) {
@@ -308,6 +399,13 @@ namespace {
         return out;
     }
 
+    /// The memory domain of an accelerator of the catalogue.
+    std::string domainOf(const Services& s, const std::string& accelerator) {
+        const auto        catalogue = hw::catalogue(s.inventory);
+        const auto* const found     = hw::byId(catalogue, accelerator);
+        return found != nullptr ? found->domain : accelerator;
+    }
+
     Json runBenchmarks(Services& s) {
         const auto progress = [&](double base, double span) {
             return [&s, base, span](double fraction, const std::string& stage) {
@@ -317,13 +415,6 @@ namespace {
             };
         };
         const auto memory = hw::toJson(hw::benchMemory(s.inventory, progress(0.0, 0.25)));
-        Json       gpu;
-        const auto machine = s.machine();
-        for (const auto& g : s.inventory.gpus)
-            if (g.vulkanIndex >= 0 && g.name == machine.gpuName) {
-                gpu = hw::toJson(hw::benchGpuTransfer(g.vulkanIndex, progress(0.25, 0.25)));
-                break;
-            }
         // The storage that matters is the one holding the models: read a weight file when there is one.
         std::string target = s.hub->modelsDirectory();
         for (const auto& local : s.hub->localModels())
@@ -338,6 +429,32 @@ namespace {
                     break;
                 }
             }
+        // Every card is measured, the chosen one first: a route between two cards is made of the links of both. The
+        // throughputs are those of the chosen one.
+        Json                         gpu;
+        std::vector<hw::DirectedLink> links;
+        const auto                   machines = s.machines();
+        const auto                   loads    = hw::backgroundLoads(s.inventory, target);
+        const auto                   cards    = static_cast<double>(std::ranges::count_if(machines, [](const plan::Machine& m) { return m.vulkanIndex >= 0; }));
+        double                       done     = 0;
+        for (const auto& machine : machines) {
+            if (machine.vulkanIndex < 0) continue;
+            auto       beside    = loads;
+            beside.push_back(compute::deviceLoad(machine.vulkanIndex));
+            auto       transfers = hw::benchGpuTransfer(machine.vulkanIndex, progress(0.25 + 0.25 * done++ / cards, 0.25 / cards), beside);
+            const auto domain    = domainOf(s, machine.accelerator);
+            // An adapter on the memory of the processor has no link: its copies stay there.
+            if (domain != "host")
+                for (auto& link : transfers.links) {   // the probe knows the adapter by its queue, the catalogue by its domain
+                    if (link.from.empty()) link.from = domain;
+                    if (link.to.empty()) link.to = domain;
+                    links.push_back(std::move(link));
+                }
+            if (gpu.isObject()) continue;
+            gpu = hw::toJson(transfers);
+            gpu.set("accelerator", machine.accelerator).set("name", machine.gpuName);   // what the figures are those of
+        }
+        if (gpu.isObject()) gpu.set("links", hw::toJson(links));
         const auto disk    = hw::toJson(hw::benchDisk(target, std::uint64_t{4} << 30, progress(0.5, 0.4)));
         const auto experts = hw::toJson(hw::benchExperts(progress(0.9, 0.1)));
         {
@@ -364,11 +481,16 @@ namespace {
     settings::Context contextOf(Services& s, const model::ModelInfo* info) {
         settings::Context context;
         for (const auto& g : s.inventory.gpus) context.gpu = context.gpu || g.vulkanIndex >= 0;
+        context.hip     = hip::built();
+        context.metal   = metal::built();
+        context.cuda    = cuda::built();
+        context.d3d12   = d3d12::hasKernels();
         context.adapter = s.defaultGpu();
         context.cores   = s.inventory.cpu.physicalCores;
         context.threads = s.inventory.cpu.logicalCores;
         if (info) {
-            context.experts = info->architecture.moeLayers > 0;
+            context.placed  = info->architecture.family == model::Family::mistralMixture;
+            context.experts = info->architecture.moeLayers > 0 && !context.placed;
             context.drafter = info->architecture.drafter;
         }
         return context;
@@ -405,14 +527,20 @@ namespace {
         Json       warnings           = Json::array();
         if (local) {
             plan::Request request;
-            const auto    options = loadOptions(s, info, next, request, s.defaultGpu());
+            const auto    options = loadOptions(s, info, next, request);
             if (!loaded) inUse = engine::inUse(options), chosen = next, measuredInUse = measured;
             plan::apply(next, request);
             const auto placement = planFor(s, info, request, options.gpu);
             memory.set("fits", placement.fits).set("vramBytes", placement.vramBytes).set("ramBytes", placement.ramBytes).set("tokensPerSecond", placement.tokensPerSecond);
             if (!placement.fits)
                 for (const auto& note : placement.notes) warnings.push(note);
-            const double gib = static_cast<double>(std::uint64_t{1} << 30);
+            const double gib       = static_cast<double>(std::uint64_t{1} << 30);
+            const auto   catalogue = hw::catalogue(s.inventory);
+            if (const auto device = next.get("device"); device.isNumber() && device.asInt() >= 0) {
+                const auto* named = hw::byVulkanIndex(catalogue, static_cast<int>(device.asInt()));
+                if (named == nullptr) warnings.push("Aucun adaptateur Vulkan n'a l'indice " + std::to_string(device.asInt()) + " dans cette session.");
+                else if (!named->unavailable.empty()) warnings.push(named->name + " : " + named->unavailable + ".");
+            }
             for (const auto& g : s.inventory.gpus)
                 if (g.vulkanIndex == options.gpu && g.vramTotalBytes > 0 && next.get("vramGiB").asNumber(0) * gib > static_cast<double>(g.vramTotalBytes))
                     warnings.push("La mémoire de GPU demandée dépasse celle de " + g.name + ".");
@@ -432,6 +560,7 @@ namespace {
                           .set("source", named.has(id) ? "request" : manual.has(id) ? "manual" : measuredInUse["values"].contains(id) ? "measured" : "automatic")
                           .set("why", search["why"][id])
                           .set("effects", search["effects"][id])
+                          .set("unmeasured", search["unmeasured"][id])
                           .set("pendingReload", waits));
         }
         Json devices = Json::array();
@@ -505,6 +634,70 @@ namespace {
         s.history.add(recorder.record(stats, false), recorder.record(stats, true));
     }
 
+    /// Gives the engine the probe while a view asks for what it computes, and takes it back once none does: it costs a little of the
+    /// speed. `engineMutex` held, before a generation.
+    void followModel(Services& s) {
+        const bool wanted = util::seconds() < s.probeUntil && !s.probeRefused;
+        if (wanted == s.probed) return;
+        try {
+            s.engine->setProbe(wanted ? &s.probe : nullptr);
+            s.probed = wanted;
+        }
+        catch (const std::runtime_error&) {   // an engine without this view answers all the same
+            s.probeRefused = true;
+        }
+    }
+
+    /// The text of a token as JSON can carry it: a token may hold a part of a character, whose bytes are then shown as U+FFFD.
+    std::string shownText(std::string_view text) {
+        std::string out;
+        for (std::size_t at = 0; at < text.size();) {
+            const auto length = tools::utf8Length(text, at);
+            if (length == 0) out += "\xEF\xBF\xBD";
+            else out += text.substr(at, length);
+            at += std::max<std::size_t>(length, 1);
+        }
+        return out;
+    }
+
+    /// `engineMutex` held, or called by the generation that holds it, between two tokens.
+    Json readToken(Services& s, std::uint64_t opened, std::uint64_t position) {
+        constexpr std::size_t guesses = 5;
+        const auto            states  = s.probe.states(opened, position);
+        if (states.empty() || !s.engine) return Json::object().set("gone", true);
+        Json layers = Json::array();
+        for (const auto& layer : s.engine->readStates(states, guesses)) {
+            Json row = Json::array();
+            for (const auto& guess : layer) row.push(Json::object().set("text", shownText(s.engine->tokenizer().piece(guess.token, true))).set("probability", guess.probability));
+            layers.push(std::move(row));
+        }
+        return Json::object().set("layers", std::move(layers));
+    }
+
+    /// Answers the views that wait, as readToken(). A reading that fails only fails for the view.
+    void answerReadings(Services& s) {
+        if (!s.readingWanted) return;
+        std::vector<std::shared_ptr<Reading>> waiting;
+        {
+            const std::scoped_lock lock(s.mutex);
+            waiting.swap(s.readings);
+            s.readingWanted = false;
+        }
+        for (const auto& reading : waiting) {
+            Json answer;
+            try {
+                answer = readToken(s, reading->opened, reading->position);
+            }
+            catch (const std::exception& e) {
+                answer = Json::object().set("error", e.what());
+            }
+            const std::scoped_lock lock(s.mutex);
+            reading->answer = std::move(answer);
+            reading->done   = true;
+        }
+        s.readingDone.notify_all();
+    }
+
     /// Runs one generation on the loaded model, one at a time, and hands `sink` the events with whole characters only
     /// (a token may end in the middle of a UTF-8 character; control tokens arrive with an empty text). `sink` returns
     /// false to stop. Throws when no model is loaded.
@@ -554,6 +747,7 @@ namespace {
             const std::scoped_lock lock(s.mutex);
             engine::apply(s.engineValues, sampling);
         }
+        followModel(s);
         // The phases and figures of the request go to the panels of the interface, whoever asked (the interface or a client of the API).
         std::function<void(const std::string&)> events;
         {
@@ -571,8 +765,25 @@ namespace {
         publish(trace::Recorder::results(traceId, messages));
         std::string pending;   // bytes of an unfinished UTF-8 character
         engine::Stats stats;
+        // The spans of this generation, when they are asked for: the engine records into them until the end of this function.
+        // Declared after engineLock, so destroyed before it: the engine is detached while its slot is still held.
+        struct Tracing {
+            engine::Engine*                   engine = nullptr;
+            std::optional<timeline::Timeline> spans;
+            ~Tracing() {
+                if (engine != nullptr) engine->setTimeline(nullptr);
+            }
+            void into(trace::Recorder& recorder) const {
+                if (spans) recorder.attach(timeline::summarise(*spans));
+            }
+        } traced;
+        if (s.tracing) {
+            traced.engine = s.engine.get();
+            traced.engine->setTimeline(&traced.spans.emplace());
+        }
         try {
             stats = s.engine->generate(messages, sampling, [&](const engine::TokenEvent& event) {
+                answerReadings(s);
                 recorder.observe(s.engine->stats());
                 publish(recorder.feed(event, s.engine->tokenizer()));
                 pending += event.text;
@@ -601,6 +812,7 @@ namespace {
             engine::Stats failed;
             failed.stopReason  = "error";
             const auto closing = recorder.finish(failed);
+            traced.into(recorder);
             remember(s, recorder, failed);
             publish(closing);   // after the record is kept: a panel that refreshes at the end finds it
             const std::scoped_lock lock(s.mutex);
@@ -608,6 +820,7 @@ namespace {
             throw;
         }
         const auto closing = recorder.finish(stats);
+        traced.into(recorder);
         remember(s, recorder, stats);
         publish(closing);
         // A generation the user stopped asks for nothing.
@@ -674,6 +887,9 @@ namespace {
             s.promptWindow = 0;
         }
         s.engine.reset();
+        s.probe.open({});   // what it holds is of this model: a view must not show it for the next one
+        s.probed       = false;
+        s.probeRefused = false;
     }
 
     /// Makes `engine` the model the requests are answered with. `engineMutex` held.
@@ -703,13 +919,14 @@ namespace {
             s.engineStage    = "starting";
         }
         try {
-            const auto options = loadOptions(s, info, values, request, s.defaultGpu());
+            const auto options = loadOptions(s, info, values, request);
             auto       engine  = engine::load(info, options, [&](double fraction, const std::string& stage) {
                 const std::scoped_lock lock(s.mutex);
                 s.engineFraction = fraction;
                 s.engineStage    = stage;
             });
-            install(s, std::move(engine), info.repository, values, request, engine::inUse(options));
+            auto running = engine::inUse(options, *engine);
+            install(s, std::move(engine), info.repository, values, request, std::move(running));
             const std::scoped_lock lock(s.mutex);
             s.engineAsked    = explicitly;
             s.engineLoaded   = values;
@@ -739,37 +956,66 @@ namespace {
         plan::Request request;
         plan::apply(values, request);
         const auto device    = values.get("device");
-        const auto machine   = s.machine();
-        const auto placement = planFor(s, *info, request, device.isString() ? -1 : device.isNumber() ? static_cast<int>(device.asInt()) : s.defaultGpu());
+        const int  gpu       = device.isString() ? -1 : device.isNumber() ? static_cast<int>(device.asInt()) : gpuFor(s, *info, request);
+        const auto machine   = s.machineOn(gpu);
+        const auto placement = planFor(s, *info, request, gpu);
         const auto bytes     = static_cast<double>(placement.vramBytes + placement.ramBytes);
         return bench::expectedSeconds(level, 1, placement.tokensPerSecond, bytes / (std::max(machine.ssdGBps, 0.5) * 1.0e9));
+    }
+
+    /// What a paired comparison asks beyond the first configuration.
+    struct Comparison {
+        std::vector<std::string> against;
+        bench::Protocol          protocol;
+        std::string              workload = {};   // a file of the quality gates: what the two compute is compared, not their speeds
+        quality::Options         gates    = {};
+        std::string              answers  = {};   // a file of answers the first configuration judges, instead of a comparison
+    };
+
+    /// Where paired results are kept, apart from the results the interface shows.
+    std::filesystem::path pairedPath(const std::string& repository) {
+        return records::pathOf(util::dataDirectory(), repository).replace_extension(".paired.json");
     }
 
     /// Measures configurations of a local model (lm.bench). The model in memory is put away meanwhile and loaded again
     /// afterwards. `told` and `cancelled` are for a caller of its own, besides the telemetry and cancelBenchmark.
     Json runBenchmark(Services& s, const std::string& repository, const std::string& levelName, const std::vector<settings::Values>& asked, bool reference, bool optimising, bool estimateOnly,
-                      const std::function<void(double, const std::string&)>& told, const std::function<bool()>& cancelled) {
+                      const std::function<void(double, const std::string&)>& told, const std::function<bool()>& cancelled, const Comparison* comparison = nullptr) {
         const bool       mock = repository == mockRepository && !s.mockTokenizer.empty();
         model::ModelInfo info;
         if (!mock && !s.hub->findLocal(repository, info)) throw std::runtime_error(repository + " is not on this machine");
         const auto level = bench::level(levelName);
+        std::optional<quality::Workload> workload;   // read before the model in memory is put away
+        std::vector<quality::Answer>     answers;
+        Json                             answered;
+        if (comparison != nullptr && !comparison->workload.empty()) {
+            const auto content = util::readFile(comparison->workload);
+            if (!content) throw std::runtime_error(comparison->workload + " cannot be read");
+            workload = quality::parse(Json::parse(*content));
+            if (!comparison->answers.empty()) {
+                const auto given = util::readFile(comparison->answers);
+                if (!given) throw std::runtime_error(comparison->answers + " cannot be read");
+                answered = Json::parse(*given);
+                answers  = quality::parseAnswers(answered, *workload);
+            }
+        }
         std::vector<settings::Values> configurations;
         if (reference) configurations.push_back(referenceConfiguration());
         // Nothing asked: what LocalMind would do, the measured choice included.
         const std::vector<settings::Values> what = asked.empty() ? std::vector<settings::Values>{withMeasured(s, info, askedOf(repository, {})).first} : asked;
         for (const auto& values : what)
             if (!optimising && (configurations.empty() || configurations.front().toJson().dump() != values.toJson().dump())) configurations.push_back(values);
-        settings::Context context;
-        for (const auto& g : s.inventory.gpus) context.gpu = context.gpu || g.vulkanIndex >= 0;
-        context.adapter = s.defaultGpu();
-        context.cores   = s.inventory.cpu.physicalCores;
-        context.threads = s.inventory.cpu.logicalCores;
-        context.experts = mock || info.architecture.moeLayers > 0;
-        context.drafter = mock || info.architecture.drafter;
+        settings::Context context = contextOf(s, mock ? nullptr : &info);
+        if (optimising && !mock)
+            context.nativeApis = [](int adapter) {
+                std::vector<std::string> names;
+                for (const auto api : compute::nativeApis(adapter)) names.emplace_back(compute::nameOf(api));
+                return names;
+            };
         // A search tries about one configuration for each value it may compare: what the progress is counted against.
         std::size_t searched = 1;
         for (const auto& setting : settings::all())
-            if (settings::unavailable(setting, context).empty()) searched += settings::candidates(setting, context).size();
+            if (settings::unavailable(setting, context).empty()) searched += settings::candidates(setting, context, asked.empty() ? Json() : asked.front().get("device")).size();
 
         // Announced before anything is loaded, from what the placement plan expects of each: an estimate, and said to be one.
         double expected = 0;
@@ -843,13 +1089,53 @@ namespace {
             }
         }};
 
-        const bench::Loader load = [&](const settings::Values& values) {
+        Json                runtimes = Json::object();   // those that drove a device here, for the record
+        const bench::Loader load     = [&](const settings::Values& values) {
             if (mock) return bench::Loaded{engine::loadMock(s.mockTokenizer), Json::object()};
-            const auto options = loadOptions(s, info, values, {}, s.defaultGpu());
-            return bench::Loaded{engine::load(info, options), engine::inUse(options)};
+            const auto options = loadOptions(s, info, values, {});
+            auto       loaded  = engine::load(info, options);
+            auto       running = engine::inUse(options, *loaded);
+            if (const auto api = running["deviceApi"].asString(); !runtimeVersion(api).empty()) runtimes.set(api, runtimeVersion(api));
+            return bench::Loaded{std::move(loaded), std::move(running)};
+        };
+        const auto measuredIn = [&] {
+            auto context = records::context(s.inventory, info, version(), bench::promptSet);
+            return runtimes.members().empty() ? context : context.set("runtimes", runtimes);
         };
         const auto stop   = [&] { return s.stopBenchmark.load() || s.shuttingDown.load() || (cancelled && cancelled()); };
         Json       result;
+        if (comparison != nullptr) {
+            const auto first  = asked.empty() ? what.front() : asked.front();
+            auto       second = first;
+            for (const auto& assignment : comparison->against) second.parse(assignment);
+            if (workload) {
+                if (answers.empty()) result = quality::compare(first, second, *workload, load, {tell, stop, {}}, comparison->gates);
+                else {
+                    result = quality::judge(first, *workload, answers, load, {tell, stop, {}});
+                    result.set("arms", answered["arms"]).set("answersTo", answered["workloadSha256"]);   // who answered, and to what, as the file says it
+                }
+                result.set("repository", repository).set("date", records::timestamp()).set("context", measuredIn());
+                restore.now();
+                if (!restoreError.empty()) result.set("restoreError", restoreError);
+                return result;
+            }
+            const auto evict = [&] {
+                bool dropped = !mock && !info.shards.empty();
+                for (const auto& shard : info.shards) dropped = io::dropCached((std::filesystem::path(info.directory) / shard).string()) && dropped;
+                return dropped;
+            };
+            result = bench::compare(first, second, comparison->protocol, level, load, {tell, stop, evict});
+            result.set("repository", repository);
+            if (!mock && result["measuredPairs"].asInt() > 0) {
+                const auto date = records::timestamp();
+                const auto kept = records::append(pairedPath(repository),
+                                                  Json::object().set("date", date).set("context", measuredIn()).set("result", result));
+                result.set("date", date).set("saved", kept);
+            }
+            restore.now();
+            if (!restoreError.empty()) result.set("restoreError", restoreError);
+            return result;
+        }
         if (optimising) {
             bench::Session session(level, load, {tell, stop}, configurations.size() + searched);
             Json           measured = Json::array();
@@ -870,7 +1156,7 @@ namespace {
         if (!mock && std::ranges::any_of(measured, [](const Json& c) { return !c.contains("error"); })) {
             const auto date = records::timestamp();
             const auto kept = records::append(records::pathOf(util::dataDirectory(), repository),
-                                              Json::object().set("date", date).set("context", records::context(s.inventory, info, version(), bench::promptSet)).set("result", result));
+                                              Json::object().set("date", date).set("context", measuredIn()).set("result", result));
             result.set("date", date).set("saved", kept);
         }
 
@@ -889,6 +1175,10 @@ namespace {
                 .set("machine", plan::toJson(s.machine()))
                 .set("modelsDirectory", s.hub->modelsDirectory());
         }
+        if (method == "hip") return hip::report(hip::runtime(), s.inventory);
+        if (method == "cuda") return cuda::report(cuda::runtime(), s.inventory);
+        if (method == "d3d12") return d3d12::report(d3d12::runtime(), s.inventory);
+        if (method == "metal") return metal::report(metal::runtime());
         if (method == "bench") {
             {
                 const std::scoped_lock lock(s.mutex);
@@ -970,12 +1260,45 @@ namespace {
             model::ModelInfo info;
             // A model that is gone keeps its results, all of them out of date.
             if (!s.hub->findLocal(repository, info)) info.repository = repository;
-            const auto now = records::context(s.inventory, info, version(), bench::promptSet);
-            return Json::object().set("repository", repository).set("records", records::withStaleness(records::load(records::pathOf(util::dataDirectory(), repository)), now));
+            auto       now    = records::context(s.inventory, info, version(), bench::promptSet);
+            const auto kept   = records::load(records::pathOf(util::dataDirectory(), repository));
+            const auto paired = records::load(pairedPath(repository));
+            auto       all    = kept;
+            all.insert(all.end(), paired.begin(), paired.end());
+            now.set("runtimes", records::runtimesOf(all, runtimeVersion));
+            return Json::object().set("repository", repository).set("records", records::withStaleness(kept, now)).set("paired", records::withStaleness(paired, now));
         }
         if (method == "cancelBenchmark") {
             s.stopBenchmark = true;
             return Json::object().set("cancelling", s.benchmarking.load());
+        }
+        if (method == "timeline") {   // {enabled}: the generations that follow say where their time went
+            s.tracing = arguments["enabled"].asBool(false);
+            return Json::object().set("enabled", s.tracing.load());
+        }
+        if (method == "modelReading") {   // {opened, position}
+            const auto number  = [&](const char* name) { return static_cast<std::uint64_t>(std::max(arguments[name].asNumber(), 0.0)); };
+            auto       reading = std::make_shared<Reading>();
+            reading->opened = number("opened"), reading->position = number("position");
+            const double until = util::seconds() + 3;   // a prompt being read answers nobody: the view asks again
+            while (util::seconds() < until && !s.shuttingDown) {
+                if (std::unique_lock engineLock(s.engineMutex, std::try_to_lock); engineLock) {
+                    {   // the engine became free while the reading was in the queue: no later generation is to answer it
+                        const std::scoped_lock lock(s.mutex);
+                        std::erase(s.readings, reading);
+                        if (reading->done) return reading->answer;
+                    }
+                    return readToken(s, reading->opened, reading->position);
+                }
+                std::unique_lock lock(s.mutex);
+                if (std::ranges::find(s.readings, reading) == s.readings.end()) s.readings.push_back(reading);
+                s.readingWanted = true;
+                s.readingDone.wait_for(lock, std::chrono::milliseconds(50), [&] { return reading->done; });
+                if (reading->done) return reading->answer;
+            }
+            const std::scoped_lock lock(s.mutex);
+            std::erase(s.readings, reading);
+            return reading->done ? reading->answer : Json::object().set("busy", true);
         }
         if (method == "history") {   // {includeText}: the last requests, oldest first
             return Json::object().set("records", s.history.list(arguments["includeText"].asBool(false)));
@@ -1085,6 +1408,10 @@ namespace {
                 std::unique_lock lock(s.mutex);
                 if (s.wake.wait_for(lock, std::chrono::milliseconds(500), [&] { return s.stopping; })) return;
             }
+            {   // nobody looks at them any more; under the lock a view renews with, not to forget what it has just asked for
+                const std::scoped_lock lock(s.mutex);
+                if (util::seconds() > s.statesUntil) s.probe.keepStates(0);
+            }
             const auto sample = s.sampler->sample();
             Json       document = Json::object();
             document.set("sample", hw::toJson(sample));
@@ -1110,6 +1437,130 @@ namespace {
 
 }   // namespace
 
+namespace {
+    std::string recordingText(const std::string& path) {
+        const auto file = util::readFile(path);
+        if (!file) throw std::runtime_error("cannot read " + path);
+        return std::string(file->begin(), file->end());
+    }
+}   // namespace
+
+std::string replayRoutes(const std::string& file) {
+    try {
+        return routes::replay(recordingText(file)).toJson().dump();
+    }
+    catch (const std::exception& e) {
+        return Json::object().set("error", e.what()).dump();
+    }
+}
+
+namespace {
+    /// The weight files a command about reads is given: a file, a model directory, or a model of this machine.
+    std::vector<std::string> weightFiles(const std::string& name) {
+        namespace fs = std::filesystem;
+        const fs::path  target(std::u8string(name.begin(), name.end()));
+        std::error_code ignored;
+        if (fs::is_regular_file(target, ignored)) return {name};
+        model::ModelInfo info;
+        if (fs::is_directory(target, ignored)) info = model::inspectDirectory(name);
+        else if (!services || !services->hub->findLocal(name, info)) throw std::runtime_error(name + " is no file, no directory and no model of this machine");
+        if (info.shards.empty()) throw std::runtime_error("no weight file in " + name);
+        return info.shards;
+    }
+}   // namespace
+
+std::string readCapability(const std::string& target) {
+    try {
+        const auto shards = weightFiles(target);
+        Json       files  = Json::array();
+        std::string largest;
+        std::uint64_t most = 0;
+        for (const auto& path : shards) {
+            const auto file = readcaps::probe(path);
+            if (file.bytes >= most) most = file.bytes, largest = path;
+            files.push(readcaps::toJson(file));
+        }
+        Json times = Json::array();
+        for (const auto& l : readcaps::latencies(largest, {4096, 65536, 1 << 20, 3342336}, {1, 2, 4, 8}, 64)) times.push(readcaps::toJson(l));
+        // Where the bytes may go: the memories of this machine and the adapters that allocate from them, each listed once.
+        Json out = Json::object().set("files", std::move(files)).set("latencies", std::move(times)).set("hardware", hw::toJson(hw::catalogue(hw::probe())));
+        if (const auto limit = readcaps::lockLimit()) {
+            out.set("lockedMemoryLimit", limit->unlimited ? Json("unlimited") : Json(limit->bytes));
+            if (limit->upperBound) out.set("lockedMemoryLimitIsUpperBound", true);
+        }
+        if (const auto set = readcaps::workingSet()) out.set("workingSet", Json::object().set("minimumBytes", set->minimum).set("maximumBytes", set->maximum));
+        return out.dump();
+    }
+    catch (const std::exception& e) {
+        return Json::object().set("error", e.what()).dump();
+    }
+}
+
+std::string readBenchmark(const ReadBenchmarkOptions& options) {
+    try {
+        const auto shards = weightFiles(options.target);
+        readbench::Workload workload;
+        if (options.recording.empty()) {
+            readbench::Synthetic shape;
+            shape.bursts = options.bursts;
+            if (options.gapSeconds >= 0) shape.gapSeconds = options.gapSeconds;
+            workload = readbench::synthetic(shards, shape);
+        }
+        else
+            workload = readbench::recorded(recordingText(options.recording), shards, options.gapSeconds);
+        if (options.byPosition) readbench::byPosition(workload);
+        readbench::Options how;
+        how.only        = options.routes;
+        how.passes      = options.passes;
+        how.loadThreads = options.loadThreads;
+        how.keepAwake   = options.keepAwake;
+        how.verify      = options.verify;
+        return readbench::run(workload, how).dump();
+    }
+    catch (const std::exception& e) {
+        return Json::object().set("error", e.what()).dump();
+    }
+}
+
+std::string arenaPaging(const std::string& target, unsigned long long arenaMib, unsigned long long pressureMib) {
+    try {
+        readbench::Synthetic shape;
+        shape.bursts = 1;
+        readbench::Paging how;
+        how.arenaBytes    = arenaMib << 20;
+        how.pressureBytes = pressureMib << 20;
+        return readbench::arenaPaging(readbench::synthetic(weightFiles(target), shape), how).dump();
+    }
+    catch (const std::exception& e) {
+        return Json::object().set("error", e.what()).dump();
+    }
+}
+
+std::string scheduleRoutes(const std::string& file) {
+    try {
+        return readsched::analyse(recordingText(file)).dump();
+    }
+    catch (const std::exception& e) {
+        return Json::object().set("error", e.what()).dump();
+    }
+}
+
+std::string cudaCopies(unsigned long long mib) {
+    const auto& runtime = cuda::runtime();
+    return cuda::copiesReport(runtime, cuda::copies(runtime, mib << 20)).dump();
+}
+
+std::string hostImport(unsigned long long arenaMib) {
+    Json adapters = Json::array();
+    for (const auto& gpu : hw::enumerateVulkan()) {
+        Json one = hw::toJson(hw::probeHostImport(gpu.vulkanIndex, arenaMib << 20));
+        one.set("name", gpu.name);
+        adapters.push(std::move(one));
+    }
+    if (adapters.size() == 0) return Json::object().set("error", hw::vulkanUnavailable()).dump();
+    return Json::object().set("adapters", std::move(adapters)).dump();
+}
+
 std::string run(const RunOptions& options, const std::function<void(const std::string&, bool)>& out, const std::function<void(double, const std::string&)>& progress) {
     if (!services) return R"({"error":"services not started"})";
     try {
@@ -1118,12 +1569,14 @@ std::string run(const RunOptions& options, const std::function<void(const std::s
         settings::Values values;
         for (const auto& assignment : options.settings) values.parse(assignment);
         const auto effective = withMeasured(*services, info, askedOf(info.repository, values)).first;
-        const auto load      = loadOptions(*services, info, effective, {}, services->defaultGpu());
-        const auto model = engine::load(info, load, progress);
+        const auto load      = loadOptions(*services, info, effective, {});
+        const auto loading   = util::seconds();
+        const auto model     = engine::load(info, load, progress);
         // One prompt is all this run has: the caches are filled before it rather than beside it.
         if (progress) progress(1.0, "filling the expert caches from the profile");
         while (model->warm(64)) {
         }
+        const double             loadSeconds = util::seconds() - loading;
         std::vector<ChatMessage> messages;
         if (!options.system.empty()) messages.push_back({"system", options.system});
         messages.push_back({"user", options.prompt});
@@ -1140,12 +1593,31 @@ std::string run(const RunOptions& options, const std::function<void(const std::s
         sampling.seed            = options.seed;
         sampling.reasoningEffort = options.reasoningEffort;
         engine::apply(effective, sampling);
-        const auto stats = model->generate(messages, sampling, [&](const engine::TokenEvent& event) {
+        std::optional<routes::FixedRoutes> followed;
+        if (!options.followRoutes.empty()) {
+            followed.emplace(recordingText(options.followRoutes));
+            model->setFixedRoutes(&*followed);
+        }
+        routes::Recorder recorder;
+        if (!options.recordRoutes.empty()) model->setRouteRecorder(&recorder);
+        bench::CallerMeter caller;
+        const auto         stats = model->generate(messages, sampling, [&](const engine::TokenEvent& event) {
+            caller.token();
             if (out) out(event.text, event.reasoning);
             return true;
         });
+        const Json waited = caller.report();   // before anything that is not the generation
+        model->setRouteRecorder(nullptr);
         profile::record(profilePath(info.repository), model->expertUsage());
-        return engine::toJson(stats).set("engine", model->description()).dump();
+        Json result = engine::toJson(stats).set("engine", model->description()).set("loadSeconds", loadSeconds).set("caller", waited);
+        if (followed) result.set("fixedRoutes", followed->agreement().toJson());
+        if (!options.recordRoutes.empty()) {
+            std::ofstream file(std::filesystem::path(std::u8string(options.recordRoutes.begin(), options.recordRoutes.end())), std::ios::binary | std::ios::trunc);
+            file << recorder.text();
+            if (!file) throw std::runtime_error("cannot write " + options.recordRoutes);
+            result.set("recordedRoutes", Json::object().set("file", options.recordRoutes).set("events", recorder.lines().size() - 1).set("dropped", recorder.dropped()));
+        }
+        return result.dump();
     }
     catch (const std::exception& e) {
         return Json::object().set("error", e.what()).dump();
@@ -1353,6 +1825,20 @@ std::string benchmark(const BenchmarkOptions& options, const std::function<void(
             auto& values = configurations.emplace_back();
             for (const auto& assignment : options.settings) values.parse(assignment);
         }
+        if (!options.answers.empty() && (options.quality.empty() || !options.against.empty() || !options.prompts.empty() || options.noTasks))
+            throw std::runtime_error("--judge reads the answers to the workload of --quality with one configuration: it goes with neither --against, --only nor --no-tasks");
+        if (!options.quality.empty()) {
+            if (options.optimise || options.traceOverhead) throw std::runtime_error("--quality compares the settings with those of --against, and nothing else");
+            // The same settings on both sides are allowed: that is how the noise of a configuration against itself is known.
+            const Comparison comparison{options.against, {}, options.quality, {options.prompts, !options.noTasks}, options.answers};
+            return runBenchmark(*services, options.repository, options.level, configurations, false, false, false, progress, cancelled, &comparison).dump();
+        }
+        if (!options.against.empty() || options.traceOverhead) {
+            if (options.optimise) throw std::runtime_error("a comparison of two configurations does not search: leave out --optimise");
+            const Comparison comparison{options.against,
+                                        {.pairs = options.pairs, .traceSecond = options.traceOverhead, .withImage = options.withImage, .fixedRoutes = options.fixedRoutes}};
+            return runBenchmark(*services, options.repository, options.level, configurations, false, false, false, progress, cancelled, &comparison).dump();
+        }
         return runBenchmark(*services, options.repository, options.level, configurations, options.reference, options.optimise, false, progress, cancelled).dump();
     }
     catch (const std::exception& e) {
@@ -1407,6 +1893,8 @@ void start(const Options& options) {
         s.promptTokenizer   = std::make_shared<const Tokenizer>(s.engine->tokenizer());
         s.promptWindow      = s.engine->contextWindow();
     }
+    for (const auto& m : s.machines())
+        if (!m.vramKnown && m.vulkanIndex >= 0) s.reserved[m.vulkanIndex] = hw::deviceBudget(m.vulkanIndex).bytes;
     if (const auto saved = util::readFile(s.benchFile())) {
         try {
             const Json all = Json::parse(*saved);
@@ -1486,6 +1974,75 @@ void call(const std::string& method, const std::string& arguments, std::function
         services->queue.emplace_back([method, arguments, done = std::move(done)] { done(execute(*services, method, arguments)); });
     }
     services->queued.notify_one();
+}
+
+ModelNews modelNews(double opened, double serial) {
+    ModelNews out;
+    out.state = "none";
+    if (!services) return out;
+    constexpr double      lease = 10;    // seconds: a page hidden by the system may ask only once per second
+    constexpr std::size_t limit = 128;   // tokens per answer, about half a megabyte
+    auto&                 s     = *services;
+    s.probeUntil                = util::seconds() + lease;
+    {
+        const std::scoped_lock lock(s.mutex);
+        if (!s.engineRepository.empty()) out.state = s.probed ? "following" : s.probeRefused ? "unsupported" : "waiting";
+    }
+    const auto known = [](double value) { return value > 0 ? static_cast<std::uint64_t>(value) : 0; };   // a page sends any number
+    const auto news  = s.probe.since(known(opened), known(serial), limit);
+    out.opened       = static_cast<double>(news.opened);
+    out.serial       = static_cast<double>(news.serial);
+    out.more         = news.more;
+    out.first        = static_cast<double>(news.first);
+    out.end          = static_cast<double>(news.end);
+    out.layers       = static_cast<std::uint32_t>(news.shape.layers);
+    out.streams      = static_cast<std::uint32_t>(news.shape.streams);
+    out.routedLayers = static_cast<std::uint32_t>(news.shape.routedLayers);
+    out.expertsPerToken = static_cast<std::uint32_t>(news.shape.expertsPerToken);
+    out.experts         = static_cast<std::uint32_t>(news.shape.experts);
+    for (const auto& token : news.tokens) {
+        out.positions.push_back(static_cast<double>(token.position));
+        out.norms.insert(out.norms.end(), token.norms.begin(), token.norms.end());
+        out.chosen.insert(out.chosen.end(), token.experts.begin(), token.experts.end());
+        out.weights.insert(out.weights.end(), token.weights.begin(), token.weights.end());
+    }
+    return out;
+}
+
+ModelCloud modelCloud(double layer, double opened, double serial) {
+    ModelCloud out;
+    out.state = "none";
+    if (!services) return out;
+    constexpr double        lease = 10;                          // seconds, as modelNews()
+    constexpr std::uint64_t bytes = std::uint64_t{128} << 20;    // 273 tokens of Mistral 5 Nano
+    auto&                   s     = *services;
+    {
+        const std::scoped_lock lock(s.mutex);
+        s.statesUntil = util::seconds() + lease;
+        s.probe.keepStates(bytes);
+        if (!s.engineRepository.empty()) out.state = s.probed ? "following" : s.probeRefused ? "unsupported" : "waiting";
+    }
+    out.capacity = static_cast<std::uint32_t>(s.probe.stateCapacity());
+    if (s.probed && out.capacity == 0) out.state = "unsupported";
+    const auto whole = [](double value) { return value > 0 && value < 1e15 ? static_cast<std::uint64_t>(value) : 0; };   // a page sends any number
+    auto       cloud = s.probe.cloud(static_cast<std::size_t>(whole(layer)), whole(opened), whole(serial));
+    out.same         = cloud.same;
+    out.opened   = static_cast<double>(cloud.opened);
+    out.serial   = static_cast<double>(cloud.serial);
+    out.share    = cloud.share;
+    out.positions.assign(cloud.positions.begin(), cloud.positions.end());
+    out.x        = std::move(cloud.x);
+    out.y        = std::move(cloud.y);
+    Json words   = Json::array();
+    for (const auto& word : cloud.words) words.push(shownText(word));
+    out.words    = words.dump();
+    return out;
+}
+
+std::string load(const std::string& repository, const std::vector<std::string>& assignments) {
+    settings::Values values;
+    for (const auto& assignment : assignments) values.parse(assignment);
+    return Json::parse(callNow("load", Json::object().set("repository", repository).set("settings", values.toJson()).dump()))["error"].asString();
 }
 
 std::string callNow(const std::string& method, const std::string& arguments) {

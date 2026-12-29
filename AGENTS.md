@@ -9,11 +9,15 @@ sont dans [docs/adr](docs/adr) ; les spécifications du modèle sont dans [docs/
 ```sh
 cmake -S . -B build -G Ninja
 cmake --build build
-ctest --test-dir build --output-on-failure
+ctest --test-dir build --output-on-failure -j 4
 ```
 
 - Il faut CMake ≥ 3.31, Ninja et un compilateur qui analyse les modules C++23 : GCC 16, Clang 20+ (celui de Homebrew sous
   macOS) ou MSVC 19.40+. Le SDK Vulkan est facultatif (`-DLOCALMIND_VULKAN=OFF` pour s'en passer).
+- `-DLOCALMIND_HIP=ON` (Linux) ajoute le backend HIP des cartes AMD : il demande les en-têtes de HIP 7 (`libamdhip64-dev`), pas le runtime, qui est
+  ouvert à l'exécution s'il est là (ADR 0060). `localmind --hip` dit ce qu'il montre.
+- `-DLOCALMIND_CUDA=ON` (Linux, Windows) ajoute le backend CUDA des cartes NVIDIA : il demande le kit CUDA 12 ou 13 pour construire, et le pilote
+  seul pour s'exécuter (ADR 0077). `localmind --cuda` dit ce qu'il montre.
 - `-DLOCALMIND_NATIVE=OFF` retire `-march=native` : c'est ce que fait la CI, pour que les binaires ne dépendent pas du processeur du poste qui les a construits.
 - WebFront est pris dans `../WebFront` s'il existe, sinon téléchargé. cppmcache sert de cache de compilation s'il est trouvé.
 - Des contrôles s'ajoutent quand leur variable d'environnement est donnée : `LOCALMIND_TEST_TEKKEN=<tekken.json>` (le tokenizer
@@ -23,7 +27,8 @@ ctest --test-dir build --output-on-failure
   de Kio aux poids aléatoires. Ses scénarios comparent les chemins du moteur entre eux, jamais une réponse à un texte attendu.
 - La fenêtre native se vérifie à part, avec un écran et un moteur web : `build/localmind_window_check --mock-model <tekken.json>`
   (ou `--model <owner/name>`) l'ouvre, y tient une conversation, la redimensionne, la capture dans `window-check/` et la ferme.
-  La CI le fait sur les trois systèmes (sous Linux avec `xvfb-run`).
+  La CI le fait sur les trois systèmes (sous Linux avec `xvfb-run`). Sous macOS, `LOCALMIND_TEST_DISCREET_WINDOW=1` la rend
+  invisible et laisse le clavier à qui utilise la machine : le runner local le demande.
 - Aucun test ne doit exiger un GPU : sans périphérique Vulkan, ce qui en dépend est ignoré. `LOCALMIND_TEST_SOFTWARE_GPU=1` les fait
   tourner sur lavapipe (`VK_DRIVER_FILES=/usr/share/vulkan/icd.d/lvp_icd.json`, paquet `mesa-vulkan-drivers`) et échoue s'il n'en trouve pas ; la CI le fait sous Linux.
 
@@ -73,6 +78,8 @@ acceptée : écrivez-en une qui la remplace. Voir [docs/adr/README.md](docs/adr/
 - Les messages de commit sont en anglais, à l'impératif, une ligne courte qui dit ce que le changement fait, puis un paragraphe qui dit pourquoi. Les pull requests et les tickets sont en anglais aussi.
 - **Aucune attribution à un outil d'IA** nulle part : ni dans les commits (`Co-Authored-By`), ni dans les titres et descriptions de pull requests, ni dans les commentaires. Le contrôle « No AI Attribution » de la CI le refuse.
 - Une pull request n'est fusionnée que quand toutes les vérifications de la CI sont vertes : construction et tests sur Linux (GCC 16), Windows (MSVC) et macOS (Clang), client OpenAI contre l'API, absence d'attribution.
+- Quand GitHub ne donne aucun runner au job macOS d'une pull request pendant trois minutes, le Mac où son auteur a lancé
+  `tools/macos-runner/install.sh` le prend, pour ses seules pull requests (ADR 0065). Son journal est dans `~/.localmind-runner/serve.log`.
 - Ne poussez jamais directement sur `develop` ou `main`, et ne réécrivez pas l'historique d'une branche déjà fusionnée.
 
 ## Ne pas faire

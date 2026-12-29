@@ -176,7 +176,8 @@ const Scenario scriptedModel{"The scripted model through the assembler of the AP
             expect(assembler.reasoning() == "Looking at: Hello there." && streamedReasoning == assembler.reasoning(), "the reasoning is kept apart");
             const auto whole = lm::openai::completion("chatcmpl-x", 1, "m", assembler, stats);
             expect(whole["choices"].items()[0]["message"]["reasoning_content"].asString() == assembler.reasoning() && whole["choices"].items()[0]["finish_reason"].asString() == "stop" &&
-                      whole["usage"]["total_tokens"].asInt() == whole["usage"]["prompt_tokens"].asInt() + whole["usage"]["completion_tokens"].asInt(),
+                      whole["usage"]["total_tokens"].asInt() == whole["usage"]["prompt_tokens"].asInt() + whole["usage"]["completion_tokens"].asInt() &&
+                      whole["usage"]["prompt_tokens_details"]["cached_tokens"].isNumber(),
                   "the completion carries the message, the finish reason and the usage");
             lm::engine::SamplingOptions limited;
             limited.maxTokens = 3;

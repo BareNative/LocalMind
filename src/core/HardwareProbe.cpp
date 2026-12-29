@@ -493,6 +493,19 @@ namespace {
         return std::nullopt;
     }
 
+    /// The address of the topmost PCI device above an adapter: the root port it hangs from.
+    std::string rootPortOf(DEVINST node) {
+        std::optional<DEVINST> top;
+        for (DEVINST parent = 0; CM_Get_Parent(&parent, node, 0) == CR_SUCCESS && isPci(parent); node = parent) top = parent;
+        if (!top) return {};
+        const auto bus     = deviceNumberProperty(*top, DEVPKEY_Device_BusNumber);
+        const auto address = deviceNumberProperty(*top, DEVPKEY_Device_Address);
+        if (!bus || !address) return {};
+        char text[32];
+        std::snprintf(text, sizeof text, "%04x:%02x:%02x.%x", *bus >> 8, *bus & 0xFF, *address >> 16, *address & 0xFFFF);
+        return text;
+    }
+
     /// The disk of the tree that is PhysicalDrive<number>.
     std::optional<DEVINST> diskDevice(DWORD number) {
         GUID  disks  = GUID_DEVINTERFACE_DISK;
@@ -597,9 +610,25 @@ namespace {
     }
 #endif
 
-    /// Merges the adapters seen by Vulkan (names, memory heaps, features) into the ones found by the system probe.
-    void mergeVulkan(std::vector<Gpu>& gpus) {
+    View viewOf(const Gpu& gpu, const char* api) {
+        View view;
+        view.api         = api;
+        view.index       = gpu.vulkanIndex;
+        view.name        = gpu.name;
+        view.driver      = gpu.driver;
+        view.kind        = gpu.kind;
+        view.identity    = {gpu.uuid, gpu.luid, gpu.nodeMask, gpu.pciAddress, {}, gpu.vendorId, gpu.deviceId};
+        view.localBytes  = gpu.vramTotalBytes;
+        view.sharedBytes = gpu.sharedTotalBytes;
+        return view;
+    }
+
+    /// Merges the adapters seen by Vulkan (names, memory heaps, features) into the ones found by the system probe. `views`
+    /// keeps each of them as it was told.
+    void mergeVulkan(std::vector<Gpu>& gpus, std::vector<View>& views) {
         auto vulkan = enumerateVulkan();
+        for (const auto& g : gpus) views.push_back(viewOf(g, "system"));
+        for (const auto& v : vulkan) views.push_back(viewOf(v, "vulkan"));
         for (auto& v : vulkan) {
             if (v.kind == GpuKind::software) continue;
             auto match = std::find_if(gpus.begin(), gpus.end(), [&](const Gpu& g) {
@@ -613,6 +642,9 @@ namespace {
             match->kind               = v.kind;
             match->apiVersion         = v.apiVersion;
             match->vulkanIndex        = v.vulkanIndex;
+            match->uuid               = v.uuid;
+            match->luid               = v.luid;
+            match->nodeMask           = v.nodeMask;
             match->fp16               = v.fp16;
             match->int8               = v.int8;
             match->int16              = v.int16;
@@ -732,14 +764,31 @@ Inventory probe() {
     if (cpu.physicalCores == 0) cpu.physicalCores = cpu.logicalCores;
     if (cpu.name.empty()) cpu.name = cpu.architecture + " processor";
 
-    mergeVulkan(inventory.gpus);
+    mergeVulkan(inventory.gpus, inventory.views);
+    inventory.vulkanUnavailable = vulkanUnavailable();
 #if defined(_WIN32)
     for (auto& gpu : inventory.gpus)   // the adapters come from Vulkan here: their link is found by their PCI address
         if (const auto node = pciDevice(gpu.pciAddress)) {
             Link link = windowsLink(*node);
             if (gpu.vendorId == 0x10de) limitToNvidiaSlot(link, gpu.pciAddress);
             setLink(gpu, link);
+            gpu.rootPort = rootPortOf(*node);
+            if (const auto numa = deviceNumberProperty(*node, DEVPKEY_Device_Numa_Node)) gpu.numaNode = static_cast<int>(*numa);
         }
+#elif defined(__linux__)
+    for (auto& gpu : inventory.gpus) {
+        if (gpu.pciAddress.empty()) continue;
+        std::error_code ec;
+        const fs::path  device = fs::canonical(fs::path("/sys/bus/pci/devices") / gpu.pciAddress, ec);
+        if (ec) continue;
+        if (const auto numa = util::readNumber(device / "numa_node")) gpu.numaNode = static_cast<int>(*numa);
+        // .../pci0000:00/<root port>/.../<device>: the component under the host bridge, unless it is the device itself.
+        for (auto step = device.begin(); step != device.end(); ++step)
+            if (step->string().starts_with("pci") && std::next(step) != device.end() && *std::next(step) != device.filename()) {
+                gpu.rootPort = std::next(step)->string();
+                break;
+            }
+    }
 #endif
     for (auto& gpu : inventory.gpus) {
         // An integrated adapter computes out of the system memory: what it can use is the shared pool.
@@ -826,6 +875,7 @@ namespace {
             GpuSample s;
             s.busyPercent    = number(0);
             s.vramUsedBytes  = static_cast<std::uint64_t>(std::max(0.0, number(1))) << 20;
+            s.vramUsedKnown  = number(1) >= 0;   // "[N/A]" and the like: the tool does not say
             s.vramTotalBytes = static_cast<std::uint64_t>(std::max(0.0, number(2))) << 20;
             s.temperatureC   = number(3);
             s.powerWatts     = number(4);
@@ -835,6 +885,26 @@ namespace {
         return samples;
     }
 }   // namespace
+
+MemoryNow memoryNow() {
+    MemoryNow now;
+#if defined(__linux__)
+    const auto mem = memInfo();
+    const auto get = [&](const char* key) { return mem.contains(key) ? mem.at(key) : 0; };
+    now            = {get("MemAvailable"), get("MemTotal")};
+#elif defined(_WIN32)
+    MEMORYSTATUSEX status{};
+    status.dwLength = sizeof status;
+    if (GlobalMemoryStatusEx(&status)) now = {status.ullAvailPhys, status.ullTotalPhys};
+#elif defined(__APPLE__)
+    vm_statistics64_data_t vm{};
+    mach_msg_type_number_t count = HOST_VM_INFO64_COUNT;
+    if (host_statistics64(mach_host_self(), HOST_VM_INFO64, reinterpret_cast<host_info64_t>(&vm), &count) == KERN_SUCCESS)
+        now = {static_cast<std::uint64_t>(vm.free_count + vm.inactive_count + vm.purgeable_count) * static_cast<std::uint64_t>(sysconf(_SC_PAGESIZE)),
+               static_cast<std::uint64_t>(sysconf(_SC_PHYS_PAGES)) * static_cast<std::uint64_t>(sysconf(_SC_PAGESIZE))};
+#endif
+    return now;
+}
 
 Sample Sampler::sample() {
     Sample       out;
@@ -999,7 +1069,9 @@ Sample Sampler::sample() {
         else if (!gpu.sysfsPath.empty()) {
             const fs::path device = gpu.sysfsPath;
             if (const auto busy = util::readNumber(device / "gpu_busy_percent")) s.busyPercent = static_cast<double>(*busy);
-            s.vramUsedBytes   = util::readNumber(device / "mem_info_vram_used").value_or(0);
+            const auto used   = util::readNumber(device / "mem_info_vram_used");
+            s.vramUsedKnown   = used.has_value();
+            s.vramUsedBytes   = used.value_or(0);
             s.sharedUsedBytes = util::readNumber(device / "mem_info_gtt_used").value_or(0);
             if (i < state->gpuHwmon.size() && state->gpuHwmon[i]) {
                 const auto& hwmon = *state->gpuHwmon[i];
@@ -1012,11 +1084,16 @@ Sample Sampler::sample() {
             }
         }
 #endif
-        if (s.vramUsedBytes == 0 && gpu.vulkanIndex >= 0) {
+        // Asked even when the usage is known: what the driver offers this process may be less than what nothing has taken.
+        if (gpu.vulkanIndex >= 0) {
             std::uint64_t used = 0, budget = 0, shared = 0;
             if (vulkanMemoryBudget(gpu.vulkanIndex, used, budget, shared)) {
-                s.vramUsedBytes   = used;
-                s.sharedUsedBytes = shared;
+                s.vramBudgetLeftBytes = budget > used ? budget - used : 0;   // may be far below the size of the heap
+                if (!s.vramUsedKnown) {
+                    s.vramUsedBytes   = used;
+                    s.vramUsedKnown   = true;
+                    s.sharedUsedBytes = shared;
+                }
             }
         }
         out.gpus.push_back(s);
@@ -1062,6 +1139,7 @@ Json toJson(const Inventory& inventory) {
         gpu.set("vramTotalBytes", g.vramTotalBytes).set("sharedTotalBytes", g.sharedTotalBytes);
         gpu.set("linkSpeedGTs", g.linkSpeedGTs).set("linkWidth", g.linkWidth).set("linkMaxSpeedGTs", g.linkMaxSpeedGTs).set("linkMaxWidth", g.linkMaxWidth);
         gpu.set("linkTheoreticalGBps", g.linkTheoreticalGBps).set("pciAddress", g.pciAddress).set("vulkanIndex", g.vulkanIndex);
+        gpu.set("rootPort", g.rootPort).set("numaNode", g.numaNode);
         gpu.set("fp16", g.fp16).set("int8", g.int8).set("maxAllocationBytes", g.maxAllocationBytes);
         gpus.push(std::move(gpu));
     }
@@ -1073,7 +1151,7 @@ Json toJson(const Inventory& inventory) {
         disk.set("linkSpeedGTs", d.linkSpeedGTs).set("linkWidth", d.linkWidth).set("linkTheoreticalGBps", theoreticalGBps(d.linkSpeedGTs, d.linkWidth));
         disks.push(std::move(disk));
     }
-    Json out = Json::object();
+    Json out = toJson(catalogue(inventory));
     out.set("hostName", inventory.hostName).set("os", inventory.os).set("kernel", inventory.kernel);
     out.set("cpu", std::move(cpu)).set("memory", std::move(memory)).set("gpus", std::move(gpus)).set("disks", std::move(disks));
     return out;
@@ -1125,7 +1203,22 @@ Json toJson(const ExpertBench& bench) {
 }
 
 Json toJson(const GpuBench& bench) {
-    return Json::object().set("vulkanIndex", bench.vulkanIndex).set("uploadGBps", bench.uploadGBps).set("downloadGBps", bench.downloadGBps).set("error", bench.error);
+    return Json::object().set("vulkanIndex", bench.vulkanIndex).set("uploadGBps", bench.uploadGBps).set("downloadGBps", bench.downloadGBps).set("links", toJson(bench.links)).set("error", bench.error);
+}
+
+std::uint64_t sharedLeft(int vulkanIndex) {
+    if (vulkanIndex < 0) return UINT64_MAX;
+#if defined(__linux__)
+    for (const Gpu& gpu : enumerateVulkan()) {
+        if (gpu.vulkanIndex != vulkanIndex || gpu.pciAddress.empty()) continue;
+        const fs::path device = fs::path("/sys/bus/pci/devices") / gpu.pciAddress;   // counts every program, whatever the API
+        const auto     total = util::readNumber(device / "mem_info_gtt_total"), used = util::readNumber(device / "mem_info_gtt_used");
+        if (total && used) return sharedRoom(*total, *used);
+    }
+#endif
+    std::uint64_t deviceUsed = 0, deviceTotal = 0, used = 0, budget = 0;
+    if (!vulkanMemoryBudget(vulkanIndex, deviceUsed, deviceTotal, used, &budget) || budget == UINT64_MAX) return UINT64_MAX;
+    return budget == 0 ? 0 : sharedRoom(budget, used);   // a budget of nothing is known: sharedRoom() would take it for no answer
 }
 
 }   // namespace lm::hw

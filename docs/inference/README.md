@@ -9,7 +9,21 @@
 | Comment choisir entre les API natives et Vulkan ? | [Moteurs, publications et couverture des API](etat-de-l-art.md) |
 | Quels objets traversent la frontière C++ ? | [Contrats, migration de Program et évolutions du C++](api.md) |
 | Où aligner, où copier, comment répartir ? | [Mémoire et exécution multi-GPU](placement.md) |
+| Que coûte une autre disposition que celle du checkpoint ? | [Surcoût mémoire et réutilisation nécessaire](dispositions.md) |
 | Dans quel ordre investir et quand renoncer ? | [Expériences, tests et déploiement](evolution.md) |
+| Que rejouer pour comparer des caches ? | [Enregistrement des routes](routes.md) |
+| Que fait le backend des cartes AMD ? | [HIP](hip.md) |
+| Que fait le backend des cartes NVIDIA ? | [CUDA](cuda.md) |
+| Combien de lignes un groupe de travail Vulkan calcule-t-il ? | [Lignes par groupe](lignes.md) |
+| Comment un produit Vulkan lit-il ses poids ? | [Blocs de 16 octets](blocs.md) |
+| Que fait le backend des puces Apple ? | [Metal](metal.md) |
+| Que montre Direct3D 12 des cartes de Windows ? | [Direct3D 12](d3d12.md) |
+| Comment comparer deux configurations, et qu'a-t-on mesuré ? | [Protocole apparié](mesures.md), [rapports](rapports.md) |
+| Un chemin plus rapide calcule-t-il encore aussi bien ? | [Marges de qualité](qualite.md) |
+| Comment comparer LocalMind à un autre moteur ? | [Comparaison par l'API](comparaison.md) |
+| Comment lire les experts plus vite, et comment le mesurer ? | [Lectures des experts](lectures.md) |
+| Qu'a-t-on mesuré des lectures, et qu'a-t-on écarté ? | [Références et pistes](lectures-bilan.md) |
+| Que reprendre de l'implémentation de référence ? | [Ce que le fork vLLM de Mistral 5 apporte au moteur](fork-vllm.md) |
 
 ## Où le temps peut partir aujourd’hui
 

@@ -24,6 +24,7 @@ module;
 module lm.model;
 import lm.gguf;
 import lm.json;
+import lm.layout;
 import lm.util;
 
 namespace fs = std::filesystem;
@@ -121,14 +122,12 @@ namespace {
             if (want >= size) return std::nullopt;
         }
     }
-    /// Whether the dense engine runs this model: its weights as they are trained (no quantisation, no scaled RoPE) and a
-    /// tokeniser it reads.
+    /// Whether the dense engine runs this model: weights and a RoPE it reads (denseRefusal), and a tokeniser.
     void supportDense(Architecture& a, const Json& p, const std::vector<File>& files) {
-        for (const char* key : {"quantization", "quantization_config", "yarn", "llama_4_scaling"})
-            if (p.contains(key) && !p[key].isNull()) {
-                a.supportNote = "les modèles denses quantifiés en FP8 ou à RoPE étendue (Ministral 3) ne sont pas encore pris en charge";
-                return;
-            }
+        if (const auto refused = denseRefusal(p); !refused.empty()) {
+            a.supportNote = "les modèles denses avec « " + refused + " » ne sont pas encore pris en charge";
+            return;
+        }
         // The same two forms of scaling the engine refuses (EngineDense.cpp).
         for (const char* key : {"rope_scaling", "rope_parameters"}) {
             if (!p.contains(key) || p[key].isNull()) continue;
@@ -156,6 +155,19 @@ namespace {
         a.supportNote.clear();
     }
 }   // namespace
+
+std::string denseRefusal(const Json& p) {
+    const auto given = [&](const char* key) { return p.contains(key) && !p[key].isNull(); };
+    if (given("quantization_config")) return "quantization_config";
+    // Latent attention and routed experts come together, in the Mistral layout: one without the other is another model.
+    const bool mixture = given("moe") && given("kv_lora_rank") && p.contains("n_layers");
+    for (const char* key : {"moe", "q_lora_rank", "kv_lora_rank", "qk_rope_head_dim", "qk_nope_head_dim", "v_head_dim"})
+        if (given(key) != mixture) return key;
+    if (mixture && given("sliding_window")) return "sliding_window";   // the latent attention reads every position
+    const Json& quantization = p["quantization"];
+    if (!quantization.isNull() && (quantization["qformat_weight"].asString() != "fp8_e4m3" || quantization["qscheme_act"].asString() != "TENSOR")) return "quantization";
+    return {};
+}
 
 const char* dtypeName(DType dtype) {
     switch (dtype) {
@@ -203,12 +215,25 @@ std::uint64_t parseSafetensorsHeader(const std::string& data, std::uint32_t shar
         Tensor tensor;
         tensor.name  = name;
         tensor.dtype = parseDType(description["dtype"].asString());
-        for (const auto& d : description["shape"].items()) tensor.shape.push_back(static_cast<std::uint64_t>(d.asInt()));
+        std::optional<std::uint64_t> elements = 1;
+        for (const auto& d : description["shape"].items()) {
+            const std::int64_t extent = d.asInt(-1);
+            if (extent < 0) throw std::runtime_error("safetensors: negative or missing dimension: " + name);
+            tensor.shape.push_back(static_cast<std::uint64_t>(extent));
+            if (elements) elements = layout::multiply(*elements, static_cast<std::uint64_t>(extent));
+        }
         const auto& offsets = description["data_offsets"].items();
         if (offsets.size() != 2) throw std::runtime_error("safetensors: tensor without data_offsets: " + name);
+        const std::int64_t begin = offsets[0].asInt(-1), end = offsets[1].asInt(-1);
+        if (begin < 0 || end < begin) throw std::runtime_error("safetensors: data_offsets out of order: " + name);
+        const auto offset = layout::add(base, static_cast<std::uint64_t>(begin));
+        if (!offset || !layout::add(*offset, static_cast<std::uint64_t>(end - begin))) throw std::runtime_error("safetensors: data_offsets out of range: " + name);
         tensor.shard  = shard;
-        tensor.offset = base + static_cast<std::uint64_t>(offsets[0].asInt());
-        tensor.size   = static_cast<std::uint64_t>(offsets[1].asInt() - offsets[0].asInt());
+        tensor.offset = *offset;
+        tensor.size   = static_cast<std::uint64_t>(end - begin);
+        // A type LocalMind has no name for has no width here either: it is left to whoever reads it, which refuses it.
+        if (tensor.dtype != DType::unknown && (!elements || layout::multiply(*elements, dtypeBytes(tensor.dtype)) != tensor.size))
+            throw std::runtime_error("safetensors: the data of " + name + " is not the size its shape and type give");
         tensors.push_back(std::move(tensor));
     }
     return base;
@@ -308,11 +333,19 @@ Architecture detectArchitecture(const Json& p, const std::vector<File>& files) {
         a.contextLength = static_cast<std::uint64_t>(p["max_position_embeddings"].asInt(p["max_seq_len"].asInt(32768)));
         a.multimodal    = p.contains("vision_encoder") && !p["vision_encoder"].isNull();
         if (p.contains("moe") && !p["moe"].isNull()) {
-            a.family          = Family::unknown;
-            a.familyName      = "Mistral MoE (non pris en charge)";
+            const bool latent = denseRefusal(p).empty();
+            a.family          = latent ? Family::mistralMixture : Family::unknown;
+            a.familyName      = latent ? "Mistral Small 4" : "Mistral MoE (non pris en charge)";
             a.expertsPerLayer = static_cast<std::uint32_t>(p["moe"]["num_experts"].asInt());
             a.expertsPerToken = static_cast<std::uint32_t>(p["moe"]["num_experts_per_tok"].asInt());
             a.supportNote     = "cette architecture à mélange d'experts n'est pas encore prise en charge";
+            if (latent) {
+                a.moeLayers     = a.layers;
+                a.sharedExperts = static_cast<std::uint32_t>(p["moe"]["num_shared_experts"].asInt());
+                a.description   = std::to_string(a.layers) + " couches à attention latente, largeur " + std::to_string(a.dim) + ", " + std::to_string(a.expertsPerLayer) + " experts par couche (" +
+                                std::to_string(a.expertsPerToken) + " routés + " + std::to_string(a.sharedExperts) + " partagé par token)";
+                supportDense(a, p, files);
+            }
         }
         else {
             a.family      = Family::mistralDense;
@@ -366,13 +399,14 @@ WeightClass classify(const Tensor& tensor, Family family) {
         if (startsWith(name, "layers.") && name.find(".experts.") != std::string_view::npos) return WeightClass::expert;
         return WeightClass::trunk;
     }
+    if (family == Family::mistralMixture) return startsWith(name, "layers.") && name.find(".experts.") != std::string_view::npos ? WeightClass::expert : WeightClass::trunk;
     if (indexAfter(name, "layers.") >= 0 || indexAfter(name, "model.layers.") >= 0) return WeightClass::layer;
     return WeightClass::trunk;
 }
 
 WeightSummary summarize(const std::vector<Tensor>& tensors, const Architecture& architecture) {
     WeightSummary s;
-    if (architecture.family != Family::nemochonk) s.layerBytes.assign(architecture.layers, 0);
+    if (architecture.family != Family::nemochonk && architecture.family != Family::mistralMixture) s.layerBytes.assign(architecture.layers, 0);
     // A matrix stored in BF16 beside a `qscale_weight` is fake-quantised: it packs losslessly to FP8 with block scales,
     // which is how it is kept in VRAM. Matrices without scales (the linear-attention projections, the head) stay BF16.
     std::set<std::string_view> scaled;
@@ -401,7 +435,7 @@ WeightSummary summarize(const std::vector<Tensor>& tensors, const Architecture& 
         case WeightClass::layer: {
             int index = indexAfter(t.name, "layers.");
             if (index < 0) index = indexAfter(t.name, "model.layers.");
-            if (index >= 0 && static_cast<std::size_t>(index) < s.layerBytes.size()) s.layerBytes[static_cast<std::size_t>(index)] += t.size;
+            if (index >= 0 && static_cast<std::size_t>(index) < s.layerBytes.size()) s.layerBytes[static_cast<std::size_t>(index)] += t.size + (t.dtype == DType::f8e4m3 ? t.size / 32 : 0);   // with the exponents the FP8 kernels read
             else s.trunkBytes += t.size, s.trunkCompactBytes += t.size;
             break;
         }
@@ -435,6 +469,16 @@ WeightSummary estimate(const Architecture& a, const Json& p, const std::vector<F
         const std::uint64_t known = s.expertBytes + s.drafterExpertBytes + s.headBytes + s.embeddingBytes + s.visionBytes;
         s.trunkBytes              = s.totalBytes > known ? s.totalBytes - known : 0;
         s.trunkCompactBytes       = s.trunkBytes * 3 / 4;   // only a part of the trunk carries FP8 scales
+    }
+    else if (a.family == Family::mistralMixture) {
+        s.bytesPerExpert = 3 * static_cast<std::uint64_t>(p["moe"]["expert_hidden_dim"].asInt()) * a.dim;   // w1, w2 and w3 in FP8
+        s.expertCount    = a.moeLayers * a.expertsPerLayer;
+        s.expertBytes    = s.bytesPerExpert * s.expertCount;
+        s.headBytes      = embedding;
+        s.embeddingBytes = embedding;
+        const std::uint64_t known = s.expertBytes + 2 * embedding;   // the vision encoder, a hundredth of the rest, counts with the trunk
+        s.trunkBytes              = s.totalBytes > known ? s.totalBytes - known : 0;
+        s.trunkCompactBytes       = s.trunkBytes;
     }
     else if (a.layers > 0) {
         s.headBytes      = embedding;

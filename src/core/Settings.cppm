@@ -13,6 +13,7 @@ module;
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
+#include <functional>
 #include <optional>
 #include <stdexcept>
 #include <string>
@@ -25,8 +26,18 @@ import lm.json;
 export namespace lm::settings {
 
 /// The defaults the engine and the sampler start from: declared here so that the list and the code cannot disagree.
-inline constexpr std::size_t   defaultPromptChunk   = 32;
+inline constexpr std::size_t   defaultPromptChunk   = 0;     // what the engine chooses
+inline constexpr std::size_t   usualPromptChunk     = 32;
+inline constexpr std::size_t   groupedPromptChunk   = 2048;  // when the device computes each expert once for all the tokens that chose it (docs/adr/0102)
+inline constexpr std::size_t   groupedPromptRest    = 16;    // one token more for so many of them, in the last chunk of a prompt rather than in one of their own
+inline constexpr std::size_t   maxPromptChunk       = 4096;
 inline constexpr std::uint32_t defaultDraftTokens   = 3;
+/// For the conversations left for another (docs/adr/0149): one of 100,000 tokens of Mistral 5 Nano takes about 600.
+inline constexpr std::uint32_t defaultKeptMiB = 1024;
+inline constexpr bool          defaultWholeTrunk = true;   // docs/adr/0152
+/// Tokens copied at once from an earlier passage: with the one they follow, a pass of eight, as many as share a read of the weights (docs/adr/0146).
+inline constexpr std::uint32_t mostRepeatTokens = 7;
+inline constexpr std::uint32_t maxRowsPerGroup      = 64;   // compute::maxRowsPerGroup
 inline constexpr std::uint64_t defaultContextTokens = 32768;
 
 enum class Type {
@@ -80,6 +91,15 @@ const std::vector<Setting>& all() {
         s.push_back({.id = "device", .label = "Périphérique de calcul", .description = "Le GPU qui garde le tronc et calcule ses produits, ou le processeur seul.",
                      .type = Type::device, .results = Results::tolerance, .part = Part::gpu, .fallback = {}, .needsGpu = true,
                      .flag = "device", .flagHelp = "cpu, or the Vulkan index of the adapter (default: the one the planner chose)"});
+        s.push_back({.id = "deviceApi", .label = "API du GPU", .description = "Ce qui pilote le GPU : Vulkan, CUDA pour une carte NVIDIA, HIP pour une carte AMD avec ROCm, Metal pour une puce Apple, ou Direct3D 12 sous Windows. Si l'API choisie ne peut pas, Vulkan calcule et la raison est affichée.",
+                     .type = Type::choice, .results = Results::tolerance, .part = Part::gpu, .fallback = "vulkan", .choices = {"vulkan", "cuda", "hip", "metal", "d3d12"}, .needsGpu = true,
+                     .dependsOn = "device", .dependsOff = "cpu",
+                     .flag = "device-api", .flagHelp = "vulkan, cuda, hip, metal or d3d12: what drives the adapter (default: vulkan; the others fall back to it, and say why)"});
+        s.push_back({.id = "rowsPerGroup", .label = "Lignes par groupe du GPU", .description = "Lignes d'une matrice que Vulkan confie à un groupe de travail du GPU. Peu de lignes occupent mieux une grande carte, beaucoup ménagent sa mémoire. 0 : le choix de LocalMind.",
+                     .type = Type::integer, .results = Results::tolerance, .part = Part::gpu, .fallback = 0, .minimum = 0, .maximum = static_cast<double>(maxRowsPerGroup), .needsGpu = true,
+                     .dependsOn = "device", .dependsOff = "cpu",
+                     .flag = "rows-per-group", .flagHelp = "rows of a matrix one workgroup of the adapter computes with Vulkan, up to 64 (0: what LocalMind chooses)",
+                     .tries = {1, 64}});
         s.push_back({.id = "threads", .label = "Fils d'exécution", .description = "Fils du processeur qui se partagent les noyaux de calcul. 0 : les cœurs physiques.",
                      .type = Type::integer, .part = Part::cpu, .fallback = 0, .minimum = 0, .maximum = 512, .reload = false,
                      .flag = "threads", .flagHelp = "threads of the CPU kernels (0: the physical cores)",
@@ -90,15 +110,23 @@ const std::vector<Setting>& all() {
         s.push_back({.id = "vramGiB", .label = "Mémoire du GPU", .description = "Mémoire du GPU donnée aux poids ; ce qui reste du tronc devient le cache d'experts. 0 : la mémoire libre.",
                      .type = Type::number, .results = Results::tolerance, .part = Part::vram, .fallback = 0, .minimum = 0, .maximum = 1.0e6, .unit = "Gio", .needsGpu = true,
                      .flag = "vram", .flagHelp = "GiB of device memory given to the weights (0: what is free)"});
-        s.push_back({.id = "expertRamGiB", .label = "Arène des experts", .description = "Mémoire vive où les experts sont lus du SSD par E/S directes. 0 : les fichiers de poids sont projetés en mémoire.",
+        s.push_back({.id = "expertRamGiB", .label = "Arène des experts", .description = "Mémoire vive où les experts sont lus du SSD par E/S directes, et où le GPU lit ceux qu'il n'a pas. 0 : les fichiers de poids sont projetés en mémoire.",
                      .type = Type::number, .part = Part::ram, .fallback = {}, .minimum = 0, .maximum = 1.0e6, .unit = "Gio", .needsExperts = true,
                      .flag = "expert-ram", .flagHelp = "read the routed experts with direct I/O into this much memory (0: map the files;\n default: as the placement plan says)"});
+        s.push_back({.id = "missingExperts", .label = "Experts absents du GPU", .description = "Qui calcule, pendant la génération, un expert que le cache du GPU n'a pas : le processeur (processor), ou le GPU, qui le lit en mémoire vive par son lien (link, avec une arène). auto : mesuré au chargement.",
+                     .type = Type::choice, .results = Results::tolerance, .part = Part::gpu, .fallback = "auto", .choices = {"auto", "processor", "link"}, .needsGpu = true, .needsExperts = true,
+                     .dependsOn = "device", .dependsOff = "cpu",
+                     .flag = "missing-experts", .flagHelp = "auto, processor or link: what computes the experts the adapter lacks during a\n generation (link: the adapter, from the expert arena; default: measured at load)"});
         s.push_back({.id = "contextTokens", .label = "Taille du contexte", .description = "Tokens que le placement prévoit pour le cache d'attention : un plus grand contexte laisse moins de place aux poids.",
                      .type = Type::integer, .results = Results::tolerance, .part = Part::ram, .fallback = static_cast<double>(defaultContextTokens), .minimum = 1024, .maximum = 1048576, .unit = "tokens",
                      .flag = "context", .flagHelp = "tokens of context the placement plans for"});
-        s.push_back({.id = "promptChunk", .label = "Lot de lecture du prompt", .description = "Tokens du prompt traités ensemble, couche par couche. 1 : un par un.",
-                     .type = Type::integer, .part = Part::cpu, .fallback = static_cast<double>(defaultPromptChunk), .minimum = 1, .maximum = 512, .unit = "tokens", .reload = false,
-                     .flag = "prompt-chunk", .flagHelp = "tokens of the prompt processed together (1: one by one)",
+        s.push_back({.id = "keptMiB", .label = "Conversations gardées", .description = "Mémoire vive où garder l'état des conversations quittées pour une autre, afin de les reprendre sans les relire. 0 : aucune. Jamais plus du quart de la mémoire libre.",
+                     .type = Type::integer, .part = Part::ram, .fallback = static_cast<double>(defaultKeptMiB), .minimum = 0, .maximum = 65536, .unit = "Mio", .reload = false, .needsExperts = true,
+                     .flag = "kept-conversations", .flagHelp = "MiB of memory for the conversations left for another, to come back to without\n reading them again (0: none)",
+                     .use = Use::prompt});
+        s.push_back({.id = "promptChunk", .label = "Lot de lecture du prompt", .description = "Tokens du prompt traités ensemble, couche par couche. 1 : un par un. 0 : le choix de LocalMind.",
+                     .type = Type::integer, .part = Part::cpu, .fallback = static_cast<double>(defaultPromptChunk), .minimum = 0, .maximum = static_cast<double>(maxPromptChunk), .unit = "tokens", .reload = false,
+                     .flag = "prompt-chunk", .flagHelp = "tokens of the prompt processed together (1: one by one; 0: what LocalMind chooses)",
                      .use = Use::prompt, .tries = {8, 128}});
         s.push_back({.id = "mtp", .label = "Prédiction multi-tokens", .description = "Une petite tête propose les tokens suivants, que le modèle vérifie en une passe. auto : selon le placement.",
                      .type = Type::choice, .results = Results::tolerance, .part = Part::cpu, .fallback = "auto", .choices = {"auto", "on", "off"}, .needsDrafter = true,
@@ -109,6 +137,16 @@ const std::vector<Setting>& all() {
                      .needsDrafter = true, .dependsOn = "mtp", .dependsOff = "off",
                      .flag = "draft-tokens", .flagHelp = "tokens the drafter proposes before each pass (0 to 3)",
                      .use = Use::generation, .tries = {1, 2}});
+        s.push_back({.id = "draftRepeats", .label = "Reprise des passages déjà lus", .description = "Quand les derniers tokens ont déjà été lus dans le même ordre, proposer ce qui les suivait plutôt que d'interroger la petite tête. Le modèle vérifie toujours.",
+                     .type = Type::boolean, .results = Results::tolerance, .part = Part::cpu, .fallback = true, .reload = false,
+                     .needsDrafter = true, .dependsOn = "mtp", .dependsOff = "off",
+                     .flag = "draft-repeats", .flagHelp = "on or off: where the text repeats itself, propose what followed the first time",
+                     .use = Use::generation, .tries = {false}});
+        s.push_back({.id = "repeatTokens", .label = "Longueur des reprises", .description = "Tokens repris d'un coup d'un passage déjà lu. Au-delà de 3, seulement après un long passage identique et quand la carte calcule le tronc entier.",
+                     .type = Type::integer, .results = Results::tolerance, .part = Part::cpu, .fallback = static_cast<double>(mostRepeatTokens), .minimum = 1, .maximum = static_cast<double>(mostRepeatTokens), .unit = "tokens", .reload = false,
+                     .needsDrafter = true, .dependsOn = "draftRepeats", .dependsOff = false,
+                     .flag = "repeat-tokens", .flagHelp = "tokens copied at once from a passage already read (1 to 7)",
+                     .use = Use::generation, .tries = {3}});
         s.push_back({.id = "prefetch", .label = "Experts lancés avant le mélangeur", .description = "Démarrer les experts routés d'un bloc pendant que son attention calcule.",
                      .type = Type::boolean, .part = Part::cpu, .fallback = true, .needsExperts = true,
                      .flag = "no-prefetch", .flagValue = false, .flagHelp = "start the routed experts after the mixer of their block, not beside it",
@@ -117,6 +155,14 @@ const std::vector<Setting>& all() {
                      .type = Type::boolean, .part = Part::ram, .fallback = true, .needsExperts = true,
                      .flag = "packed-trunk", .flagHelp = "on or off: hold the FP8 matrices of the trunk on one byte per weight",
                      .tries = {false}});
+        s.push_back({.id = "wholeTrunk", .label = "Attention et tête sur un octet", .description = "Arrondir sur la carte les matrices que le modèle garde en BF16 : la moitié de la place, une génération plus rapide, des réponses un peu différentes. Désactivé : les valeurs du modèle.",
+                     .type = Type::boolean, .results = Results::different, .part = Part::vram, .fallback = defaultWholeTrunk, .needsGpu = true, .needsExperts = true,
+                     .flag = "whole-trunk", .flagHelp = "on or off: round the BF16 matrices of the trunk to one byte per weight on the device (Vulkan; faster, the outputs differ; default: on)"});
+        s.push_back({.id = "pairedExperts", .label = "Experts décodés par paires", .description = "Pendant la lecture d'un prompt, décoder les poids des experts deux par deux sur le GPU : plus rapide sur certaines cartes, plus lent ou impossible sur d'autres. auto : mesuré au chargement.",
+                     .type = Type::choice, .part = Part::gpu, .fallback = "auto", .choices = {"auto", "on", "off"}, .needsGpu = true, .needsExperts = true,
+                     .dependsOn = "device", .dependsOff = "cpu",
+                     .flag = "paired-experts", .flagHelp = "auto, on or off: decode the weights of the experts of a prompt two at a time\n (Vulkan, where the adapter can; default: measured at load)",
+                     .use = Use::prompt});
         s.push_back({.id = "devicePrograms", .label = "Programmes GPU", .description = "Enchaîner sur le GPU les étapes d'une sous-couche en une soumission, au lieu de n'y faire que les produits.",
                      .type = Type::boolean, .results = Results::tolerance, .part = Part::gpu, .fallback = true, .needsGpu = true, .needsExperts = true,
                      .flag = "device-programs", .flagHelp = "on or off: chain the steps of a sublayer on the device",
@@ -245,16 +291,23 @@ private:
 /// What the machine and the model at hand have, to tell which settings can act.
 struct Context {
     bool     gpu      = false;   // an adapter Vulkan can compute on
-    bool     experts  = true;    // the model is a mixture of experts
+    bool     hip      = false;   // LocalMind was built with HIP
+    bool     metal    = false;   // the same with Metal
+    bool     cuda     = false;   // the same with CUDA
+    bool     d3d12    = false;   // the same with the kernels of Direct3D 12
+    bool     experts  = true;    // the model is a mixture of experts, whose engine moves them between the memories
+    bool     placed   = false;   // it is one, and its engine places them once, at load
     bool     drafter  = true;    // the model has a multi-token prediction head
     int      adapter  = -1;      // Vulkan index of the one the planner computes on
     unsigned cores    = 0;       // physical
     unsigned threads  = 0;       // logical
+    /// What drives the adapter of a Vulkan index beside Vulkan (lm.compute); only given to a search, which tries them.
+    std::function<std::vector<std::string>(int adapter)> nativeApis;
 };
 
 /// The values the automatic search compares with the one in use: those the setting declares, and for the device and the
-/// threads those of this machine. None for a setting an automatic choice may not change (docs/adr/0028).
-std::vector<Json> candidates(const Setting& setting, const Context& context) {
+/// threads those of this machine. Those of the API are what drives `device`, the one in use (null: the planner's). None for a setting an automatic choice may not change (docs/adr/0028).
+std::vector<Json> candidates(const Setting& setting, const Context& context, const Json& device = {}) {
     if (setting.results == Results::different) return {};
     if (setting.type == Type::device) {
         if (context.adapter < 0) return {};
@@ -266,12 +319,20 @@ std::vector<Json> candidates(const Setting& setting, const Context& context) {
             if (n > 0 && std::ranges::none_of(out, [&](const Json& v) { return v.asInt() == n; })) out.emplace_back(n);
         return out;
     }
+    if (setting.id == "deviceApi") {
+        const int adapter = device.isNumber() ? static_cast<int>(device.asInt()) : device.isNull() ? context.adapter : -1;
+        if (!context.nativeApis || adapter < 0) return {};
+        const auto apis = context.nativeApis(adapter);
+        return std::vector<Json>(apis.begin(), apis.end());
+    }
     return setting.tries;
 }
 
 /// Why `setting` cannot act here, in French; empty when it can.
 std::string unavailable(const Setting& setting, const Context& context, const Values& values = {}) {
     if (setting.needsGpu && !context.gpu) return "Aucun GPU utilisable par Vulkan sur cette machine.";
+    if (setting.id == "deviceApi" && !context.hip && !context.metal && !context.cuda && !context.d3d12) return "LocalMind a été construit sans CUDA, HIP, Metal ni Direct3D 12 : Vulkan pilote le GPU.";
+    if (setting.needsExperts && context.placed) return "Le moteur de ce modèle place ses experts une fois, au chargement.";
     if (setting.needsExperts && !context.experts) return "Ce modèle n'est pas un mélange d'experts.";
     if (setting.needsDrafter && !context.drafter) return "Ce modèle n'a pas de tête de prédiction multi-tokens.";
     if (!setting.dependsOn.empty() && values.get(setting.dependsOn).dump() == setting.dependsOff.dump())

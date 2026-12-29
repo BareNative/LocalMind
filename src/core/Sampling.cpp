@@ -9,6 +9,7 @@
 
 module;
 #include <algorithm>
+#include <bit>
 #include <chrono>
 #include <cmath>
 #include <cstdint>
@@ -39,6 +40,8 @@ PromptThreads::~PromptThreads() {
     if (before != 0) kernels::setThreads(before);
 }
 
+static_assert(settings::maxRowsPerGroup == compute::maxRowsPerGroup);
+
 void apply(const settings::Values& values, LoadOptions& options) {
     const auto boolean = [&](const char* id, bool& out) { out = values.get(id).asBool(out); };
     const auto gib     = [&](const char* id, std::uint64_t& out) {
@@ -46,20 +49,30 @@ void apply(const settings::Values& values, LoadOptions& options) {
     };
     if (const auto v = values.get("device"); v.isString()) options.gpu = -1;
     else if (v.isNumber()) options.gpu = static_cast<int>(v.asInt());
+    if (const auto v = values.get("deviceApi"); v.isString()) options.deviceApi = compute::apiNamed(v.str());
+    options.rowsPerGroup = static_cast<std::uint32_t>(values.get("rowsPerGroup").asInt(options.rowsPerGroup));
     options.threads     = static_cast<unsigned>(values.get("threads").asInt(options.threads));
     options.promptChunk = static_cast<std::size_t>(values.get("promptChunk").asInt(static_cast<std::int64_t>(options.promptChunk)));
     gib("vramGiB", options.vramBudgetBytes);
     gib("expertRamGiB", options.expertArenaBytes);
+    if (const auto v = values.get("missingExperts"); v.isString())
+        for (std::size_t m = 0; m < std::size(missingExpertsNames); ++m)
+            if (v.str() == missingExpertsNames[m]) options.missingExperts = static_cast<MissingExperts>(m);
     if (const auto v = values.get("mtp"); v.isString() && v.str() != "auto") options.drafter = v.str() == "on";
     boolean("prefetch", options.prefetch);
     boolean("packedTrunk", options.packedTrunk);
+    boolean("wholeTrunk", options.wholeTrunk);
+    if (const auto v = values.get("pairedExperts"); v.isString() && v.str() != "auto") options.pairedExperts = v.str() == "on";
     boolean("devicePrograms", options.devicePrograms);
     boolean("fp8Emulation", options.trainedQuantization);
     boolean("integerExperts", options.integerExperts);
 }
 
 void apply(const settings::Values& values, SamplingOptions& options) {
+    options.keptMiB       = static_cast<std::uint32_t>(values.get("keptMiB").asInt(options.keptMiB));
     options.draftTokens   = static_cast<std::uint32_t>(values.get("draftTokens").asInt(options.draftTokens));
+    options.draftRepeats  = values.get("draftRepeats").asBool(options.draftRepeats);
+    options.repeatTokens  = static_cast<std::uint32_t>(values.get("repeatTokens").asInt(options.repeatTokens));
     options.promptThreads = static_cast<unsigned>(values.get("promptThreads").asInt(options.promptThreads));
 }
 
@@ -67,16 +80,32 @@ Json inUse(const LoadOptions& options) {
     const double gib = static_cast<double>(std::uint64_t{1} << 30);
     return Json::object()
         .set("device", options.gpu < 0 ? Json("cpu") : Json(options.gpu))
+        .set("deviceApi", std::string(compute::nameOf(options.deviceApi)))
+        .set("rowsPerGroup", options.rowsPerGroup)
         .set("threads", options.threads)
         .set("vramGiB", static_cast<double>(options.vramBudgetBytes) / gib)
         .set("expertRamGiB", static_cast<double>(options.expertArenaBytes) / gib)
+        .set("missingExperts", missingExpertsNames[static_cast<std::size_t>(options.missingExperts)])
         .set("promptChunk", options.promptChunk)
         .set("mtp", options.drafter ? "on" : "off")
         .set("prefetch", options.prefetch)
         .set("packedTrunk", options.packedTrunk)
+        .set("wholeTrunk", options.wholeTrunk)
+        .set("pairedExperts", !options.pairedExperts ? "auto" : *options.pairedExperts ? "on" : "off")
         .set("devicePrograms", options.devicePrograms)
         .set("fp8Emulation", options.trainedQuantization)
         .set("integerExperts", options.integerExperts);
+}
+
+Json inUse(const LoadOptions& options, const Engine& engine) {
+    LoadOptions actual = options;
+    if (const auto api = engine.description()["backend"].asString(); compute::nameOf(compute::apiNamed(api)) == api) actual.deviceApi = compute::apiNamed(api);
+    actual.rowsPerGroup = static_cast<std::uint32_t>(engine.description()["rowsPerGroup"].asInt(actual.rowsPerGroup));
+    if (const auto paired = engine.description()["pairedExperts"]; paired.isBool()) actual.pairedExperts = paired.asBool();
+    for (std::size_t m = 0; m < std::size(missingExpertsNames); ++m)
+        if (engine.description()["missingExperts"].asString() == missingExpertsNames[m]) actual.missingExperts = static_cast<MissingExperts>(m);
+    if (actual.promptChunk == 0) actual.promptChunk = static_cast<std::size_t>(engine.description()["promptChunk"].asInt(static_cast<std::int64_t>(settings::usualPromptChunk)));
+    return inUse(actual);
 }
 
 double Distribution::probability(std::int32_t token) const {
@@ -85,9 +114,49 @@ double Distribution::probability(std::int32_t token) const {
     return 0;
 }
 
+std::size_t placeOfLargest(std::span<const float> values) {
+    if (values.empty() || std::isnan(values.front())) return 0;   // as a search from first to last: nothing is found larger than it
+    constexpr std::size_t lanes = 32;
+    float                 largest[lanes];
+    std::fill_n(largest, lanes, values.front());   // so that a NaN further on is passed over, in every lane
+    std::size_t i = 0;
+    for (; i + lanes <= values.size(); i += lanes)
+        for (std::size_t l = 0; l < lanes; ++l) largest[l] = values[i + l] > largest[l] ? values[i + l] : largest[l];
+    float best = *std::max_element(largest, largest + lanes);
+    for (; i < values.size(); ++i) best = values[i] > best ? values[i] : best;
+    return static_cast<std::size_t>(std::find(values.begin(), values.end(), best) - values.begin());
+}
+
+double likelihoodOfBest(std::span<const float> logits) {
+    if (logits.empty()) return 0;
+    const float           best  = logits[placeOfLargest(logits)];
+    constexpr std::size_t lanes = 32;
+    // e^(l - best), many at a time: std::exp of a whole vocabulary took as long as a quarter of the drafter's pass. 2^n from the exponent of a
+    // float, 2^f for f between -1/2 and 1/2 from a polynomial. From 80 below the best on, and for a NaN, the weight is that of 80, which is
+    // nothing: a zero chosen at the end kept GCC from computing several at a time.
+    const auto weight = [best](float logit) {
+        constexpr float     least = -80.0F, whole = 12582912.0F;   // 1.5 x 2^23: a small number added to it is rounded to a whole one, in its last bits
+        const float         below = logit - best > least ? logit - best : least;
+        const float         power = below * 1.44269504F;
+        const float         moved = power + whole;
+        const std::int32_t  n     = std::bit_cast<std::int32_t>(moved) - std::bit_cast<std::int32_t>(whole);
+        const float         f     = (power - (moved - whole)) * 0.693147181F;
+        const float         part  = 1.0F + f * (1.0F + f * (0.5F + f * (0.166666667F + f * (0.0416666667F + f * (0.00833333333F + f * 0.00138888889F)))));
+        return part * std::bit_cast<float>((n + 127) << 23);
+    };
+    float       sums[lanes]{};
+    std::size_t i = 0;
+    for (; i + lanes <= logits.size(); i += lanes)
+        for (std::size_t l = 0; l < lanes; ++l) sums[l] += weight(logits[i + l]);
+    double sum = 0;
+    for (; i < logits.size(); ++i) sum += static_cast<double>(weight(logits[i]));
+    for (const float s : sums) sum += static_cast<double>(s);
+    return 1 / sum;
+}
+
 Distribution distribution(const std::vector<float>& logits, const SamplingOptions& options) {
     Distribution d;
-    const auto   best = static_cast<std::int32_t>(std::max_element(logits.begin(), logits.end()) - logits.begin());
+    const auto   best = static_cast<std::int32_t>(placeOfLargest(logits));
     if (options.temperature <= 0) {
         d.greedy     = true;
         d.candidates = {{1.0F, best}};
@@ -119,6 +188,29 @@ std::int32_t draw(const Distribution& d, std::mt19937_64& random) {
         if (left <= 0) return c.second;
     }
     return d.candidates.back().second;
+}
+
+std::vector<std::int32_t> afterRepeat(std::span<const std::int32_t> read, std::int32_t next, std::size_t most, std::size_t vocabulary, std::size_t least) {
+    // Measured on four answers of 700 tokens (docs/adr/0145): after four tokens already met, what followed them is right three times out of
+    // four, after six or more nine times out of ten.
+    constexpr std::size_t enough = 16;
+    const std::size_t     n     = read.size();
+    std::size_t           same = 0, after = 0;
+    for (std::size_t i = n; i-- > 0 && same < enough;) {   // the latest of the longest passages
+        if (read[i] != next) continue;
+        std::size_t length = 1;
+        while (length < enough && length <= i && read[i - length] == read[n - length]) ++length;
+        if (length > same) same = length, after = i + 1;
+    }
+    std::vector<std::int32_t> out;
+    if (same == 0 || same < least) return out;
+    while (out.size() < std::min(most, least == 0 ? most : same - least + 1)) {
+        const std::size_t  i     = after + out.size();   // past what is read, the passage goes on into itself: a row of dashes
+        const std::int32_t token = i < n ? read[i] : i == n ? next : out[i - n - 1];
+        if (token < 0 || static_cast<std::size_t>(token) >= vocabulary) break;
+        out.push_back(token);
+    }
+    return out;
 }
 
 Speculation speculate(std::int32_t drafted, const Distribution& draft, const Distribution& target, std::mt19937_64& random) {
@@ -159,6 +251,7 @@ bool Reply::cancelled() {
 bool Reply::emit(std::int32_t id) {
     ++stats.generatedTokens;
     close();
+    if (options.chosen) options.chosen(id);
     if (id == tokenizer.eos()) {
         stats.stopReason = "eos";
         return false;

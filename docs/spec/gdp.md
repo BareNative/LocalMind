@@ -87,7 +87,7 @@ Sources : empilement `wqkv_gate = [wq, wk, wv, wo_gate]`, `w_decay_beta = [w_dec
 **Empilement** = concaténation sur l'axe des lignes (axe de sortie), dans l'ordre indiqué :
 
 ```
-W_qkvg  (21504, 3072) = concat_rows[wq(3072) ; wk(9216) ; wv(4608) ; wo_gate(1536)]
+W_qkvg  (18432, 3072) = concat_rows[wq(3072) ; wk(9216) ; wv(4608) ; wo_gate(1536)]
 W_db    (   96, 3072) = concat_rows[w_decay(24) ; w_beta(72)]
 W_conv  (16896,    4) = concat_rows[q_conv1d(3072) ; k_conv1d(9216) ; v_conv1d(4608)]
 ```
@@ -132,7 +132,7 @@ def bf16(a):  # arrondi au plus proche pair vers bfloat16, résultat stocké en 
 
 def gdp_decode_step(x, conv_state, S, W):
     # ---- (1) projections ---------------------------------------------------  gdp.py:1535-1555
-    y   = bf16(W.qkvg @ x)            # (21504,) ; GEMM BF16 (voir P1 pour la précision interne)
+    y   = bf16(W.qkvg @ x)            # (18432,) ; GEMM BF16 (voir P1 pour la précision interne)
     mixed = y[:16896]                 # q|k|v bruts (pré-conv)                    gdp.py:1536-1542
     z     = y[16896:]                 # (1536,) logits de la porte de sortie
     db  = bf16(W.db @ x)              # (96,)  ; toujours BF16, jamais quantifié   gdp.py:739-748

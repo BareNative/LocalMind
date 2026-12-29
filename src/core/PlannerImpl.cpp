@@ -24,6 +24,8 @@ module;
 #include <string>
 #include <vector>
 module lm.plan;
+import lm.compute;
+import lm.expertcache;
 import lm.hw;
 import lm.json;
 import lm.model;
@@ -42,6 +44,21 @@ namespace {
     /// adaptive tier. A power law through that point, for a model whose profile is not known yet.
     double hitRate(double fraction) {
         return fraction <= 0 ? 0 : fraction >= 1 ? 1 : std::pow(fraction, 0.2);
+    }
+
+    /// The floats the GDP mixers of a model carry from one token to the next (their memories and the tails of their
+    /// convolutions), in bytes; 0 when the checkpoint does not give the sizes.
+    std::uint64_t recurrentBytes(const model::ModelInfo& model) {
+        const Json& p = model.parameters;
+        if (!p.contains("gdp") || !p.contains("hybrid_layer_pattern")) return 0;
+        const Json& gdp    = p["gdp"];
+        const auto  number = [&](const char* name) { return static_cast<std::uint64_t>(std::max<std::int64_t>(0, gdp[name].asInt(0))); };
+        const std::uint64_t heads = number("n_qk_heads"), key = number("qk_head_dim"), value = number("v_head_dim"), updates = number("num_householder"),
+                            width = number("conv_kernel_size");
+        const std::string pattern = p["hybrid_layer_pattern"].asString();
+        const auto        mixers  = static_cast<std::uint64_t>(std::count(pattern.begin(), pattern.end(), 'M'));
+        const std::uint64_t channels = heads * key * (1 + updates) + heads * value * updates;
+        return mixers * (heads * key * value + channels * (width > 0 ? width - 1 : 0)) * sizeof(float);
     }
 
     std::string gib(std::uint64_t bytes) {
@@ -64,66 +81,126 @@ namespace {
     }
 }   // namespace
 
+namespace {
+    /// The machine computing on the adapter `index` of the inventory, or on the processor alone when negative.
+    Machine machineOn(int index, const hw::Accelerator* accelerator, const hw::Inventory& inventory, const hw::Sample& now, const Json& memoryBench, const Json& gpuBench,
+                      const Json& diskBench, const Json& expertBench) {
+        Machine m;
+        m.name     = inventory.hostName.empty() ? "this machine" : inventory.hostName;
+        m.cores    = inventory.cpu.physicalCores;
+        m.unified  = inventory.memory.unified;
+        m.ramBytes = now.memoryAvailableBytes > 0 ? now.memoryAvailableBytes : inventory.memory.availableBytes;
+
+        bool integrated = false;
+        if (index >= 0) {
+            const auto& g = inventory.gpus[static_cast<std::size_t>(index)];
+            m.hasGpu      = true;
+            m.gpuName     = g.name;
+            m.accelerator = accelerator->id;
+            m.vulkanIndex = g.vulkanIndex;
+            // Where the adapter computes from is the business of the catalogue: an integrated one computes out of the system
+            // memory unless the firmware has set a pool aside for it, and a discrete card never does, whatever an integrated
+            // adapter beside it made the inventory say of the machine.
+            integrated = g.kind == hw::GpuKind::integrated;
+            m.unified  = accelerator->domain == "host" || (inventory.memory.unified && g.kind == hw::GpuKind::other);
+            std::uint64_t used  = 0;
+            bool          known = true;   // without a sample of the card there is nothing to go by: its whole memory
+            if (static_cast<std::size_t>(index) < now.gpus.size()) {
+                used  = now.gpus[static_cast<std::size_t>(index)].vramUsedBytes;
+                known = now.gpus[static_cast<std::size_t>(index)].vramUsedKnown;
+            }
+            m.vramKnown = m.unified || known;
+            m.vramBytes = m.unified ? m.ramBytes : (g.vramTotalBytes > used ? g.vramTotalBytes - used : 0);
+            if (!m.unified) m.sharedBytes = hw::sharedRoom(g.sharedTotalBytes, static_cast<std::size_t>(index) < now.gpus.size() ? now.gpus[static_cast<std::size_t>(index)].sharedUsedBytes : 0);
+            // The driver may offer less than what is not taken.
+            if (!m.unified && static_cast<std::size_t>(index) < now.gpus.size()) m.vramBytes = std::min(m.vramBytes, now.gpus[static_cast<std::size_t>(index)].vramBudgetLeftBytes);
+            // What is free of the card is unknown: no more is counted than the engine will try to reserve.
+            if (!m.vramKnown) m.vramBytes = std::min(m.vramBytes, hw::unknownBudgetBound);
+            // A link measured on another adapter, or on one a previous version did not name, says nothing of this one.
+            if (gpuBench["accelerator"].asString() == accelerator->id && gpuBench["name"].asString() == g.name) m.pcieGBps = gpuBench["uploadGBps"].asNumber();
+            const bool measuredLink = m.pcieGBps > 0;
+            if (!measuredLink) m.pcieGBps = m.unified ? 0 : g.linkTheoreticalGBps * 0.7;
+            // Bytes of weights the GPU kernels read per second. Not measured yet: a discrete card reads its own memory
+            // at hundreds of GB/s, of which decode kernels reach a part; a unified machine shares the CPU's bandwidth.
+            m.gpuGBps = m.unified ? 0 : 150.0;   // 160 GB/s measured on a Radeon AI PRO R9700 with the Vulkan engine
+            m.measured = m.unified || measuredLink;
+        }
+        else
+            m.measured = true;
+        m.ramGBps = memoryBench["copyGBpsAllThreads"].asNumber() * 2.0;   // a read-only stream moves twice what a copy does
+        if (m.ramGBps <= 0) m.ramGBps = 30.0;
+        if (m.hasGpu && (m.unified || integrated)) m.gpuGBps = m.ramGBps * 1.5;   // a carve-out sits in the same memory chips
+        // Not measured: half a gigabyte per second and per core, about what the scalar kernels reach.
+        m.expertGBps = expertBench["GBps"].asNumber();
+        if (m.expertGBps <= 0) m.expertGBps = std::min(m.ramGBps, 0.5 * std::max(1U, m.cores));
+        m.ssdGBps = std::max(diskBench["parallelGBps"].asNumber(), diskBench["sequentialGBps"].asNumber());
+        // A download goes to the volume of the hub cache; when the inventory does not say which it is, the roomiest volume.
+        const auto cacheDisk = std::find_if(inventory.disks.begin(), inventory.disks.end(), [](const hw::Disk& d) { return d.holdsModelCache; });
+        if (cacheDisk != inventory.disks.end()) m.ssdFreeBytes = std::max<std::uint64_t>(cacheDisk->freeBytes, 1);   // a full volume is known: zero would mean unknown
+        else for (const auto& d : inventory.disks) m.ssdFreeBytes = std::max(m.ssdFreeBytes, d.freeBytes);
+        if (m.ssdGBps <= 0) {
+            m.ssdGBps = 1.5;
+            for (const auto& d : inventory.disks)
+                if (d.transport == "nvme" && d.linkSpeedGTs > 0) m.ssdGBps = std::max(m.ssdGBps, d.linkSpeedGTs * d.linkWidth / 8.0 * 0.6);
+        }
+        m.measured = m.measured && memoryBench.isObject() && diskBench.isObject() && expertBench.isObject();
+        return m;
+    }
+}   // namespace
+
+std::vector<Machine> candidates(const hw::Inventory& inventory, const hw::Sample& now, const Json& memoryBench, const Json& gpuBench, const Json& diskBench,
+                                const Json& expertBench) {
+    const auto catalogue = hw::catalogue(inventory);
+    struct Adapter {
+        const hw::Accelerator* accelerator;
+        int                    index;
+        std::uint64_t          memory;
+    };
+    std::vector<Adapter> adapters;
+    for (const auto& a : catalogue.accelerators) {
+        if (!a.unavailable.empty()) continue;
+        for (std::size_t i = 0; i < inventory.gpus.size(); ++i) {
+            const auto& g = inventory.gpus[i];
+            if (g.vulkanIndex < 0 || g.vulkanIndex != a.vulkanIndex() || g.kind == hw::GpuKind::software) continue;
+            adapters.push_back({&a, static_cast<int>(i), g.kind == hw::GpuKind::integrated ? std::max(g.vramTotalBytes, g.sharedTotalBytes) : g.vramTotalBytes});
+            break;
+        }
+    }
+    std::stable_sort(adapters.begin(), adapters.end(), [](const Adapter& x, const Adapter& y) { return x.memory > y.memory; });
+    std::vector<Machine> out;
+    for (const auto& a : adapters) out.push_back(machineOn(a.index, a.accelerator, inventory, now, memoryBench, gpuBench, diskBench, expertBench));
+    auto processor = machineOn(-1, nullptr, inventory, now, memoryBench, gpuBench, diskBench, expertBench);
+    // Beside an adapter, the processor alone is a plan of its own: its memory is not shared with a device it does not use.
+    if (!out.empty()) processor.unified = false;
+    out.push_back(std::move(processor));
+    return out;
+}
+
 Machine describe(const hw::Inventory& inventory, const hw::Sample& now, const Json& memoryBench, const Json& gpuBench, const Json& diskBench,
                  const Json& expertBench) {
-    Machine m;
-    m.name    = inventory.hostName.empty() ? "this machine" : inventory.hostName;
-    m.cores   = inventory.cpu.physicalCores;
-    m.unified = inventory.memory.unified;
-    m.ramBytes = now.memoryAvailableBytes > 0 ? now.memoryAvailableBytes : inventory.memory.availableBytes;
+    return candidates(inventory, now, memoryBench, gpuBench, diskBench, expertBench).front();
+}
 
-    // The adapter with the most memory computes; a software rasteriser never does.
-    int best = -1;
-    for (std::size_t i = 0; i < inventory.gpus.size(); ++i) {
-        const auto& g = inventory.gpus[i];
-        if (g.kind == hw::GpuKind::software || g.vulkanIndex < 0) continue;
-        const auto memory = [](const hw::Gpu& x) { return x.kind == hw::GpuKind::integrated ? std::max(x.vramTotalBytes, x.sharedTotalBytes) : x.vramTotalBytes; };
-        if (best < 0 || memory(g) > memory(inventory.gpus[static_cast<std::size_t>(best)])) best = static_cast<int>(i);
-    }
-    bool integrated = false;
-    if (best >= 0) {
-        const auto& g = inventory.gpus[static_cast<std::size_t>(best)];
-        m.hasGpu      = true;
-        m.gpuName     = g.name;
-        // An integrated adapter computes out of the system memory, as it always did here, except when the firmware has set
-        // a pool aside for it: a Strix Halo with 96 GiB reserved, as Windows sees it, has a device-local heap larger than
-        // all the memory the system counts, so that heap cannot be part of it. Any other heap (small next to what the
-        // adapter may map, or no larger than the system memory, as the single heap of many integrated adapters) is shared.
-        integrated   = g.kind == hw::GpuKind::integrated;
-        const bool carveOut = integrated && g.vramTotalBytes > inventory.memory.totalBytes && g.sharedTotalBytes <= g.vramTotalBytes * 2;
-        if (integrated && !carveOut) m.unified = true;
-        std::uint64_t used = 0;
-        if (static_cast<std::size_t>(best) < now.gpus.size()) used = now.gpus[static_cast<std::size_t>(best)].vramUsedBytes;
-        m.vramBytes = m.unified ? m.ramBytes : (g.vramTotalBytes > used ? g.vramTotalBytes - used : 0);
-        m.pcieGBps  = gpuBench["uploadGBps"].asNumber();
-        if (m.pcieGBps <= 0) m.pcieGBps = m.unified ? 0 : g.linkTheoreticalGBps * 0.7;
-        // Bytes of weights the GPU kernels read per second. Not measured yet: a discrete card reads its own memory
-        // at hundreds of GB/s, of which decode kernels reach a part; a unified machine shares the CPU's bandwidth.
-        m.gpuGBps = m.unified ? 0 : 150.0;   // 160 GB/s measured on a Radeon AI PRO R9700 with the Vulkan engine
-    }
-    m.ramGBps = memoryBench["copyGBpsAllThreads"].asNumber() * 2.0;   // a read-only stream moves twice what a copy does
-    if (m.ramGBps <= 0) m.ramGBps = 30.0;
-    if (m.hasGpu && (m.unified || integrated)) m.gpuGBps = m.ramGBps * 1.5;   // a carve-out sits in the same memory chips
-    // Not measured: half a gigabyte per second and per core, about what the scalar kernels reach.
-    m.expertGBps = expertBench["GBps"].asNumber();
-    if (m.expertGBps <= 0) m.expertGBps = std::min(m.ramGBps, 0.5 * std::max(1U, m.cores));
-    m.ssdGBps = std::max(diskBench["parallelGBps"].asNumber(), diskBench["sequentialGBps"].asNumber());
-    // A download goes to the volume of the hub cache; when the inventory does not say which it is, the roomiest volume.
-    const auto cacheDisk = std::find_if(inventory.disks.begin(), inventory.disks.end(), [](const hw::Disk& d) { return d.holdsModelCache; });
-    if (cacheDisk != inventory.disks.end()) m.ssdFreeBytes = std::max<std::uint64_t>(cacheDisk->freeBytes, 1);   // a full volume is known: zero would mean unknown
-    else for (const auto& d : inventory.disks) m.ssdFreeBytes = std::max(m.ssdFreeBytes, d.freeBytes);
-    if (m.ssdGBps <= 0) {
-        m.ssdGBps = 1.5;
-        for (const auto& d : inventory.disks)
-            if (d.transport == "nvme" && d.linkSpeedGTs > 0) m.ssdGBps = std::max(m.ssdGBps, d.linkSpeedGTs * d.linkWidth / 8.0 * 0.6);
-    }
-    m.measured = memoryBench.isObject() && (gpuBench.isObject() || !m.hasGpu || m.unified) && diskBench.isObject() && expertBench.isObject();
-    return m;
+Choice choose(const model::ModelInfo& model, const std::vector<Machine>& candidates, const Request& request) {
+    Choice choice;
+    for (const auto& machine : candidates) choice.plans.push_back(place(model, machine, request));
+    const auto first = [&](auto&& wanted) {
+        const auto found = std::find_if(choice.plans.begin(), choice.plans.end(), wanted);
+        if (found != choice.plans.end()) choice.selected = static_cast<std::size_t>(found - choice.plans.begin());
+        return found != choice.plans.end();
+    };
+    if (!first([](const Plan& p) { return p.fits && p.bytesPerTokenVram > 0; })) first([](const Plan& p) { return p.fits; });
+    return choice;
 }
 
 void apply(const settings::Values& values, Request& request) {
     request.contextTokens = static_cast<std::uint64_t>(values.get("contextTokens").asInt(static_cast<std::int64_t>(request.contextTokens)));
     if (const auto v = values.get("mtp"); v.isString() && v.str() != "auto") request.drafter = v.str() == "on";
+    // What a load refuses the drafter for, beside a card (docs/adr/0122): the choice of the card and its budget must know it too.
+    const auto api = values.get("deviceApi"), missing = values.get("missingExperts");
+    request.deviceDrafts = (!api.isString() || api.str() == "auto" || api.str() == "vulkan") && !(missing.isString() && missing.str() == "processor") && values.get("devicePrograms").asBool(true) &&
+                           !values.get("integerExperts").asBool(false);
+    if (const auto v = values.get("expertRamGiB"); v.isNumber()) request.arenaLimitBytes = static_cast<std::uint64_t>(std::clamp(v.asNumber(), 0.0, 1.0e6) * static_cast<double>(std::uint64_t{1} << 30));
     request.trainedQuantization = values.get("fp8Emulation").asBool(request.trainedQuantization);
     if (const auto v = values.get("vramGiB"); v.isNumber()) request.vramLimitBytes = static_cast<std::uint64_t>(v.asNumber() * static_cast<double>(std::uint64_t{1} << 30));
 }
@@ -173,7 +250,9 @@ Plan place(const model::ModelInfo& model, const Machine& machine, const Request&
     const std::uint64_t ramReserve = std::max<std::uint64_t>(2 * GiB, machine.ramBytes / 12);
     std::uint64_t       ram        = machine.ramBytes > ramReserve ? machine.ramBytes - ramReserve : 0;
     std::uint64_t       vram       = 0;
-    if (machine.hasGpu && !machine.unified) vram = machine.vramBytes > machine.vramBytes / 25 + 512 * MiB ? machine.vramBytes - machine.vramBytes / 25 - 512 * MiB : 0;
+    // The margin is for the driver and the desktop; the buffers LocalMind itself allocates are charged below, out of what it left.
+    const std::uint64_t margin = machine.vramBytes / 25 + 512 * MiB - compute::transferBytes;
+    if (machine.hasGpu && !machine.unified) vram = machine.vramBytes > margin ? machine.vramBytes - margin : 0;
     // Unified memory: one pool. The GPU-visible part is taken out of the same budget as the RAM.
     if (machine.unified) vram = ram;
     std::uint64_t vramLeft = request.vramLimitBytes > 0 ? request.vramLimitBytes : UINT64_MAX;   // what the caller lets the device have
@@ -200,6 +279,17 @@ Plan place(const model::ModelInfo& model, const Machine& machine, const Request&
         plan.fits = false;
         plan.notes.push_back("Espace disque insuffisant pour télécharger le modèle : " + gib(model.downloadBytes) + " nécessaires, " + gib(machine.ssdFreeBytes) + " libres.");
     }
+
+    // Any use of the device allocates them: without room for them, nothing goes to it.
+    if (machine.hasGpu) {
+        if (take(vram, compute::transferBytes)) add("Tampons de transfert", Tier::vram, compute::transferBytes, "copies vers le GPU et retour");
+        else {
+            plan.deviceUnusable = true;
+            vram = vramLeft = 0;
+            plan.notes.push_back("La mémoire libre du GPU ne suffit pas à ses tampons de transfert (" + std::to_string(compute::transferBytes / MiB) + " Mio) : le modèle s'exécute sur le CPU.");
+        }
+    }
+    if (!machine.vramKnown) plan.notes.push_back("La mémoire libre de la carte n'est pas connue : au plus " + gib(hw::unknownBudgetBound) + " en sont comptés, et réservés avant d'être employés.");
 
     const double gpuRate = machine.gpuGBps * 1.0e9, ramRate = machine.ramGBps * 1.0e9, ssdRate = machine.ssdGBps * 1.0e9;
     // Computing an expert is slower than reading it: the processor serves its experts at the lower of the two rates.
@@ -232,6 +322,16 @@ Plan place(const model::ModelInfo& model, const Machine& machine, const Request&
             }
             if (!trunkPaged) add("Tronc + tête + état d'attention", Tier::ram, essential, "calculé par le CPU");
         }
+        // What the engine keeps to go back to: the state of the mixers at the last checkpoint and, with the drafter, after
+        // each proposal (ADR 0009). It is held by the host.
+        const std::uint64_t mixerState = recurrentBytes(model);
+        if (mixerState > 0) {
+            if (take(ram, mixerState)) add("Instantané de l'état récurrent", Tier::ram, mixerState, "pour reprendre ou corriger une génération");
+            else {
+                plan.fits = false;
+                plan.notes.push_back("L'instantané de l'état récurrent (" + std::to_string(mixerState / MiB) + " Mio) ne tient pas en mémoire.");
+            }
+        }
         // One embedding row per token: never worth VRAM.
         if (take(ram, w.embeddingBytes)) add("Table d'embeddings", Tier::ram, w.embeddingBytes, "une ligne par token");
         else add("Table d'embeddings", Tier::ssd, w.embeddingBytes, "une ligne par token, lecture directe");
@@ -258,31 +358,59 @@ Plan place(const model::ModelInfo& model, const Machine& machine, const Request&
             plan.notes.push_back("Le tronc (" + gib(essential) + ") ne tient qu'en partie dans la mémoire du GPU : " + gib(onDevice) + " y sont, le reste est calculé par le CPU.");
         }
 
-        // Experts: hottest first. The drafter of multi-token prediction is loaded only where it was measured to pay (ADR
-        // 0010): a machine that computes on its CPU and keeps every routed expert in memory beside it. On a GPU the pass
-        // that judges the proposals costs as much as reading them one by one, and streamed experts make it worse.
+        // Experts: hottest first. The drafter of multi-token prediction is loaded only where it was measured to pay: a machine that
+        // computes on its CPU and keeps every routed expert in memory beside it (ADR 0010), or a discrete card that reads all of them in an
+        // arena, and so judges the proposals in one program (ADR 0122). Elsewhere a pass costs as much as its tokens one by one.
         const std::uint64_t per         = w.bytesPerExpert;
         const std::uint64_t drafterCost = (w.drafterTrunkCompactBytes > 0 ? w.drafterTrunkCompactBytes : w.drafterTrunkBytes) + w.drafterExpertBytes;
-        const std::uint64_t fastBudget  = trunkOnGpu ? vram : 0;
-        if (request.drafter && a.drafter && !machine.hasGpu && plan.fits && ram >= drafterCost + std::uint64_t{w.expertCount} * per && take(ram, drafterCost)) {
+        const std::uint64_t journal = std::uint64_t{a.drafterDepth} * mixerState;
+        // A discrete card computes the experts it lacks where they are in the host, when its link delivers them faster than the processor
+        // computes them. That memory cannot be paged out: a quarter of what is available stays free. An arena of every expert
+        // lets the card keep those it reads (docs/adr/0113); else one of those it lacks, and an eighth more for what the engine places otherwise.
+        const double            linkRate   = machine.pcieGBps * 1.0e9;
+        constexpr std::uint64_t slotMargin = 2 * 4096;   // the arena counts its slots with the whole pages a direct read takes around an expert
+        const auto              arenaFits  = [&](std::uint64_t held) { return held * (per + slotMargin) <= ram && ram - held * (per + slotMargin) >= machine.ramBytes / 4; };
+        // Nor may the card reach more of it than its driver allows, for all the programs (docs/adr/0150).
+        const std::uint64_t     reached    = std::min<std::uint64_t>(w.expertCount, machine.sharedBytes / (per + slotMargin));
+        const bool              readsHost  = trunkOnGpu && !machine.unified && linkRate > expertRate;
+        // The engine keeps every expert of the drafter on the card beside at least five layers of the others.
+        const std::uint64_t     besides    = a.moeLayers > 0 ? 5 * std::uint64_t{w.expertCount} / a.moeLayers * per : 0;
+        // The arena may lack a few of the experts that the card holds (docs/adr/0151).
+        const std::uint64_t     cached     = per > 0 && vram > drafterCost + journal ? (vram - drafterCost - journal) / per : 0, inArena = per > 0 ? std::min(reached, request.arenaLimitBytes / per) : 0;
+        const bool              draftsHere = request.deviceDrafts && per > 0 && readsHost && expertcache::coverAll(inArena, cached, w.expertCount) && arenaFits(inArena) && vram >= drafterCost + journal + besides && (vram - drafterCost - journal) / per < w.expertCount;
+        if (request.drafter && a.drafter && plan.fits && draftsHere && take(vram, drafterCost)) {
             plan.drafter = true;
+            if (journal > 0 && take(vram, journal)) add("Journal de la prédiction multi-tokens", Tier::vram, journal, "un instantané par proposition");
+            add("Tête MTP (prédiction multi-tokens)", Tier::vram, drafterCost, "au plus " + std::to_string(a.drafterDepth) + " tokens proposés, vérifiés en une passe");
+        }
+        else if (request.drafter && a.drafter && !machine.hasGpu && plan.fits && ram >= drafterCost + journal + std::uint64_t{w.expertCount} * per && take(ram, drafterCost)) {
+            plan.drafter = true;
+            if (journal > 0 && take(ram, journal)) add("Journal de la prédiction multi-tokens", Tier::ram, journal, "un instantané par proposition");
             add("Tête MTP (prédiction multi-tokens)", Tier::ram, drafterCost, "brouillon de " + std::to_string(a.drafterDepth) + " tokens, vérifié en une passe");
         }
         else if (a.drafter)
             add("Tête MTP (prédiction multi-tokens)", Tier::ssd, drafterCost,
-                machine.hasGpu ? "non chargée : sur GPU, elle ralentit la génération" : "non chargée : elle n'est utile que si tous les experts restent en mémoire avec elle");
+                machine.hasGpu ? "non chargée : sur GPU, elle n'est utile que si la carte lit tous les experts dans une arène, avec Vulkan" : "non chargée : elle n'est utile que si tous les experts restent en mémoire avec elle");
 
         // On one pool, what the device's expert cache takes is taken from the arena the experts on the SSD are read into:
         // the arena comes first (ADR 0027). It is reserved in the pool, not in what a caller lets the device have.
         const bool          someOnSsd   = machine.unified && ram / per < w.expertCount;
-        const std::uint64_t cacheBudget = someOnSsd ? std::min(fastBudget, ram - std::min(ram, unifiedArena)) : fastBudget;
+        const std::uint64_t fastLeft    = trunkOnGpu ? vram : 0;   // the drafter took its part
+        const std::uint64_t cacheBudget = someOnSsd ? std::min(fastLeft, ram - std::min(ram, unifiedArena)) : fastLeft;
         plan.expertsVram = static_cast<std::uint32_t>(std::min<std::uint64_t>(w.expertCount, cacheBudget / per));
         take(vram, std::uint64_t{plan.expertsVram} * per);
         plan.expertsRam = static_cast<std::uint32_t>(std::min<std::uint64_t>(w.expertCount - plan.expertsVram, ram / per));
-        take(ram, std::uint64_t{plan.expertsRam} * per);
         plan.expertsSsd = w.expertCount - plan.expertsVram - plan.expertsRam;
+        if (readsHost && plan.expertsVram > 0 && plan.expertsRam > 0 && plan.expertsSsd == 0 && reached >= plan.expertsRam)
+            for (const std::uint64_t held : {reached, std::min<std::uint64_t>(reached, plan.expertsRam + plan.expertsRam / 8)})
+                if (plan.deviceArenaBytes == 0 && arenaFits(held)) plan.deviceArenaBytes = held * (per + slotMargin);
+        if (readsHost && reached < w.expertCount && arenaFits(w.expertCount))
+            plan.notes.push_back("Le pilote ne laisse au GPU qu'une partie de la mémoire vive, commune à tous les programmes : LocalMind en prend au plus " + gib(machine.sharedBytes) + ", pour que l'affichage garde la sienne.");
+        take(ram, std::max(plan.deviceArenaBytes, std::uint64_t{plan.expertsRam} * per));
         add("Experts routés · cache GPU", Tier::vram, std::uint64_t{plan.expertsVram} * per, std::to_string(plan.expertsVram) + " experts les plus sollicités");
-        add("Experts routés · arène RAM", Tier::ram, std::uint64_t{plan.expertsRam} * per, std::to_string(plan.expertsRam) + " experts");
+        if (plan.deviceArenaBytes > 0)
+            add("Experts routés · arène RAM", Tier::ram, plan.deviceArenaBytes, std::to_string(plan.deviceArenaBytes / (per + slotMargin)) + " experts, que le GPU lit par son lien");
+        else add("Experts routés · arène RAM", Tier::ram, std::uint64_t{plan.expertsRam} * per, std::to_string(plan.expertsRam) + " experts");
         add("Experts routés · SSD", Tier::ssd, std::uint64_t{plan.expertsSsd} * per, std::to_string(plan.expertsSsd) + " experts, lecture directe");
 
         const double fVram = static_cast<double>(plan.expertsVram) / w.expertCount;
@@ -302,9 +430,9 @@ Plan place(const model::ModelInfo& model, const Machine& machine, const Request&
         if (trunkOnGpu) {
             plan.bytesPerTokenVram = trunkReads + expertReads * plan.hitVram;
             seconds += plan.bytesPerTokenVram / gpuRate;
-            // The engine computes a miss in place on the CPU; what it then uploads serves later tokens.
+            // A miss is computed by the card through its link, or by the processor; what the card then takes in serves later tokens.
             plan.bytesPerTokenRam = expertReads * (plan.hitRam + plan.hitSsd);
-            seconds += plan.bytesPerTokenRam / expertRate;
+            seconds += plan.bytesPerTokenRam / (plan.deviceArenaBytes > 0 ? linkRate : expertRate);
         }
         else {
             const double routed   = expertReads * (plan.hitVram + plan.hitRam + plan.hitSsd);
@@ -323,7 +451,58 @@ Plan place(const model::ModelInfo& model, const Machine& machine, const Request&
             plan.notes.push_back(std::to_string(plan.expertsSsd) + " experts restent sur le SSD : environ " + std::to_string(static_cast<int>(plan.hitSsd * 100)) +
                                  " % des lectures d'experts passent par des lectures directes.");
         if (plan.profiled) plan.notes.push_back("Parts des lectures d'experts tirées du profil d'usage mesuré sur ce modèle.");
-        if (plan.drafter && seconds > 0) seconds /= 1.1;   // measured on a Ryzen 9 3900X (README)
+        if (plan.drafter && seconds > 0) seconds /= 1.1;   // measured on a Ryzen 9 3900X (README) and a Radeon AI PRO R9700 (ADR 0122)
+    }
+    else if (a.family == model::Family::mistralMixture && w.expertCount > 0 && w.bytesPerExpert > 0) {
+        // What EngineDense.cpp does: the head, the layers without their experts, then experts fill the card at load; the attention caches and
+        // the matrices of the latent vectors are read by the CPU; the experts that are not on the card stay in the mapped files.
+        const Json&         p      = model.parameters;
+        const auto          size   = [&](const char* name) { return static_cast<std::uint64_t>(std::clamp<std::int64_t>(p[name].asInt(0), 0, 1 << 20)); };
+        const std::uint64_t rank   = size("kv_lora_rank"), turned = size("qk_rope_head_dim");
+        const std::uint64_t latent = a.layers * size("n_heads") * (size("qk_nope_head_dim") + size("v_head_dim")) * rank * 2;
+        const std::uint64_t cache  = request.contextTokens * a.layers * (rank * 2 + turned * 4) + latent;
+        const auto          held   = [](std::uint64_t bytes) { return bytes + bytes / 32; };   // with the exponents the FP8 kernels read
+        const bool          head   = machine.hasGpu && take(vram, w.headBytes);
+        const bool          trunk  = head && take(vram, held(w.trunkBytes));
+        if (head) add("Tête de sortie", Tier::vram, w.headBytes, "lue à chaque token");
+        if (trunk) add("Couches sans leurs experts routés", Tier::vram, held(w.trunkBytes), "attention, expert partagé, routeurs ; lues à chaque token");
+        const std::uint64_t onHost = cache + (head ? 0 : w.headBytes) + (trunk ? 0 : w.trunkBytes);
+        if (machine.hasGpu && !trunk) plan.notes.push_back("Les couches (" + gib(held(w.trunkBytes)) + ") ne tiennent pas toutes dans la mémoire du GPU : le CPU calcule le reste.");
+        if (take(ram, onHost)) add(trunk ? "Cache d'attention (" + std::to_string(request.contextTokens) + " tokens)" : "Couches, tête et cache d'attention", Tier::ram, onHost, "lu par le CPU");
+        else {
+            plan.fits = false;
+            plan.notes.push_back("Le cache d'attention de ce contexte et ce que le CPU calcule (" + gib(onHost) + ") ne tiennent pas en mémoire.");
+        }
+        if (take(ram, w.embeddingBytes)) add("Table d'embeddings", Tier::ram, w.embeddingBytes, "une ligne par token");
+        else add("Table d'embeddings", Tier::ssd, w.embeddingBytes, "une ligne par token");
+        if (w.visionBytes > 0) add("Encodeur vision", Tier::ssd, w.visionBytes, "non chargé : ce modèle ne lit que du texte ici");
+
+        const std::uint64_t per = w.bytesPerExpert;
+        plan.expertsVram        = trunk ? static_cast<std::uint32_t>(std::min<std::uint64_t>(w.expertCount, vram / held(per))) : 0;
+        take(vram, std::uint64_t{plan.expertsVram} * held(per));
+        plan.expertsRam = static_cast<std::uint32_t>(std::min<std::uint64_t>(w.expertCount - plan.expertsVram, ram / per));
+        take(ram, std::uint64_t{plan.expertsRam} * per);
+        plan.expertsSsd = w.expertCount - plan.expertsVram - plan.expertsRam;
+        plan.profiled   = request.expertShare.size() == w.expertCount;
+        add("Experts routés sur le GPU", Tier::vram, std::uint64_t{plan.expertsVram} * held(per), std::to_string(plan.expertsVram) + (plan.profiled ? " experts, les plus sollicités" : " experts, autant dans chaque couche"));
+        add("Experts routés · cache de fichiers", Tier::ram, std::uint64_t{plan.expertsRam} * per, std::to_string(plan.expertsRam) + " experts, calculés par le CPU");
+        add("Experts routés · SSD", Tier::ssd, std::uint64_t{plan.expertsSsd} * per, std::to_string(plan.expertsSsd) + " experts, relus à la demande");
+
+        // Without a profile the experts of the card are any of them, and serve their share; the file cache keeps the last ones read.
+        const auto   share = [&](std::uint32_t experts) { return experts == 0 ? 0.0 : experts >= w.expertCount ? 1.0 : static_cast<double>(request.expertShare[experts - 1]); };
+        const double rest  = static_cast<double>(w.expertCount - plan.expertsVram);
+        plan.hitVram       = plan.profiled ? share(plan.expertsVram) : static_cast<double>(plan.expertsVram) / w.expertCount;
+        plan.hitRam        = plan.profiled ? share(plan.expertsVram + plan.expertsRam) - plan.hitVram : rest > 0 ? (1 - plan.hitVram) * hitRate(plan.expertsRam / rest) : 0;
+        plan.hitSsd        = std::max(0.0, 1.0 - plan.hitVram - plan.hitRam);
+        const double reads = static_cast<double>(a.moeLayers) * a.expertsPerToken * static_cast<double>(per);
+        plan.bytesPerTokenVram = static_cast<double>((head ? w.headBytes : 0) + (trunk ? w.trunkBytes : 0)) + reads * plan.hitVram;
+        plan.bytesPerTokenRam  = static_cast<double>((head ? 0 : w.headBytes) + (trunk ? 0 : w.trunkBytes)) + reads * (plan.hitRam + plan.hitSsd);
+        plan.bytesPerTokenSsd  = reads * plan.hitSsd;
+        if (plan.bytesPerTokenVram > 0) seconds += plan.bytesPerTokenVram / gpuRate;
+        seconds += plan.bytesPerTokenRam / expertRate + plan.bytesPerTokenSsd / ssdRate;
+        if (plan.expertsSsd > 0)
+            plan.notes.push_back(std::to_string(plan.expertsSsd) + " experts restent sur le SSD : environ " + std::to_string(static_cast<int>(plan.hitSsd * 100)) + " % des lectures d'experts y passent.");
+        if (plan.profiled) plan.notes.push_back("Parts des lectures d'experts tirées du profil d'usage mesuré sur ce modèle.");
     }
     else if (!w.layerBytes.empty()) {
         std::uint64_t gpuBytes = 0, cpuBytes = 0, ssdBytes = 0;
@@ -380,13 +559,22 @@ Plan place(const model::ModelInfo& model, const Machine& machine, const Request&
     return plan;
 }
 
+std::uint64_t reservedOnHost(const Plan& plan, const model::ModelInfo& model) {
+    const std::uint64_t pages = std::uint64_t{plan.expertsRam} * model.weights.bytesPerExpert;
+    return plan.ramBytes > pages ? plan.ramBytes - pages : 0;
+}
+
 Json toJson(const Machine& m) {
     return Json::object()
         .set("name", m.name)
         .set("gpuName", m.gpuName)
+        .set("accelerator", m.accelerator)
+        .set("vulkanIndex", m.vulkanIndex)
         .set("hasGpu", m.hasGpu)
         .set("unified", m.unified)
+        .set("vramKnown", m.vramKnown)
         .set("vramBytes", m.vramBytes)
+        .set("sharedBytes", m.sharedBytes == UINT64_MAX ? Json() : Json(m.sharedBytes))
         .set("ramBytes", m.ramBytes)
         .set("ssdFreeBytes", m.ssdFreeBytes)
         .set("cores", m.cores)
@@ -416,6 +604,7 @@ Json toJson(const Plan& plan) {
         .set("expertsVram", plan.expertsVram)
         .set("expertsRam", plan.expertsRam)
         .set("expertsSsd", plan.expertsSsd)
+        .set("deviceArenaBytes", plan.deviceArenaBytes)
         .set("hitVram", plan.hitVram)
         .set("hitRam", plan.hitRam)
         .set("hitSsd", plan.hitSsd)
@@ -426,6 +615,7 @@ Json toJson(const Plan& plan) {
         .set("bytesPerTokenSsd", plan.bytesPerTokenSsd)
         .set("bytesPerTokenPcie", plan.bytesPerTokenPcie)
         .set("drafter", plan.drafter)
+        .set("deviceUnusable", plan.deviceUnusable)
         .set("fits", plan.fits)
         .set("verdict", verdict)
         .set("notes", std::move(notes));

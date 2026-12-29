@@ -5,7 +5,8 @@
 // LocalMind — shaders
 // Role: The indexer's score of every cached position: the weighted sum over its heads of the positive parts of their dot products with the position's key.
 // Thread: GPU invocations (64 per workgroup) | Alloc: none
-// LLM: The arithmetic of lm::kernels::indexerSelect before its selection; the order of the sums differs, the scores may by a few ulp
+// LLM: The arithmetic of lm::kernels::indexerSelect before its selection; the order of the sums differs, the scores may by a few ulp.
+// The loads of a loop come before its sums, which keep their order: no bit may change (docs/adr/0084)
 
 #version 450
 layout(local_size_x = 64) in;
@@ -35,15 +36,20 @@ void main() {
     if (HALTABLE != 0u && s[0] != 0u) return;
     const uint j = gl_GlobalInvocationID.x;
     if (j >= p.positions) return;
-    const float scale = load(p.scalesAt + j);
+    const uint  codesAt = p.codesAt + j * (p.width / 4u);
+    const float scale   = load(p.scalesAt + j);
     float score = 0.0;
-    for (uint h = 0u; h < p.heads; ++h) {
-        float dot = 0.0;
-        for (uint i = 0u; i < p.width; ++i) {
-            const uint code = s[p.codesAt + j * (p.width / 4u) + i / 4u] >> (8u * (i % 4u));
-            dot += load(p.queryAt + h * p.width + i) * (e4m3(code & 0xFFu) * scale);
+    // Every head reads the same key: it is decoded once for four of them, whose sums do not wait for one another.
+    for (uint h = 0u; h < p.heads; h += 4u) {
+        const uvec4 head = min(uvec4(h, h + 1u, h + 2u, h + 3u), uvec4(p.heads - 1u)), queryAt = p.queryAt + head * p.width;
+        vec4 dots = vec4(0.0);
+        for (uint first = 0u; first < p.width; first += 4u) {   // a word of codes and its four values of each query
+            const uint codes = s[codesAt + first / 4u];
+            vec4 q[4];
+            for (uint i = 0u; i < 4u; ++i) q[i] = vec4(load(queryAt.x + first + i), load(queryAt.y + first + i), load(queryAt.z + first + i), load(queryAt.w + first + i));
+            for (uint i = 0u; i < 4u; ++i) dots += q[i] * (e4m3((codes >> (8u * i)) & 0xFFu) * scale);
         }
-        score += (load(p.weightsAt + h) * p.headScale) * max(0.0, dot);
+        for (uint i = 0u; i < 4u && h + i < p.heads; ++i) score += (load(p.weightsAt + h + i) * p.headScale) * max(0.0, dots[i]);
     }
     store(p.outputAt + j, score);
 }

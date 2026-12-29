@@ -37,14 +37,18 @@ struct Shape {
     std::size_t dim = 64, vocabulary = 272;
     std::size_t gdpHeads = 2, keyDim = 8, valueDim = 8, updates = 3;
     std::size_t queryHeads = 2, headDim = 32, topK = 8, indexHeads = 2, indexDim = 16;
+    std::size_t maxPositions = 4096;
     std::size_t experts = 8, expertsPerToken = 2, latent = 32, hidden = 64, denseHidden = 96;
     /// Two blocks of each mixer, with a dense feed-forward and a mixture of experts behind each kind.
     std::string pattern = "M-*EME*-";
     bool        scattered = false;   // another tensor between the two matrices of each expert
     bool        variedScales = false;   // a scale drawn for each block of the scaled matrices, instead of one for all
+    bool        coarse = false;   // BF16 values with few digits, that whole numbers on one byte hold too (LoadOptions::wholeTrunk)
     /// A vision tower of one layer, and a tokeniser that cuts images into patches of 2 pixels merged two by two, 16 pixels at
     /// most. The vocabulary must then be `visionVocabulary`.
     bool        vision = false;
+    /// Bytes the data of the tensors is moved off a multiple of 8 in the file.
+    std::size_t misalignment = 0;
 };
 
 class Checkpoint {
@@ -116,7 +120,7 @@ private:
                  (s.vision ? "\"vision_encoder\":{\"patch_size\":2,\"spatial_merge_size\":2,\"hidden_size\":32,\"intermediate_size\":48,\"num_hidden_layers\":1,\"num_attention_heads\":2,\"num_channels\":3,"
                              "\"rope_theta\":10000.0,\"mm_projector_id\":\"patch_merge\",\"adapter_bias\":false,\"add_pre_mm_projector_layer_norm\":true,\"projector_gelu_tanh_approximate\":true},"
                            : "") +
-                 "\"dim\":" + n(s.dim) + ",\"vocab_size\":" + n(s.vocabulary) + ",\"norm_eps\":1e-05,\"max_position_embeddings\":4096,\"n_heads\":" + n(s.queryHeads) + ",\"n_kv_heads\":1,\"head_dim\":" + n(s.headDim) +
+                 "\"dim\":" + n(s.dim) + ",\"vocab_size\":" + n(s.vocabulary) + ",\"norm_eps\":1e-05,\"max_position_embeddings\":" + n(s.maxPositions) + ",\"n_heads\":" + n(s.queryHeads) + ",\"n_kv_heads\":1,\"head_dim\":" + n(s.headDim) +
                  ",\"dsa\":{\"topk\":" + n(s.topK) + ",\"n_heads\":" + n(s.indexHeads) + ",\"head_dim\":" + n(s.indexDim) + ",\"norm_eps\":1e-06}" +
                  ",\"moe\":{\"num_experts\":" + n(s.experts) + ",\"num_experts_per_tok\":" + n(s.expertsPerToken) + ",\"num_shared_experts\":1,\"expert_latent_dim\":" + n(s.latent) + ",\"expert_hidden_dim\":" + n(s.hidden) +
                  ",\"routed_scale\":1.5,\"router_bias_space\":\"score\"}" +
@@ -143,7 +147,11 @@ private:
     void half(const std::string& name, const std::vector<std::size_t>& shape, float spread, float centre = 0) {
         std::uniform_real_distribution<float> draw(centre - spread, centre + spread);
         std::vector<std::uint16_t>            values(elements(shape));
-        for (auto& v : values) v = static_cast<std::uint16_t>(std::bit_cast<std::uint32_t>(draw(random)) >> 16);
+        const float step = std::ldexp(1.0F, std::ilogb(std::fabs(centre) + spread) - 5);   // the draws are at most 64 of them
+        for (auto& v : values) {
+            const float drawn = draw(random);
+            v                 = static_cast<std::uint16_t>(std::bit_cast<std::uint32_t>(s.coarse ? std::nearbyint(drawn / step) * step : drawn) >> 16);
+        }
         add(name, "BF16", shape, values.data(), values.size() * 2);
     }
     void full(const std::string& name, const std::vector<std::size_t>& shape, float spread, float centre = 0) {
@@ -290,7 +298,7 @@ private:
         if (s.vision) tower();
 
         std::string json = "{" + header + "}";
-        json.append((8 - json.size() % 8) % 8, ' ');
+        json.append((8 - json.size() % 8) % 8 + s.misalignment, ' ');
         const std::uint64_t length = json.size();
         std::string         file(8, '\0');
         std::memcpy(file.data(), &length, 8);

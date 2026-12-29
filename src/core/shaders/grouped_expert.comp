@@ -1,0 +1,115 @@
+// SPDX-License-Identifier: EUPL-1.2
+// Author: Ambroise Leclerc
+// Created: 2026-12-26
+//
+// LocalMind — shaders
+// Role: Y = W X for a packed MXFP4 matrix of several experts, those of one arena, each over the tokens that chose it: a row of the weights is read once for all of them.
+// Thread: GPU invocations (64 per workgroup, a row each) | Alloc: none
+// LLM: The bits of routed_expert.comp for each token, whichever tokens share its group: same terms, same order of the sums (docs/adr/0102)
+
+#version 450
+layout(local_size_x = 64) in;
+layout(constant_id = 0) const uint HALTABLE = 0u;   // of a program that stops at its flag
+layout(constant_id = 1) const uint activationAt = 0u;
+layout(constant_id = 3) const bool inTurn = false;   // as in routed_expert.comp
+layout(std430, set = 0, binding = 0) readonly buffer Weights { uint w[]; };   // one arena of expert slots
+layout(std430, set = 0, binding = 0) readonly buffer Blocks { uvec4 w4[]; };   // the same, 32 codes at a time
+layout(std430, set = 0, binding = 1) buffer Work { float s[]; };
+layout(std430, set = 0, binding = 1) readonly buffer Inputs { vec4 s4[]; };   // the same, four values at a time
+layout(std430, set = 0, binding = 3) readonly buffer Activation { uint a[]; };   // lm::kernels::clampedRelu2 of every positive BF16 value
+layout(push_constant) uniform Parameters {
+    uint rows;
+    uint groups;      // columns / 32
+    uint jobsAt;      // of this arena, one per layer of the dispatch: slot, first use, number of uses (at most USES)
+    uint usesAt;      // per use: the row of its input (first matrix) or of its output (second)
+    uint perArena;    // slots
+    uint slotWords;
+    uint codeBase;    // of the matrix in a slot, in words
+    uint scaleBase;
+    uint inputAt;     // rows of 32 * groups floats, a multiple of 4
+    uint outputAt;    // rows of `rows` floats
+    uint second;      // 0: the first matrix, whose outputs go through BF16, the activation of the experts; 1: the second
+    uint slotAt;      // where every job of the dispatch finds its expert; 0xFFFFFFFF: where the table says
+} p;
+
+const uint USES = 16u;   // the loops over them are left to the drivers to unroll: done here, the shader was more than MoltenVK compiles
+
+float roundBf16(float value) {
+    uint bits = floatBitsToUint(value);
+    bits += 0x7FFFu + ((bits >> 16) & 1u);
+    return uintBitsToFloat(bits & 0xFFFF0000u);
+}
+
+float activation(float x) {
+    const uint bits = floatBitsToUint(x);
+    return (bits >> 31) != 0u ? 0.0 : uintBitsToFloat(a[activationAt + (bits >> 16)]);
+}
+
+/// The scale of a group of 32 codes: 0 for a group of zeros.
+float scaleOf(uint at, uint group) { return uintBitsToFloat(((w[at + (group >> 2)] >> (8u * (group & 3u))) & 0xFFu) << 23); }
+
+/// The E2M1 values of four codes, those of the table of routed_expert.comp: in halves, 0 1 2 3 4 6 8 12, a digit of the constant each.
+vec4 valuesOf(uint codes) {
+    const uvec4 code = (uvec4(codes) >> uvec4(0u, 4u, 8u, 12u)) & 15u;
+    return uintBitsToFloat(floatBitsToUint(vec4((uvec4(0xC8643210u) >> ((code & 7u) * 4u)) & 15u) * 0.5) | ((code & 8u) << 28));
+}
+
+/// Eight values of a row by the eight inputs from the vector `at` on, summed in their order.
+float eight(vec4 low, vec4 high, uint at) {
+    const vec4 a = s4[at], b = s4[at + 1u];
+    return low.x * a.x + low.y * a.y + low.z * a.z + low.w * a.w + high.x * b.x + high.y * b.y + high.z * b.z + high.w * b.w;
+}
+
+/// The row of the input of a use.
+uint inputOf(uint use) { return p.second != 0u ? use : floatBitsToUint(s[p.usesAt + use]); }
+
+void main() {
+    if (HALTABLE != 0u && floatBitsToUint(s[0]) != 0u) return;
+    const uint row = gl_GlobalInvocationID.x;
+    if (row >= p.rows) return;
+    const uint job    = p.jobsAt + gl_WorkGroupID.y * 3u;
+    const uint slot   = p.slotAt != 0xFFFFFFFFu ? p.slotAt : floatBitsToUint(s[job]), first = floatBitsToUint(s[job + 1u]), uses = floatBitsToUint(s[job + 2u]);
+    const uint base   = (slot % p.perArena) * p.slotWords;
+    const uint words  = p.groups * 4u;   // eight codes each
+    const uint codes  = base + p.codeBase + row * words;
+    const uint scales = row * p.groups;
+    uint  at[USES];
+    float total[USES];
+    for (uint u = 0u; u < USES; ++u) {
+        at[u]    = u < uses ? (p.inputAt + inputOf(first + u) * p.groups * 32u) / 4u : 0u;
+        total[u] = 0.0;
+    }
+    // The sums of routed_expert.comp, where 64 invocations share the columns of a row: those of each, then their sums in turn.
+    const uint share = inTurn ? 1u : (words + 63u) / 64u;
+    const uint most  = inTurn ? min(p.groups, 64u) : min(words, 64u);
+    for (uint part = 0u; part < most; ++part) {
+        float sum[USES];
+        for (uint u = 0u; u < USES; ++u) sum[u] = 0.0;
+        if (inTurn)
+            for (uint g = part; g < p.groups; g += 64u) {
+                const uvec4 block = w4[codes / 4u + g];
+                const float scale = scaleOf(base + p.scaleBase, scales + g);
+                const vec4 v0 = valuesOf(block.x), v1 = valuesOf(block.x >> 16), v2 = valuesOf(block.y), v3 = valuesOf(block.y >> 16),
+                           v4 = valuesOf(block.z), v5 = valuesOf(block.z >> 16), v6 = valuesOf(block.w), v7 = valuesOf(block.w >> 16);
+                for (uint u = 0u; u < USES; ++u)
+                    if (u < uses) {
+                        const uint from = at[u] + g * 8u;
+                        sum[u] += (eight(v0, v1, from) + eight(v2, v3, from + 2u) + eight(v4, v5, from + 4u) + eight(v6, v7, from + 6u)) * scale;
+                    }
+            }
+        else
+            for (uint i = part * share; i < min(words, (part + 1u) * share); ++i) {
+                const float scale = scaleOf(base + p.scaleBase, scales + (i >> 2));
+                const uint  word  = w[codes + i];
+                const vec4  low = valuesOf(word), high = valuesOf(word >> 16);
+                for (uint u = 0u; u < USES; ++u)
+                    if (u < uses && scale != 0.0) sum[u] += eight(low, high, at[u] + i * 2u) * scale;
+            }
+        for (uint u = 0u; u < USES; ++u) total[u] += sum[u];
+    }
+    for (uint u = 0u; u < USES; ++u)
+        if (u < uses) {
+            const uint into = p.second != 0u ? floatBitsToUint(s[p.usesAt + first + u]) : first + u;
+            s[p.outputAt + into * p.rows + row] = p.second == 0u ? activation(roundBf16(total[u])) : total[u];
+        }
+}

@@ -158,7 +158,7 @@ export function createMachineView(root) {
             const integrated = gpu.kind === "integrated";
             const figures = { busy: h("b", {}, "–"), bar: h("div", { class: "bar vram", role: "img", "aria-label": "Mémoire du GPU utilisée" }, h("i", { class: "used" })), mem: h("p", { class: "dim small" }, ""),
                 temp: h("b", {}, "–"), power: h("b", {}, "–"), canvas: h("canvas", { class: "spark", height: 30 }) };
-            const isMain = gpu.name === machine.gpuName;
+            const isMain = gpu.vulkanIndex >= 0 && gpu.vulkanIndex === machine.vulkanIndex;
             let wire;
             if (integrated) wire = bus("shared", "bus-memory", unified ? "Mémoire unifiée" : "Mémoire partagée", null, "pas de copie PCIe : le GPU lit la RAM");
             else wire = bus("pcie", "bus-pcie", linkText(gpu.linkMaxSpeedGTs, gpu.linkWidth) ?? "Lien PCIe", isMain && gpuBench?.uploadGBps ? `mesuré ${fr.format(gpuBench.uploadGBps)} Go/s vers le GPU` : null,

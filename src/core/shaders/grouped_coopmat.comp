@@ -1,0 +1,129 @@
+// SPDX-License-Identifier: EUPL-1.2
+// Author: Ambroise Leclerc
+// Created: 2026-12-28
+//
+// LocalMind — shaders
+// Role: One matrix of an expert for up to 16 tokens that chose it, by the cooperative matrices of the driver: 64 rows of one job per workgroup.
+// Thread: GPU invocations (one subgroup per workgroup) | Alloc: none
+// LLM: The parameters are those of grouped_expert.comp, not its bits: the order of the sums belongs to the driver. Those of a token must depend neither on its place in a job nor on the tokens beside it (tests/GpuStepTests.cpp, docs/adr/0128)
+//
+// The E2M1 codes are converted to BF16, which holds each of them, and multiplied by the inputs in BF16, which the FP8 rounding of the
+// engine leaves unchanged. Each sum of 32 columns then takes the scale of its row.
+#version 460
+#extension GL_KHR_cooperative_matrix : require
+#extension GL_KHR_memory_scope_semantics : require
+#extension GL_EXT_shader_explicit_arithmetic_types : require
+#extension GL_EXT_shader_16bit_storage : require
+#extension GL_EXT_bfloat16 : require
+#ifdef PAIRS   // two codes at a time, on the devices that keep subnormal halves and are faster so (docs/adr/0140)
+#extension GL_EXT_spirv_intrinsics : require
+spirv_execution_mode(extensions = ["SPV_KHR_float_controls"], capabilities = [4464], 4459, 16);   // DenormPreserve: valuesOf() reads subnormal halves
+#endif
+layout(local_size_x_id = 4) in;                       // the invocations of a subgroup
+layout(constant_id = 0) const uint HALTABLE = 0u;   // of a program that stops at its flag
+layout(constant_id = 1) const uint activationAt = 0u;
+layout(std430, set = 0, binding = 0) readonly buffer Weights { uint w[]; };   // one arena of expert slots
+layout(std430, set = 0, binding = 1) buffer Work { float s[]; };
+layout(std430, set = 0, binding = 1) readonly buffer Inputs { uvec4 s4[]; };   // the same, four values at a time
+layout(std430, set = 0, binding = 3) readonly buffer Activation { uint a[]; };   // lm::kernels::clampedRelu2 of every positive BF16 value
+layout(push_constant) uniform Parameters {   // those of grouped_expert.comp
+    uint rows;
+    uint groups;
+    uint jobsAt;
+    uint usesAt;
+    uint perArena;
+    uint slotWords;
+    uint codeBase;
+    uint scaleBase;
+    uint inputAt;
+    uint outputAt;
+    uint second;
+    uint slotAt;
+} p;
+
+const uint USES = 16u, R = 16u, N = 4u;   // uses of a job, rows of a cooperative matrix, matrices of a workgroup
+#define SUMS coopmat<float, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator>
+#define TOKENS coopmat<bfloat16_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseB>
+#define CODES coopmat<bfloat16_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseA>
+shared bfloat16_t weights[32u * R * N];   // [row][column], of 32 columns
+shared bfloat16_t inputs[32u * USES];     // [use][column], of the same
+shared float      scale[R * N];
+shared float      result[USES * R * N];   // [matrix][use][row]
+shared uint       at[USES];               // the inputs of a use, in vectors
+
+float roundBf16(float value) {
+    uint bits = floatBitsToUint(value);
+    bits += 0x7FFFu + ((bits >> 16) & 1u);
+    return uintBitsToFloat(bits & 0xFFFF0000u);
+}
+
+float activation(float x) {
+    const uint bits = floatBitsToUint(x);
+    return (bits >> 31) != 0u ? 0.0 : uintBitsToFloat(a[activationAt + (bits >> 16)]);
+}
+
+bfloat16_t packed(uint bits) { return uintBitsToBFloat16EXT(uint16_t((bits + 0x7FFFu + ((bits >> 16) & 1u)) >> 16)); }
+
+#ifdef PAIRS
+/// The values of the codes in bits 0 to 3 and 16 to 19: their bits, in their place among those of two halves, make them 2^14 times too small.
+uvec2 valuesOf(uint two) { return floatBitsToUint(unpackHalf2x16(((two & 0x00070007u) << 9) | ((two & 0x00080008u) << 12)) * 16384.0); }
+#else
+/// The value of the code in bits 0 to 3: in halves, 0 1 2 3 4 6 8 12, a digit of the constant each.
+uint valueOf(uint code) { return floatBitsToUint(float((0xC8643210u >> ((code & 7u) * 4u)) & 15u) * 0.5) | ((code & 8u) << 28); }
+uvec2 valuesOf(uint two) { return uvec2(valueOf(two), valueOf(two >> 16)); }
+#endif
+
+void main() {
+    if (HALTABLE != 0u && floatBitsToUint(s[0]) != 0u) return;
+    const uint me = gl_LocalInvocationID.x, lanes = gl_WorkGroupSize.x, first = gl_WorkGroupID.x * R * N, last = p.rows - 1u;
+    const uint job  = p.jobsAt + gl_WorkGroupID.y * 3u;
+    const uint slot = p.slotAt != 0xFFFFFFFFu ? p.slotAt : floatBitsToUint(s[job]), firstUse = floatBitsToUint(s[job + 1u]), uses = floatBitsToUint(s[job + 2u]);
+    const uint base = (slot % p.perArena) * p.slotWords, codes = base + p.codeBase, scales = base + p.scaleBase;
+    for (uint u = me; u < USES; u += lanes) {   // the places without a use read the inputs of the first one, and their sums are left
+        const uint use = u < uses ? firstUse + u : firstUse;
+        at[u] = (p.inputAt + (p.second != 0u ? use : floatBitsToUint(s[p.usesAt + use])) * p.groups * 32u) / 4u;
+    }
+    barrier();
+    SUMS sums[N];
+    for (uint n = 0u; n < N; ++n) sums[n] = SUMS(0.0);
+    for (uint group = 0u; group < p.groups; ++group) {
+        for (uint i = me; i < USES * 8u; i += lanes) {   // four values each
+            const uvec4 four = s4[at[i >> 3] + group * 8u + (i & 7u)];
+            for (uint k = 0u; k < 4u; ++k) inputs[4u * i + k] = packed(four[k]);
+        }
+        for (uint i = me; i < R * N * 4u; i += lanes) {   // eight codes each; past the last row, that row again
+            const uint word = w[codes + (min(first + (i >> 2), last) * p.groups + group) * 4u + (i & 3u)];
+            uvec2 two[4];
+            for (uint k = 0u; k < 4u; ++k) two[k] = valuesOf(word >> (4u * k));
+            for (uint k = 0u; k < 4u; ++k) weights[8u * i + k] = uintBitsToBFloat16EXT(uint16_t(two[k].x >> 16));
+            for (uint k = 0u; k < 4u; ++k) weights[8u * i + 4u + k] = uintBitsToBFloat16EXT(uint16_t(two[k].y >> 16));
+        }
+        for (uint r = me; r < R * N; r += lanes) {
+            const uint of = min(first + r, last) * p.groups + group;
+            scale[r] = uintBitsToFloat(((w[scales + (of >> 2)] >> (8u * (of & 3u))) & 0xFFu) << 23);
+        }
+        barrier();
+        TOKENS b[2];
+        for (uint h = 0u; h < 2u; ++h) coopMatLoad(b[h], inputs, 16u * h, 32u, gl_CooperativeMatrixLayoutColumnMajor);
+        for (uint n = 0u; n < N; ++n) {
+            SUMS part = SUMS(0.0);
+            for (uint h = 0u; h < 2u; ++h) {
+                CODES m;
+                coopMatLoad(m, weights, 32u * R * n + 16u * h, 32u, gl_CooperativeMatrixLayoutRowMajor);
+                part = coopMatMulAdd(m, b[h], part);
+            }
+            SUMS ofRows;   // read again for each use: a stride of zero
+            coopMatLoad(ofRows, scale, R * n, 0u, gl_CooperativeMatrixLayoutColumnMajor);
+            sums[n] += part * ofRows;
+        }
+        barrier();   // the columns are read before the next ones take their place
+    }
+    for (uint n = 0u; n < N; ++n) coopMatStore(sums[n], result, USES * R * n, R, gl_CooperativeMatrixLayoutColumnMajor);
+    barrier();
+    for (uint i = me; i < USES * R * N; i += lanes) {
+        const uint n = i / (USES * R), u = i / R % USES, row = first + R * n + i % R;
+        if (u >= uses || row > last) continue;
+        const uint into = p.second != 0u ? floatBitsToUint(s[p.usesAt + firstUse + u]) : firstUse + u;
+        s[p.outputAt + into * p.rows + row] = p.second == 0u ? activation(roundBf16(result[i])) : result[i];
+    }
+}

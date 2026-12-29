@@ -3,8 +3,8 @@
 // Created: 2026-12-19
 //
 // LocalMind — core
-// Role: W4A8 integer products of the routed experts: MXFP4 weights as int8 and int8 activations, reduced per group of 32 with integer dot products (AVX2, AVX-512 VNNI, NEON, or plain C++).
-// Thread: worker-safe (the chosen path is atomic) | Alloc: none
+// Role: W4A8 integer products of the routed experts: MXFP4 weights on a byte (raised to unsigned on x86: docs/adr/0069) and int8 activations, reduced per group of 32 with integer dot products (AVX2, AVX-512 VNNI, NEON, or plain C++).
+// Thread: worker-safe (the chosen path is atomic) | Alloc: heap (on x86, one buffer per product: a 32-bit integer for four activations)
 // LLM: Every path gives the same bits: eight float accumulators of four weights each, fused (docs/adr/0016). Instructions are enabled per function, never for the file: it must run on a processor without them
 
 module;
@@ -75,12 +75,15 @@ namespace {
     }
 
     /// quantizeInt8, and one row of weights against one activation or four: what a path provides. `stride` is the number
-    /// of rows of the matrix: the place of the next activation's result.
+    /// of rows of the matrix: the place of the next activation's result. `lift`, for the paths that ask for it, holds per
+    /// activation what the raised weights add to each of its columns / 4 sums of four products, negated.
     using Quantize = void (*)(const float* x, std::size_t count, std::int8_t* values, float* scales);
-    using Row      = void (*)(const std::uint8_t* rowCodes, const std::uint8_t* rowScales, std::size_t columns, const std::int8_t* x, const float* xScales, float* y, std::size_t stride);
+    using Row      = void (*)(const std::uint8_t* rowCodes, const std::uint8_t* rowScales, std::size_t columns, const std::int8_t* x, const float* xScales, const std::int32_t* lift, float* y, std::size_t stride);
+    using Lift = void (*)(const std::int8_t* x, std::size_t count, std::int32_t* lift);
     struct Functions {
         Quantize quantize;
         Row      one, four;
+        Lift     lift = nullptr;   // null: the rows take the weights as they are
     };
 
     // --- Plain C++ ---------------------------------------------------------------------------------------------------
@@ -98,7 +101,7 @@ namespace {
     }
 
     template <std::size_t N>
-    void rowScalar(const std::uint8_t* rowCodes, const std::uint8_t* rowScales, std::size_t columns, const std::int8_t* x, const float* xScales, float* y, std::size_t stride) {
+    void rowScalar(const std::uint8_t* rowCodes, const std::uint8_t* rowScales, std::size_t columns, const std::int8_t* x, const float* xScales, const std::int32_t* /*lift*/, float* y, std::size_t stride) {
         const std::size_t groups  = columns / 32;
         float             acc[N][8] = {};
         for (std::size_t g = 0; g < groups; ++g) {
@@ -123,6 +126,9 @@ namespace {
 
 #if defined(LM_X86)
     // --- AVX2 --------------------------------------------------------------------------------------------------------
+
+    /// The weights of `doubled` moved up by 12, from 0 to 24: what the products of x86, unsigned by signed, take without moving a sign.
+    alignas(16) constexpr std::uint8_t raised[16] = {12, 13, 14, 15, 16, 18, 20, 24, 12, 11, 10, 9, 8, 6, 4, 0};
 
     LM_AVX2_TARGET void quantizeAvx2(const float* x, std::size_t count, std::int8_t* values, float* scales) {
         for (std::size_t g = 0; g < count / 32; ++g) {
@@ -151,10 +157,18 @@ namespace {
         }
     }
 
-    /// The 32 weights of a group as int8, in order, from their 16 bytes of codes: each byte is spread over 16 bits, low
+    /// -12 times each sum of four activations.
+    LM_AVX2_TARGET void liftAvx2(const std::int8_t* x, std::size_t count, std::int32_t* lift) {
+        for (std::size_t g = 0; g < count / 32; ++g) {
+            const __m256i pairs = _mm256_maddubs_epi16(_mm256_set1_epi8(12), _mm256_loadu_si256(reinterpret_cast<const __m256i*>(x + g * 32)));
+            _mm256_storeu_si256(reinterpret_cast<__m256i*>(lift + g * 8), _mm256_madd_epi16(pairs, _mm256_set1_epi16(-1)));
+        }
+    }
+
+    /// The 32 raised weights of a group, in order, from their 16 bytes of codes: each byte is spread over 16 bits, low
     /// nibble first, and the 32 nibbles go through the table at once.
     LM_AVX2_TARGET inline __m256i decodeAvx2(const std::uint8_t* codes) {
-        const __m256i table  = _mm256_broadcastsi128_si256(_mm_load_si128(reinterpret_cast<const __m128i*>(doubled)));
+        const __m256i table  = _mm256_broadcastsi128_si256(_mm_load_si128(reinterpret_cast<const __m128i*>(raised)));
         const __m256i bytes  = _mm256_cvtepu8_epi16(_mm_loadu_si128(reinterpret_cast<const __m128i*>(codes)));
         const __m256i spread = _mm256_and_si256(_mm256_or_si256(bytes, _mm256_slli_epi16(bytes, 4)), _mm256_set1_epi8(0x0F));
         return _mm256_shuffle_epi8(table, spread);
@@ -166,22 +180,20 @@ namespace {
         return reduce(lane);
     }
 
-    /// maddubs multiplies unsigned by signed: the sign of each weight is moved to the activation, whose range
-    /// [-127, 127] is symmetric; a pair of products is at most 3048, far below int16.
+    /// maddubs multiplies unsigned by signed: the raised weights are unsigned as they are. A pair of products is at most 6096, far
+    /// below int16, and the lift brings back the exact sum before it becomes a float.
     template <std::size_t N>
-    LM_AVX2_TARGET void rowAvx2(const std::uint8_t* rowCodes, const std::uint8_t* rowScales, std::size_t columns, const std::int8_t* x, const float* xScales, float* y, std::size_t stride) {
+    LM_AVX2_TARGET void rowAvx2(const std::uint8_t* rowCodes, const std::uint8_t* rowScales, std::size_t columns, const std::int8_t* x, const float* xScales, const std::int32_t* lift, float* y, std::size_t stride) {
         const std::size_t groups = columns / 32;
         __m256            acc[N];
         for (std::size_t t = 0; t < N; ++t) acc[t] = _mm256_setzero_ps();
         for (std::size_t g = 0; g < groups; ++g) {
             const __m256i weights = decodeAvx2(rowCodes + g * 16);
-            const __m256i sizes   = _mm256_abs_epi8(weights);
             const float   scale   = weightScale(rowScales[g]);
             for (std::size_t t = 0; t < N; ++t) {
-                const __m256i activation = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(x + t * columns + g * 32));
-                const __m256i pairs      = _mm256_maddubs_epi16(sizes, _mm256_sign_epi8(activation, weights));
-                const __m256i sums       = _mm256_madd_epi16(pairs, _mm256_set1_epi16(1));
-                acc[t]                   = _mm256_fmadd_ps(_mm256_cvtepi32_ps(sums), _mm256_set1_ps(scale * xScales[t * groups + g]), acc[t]);
+                const __m256i pairs = _mm256_maddubs_epi16(weights, _mm256_loadu_si256(reinterpret_cast<const __m256i*>(x + t * columns + g * 32)));
+                const __m256i sums  = _mm256_add_epi32(_mm256_madd_epi16(pairs, _mm256_set1_epi16(1)), _mm256_loadu_si256(reinterpret_cast<const __m256i*>(lift + t * columns / 4 + g * 8)));
+                acc[t]              = _mm256_fmadd_ps(_mm256_cvtepi32_ps(sums), _mm256_set1_ps(scale * xScales[t * groups + g]), acc[t]);
             }
         }
         for (std::size_t t = 0; t < N; ++t) y[t * stride] = reduceAvx2(acc[t]);
@@ -189,35 +201,30 @@ namespace {
 
     // --- AVX-512 VNNI ------------------------------------------------------------------------------------------------
 
-    /// Two groups per 512-bit dot product; their sixteen sums then enter the same eight accumulators one group after
-    /// the other, as with AVX2.
+    /// Two groups per 512-bit dot product, which starts from their lift; their sixteen sums then enter the same eight accumulators
+    /// one group after the other, as with AVX2.
     template <std::size_t N>
-    LM_VNNI_TARGET void rowVnni(const std::uint8_t* rowCodes, const std::uint8_t* rowScales, std::size_t columns, const std::int8_t* x, const float* xScales, float* y, std::size_t stride) {
+    LM_VNNI_TARGET void rowVnni(const std::uint8_t* rowCodes, const std::uint8_t* rowScales, std::size_t columns, const std::int8_t* x, const float* xScales, const std::int32_t* lift, float* y, std::size_t stride) {
         const std::size_t groups = columns / 32;
         __m256            acc[N];
         for (std::size_t t = 0; t < N; ++t) acc[t] = _mm256_setzero_ps();
         std::size_t g = 0;
         for (; g + 2 <= groups; g += 2) {
-            const __m512i   weights  = _mm512_inserti64x4(_mm512_castsi256_si512(decodeAvx2(rowCodes + g * 16)), decodeAvx2(rowCodes + g * 16 + 16), 1);
-            const __m512i   sizes    = _mm512_abs_epi8(weights);
-            const __mmask64 negative = _mm512_movepi8_mask(weights);
-            const float     first = weightScale(rowScales[g]), second = weightScale(rowScales[g + 1]);
+            const __m512i weights = _mm512_inserti64x4(_mm512_castsi256_si512(decodeAvx2(rowCodes + g * 16)), decodeAvx2(rowCodes + g * 16 + 16), 1);
+            const float   first = weightScale(rowScales[g]), second = weightScale(rowScales[g + 1]);
             for (std::size_t t = 0; t < N; ++t) {
-                const __m512i activation = _mm512_loadu_si512(x + t * columns + g * 32);
-                const __m512i signedOnes = _mm512_mask_sub_epi8(activation, negative, _mm512_setzero_si512(), activation);
-                const __m512i sums       = _mm512_dpbusd_epi32(_mm512_setzero_si512(), sizes, signedOnes);
+                const __m512i sums = _mm512_dpbusd_epi32(_mm512_loadu_si512(lift + t * columns / 4 + g * 8), weights, _mm512_loadu_si512(x + t * columns + g * 32));
                 acc[t] = _mm256_fmadd_ps(_mm256_cvtepi32_ps(_mm512_castsi512_si256(sums)), _mm256_set1_ps(first * xScales[t * groups + g]), acc[t]);
                 acc[t] = _mm256_fmadd_ps(_mm256_cvtepi32_ps(_mm512_extracti64x4_epi64(sums, 1)), _mm256_set1_ps(second * xScales[t * groups + g + 1]), acc[t]);
             }
         }
         if (g < groups) {   // an odd number of groups
             const __m256i weights = decodeAvx2(rowCodes + g * 16);
-            const __m256i sizes   = _mm256_abs_epi8(weights);
             const float   scale   = weightScale(rowScales[g]);
             for (std::size_t t = 0; t < N; ++t) {
-                const __m256i activation = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(x + t * columns + g * 32));
-                const __m256i sums       = _mm256_dpbusd_epi32(_mm256_setzero_si256(), sizes, _mm256_sign_epi8(activation, weights));
-                acc[t]                   = _mm256_fmadd_ps(_mm256_cvtepi32_ps(sums), _mm256_set1_ps(scale * xScales[t * groups + g]), acc[t]);
+                const __m256i sums = _mm256_dpbusd_epi32(_mm256_loadu_si256(reinterpret_cast<const __m256i*>(lift + t * columns / 4 + g * 8)), weights,
+                                                         _mm256_loadu_si256(reinterpret_cast<const __m256i*>(x + t * columns + g * 32)));
+                acc[t]             = _mm256_fmadd_ps(_mm256_cvtepi32_ps(sums), _mm256_set1_ps(scale * xScales[t * groups + g]), acc[t]);
             }
         }
         for (std::size_t t = 0; t < N; ++t) y[t * stride] = reduceAvx2(acc[t]);
@@ -276,7 +283,7 @@ namespace {
     }
 
     template <std::size_t N>
-    LM_DOTPROD_TARGET void rowNeon(const std::uint8_t* rowCodes, const std::uint8_t* rowScales, std::size_t columns, const std::int8_t* x, const float* xScales, float* y, std::size_t stride) {
+    LM_DOTPROD_TARGET void rowNeon(const std::uint8_t* rowCodes, const std::uint8_t* rowScales, std::size_t columns, const std::int8_t* x, const float* xScales, const std::int32_t* /*lift*/, float* y, std::size_t stride) {
         const std::size_t groups = columns / 32;
         const int8x16_t   table  = vld1q_s8(doubled);
         float32x4_t       low[N], high[N];   // accumulators 0 to 3 and 4 to 7
@@ -321,8 +328,8 @@ namespace {
     Functions functions(IntegerPath path) {
         switch (path) {
 #if defined(LM_X86)
-            case IntegerPath::avx2: return {quantizeAvx2, rowAvx2<1>, rowAvx2<4>};
-            case IntegerPath::avx512Vnni: return {quantizeAvx2, rowVnni<1>, rowVnni<4>};
+            case IntegerPath::avx2: return {quantizeAvx2, rowAvx2<1>, rowAvx2<4>, liftAvx2};
+            case IntegerPath::avx512Vnni: return {quantizeAvx2, rowVnni<1>, rowVnni<4>, liftAvx2};
 #endif
 #if defined(LM_ARM64)
             case IntegerPath::neonDotProduct: return {quantizeNeon, rowNeon<1>, rowNeon<4>};
@@ -373,19 +380,23 @@ void quantizeInt8(const float* x, std::size_t count, std::int8_t* values, float*
 }
 
 void matvecW4A8(const std::uint8_t* codes, const std::uint8_t* scales, std::size_t rows, std::size_t columns, const std::int8_t* x, const float* xScales, float* y) {
-    const Row one = functions(integerPath()).one;
-    for (std::size_t r = 0; r < rows; ++r) one(codes + r * (columns / 2), scales + r * (columns / 32), columns, x, xScales, y + r, rows);
+    matmulW4A8(codes, scales, rows, columns, x, xScales, 1, y);
 }
 
 void matmulW4A8(const std::uint8_t* codes, const std::uint8_t* scales, std::size_t rows, std::size_t columns, const std::int8_t* x, const float* xScales, std::size_t count, float* y) {
     const Functions   path   = functions(integerPath());
     const std::size_t groups = columns / 32;
+    std::vector<std::int32_t> lift;   // of the activations, once for all the rows
+    if (path.lift != nullptr) {
+        lift.resize(count * columns / 4);
+        path.lift(x, count * columns, lift.data());
+    }
     for (std::size_t r = 0; r < rows; ++r) {
         const std::uint8_t* rowCodes  = codes + r * (columns / 2);
         const std::uint8_t* rowScales = scales + r * groups;
         std::size_t         t         = 0;
-        for (; t + 4 <= count; t += 4) path.four(rowCodes, rowScales, columns, x + t * columns, xScales + t * groups, y + t * rows + r, rows);
-        for (; t < count; ++t) path.one(rowCodes, rowScales, columns, x + t * columns, xScales + t * groups, y + t * rows + r, rows);
+        for (; t + 4 <= count; t += 4) path.four(rowCodes, rowScales, columns, x + t * columns, xScales + t * groups, lift.empty() ? nullptr : lift.data() + t * columns / 4, y + t * rows + r, rows);
+        for (; t < count; ++t) path.one(rowCodes, rowScales, columns, x + t * columns, xScales + t * groups, lift.empty() ? nullptr : lift.data() + t * columns / 4, y + t * rows + r, rows);
     }
 }
 

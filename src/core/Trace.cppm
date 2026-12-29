@@ -205,9 +205,14 @@ public:
         out.set("result", Json::object().set("generatedTokens", result.generatedTokens).set("stopReason", result.stopReason).set("expertHits", result.expertHits).set("expertMisses", result.expertMisses)
                               .set("expertBytesVram", result.expertBytesVram).set("expertBytesRam", result.expertBytesRam).set("expertBytesSsd", result.expertBytesSsd).set("ssdReadSeconds", result.ssdReadSeconds)
                               .set("tokensPerSecond", result.generationSeconds > 0 ? result.generatedTokens / result.generationSeconds : 0.0));
+        if (!criticalPath.isNull()) out.set("criticalPath", criticalPath);
         if (includeText) out.set("messages", conversation).set("tools", offered).set("reasoning", thoughtText).set("answer", answerText).set("toolCalls", toolText);
         return out;
     }
+
+    /// Where the time of the request went, as lm::timeline::summarise gives it of the spans of the engine: the record then
+    /// carries it as `criticalPath`. It holds no word of the request.
+    void attach(Json summary) { criticalPath = std::move(summary); }
 
     const std::vector<Segment>& timeline() const { return segments; }
     const std::string&          requestId() const { return id; }
@@ -289,7 +294,7 @@ private:
     std::size_t         completed = 0;   // calls whose complete event has been sent
     std::string         origin_, modelName, thoughtText, answerText, toolText;  // toolText: names and arguments of the calls, as the model wrote them
     double              startedAt = 0;
-    Json                params, conversation, offered;
+    Json                params, conversation, offered, criticalPath;
 };
 
 /// The last requests, in memory only: the conversations they hold are never written to disk by LocalMind (docs/adr/0008).

@@ -59,3 +59,115 @@ qui suit les choix existants n'en demande pas.
 | [0036](0036-mtp-sur-gpu-mesures-et-seuil.md) | MTP sur GPU : ce que coûte une passe, et le seuil à franchir | proposée |
 | [0037](0037-plan-execution.md) | Séparer le programme du modèle de son plan d’exécution | proposée |
 | [0038](0038-double-licence-eupl-ou-commerciale.md) | Double licence : EUPL 1.2 ou commerciale | acceptée |
+| [0039](0039-spans-et-deux-horloges.md) | Tracer les attentes du moteur, sans mêler l'horloge de la carte à celle de l'hôte | proposée |
+| [0040](0040-enregistrer-les-routes-et-rejouer-les-decisions.md) | Enregistrer les routes, et rejouer les décisions de cache avec le code du moteur | proposée |
+| [0042](0042-dispositions-verifiees.md) | Décrire et vérifier les vues de poids à un seul endroit, sans changer les octets du checkpoint | proposée |
+| [0044](0044-identite-des-accelerateurs.md) | Identifier les accélérateurs sans réunir ce qui est incertain | proposée |
+| [0045](0045-budget-inconnu-et-reservation.md) | Garder un budget inconnu comme tel, et le vérifier par une réservation bornée | proposée |
+| [0046](0046-candidats-du-planificateur.md) | Évaluer chaque accélérateur avant d'en choisir un | proposée |
+| [0047](0047-liens-orientes.md) | Mesurer des liens orientés, par taille et sous charge | proposée |
+| [0048](0048-voie-de-lecture-separee-de-l-arene.md) | Séparer la voie de lecture de l'arène des experts | proposée |
+| [0049](0049-io-uring-mesure-et-ecarte.md) | Garder le pool de fils : `io_uring` mesuré et non adopté | proposée |
+| [0050](0050-lectures-a-la-demande.md) | Lire les experts à la demande, sans regroupement, tri ni anticipation | proposée |
+| [0051](0051-ne-pas-importer-l-arene-dans-vulkan.md) | Ne pas importer l'arène des experts dans Vulkan | proposée |
+| [0052](0052-decrire-les-segments-par-les-plages-lues-et-ecrites.md) | Décrire un segment par les plages que ses nœuds lisent et écrivent | proposée |
+| [0053](0053-tickets-par-file-et-proprietes-retenues.md) | Suivre le travail asynchrone par des tickets par file, et retenir ce qu'il touche jusqu'à sa fin | proposée |
+| [0054](0054-publier-l-etat-quand-chaque-proprietaire-a-fini.md) | Publier l'état d'une session quand chaque propriétaire a fini, et garder les emplacements lus | proposée |
+| [0055](0055-attendre-la-copie-des-experts-vers-le-cache.md) | Attendre la copie des experts vers le cache, faute de gain mesuré à la recouvrir | proposée |
+| [0056](0056-garder-les-allocations-et-le-niveau-c23-du-chemin-processeur.md) | Garder les allocations par lot d'experts et le niveau C++23 sur le chemin processeur | proposée |
+| [0057](0057-produit-mxfp4-neon-dans-l-ordre-d-avx2.md) | Calculer le produit MXFP4 en NEON dans l'ordre d'addition d'AVX2 | proposée |
+| [0058](0058-garder-les-tampons-par-lot-et-le-pool-exclusif.md) | Garder les tampons par lot d'experts et un pool de threads exclusif | proposée |
+| [0059](0059-rien-adopter-du-simd-portable-des-accesseurs-et-des-senders.md) | N'adopter ni le SIMD portable, ni les accesseurs de C++26, ni les senders | proposée |
+| [0060](0060-ouvrir-le-runtime-hip-a-l-execution.md) | Ouvrir le runtime HIP à l'exécution, et compiler ses noyaux sur la machine | proposée |
+| [0061](0061-garder-les-lectures-directes-sous-macos.md) | Garder sous macOS les lectures directes, sans entretien du SSD | proposée |
+| [0062](0062-ne-pas-verrouiller-l-arene-des-experts.md) | Ne pas verrouiller l'arène des experts pour l'instant | proposée |
+| [0063](0063-garder-les-lectures-directes-sous-windows.md) | Garder sous Windows le pool de lectures directes, sans entretien du SSD | proposée |
+| [0064](0064-garder-l-arene-paginable-sous-windows.md) | Garder l'arène paginable sous Windows, le refus de verrouiller étant sans coût | proposée |
+| [0065](0065-repli-du-job-macos-sur-un-runner-local.md) | Donner le job macOS à un Mac local quand GitHub n'a pas de runner | proposée |
+| [0066](0066-tenir-le-mac-eveille-tant-que-des-jobs-sont-a-servir.md) | Tenir le Mac éveillé tant que des jobs macOS sont à servir | proposée |
+| [0067](0067-activation-du-processeur-par-table.md) | Lire aussi sur le processeur l'activation dans une table | proposée |
+| [0068](0068-decoder-une-fois-les-lignes-du-tronc.md) | Décoder une fois les lignes du tronc pour plusieurs vecteurs, sans fusion hors d'AVX2 | proposée |
+| [0069](0069-poids-w4a8-non-signes-sur-x86.md) | Donner aux produits W4A8 de x86 des poids non signés | proposée |
+| [0070](0070-hip-reste-au-choix-de-l-utilisateur.md) | HIP reste au choix de l'utilisateur, et Vulkan le défaut sur les cartes AMD | proposée |
+| [0071](0071-attention-creuse-par-tuiles.md) | Calculer l'attention creuse du processeur par tuiles du cache, toutes les têtes ensemble | proposée |
+| [0072](0072-metal-par-le-peripherique-a-flux.md) | Parler à Metal depuis C++, par le périphérique à flux écrit pour HIP | proposée |
+| [0073](0073-prompts-metal-par-tuiles.md) | Lire les prompts sur Metal par nos tuiles, sans MLX ni opérations tensorielles | proposée |
+| [0074](0074-experts-en-memoire-partagee.md) | Écrire les experts là où le GPU Apple les lit | proposée |
+| [0075](0075-une-ligne-par-groupe-sur-les-cartes-amd-dediees.md) | Une ligne par groupe de travail sur les cartes AMD dédiées, 64 ailleurs | proposée |
+| [0076](0076-prompts-vulkan-par-tuiles-a-ordre-garde.md) | Lire les morceaux de prompt sur Vulkan par des tuiles qui gardent l'ordre des sommes | proposée |
+| [0077](0077-embarquer-les-noyaux-cuda-compiles.md) | Ouvrir le pilote CUDA à l'exécution, et embarquer ses noyaux déjà compilés | proposée |
+| [0078](0078-rejouer-les-lancements-par-graphes-cuda.md) | Rejouer les lancements CUDA par graphes, reconnus à leur forme | proposée |
+| [0079](0079-cuda-reste-au-choix-de-l-utilisateur.md) | CUDA reste au choix de l'utilisateur, tant que le protocole ne l'a pas départagé de Vulkan | proposée |
+| [0080](0080-router-avant-le-melangeur-dans-le-programme-de-jeton.md) | Router avant le mélangeur dans le programme de jeton entier | proposée |
+| [0081](0081-lire-les-poids-vulkan-par-blocs-de-16-octets.md) | Lire les poids des produits Vulkan par blocs de 16 octets | proposée |
+| [0082](0082-arrondir-dans-le-produit.md) | Arrondir en BF16 dans le produit | proposée |
+| [0083](0083-reglages-libres-et-arithmetique-des-shaders.md) | Séparer les réglages libres d'un shader de son arithmétique | proposée |
+| [0084](0084-lire-avant-d-additionner.md) | Dans un shader, lire les valeurs avant de les additionner | proposée |
+| [0085](0085-mtp-sur-gpu-remesuree.md) | MTP sur GPU, remesurée : rien à reprendre du fork | proposée |
+| [0086](0086-regarder-ce-que-le-modele-calcule.md) | Regarder ce que le modèle calcule, sans y toucher | proposée |
+| [0087](0087-lire-ministral-3-en-fp8.md) | Lire Ministral 3 dans ses poids FP8, avec les noyaux FP8 existants | proposée |
+| [0088](0088-decrire-une-sous-couche-une-fois.md) | Décrire une sous-couche une fois, et la parcourir de deux façons | proposée |
+| [0089](0089-mesurer-les-liens-pendant-que-la-carte-calcule.md) | Mesurer les liens d'une carte pendant qu'elle calcule | proposée |
+| [0090](0090-essayer-hip-et-cuda-dans-la-recherche-automatique.md) | Essayer HIP, CUDA et Metal dans la recherche automatique des réglages | proposée |
+| [0091](0091-envoyer-les-experts-d-un-morceau-en-une-fois.md) | Envoyer en une fois les experts d'un morceau de prompt | proposée |
+| [0092](0092-reprendre-un-jeton-avec-la-projection-des-experts.md) | Reprendre un jeton avec la projection de ses experts, et ne pas rejouer les programmes Vulkan | proposée |
+| [0093](0093-mesurer-le-rejeu-et-la-preparation-des-programmes-vulkan.md) | Préparer le programme Vulkan suivant pendant que la carte calcule, sans rejouer les commandes | proposée |
+| [0094](0094-un-panneau-pour-ce-que-le-modele-calcule.md) | Montrer ce que le modèle calcule dans un panneau détachable, qui interroge les services | proposée |
+| [0095](0095-garder-les-etats-caches-le-temps-d-une-vue.md) | Garder les états cachés le temps d'une vue, et les lire avec la tête du modèle | proposée |
+| [0096](0096-mistral-small-4-dans-le-moteur-dense.md) | Lire Mistral Small 4 dans le moteur dense, et garder en cache ses vecteurs latents | proposée |
+| [0097](0097-suivre-apply-scale-pour-l-attention-latente.md) | Suivre `apply_scale` pour les scores de l'attention latente | proposée |
+| [0098](0098-calculer-par-direct3d-12-avec-le-peripherique-a-flux.md) | Calculer par Direct3D 12 avec le périphérique à flux, et compiler ses noyaux à la construction | proposée |
+| [0099](0099-lire-les-prompts-par-matrices-cooperatives.md) | Lire les prompts par les matrices coopératives BF16 et FP8 du pilote | proposée |
+| [0100](0100-prendre-l-arene-des-experts-dans-la-memoire-du-pilote.md) | Prendre l'arène des experts dans la mémoire du pilote, quand une arène est demandée | proposée |
+| [0101](0101-calculer-les-experts-absents-sur-la-carte.md) | Calculer sur la carte les experts qu'elle n'a pas, en les lisant dans l'arène | proposée |
+| [0102](0102-lire-les-prompts-par-grands-morceaux.md) | Lire les prompts par grands morceaux, chaque expert calculé une fois pour les jetons qui le demandent | proposée |
+| [0103](0103-des-marges-de-qualite-avant-les-mesures-de-vitesse.md) | Juger ce qu'un chemin plus rapide calcule avant de comparer sa vitesse | proposée |
+| [0104](0104-lire-les-poids-une-fois-pour-plusieurs-vecteurs-sur-hip.md) | Lire les poids une fois pour plusieurs vecteurs sur HIP, sans les entrelacer | proposée |
+| [0105](0105-calculer-les-experts-de-l-hote-par-groupes-sur-hip.md) | Calculer les experts de l'hôte par groupes sur HIP, pendant que d'autres sont copiés | proposée |
+| [0106](0106-aussi-bon-que-strata.md) | Demander à un chemin plus rapide d'être aussi juste que Strata | proposée |
+| [0107](0107-prendre-ensemble-les-jetons-d-un-prompt-dans-les-programmes.md) | Prendre ensemble les jetons d'un prompt dans les programmes du GPU | proposée |
+| [0108](0108-etaler-la-recurrence-gdp-sur-les-sous-groupes.md) | Étaler la récurrence GDP sur les sous-groupes du GPU | proposée |
+| [0109](0109-lire-les-prompts-par-blocs-de-2048-jetons.md) | Lire les prompts par blocs de 2 048 jetons, et le tronc par morceaux de 256 | proposée |
+| [0110](0110-juger-les-jetons-proposes-dans-un-seul-programme.md) | Juger les jetons proposés dans un seul programme, qui lit les poids une fois | proposée |
+| [0111](0111-ne-proposer-que-ce-qui-sera-sans-doute-accepte.md) | Proposer sur la carte, et seulement ce qui sera sans doute accepté | proposée |
+| [0112](0112-enregistrer-le-jeton-suivant-et-calculer-les-experts-a-cote-du-mixeur.md) | Enregistrer le programme du jeton suivant pendant le calcul, et calculer les experts à côté du mixeur | proposée |
+| [0113](0113-garder-sur-la-carte-les-experts-qu-elle-vient-de-lire.md) | Garder sur la carte les experts qu'elle vient de lire | proposée |
+| [0114](0114-demander-l-arene-des-experts-quand-la-memoire-le-permet.md) | Demander l'arène des experts quand la mémoire le permet | proposée |
+| [0115](0115-partager-dans-un-groupe-ce-qui-n-est-pas-une-somme.md) | Partager dans un groupe d'invocations tout ce qui n'est pas une somme dans l'ordre | proposée |
+| [0116](0116-calculer-cote-a-cote-les-experts-des-jetons-d-une-passe.md) | Calculer côte à côte les experts des jetons d'une passe | proposée |
+| [0117](0117-garder-les-entrees-des-experts-pour-plusieurs-lignes.md) | Garder dans les registres les entrées des experts pour plusieurs lignes | proposée |
+| [0118](0118-enregistrer-d-avance-les-passes-du-drafter.md) | Enregistrer d'avance les passes qui peuvent suivre celle du drafter | proposée |
+| [0119](0119-faire-les-comptes-pendant-que-la-carte-calcule.md) | Faire les comptes d'une passe pendant que la carte calcule la tête | proposée |
+| [0120](0120-arrondir-sur-un-octet-les-matrices-bf16-de-la-carte.md) | Proposer d'arrondir sur un octet les matrices BF16 de la carte | proposée |
+| [0121](0121-charger-une-fois-par-tete-ce-que-ses-valeurs-partagent.md) | Charger une fois par tête ce que ses valeurs pondérées partagent | proposée |
+| [0122](0122-charger-le-drafter-a-cote-d-une-carte-qui-lit-tous-les-experts.md) | Charger le drafter à côté d'une carte qui lit tous les experts | proposée |
+| [0123](0123-garder-sur-la-carte-les-flux-d-un-prompt.md) | Garder sur la carte les flux résiduels d'un prompt | proposée |
+| [0124](0124-enregistrer-la-suite-d-un-bloc-pendant-le-calcul-de-ses-experts.md) | Enregistrer la suite d'un bloc pendant le calcul de ses experts | proposée |
+| [0125](0125-copier-d-avance-les-experts-probables-du-bloc-suivant.md) | Copier d'avance les experts probables du bloc suivant, sur d'autres files de la carte | proposée |
+| [0126](0126-calculer-les-experts-du-cache-pendant-que-les-autres-arrivent.md) | Calculer les experts du cache pendant que les derniers arrivent | proposée |
+| [0127](0127-prendre-jusqu-a-128-jetons-par-groupe-dans-les-produits-du-prompt.md) | Prendre jusqu'à 128 jetons par groupe dans les produits d'un prompt | proposée |
+| [0128](0128-calculer-les-experts-d-un-prompt-par-les-matrices-cooperatives.md) | Calculer les experts d'un prompt par les matrices coopératives | proposée |
+| [0129](0129-donner-aux-tests-le-seuil-des-tuiles.md) | Donner aux tests le seuil des tuiles, et lancer les scénarios côte à côte | proposée |
+| [0130](0130-ajouter-trente-questions-au-travail-fige.md) | Ajouter trente questions au travail figé | proposée |
+| [0131](0131-ecrire-le-cache-du-drafter-a-la-fin-du-prompt-sur-la-carte.md) | Écrire le cache du drafter à la fin du prompt, sur la carte | proposée |
+| [0132](0132-laisser-sur-la-carte-les-entrees-des-experts-d-un-prompt.md) | Laisser sur la carte les entrées des experts d'un prompt | proposée |
+| [0133](0133-lire-avec-le-dernier-bloc-les-jetons-qui-resteraient.md) | Lire avec le dernier bloc d'un prompt les quelques jetons qui resteraient | proposée |
+| [0134](0134-copier-les-experts-par-les-moteurs-de-copie.md) | Copier les experts attendus par les moteurs de copie, quand le pilote les montre | proposée |
+| [0135](0135-preter-au-cache-la-place-des-copies-entre-deux-prompts.md) | Prêter au cache, entre deux prompts, la place réservée aux copies | proposée |
+| [0136](0136-decoder-une-fois-chaque-cle-pour-quatre-tetes.md) | Décoder une fois chaque clé pour quatre têtes de l'attention creuse | proposée |
+| [0137](0137-enregistrer-la-suite-d-un-bloc-pendant-le-precedent.md) | Enregistrer la suite d'un bloc pendant que la carte calcule le précédent | proposée |
+| [0138](0138-une-plage-pour-des-etapes-regulieres.md) | Une seule plage pour des étapes côte à côte et régulières | proposée |
+| [0139](0139-ne-reserver-que-peu-de-memoire-partagee.md) | Ne réserver que peu de mémoire partagée dans les produits du prompt | proposée |
+| [0140](0140-decoder-les-poids-d-un-expert-deux-par-deux.md) | Décoder les poids d'un expert deux par deux | proposée |
+| [0141](0141-de-grandes-reserves-d-experts.md) | De grandes réserves d'experts | proposée |
+| [0142](0142-garder-les-commandes-d-une-passe-a-l-autre.md) | Garder les commandes d'une passe à l'autre | proposée |
+| [0143](0143-attendre-moins-dans-l-attention-et-le-routeur.md) | Attendre moins dans l'attention et le routeur | proposée |
+| [0144](0144-tirer-plus-de-candidats-au-remplacement.md) | Tirer plus de candidats au remplacement d'un expert | proposée |
+| [0145](0145-proposer-la-suite-d-un-passage-deja-lu.md) | Proposer la suite d'un passage déjà lu | proposée |
+| [0146](0146-charger-une-fois-les-entrees-de-quelques-jetons.md) | Charger une fois les entrées de quelques jetons | proposée |
+| [0147](0147-reprendre-sept-jetons-apres-un-long-passage.md) | Reprendre sept jetons après un long passage | proposée |
+| [0148](0148-juger-une-proposition-a-une-chance-sur-deux.md) | Juger une proposition à partir d'une chance sur deux | proposée |
+| [0149](0149-garder-les-conversations-quittees.md) | Garder les conversations quittées | proposée |
+| [0150](0150-laisser-de-la-memoire-partagee-aux-autres-programmes.md) | Laisser de la mémoire partagée aux autres programmes | proposée |
+| [0151](0151-couvrir-les-experts-avec-l-arene-et-la-carte.md) | Couvrir les experts avec l'arène et la carte | proposée |
+| [0152](0152-arrondir-par-defaut-les-matrices-bf16-de-la-carte.md) | Arrondir par défaut les matrices BF16 de la carte | proposée |

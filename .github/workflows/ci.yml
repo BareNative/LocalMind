@@ -17,7 +17,9 @@ concurrency:
 jobs:
   build:
     name: ${{ matrix.name }}
-    runs-on: ${{ matrix.os }}
+    # A Mac of the project takes the macOS job when GitHub gives it no runner: it then names itself in this variable, for one
+    # run (tools/macos-runner, docs/adr/0065). Without it, every job goes to the hosted runners.
+    runs-on: ${{ matrix.name == 'macos-clang' && fromJSON(vars.LOCALMIND_MACOS_RUNNER || '{}')[github.run_id] || matrix.os }}
     timeout-minutes: 60
     strategy:
       fail-fast: false
@@ -83,9 +85,11 @@ jobs:
 
       - name: Set up cppmcache
         id: cppmcache
-        uses: ambroise-leclerc/cppmcache@v0.7.0
+        uses: ambroise-leclerc/cppmcache@v0.8.0
         with:
           compiler: ${{ matrix.compiler }}
+          # The Linux jobs share a compiler: with one key, the first to finish would save its cache and the others lose theirs.
+          cache-key: ${{ matrix.name }}
           # Pull requests restore what the branch they target saved and save nothing.
           save: develop
 
@@ -167,7 +171,7 @@ jobs:
 
       - name: Test
         shell: bash
-        run: ctest --test-dir build --output-on-failure -C Release
+        run: ctest --test-dir build --output-on-failure -C Release -j 4
 
       # The integer kernels are chosen from the processor of the machine, whatever the build was tuned for: this says which
       # of them the runner has, checked them, and what each takes for one expert. The float product printed beside them
@@ -183,6 +187,56 @@ jobs:
           build/localmind_tests --exact "W4A8 integer products"
           LOCALMIND_TEST_TIMING=1 build/localmind_tests --exact "Speed of the expert products"
 
+      # The kernels of Metal are compiled when LocalMind runs. A runner whose GPU LocalMind takes compares them with the CPU in the
+      # tests; one without says here why.
+      - name: Metal devices
+        if: runner.os == 'macOS'
+        run: |
+          build/localmind --metal | tee metal.json
+          python3 -c "import json; r = json.load(open('metal.json')); assert r['built'] and (r['devices'] or r['unavailable'])"
+          build/localmind_tests --exact "Metal products against the CPU" || test $? -eq 4   # 4: skipped, no device it takes
+
+      # The runner has no GPU, but Windows always shows its software adapter, here twice: it is listed, asked what it can do, and never
+      # taken for a card.
+      - name: Direct3D 12 adapters
+        if: runner.os == 'Windows'
+        shell: bash
+        run: |
+          build/localmind --d3d12 | tee d3d12.json
+          python -c "import json; r = json.load(open('d3d12.json', encoding='utf-8')); assert r['built'] and r['devices'] and all(d['software'] and d['shaderModel'] for d in r['devices'] if 'Basic Render' in d['name']) and any(d['software'] and d['shaderModel'] for d in r['devices'])"
+          # The kernels run on that software adapter: a scenario skipped here would leave them untested everywhere.
+          for scenario in "Direct3D 12 streams run in order, wait for one another and give their time" \
+                          "Memory given back while a Direct3D 12 stream still names it outlives that work" \
+                          "Many Direct3D 12 submissions that nobody waits for keep their order" \
+                          "What a Direct3D 12 context cannot do is refused with a reason" \
+                          "A Direct3D 12 kernel reads the buffer its table names, just written or in the place of another" \
+                          "Direct3D 12 products against the CPU" \
+                          "A Direct3D 12 product with more rows than an axis takes workgroups is that of the CPU" \
+                          "Direct3D 12 experts against the CPU" \
+                          "Direct3D 12 products and attention of the vision encoder against the CPU" \
+                          "A GDP mixer in one GPU program computes what the CPU computes" \
+                          "The steps of a GPU program see what the steps before them wrote" \
+                          "The activation in a GPU program gives the bits of the CPU for every BF16 value" \
+                          "A feed-forward sublayer in one GPU program computes what the CPU computes" \
+                          "A sparse attention in GPU programs computes what the CPU computes" \
+                          "Routed experts in one GPU program compute what the CPU computes" \
+                          "The products of several tokens in one GPU step are those of the CPU for each token"; do
+            LOCALMIND_TEST_SOFTWARE_GPU=1 build/localmind_tests --exact "$scenario"   # 4: skipped, a failure here
+          done
+
+      # The experiments of docs/adr/0059 (portable SIMD, C++26 accessors, senders): none is part of the product. They are built
+      # here to have the figures of an x86 processor beside those of ARM, and fail when a variant gives other bits.
+      - name: Experiments on newer C++ facilities
+        shell: bash
+        run: |
+          cmake -S tools/experiments -B build-experiments -G Ninja -DCMAKE_BUILD_TYPE=Release \
+            -DSTDEXEC_SOURCE_DIR="$PWD/build/_deps/stdexec-src"
+          cmake --build build-experiments
+          for experiment in features simd_blocks accessors senders; do
+            program="build-experiments/experiment_$experiment"
+            if [ -x "$program" ] || [ -x "$program.exe" ]; then "$program" || exit 1; fi
+          done
+
       # The Vulkan products (matrices, experts) and the GPU engine on synthetic checkpoints are compared with the CPU ones on
       # lavapipe, the software rasteriser of Mesa: no GPU is needed. The variable makes the tests run on it (they skip software
       # adapters otherwise) and fail when they find no adapter.
@@ -191,30 +245,18 @@ jobs:
         shell: bash
         run: |
           VK_DRIVER_FILES=/usr/share/vulkan/icd.d/lvp_icd.json vulkaninfo --summary | grep -E "deviceName|deviceType"
-          VK_DRIVER_FILES=/usr/share/vulkan/icd.d/lvp_icd.json LOCALMIND_TEST_SOFTWARE_GPU=1 build/localmind_tests --exact "Vulkan products against the CPU" | tee lavapipe.log
-          grep -q "^GPU product on llvmpipe" lavapipe.log
-          grep -q "^GPU experts: " lavapipe.log
-          grep -q "^GPU integer experts: " lavapipe.log
-          VK_DRIVER_FILES=/usr/share/vulkan/icd.d/lvp_icd.json LOCALMIND_TEST_SOFTWARE_GPU=1 build/localmind_tests --exact "The integer experts give the same outputs token by token, in chunks and through the arena" | tee lavapipe-integer.log
-          grep -q "^integer experts on llvmpipe" lavapipe-integer.log
-          VK_DRIVER_FILES=/usr/share/vulkan/icd.d/lvp_icd.json LOCALMIND_TEST_SOFTWARE_GPU=1 build/localmind_tests --exact "A dense model split between the device and the CPU computes what the CPU computes" | tee lavapipe-dense.log
-          grep -q "^GPU dense on llvmpipe" lavapipe-dense.log
-          VK_DRIVER_FILES=/usr/share/vulkan/icd.d/lvp_icd.json LOCALMIND_TEST_SOFTWARE_GPU=1 build/localmind_tests --exact "The engine reading experts through the arena computes what the mapped one does"
-          for scenario in "Routed experts in one GPU program compute what the CPU computes" "A sparse attention in GPU programs computes what the CPU computes" "A feed-forward sublayer in one GPU program computes what the CPU computes" "The activation in a GPU program gives the bits of the CPU for every BF16 value" "A GDP mixer in one GPU program computes what the CPU computes" "The steps of a GPU program see what the steps before them wrote"; do
-            VK_DRIVER_FILES=/usr/share/vulkan/icd.d/lvp_icd.json LOCALMIND_TEST_SOFTWARE_GPU=1 build/localmind_tests --exact "$scenario" | tee lavapipe-steps.log
-            grep -q "^GPU steps on llvmpipe" lavapipe-steps.log
-          done
-          VK_DRIVER_FILES=/usr/share/vulkan/icd.d/lvp_icd.json LOCALMIND_TEST_SOFTWARE_GPU=1 build/localmind_tests --exact "The mixers on the GPU read tokens as the CPU engine does" | tee lavapipe-programs.log
-          grep -q "^GPU programs on llvmpipe" lavapipe-programs.log
-          VK_DRIVER_FILES=/usr/share/vulkan/icd.d/lvp_icd.json LOCALMIND_TEST_SOFTWARE_GPU=1 build/localmind_tests --exact "The GPU engine against the CPU on a synthetic checkpoint" | tee lavapipe-engine.log
-          grep -q "^GPU engine on llvmpipe" lavapipe-engine.log
+          .github/scripts/test-lavapipe.sh build/localmind_tests
 
       # The OpenAI client holds conversations with the server and a scripted model (the real tokenizer, canned answers): on the
       # local machine without a token, with a token that was given, and beyond the local machine, where the server makes one up.
-      - name: OpenAI client against the HTTP API
+      # The comparison between servers runs beside it, on servers made up by its tests: neither a model nor a card, and little
+      # but waiting.
+      - name: OpenAI client against the HTTP API, paired comparison of servers
         if: runner.os == 'Linux'
         shell: bash
         run: |
+          python3 tools/bench/test_engine_pairs.py > pairs.log 2>&1 &
+          pairs=$!
           python3 -m venv "$RUNNER_TEMP/client"
           "$RUNNER_TEMP/client/bin/pip" install --quiet openai
           client="$RUNNER_TEMP/client/bin/python"
@@ -227,14 +269,16 @@ jobs:
             for _ in $(seq 1 30); do curl -s -o /dev/null "http://127.0.0.1:$port/" && break; sleep 1; done
           done
           status=0
+          if build/localmind --headless --port 9115 --model nobody/nothing; then echo "a server started without its model"; status=1; fi
           "$client" tools/check_openai_client.py http://127.0.0.1:9111/v1 || status=1
           "$client" tools/check_openai_client.py http://127.0.0.1:9112/v1 --api-key sesame-0123456789 --expect-token || status=1
           token="$(grep -o 'API token is [0-9a-f]*' server-remote.log | cut -d' ' -f4)"
           [ -n "$token" ] || { echo "the server beyond the local machine showed no token"; status=1; }
           "$client" tools/check_openai_client.py http://127.0.0.1:9113/v1 --api-key "$token" --expect-token || status=1
           "$client" tools/check_openai_client.py http://127.0.0.1:9114/v1 --cancel || status=1
+          wait "$pairs" || { echo "the paired comparison of servers failed"; status=1; }
           kill $(jobs -p) || true
-          tail -n +1 server-*.log
+          tail -n +1 server-*.log pairs.log
           exit "$status"
 
       # The native window on the real application, with a scripted model: it opens, a message sent from the page is answered
@@ -244,6 +288,8 @@ jobs:
         timeout-minutes: 10
         env:
           LOCALMIND_MOCK_DELAY_MS: '30'
+          # The log then says how far a web engine that is slow, or never answers, got, and when.
+          WEBFRONT_STARTUP_TRACE: '1'
         run: |
           if [ "$RUNNER_OS" = Linux ]; then
             # WebKitGTK's sandbox needs user namespaces, which the AppArmor policy of the runner restricts.
@@ -377,3 +423,104 @@ jobs:
         if: always()
         shell: bash
         run: cppmcache -s
+
+  # The HIP backend, with the headers of the distribution. The runner has no AMD card: what is checked is that LocalMind builds with
+  # HIP, starts, and says why there is no device. The other jobs build without the headers.
+  hip:
+    name: linux-hip
+    runs-on: ubuntu-26.04
+    timeout-minutes: 60
+    env:
+      CC: gcc-16
+      CXX: g++-16
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install the toolchain
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends -o Acquire::Retries=3 \
+            gcc-16 g++-16 cmake ninja-build pkg-config curl libwebkitgtk-6.0-dev libvulkan-dev glslc libamdhip64-dev mesa-vulkan-drivers
+
+      - name: Set up cppmcache
+        id: cppmcache
+        uses: ambroise-leclerc/cppmcache@v0.8.0
+        with:
+          compiler: g++-16
+          cache-key: linux-hip
+          save: develop
+
+      - name: Configure
+        run: |
+          cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release -DLOCALMIND_NATIVE=OFF -DLOCALMIND_HIP=ON \
+            -DLOCALMIND_CPPMCACHE="${{ steps.cppmcache.outputs.path }}" | tee configure.log
+          grep -q "HIP backend with the headers" configure.log
+
+      - name: Build
+        run: cmake --build build
+
+      - name: Test
+        run: ctest --test-dir build --output-on-failure -j 4
+
+      - name: Start without a device
+        run: |
+          build/localmind --hip | tee hip.json
+          python3 -c "import json; r = json.load(open('hip.json')); assert r['built'] and r['unavailable'] and not r['devices']"
+          if ldd build/localmind | grep -E "amdhip|hiprtc"; then echo "the executable is linked to ROCm"; exit 1; fi
+
+      - name: Fall back to Vulkan
+        run: |
+          VK_DRIVER_FILES=/usr/share/vulkan/icd.d/lvp_icd.json LOCALMIND_TEST_SOFTWARE_GPU=1 build/localmind_tests --exact "An engine asked for an API that cannot run computes with Vulkan and says why" | tee fallback.log
+          grep -q "HIP asked for on" fallback.log
+
+  # The CUDA backend, with the toolkit of the distribution. The runner has no NVIDIA card: what is checked is that LocalMind builds
+  # with CUDA, starts, and says why there is no device. The other jobs build without the toolkit.
+  cuda:
+    name: linux-cuda
+    runs-on: ubuntu-26.04
+    timeout-minutes: 60
+    env:
+      CC: gcc-16
+      CXX: g++-16
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install the toolchain
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends -o Acquire::Retries=3 \
+            gcc-16 g++-16 cmake ninja-build pkg-config curl libwebkitgtk-6.0-dev libvulkan-dev glslc mesa-vulkan-drivers \
+            cuda-cudart-dev-13-1 cuda-nvrtc-dev-13-1
+          header="$(dpkg -L cuda-driver-dev-13-1 cuda-cudart-dev-13-1 | grep '/cuda\.h$' | head -1)"
+          echo "CUDA_PATH=$(dirname "$(dirname "$header")")" >> "$GITHUB_ENV"
+
+      - name: Set up cppmcache
+        id: cppmcache
+        uses: ambroise-leclerc/cppmcache@v0.8.0
+        with:
+          compiler: g++-16
+          cache-key: linux-cuda
+          save: develop
+
+      - name: Configure
+        run: |
+          cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release -DLOCALMIND_NATIVE=OFF -DLOCALMIND_CUDA=ON \
+            -DLOCALMIND_CPPMCACHE="${{ steps.cppmcache.outputs.path }}" | tee configure.log
+          grep -q "CUDA backend with the headers" configure.log
+
+      - name: Build
+        run: cmake --build build
+
+      - name: Test
+        run: ctest --test-dir build --output-on-failure -j 4
+
+      - name: Start without a device
+        run: |
+          build/localmind --cuda | tee cuda.json
+          python3 -c "import json; r = json.load(open('cuda.json')); assert r['built'] and r['unavailable'] and not r['devices']"
+          if ldd build/localmind | grep -iE "cuda|nvrtc"; then echo "the executable is linked to CUDA"; exit 1; fi
+
+      - name: Fall back to Vulkan
+        run: |
+          VK_DRIVER_FILES=/usr/share/vulkan/icd.d/lvp_icd.json LOCALMIND_TEST_SOFTWARE_GPU=1 build/localmind_tests --exact "An engine asked for an API that cannot run computes with Vulkan and says why" | tee fallback.log
+          grep -q "CUDA asked for on" fallback.log

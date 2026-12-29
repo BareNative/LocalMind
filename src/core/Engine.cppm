@@ -20,12 +20,24 @@ module;
 #include <utility>
 #include <vector>
 export module lm.engine;
+import lm.compute;
 import lm.json;
 import lm.model;
+import lm.insight;
+import lm.routes;
 import lm.settings;
+import lm.timeline;
 import lm.tokenizer;
 
 export namespace lm::engine {
+
+/// Where the routed experts that the cache of the device lacks are computed while it runs a token (docs/adr/0101).
+enum class MissingExperts {
+    automatic,   // as measured at load: on the device from system memory where it is faster, else by the processor
+    processor,   // the program stops, the processor computes them: the reference
+    inPlace,     // the device reads them in the expert arena, over its link; needs an arena the driver gives
+};
+inline constexpr const char* missingExpertsNames[] = {"auto", "processor", "link"};
 
 struct LoadOptions {
     /// Reproduce the FP8 quantisation of activations, attention cache and indexer the model was trained with.
@@ -34,6 +46,11 @@ struct LoadOptions {
     unsigned     threads = 0;   // 0: the physical cores
     /// Vulkan index of the adapter that holds the trunk and computes its products; -1: CPU only.
     int           gpu = -1;
+    /// What drives that adapter. The others fall back to Vulkan when they cannot; description() then says why ("deviceFallback").
+    compute::Api  deviceApi = compute::Api::vulkan;
+    /// Rows of a matrix one workgroup of that adapter computes through Vulkan (compute::open); 0: what LocalMind chooses. Only the
+    /// order of the sums changes.
+    std::uint32_t rowsPerGroup = 0;
     /// Device memory the engine may use; 0: what the adapter reports as free, minus a margin.
     std::uint64_t vramBudgetBytes = 0;
     /// A cap on that budget, 0: none. A unified memory needs it: the heap the adapter reports there is the memory the
@@ -41,9 +58,16 @@ struct LoadOptions {
     std::uint64_t vramLimitBytes = 0;
     /// Load the drafter of multi-token prediction when the checkpoint has one.
     bool          drafter = false;
+    /// Nobody asked for it: it is dropped when the device turns out not to compute the experts its cache lacks, or not to reach them all (docs/adr/0122).
+    bool          drafterIfInPlace = false;
     /// System memory for the routed experts that do not all fit in it: they are read from the weight files with direct I/O
     /// into an arena of this size (docs/adr/0013). 0: the weight files stay mapped, and the page cache is the RAM tier.
     std::uint64_t expertArenaBytes = 0;
+    /// That arena is only worth its memory where the device reads it (docs/adr/0114): without memory of its driver for the whole of it, the
+    /// weight files stay mapped.
+    bool          expertArenaForDevice = false;
+    /// Host memory that may be given to the card (hw::sharedRoom). A larger arena stays in the memory of the process, where the card does not read.
+    std::uint64_t deviceHostBytes = UINT64_MAX;
     /// The usage profile saved by earlier sessions, [moeLayer * experts + expert] (profile::Profile::weight): what it
     /// ranks high is kept in the expert caches in preference. Empty, or of another size: every expert starts equal.
     std::vector<float> expertProfile;
@@ -55,12 +79,24 @@ struct LoadOptions {
     /// Hold the trunk matrices that carry FP8 scales on one byte per weight, on the CPU and on the device. Off: their
     /// FP8 rounding in BF16, twice the size and the same bits - the reference the packed products are compared with.
     bool packedTrunk = true;
+    /// Hold on the device, on one byte per weight, the matrices of the trunk and the head that the checkpoint keeps in BF16: whole numbers
+    /// that share a power of two by 32 (docs/adr/0120). They take half the memory and are read twice as fast, but they are rounded, so the
+    /// outputs differ. The host keeps them in BF16. Off: BF16 everywhere, the reference, and what an engine does
+    /// unless it is asked; LocalMind asks for it when nobody chose (docs/adr/0152).
+    bool wholeTrunk = false;
+    /// Decode the weights of the experts of a prompt two at a time where the device can (compute::Device::pairExperts()): the same bits.
+    /// Without a value, the faster way, measured on the device at load.
+    std::optional<bool> pairedExperts;
     /// With a device: chain the steps of a sublayer there, in one submission, the recurrent state staying in its memory
     /// (docs/adr/0018). Off: only the products run on the device, the steps between them on the host - the reference.
     bool devicePrograms = true;
+    /// With a device: flush and invalidate the mapped memory shared with it even where it is coherent (compute::HostMemory),
+    /// so that the path memory that is not coherent needs runs on any adapter. What is computed does not change.
+    bool flushHostMemory = false;
     /// Routed experts the device may cache. 0: the CPU computes them all, so what is computed no longer depends on what was read
     /// before - for comparisons that need the same bits from two readings (docs/adr/0010).
     std::size_t deviceExperts = static_cast<std::size_t>(-1);
+    MissingExperts missingExperts = MissingExperts::automatic;
     /// Positions the attention cache of a sparse layer keeps on the device with devicePrograms; a longer conversation is
     /// attended on the host.
     std::size_t deviceCachePositions = 32768;
@@ -77,13 +113,25 @@ struct SamplingOptions {
     std::string   reasoningEffort;        // low, high, max; empty: the default of the model
     /// Polled before every token, those of the prompt included: true ends the generation with the stop reason `cancelled`.
     std::function<bool()> cancelled;
+    /// Told every token of the reply as it is chosen, those onToken never gets included: the marks of the reasoning and the end of sequence.
+    std::function<void(std::int32_t)> chosen;
     Json          tools;                  // the functions the model may call, in the form Tokenizer::encodeChat takes; null: none
+    /// Host memory for the conversations that others replaced, so that a prompt that goes on with one of them does not read it again; 0: none.
+    std::uint32_t keptMiB = settings::defaultKeptMiB;
     /// With a drafter: how many tokens it proposes before each pass of the trunk (at most its depth; 0: none). The generation
     /// is distributed as without it, and with temperature 0 is the same, only faster or slower.
     std::uint32_t draftTokens = settings::defaultDraftTokens;
+    /// Where the text repeats itself, what followed the first time is proposed in place of what the drafter would (afterRepeat()).
+    bool draftRepeats = true;
+    /// The most tokens copied at once. More than the drafter's depth only where sixteen tokens came again and the device takes the whole trunk.
+    std::uint32_t repeatTokens = settings::mostRepeatTokens;
+    /// How many tokens have to come again before that. For the tests, whose small model never repeats four of them; 0: as many as may be copied, after any token already read.
+    std::uint32_t repeatLength = 4;
+    /// Judges every proposal of the drafter, even one that will probably be refused: for the tests, as it costs time.
+    bool draftUnlikely = false;
     /// Threads of the CPU kernels while the prompt is read; 0: those of the rest. What is computed does not change.
     unsigned      promptThreads = 0;
-    /// For tests, with temperature 0: may replace what the drafter proposed before the trunk judges it.
+    /// For tests, with temperature 0: may replace what the drafter proposed before the trunk judges it. Repeats are then not proposed.
     std::function<void(std::vector<std::int32_t>&)> reviseDraft;
 };
 
@@ -112,16 +160,27 @@ struct Stats {
     // Expert cache in device memory (zero on the CPU engine)
     std::uint64_t expertHits = 0, expertMisses = 0;   // reads served by the cache / computed by the CPU
     std::uint64_t expertUploads = 0, expertUploadBytes = 0;   // experts copied to the device
+    std::uint64_t expertsAhead = 0;                           // copied for a block of a prompt before its router spoke, and then asked for
     std::uint32_t cacheSlots = 0, cacheUsed = 0;
     // Programs that computed whole tokens on the device: one per token when the router never asked for an expert it lacked.
     std::uint64_t tokenPrograms = 0;
+    std::uint64_t programsAhead = 0;   // of them, those recorded while the device computed the token or the pass before
     // Sparse attention: bytes of the attention cache (FP8 keys, values and indexer keys), selections made by the indexer
     // (only when the context is longer than dsa.topk), and those that were not topK distinct cached positions.
     std::uint64_t attentionCacheBytes = 0, indexerRuns = 0, selectionFaults = 0;
     // Multi-token prediction: tokens the drafter proposed to the trunk, those the trunk accepted, and the time the drafter took.
     std::uint64_t draftedTokens = 0, acceptedTokens = 0;
+    std::uint64_t repeatedTokens = 0;   // of the proposed ones, those copied from an earlier passage
+    std::uint64_t longRepeats    = 0;   // times that more of them were copied than the drafter proposes
     double        draftSeconds = 0;
     std::string   stopReason;               // eos, length, cancelled
+    // Temporary buffers of the session (lm.scratch): the most held at once since the load, what alignment added to it, and
+    // what stays allocated.
+    std::uint64_t scratchPeakBytes = 0, scratchPaddingBytes = 0, scratchReservedBytes = 0;
+    // What reading the checkpoint in another form costs, since the load: the copies of the tensors a file places at odd
+    // addresses (lm.layout, padding included), and the matrices rebuilt from the stored weights (FP8 rounding), with their time.
+    std::uint64_t alignmentCopyBytes = 0, convertedBytes = 0;
+    double        conversionSeconds = 0;
 };
 
 struct TokenEvent {
@@ -139,7 +198,14 @@ struct Distribution {
 };
 
 Distribution distribution(const std::vector<float>& logits, const SamplingOptions& options);
+/// The place of the largest value, the first of them: what a search from first to last finds, where a NaN is larger than nothing, but many at a time.
+std::size_t  placeOfLargest(std::span<const float> values);
+/// The probability of the most likely token, to a few millionths: what the drafter goes on or stops by, once per proposal.
+double       likelihoodOfBest(std::span<const float> logits);
 std::int32_t draw(const Distribution& from, std::mt19937_64& random);
+/// What followed the last tokens of `read`, then `next`, the last time they came: at most `most` tokens, none unless `least` of them are
+/// the same, then one, and one more for each that is the same beyond those; `most` after any token already read when `least` is 0. Only ids below `vocabulary`: the others are pieces of images.
+std::vector<std::int32_t> afterRepeat(std::span<const std::int32_t> read, std::int32_t next, std::size_t most, std::size_t vocabulary, std::size_t least = 4);
 
 /// The verdict of the trunk on one drafted token (docs/spec, F.6). Accepted: `token` is the drafted one. Refused: `token`
 /// takes its place, and what was drafted after it is dropped.
@@ -177,6 +243,8 @@ public:
     /// is false (the head is then skipped: prompt tokens but the last do not need it).
     virtual const std::vector<float>* forward(std::int32_t token, bool wantLogits) = 0;
     virtual std::uint64_t position() const = 0;   // tokens fed since reset()
+    /// The logits last computed: after a generate() of no token, those that follow its prompt. Valid until the next call; empty when the engine has none.
+    virtual std::span<const float> lastLogits() const { return {}; }
     /// Feeds several tokens in one pass and returns the logits after each of them: what forward() gives token by token. The
     /// tokens after the first may be guesses, to be taken back with rollBack().
     virtual std::vector<std::vector<float>> forwardMany(std::span<const std::int32_t> /*tokens*/) { throw std::runtime_error("this engine reads one token at a time"); }
@@ -193,11 +261,43 @@ public:
     /// (see resumePoint); the result is the one a full reading gives.
     virtual Stats generate(const std::vector<ChatMessage>& messages, const SamplingOptions& options, const std::function<bool(const TokenEvent&)>& onToken) = 0;
 
+    /// Records the spans of what the engine does into `timeline` until it is given another or none; null: none, the default.
+    /// What is computed does not change. To call while nothing is generated; the timeline outlives its use.
+    virtual void             setTimeline(timeline::Timeline* /*timeline*/) {}
+    /// What the submissions to the device have cost so far (compute::Device::activity); all zero without a device.
+    virtual timeline::DeviceActivity deviceActivity() { return {}; }
+    /// Records into `recorder` which experts each token uses and what the caches do with them, starting from where they stand,
+    /// until it is given another or none. What is computed does not change. Throws std::runtime_error when the engine has no
+    /// routed expert, whose recording would hold nothing. To call while nothing is generated; the recorder outlives its use.
+    virtual void             setRouteRecorder(routes::Recorder* recorder) {
+        if (recorder != nullptr) throw std::runtime_error("this model has no routed experts whose routes could be recorded");
+    }
+    /// Makes the router follow `routes` in place of its own choice, until it is given others or none; its choice is counted
+    /// against them (FixedRoutes::agreement). Tokens are then not chained on a device whose router cannot be overruled.
+    /// Throws std::runtime_error when the routes are those of a model of another shape, or the engine has no routed expert.
+    /// To call while nothing is generated; the routes outlive their use.
+    virtual void             setFixedRoutes(routes::FixedRoutes* routes) {
+        if (routes != nullptr) throw std::runtime_error("this model has no routed experts to follow recorded routes");
+    }
+    /// Fills `probe` with what each token goes through (lm.insight), until the engine is given another or none; null: none, the
+    /// default, which costs nothing. What is computed does not change. Throws std::runtime_error for an engine that has no such view.
+    /// To call while nothing is generated; the probe outlives its use.
+    virtual void             setProbe(insight::Probe* probe) {
+        if (probe != nullptr) throw std::runtime_error("what this model computes cannot be looked at yet");
+    }
+    /// What the head reads in hidden states, those lm.insight keeps after each layer, one after the other: for each, the `top` tokens
+    /// it finds the most likely next, best first. Throws std::runtime_error for an engine without them. Between two tokens or while
+    /// nothing is generated, from the thread that generates or holds the engine; the generation does not change.
+    struct Guess {
+        std::int32_t token       = 0;
+        float        probability = 0;   // of the whole vocabulary, at temperature 1
+    };
+    virtual std::vector<std::vector<Guess>> readStates(std::span<const float> /*states*/, std::size_t /*top*/) { throw std::runtime_error("the states of this model cannot be read"); }
     virtual const Tokenizer& tokenizer() const = 0;
     /// Whether generate() takes messages that show images; it throws for one otherwise.
     virtual bool             acceptsImages() const { return false; }
     virtual Stats            stats() const = 0;
-    /// Where the model runs: {backend, device, vramBytes, threads}.
+    /// Where the model runs: {backend, device, deviceFallback, vramBytes, threads}.
     virtual Json             description() const = 0;
     /// Tokens the context can hold (prompt and answer); 0 when the engine sets no limit.
     virtual std::uint64_t    contextWindow() const { return 0; }
@@ -217,6 +317,9 @@ public:
     /// expert cache is ordered by.
     virtual const std::vector<std::vector<std::uint32_t>>& expertUsage() const = 0;
 };
+
+/// The same once the engine is loaded: what it fell back to is what it runs with.
+Json inUse(const LoadOptions& options, const Engine& engine);
 
 /// A seed for the draws of a generation: the one asked for, or the clock.
 std::uint64_t seedOf(const SamplingOptions& options);

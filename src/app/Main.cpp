@@ -10,6 +10,7 @@
 #include "Bindings.hpp"
 
 #include <atomic>
+#include <charconv>
 #include <algorithm>
 #include <chrono>
 #include <condition_variable>
@@ -45,6 +46,7 @@ struct HeadlessFrontend {
 
 using lm::app::App;
 using lm::app::bind;
+using lm::app::bindWindows;
 using lm::app::bindApi;
 using lm::app::exchangesClosing;
 using lm::app::WindowFrontend;
@@ -57,7 +59,7 @@ bool isLocalAddress(const std::string& address) {
 
 /// The settings of speed and memory, from the list that declares them.
 void usageOfSettings() {
-    std::puts("\nSettings of speed and memory, for --run (what is not given is left to LocalMind):");
+    std::puts("\nSettings of speed and memory, for --run and --model (what is not given is left to LocalMind):");
     for (const auto& flag : lm::api::settingFlags()) {
         const std::string name = flag.value.empty() ? flag.name + " <value>" : flag.name;
         std::string       help = flag.help;
@@ -72,6 +74,8 @@ void usage() {
               "  localmind                      open the interface in a native window\n"
               "  localmind --headless           serve the interface for a web browser (http://127.0.0.1:9002/)\n"
               "\n"
+              "      [--model <owner/name>] [the settings below]   with this local model loaded first\n"
+              "\n"
               "  --port <n>                     port of the interface (default 9002, then a free one)\n"
               "  --address <a>                  listening address in headless mode (default 127.0.0.1)\n"
               "  --allow-origin <url>           origin allowed to reach the interface remotely, e.g. http://host:9002\n"
@@ -85,15 +89,40 @@ void usage() {
               "  --run <owner/name> --prompt <text>   answer one prompt in the terminal with a local model\n"
               "      [--system <text>] [--effort low|high|max] [--max-tokens n] [--temperature t] [--seed n]\n"
               "      [--image <file>]                  a PNG or JPEG image shown with the prompt (repeatable)\n"
+              "      [--record-routes <file>]          write which experts each token used and what the caches did\n"
+              "      [--follow-routes <file>]          use the experts of a recording in place of the router's choice\n"
               "      [--cpu | --gpu <vulkan index>] [the settings below]\n"
+              "\n"
+              "  --replay-routes <file>         play a recording of routes against the cache policy (no model needed)\n"
+              "  --host-import [MiB]            what each GPU does of host memory it allocates or imports, against the staged upload\n"
+              "  --schedule-routes <file>       what coalescing, ordering and prefetch would have done on a recording\n"
+              "\n"
+              "  --read-capability <file|directory|owner/name>  what the files and their volume offer to expert reads\n"
+              "  --arena-paging <file|directory|owner/name>     what an expert arena costs after memory pressure, pageable or locked\n"
+              "      [--arena-mib n] [--pressure-mib n]\n"
+              "  --read-benchmark <file|directory|owner/name>   replay expert reads through each read route and print the figures\n"
+              "      [--from-routes <file>]     the requests of a recording of routes (default: a synthetic pattern)\n"
+              "      [--route <name>]           direct, buffered, mapped; uring[-fixed|-sqpoll], iocp, ioring, dispatch, rdadvise by system\n"
+              "      [--bursts n] [--gap-ms n] [--passes n] [--load threads] [--by-position] [--no-keep-awake] [--no-verify]\n"
               "\n"
               "  --benchmark <owner/name>       measure a local model and print the figures as JSON (Ctrl+C: stop)\n"
               "      [--level quick|thorough] [the settings below]\n"
               "      [--no-reference]           do not measure the CPU reference the outputs are compared with\n"
               "      [--optimise]               search the fastest settings, keeping those given; later loads apply them\n"
+              "      [--against <id>=<value>]   compare those settings with the same so changed, in paired runs (repeatable)\n"
+              "      [--trace-overhead]         compare them with themselves traced: what the instrumentation costs\n"
+              "      [--pairs n] [--with-image] [--fixed-routes]   of a comparison (docs/inference/mesures.md)\n"
+              "      [--quality <workload.json>]   compare what the two compute, not their speeds (docs/inference/qualite.md)\n"
+              "      [--only <prompt>] [--no-tasks]   of the workload, a part only: the verdict is then \"incomplete\"\n"
+              "      [--judge <answers.json>]   read the answers other engines gave to that workload, and tell how far each is from this one\n"
               "  --benchmark-results <owner/name>   print the results kept for a model, and why any is out of date\n"
               "\n"
               "  --probe                        print the hardware inventory as JSON and exit\n"
+              "  --hip                          print what the HIP runtime of this machine shows as JSON and exit\n"
+              "  --cuda                         print what the NVIDIA driver of this machine shows as JSON and exit\n"
+              "  --cuda-copies [MiB]            copy between the NVIDIA cards, straight and through the host, and print the times\n"
+              "  --d3d12                        print the adapters Windows shows through Direct3D 12 as JSON and exit\n"
+              "  --metal                        print the Metal devices of this machine as JSON and exit\n"
               "  --bench                        run the throughput probes (memory, PCIe, SSD), print them and exit\n"
               "  --local                        print the local models and their placement and exit\n"
               "  --inspect <owner/name>         print the content and the placement of a hub repository and exit\n"
@@ -119,6 +148,10 @@ int main(int argc, char** argv) {
     lm::api::Options                    options;
     lm::api::RunOptions                 run;
     lm::api::BenchmarkOptions           measuring;
+    lm::api::ReadBenchmarkOptions       reading;
+    std::string                         serve;   // the model a headless server starts with
+    std::string                         capability, paging;
+    unsigned long long                  arenaMib = 1024, pressureMib = 1024;
     const auto                          flags = lm::api::settingFlags();
     for (std::size_t i = 0; i < arguments.size(); ++i) {
         const auto& a    = arguments[i];
@@ -135,16 +168,81 @@ int main(int argc, char** argv) {
         else if (a == "--allow-origin") origin = next();
         else if (a == "--models") options.modelsDirectory = next();
         else if (a == "--api-token") options.apiToken = next();
+        else if (a == "--model") serve = next();
         else if (a == "--mock-model") options.mockTokenizer = next();
         else if (a == "--tools-dir") options.toolsDirectory = next();
         else if (a == "--ui") ui = next();
         else if (a == "--probe") oneShot = "hardware";
+        else if (a == "--hip") oneShot = "hip";
+        else if (a == "--cuda") oneShot = "cuda";
+        else if (a == "--d3d12") oneShot = "d3d12";
+        else if (a == "--metal") oneShot = "metal";
         else if (a == "--bench") oneShot = "bench";
         else if (a == "--local") oneShot = "local";
         else if (a == "--run") run.repository = next();
         else if (a == "--prompt") run.prompt = next();
         else if (a == "--system") run.system = next();
         else if (a == "--image") run.images.push_back(next());
+        else if (a == "--record-routes") run.recordRoutes = next();
+        else if (a == "--follow-routes") run.followRoutes = next();
+        else if (a == "--replay-routes") {   // needs no model: nothing is started
+            const auto result = lm::api::replayRoutes(next());
+            std::puts(result.c_str());
+            return result.find("\"error\":") == std::string::npos && result.find("\"differences\":0,") != std::string::npos ? 0 : 1;
+        }
+        else if (a == "--read-benchmark") reading.target = next();
+        else if (a == "--read-capability") capability = next();
+        else if (a == "--arena-paging") paging = next();
+        else if (a == "--arena-mib" || a == "--pressure-mib") {
+            const auto text           = next();
+            auto&      value          = a == "--arena-mib" ? arenaMib : pressureMib;
+            const auto [end, problem] = std::from_chars(text.data(), text.data() + text.size(), value);
+            if (problem != std::errc{} || end != text.data() + text.size() || value == 0 || value > 1'000'000) {
+                std::fprintf(stderr, "localmind: %.*s: MiB\n", static_cast<int>(a.size()), a.data());
+                return 2;
+            }
+        }
+        else if (a == "--from-routes") reading.recording = next();
+        else if (a == "--route") reading.routes.push_back(next());
+        else if (a == "--bursts" || a == "--passes" || a == "--load") {
+            const auto text           = next();
+            unsigned   value          = 0;
+            const auto [end, problem] = std::from_chars(text.data(), text.data() + text.size(), value);
+            if (problem != std::errc{} || end != text.data() + text.size() || value > 1'000'000 || (value == 0 && a != "--load")) {
+                std::fprintf(stderr, "localmind: %.*s: a number\n", static_cast<int>(a.size()), a.data());
+                return 2;
+            }
+            (a == "--bursts" ? reading.bursts : a == "--passes" ? reading.passes : reading.loadThreads) = value;
+        }
+        else if (a == "--gap-ms") {
+            const auto text           = next();
+            unsigned   value          = 0;
+            const auto [end, problem] = std::from_chars(text.data(), text.data() + text.size(), value);
+            if (problem != std::errc{} || end != text.data() + text.size() || value > 60'000) {
+                std::fputs("localmind: --gap-ms: milliseconds, up to 60000\n", stderr);
+                return 2;
+            }
+            reading.gapSeconds = value / 1000.0;
+        }
+        else if (a == "--no-keep-awake") reading.keepAwake = false;
+        else if (a == "--no-verify") reading.verify = false;
+        else if (a == "--cuda-copies") {
+            const auto mib = i + 1 < arguments.size() && !arguments[i + 1].starts_with('-') ? std::stoull(std::string{next()}) : 256ULL;
+            std::puts(lm::api::cudaCopies(mib).c_str());
+            return 0;
+        }
+        else if (a == "--host-import") {
+            const auto mib    = i + 1 < arguments.size() && !arguments[i + 1].starts_with('-') ? std::stoull(std::string{next()}) : 256ULL;
+            const auto result = lm::api::hostImport(mib);
+            std::puts(result.c_str());
+            return result.find("\"error\":") == std::string::npos ? 0 : 1;
+        }
+        else if (a == "--schedule-routes") {   // needs no model: nothing is started
+            const auto result = lm::api::scheduleRoutes(next());
+            std::puts(result.c_str());
+            return result.find("\"error\":") == std::string::npos ? 0 : 1;
+        }
+        else if (a == "--by-position") reading.byPosition = true;
         else if (a == "--effort") run.reasoningEffort = next();
         else if (a == "--max-tokens") run.maxTokens = static_cast<unsigned>(std::stoul(next()));
         else if (a == "--temperature") run.temperature = std::stof(next());
@@ -165,6 +263,28 @@ int main(int argc, char** argv) {
             oneShot          = "benchmarkResults";
             oneShotArguments = "{\"repository\":\"" + next() + "\"}";
         }
+        else if (a == "--against") {
+            measuring.against.push_back(next());
+            if (const auto problem = lm::api::checkSetting(measuring.against.back()); !problem.empty()) {
+                std::fprintf(stderr, "localmind: --against: %s\n", problem.c_str());
+                return 2;
+            }
+        }
+        else if (a == "--trace-overhead") measuring.traceOverhead = true;
+        else if (a == "--pairs") {
+            const auto text           = next();
+            const auto [end, problem] = std::from_chars(text.data(), text.data() + text.size(), measuring.pairs);
+            if (problem != std::errc{} || end != text.data() + text.size() || measuring.pairs < 1 || measuring.pairs > 1000) {
+                std::fputs("localmind: --pairs: a number of pairs from 1 to 1000\n", stderr);
+                return 2;
+            }
+        }
+        else if (a == "--quality") measuring.quality = next();
+        else if (a == "--judge") measuring.answers = next();
+        else if (a == "--only") measuring.prompts.push_back(next());
+        else if (a == "--no-tasks") measuring.noTasks = true;
+        else if (a == "--with-image") measuring.withImage = true;
+        else if (a == "--fixed-routes") measuring.fixedRoutes = true;
         else if (a == "--no-reference") measuring.reference = false;
         else if (a == "--optimise") measuring.optimise = true;
         else if (a == "--cpu") run.settings.push_back("device=cpu");
@@ -192,7 +312,7 @@ int main(int argc, char** argv) {
         }
     }
 
-    const bool serving = run.repository.empty() && oneShot.empty() && measuring.repository.empty();
+    const bool serving = run.repository.empty() && oneShot.empty() && measuring.repository.empty() && reading.target.empty() && capability.empty() && paging.empty();
 #if defined(__linux__)
     // No display server (SSH session, container): the window cannot exist, the browser interface can.
     if (serving && !headless && std::getenv("DISPLAY") == nullptr && std::getenv("WAYLAND_DISPLAY") == nullptr) {
@@ -200,6 +320,11 @@ int main(int argc, char** argv) {
         headless = true;
     }
 #endif
+
+    if (!serve.empty() && (!serving || !headless)) {
+        std::fputs("localmind: --model goes with --headless: the window has a list of models\n", stderr);
+        return 2;
+    }
 
     // Anything that is not the local machine reaches the API with the access token: the one given, else one made up and shown.
     if (options.apiToken.empty()) options.apiToken = (std::getenv("LOCALMIND_API_TOKEN") ? std::getenv("LOCALMIND_API_TOKEN") : "");
@@ -239,6 +364,24 @@ int main(int argc, char** argv) {
         lm::api::stop();
         return stats.find("\"error\"") == std::string::npos ? 0 : 1;
     }
+    if (!capability.empty()) {
+        const auto result = lm::api::readCapability(capability);
+        std::puts(result.c_str());
+        lm::api::stop();
+        return result.find("\"error\":") == std::string::npos ? 0 : 1;
+    }
+    if (!paging.empty()) {
+        const auto result = lm::api::arenaPaging(paging, arenaMib, pressureMib);
+        std::puts(result.c_str());
+        lm::api::stop();
+        return result.find("\"error\":") == std::string::npos && result.find("\"unchanged\":false") == std::string::npos ? 0 : 1;
+    }
+    if (!reading.target.empty()) {
+        const auto result = lm::api::readBenchmark(reading);
+        std::puts(result.c_str());
+        lm::api::stop();
+        return result.find("\"error\":") == std::string::npos && result.find("\"bytesEqual\":false") == std::string::npos ? 0 : 1;
+    }
     if (!measuring.repository.empty()) {
         measuring.settings = run.settings;
         std::signal(SIGINT, [](int) { interrupted = true; });   // the measurements done so far are printed
@@ -249,6 +392,8 @@ int main(int argc, char** argv) {
         std::fputs("\n", stderr);
         std::puts(result.c_str());
         lm::api::stop();
+        if (!measuring.answers.empty()) return result.find("\"error\":") == std::string::npos && result.find("\"cancelled\":false") != std::string::npos ? 0 : 1;
+        if (!measuring.quality.empty()) return result.find("\"verdict\":\"pass\"") != std::string::npos ? 0 : 1;
         return result.find("\"error\":") == std::string::npos ? 0 : 1;   // a configuration that failed counts too
     }
     if (!oneShot.empty()) {
@@ -271,7 +416,8 @@ int main(int argc, char** argv) {
         try {
             App<WindowFrontend> app{config};
             bind(app);
-            const auto api = bindApi(app);
+            const auto windows = bindWindows(app);
+            const auto api     = bindApi(app);
             try {
                 app.show();   // returns when the window is closed
             }
@@ -303,6 +449,13 @@ int main(int argc, char** argv) {
     else {
         if (!address.empty()) config.address = address;
         if (!origin.empty()) config.contentPolicy.bridgeAllowedOrigins = {origin};
+    }
+    if (!serve.empty()) {   // before the port opens: whoever gets an answer gets it from the model
+        if (const auto problem = lm::api::load(serve, run.settings); !problem.empty()) {
+            std::fprintf(stderr, "localmind: --model: %s\n", problem.c_str());
+            lm::api::stop();
+            return 1;
+        }
     }
     App<HeadlessFrontend> app{config};
     bind(app);

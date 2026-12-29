@@ -7,6 +7,7 @@
 // Thread: main thread | Alloc: heap
 // LLM: The engine here computes nothing: its speeds are exact, so that each rule of the search can be checked alone
 
+#include <algorithm>
 #include <cstddef>
 #include <cstdint>
 #include <functional>
@@ -108,11 +109,37 @@ const Scenario searching{"The automatic choice keeps the values that are clearly
             for (const auto& c : others.items()) always = always && c["settings"]["promptChunk"].asInt() == 8;
             expect(always && !kept["values"].contains("promptChunk") && kept["values"]["mtp"].asString() == "on", "a setting given to the search is held");
 
+            // HIP and CUDA do not take the rows of a workgroup: two values of it would be the same thing measured twice.
+            const auto triedRows = [](const Json& list) {
+                return std::ranges::any_of(list.items(), [](const Json& c) { return c["settings"].contains("rowsPerGroup"); });
+            };
+            const auto searchedOn = [&](const char* api) {
+                bench::Session other({"tiny", {{"one", "?"}}, 8, 0, 2}, [&](const settings::Values& values) {
+                    auto loaded = load(values);
+                    loaded.inUse.set("deviceApi", api);
+                    return loaded;
+                });
+                Json tried = Json::array();
+                (void)optimise::search(other, context, {}, tried);
+                return tried;
+            };
+            expect(triedRows(measured) && !triedRows(searchedOn("hip")) && !triedRows(searchedOn("cuda")), "the rows of a workgroup are tried with Vulkan alone");
+
             expect(!choice.isNull(), "something was chosen");
             expect(choice["values"]["mtp"].asString() == "on" && choice["values"]["promptChunk"].asInt() == 128, "what is clearly faster");
             expect(!choice["values"].contains("prefetch") && !choice["values"].contains("device") && !choice["values"].contains("threads"), "nothing for a gain within the margin");
             expect(!choice["why"]["mtp"]["reason"].asString().empty() && choice["why"]["promptChunk"]["gain"].asNumber() > 1, "each value says what it gained");
             expect(choice["why"]["promptChunk"]["use"].asString() == "prompt", "and for which use");
+            // Each value tried says why it was kept or not.
+            const auto tried = [&](const char* id, const Json& value) {
+                for (const auto& e : choice["effects"][id].items())
+                    if (e["value"].dump() == value.dump()) return e;
+                return Json();
+            };
+            const auto says = [](const Json& e, const char* what) { return e["reason"].asString().find(what) != std::string::npos; };
+            expect(tried("promptChunk", 128)["kept"].asBool(false) && says(tried("promptChunk", 128), "plus rapide"), "the value kept says what it gained");
+            expect(!tried("promptChunk", 8)["kept"].asBool(true) && says(tried("promptChunk", 8), "plus lente") && says(tried("promptChunk", 8), "une seule course"), "a slower one, and that it was given up");
+            expect(!tried("prefetch", false)["kept"].asBool(true) && says(tried("prefetch", false), "moins de 2 %"), "one that changes nothing");
             expect(choice["under"]["device"].asInt() == 0 && !choice["under"]["integerExperts"].asBool(true), "under which conditions");
             bool neverDifferent = true, dropped = false;
             for (const auto& c : measured.items()) {
@@ -122,6 +149,49 @@ const Scenario searching{"The automatic choice keeps the values that are clearly
             expect(neverDifferent, "what changes the results is not tried");
             expect(dropped, "a chunk clearly slower is given up after one run");
             expect(firstLoads < measured.items().size(), "live settings reuse the loaded engine");
+        });
+    });
+}};
+
+const Scenario searchingApis{"The automatic choice tries the APIs that drive the adapter beside Vulkan", [] {
+    given("an adapter HIP drives too, faster than Vulkan", [&] {
+        const auto speeds = [](const settings::Values& v, std::size_t) {
+            Speeds s;
+            if (v.get("deviceApi").asString() == "hip") s.generation = 20;
+            return s;
+        };
+        const auto searched = [&](int drivenByHip, bool fallsBack, Json& tried) {   // the adapter in use is 1, not the planner's
+            settings::Context context;
+            context.gpu        = true;
+            context.adapter    = 0;
+            context.cores      = 4;
+            context.hip        = true;   // LocalMind was built with it
+            context.nativeApis = [&](int adapter) { return adapter == drivenByHip ? std::vector<std::string>{"hip"} : std::vector<std::string>{}; };
+            bench::Session session({"tiny", {{"one", "?"}}, 8, 0, 2}, [&](const settings::Values& values) {
+                const bool hip = values.get("deviceApi").asString() == "hip" && !fallsBack;
+                return bench::Loaded{std::make_unique<TimedEngine>(speeds, values), Json::object().set("device", 1).set("deviceApi", hip ? "hip" : "vulkan")};
+            });
+            return optimise::search(session, context, {}, tried);
+        };
+        const auto asksHip = [](const Json& tried) { return std::ranges::any_of(tried.items(), [](const Json& c) { return c["settings"]["deviceApi"].asString() == "hip"; }); };
+        then("HIP is chosen, and what was measured with it is left out of a load that asks for Vulkan", [&] {
+            Json       tried  = Json::array();
+            const Json choice = searched(1, false, tried);
+            expect(choice["values"]["deviceApi"].asString() == "hip" && choice["why"]["deviceApi"]["gain"].asNumber() > 0.02, "chosen, with what it gains");
+            expect(choice["under"]["deviceApi"].asString() == "hip", "the other values were measured under it");
+            settings::Values vulkan;
+            vulkan.parse("deviceApi=vulkan");
+            bool used = true;
+            expect(optimise::applied(choice, vulkan, &used).get("deviceApi").asString() == "vulkan" && !used, "by hand wins");
+        });
+        then("it is not chosen when Vulkan computed in its place, nor tried when its runtime shows another adapter", [&] {
+            Json       tried  = Json::array();
+            const Json choice = searched(1, true, tried);
+            expect(asksHip(tried) && !choice["values"].contains("deviceApi") && !choice["effects"].contains("deviceApi"), "a fallback is no measurement of HIP");
+            expect(choice["unmeasured"]["deviceApi"].items().size() == 1 && choice["unmeasured"]["deviceApi"].items()[0]["reason"].asString().find("Vulkan") != std::string::npos, "but the search says why it has none");
+            Json none = Json::array();
+            (void)searched(0, false, none);
+            expect(!asksHip(none), "HIP drives another adapter than the one in use");
         });
     });
 }};

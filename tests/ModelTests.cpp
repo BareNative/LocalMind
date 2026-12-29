@@ -26,12 +26,14 @@
 import lm.compute;
 import lm.engine;
 import lm.hub;
+import lm.insight;
 import lm.hw;
 import lm.json;
 import lm.kernels;
 import lm.model;
 import lm.openai;
 import lm.plan;
+import lm.timeline;
 import lm.tokenizer;
 import lm.util;
 
@@ -39,6 +41,16 @@ using namespace webfront::bdd;
 using lm::Json;
 
 namespace {
+
+// The routed experts of Mistral 5 Nano (some 59 GB) do not fit the memory of a small machine: mapped, the engine pages them in
+// and out without end. LOCALMIND_TEST_ARENA_MIB=<MiB> reads them into an arena of that size, as the application does there
+// (docs/adr/0013). What is computed does not change.
+lm::engine::LoadOptions realModelOptions() {
+    lm::engine::LoadOptions options;
+    if (const char* mib = std::getenv("LOCALMIND_TEST_ARENA_MIB")) options.expertArenaBytes = std::strtoull(mib, nullptr, 10) << 20;
+    return options;
+}
+
 // A long-context run with the real model (LOCALMIND_TEST_MODEL=<owner/name>; LOCALMIND_TEST_GPU=<Vulkan index>, default the CPU;
 // LOCALMIND_TEST_CONTEXT=<tokens>, default 2600): the indexer path of the sparse attention layers, which a context of at most
 // dsa.topk (2,048) tokens never takes. A fact is hidden near the end of a long text; the model must find it again.
@@ -54,7 +66,7 @@ const Scenario longContext{"Long context and prompt chunks with the real model",
             lm::model::ModelInfo info;
             expect(hub.findLocal(repository, info), "the model of the long-context run is on this machine");
             if (info.complete) {
-                lm::engine::LoadOptions load;
+                lm::engine::LoadOptions load = realModelOptions();
                 load.gpu          = gpu ? std::atoi(gpu) : -1;
                 auto engine = lm::engine::load(info, load);
                 std::string text;
@@ -160,7 +172,7 @@ const Scenario cacheSizes{"Greedy generation at several sizes of the device expe
             expect(hub.findLocal(repository, info), "the model is on this machine");
             if (!info.complete) return;
             for (const auto budget : budgets) {
-                lm::engine::LoadOptions load;
+                lm::engine::LoadOptions load = realModelOptions();
                 load.gpu           = gpu ? std::atoi(gpu) : -1;
                 load.deviceExperts = budget;
                 const auto engine  = lm::engine::load(info, load);
@@ -235,7 +247,7 @@ const Scenario drafterProposals{"The drafter of the real model proposes what the
             lm::model::ModelInfo info;
             expect(hub.findLocal(repository, info), "the model of the drafter run is on this machine");
             if (!info.complete) return;
-            lm::engine::LoadOptions load;
+            lm::engine::LoadOptions load = realModelOptions();
             load.gpu          = gpu ? std::atoi(gpu) : -1;
             load.drafter      = true;
             const auto engine = lm::engine::load(info, load);
@@ -289,8 +301,9 @@ const Scenario verificationPass{"Several tokens in one pass of the real model, a
             lm::model::ModelInfo info;
             expect(hub.findLocal(repository, info), "the model of the verification run is on this machine");
             if (!info.complete) return;
-            lm::engine::LoadOptions load;
+            lm::engine::LoadOptions load = realModelOptions();
             load.gpu          = gpu ? std::atoi(gpu) : -1;
+            load.drafter      = true;   // the pass exists to judge its proposals: what they cost counts too (ADR 0036)
             const auto engine = lm::engine::load(info, load);
             const auto prompt = engine->tokenizer().encodeChat({{"user", "Name the planets of the solar system, from the closest to the Sun."}}, "low", {});
             const auto tail   = engine->tokenizer().encode(" Mercury, Venus, Earth, Mars and Jupiter");
@@ -337,6 +350,11 @@ const Scenario verificationPass{"Several tokens in one pass of the real model, a
                                 (unsigned long long)(after.expertHits - middle.expertHits), (unsigned long long)(after.expertMisses - middle.expertMisses), (unsigned long long)(after.expertUploads - middle.expertUploads),
                                 (unsigned long long)(after.tokenPrograms - middle.tokenPrograms));
             }
+            std::size_t proposals = 0;
+            double      drafting  = 0;
+            engine->draft(tail.front());   // its experts, once before timing
+            for (int round = 0; round < 3; ++round) drafting += timed([&] { proposals += engine->draft(tail.front()).size(); });
+            if (proposals > 0) std::printf("  drafting: %.1f ms per proposal\n", 1000 * drafting / static_cast<double>(proposals));
             const auto show = [](const char* name, const Parts& p, double each) {
                 std::printf("  %s (ms): linear attention %.0f, sparse attention %.0f, routed experts %.0f, shared experts %.0f, head %.0f, residual %.0f\n", name, 1000 * p.linear / each, 1000 * p.sparse / each,
                             1000 * p.routed / each, 1000 * p.shared / each, 1000 * p.head / each, 1000 * p.residual / each);
@@ -370,7 +388,7 @@ const Scenario speculativeGeneration{"Greedy generation of the real model with m
             lm::model::ModelInfo info;
             expect(hub.findLocal(repository, info), "the model of the speculative run is on this machine");
             if (!info.complete) return;
-            lm::engine::LoadOptions load;
+            lm::engine::LoadOptions load = realModelOptions();
             load.gpu          = gpu ? std::atoi(gpu) : -1;
             load.drafter      = true;
             // An expert computed by the device and by the CPU differ in the last bits, and drafting changes what the cache holds:
@@ -418,20 +436,24 @@ const Scenario timePerPart{"Time per token of each part of the real model", [] {
             lm::model::ModelInfo info;
             expect(hub.findLocal(repository, info), "the model of the timed run is on this machine");
             if (!info.complete) return;
-            lm::engine::LoadOptions load;
+            lm::engine::LoadOptions load = realModelOptions();
             load.gpu            = gpu ? std::atoi(gpu) : -1;
             load.devicePrograms = !programs || std::atoi(programs) != 0;
             if (const char* cache = std::getenv("LOCALMIND_TEST_DEVICE_EXPERTS")) load.deviceExperts = static_cast<std::size_t>(std::atoll(cache));   // a fixed cache: timings that can be compared
             const auto engine   = lm::engine::load(info, load);
+            lm::insight::Probe insight;
+            if (std::getenv("LOCALMIND_TEST_PROBE")) engine->setProbe(&insight);   // what looking at the model costs
             lm::engine::SamplingOptions options;
             options.temperature     = 0;
             options.maxTokens       = static_cast<std::uint32_t>(count ? std::atoi(count) : 128);
             options.reasoningEffort = "low";
             std::vector<std::int32_t> ids;
             lm::engine::Stats         stats;
+            lm::timeline::DeviceActivity spent;
             for (int run = 0; run < 2; ++run) {
                 ids.clear();
                 engine->reset();
+                spent = engine->deviceActivity();
                 stats = engine->generate({{"user", "Explain in a short paragraph why the sky is blue."}}, options, [&](const lm::engine::TokenEvent& event) {
                     ids.push_back(event.id);
                     return true;
@@ -439,6 +461,9 @@ const Scenario timePerPart{"Time per token of each part of the real model", [] {
             }
             const auto   read = static_cast<double>(stats.promptTokens - stats.reusedTokens + stats.generatedTokens);
             const double each = 1000 / read;
+            auto         now  = engine->deviceActivity();
+            now -= spent;
+            std::printf("%.1f steps and %.1f barriers per token\n", static_cast<double>(now.steps) / read, static_cast<double>(now.barriers) / read);
             std::printf("time per token (%.0f tokens, %s): linear attention %.2f ms, sparse attention %.2f, routed experts %.2f, shared experts and FFN %.2f, residual %.2f, head %.2f; %.2f tokens/s in generation; "
                         "%llu experts read from VRAM, %llu computed by the CPU; %llu token programs\nids:",
                         read, engine->description().dump().c_str(), stats.linearAttentionSeconds * each, stats.sparseAttentionSeconds * each, stats.routedExpertSeconds * each, stats.sharedExpertSeconds * each,
@@ -468,7 +493,7 @@ const Scenario packedTrunk{"The packed trunk of the real model gives the logits 
             std::vector<std::vector<float>> single[2], chunk[2];
             std::int64_t                    onDevice[2] = {};
             for (const bool packed : {false, true}) {   // one engine at a time: two would not fit the device
-                lm::engine::LoadOptions load;
+                lm::engine::LoadOptions load = realModelOptions();
                 load.gpu         = gpu ? std::atoi(gpu) : -1;
                 load.packedTrunk = packed;
                 // Without cached experts: the two trunks leave caches of different sizes, and which experts the CPU computes

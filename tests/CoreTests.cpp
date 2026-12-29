@@ -28,6 +28,7 @@
 
 import lm.compute;
 import lm.engine;
+import lm.expertcache;
 import lm.hub;
 import lm.hw;
 import lm.io;
@@ -36,6 +37,7 @@ import lm.kernels;
 import lm.model;
 import lm.openai;
 import lm.plan;
+import lm.settings;
 import lm.tokenizer;
 import lm.util;
 
@@ -125,6 +127,47 @@ const Scenario densePlacement{"A dense model puts its head and layers in VRAM an
     });
 }};
 
+const Scenario mixturePlacement{"A model with latent attention fills the card with its layers, then with its experts", [] {
+    given("the published parameters of Mistral Small 4, on a card of 32 GiB beside 96 GiB of memory", [] {});
+    then("the layers are on the card, every expert is placed once, and the cache counts what the engine keeps", [] {
+        constexpr std::uint64_t GiB = std::uint64_t{1} << 30;
+        lm::model::ModelInfo    info;
+        info.parameters   = lm::Json::parse(R"({"dim":4096,"n_layers":36,"head_dim":128,"hidden_dim":12288,"n_heads":32,"n_kv_heads":32,"rope_theta":10000.0,"norm_eps":1e-06,"vocab_size":131072,
+            "tied_embeddings":false,"max_position_embeddings":1048576,"llama_4_scaling":{"original_max_position_embeddings":8192,"beta":0.1},"q_lora_rank":1024,"qk_rope_head_dim":64,
+            "qk_nope_head_dim":64,"kv_lora_rank":256,"v_head_dim":128,"quantization":{"qformat_weight":"fp8_e4m3","qscheme_act":"TENSOR"},
+            "yarn":{"original_max_position_embeddings":8192,"factor":128,"apply_scale":false,"beta":32,"alpha":1},
+            "moe":{"route_every_n":1,"first_k_dense_replace":0,"num_experts":128,"num_experts_per_tok":4,"num_expert_groups":1,"num_expert_groups_per_tok":1,"routed_scale":1.0,"expert_hidden_dim":2048,"num_shared_experts":1}})");
+        info.files        = {{"consolidated.safetensors", 120'922'788'992}, {"tekken.json", 1}};
+        info.architecture = lm::model::detectArchitecture(info.parameters, info.files);
+        info.weights      = lm::model::estimate(info.architecture, info.parameters, info.files);
+        expect(info.architecture.family == lm::model::Family::mistralMixture && info.architecture.engineSupported, "the model is offered to the engine");
+        expect(info.weights.expertCount == 36 * 128 && info.weights.bytesPerExpert == 3ULL * 2048 * 4096, "its experts are counted");
+        lm::plan::Machine machine;
+        machine.hasGpu = true, machine.vramBytes = 32 * GiB, machine.ramBytes = 96 * GiB;
+        machine.ramGBps = 50, machine.gpuGBps = 500, machine.ssdGBps = 3;
+        const auto    plan  = lm::plan::place(info, machine, {.contextTokens = 8192});
+        std::uint64_t cache = 0;
+        for (const auto& a : plan.allocations)
+            if (a.what.starts_with("Cache d'attention") && a.tier == lm::plan::Tier::ram) cache = a.bytes;
+        expect(cache == 8192ULL * 36 * (256 * 2 + 64 * 4) + 36ULL * 32 * (64 + 128) * 256 * 2, "the latent vectors, the turned components, and the matrices the attention reads");
+        expect(plan.fits && plan.expertsVram > 0 && plan.expertsVram + plan.expertsRam + plan.expertsSsd == info.weights.expertCount, "every expert is placed once, some on the card");
+        expect(std::fabs(plan.hitVram + plan.hitRam + plan.hitSsd - 1.0) < 1e-9 && plan.vramBytes <= plan.vramBudget && plan.ramBytes <= plan.ramBudget, "within the budgets, their shares summing to one");
+        lm::plan::Request profiled{.contextTokens = 8192};
+        for (std::uint32_t i = 1; i <= info.weights.expertCount; ++i) profiled.expertShare.push_back(std::min(1.0F, static_cast<float>(i) / 1000));
+        expect(lm::plan::place(info, machine, profiled).tokensPerSecond > plan.tokensPerSecond, "a profile that favours some experts makes the plan faster");
+        auto shared    = machine;
+        shared.unified = true, shared.vramBytes = 48 * GiB, shared.ramBytes = 64 * GiB;
+        const auto pool = lm::plan::place(info, shared, {.contextTokens = 131072});
+        expect(pool.fits && pool.expertsVram > 0 && lm::plan::reservedOnHost(pool, info) == info.weights.embeddingBytes + 131072ULL * 36 * 768 + 36ULL * 32 * 192 * 512,
+               "on a unified memory, the cache and the embeddings are what the device leaves to the processor");
+        machine.vramBytes = 3 * GiB;
+        const auto small  = lm::plan::place(info, machine, {.contextTokens = 8192});
+        expect(small.expertsVram == 0 && small.expertsRam + small.expertsSsd == info.weights.expertCount, "a card that lacks room for the layers gets no expert");
+        machine.hasGpu = false;
+        expect(lm::plan::place(info, machine, {.contextTokens = 8192}).fits, "the processor alone runs it");
+    });
+}};
+
 const Scenario visionPlacement{"The weights of the vision encoder stay off the graphics card, which only gets room to work", [] {
     given("Mistral 5 Nano and a machine whose card has room to spare, the encoder asked for", [] {});
     then("it is placed in memory with its BF16 weights, and in storage when memory cannot hold it", [] {
@@ -171,7 +214,11 @@ const Scenario nanoPlacement{"Placement of Mistral 5 Nano", [] {
                 expect(plan.tokensPerSecond > 0, "speed estimated");
                 expect(machine.expertGBps > 0, "the machine says how fast its processor computes experts");
             }
-            for (const auto& machine : lm::plan::presets()) expect(!lm::plan::place(info, machine).drafter, "no drafter beside a GPU: it slows the generation there");
+            for (const auto& machine : lm::plan::presets()) {
+                const auto placed = lm::plan::place(info, machine);
+                expect(!placed.drafter || lm::expertcache::coverAll(placed.deviceArenaBytes / info.weights.bytesPerExpert, placed.expertsVram, info.weights.expertCount),
+                       "no drafter beside a GPU that has not every expert in its memory or in an arena");
+            }
             {
                 constexpr std::uint64_t GiB = std::uint64_t{1} << 30;
                 lm::plan::Machine       cpu;
@@ -187,6 +234,108 @@ const Scenario nanoPlacement{"Placement of Mistral 5 Nano", [] {
             const auto presets = lm::plan::presets();
             expect(lm::plan::place(info, presets[1]).tokensPerSecond > lm::plan::place(info, presets[0]).tokensPerSecond, "32 GiB card beats 16 GiB card");
             expect(lm::plan::place(info, presets[2]).expertsSsd > 0, "a 16 GiB machine streams experts from the SSD");
+        });
+    });
+}};
+
+const Scenario deviceDrafter{"A plan loads the drafter beside a card that reads every expert in an arena", [] {
+    given("Mistral 5 Nano, a 32 GiB card and 80 GiB of memory available", [] {
+        then("the drafter is on the card, and nowhere the card would judge its tokens one layer at a time", [] {
+            constexpr std::uint64_t GiB  = std::uint64_t{1} << 30;
+            const auto              info = nano();
+            lm::plan::Machine       machine;
+            machine.hasGpu = true, machine.vramBytes = 32 * GiB, machine.ramBytes = 80 * GiB;
+            machine.ramGBps = 40, machine.gpuGBps = 150, machine.ssdGBps = 3, machine.expertGBps = 6, machine.pcieGBps = 22;
+            const auto with = lm::plan::place(info, machine), without = lm::plan::place(info, machine, {.drafter = false});
+            expect(with.drafter && with.deviceArenaBytes > 0 && with.vramBytes <= with.vramBudget, "loaded, within the memory of the card");
+            expect(with.expertsVram < without.expertsVram, "it takes the room of some experts");
+            expect(with.tokensPerSecond > without.tokensPerSecond, "and the plan expects more speed");
+            expect(!without.drafter, "a request may leave it out");
+            expect(!lm::plan::place(info, machine, {.deviceDrafts = false}).drafter, "not with an API that has no program for it");
+            lm::plan::Request request;
+            lm::settings::Values values;
+            values.set("deviceApi", "hip");
+            lm::plan::apply(values, request);
+            expect(!request.deviceDrafts, "which HIP is");
+            const auto drafts = [&](const char* id, const lm::Json& value) {
+                lm::settings::Values one;
+                one.set(id, value);
+                lm::plan::Request asked;
+                lm::plan::apply(one, asked);
+                return lm::plan::place(info, machine, asked).drafter;
+            };
+            expect(!drafts("devicePrograms", false) && !drafts("integerExperts", true) && !drafts("missingExperts", "processor"), "nor with the settings a load refuses it for");
+            expect(!drafts("expertRamGiB", 10) && drafts("expertRamGiB", 60), "nor with an arena too small for every expert");
+            auto slow     = machine;
+            slow.pcieGBps = 5;
+            expect(!lm::plan::place(info, slow).drafter, "not behind a link slower than the processor");
+            auto tight     = machine;
+            tight.ramBytes = 52 * GiB;
+            expect(!lm::plan::place(info, tight).drafter, "not when the arena lacks many experts");
+            auto small      = machine;
+            small.vramBytes = 12 * GiB;
+            expect(!lm::plan::place(info, small).drafter, "not on a card with little room for the experts");
+            auto shared    = machine;
+            shared.unified = true;
+            expect(!lm::plan::place(info, shared).drafter, "not on a unified memory");
+        });
+    });
+}};
+
+const Scenario matrixBlocks{"The last block of matrices on a card is no larger than what is left to add", [] {
+    given("blocks of 1 GiB, and matrices of 1.5 GiB announced", [] {
+        then("the first block is whole, and the second holds what is left and the data of the programs", [] {
+            constexpr std::uint64_t  GiB = std::uint64_t{1} << 30, besides = lm::compute::MatrixRoom::besides;
+            lm::compute::MatrixRoom  silent, room{GiB + GiB / 2};
+            silent.add(4 * GiB);
+            expect(silent.block(GiB) == GiB, "whole blocks when nothing was announced");
+            expect(room.block(GiB) == GiB, "a whole block first");
+            room.add(GiB);
+            expect(room.block(GiB) == GiB / 2 + besides, "then what is left");
+            room.add(GiB);
+            expect(room.block(GiB) == besides, "more than announced may be added");
+        });
+    });
+}};
+
+const Scenario deviceArena{"A plan gives the card an arena where it reads the experts it lacks, when the memory and the link allow it", [] {
+    given("Mistral 5 Nano and a 32 GiB card beside a processor that computes experts at 6 GB/s", [] {
+        then("the arena holds every expert, or those the card lacks, or is not asked for", [] {
+            constexpr std::uint64_t GiB  = std::uint64_t{1} << 30;
+            const auto              info = nano();
+            const std::uint64_t     every = std::uint64_t{info.weights.expertCount} * info.weights.bytesPerExpert;
+            lm::plan::Machine       machine;
+            machine.hasGpu = true, machine.vramBytes = 32 * GiB, machine.ramBytes = 80 * GiB;
+            machine.ramGBps = 40, machine.gpuGBps = 150, machine.ssdGBps = 3, machine.expertGBps = 6, machine.pcieGBps = 22;
+            const auto roomy = lm::plan::place(info, machine);
+            expect(roomy.expertsSsd == 0 && roomy.deviceArenaBytes >= every && roomy.deviceArenaBytes < every + GiB, "every expert, with 80 GiB available");
+            expect(roomy.fits && roomy.ramBytes >= roomy.deviceArenaBytes && roomy.ramBytes + machine.ramBytes / 4 <= machine.ramBytes, "counted in the plan, a quarter of the memory left");
+            auto slow     = machine;
+            slow.pcieGBps = 5;
+            const auto link = lm::plan::place(info, slow);
+            expect(link.deviceArenaBytes == 0 && link.tokensPerSecond < roomy.tokensPerSecond, "none behind a link slower than the processor");
+            auto bounded        = machine;
+            bounded.sharedBytes = lm::hw::sharedRoom(46 * GiB, GiB / 8);   // half of 92 GiB, as amdgpu allows by default
+            const auto reached  = lm::plan::place(info, bounded);
+            expect(reached.deviceArenaBytes > 39 * GiB && reached.deviceArenaBytes <= bounded.sharedBytes, "no more than what the driver lets the card reach, less a margin");
+            expect(reached.drafter, "with the drafter: the card holds the few experts that the arena lacks");
+            bounded.sharedBytes = 32 * GiB;
+            expect(!lm::plan::place(info, bounded).drafter && lm::plan::place(info, bounded).deviceArenaBytes > 0, "not when it lacks many");
+            expect(reached.expertsSsd == 0 && reached.notes.size() == roomy.notes.size() + 1, "which the plan says");
+            bounded.sharedBytes = 8 * GiB;
+            expect(lm::plan::place(info, bounded).deviceArenaBytes == 0, "none when it would lack experts that the card does not hold");
+            bounded.sharedBytes = lm::hw::sharedRoom(64 * GiB, 0);
+            expect(lm::plan::place(info, bounded).drafter && lm::plan::place(info, bounded).deviceArenaBytes >= every, "every expert and the drafter where the limit is higher");
+            expect(lm::hw::sharedRoom(0, 0) == UINT64_MAX && lm::hw::sharedRoom(16 * GiB, GiB) == 11 * GiB && lm::hw::sharedRoom(8 * GiB, 5 * GiB) == 0, "the margin is an eighth, 4 GiB at least");
+            machine.ramBytes = 52 * GiB;
+            const auto tight = lm::plan::place(info, machine);
+            expect(tight.expertsSsd == 0 && tight.deviceArenaBytes > std::uint64_t{tight.expertsRam} * info.weights.bytesPerExpert && tight.deviceArenaBytes < every, "those the card lacks, with 52 GiB");
+            machine.ramBytes = 34 * GiB;
+            expect(lm::plan::place(info, machine).deviceArenaBytes == 0, "none when it would leave less than a quarter");
+            machine.ramBytes = 80 * GiB, machine.unified = true;
+            expect(lm::plan::place(info, machine).deviceArenaBytes == 0, "none on a unified memory");
+            machine.unified = false, machine.hasGpu = false;
+            expect(lm::plan::place(info, machine).deviceArenaBytes == 0, "and none without a card");
         });
     });
 }};

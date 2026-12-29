@@ -20,7 +20,7 @@ Speicher, PCIe und SSD), verteilt die Gewichte anhand dieser Messungen auf VRAM,
 
 Hauptziel ist **Mistral 5 Nano** (`mistralai/NemoChonk-Nano-95B-A7B-Preview`: 95 Milliarden Parameter, davon 6,7 Milliarden
 je Token aktiv, 59 GiB). Es ist ein Mixture-of-Experts-Modell, bei dem jedes Token nur 280 der 14.336 Experten liest; erst
-das macht drei Speicherebenen praktikabel. Auch die dichten Mistral-Modelle (7B v0.3, Nemo, Small, Ministral) laufen damit.
+das macht drei Speicherebenen praktikabel. Auch die dichten Mistral-Modelle (7B v0.3, Nemo, Small, Ministral, Ministral 3) und Mistral Small 4 laufen damit.
 
 Geschrieben in C++23 (Module), mit [WebFront](https://github.com/ambroise-leclerc/WebFront) für die Oberfläche und
 [cppmcache](https://github.com/ambroise-leclerc/cppmcache) als Compiler-Cache.
@@ -56,6 +56,8 @@ Die Oberfläche ist derzeit auf Französisch.
 
 ![Bereiche zur Verfolgung einer Anfrage: Gedankengang, Engine und Werkzeuge](images/live.png)
 
+**Im Modell**: auf Wunsch die Experten, die jedes Token durchläuft, wo sie berechnet wurden, und die Stärke jedes Residualstroms entlang der Schichten. Ein zweiter Schalter fügt den latenten Raum hinzu: eine Punktwolke der Tokens aus ihren verborgenen Zuständen und das, was das Modell antworten würde, wenn es nach jeder Schicht anhielte. Er zeigt den Text der Tokens; die Zustände bleiben im Arbeitsspeicher und werden vergessen, wenn die Ansicht geschlossen wird. Jeder dieser Bereiche lässt sich in ein eigenes Fenster verschieben.
+
 ## Stand
 
 | Teil | Stand |
@@ -67,35 +69,33 @@ Die Oberfläche ist derzeit auf Französisch.
 | Mistral-5-Nano-Engine auf der CPU (Referenz) | funktioniert: Text, Gedankengang, FP8-Emulation des Trainings |
 | OpenAI-kompatible HTTP-API (Streaming, getrennter Gedankengang, Funktionsaufrufe) | funktioniert lokal; mit dem Python-Client von OpenAI getestet |
 | Vulkan-GPU-Engine: Rumpf und Kopf im VRAM, Experten-Cache bei Bedarf gefüllt, fehlende Experten rechnet die CPU | funktioniert auf Radeon (RADV), auf einer GeForce RTX 4060 Ti (Windows) und auf einem Apple M2 mit 16 GB (MoltenVK), dort ohne Experten-Cache; noch nicht auf Intel erprobt |
-| Multi-Token-Vorhersage (MTP): drei Entwurfstoken, die der Rumpf prüft | funktioniert; schneller auf der CPU, ohne Gewinn auf der GPU, wo sie deshalb nicht geladen wird ([ADR 0010](adr/0010-charger-le-drafter-la-ou-il-accelere.md), [ADR 0025](adr/0025-mtp-quand-la-carte-ne-garde-qu-une-partie-des-experts.md)) |
+| HIP-Engine für AMD-Karten, gewählt mit `--device-api hip` ([Messungen](inference/hip.md), auf Französisch) | optional, nur unter Linux, gebaut mit `-DLOCALMIND_HIP=ON`; nur auf einer Radeon AI PRO R9700 erprobt; kehrt mit Angabe des Grundes zu Vulkan zurück, wenn sie nicht laufen kann |
+| CUDA-Engine für NVIDIA-Karten, gewählt mit `--device-api cuda` ([Messungen](inference/cuda.md), auf Französisch) | optional, unter Linux und Windows, gebaut mit `-DLOCALMIND_CUDA=ON`; nur auf einer GeForce RTX 4060 Ti erprobt; kehrt mit Angabe des Grundes zu Vulkan zurück, wenn sie nicht laufen kann |
+| Metal-Engine für Apple-Chips, gewählt mit `--device-api metal` ([Messungen](inference/metal.md), auf Französisch) | standardmäßig gebaut, ab macOS 15; nur auf einem M2 erprobt; kehrt mit Angabe des Grundes zu Vulkan zurück, wenn sie nicht laufen kann |
+| Direct3D-12-Engine für Windows, gewählt mit `--device-api d3d12` ([Messungen](inference/d3d12.md), auf Französisch) | unter Windows standardmäßig gebaut; nur auf einer GeForce RTX 4060 Ti erprobt; kehrt mit Angabe des Grundes zu Vulkan zurück, wenn sie nicht laufen kann |
+| Multi-Token-Vorhersage (MTP): drei Entwurfstoken, die der Rumpf prüft | funktioniert; schneller auf der CPU und mit Vulkan auf einer Grafikkarte, die alle Experten im RAM liest; sonst nicht geladen ([ADR 0122](adr/0122-charger-le-drafter-a-cote-d-une-carte-qui-lit-tous-les-experts.md), [ADR 0010](adr/0010-charger-le-drafter-la-ou-il-accelere.md), [ADR 0025](adr/0025-mtp-quand-la-carte-ne-garde-qu-une-partie-des-experts.md)) |
 | SSD-Ebene: Experten, die nicht in den RAM passen, werden per Direktzugriff in eine RAM-Arena gelesen ([ADR 0013](adr/0013-lectures-directes-des-experts.md)) | funktioniert unter Linux, Windows und macOS |
 | Nutzungsprofil der Experten, von Sitzung zu Sitzung gespeichert vom Planer und zum Füllen der Experten-Caches beim Laden verwendet ([ADR 0014](adr/0014-profil-d-usage-des-experts.md)) | funktioniert |
 | Geroutete Experten eines Blocks werden beim Generieren vor seinem Mixer gestartet ([ADR 0015](adr/0015-experts-lances-avant-le-melangeur.md)) | funktioniert; mit GPU 8 bis 14 % mehr Tokens/s, ohne kein Gewinn |
 | Bilder (PNG, JPEG) mit Mistral 5 Nano, in der Oberfläche, der API und mit `--run --image` | funktioniert; bei einem Bild von 1024×768 auf dem Entwicklungsrechner beginnt die Antwort nach etwa 75 s, davon 12 im Bildencoder auf der GPU; auf der CPU braucht allein der Encoder etwa zweieinhalb Minuten |
-| Dichte Mistral-Modelle (7B v0.3, Nemo, Small, Ministral) | laufen auf der CPU, die Schichten, die ins VRAM passen, auf der GPU; Logits mit `transformers` verglichen. GGUF-Dateien dieser Modelle (Q8_0, Q6_K, Q4_K, [ADR 0019](adr/0019-lire-les-gguf-des-modeles-denses.md)) laufen ebenfalls, gewählt als `Repository:Quantisierung`; Mistral 7B Instruct v0.3 in Q4_K_M liefert auf CPU und GPU dieselben Wörter. Ministral 3 und Mistral Small 4 noch nicht |
+| Dichte Mistral-Modelle (7B v0.3, Nemo, Small, Ministral) | laufen auf der CPU, die Schichten, die ins VRAM passen, auf der GPU; Logits mit `transformers` verglichen. GGUF-Dateien dieser Modelle (Q8_0, Q6_K, Q4_K, [ADR 0019](adr/0019-lire-les-gguf-des-modeles-denses.md)) laufen ebenfalls, gewählt als `Repository:Quantisierung`; Mistral 7B Instruct v0.3 in Q4_K_M liefert auf CPU und GPU dieselben Wörter. Ministral 3 läuft mit seinen veröffentlichten FP8-Gewichten ([ADR 0087](adr/0087-lire-ministral-3-en-fp8.md)), nur mit Text |
+| Mistral Small 4 (119B, 128 Experten pro Schicht) | nur mit Text; an einem kleinen Zufallsmodell mit `transformers` verglichen, danach mit den veröffentlichten Gewichten (121 GB) ausgeführt; Experten, die nicht ins VRAM passen, berechnet die CPU: 2 bis 3,5 Token/s mit 32 GB VRAM und 96 GB RAM ([ADR 0096](adr/0096-mistral-small-4-dans-le-moteur-dense.md), [ADR 0097](adr/0097-suivre-apply-scale-pour-l-attention-latente.md)) |
 
 ## Leistung
 
 Gemessen auf dem Entwicklungsrechner (Ryzen 9 3900X, 96 GiB DDR4, Radeon AI PRO R9700 32 GB, Linux, RADV), Mistral 5 Nano,
-Greedy-Erzeugung von 400 Token:
+256 Token bei Temperatur 0 über die API, mit den Standardeinstellungen der Version 0.4 und den Kopiereinheiten der Karte
+(je zwei Läufe):
 
-| Konfiguration | Token/s |
-| --- | --- |
-| Nur CPU (12 Kerne) | 3,8 |
-| Rumpf und Kopf auf der GPU, geroutete Experten auf der CPU | 10,8 |
-| Rumpf, Kopf und Cache mit 6.680 Experten (47 % des Modells) auf der GPU | 14,0 |
-
-Mit 47 % der Experten im Cache bedient die GPU 91 % der Experten-Lesezugriffe.
-
-Mit Multi-Token-Vorhersage (gleiche Maschine, Greedy-Erzeugung von 120 Token, drei Prompts):
-
-| Berechnung | ohne MTP (Token/s) | mit MTP (Token/s) |
+| Prompt | Erstes Token | Erzeugung (Token/s) |
 | --- | --- | --- |
-| Nur CPU | 3,0 bis 3,2 | 3,3 bis 3,8 (+5 bis +26 %) |
-| GPU | 9,1 bis 9,8 | 5,1 bis 6,4 (−35 bis −43 %) |
+| Prosa, 2.077 Token | 1,9 s | 76 bis 79 |
+| Code, 2.077 Token | 1,9 s | 80 bis 82 |
+| Prosa, 11.439 Token | 10,3 bis 10,5 s | 80 bis 82 |
 
-Die GPU-Werte oben sind älter: Seither auf demselben Rechner neu gemessen (160 Token, zwei Prompts), ist die
-Multi-Token-Vorhersage dort zwischen 7 % langsamer und 11 % schneller, also innerhalb der Streuung ([ADR 0036](adr/0036-mtp-sur-gpu-mesures-et-seuil.md)).
+Standardmäßig werden einige Matrizen der Karte auf ein Byte pro Gewicht gerundet, was die Antworten ändert;
+`--whole-trunk off` stellt die Werte des Modells wieder her, bei 59 bis 68 Token/s ([ADR 0152](adr/0152-arrondir-par-defaut-les-matrices-bf16-de-la-carte.md)).
+Die CPU allein (12 Kerne) erreicht 3,0 bis 3,2 Token/s, mit Multi-Token-Vorhersage 3,3 bis 3,8.
 
 Auf einer GeForce RTX 4060 Ti mit 16 GB, deren Speicher ein Sechstel der Experten fasst, läuft ein Durchgang Schicht für
 Schicht mit einem einzigen Vorschlag: Die Multi-Token-Vorhersage ist dort gleichauf mit dem Lesen Token für Token (jeweils
@@ -109,7 +109,7 @@ Mistral 5 Nano, Greedy-Erzeugung. Die Läufe unterscheiden sich in Länge und Pr
 
 | Rechner | Token/s | Was ausgeführt wurde |
 | --- | --- | --- |
-| Ryzen 9 3900X, 96 GiB, Radeon AI PRO R9700 32 GB (Linux) | 14,0 | 400 Token, 6.680 Experten im Cache der GPU |
+| Ryzen 9 3900X, 96 GiB, Radeon AI PRO R9700 32 GB (Linux) | 76 bis 82 | 256 Token, etwa 7.000 Experten im Cache der GPU, die übrigen aus dem RAM gelesen |
 | Core i7-8700, 16 GB, GeForce RTX 4060 Ti 16 GB (Windows) | 3,6 | 100 Token, etwa 2.300 Experten im Cache der GPU, der Rest aus RAM und SSD |
 | MacBook Air M2, 16 GB (macOS, MoltenVK) | 0,86 | 200 Token, 5,8 GB von Rumpf und Kopf auf der GPU, ohne Experten-Cache |
 
@@ -122,6 +122,8 @@ Windows. Das Modell ist nicht enthalten: LocalMind lädt es von Hugging Face.
 
 - **Linux**: unter Ubuntu 26.04 gebaut; benötigt eine mindestens so neue glibc, den Vulkan-Loader (`libvulkan1`) und für
   das native Fenster WebKitGTK 6.0.
+  Mit einer AMD-Karte gibt `RADV_EXPERIMENTAL=transfer_queue`, eine experimentelle Option des Mesa-Treibers, LocalMind beim Start
+  die Kopiereinheiten der Karte und beschleunigt das Lesen der Prompts um 5 bis 10 % ([ADR 0134](adr/0134-copier-les-experts-par-les-moteurs-de-copie.md)).
 - **macOS**: die LLVM-Bibliotheken, der Vulkan-Loader und MoltenVK liegen im Archiv. Die Binärdateien sind nicht
   notarisiert; führen Sie nach dem Entpacken in diesem Ordner `xattr -dr com.apple.quarantine .` aus.
 - **Windows**: der Vulkan-Treiber ist der der Grafikkarte.
@@ -141,6 +143,12 @@ ctest --test-dir build
 
 WebFront wird aus `../WebFront` genommen, falls vorhanden, sonst heruntergeladen. cppmcache dient als Compiler-Launcher,
 wenn es gefunden wird (`-DLOCALMIND_CPPMCACHE=<Pfad>`, um es anzugeben, `OFF`, um darauf zu verzichten).
+
+`-DLOCALMIND_HIP=ON` ergänzt unter Linux das HIP-Backend für AMD-Karten: Zum Bauen
+werden die Header von HIP 7 (`libamdhip64-dev`) benötigt, ROCm erst bei der Benutzung.
+
+`-DLOCALMIND_CUDA=ON` ergänzt unter Linux und Windows das CUDA-Backend für NVIDIA-Karten: Zum Bauen
+wird das Toolkit CUDA 12 oder 13 benötigt, zum Ausführen nur der Treiber der Karte.
 
 ### Ausführen
 
@@ -163,7 +171,10 @@ oder `LOCALMIND_MODELS`). Ein `HF_TOKEN` wird für zugangsbeschränkte Repositor
 
 Wenn nicht alle gerouteten Experten in den Speicher passen, werden sie gemäß dem Platzierungsplan per Direktzugriff
 gelesen; `--expert-ram <GiB>` legt die Größe dieser Arena für `--run` fest (0: Gewichtsdateien bleiben in den Speicher
-eingeblendet).
+eingeblendet). Reicht der Speicher, liest eine dedizierte Grafikkarte die ihr fehlenden Experten aus einer solchen, im
+Speicher gesperrten Arena: rund 45 GiB bei Mistral 5 Nano.
+Der Treiber begrenzt den Speicher, den eine Karte erreicht, für alle Programme zusammen (mit `amdgpu` standardmäßig die
+Hälfte): LocalMind lässt ihnen ein Achtel davon und liest dort dann weniger Experten ([ADR 0150](adr/0150-laisser-de-la-memoire-partagee-aux-autres-programmes.md)).
 
 `--vram <GiB>` begrenzt den Gerätespeicher, den `--run` für die Gewichte nutzt; was nicht hineinpasst, bleibt auf der CPU.
 
@@ -184,18 +195,25 @@ build/localmind --benchmark <owner/name> [--level quick|thorough] [Einstellungen
 
 misst die angegebenen Einstellungen (ohne Angabe: was LocalMind tun würde) nach der Referenz (nur Prozessor, ohne
 Multi-Token-Vorhersage) mit einem festen Satz von Prompts und gibt JSON aus: Ladezeit, Tokens pro Sekunde beim Lesen des
-Prompts und beim Erzeugen (Median, kleinster und größter Lauf), Speicher, Trefferquote des Experten-Caches, angenommene
+Prompts und beim Erzeugen (Median, kleinster und größter Lauf), Zeit bis zum ersten Token, Median und 95. Perzentil der Abstände zwischen Tokens,
+Tokens pro Sekunde einer ganzen Antwort, Speicher je Bereich, Trefferquote des Experten-Caches, angenommene
 Entwürfe und die Stelle, an der die Ausgaben von der Referenz abweichen ([ADR 0029](adr/0029-mesurer-les-configurations.md)).
 Strg+C bricht ab. Auf dem Entwicklungsrechner dauert ein kurzer Benchmark von Mistral 5 Nano etwa fünf Minuten.
 
 Die Ergebnisse bleiben im Datenverzeichnis von LocalMind, zusammen mit dem, worauf sie gemessen wurden: Rechner, GPU-Treiber,
-Modellrevision, LocalMind-Version. `--benchmark-results <owner/name>` gibt sie aus und nennt zu jedem den Grund, warum es nicht
+Modellrevision, LocalMind-Version und wie es übersetzt wurde. `--benchmark-results <owner/name>` gibt sie aus und nennt zu jedem den Grund, warum es nicht
 mehr gilt, wenn sich davon etwas geändert hat. Nichts verlässt den Rechner.
+
+`--benchmark <owner/name> [Einstellungen] --against <id>=<Wert>` vergleicht zwei Konfigurationen in gepaarten Läufen, A B und
+dann B A, und `--trace-overhead` misst, was das Aufzeichnen einer Ablaufspur kostet. Mit `--quality tests/data/quality/workload.json`
+werden beide danach beurteilt, was sie berechnen, nicht nach ihrer Geschwindigkeit. Das [Protokoll](inference/mesures.md),
+die [Qualitätsgrenzen](inference/qualite.md) und die [Berichte](inference/rapports.md) sind auf Französisch.
 
 `--benchmark <owner/name> --optimise` sucht die schnellsten Einstellungen, eine nach der anderen, und behält einen Wert nur,
 wenn er über die Streuung der Läufe hinaus schneller ist. Spätere Ladevorgänge wenden diese Wahl an, unter dem, was Sie selbst
 festlegen, und nur solange Rechner, Treiber, Modell und Version die der Messung sind. Einstellungen, die die Antworten
 verändern, werden nie für Sie gewählt.
+Die Suche probiert auch HIP, CUDA, Metal oder Direct3D 12, wenn LocalMind damit gebaut wurde und sie die gewählte GPU ansteuern.
 
 Der Abschnitt Einstellungen der Oberfläche zeigt jede Einstellung an dem Teil des Rechners, auf den sie wirkt (Prozessor,
 Speicher, GPU, Massenspeicher), mit einer Zeichnung dessen, was sie tut, ob sie die Antworten verändern kann, dem verwendeten
@@ -223,10 +241,10 @@ build/localmind --tools-dir ~/notes
 
 ## OpenAI-kompatible API
 
-Das in der Oberfläche geladene Modell wird auf demselben Port unter `/v1` bereitgestellt:
+Das geladene Modell wird auf demselben Port unter `/v1` bereitgestellt:
 
 ```sh
-build/localmind --headless          # dann ein Modell in der Oberfläche laden
+build/localmind --headless --model mistralai/NemoChonk-Nano-95B-A7B-Preview   # oder ein Modell in der Oberfläche laden
 ```
 ```python
 from openai import OpenAI

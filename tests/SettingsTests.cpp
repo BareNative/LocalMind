@@ -45,8 +45,8 @@ namespace settings = lm::settings;
 namespace {
 
 /// A value of each setting that is not the one LocalMind would use.
-const std::vector<std::pair<std::string, Json>> others = {{"device", "cpu"}, {"threads", 2}, {"vramGiB", 3}, {"expertRamGiB", 2}, {"contextTokens", 8192},
-    {"promptChunk", 5}, {"promptThreads", 3}, {"mtp", "on"}, {"draftTokens", 1}, {"prefetch", false}, {"packedTrunk", false}, {"devicePrograms", false}, {"fp8Emulation", false},
+const std::vector<std::pair<std::string, Json>> others = {{"device", "cpu"}, {"deviceApi", "hip"}, {"rowsPerGroup", 4}, {"threads", 2}, {"vramGiB", 3}, {"expertRamGiB", 2}, {"missingExperts", "link"}, {"contextTokens", 8192}, {"keptMiB", 64},
+    {"promptChunk", 5}, {"promptThreads", 3}, {"mtp", "on"}, {"draftTokens", 1}, {"draftRepeats", false}, {"repeatTokens", 2}, {"prefetch", false}, {"packedTrunk", false}, {"wholeTrunk", true}, {"pairedExperts", "off"}, {"devicePrograms", false}, {"fp8Emulation", false},
     {"integerExperts", true}};
 
 bool refused(const std::string& assignment) {
@@ -69,7 +69,7 @@ std::string asked(const settings::Values& values) {
     lm::engine::apply(values, options);
     lm::engine::apply(values, sampling);
     lm::plan::apply(values, request);
-    return lm::engine::inUse(options).dump() + " draftTokens=" + std::to_string(sampling.draftTokens) + " promptThreads=" + std::to_string(sampling.promptThreads) + " context=" + std::to_string(request.contextTokens) +
+    return lm::engine::inUse(options).dump() + " keptMiB=" + std::to_string(sampling.keptMiB) + " draftTokens=" + std::to_string(sampling.draftTokens) + " draftRepeats=" + std::to_string(sampling.draftRepeats) + " repeatTokens=" + std::to_string(sampling.repeatTokens) + " promptThreads=" + std::to_string(sampling.promptThreads) + " context=" + std::to_string(request.contextTokens) +
            " drafter=" + std::to_string(request.drafter) + " quantized=" + std::to_string(request.trainedQuantization) + " limit=" + std::to_string(request.vramLimitBytes);
 }
 
@@ -101,7 +101,7 @@ const Scenario values{"A setting takes its own values only, and auto gives it ba
             chosen.parse("threads=auto");
             chosen.set("device", {});
             expect(!chosen.has("threads") && !chosen.has("device"), "auto and null give a setting back");
-            for (const auto* bad : {"threads=-1", "threads=2.5", "threads=many", "promptChunk=0", "draftTokens=4", "mtp=maybe", "prefetch=2", "device=gpu", "vramGiB=nan", "noSuch=1", "threads"})
+            for (const auto* bad : {"threads=-1", "threads=2.5", "threads=many", "promptChunk=-1", "draftTokens=4", "mtp=maybe", "prefetch=2", "device=gpu", "vramGiB=nan", "noSuch=1", "threads"})
                 expect(refused(bad), bad);
         });
     });

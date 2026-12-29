@@ -15,6 +15,7 @@ module;
 #include <cstdio>
 #include <filesystem>
 #include <fstream>
+#include <functional>
 #include <random>
 #include <stdexcept>
 #include <string>
@@ -31,10 +32,38 @@ import lm.util;
 
 export namespace lm::records {
 
-/// What figures depend on: the machine and its drivers, the model, the version of LocalMind and its prompts.
+/// How this binary was compiled, as far as it changes what it measures: compiler, build type and flags (given by CMake, as
+/// no macro tells -O2 from -O3), assertions and instruction sets assumed.
+std::string build() {
+    std::string out;
+#if defined(__clang__)
+    out = "clang " __clang_version__;
+#elif defined(__GNUC__)
+    out = "gcc " __VERSION__;
+#elif defined(_MSC_VER)
+    out = "msvc " + std::to_string(_MSC_FULL_VER);
+#else
+    out = "unknown compiler";
+#endif
+#if defined(LOCALMIND_BUILD_FLAGS)
+    out += ", " LOCALMIND_BUILD_FLAGS;
+#endif
+#if !defined(NDEBUG)
+    out += ", assertions";
+#endif
+#if defined(__AVX512F__)
+    out += ", avx512";
+#elif defined(__AVX2__)
+    out += ", avx2";
+#endif
+    return out;
+}
+
+/// What figures depend on: the machine and its drivers, the model, the version of LocalMind, its build and its prompts.
 Json context(const hw::Inventory& inventory, const model::ModelInfo& model, const std::string& version, int promptSet) {
     Json gpus = Json::array();
-    for (const auto& g : inventory.gpus) gpus.push(Json::object().set("name", g.name).set("driver", g.driver));
+    // A unified memory is one physical domain: what the figures call RAM and VRAM then share it.
+    for (const auto& g : inventory.gpus) gpus.push(Json::object().set("name", g.name).set("driver", g.driver).set("unified", g.kind == hw::GpuKind::integrated));
     const std::uint64_t gib = std::uint64_t{1} << 30;
     Json machine = Json::object()
                        .set("cpu", inventory.cpu.name)
@@ -56,10 +85,12 @@ Json context(const hw::Inventory& inventory, const model::ModelInfo& model, cons
                     .set("revision", std::filesystem::path(model.directory).filename().string())
                     .set("bytes", model.weights.totalBytes)
                     .set("modified", modified);
-    return Json::object().set("machine", std::move(machine)).set("model", std::move(what)).set("version", version).set("promptSet", promptSet);
+    return Json::object().set("machine", std::move(machine)).set("model", std::move(what)).set("version", version).set("build", build()).set("promptSet", promptSet);
 }
 
-/// Why a record measured in `then` no longer applies now: "machine", "driver", "model", "version", "prompts"; empty: it does.
+/// Why a record measured in `then` no longer applies now: "machine", "driver", "model", "version", "build", "prompts";
+/// empty: it does. A record that does not say how it was built no longer applies. A record that names `runtimes` (HIP, CUDA) was measured
+/// through them: another version of one, or none, is another driver. `now` has to give those (runtimesOf()).
 std::vector<std::string> stale(const Json& then, const Json& now) {
     std::vector<std::string> reasons;
     const auto differs = [](const Json& a, const Json& b) { return a.dump() != b.dump(); };
@@ -71,8 +102,11 @@ std::vector<std::string> stale(const Json& then, const Json& now) {
     const auto &a = then["machine"], &b = now["machine"];
     if (differs(a["cpu"], b["cpu"]) || differs(a["cores"], b["cores"]) || differs(a["memoryGiB"], b["memoryGiB"]) || names(a, "name") != names(b, "name")) reasons.emplace_back("machine");
     else if (names(a, "driver") != names(b, "driver")) reasons.emplace_back("driver");
+    if (reasons.empty() && std::ranges::any_of(then["runtimes"].members(), [&](const auto& runtime) { return differs(runtime.second, now["runtimes"][runtime.first]); }))
+        reasons.emplace_back("driver");
     if (differs(then["model"], now["model"])) reasons.emplace_back("model");
     if (differs(then["version"], now["version"])) reasons.emplace_back("version");
+    if (differs(then["build"], now["build"])) reasons.emplace_back("build");
     if (differs(then["promptSet"], now["promptSet"])) reasons.emplace_back("prompts");
     return reasons;
 }
@@ -184,6 +218,16 @@ settings::Values loadManual(const std::filesystem::path& path) {
 }
 
 bool saveManual(const std::filesystem::path& path, const settings::Values& values) { return write(path, values.toJson()); }
+
+/// The runtimes these records name, each with the version `versionOf` gives it now: what stale() compares. A runtime none names is not
+/// asked, since opening one takes time.
+Json runtimesOf(const std::vector<Json>& records, const std::function<std::string(const std::string&)>& versionOf) {
+    Json out = Json::object();
+    for (const auto& record : records)
+        for (const auto& [name, version] : record["context"]["runtimes"].members())
+            if (!out.contains(name)) out.set(name, versionOf(name));
+    return out;
+}
 
 /// The records, each with `stale`: the reasons why it no longer applies to `now`.
 Json withStaleness(const std::vector<Json>& records, const Json& now) {

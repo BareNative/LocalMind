@@ -82,6 +82,8 @@ const Scenario figures{"Figures of several runs are given as their median, least
         then("the spread is theirs and the first difference of each prompt is told", [&] {
             expect(bench::spread({3, 1, 2}).dump() == R"({"median":2,"min":1,"max":3})", "an odd count");
             expect(bench::spread({4, 1, 2, 3})["median"].asNumber() == 2.5 && bench::spread({}).isNull(), "an even count, and none");
+            expect(bench::percentile({4, 1, 3, 2}, 0.5) == 2.5 && bench::percentile({1, 2, 3, 4, 5}, 0.95) == 4.8 && bench::percentile({7}, 0.95) == 7 && bench::percentile({}, 0.5) == 0,
+                   "percentiles, between the two nearest values");
             const auto level = tinyLevel();
             const auto found = bench::divergences(level, {{1, 2, 3}, {4, 5}}, {{1, 2, 3}, {4, 6}});
             expect(found.dump() == R"([{"prompt":"loan","token":1}])", "where the second prompt leaves the reference");
@@ -111,10 +113,20 @@ const Scenario measuring{"A benchmark measures configurations one after the othe
             expect(all.size() == 4 && !result["cancelled"].asBool(true), "every configuration has a result");
             expect(loads == 2, "a prompt chunk is applied to the loaded engine, a load setting takes a new one");
             expect(all[0]["tokensPerSecond"]["median"].asNumber() > 0 && all[0]["promptTokensPerSecond"]["min"].asNumber() > 0 && all[0]["peakRamBytes"].asNumber() > 0, "speeds and memory");
+            expect(all[0]["firstTokenSeconds"]["median"].asNumber() > 0 && all[0]["tokenGapSeconds"]["p50"]["median"].asNumber() > 0 &&
+                       all[0]["tokenGapSeconds"]["p95"]["median"].asNumber() >= all[0]["tokenGapSeconds"]["p50"]["median"].asNumber() && all[0]["usefulTokensPerSecond"]["median"].asNumber() > 0,
+                   "what a caller waits for: the first token, the gaps between the others, and the tokens per second of the whole answer");
+            expect(all[0]["generatedTokens"].asInt() > 0 && all[0]["promptTokens"].asInt() > 0, "the shape of what was measured");
+            expect(all[0]["memory"]["storage"]["readBytes"].asNumber() > 0 && !all[0]["memory"]["ram"]["how"].asString().empty() && !all[0]["memory"]["vram"]["how"].asString().empty(),
+                   "each memory domain says how its figure was had");
             expect(all[0]["stable"].asBool(false) && all[0]["loadSeconds"].isNumber() && all[1]["loadSeconds"].isNull(), "the same ids each run; only a load is timed");
             expect(all[1]["divergences"].items().empty() && all[3]["divergences"].items().empty(), "settings declared identical do not diverge");
             expect(!all[2]["error"].asString().empty(), "the configuration that does not load says why");
             expect(std::is_sorted(fractions.begin(), fractions.end()) && !fractions.empty() && fractions.back() <= 1, "the progress only grows");
+            bench::Session session(tinyLevel(), load);
+            const auto     dropped = session.measure({}, [](double, double) { return true; });
+            expect(dropped["dropped"].asBool() && dropped["generatedTokens"].asInt() == all[0]["generatedTokens"].asInt() && dropped["promptTokens"].asInt() == all[0]["promptTokens"].asInt(),
+                   "a configuration dropped after one run is averaged over that run");
         });
     });
 }};
@@ -183,6 +195,19 @@ const Scenario keptResults{"Benchmark results are kept, and those that no longer
             auto       changed = inventory;
             changed.gpus[0].driver = "driver 2";
             expect(why(lm::records::context(changed, model, "0.2.0", 1)) == std::vector<std::string>{"driver"}, "a new driver");
+            const auto through = [&](const char* version) { return lm::Json(now).set("runtimes", lm::Json::object().set("hip", version)); };
+            expect(lm::records::stale(through("7.1.1"), through("7.1.1")).empty() && lm::records::stale(now, through("7.1.1")).empty(), "the same HIP runtime, or a record made without one");
+            expect(lm::records::stale(through("7.1.1"), through("7.2.0")) == std::vector<std::string>{"driver"} && lm::records::stale(through("7.1.1"), now) == std::vector<std::string>{"driver"},
+                   "another HIP runtime, or none any more");
+            std::size_t asked = 0;
+            const auto  version = [&](const std::string& name) { ++asked; return name + " 8"; };
+            expect(lm::records::runtimesOf({lm::Json::object().set("context", now)}, version).members().empty() && asked == 0, "a runtime no record names is not opened");
+            const auto twice = lm::records::runtimesOf({lm::Json::object().set("context", through("7.1.1")), lm::Json::object().set("context", through("7.2.0"))}, version);
+            expect(twice["hip"].asString() == "hip 8" && asked == 1, "one that several name is asked once");
+            auto rebuilt = now;
+            rebuilt.set("build", "another compiler");
+            expect(!now["build"].asString().empty() && why(rebuilt) == std::vector<std::string>{"build"}, "another build");
+            expect(now["build"].asString().find("native=") != std::string::npos, "with the type and the flags CMake built it with");
             changed.gpus[0].name = "another card";
             expect(why(lm::records::context(changed, model, "0.2.0", 1)) == std::vector<std::string>{"machine"}, "another card");
             auto other      = model;
@@ -218,6 +243,30 @@ const Scenario keptResults{"Benchmark results are kept, and those that no longer
             std::ofstream(chosen, std::ios::trunc) << R"({"threads":4,"fromTheFuture":1})";
             expect(lm::records::loadManual(chosen).get("threads").asInt() == 4, "a setting this version does not know is left out, not fatal");
             std::filesystem::remove_all(directory);
+        });
+    });
+}};
+
+const Scenario callerMeter{"A run reports what its caller waited for: the first token, then the gaps between tokens", [] {
+    given("a meter told of tokens at known times", [] {
+        then("the first delay is apart from the gaps, whose percentiles are given", [] {
+            lm::bench::CallerMeter meter{10.0};
+            for (const double at : {12.0, 12.1, 12.3, 12.6, 13.6}) meter.token(at);
+            const Json report = meter.report();
+            const Json gaps   = report["tokenGapSeconds"];
+            const auto near   = [](const Json& value, double expected) { return std::abs(value.asNumber() - expected) < 1e-9; };
+            expect(near(report["firstTokenSeconds"], 2.0), "the delay to the first token");
+            expect(gaps["count"].asInt() == 4, "one gap between each pair of tokens");
+            expect(near(gaps["p50"], 0.25) && near(gaps["max"], 1.0), "the median and the greatest gap");
+            expect(near(gaps["p95"], 0.895) && near(gaps["p99"], 0.979), "the tail, between the two greatest");
+        });
+        then("what could not be measured is null rather than zero", [] {
+            lm::bench::CallerMeter none{0.0};
+            const Json             empty = none.report();
+            expect(empty["firstTokenSeconds"].isNull() && empty["tokenGapSeconds"].isNull(), "no token, no figure");
+            lm::bench::CallerMeter one{0.0};
+            one.token(1.0);
+            expect(one.report()["tokenGapSeconds"].isNull(), "one token has no gap");
         });
     });
 }};

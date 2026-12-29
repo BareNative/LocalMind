@@ -19,8 +19,8 @@ const parts = [
     ["ssd", "ssd", "Stockage", "Poids lus du SSD pendant le calcul."],
 ];
 const illustrations = {
-    device: "set-device", threads: "set-threads", promptThreads: "set-prompt", vramGiB: "set-vram", expertRamGiB: "set-ram", contextTokens: "set-context",
-    promptChunk: "set-chunk", mtp: "set-mtp", draftTokens: "set-draft", prefetch: "set-prefetch", packedTrunk: "set-pack", devicePrograms: "set-programs",
+    device: "set-device", deviceApi: "set-device", rowsPerGroup: "set-device", threads: "set-threads", promptThreads: "set-prompt", vramGiB: "set-vram", expertRamGiB: "set-ram", keptMiB: "set-ram", missingExperts: "set-vram", contextTokens: "set-context",
+    promptChunk: "set-chunk", mtp: "set-mtp", draftTokens: "set-draft", draftRepeats: "set-draft", repeatTokens: "set-draft", prefetch: "set-prefetch", packedTrunk: "set-pack", wholeTrunk: "set-pack", pairedExperts: "set-programs", devicePrograms: "set-programs",
     fp8Emulation: "set-precision", integerExperts: "set-int8",
 };
 const results = {
@@ -29,7 +29,7 @@ const results = {
     different: ["change les résultats", "Ce réglage change ce que le modèle répond : il n'est jamais choisi automatiquement."],
 };
 const sources = { manual: "choisi par vous", request: "demandé au chargement", measured: "mesuré", automatic: "automatique" };
-const choiceNames = { auto: "automatique", on: "oui", off: "non" };
+const choiceNames = { auto: "automatique", on: "oui", off: "non", vulkan: "Vulkan", cuda: "CUDA", hip: "HIP", metal: "Metal", d3d12: "Direct3D 12", processor: "processeur", link: "GPU, par son lien" };
 
 const ratio = x => x == null ? "–" : `×${fr.format(x)}`;
 const signedGiB = bytes => `${bytes >= 0 ? "+" : "−"}${fr.format(Math.abs(bytes) / GiB)} Gio`;
@@ -41,12 +41,13 @@ function shown(setting, value) {
     if (setting.type === "device") return value === "cpu" ? "processeur" : `GPU ${value}`;
     if (setting.type === "choice") return choiceNames[value] ?? String(value);
     if (setting.id === "threads" || setting.id === "promptThreads") return value === 0 ? "automatique" : String(value);
+    if ((setting.id === "rowsPerGroup" || setting.id === "promptChunk") && value === 0) return "automatique";
     if (setting.id === "vramGiB" || setting.id === "expertRamGiB") return value === 0 || value == null ? "selon le plan" : `${fr.format(value)} Gio`;
     return `${fr0.format(value)}${setting.unit ? " " + setting.unit : ""}`;
 }
 
 export function createSettingsPanel(root, call, { reload, models, loaded }) {
-    let repository = null, state = null, busy = false, token = 0;
+    let repository = null, picked = false, state = null, busy = false, token = 0;
     const status = h("p", { class: "dim small", role: "status", "aria-live": "polite" });
 
     async function refresh() {
@@ -57,6 +58,12 @@ export function createSettingsPanel(root, call, { reload, models, loaded }) {
             const result = await call("settings", { repository: wanted });
             if (mine === token) { state = result; render(); }
         } catch (error) { if (mine === token) { state = null; render(error.message); } }
+    }
+
+    /** Shows the settings of a model. Those of another leave first: a control still there would set a value of one model for the other. */
+    function show(name) {
+        if (name !== repository) { repository = name; state = null; render(); }
+        refresh();
     }
 
     async function choose(arguments_) {
@@ -92,17 +99,18 @@ export function createSettingsPanel(root, call, { reload, models, loaded }) {
 
     /** What the last search measured of a setting alone: the gain or the loss of each value tried, memory included. */
     function measuredEffect(setting) {
-        const rows = setting.effects ?? [];
-        if (!rows.length && !setting.why) return h("p", { class: "dim small" }, "Pas encore mesuré sur cette machine : lancez un benchmark avec recherche (--benchmark --optimise).");
+        const rows = setting.effects ?? [], unmeasured = setting.unmeasured ?? [];
+        if (!rows.length && !unmeasured.length && !setting.why) return h("p", { class: "dim small" }, "Pas encore mesuré sur cette machine : lancez un benchmark avec recherche (--benchmark --optimise).");
         return h("div", { class: "effects" },
             setting.why ? h("p", { class: "gain" }, setting.why.reason) : null,
             rows.length ? h("table", {},
                 h("caption", { class: "dim small" }, `Essais isolés, mesurés le ${state.measuredOn ?? ""}`.trim()),
-                h("thead", {}, h("tr", {}, ...["Valeur", "Lecture du prompt", "Génération", "RAM", "VRAM", ""].map(t => h("th", { scope: "col" }, t)))),
+                h("thead", {}, h("tr", {}, ...["Valeur", "Lecture du prompt", "Génération", "RAM", "VRAM", "Verdict"].map(t => h("th", { scope: "col" }, t)))),
                 h("tbody", {}, ...rows.map(r => h("tr", { class: (r.prompt != null && r.prompt < .98) || (r.generation != null && r.generation < .98) ? "loss" : "" },
                     h("td", {}, shown(setting, r.value)), h("td", { class: "num" }, ratio(r.prompt)), h("td", { class: "num" }, ratio(r.generation)),
                     h("td", { class: "num" }, signedGiB(r.ramBytes)), h("td", { class: "num" }, signedGiB(r.vramBytes)),
-                    h("td", {}, r.diverged ? "réponse différente" : ""))))) : null);
+                    h("td", {}, [r.kept ? `Gardée. ${r.reason}` : r.reason, r.diverged ? "Réponse différente." : ""].filter(Boolean).join(" ")))))) : null,
+            ...unmeasured.map(r => h("p", { class: "dim" }, `${shown(setting, r.value)}, pas mesurée. ${r.reason}`)));
     }
 
     function settingView(setting) {
@@ -134,7 +142,7 @@ export function createSettingsPanel(root, call, { reload, models, loaded }) {
     function render(problem) {
         const children = [];
         const names = models();
-        const select = h("select", { id: "settings-model", "aria-label": "Modèle dont les réglages sont affichés", onchange: event => { repository = event.target.value; refresh(); } },
+        const select = h("select", { id: "settings-model", "aria-label": "Modèle dont les réglages sont affichés", onchange: event => { picked = true; show(event.target.value); } },
             ...names.map(name => h("option", { value: name, selected: name === repository }, name)));
         const hasManual = state?.settings.some(s => s.manual != null);
         children.push(h("div", { class: "settings-bar" },
@@ -163,10 +171,11 @@ export function createSettingsPanel(root, call, { reload, models, loaded }) {
     return {
         /** The models to choose from changed, or the loaded one did. */
         update() {
-            const names = models(), current = loaded();
-            if (!repository || !names.includes(repository)) repository = current ?? names[0] ?? null;
-            refresh();
+            const names = models(), known = repository && names.includes(repository);
+            // A model picked by hand stays; otherwise the loaded one, which may be known after the list of the models.
+            if (!known) picked = false;
+            show(picked ? repository : loaded() ?? (known ? repository : names[0] ?? null));
         },
-        select(name) { repository = name; refresh(); },
+        select(name) { picked = true; show(name); },
     };
 }

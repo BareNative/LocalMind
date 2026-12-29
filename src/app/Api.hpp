@@ -9,6 +9,7 @@
 
 #pragma once
 
+#include <cstdint>
 #include <functional>
 #include <memory>
 #include <string>
@@ -49,6 +50,44 @@ void onTelemetry(std::function<void(const std::string& json)> sink);
 /// "truncated"} of a decision.
 void onGeneration(std::function<void(const std::string& json)> sink);
 
+/// What the loaded model computes, for a view that asks (lm.insight): the only answer that is not JSON, since its figures are arrays a
+/// page takes as they are (docs/adr/0094). It holds no word of the request.
+struct ModelNews {
+    /// "none": no model; "unsupported": this one cannot be looked at; "waiting": the figures start with the next request;
+    /// "following": they are recorded.
+    std::string   state;
+    double        opened = 0, serial = 0;   // to give back with the next call
+    bool          more   = false;           // others wait: ask again at once
+    double        first = 0, end = 0;       // the positions that are kept, [first, end)
+    std::uint32_t layers = 0, streams = 0, routedLayers = 0, expertsPerToken = 0, experts = 0;
+    // One entry per token, oldest first; a token replaces what was known of its position and of what follows it.
+    std::vector<double>        positions;
+    std::vector<float>         norms;     // [token][layer][stream]
+    std::vector<std::uint32_t> chosen;    // [token][routed layer][rank]: the expert, with the high bit set when the processor computed it
+    std::vector<float>         weights;   // [token][routed layer][rank]
+};
+
+/// What changed since the call that gave `opened` and `serial` (0 and 0 at first). Asking is what makes the engine record: it does from
+/// the next request on, and stops with the first one that comes ten seconds after the last call. Never blocks.
+ModelNews modelNews(double opened, double serial);
+
+/// The tokens whose hidden states are kept, seen from the plane that spreads them most (docs/adr/0095). Unlike ModelNews, it holds the text
+/// of these tokens: a page only asks for it when its user wants to see it.
+struct ModelCloud {
+    std::string   state;                    // as ModelNews; "unsupported" also for a model whose states cannot be read
+    double        opened = 0, serial = 0;   // of the probe (ModelNews), and of the last token of the cloud
+    bool          same   = false;           // the cloud the view has is still right: the arrays are left empty
+    std::uint32_t capacity = 0;             // tokens whose states are kept at most
+    double        share = 0;                // of the variance of the states, what the plane shows: 0 to 1
+    std::vector<double> positions;          // oldest first
+    std::vector<float>  x, y;
+    std::string         words;              // JSON: the text of each token, in the same order
+};
+
+/// The cloud after `layer`, from 0 on; `opened` and `serial` are those of the cloud the view has for this layer, or 0. Asking is what makes the engine keep the states, in memory only, from the next token on; ten
+/// seconds without a call and they are forgotten. Never waits for the engine.
+ModelCloud modelCloud(double layer, double opened, double serial);
+
 /// Runs `method` with its JSON `arguments` on a worker thread and hands the JSON result to `done`
 /// ({"error": "..."} on failure). Never blocks the caller: network and disk work happen on the worker.
 ///
@@ -61,7 +100,7 @@ void onGeneration(std::function<void(const std::string& json)> sink);
 ///   download  {repository}   /   cancel {repository}
 ///   settings  {repository}                     every setting of speed and memory: {settings: [{id, label, type, results, default,
 ///                                              choices, reload, ..., unavailable, manual, value, source, why, effects,
-///                                              pendingReload}], inUse: {id: value}, loaded, devices, memory, warnings}
+///                                              unmeasured, pendingReload}], inUse: {id: value}, loaded, devices, memory, warnings}
 ///   setSetting {repository, id, value | assignment: "id=value"}   chooses a setting by hand for a model, kept in the data directory; "auto" or
 ///                                              null goes back to automatic, {repository, reset: true} does for all. Those that
 ///                                              need no load apply at once. Returns what `settings` does
@@ -76,6 +115,13 @@ void onGeneration(std::function<void(const std::string& json)> sink);
 ///                                              {type:"image_url",image_url:{url:"data:..."}} of PNG or JPEG files, when the engine says `images`
 ///                                              answers with the loaded model; the text streams through
 ///                                              onGeneration, the result holds the statistics
+///   timeline  {enabled}                        while enabled, the engine records the spans of each generation and its record in the history
+///                                              carries `criticalPath`: what the engine waited for, by queue, and the segments
+///                                              (lm.timeline). It holds no word of the request
+///   modelReading {opened, position}            what the head of the model reads of a token after each layer, while modelCloud() is asked for:
+///                                              {layers: [[{text, probability}]]}, the likeliest first; {gone: true} when its states are
+///                                              no longer kept, {busy: true} when the engine cannot answer now. Between two tokens of a
+///                                              generation when there is one
 ///   history   {includeText}                   the last requests (timeline, prompt tokens reused, cache samples, result), oldest first;
 ///                                              the conversations are left out unless includeText is true
 ///   exportHistory {includeText}                the same as JSON lines: {jsonl, count}. Memory only, never written to disk by LocalMind
@@ -111,6 +157,8 @@ struct HttpRequest {
 /// writes as the model speaks) and returns false once the client is gone, which stops the generation.
 void handleHttp(const HttpRequest& request, const std::function<void(int status, const std::string& contentType)>& begin, const std::function<bool(const std::string& bytes)>& write);
 
+/// Loads a local model with these settings ("<id>=<value>"), as the interface does. Empty, or why it could not.
+std::string load(const std::string& repository, const std::vector<std::string>& assignments);
 /// One-shot variants for the command line (blocking).
 std::string callNow(const std::string& method, const std::string& arguments);
 
@@ -130,11 +178,48 @@ std::string checkSetting(const std::string& assignment);
 struct RunOptions {
     std::string repository, prompt, system, reasoningEffort;
     std::vector<std::string> images;   // PNG or JPEG files shown with the prompt
+    std::string recordRoutes;          // file the routed experts and the cache decisions are written to (lm.routes)
+    std::string followRoutes;          // file of routes to follow in place of the router (docs/inference/routes.md)
     unsigned    maxTokens = 256;
     float       temperature = 1.0F;
     unsigned long long seed = 0;
     std::vector<std::string> settings;   // "id=value" assignments of lm.settings; what is not chosen is left to LocalMind
 };
+/// Replays the cache decisions of a recording of routes against the policy of this build: the counts and the differences as
+/// JSON ({"error": ...} on failure). Needs no model and no start().
+std::string replayRoutes(const std::string& file);
+/// Command-line read benchmark (lm.readbench): replays expert reads through each read route.
+struct ReadBenchmarkOptions {
+    std::string              target;       // a weight file, a model directory or a local repository
+    std::string              recording;    // routes to replay (--record-routes); empty: a synthetic pattern
+    std::vector<std::string> routes;       // names; empty: all of them
+    double                   gapSeconds = -1;   // pause before each burst; negative: those of the recording, else 10 ms
+    unsigned                 bursts = 256, passes = 2, loadThreads = 0;
+    bool                     keepAwake = true, verify = true;
+    bool                     byPosition = false;   // the experts of a burst are asked in the order they lie in the files
+};
+/// The figures of each route as JSON ({"error": ...} on failure). A repository needs start(); a path does not.
+std::string readBenchmark(const ReadBenchmarkOptions& options);
+
+/// What an arena of experts left alone under memory pressure costs to use again, pageable and locked (lm.readbench), as
+/// JSON; same targets and failures as readBenchmark.
+std::string arenaPaging(const std::string& target, unsigned long long arenaMib = 1024, unsigned long long pressureMib = 1024);
+
+/// What each weight file of the target and its volume offer to expert reads (lm.readcaps), with the read times by size
+/// and number in flight on the largest one; same targets and failures as readBenchmark.
+std::string readCapability(const std::string& target);
+
+/// What other ways of scheduling expert reads could have done on a recording of routes (lm.readsched), as JSON
+/// ({"error": ...} on failure). Needs no model and no start().
+std::string scheduleRoutes(const std::string& file);
+
+/// What each Vulkan adapter does of host memory given to it (VK_EXT_external_memory_host), compared with the staged upload,
+/// as JSON ({"error": ...} without an adapter). Needs no model and no start().
+std::string hostImport(unsigned long long arenaMib = 256);
+
+/// Copies this much between the CUDA cards, in both directions, straight and through the host, as JSON.
+std::string cudaCopies(unsigned long long mib = 256);
+
 /// Returns the statistics of the run as JSON ({"error": ...} on failure). `out(text, reasoning)` gets each piece.
 std::string run(const RunOptions& options, const std::function<void(const std::string& text, bool reasoning)>& out,
                 const std::function<void(double fraction, const std::string& stage)>& progress = {});
@@ -145,6 +230,17 @@ struct BenchmarkOptions {
     std::vector<std::string> settings;    // "id=value"; none: what LocalMind would do
     bool                     reference = true;
     bool                     optimise  = false;   // search the fastest settings (lm.optimise); `settings` are then held fixed
+    // The paired protocol (docs/inference/mesures.md), when `against` is not empty or `traceOverhead`: `settings` are the
+    // first arm, the same changed by `against` the second.
+    std::vector<std::string> against;
+    bool                     traceOverhead = false;   // the second arm records its spans
+    bool                     withImage = false, fixedRoutes = false;
+    unsigned                 pairs     = 10;
+    // The quality gates (docs/inference/qualite.md): a workload file, over which what the two arms compute is compared.
+    std::string              quality;
+    std::vector<std::string> prompts;   // names; empty: all of them
+    bool                     noTasks = false;
+    std::string              answers;   // those of other engines, judged by `settings` instead of a comparison
 };
 /// Returns the measurements as JSON ({"error": ...} on failure); blocks until they are done or `cancelled` says so.
 std::string benchmark(const BenchmarkOptions& options, const std::function<void(double fraction, const std::string& stage)>& progress = {},
