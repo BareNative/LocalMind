@@ -3,7 +3,7 @@
 // Created: 2026-12-19
 //
 // LocalMind — tests
-// Role: Scenarios of the built-in tools: what they read, what they refuse, and the calls that wait for the user.
+// Role: Scenarios of the built-in tools: what they read, what they refuse, the calls that wait for the user, and what the services say of themselves.
 // Thread: main thread | Alloc: heap
 // LLM: Each scenario makes its own temporary folder and removes it; a system without the right to make symbolic links skips that check alone
 
@@ -310,6 +310,14 @@ const Scenario idleCalls{"A call made while the services are idle is answered", 
             }
             lm::api::stop();
             expect(answered == 40, "no call is left in the queue");
+        });
+    });
+}};
+
+const Scenario oneVersion{"The services give the version of the project", [] {
+    given("the version the build was configured with", [] {
+        then("the interface shows it, and measurements of another version are out of date", [] {
+            expect(std::string(lm::api::version()) == LOCALMIND_VERSION_TEXT, "the version is the one of CMakeLists.txt");
         });
     });
 }};
