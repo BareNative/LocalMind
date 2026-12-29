@@ -184,3 +184,4 @@ qui suit les choix existants n'en demande pas.
 | [0163](0163-lire-les-poids-et-les-entrees-par-lignes-de-cache-entieres.md) | Lire les poids et les entrées par lignes de cache entières | proposée |
 | [0164](0164-decoder-les-experts-d-un-prompt-par-quatre.md) | Décoder les experts d'un prompt par quatre et lire plusieurs tours d'avance | proposée |
 | [0165](0165-lire-d-avance-ce-qu-un-jeton-apporte-a-la-recurrence.md) | Lire d'avance tout ce qu'un jeton apporte à la récurrence GDP | proposée |
+| [0166](0166-calculer-l-attention-eparse-par-quatre-tetes.md) | Calculer l'attention éparse par quatre têtes | proposée |

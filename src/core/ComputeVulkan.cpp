@@ -1568,6 +1568,7 @@ const std::uint32_t groupedCoopmatFoursCode[] = {
                             recording.declared = footprint(steps[i], shapes, recording.stops);
                             recording.pass     = passes > 1 ? pass : everyPass;
                             recording.follows  = i != first;
+                            recording.abreast  = steps[first].abreast;
                             record(steps[i], recording, sent, received);
                         }
                 }
@@ -2463,6 +2464,7 @@ const std::uint32_t groupedCoopmatFoursCode[] = {
             bool               stops    = false;
             Footprint          declared{};   // of the step being recorded
             std::uint32_t      pass = everyPass;   // the only one to record, of a step among steps abreast
+            std::uint32_t      abreast = 1;         // the steps of that group, where they are recorded so
             bool               follows = false;     // the step before is abreast with this one, and the same but for its addresses
             std::array<std::uint64_t, 5> packed{};   // the inputs the step before packed for the cooperative matrices: from, tokens, columns, stride, to
 
@@ -2935,11 +2937,14 @@ const std::uint32_t groupedCoopmatFoursCode[] = {
                             chosen = in(all ? 0 : at[5], all ? 0 : n);
                 for (const Range& written : {scratch, out}) apart(written, {queries, keyCodes, keyScales, valueCodes, valueScales, chosen});
                 apart(out, {scratch});
-                const std::uint64_t groups[3] = {(std::uint64_t{n} + 63) / 64, heads, std::uint64_t{heads} * ((width / 4 + 63) / 64)};   // the logits: of the positions, for four heads at a time
+                // Four heads at a time: for the logits of the positions, for the weights, and for the values when enough tokens fill the device. The bits are
+                // the same (docs/adr/0166).
+                const std::uint32_t fours = (heads + 3) / 4, together = recording.abreast >= fillingTokens ? fours : heads;
+                const std::uint64_t groups[3] = {(std::uint64_t{n} + 63) / 64, fours, std::uint64_t{together} * ((width / 4 + 63) / 64)};
                 for (std::uint32_t pass = 0; pass < 3; ++pass) {
                     if (!recording.makes(pass)) continue;
                     order(recording, {queries, scratch, keyCodes, keyScales, valueCodes, valueScales, chosen}, {pass < 2 ? scratch : out});
-                    dispatchGroups(recording, attendStep.pipeline, any, {pass, heads, width, n, at[0], at[1], at[2], at[3], at[4], at[5], at[6], at[7]}, groups[pass], pass == 0 ? (heads + 3) / 4 : 1);
+                    dispatchGroups(recording, attendStep.pipeline, any, {pass == 2 && together == fours ? 3 : pass, heads, width, n, at[0], at[1], at[2], at[3], at[4], at[5], at[6], at[7]}, groups[pass], pass == 0 ? fours : 1);
                 }
                 return;
             }
@@ -3521,6 +3526,7 @@ const std::uint32_t groupedCoopmatFoursCode[] = {
         StepShader                       widerStep[3][3];            // the first three again, for more than 16 rows and 32 tokens per workgroup: 16 and 64, tallRows and 32, tallRows and 64
         bool                             tallOf[3] = {true, true, true};   // BF16, FP8, whole numbers: whether a workgroup of those computes tallRows rows; measureTiles() found out
         static constexpr std::uint32_t   tallRows = 32;              // a multiple of 16; more hold too many registers for a gain (docs/adr/0162)
+        static constexpr std::uint32_t   fillingTokens = 32;         // attentions side by side from which their values are weighed for four heads at a time (docs/adr/0166)
         static constexpr std::uint32_t   groupsAhead = 4;            // groups of 32 columns of an expert that a workgroup reads together, where its sizes are multiples of them; eight gain nothing more (docs/adr/0164)
         static constexpr std::uint32_t   tallAhead = 4;              // tiles of BF16, or pairs of tiles of bytes, that such a workgroup loads together: a line of cache of the weights (docs/adr/0163)
         bool                             pairs = true;   // whether grouped_coopmat decodes its weights together, where it can
