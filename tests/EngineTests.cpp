@@ -151,6 +151,12 @@ const Scenario keptConversations{"A conversation left for another is taken up ag
                 expect(more.stats.reusedTokens + 1 == again.stats.promptTokens || more.stats.reusedTokens + 1 == read.stats.promptTokens, "its latest turn is the one kept");
                 expect(more.ids == reference.ids, "and the same prompt gives the same answer");
 
+                engine->reset();
+                std::vector<std::string> many;   // more than a MiB of them, whatever the bytes of one
+                for (int i = 0; i < 10; ++i) many.push_back("Reader " + std::to_string(i) + ". " + shelves + "Is that all?");
+                for (const auto& each : many) ask(each, false, 1);
+                expect(ask(many[8], true, 1).stats.reusedTokens > 600 && ask(many[7], true, 1).stats.reusedTokens > 600, "the latest ones fit in a MiB");
+                expect(ask(many[0], true, 1).stats.reusedTokens == 0, "the oldest does not");
                 ask(other, false, 0);
                 expect(ask(one, true, 0).stats.reusedTokens == 0, "without memory for them, a conversation left is read again");
                 engine->reset();

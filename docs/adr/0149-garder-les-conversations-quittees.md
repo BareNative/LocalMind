@@ -10,7 +10,7 @@ Le moteur n'a qu'un état vivant. Le tour suivant d'une conversation repart de l
 
 ## Décision
 
-- **Quand une autre conversation remplace la vivante, l'état de la première à son dernier prompt est gardé en mémoire vive.** Il y est déjà, comme point de reprise : il est déplacé, pas copié.
+- **Quand une autre conversation remplace la vivante, l'état de la première à son dernier prompt est gardé en mémoire vive.** Il y est déjà, comme point de reprise : rien ne revient de la carte.
 - **Un prompt repart de l'état gardé le plus long dont il est la suite.** Un nouveau tour remplace les précédents de la même conversation.
 - **Pas sous 256 jetons** : les relire prend quelques dixièmes de seconde, et des titres chasseraient le reste.
 - **Au plus 1 Gio, et le quart de la mémoire libre** ; la plus anciennement utilisée part d'abord. Le réglage `keptMiB` (`--kept-conversations`) change la première borne ; 0 rend l'ancien comportement.
