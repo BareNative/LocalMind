@@ -38,3 +38,4 @@ Une conversation de Nano prend environ 30 Mio, plus 6 Kio par jeton : 70 Mio à 
 - Le plan de placement ne compte pas cette mémoire ; la borne du quart de la mémoire libre en tient lieu.
 - Le moteur dense n'en profite pas.
 - Un `reset` oublie tout, comme avant.
+- Quand la vue qui montre les calculs du modèle est ouverte, une conversation gardée est relue : ses mesures ne sont pas gardées.

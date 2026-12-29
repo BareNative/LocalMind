@@ -147,6 +147,8 @@ const Scenario keptConversations{"A conversation left for another is taken up ag
                 expect(again.ids == reference.ids, "and gives the tokens of a full reading");
                 const auto second = ask(other, true, 64);
                 expect(second.stats.reusedTokens > 600 && second.ids == otherReference.ids, "so does the second");
+                ask(other, false, 64);   // an earlier turn of the one it leaves: both are kept
+                expect(ask(other, true, 64).stats.reusedTokens > 600, "an earlier turn taken up again does not forget it");
                 const auto more = ask(one, true, 64);
                 expect(more.stats.reusedTokens + 1 == again.stats.promptTokens || more.stats.reusedTokens + 1 == read.stats.promptTokens, "its latest turn is the one kept");
                 expect(more.ids == reference.ids, "and the same prompt gives the same answer");
