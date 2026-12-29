@@ -21,6 +21,9 @@ layout(push_constant) uniform Parameters {
     uint outputAt;
     uint partialsAt;
     float epsilon;
+    uint inputStride;   // of the next token, from this one: several tokens go in one dispatch, one after the other down its groups (docs/adr/0167)
+    uint outputStride;
+    uint partialsStride;
 } p;
 
 float roundBf16(float value) {
@@ -100,27 +103,28 @@ float inverseRoot(vec2 total) {
 
 void main() {
     if (HALTABLE != 0u && floatBitsToUint(s[0]) != 0u) return;
+    const uint token = gl_WorkGroupID.y, inputAt = p.inputAt + token * p.inputStride, partialsAt = p.partialsAt + token * p.partialsStride;
     const uint i     = gl_GlobalInvocationID.x;
     vec2       total = vec2(0.0);
     if (p.pass == 0u) {
         if (i * 64u >= p.count) return;
         const uint end = min(p.count, i * 64u + 64u);
         for (uint v = i * 64u; v < end; ++v) {
-            const float x = s[p.inputAt + v];
+            const float x = s[inputAt + v];
             precise const float square = x * x;
             precise const float lost   = fma(x, x, -square);
             total = addPair(total, vec2(square, lost));
         }
-        s[p.partialsAt + 2u * i]      = total.x;
-        s[p.partialsAt + 2u * i + 1u] = total.y;
+        s[partialsAt + 2u * i]      = total.x;
+        s[partialsAt + 2u * i + 1u] = total.y;
         return;
     }
     if (i >= p.count) return;
     const uint blocks = (p.count + 63u) / 64u;
-    for (uint b = 0u; b < blocks; ++b) total = addPair(total, vec2(s[p.partialsAt + 2u * b], s[p.partialsAt + 2u * b + 1u]));
+    for (uint b = 0u; b < blocks; ++b) total = addPair(total, vec2(s[partialsAt + 2u * b], s[partialsAt + 2u * b + 1u]));
     const uint  pair = w[p.gainOffset + i / 2u];
     const float gain = uintBitsToFloat((i & 1u) == 0u ? pair << 16 : pair & 0xFFFF0000u);
-    precise const float scaled = s[p.inputAt + i] * inverseRoot(total);
+    precise const float scaled = s[inputAt + i] * inverseRoot(total);
     precise const float value  = scaled * gain;
-    s[p.outputAt + i] = roundBf16(value);
+    s[p.outputAt + token * p.outputStride + i] = roundBf16(value);
 }

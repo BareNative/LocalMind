@@ -22,6 +22,9 @@ layout(push_constant) uniform Parameters {
     uint outputAt;
     uint partialsAt;   // two floats per block of 64 values
     float epsilon;
+    uint inputStride;   // of the next token, from this one: several tokens go in one dispatch, one after the other down its groups (docs/adr/0167)
+    uint outputStride;
+    uint partialsStride;
 } p;
 float load(uint at) { return uintBitsToFloat(s[at]); }
 void store(uint at, float value) { s[at] = floatBitsToUint(value); }
@@ -41,6 +44,7 @@ const uint ahead = 16u;   // loads made together before the sums that take them 
 
 void main() {
     if (HALTABLE != 0u && s[0] != 0u) return;
+    const uint token = gl_WorkGroupID.y, inputAt = p.inputAt + token * p.inputStride, partialsAt = p.partialsAt + token * p.partialsStride;
     const uint i = gl_GlobalInvocationID.x;
     const uint blocks = (p.count + 63u) / 64u;
     if (p.pass < 2u) {
@@ -49,7 +53,7 @@ void main() {
         if (p.pass == 1u) {
             for (uint first = 0u; first < blocks; first += ahead) {
                 float x[ahead];
-                for (uint n = 0u; n < ahead; ++n) x[n] = load(p.partialsAt + min(first + n, blocks - 1u));
+                for (uint n = 0u; n < ahead; ++n) x[n] = load(partialsAt + min(first + n, blocks - 1u));
                 for (uint n = 0u; n < ahead; ++n) mean += first + n < blocks ? x[n] : 0.0;
             }
             mean /= float(p.count);
@@ -57,13 +61,13 @@ void main() {
         float sum = 0.0;
         for (uint first = i * 64u; first < min(p.count, i * 64u + 64u); first += ahead) {
             float values[ahead];
-            for (uint n = 0u; n < ahead; ++n) values[n] = load(p.inputAt + min(first + n, p.count - 1u));
+            for (uint n = 0u; n < ahead; ++n) values[n] = load(inputAt + min(first + n, p.count - 1u));
             for (uint n = 0u; n < ahead; ++n) {   // no branch: it would send each load back to its use
                 const float x = first + n < p.count ? values[n] - mean : 0.0;
                 sum += p.pass == 0u ? x : x * x;
             }
         }
-        store(p.partialsAt + p.pass * blocks + i, sum);
+        store(partialsAt + p.pass * blocks + i, sum);
         return;
     }
     if (i >= p.count) return;
@@ -71,7 +75,7 @@ void main() {
     for (uint first = 0u; first < blocks; first += ahead) {
         vec2 x[ahead];
         for (uint n = 0u; n < ahead; ++n) {
-            const uint b = p.partialsAt + min(first + n, blocks - 1u);
+            const uint b = partialsAt + min(first + n, blocks - 1u);
             x[n] = vec2(load(b), load(b + blocks));
         }
         for (uint n = 0u; n < ahead; ++n) {
@@ -81,5 +85,5 @@ void main() {
     }
     mean /= float(p.count);
     const float inverse = inversesqrt(variance / float(p.count) + p.epsilon);
-    store(p.outputAt + i, roundBf16((load(p.inputAt + i) - mean) * inverse * constant(i) + constant(p.biasFirst + i)));
+    store(p.outputAt + token * p.outputStride + i, roundBf16((load(inputAt + i) - mean) * inverse * constant(i) + constant(p.biasFirst + i)));
 }

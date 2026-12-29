@@ -262,6 +262,7 @@ public:
 
     /// The last `count` steps, all of one kind, share nothing they write: those that go in several passes may then go pass by pass
     /// together, with a wait between two passes rather than between two passes of each. What they compute does not change.
+    /// With addresses that move by as much from one to the next, a device may take them all in one dispatch (docs/adr/0167).
     void abreast(std::uint32_t count) {
         if (count > 1) list.at(list.size() - count).abreast = count;
     }

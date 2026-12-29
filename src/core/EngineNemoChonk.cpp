@@ -2312,6 +2312,7 @@ namespace {
         switch (move.kind) {
         case Move::Kind::read:
             for (std::uint32_t t = 0; t < places.n; ++t) program.mixStreams(places.streams + t * width, sublayer.read.factors, places.read + t * dim, dim);
+            program.abreast(places.n);
             for (std::uint32_t t = 0; t < places.n; ++t)
                 program.rmsNorm(sublayer.read.onDevice, places.read + t * dim, places.in[move.sublayer] + t * dim, places.partials + t * (places.exact ? 2 : 1) * ((dim + 63) / 64), dim, g.normEpsilon,
                                 places.exact && sublayer.kind != Sublayer::Kind::feedForward);   // that one was never the host's (docs/adr/0123)
@@ -2322,6 +2323,7 @@ namespace {
         case Move::Kind::write:
             for (std::uint32_t t = 0; t < places.n; ++t)
                 program.writeStreams(places.out[move.sublayer] + t * dim, sublayer.write->factors, sublayer.write->retention, places.streams + t * width, dim);
+            program.abreast(places.n);
             return;
         }
     }
@@ -3161,6 +3163,7 @@ namespace {
         program.mark(headPart);   // apart from the others: headSeconds counts what the host waits for it
         const compute::Address scoresAt = deviceScratch + n * dim, partialsAt = scoresAt + n * u(g.vocabulary);
         for (std::uint32_t t = 0; t < n; ++t) program.mixStreams(places.streams + t * width, readout, deviceScratch + t * dim, dim);
+        program.abreast(n);
         for (std::uint32_t t = 0; t < n; ++t) program.rmsNorm(drafter->readoutGain, deviceScratch + t * dim, deviceScratch + t * dim, partialsAt + t * 2 * partials, dim, g.normEpsilon, true);   // with the bits of readOut()
         program.abreast(n);
         program.matmat(head.onDevice, deviceScratch, scoresAt, n);
@@ -4049,6 +4052,7 @@ namespace {
                 ending.upload(weights.data(), weightsAt, u(uses));
                 for (std::size_t t = 0; t < count; ++t)
                     ending.mixExperts(weightsAt + u(t * k) - 2 * u(k), outputsAt + u(t * k * latent), u(k), u(latent), mixedAt + u(t * latent));   // it reads the weights after two other lists
+                ending.abreast(u(count));
                 for (std::size_t t = 0; t < count; ++t)
                     ending.rmsNorm(b.latentGain, mixedAt + u(t * latent), normedAt + u(t * latent), partialsAt + u(t * partials), u(latent), g.normEpsilon);
                 ending.abreast(u(count));
@@ -4797,6 +4801,7 @@ namespace {
                 program.abreast(tokens);
             };
             for (std::uint32_t t = 0; t < n; ++t) program.mixStreams(streamsAt + u((first + t) * streams * g.dim), readout, hiddenAt + t * dim, dim);
+            program.abreast(n);
             normed(drafter->readoutGain, n, hiddenAt, hiddenAt, dim);
             if (first + n == count) program.download(hiddenAt + (n - 1) * dim, drafter->hidden.data(), dim);
             if (rows == 0) continue;

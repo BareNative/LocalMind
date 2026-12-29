@@ -21,6 +21,9 @@ layout(push_constant) uniform Parameters {
     uint outputAt;
     uint partialsAt;
     float epsilon;
+    uint inputStride;   // of the next token, from this one: several tokens go in one dispatch, one after the other down its groups (docs/adr/0167)
+    uint outputStride;
+    uint partialsStride;
 } p;
 
 float roundBf16(float value) {
@@ -35,6 +38,7 @@ const uint ahead = 16u;
 
 void main() {
     if (HALTABLE != 0u && floatBitsToUint(s[0]) != 0u) return;
+    const uint token = gl_WorkGroupID.y, inputAt = p.inputAt + token * p.inputStride, partialsAt = p.partialsAt + token * p.partialsStride;
     const uint i = gl_GlobalInvocationID.x;
     float sum = 0.0;
     if (p.pass == 0u) {
@@ -43,11 +47,11 @@ void main() {
         uint v = i * 64u;
         for (; v + ahead <= end; v += ahead) {
             float x[ahead];
-            for (uint k = 0u; k < ahead; ++k) x[k] = s[p.inputAt + v + k];
+            for (uint k = 0u; k < ahead; ++k) x[k] = s[inputAt + v + k];
             for (uint k = 0u; k < ahead; ++k) sum += x[k] * x[k];
         }
-        for (; v < end; ++v) sum += s[p.inputAt + v] * s[p.inputAt + v];
-        s[p.partialsAt + i] = sum;
+        for (; v < end; ++v) sum += s[inputAt + v] * s[inputAt + v];
+        s[partialsAt + i] = sum;
         return;
     }
     if (i >= p.count) return;
@@ -55,12 +59,12 @@ void main() {
     uint b = 0u;
     for (; b + ahead <= blocks; b += ahead) {
         float x[ahead];
-        for (uint k = 0u; k < ahead; ++k) x[k] = s[p.partialsAt + b + k];
+        for (uint k = 0u; k < ahead; ++k) x[k] = s[partialsAt + b + k];
         for (uint k = 0u; k < ahead; ++k) sum += x[k];
     }
-    for (; b < blocks; ++b) sum += s[p.partialsAt + b];
+    for (; b < blocks; ++b) sum += s[partialsAt + b];
     const float inverse = inversesqrt(sum / float(p.count) + p.epsilon);
     const uint  pair    = w[p.gainOffset + i / 2u];
     const float gain    = uintBitsToFloat((i & 1u) == 0u ? pair << 16 : pair & 0xFFFF0000u);
-    s[p.outputAt + i]   = roundBf16(s[p.inputAt + i] * inverse * gain);
+    s[p.outputAt + token * p.outputStride + i]   = roundBf16(s[inputAt + i] * inverse * gain);
 }

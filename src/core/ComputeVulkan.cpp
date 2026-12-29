@@ -240,6 +240,7 @@ const std::uint32_t groupedCoopmatFoursCode[] = {
             offsetAlignment = std::max<VkDeviceSize>(properties.limits.minStorageBufferOffsetAlignment, 1);
             maxGroups  = properties.limits.maxComputeWorkGroupCount[0];
             maxGroupsDown = properties.limits.maxComputeWorkGroupCount[1];
+            maxGroupsDeep = properties.limits.maxComputeWorkGroupCount[2];
             vkGetPhysicalDeviceMemoryProperties(physical, &memory);
 
             std::uint32_t familyCount = 0;
@@ -1558,19 +1559,23 @@ const std::uint32_t groupedCoopmatFoursCode[] = {
             recording.stops = program.stops();
             const Geometry shapes = geometry();
             std::size_t sent = 0, received = 0;
+            std::vector<EvenRun> runs;
             try {
                 const auto& steps = program.steps();
                 if (recording.stops) recordInWaves(steps, shapes, recording, received);
                 else for (std::size_t first = 0; first < steps.size(); first += steps[first].abreast) {
                     const std::uint32_t passes = steps[first].abreast > 1 ? passesOf(steps[first].kind) : 1;
+                    evenRuns(std::span(steps).subspan(first, steps[first].abreast), shapes, runs);
                     for (std::uint32_t pass = 0; pass < passes; ++pass)
-                        for (std::size_t i = first; i < first + steps[first].abreast; ++i) {
+                        for (std::size_t i = first, run = 0; run < runs.size(); i += runs[run++].tokens) {
                             recording.declared = footprint(steps[i], shapes, recording.stops);
+                            recording.run      = runs[run];
                             recording.pass     = passes > 1 ? pass : everyPass;
                             recording.follows  = i != first;
                             recording.abreast  = steps[first].abreast;
                             record(steps[i], recording, sent, received);
                         }
+                    recording.run = {};
                 }
             }
             catch (...) {   // a refused step: the command buffer must not stay in the recording state
@@ -2457,12 +2462,21 @@ const std::uint32_t groupedCoopmatFoursCode[] = {
         };
         /// What has been accessed since the last barrier, and the pipeline and set bound.
         static constexpr std::uint32_t everyPass = UINT32_MAX;
+        /// Steps abreast that differ only by addresses that move by as much from one to the next: one dispatch does for them all, where recording
+        /// one per token kept the host busy longer than the device (docs/adr/0167).
+        struct EvenRun {
+            std::uint32_t                              tokens = 1;
+            std::uint32_t                              more   = 0;   // what the count grows by
+            std::array<std::uint32_t, 8>               strides{};    // of Step::at
+            std::array<std::uint64_t, Footprint::most> readsGrow{}, writesGrow{};   // how much further the last step ends than the first, place by place
+        };
         struct Recording {
             std::vector<Range> read, written;
             VkPipeline         pipeline = VK_NULL_HANDLE;
             std::uint32_t      arena    = UINT32_MAX;
             bool               stops    = false;
-            Footprint          declared{};   // of the step being recorded
+            Footprint          declared{};   // of the step being recorded, the first of its run
+            EvenRun            run{};
             std::uint32_t      pass = everyPass;   // the only one to record, of a step among steps abreast
             std::uint32_t      abreast = 1;         // the steps of that group, where they are recorded so
             bool               follows = false;     // the step before is abreast with this one, and the same but for its addresses
@@ -2470,6 +2484,97 @@ const std::uint32_t groupedCoopmatFoursCode[] = {
 
             bool makes(std::uint32_t which) const { return pass == everyPass || pass == which; }
         };
+        /// The addresses a shader moves from one token to the next, a bit per place of Step::at; none for a step that takes no run.
+        static std::uint32_t movingOf(Program::Kind kind) {
+            using Kind = Program::Kind;
+            switch (kind) {
+            case Kind::mixStreams:
+            case Kind::writeStreams: return 0b11;
+            case Kind::rmsNorm:
+            case Kind::layerNorm:
+            case Kind::mixExperts:
+            case Kind::topK: return 0b111;
+            case Kind::indexerScores: return 0b11100;
+            case Kind::sparseAttend: return 0b11100001;
+            default: return 0;
+            }
+        }
+
+        /// Cuts steps abreast into runs, the longest ones whose steps can go in one dispatch.
+        void evenRuns(std::span<const Program::Step> steps, const Geometry& shapes, std::vector<EvenRun>& runs) const {
+            using Kind = Program::Kind;
+            runs.clear();
+            const Kind          kind   = steps.front().kind;
+            const std::uint32_t moving = movingOf(kind);
+            const bool          grows  = kind == Kind::indexerScores || kind == Kind::topK;
+            const std::size_t   most   = kind == Kind::sparseAttend ? maxGroupsDeep : maxGroupsDown;
+            const auto          same   = [](const Program::Step& a, const Program::Step& b) {
+                return a.kind == b.kind && a.matrix.value == b.matrix.value && a.tokens == b.tokens && a.gdp.heads == b.gdp.heads && a.gdp.keyDim == b.gdp.keyDim && a.gdp.valueDim == b.gdp.valueDim &&
+                       (a.gdp.updates == b.gdp.updates || (a.kind == Kind::sparseAttend && a.at[5] != Program::everyPosition && a.gdp.updates < b.gdp.updates)) &&   // the rows the cache holds: only declared
+                       a.epsilon == b.epsilon && std::ranges::equal(a.factors, b.factors) && a.exact == b.exact;
+            };
+            const auto follows = [&](const Program::Step& a, const Program::Step& b, const EvenRun& run) {
+                for (std::size_t k = 0; k < run.strides.size(); ++k)
+                    if (b.at[k] < a.at[k] || b.at[k] - a.at[k] != run.strides[k]) return false;
+                return b.count >= a.count && b.count - a.count == run.more && same(a, b);
+            };
+            for (std::size_t first = 0; first < steps.size(); first += runs.back().tokens) {
+                EvenRun run;
+                if (moving != 0 && first + 1 < steps.size()) {
+                    const Program::Step &a = steps[first], &b = steps[first + 1];
+                    run.more     = b.count - a.count;
+                    bool allowed = grows || run.more == 0;
+                    for (std::size_t k = 0; k < run.strides.size(); ++k) {
+                        run.strides[k] = b.at[k] - a.at[k];
+                        allowed        = allowed && (run.strides[k] == 0 || (moving >> k & 1U) != 0);
+                    }
+                    std::size_t end = first + 1;
+                    while (allowed && end < steps.size() && end - first < most && follows(steps[end - 1], steps[end], run)) ++end;
+                    run.tokens = static_cast<std::uint32_t>(end - first);
+                    if (run.tokens > 1 && !shareNothing(footprint(a, shapes, false), footprint(steps[end - 1], shapes, false), run)) run.tokens = 1;
+                }
+                if (run.tokens == 1) run = {};
+                runs.push_back(run);
+            }
+        }
+
+        /// Whether no step of a run writes what another one touches, or what it reads itself but in place: they are then free to run at once. Sets how
+        /// far the places grow. Steps that would not be are recorded one by one, where order() puts the barriers they need.
+        static bool shareNothing(const Footprint& first, const Footprint& last, EvenRun& run) {
+            if (first.readCount != last.readCount || first.writeCount != last.writeCount) return false;
+            struct Moving {
+                std::uint64_t begin, length, stride, end;   // of the first step, the longest of a step, from one to the next, of the last one
+            };
+            const std::uint64_t others = run.tokens - 1;
+            bool                even   = true;
+            const auto          movingOver = [&](const Place& a, const Place& b, std::uint64_t& grows) {
+                even  = even && a.space == Place::Space::work && b.space == Place::Space::work && b.begin >= a.begin && b.end >= a.end;
+                grows = b.end - a.end;
+                return Moving{a.begin, b.end - b.begin, (b.begin - a.begin) / others, b.end};
+            };
+            std::array<Moving, Footprint::most> reads{}, writes{};
+            for (std::size_t i = 0; i < first.readCount; ++i) reads[i] = movingOver(first.reads[i], last.reads[i], run.readsGrow[i]);
+            for (std::size_t i = 0; i < first.writeCount; ++i) writes[i] = movingOver(first.writes[i], last.writes[i], run.writesGrow[i]);
+            if (!even) return false;
+            const auto apartAlways = [](const Moving& a, const Moving& b) {
+                if (a.end <= b.begin || b.end <= a.begin) return true;
+                if (a.stride != b.stride || a.stride == 0) return false;   // interleaved: what one leaves between two steps must hold the other
+                const std::uint64_t after = b.begin >= a.begin ? (b.begin - a.begin) % a.stride : (a.stride - (a.begin - b.begin) % a.stride) % a.stride;
+                return after >= a.length && after + b.length <= a.stride;
+            };
+            for (std::size_t w = 0; w < first.writeCount; ++w) {
+                const Moving& written = writes[w];
+                if (written.stride < written.length) return false;
+                for (std::size_t other = 0; other < w; ++other)
+                    if (!apartAlways(written, writes[other])) return false;
+                for (std::size_t r = 0; r < first.readCount; ++r) {
+                    const bool inPlace = first.inPlace && reads[r].begin == written.begin && reads[r].length == written.length && reads[r].stride == written.stride;
+                    if (!inPlace && !apartAlways(written, reads[r])) return false;
+                }
+            }
+            return true;
+        }
+
         /// Whether `range` lies in one of the places a footprint declares, in its space.
         static bool declares(std::span<const Place> places, const Range& range) {
             if (range.begin == range.end) return true;
@@ -2584,20 +2689,34 @@ const std::uint32_t groupedCoopmatFoursCode[] = {
 
         /// A barrier when the step touches what an earlier one wrote, or writes what an earlier one read.
         void order(Recording& recording, std::initializer_list<Range> reads, std::initializer_list<Range> writes) {
+            const auto along = [&recording](Range r) {   // over the steps of the run
+                if (recording.run.tokens == 1 || r.begin == r.end) return r;
+                std::uint64_t grows = 0;
+                const auto    in    = [&](std::span<const Place> places, const auto& growing) {
+                    for (std::size_t i = 0; i < places.size(); ++i)
+                        if (places[i].begin <= r.begin && r.end <= places[i].end) grows = std::max(grows, growing[i]);
+                };
+                in(recording.declared.read(), recording.run.readsGrow);
+                in(recording.declared.written(), recording.run.writesGrow);
+                r.end += grows;
+                return r;
+            };
             const auto check_ = [&](const Range& r) {
                 const std::size_t size = r.space == 0 ? workFloats : stores.at(r.space - 1).floats;
                 if (r.begin > r.end || r.end > size) throw std::runtime_error("a step of the program leaves its buffer");
             };
             // A stopping step reads the flag, whatever else it reads: a transfer that set it must be over.
             bool needed = recording.stops && overlap(recording.written, {0, 0, 1});
-            for (const auto& r : reads) {
+            for (const auto& one : reads) {
+                const Range r = along(one);
                 check_(r);
-                if (!declares(recording.declared.read(), r) && !declares(recording.declared.written(), r)) throw std::runtime_error("a step of the program reads what it does not declare");
+                if (!declares(recording.declared.read(), one) && !declares(recording.declared.written(), one)) throw std::runtime_error("a step of the program reads what it does not declare");
                 needed = needed || overlap(recording.written, r);
             }
-            for (const auto& r : writes) {
+            for (const auto& one : writes) {
+                const Range r = along(one);
                 check_(r);
-                if (!declares(recording.declared.written(), r)) throw std::runtime_error("a step of the program writes what it does not declare");
+                if (!declares(recording.declared.written(), one)) throw std::runtime_error("a step of the program writes what it does not declare");
                 needed = needed || overlap(recording.written, r) || overlap(recording.read, r);
             }
             if (needed) {
@@ -2626,8 +2745,8 @@ const std::uint32_t groupedCoopmatFoursCode[] = {
                 }
                 list.push_back(r);
             };
-            for (const auto& r : reads) keep_(recording.read, r);
-            for (const auto& r : writes) keep_(recording.written, r);
+            for (const auto& r : reads) keep_(recording.read, along(r));
+            for (const auto& r : writes) keep_(recording.written, along(r));
         }
 
         void bind(Recording& recording, VkPipeline wanted, std::uint32_t arena, std::initializer_list<std::uint32_t> values) {
@@ -2652,13 +2771,13 @@ const std::uint32_t groupedCoopmatFoursCode[] = {
         }
 
         void dispatch(Recording& recording, VkPipeline wanted, std::uint32_t arena, std::initializer_list<std::uint32_t> values, std::uint32_t items) {
-            dispatchGroups(recording, wanted, arena, values, (std::uint64_t{items} + 63) / 64);
+            dispatchGroups(recording, wanted, arena, values, (std::uint64_t{items} + 63) / 64, recording.run.tokens);
         }
-        void dispatchGroups(Recording& recording, VkPipeline wanted, std::uint32_t arena, std::initializer_list<std::uint32_t> values, std::uint64_t groups, std::uint32_t down = 1) {
-            if (groups > maxGroups || down > maxGroupsDown) throw std::runtime_error("a step of the program is larger than the device dispatches at once");
+        void dispatchGroups(Recording& recording, VkPipeline wanted, std::uint32_t arena, std::initializer_list<std::uint32_t> values, std::uint64_t groups, std::uint32_t down = 1, std::uint32_t deep = 1) {
+            if (groups > maxGroups || down > maxGroupsDown || deep > maxGroupsDeep) throw std::runtime_error("a step of the program is larger than the device dispatches at once");
             bind(recording, wanted, arena, values);
             ++done.steps;
-            vkCmdDispatch(command, static_cast<std::uint32_t>(groups), down, 1);
+            vkCmdDispatch(command, static_cast<std::uint32_t>(groups), down, deep);
         }
 
         /// The dispatches a step makes one after the other, for those that steps abreast interleave.
@@ -2670,6 +2789,7 @@ const std::uint32_t groupedCoopmatFoursCode[] = {
         void record(const Program::Step& step, Recording& recording, std::size_t& sent, std::size_t& received) {
             using Kind            = Program::Kind;
             const auto*        at = step.at;
+            const auto&        by = recording.run.strides;
             const auto         bits = [](float value) { return std::bit_cast<std::uint32_t>(value); };
             const auto         n  = step.count;
             const auto         in = [](std::uint64_t begin, std::uint64_t count) { return Range{0, begin, begin + count}; };
@@ -2839,7 +2959,7 @@ const std::uint32_t groupedCoopmatFoursCode[] = {
                 const auto streams = in(at[0], std::uint64_t{n} * 3);
                 apart(in(at[1], n), {streams});
                 order(recording, {streams}, {in(at[1], n)});
-                dispatch(recording, mixStep.pipeline, any, {n, at[0], at[1], bits(step.factors[0]), bits(step.factors[1]), bits(step.factors[2])}, n);
+                dispatch(recording, mixStep.pipeline, any, {n, at[0], at[1], bits(step.factors[0]), bits(step.factors[1]), bits(step.factors[2]), by[0], by[1]}, n);
                 return;
             }
             case Kind::writeStreams: {
@@ -2847,7 +2967,7 @@ const std::uint32_t groupedCoopmatFoursCode[] = {
                 apart(streams, {in(at[0], n)});
                 order(recording, {in(at[0], n), streams}, {streams});
                 const float* f = step.factors;
-                dispatch(recording, writeStep.pipeline, any, {n, at[0], at[1], bits(f[0]), bits(f[1]), bits(f[2]), bits(f[3]), bits(f[4]), bits(f[5])}, n);
+                dispatch(recording, writeStep.pipeline, any, {n, at[0], at[1], bits(f[0]), bits(f[1]), bits(f[2]), bits(f[3]), bits(f[4]), bits(f[5]), by[0], by[1]}, n);
                 return;
             }
             case Kind::rmsNorm: {
@@ -2860,7 +2980,7 @@ const std::uint32_t groupedCoopmatFoursCode[] = {
                     if (!recording.makes(pass)) continue;
                     if (pass == 0) order(recording, {in(at[0], n)}, {partials});
                     else order(recording, {in(at[0], n), partials}, {in(at[1], n)});
-                    dispatch(recording, (step.exact ? exactNormStep : normStep).pipeline, m.arena, {pass, n, m.wordOffset, at[0], at[1], at[2], bits(step.epsilon)}, pass == 0 ? blocks : n);
+                    dispatch(recording, (step.exact ? exactNormStep : normStep).pipeline, m.arena, {pass, n, m.wordOffset, at[0], at[1], at[2], bits(step.epsilon), by[0], by[1], by[2]}, pass == 0 ? blocks : n);
                 }
                 return;
             }
@@ -2892,20 +3012,20 @@ const std::uint32_t groupedCoopmatFoursCode[] = {
                 for (std::uint32_t pass = 0; pass < 3; ++pass) {
                     if (!recording.makes(pass)) continue;
                     order(recording, {in(at[0], n), partials}, {pass < 2 ? in(std::uint64_t{at[2]} + pass * blocks, blocks) : in(at[1], n)});
-                    dispatch(recording, layerStep.pipeline, m.arena, {pass, n, m.wordOffset, n, at[0], at[1], at[2], bits(step.epsilon)}, pass < 2 ? blocks : n);
+                    dispatch(recording, layerStep.pipeline, m.arena, {pass, n, m.wordOffset, n, at[0], at[1], at[2], bits(step.epsilon), by[0], by[1], by[2]}, pass < 2 ? blocks : n);
                 }
                 return;
             }
             case Kind::indexerScores: {
-                const std::uint32_t heads = at[5], width = at[6];
+                const std::uint32_t heads = at[5], width = at[6], last = n + (recording.run.tokens - 1) * recording.run.more;   // of the last token
                 const auto          codes = in(at[0], std::uint64_t{n} * (width / 4)), scales = in(at[1], n), queries = in(at[2], std::uint64_t{heads} * width), weights = in(at[3], heads), out = in(at[4], n);
                 apart(out, {codes, scales, queries, weights});
                 order(recording, {codes, scales, queries, weights}, {out});
-                dispatch(recording, scoreStep.pipeline, any, {n, heads, width, at[0], at[1], at[2], at[3], at[4], bits(step.epsilon)}, n);
+                dispatch(recording, scoreStep.pipeline, any, {n, heads, width, at[0], at[1], at[2], at[3], at[4], bits(step.epsilon), by[2], by[3], by[4], recording.run.more}, last);
                 return;
             }
             case Kind::topK: {
-                const std::uint32_t k = at[3], blocks = (n + 63) / 64;
+                const std::uint32_t k = at[3], last = n + (recording.run.tokens - 1) * recording.run.more, blocks = (last + 63) / 64;   // of the last token of a run
                 if (k == 0 || k > n) throw std::runtime_error("a selection keeps between one and all of its scores");
                 const auto scores = in(at[0], n), scratch = in(at[1], Program::topKScratch(n)), out = in(at[2], k);
                 apart(scratch, {scores});
@@ -2914,11 +3034,11 @@ const std::uint32_t groupedCoopmatFoursCode[] = {
                 const auto    pass   = [&](std::uint32_t which, std::uint32_t byte, std::uint32_t items) {
                     if (!recording.makes(passes++)) return;
                     order(recording, {scores, scratch}, {scratch, out});
-                    dispatch(recording, topStep.pipeline, any, {which, n, k, byte, at[0], at[1], at[2]}, items);
+                    dispatch(recording, topStep.pipeline, any, {which, n, k, byte, at[0], at[1], at[2], by[0], by[1], by[2], recording.run.more}, items);
                 };
                 pass(5, 0, 256);
                 for (std::uint32_t byte = 4; byte-- > 0;) {
-                    pass(0, byte, n);
+                    pass(0, byte, last);
                     pass(1, byte, 1);
                 }
                 pass(2, 0, blocks);
@@ -2944,7 +3064,7 @@ const std::uint32_t groupedCoopmatFoursCode[] = {
                 for (std::uint32_t pass = 0; pass < 3; ++pass) {
                     if (!recording.makes(pass)) continue;
                     order(recording, {queries, scratch, keyCodes, keyScales, valueCodes, valueScales, chosen}, {pass < 2 ? scratch : out});
-                    dispatchGroups(recording, attendStep.pipeline, any, {pass == 2 && together == fours ? 3 : pass, heads, width, n, at[0], at[1], at[2], at[3], at[4], at[5], at[6], at[7]}, groups[pass], pass == 0 ? fours : 1);
+                    dispatchGroups(recording, attendStep.pipeline, any, {pass == 2 && together == fours ? 3 : pass, heads, width, n, at[0], at[1], at[2], at[3], at[4], at[5], at[6], at[7], by[0], by[5], by[6], by[7]}, groups[pass], pass == 0 ? fours : 1, recording.run.tokens);
                 }
                 return;
             }
@@ -3104,7 +3224,7 @@ const std::uint32_t groupedCoopmatFoursCode[] = {
                 const auto          weights = in(at[0] + 2 * std::uint64_t{k}, k), outputs = in(at[1], std::uint64_t{k} * n), mixed = in(at[2], n);
                 apart(mixed, {weights, outputs});
                 order(recording, {weights, outputs}, {mixed});
-                dispatch(recording, mixExpertsStep.pipeline, any, {n, k, at[0] + 2 * k, at[1], at[2]}, n);
+                dispatch(recording, mixExpertsStep.pipeline, any, {n, k, at[0] + 2 * k, at[1], at[2], by[0], by[1], by[2]}, n);
                 return;
             }
             case Kind::mark:
@@ -3545,7 +3665,7 @@ const std::uint32_t groupedCoopmatFoursCode[] = {
         VkDescriptorSet                  encoderSet = VK_NULL_HANDLE;
         VkDeviceSize                     maxRange = 0, offsetAlignment = 1;
         VkDeviceSize                     largestArena = arenaBytes;   // of experts. A program dispatches the products of a token for each arena, held there or not: the fewer, the faster (docs/adr/0141)
-        std::uint32_t                    maxGroups = 0, maxGroupsDown = 0;
+        std::uint32_t                    maxGroups = 0, maxGroupsDown = 0, maxGroupsDeep = 0;
         std::uint32_t                    rowsOfGroup = maxRowsPerGroup;   // of a matrix, that a workgroup computes
         std::string                      deviceName;
     };
