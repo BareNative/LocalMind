@@ -434,7 +434,7 @@ namespace {
         TokenRun tokenRuns[2];
         bool     nextRecorded = false;   // the device has the program of the token after the last one, over tokenRuns[1]
         /// Whether that program is the one of the token to come: its caches hold what it was recorded for.
-        /// Whether a pass of `many` tokens takes less time for each than those of up to `few`, by the passes this machine ran. Now and
+        /// Whether a pass of `many` tokens takes no more time for each than those of up to `few`, or hardly, by the passes this machine ran. Now and
         /// then true all the same, to measure again.
         bool longPassPays(std::size_t many, std::size_t few);
         bool nextStands() const;
@@ -3169,7 +3169,8 @@ namespace {
         double     best     = 0;   // of the lengths the drafter has asked for so far, which depend on the settings and on what it proposes
         for (std::size_t n = 1; n <= few; ++n)
             if (passMeans[n - 1] > 0 && (best == 0 || perToken(n) < best)) best = perToken(n);
-        if (best == 0 || perToken(many) < best) return true;
+        // A quarter more is no proof: the time of a pass depends most on the experts it lacks, and short ones have had those of an easier passage.
+        if (best == 0 || perToken(many) < 1.25 * best) return true;
         return ++longDeclined % 32 == 0;   // the first ones may have been slow for lack of their experts
     }
 

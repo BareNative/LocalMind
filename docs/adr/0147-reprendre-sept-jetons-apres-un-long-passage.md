@@ -13,7 +13,7 @@ Mais elle manque beaucoup d'experts. En réécriture de code, une passe de huit 
 ## Décision
 
 - **Jusqu'à sept jetons repris d'un coup, si seize jetons de suite reviennent.** En dessous, trois au plus, comme avant.
-- **Seulement si c'est rentable sur la machine.** Le moteur tient la durée moyenne de ses passes, par longueur. Si un jeton coûte plus cher dans une longue que dans les courtes, il s'en tient à trois, et réessaie une fois sur 32. À température non nulle, il ne consulte pas ces durées : un tirage à graine fixée doit rester reproductible.
+- **Seulement si c'est rentable sur la machine.** Le moteur tient la durée moyenne de ses passes, par longueur. Si un jeton coûte un quart de plus dans une longue que dans les courtes, il s'en tient à trois, et réessaie une fois sur 32. À température non nulle, il ne consulte pas ces durées : un tirage à graine fixée doit rester reproductible.
 - **Le réglage `repeatTokens`** (`--repeat-tokens`, 1 à 7) borne la reprise ; 3 rend le comportement précédent.
 - **Une place pour 56 experts du cache, entre 32 et 128**, garde les experts lus chez l'hôte. Les petites cartes restent à 32. `placesOfReadExperts` dit combien il y en a.
 
@@ -28,7 +28,7 @@ Mistral 5 Nano sur Radeon AI PRO R9700, tronc entier, 700 jetons à température
 | Français | 93,6 | 94,6 | 92,4 |
 | Code | 82,4 | 84,1 | 83,4 |
 
-La première colonne vient d'une série faite quelques minutes plus tôt ; la réécriture y avait donné 129,0 dans la série d'avant. En prose et en code, les propositions sont les mêmes à 3 et à 7 : ces écarts-là sont du bruit. Avec les réglages par défaut, la réécriture passe de 82,6 à 84,7.
+La première colonne vient d'une série faite quelques minutes plus tôt ; la réécriture y avait donné 129,0 dans la série d'avant. En prose et en code, les propositions sont les mêmes à 3 et à 7 : ces écarts-là sont du bruit. La règle définitive, avec la marge d'un quart, a donné 148,0, 144,8 et 145,3 en réécriture, et 91,6 en français. Avec les réglages par défaut, la réécriture passe de 82,6 à 84,7.
 
 ## Alternatives écartées
 
