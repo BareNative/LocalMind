@@ -4766,15 +4766,16 @@ namespace {
                 }
                 std::vector<std::int32_t> chunk{id};
                 std::vector<Distribution> drafts;
+                bool                      copied = false;   // from an earlier passage
                 {
                     const Timer timer(counters.draftSeconds);
                     if (options.draftRepeats && !options.reviseDraft)
                         for (const auto token : afterRepeat(fed, id, wanted, g.vocabulary, options.repeatLength)) {
                             chunk.push_back(token);
                             drafts.push_back({.candidates = {{1.0F, token}}, .total = 1});   // proposed for certain: the rule then keeps it as often as the trunk would draw it
-                            ++counters.repeatedTokens;
                         }
-                    if (drafts.empty()) propose(id, wanted, likelyOnly, options, random, chunk, drafts);
+                    copied = !drafts.empty();
+                    if (!copied) propose(id, wanted, likelyOnly, options, random, chunk, drafts);
                 }
                 if (chunk.size() == 1 && !byProgram) {   // nothing worth judging: a pass of one token otherwise, which may be recorded ahead
                     next = forward(id, true);
@@ -4789,6 +4790,7 @@ namespace {
                 std::int32_t following = 0;
                 for (std::size_t i = 0; i + 1 < chunk.size() && !stopped && !refused; ++i) {
                     ++counters.draftedTokens;
+                    if (copied) ++counters.repeatedTokens;
                     const auto verdict = speculate(chunk[i + 1], drafts[i], distribution(after[i], options), random);
                     if (!verdict.accepted) {
                         following = verdict.token;
