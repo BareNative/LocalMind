@@ -829,6 +829,7 @@ void chainedSteps(lm::compute::Device& device) {
     expect(refuses([&] { program.matvec(matrix, 0, 32); }), "a product that writes over its input is refused");
     expect(refuses([&] { program.matvec(matrix, xAt, yAt, false, rows + 1); }), "more rows than the matrix has are refused");
     expect(refuses([&] { program.copy(0, 32, 64); }), "a copy onto a part of its source is refused");
+    expect(refuses([&] { program.copyRows(0, 64, 8, 2, 8, 4); }), "rows copied one over the other are refused");
     expect(refuses([&] { program.fakeQuantFp8(0, 16, 64); }), "an FP8 rounding shifted over its input is refused");
     expect(refuses([&] { program.gdpConvolve(matrix, 0, 32, 160, 64); }), "a convolution whose state covers its input is refused");
     const float factors[3] = {1.0F, 1.0F, 1.0F};
@@ -1094,6 +1095,21 @@ void milestones(lm::compute::Device& device) {
     }
     expect(passed, "the host has the first results at the milestone");
     expect(over, "and the others at the end");
+
+    std::vector<float>   rows(12), spread(24, -1);
+    std::iota(rows.begin(), rows.end(), 1.0F);
+    lm::compute::Program spreads;
+    spreads.zero(64, 24);
+    spreads.upload(rows.data(), 32, 12);
+    for (std::uint32_t s = 0; s < 2; ++s) spreads.copyRows(32, 64 + 3 * s, 3, 4, 3, 6);
+    spreads.download(64, spread.data(), 24);
+    device.run(spreads);
+    bool everywhere = true;
+    for (std::size_t i = 0; i < spread.size(); ++i) everywhere = everywhere && spread[i] == rows[i / 6 * 3 + i % 3];
+    std::string found = device.name() + ":";
+    for (const float value : spread) found += " " + std::to_string(static_cast<int>(value));
+    const auto context = info(found.c_str());
+    expect(everywhere, "rows copied with a stride go where they are asked");
 
     // Another program is sent before the end of the first is waited for. A device without milestones gives everything at the first wait.
     from.assign(4, 1);
