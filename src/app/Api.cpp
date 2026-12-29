@@ -303,7 +303,7 @@ namespace {
         }
         // Beside a card the drafter only pays with whole programs and an arena of every expert (docs/adr/0122), which the settings may refuse.
         const bool readsAll = options.devicePrograms && options.missingExperts != engine::MissingExperts::processor && !options.integerExperts &&
-                              options.expertArenaBytes >= std::uint64_t{info.weights.expertCount} * info.weights.bytesPerExpert;
+                              options.expertArenaBytes > 0;   // the plan knows whether it is large enough
         if (const auto v = values.get("mtp"); options.gpu >= 0 && (!v.isString() || v.str() == "auto")) {
             options.drafter          = options.drafter && readsAll;
             options.drafterIfInPlace = true;   // the engine may still find that the device cannot read there, or that the processor is faster

@@ -25,6 +25,7 @@ module;
 #include <vector>
 module lm.plan;
 import lm.compute;
+import lm.expertcache;
 import lm.hw;
 import lm.json;
 import lm.model;
@@ -374,7 +375,9 @@ Plan place(const model::ModelInfo& model, const Machine& machine, const Request&
         const bool              readsHost  = trunkOnGpu && !machine.unified && linkRate > expertRate;
         // The engine keeps every expert of the drafter on the card beside at least five layers of the others.
         const std::uint64_t     besides    = a.moeLayers > 0 ? 5 * std::uint64_t{w.expertCount} / a.moeLayers * per : 0;
-        const bool              draftsHere = request.deviceDrafts && per > 0 && readsHost && reached >= w.expertCount && arenaFits(w.expertCount) && request.arenaLimitBytes >= std::uint64_t{w.expertCount} * per && vram >= drafterCost + journal + besides && (vram - drafterCost - journal) / per < w.expertCount;
+        // The arena may lack a few of the experts that the card holds (docs/adr/0151).
+        const std::uint64_t     cached     = per > 0 && vram > drafterCost + journal ? (vram - drafterCost - journal) / per : 0, inArena = per > 0 ? std::min(reached, request.arenaLimitBytes / per) : 0;
+        const bool              draftsHere = request.deviceDrafts && per > 0 && readsHost && expertcache::coverAll(inArena, cached, w.expertCount) && arenaFits(inArena) && vram >= drafterCost + journal + besides && (vram - drafterCost - journal) / per < w.expertCount;
         if (request.drafter && a.drafter && plan.fits && draftsHere && take(vram, drafterCost)) {
             plan.drafter = true;
             if (journal > 0 && take(vram, journal)) add("Journal de la prédiction multi-tokens", Tier::vram, journal, "un instantané par proposition");

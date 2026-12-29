@@ -25,6 +25,6 @@ L'arène de tous les experts de Mistral 5 Nano (ADR 0113) en prend 44,6 Gio, et 
 
 ## Conséquences
 
-- Avec la limite par défaut du pilote, l'arène de Nano passe de 44,6 à environ 40 Gio sur cette machine. Elle ne tient plus tous les experts : le drafter n'est pas chargé (ADR 0122), et la carte ne garde plus les experts qu'elle lit. **La génération est plus lente** ; ce coût n'est pas encore mesuré.
+- Avec la limite par défaut du pilote, l'arène de Nano passe de 44,6 à environ 40 Gio sur cette machine. Elle ne tient plus tous les experts : le drafter n'est pas chargé (ADR 0122), et la carte ne garde plus les experts qu'elle lit. **La génération est plus lente** ; les mesures sont dans l'ADR 0151, qui en rend l'essentiel.
 - Une limite plus haute rend l'ancien plan. Avec `amdgpu`, elle vient du paramètre `pages_limit` du module `ttm`, en pages de 4 Kio ; il en faut environ 52 Gio pour Nano. LocalMind ne le change pas.
 - L'usage est relu au chargement, pas ensuite. Un autre programme qui prendrait ensuite plus que la marge n'est pas prévu.
