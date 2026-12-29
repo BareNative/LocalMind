@@ -181,6 +181,8 @@ or `LOCALMIND_MODELS`). An `HF_TOKEN` is passed on for gated repositories.
 When the routed experts do not all fit in memory, they are read with direct I/O, as the placement plan says;
 `--expert-ram <GiB>` sets the size of that arena for `--run` (0: leave the weight files memory-mapped). When memory allows, a
 discrete card reads the experts it lacks in such an arena, locked in memory: about 45 GiB with Mistral 5 Nano.
+The driver limits the memory that a card reaches, for all the programs together (half of it by default with `amdgpu`): LocalMind
+leaves an eighth of it to them, and then reads fewer experts there ([ADR 0150](docs/adr/0150-laisser-de-la-memoire-partagee-aux-autres-programmes.md)).
 
 `--vram <GiB>` limits the device memory `--run` gives to the weights; what does not fit stays on the CPU.
 

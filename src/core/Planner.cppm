@@ -30,6 +30,7 @@ struct Machine {
     bool          vramKnown = true;         // false: nothing told how much of the device memory is free
     std::uint64_t vramBytes = 0;            // usable now by LocalMind (free device memory)
     std::uint64_t ramBytes  = 0;            // usable now (available system memory)
+    std::uint64_t sharedBytes = UINT64_MAX; // of that memory, what a discrete card may still be given to read (hw::sharedRoom); no limit when unknown
     std::uint64_t ssdFreeBytes = 0;
     unsigned      cores = 0;
     double        ramGBps  = 0;             // memory bandwidth the CPU kernels read weights at

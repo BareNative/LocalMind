@@ -294,6 +294,23 @@ void missingOnTheDevice(const lm::model::ModelInfo& info, const Adapter& gpu) {
     if (chosen["expertArenaFromDriver"].asBool(false)) {
         std::printf("missing experts on %s: %.3f ms by the processor, %.3f ms over the link\n", gpu.name.c_str(), 1e3 * measured["processorSeconds"].asNumber(), 1e3 * measured["linkSeconds"].asNumber());
         expect(measured["linkSeconds"].asNumber() > 0 && (chosen["missingExperts"].asString() == "link") == faster, "nobody asked: the faster of the two, as measured at load");
+        // Memory that the driver has to share with the other programs is not taken beyond the room left there (docs/adr/0150).
+        options.deviceHostBytes = 1;
+        const auto bounded      = loadAsAsked(info, options);
+        expect(bounded->description()["expertArenaSlots"].asInt() > 0 && !bounded->description()["expertArenaFromDriver"].asBool(true), "without room in the memory shared with the device, the arena is in that of the process");
+        expect(feed(*bounded, ids) == reference, "with the same logits");
+        // Meant for the device, it takes what is left when that holds the experts the cache lacks.
+        options.deviceHostBytes      = 12 * 8192;
+        options.missingExperts       = MissingExperts::inPlace;
+        options.expertArenaForDevice = true;
+        const auto less              = loadAsAsked(info, options);
+        expect(less->description()["expertArenaFromDriver"].asBool(false) && less->description()["expertArenaSlots"].asInt() < bounded->description()["expertArenaSlots"].asInt(), "with a little less room, a smaller arena");
+        expect(feed(*less, ids) == reference, "and the same logits again");
+        options.drafter = options.drafterIfInPlace = true;
+        expect(!loadAsAsked(info, options)->description()["drafter"].asBool(true), "a drafter nobody asked for does not stay beside an arena that lacks experts");
+        options.drafter = options.drafterIfInPlace = false;
+        options.expertArenaForDevice = false;
+        options.deviceHostBytes      = UINT64_MAX;
         // An arena that only the device would read goes back when the processor computes them.
         options.missingExperts       = MissingExperts::processor;
         const auto             beside = loadAsAsked(info, options);

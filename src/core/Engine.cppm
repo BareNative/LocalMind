@@ -58,7 +58,7 @@ struct LoadOptions {
     std::uint64_t vramLimitBytes = 0;
     /// Load the drafter of multi-token prediction when the checkpoint has one.
     bool          drafter = false;
-    /// Nobody asked for it: it is dropped when the device turns out not to compute the experts its cache lacks (docs/adr/0122).
+    /// Nobody asked for it: it is dropped when the device turns out not to compute the experts its cache lacks, or not to reach them all (docs/adr/0122).
     bool          drafterIfInPlace = false;
     /// System memory for the routed experts that do not all fit in it: they are read from the weight files with direct I/O
     /// into an arena of this size (docs/adr/0013). 0: the weight files stay mapped, and the page cache is the RAM tier.
@@ -66,6 +66,8 @@ struct LoadOptions {
     /// That arena is only worth its memory where the device reads it (docs/adr/0114): without memory of its driver for the whole of it, the
     /// weight files stay mapped.
     bool          expertArenaForDevice = false;
+    /// Host memory that may be given to the card (hw::sharedRoom). A larger arena stays in the memory of the process, where the card does not read.
+    std::uint64_t deviceHostBytes = UINT64_MAX;
     /// The usage profile saved by earlier sessions, [moeLayer * experts + expert] (profile::Profile::weight): what it
     /// ranks high is kept in the expert caches in preference. Empty, or of another size: every expert starts equal.
     std::vector<float> expertProfile;

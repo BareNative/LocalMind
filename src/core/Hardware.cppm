@@ -306,8 +306,9 @@ std::vector<BackgroundLoad> backgroundLoads(const Inventory& inventory, const st
 std::vector<Gpu> enumerateVulkan();
 /// Why Vulkan shows no adapter (not built in, no loader, no driver); empty when it shows some.
 std::string vulkanUnavailable();
-/// Fills the memory budget (used / total) of the adapter from VK_EXT_memory_budget; false when not available.
-bool vulkanMemoryBudget(int vulkanIndex, std::uint64_t& deviceUsed, std::uint64_t& deviceBudget, std::uint64_t& sharedUsed);
+/// Fills the memory budget (used / total) of the adapter from VK_EXT_memory_budget; false when not available. `sharedBudget`: UINT64_MAX
+/// when all its memory is local to it.
+bool vulkanMemoryBudget(int vulkanIndex, std::uint64_t& deviceUsed, std::uint64_t& deviceBudget, std::uint64_t& sharedUsed, std::uint64_t* sharedBudget = nullptr);
 
 /// The process-wide Vulkan instance and one of its physical devices, as opaque handles (VkInstance, VkPhysicalDevice)
 /// for the compute backend; null when Vulkan is not available.
@@ -350,6 +351,18 @@ struct DeviceBudget {
 /// The device-local memory of the adapter that may be allocated now. Without VK_EXT_memory_budget the figure is unknown:
 /// memory is allocated up to `bound` to find out, and given back.
 DeviceBudget deviceBudget(int vulkanIndex, std::uint64_t bound = unknownBudgetBound);
+
+/// What LocalMind may hold of the `total` bytes of host memory that the card reaches, `used` of them taken; without limit when the total is
+/// unknown. All the programs share them, and the driver moves there what overflows the memory of the card: when nothing is left it refuses the
+/// commands of the desktop too, whose session ends (docs/adr/0150). An eighth stays free, and 4 GiB at least.
+constexpr std::uint64_t sharedRoom(std::uint64_t total, std::uint64_t used) {
+    if (total == 0) return UINT64_MAX;
+    const std::uint64_t taken = used + std::max(total / 8, std::uint64_t{4} << 30);
+    return total > taken ? total - taken : 0;
+}
+
+/// sharedRoom() of the adapter as its driver counts now, what this process took included; without limit when nothing tells.
+std::uint64_t sharedLeft(int vulkanIndex);
 
 // --- Host memory the device reads, imported (VK_EXT_external_memory_host) or allocated by the driver, in Gpu.cpp -----
 

@@ -183,6 +183,8 @@ Wenn nicht alle gerouteten Experten in den Speicher passen, werden sie gemäß d
 gelesen; `--expert-ram <GiB>` legt die Größe dieser Arena für `--run` fest (0: Gewichtsdateien bleiben in den Speicher
 eingeblendet). Reicht der Speicher, liest eine dedizierte Grafikkarte die ihr fehlenden Experten aus einer solchen, im
 Speicher gesperrten Arena: rund 45 GiB bei Mistral 5 Nano.
+Der Treiber begrenzt den Speicher, den eine Karte erreicht, für alle Programme zusammen (mit `amdgpu` standardmäßig die
+Hälfte): LocalMind lässt ihnen ein Achtel davon und liest dort dann weniger Experten ([ADR 0150](adr/0150-laisser-de-la-memoire-partagee-aux-autres-programmes.md)).
 
 `--vram <GiB>` begrenzt den Gerätespeicher, den `--run` für die Gewichte nutzt; was nicht hineinpasst, bleibt auf der CPU.
 
