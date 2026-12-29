@@ -778,6 +778,10 @@ const std::uint32_t groupedCoopmatFoursCode[] = {
                 if (step.pipeline != VK_NULL_HANDLE) vkDestroyPipeline(device, step.pipeline, nullptr);
                 if (step.module != VK_NULL_HANDLE) vkDestroyShaderModule(device, step.module, nullptr);
             }
+            for (const Recurrence& other : otherRecurrences) {
+                vkDestroyPipeline(device, other.step.pipeline, nullptr);
+                vkDestroyShaderModule(device, other.step.module, nullptr);
+            }
             for (auto& arena : expertArenas)
                 if (!arena.ofHost) destroy(arena.buffer);
             destroy(passing.buffer);
@@ -2343,15 +2347,27 @@ const std::uint32_t groupedCoopmatFoursCode[] = {
             }
             return true;
         }
+        bool openRecurrence(StepShader& step, std::uint32_t lanes, std::uint32_t columns, std::uint32_t updates) { return openSubgroupStep(step, gdpRecurWideCode, sizeof gdpRecurWideCode, lanes, columns, 0, updates); }
+        /// The recurrence over whole subgroups, for keys of `columns` times their size and `updates` of the memory per token: its loops are
+        /// unrolled, so that a token waits once for all that it loads (docs/adr/0165). Other shapes than the usual one are opened when first met.
+        /// None when the driver refuses it: gdp_recur.comp takes them all.
+        VkPipeline recurrenceOf(std::uint32_t columns, std::uint32_t updates) {
+            if (columns == usualColumns && updates == usualUpdates) return coopmatStep[3].pipeline;
+            const auto known = std::ranges::find_if(otherRecurrences, [&](const Recurrence& r) { return r.columns == columns && r.updates == updates; });
+            if (known != otherRecurrences.end()) return known->step.pipeline;
+            StepShader step;
+            if (!openRecurrence(step, subgroupLanes, columns, updates)) closeMatrixProduct(step);   // kept as refused: a shape never changes its shader
+            return otherRecurrences.emplace_back(columns, updates, step).step.pipeline;
+        }
         /// The pipelines of the cooperative matrix products. A driver that refuses one leaves the device without any, but for that of the whole
         /// numbers, which the others do without.
         void openMatrixProducts(std::uint32_t subgroup, bool sums, bool wholes) {
-            const std::uint32_t* const code[4]  = {coopmatBf16Code, coopmatFp8Code, coopmatInt8Code, gdpRecurWideCode};
-            const std::size_t          bytes[4] = {sizeof coopmatBf16Code, sizeof coopmatFp8Code, sizeof coopmatInt8Code, sizeof gdpRecurWideCode};
+            const std::uint32_t* const code[3]  = {coopmatBf16Code, coopmatFp8Code, coopmatInt8Code};
+            const std::size_t          bytes[3] = {sizeof coopmatBf16Code, sizeof coopmatFp8Code, sizeof coopmatInt8Code};
             bool                       opened   = true;
             for (std::size_t k = 0; k < (sums ? 4 : 3) && opened; ++k) {
                 if (k == 2 && !wholes) continue;
-                opened = openSubgroupStep(coopmatStep[k], code[k], bytes[k], subgroup);
+                opened = k == 3 ? openRecurrence(coopmatStep[k], subgroup, usualColumns, usualUpdates) : openSubgroupStep(coopmatStep[k], code[k], bytes[k], subgroup);
                 for (std::uint32_t shape = 1; shape < 4 && k < 3 && opened; ++shape)
                     opened = openSubgroupStep(widerStep[k][shape - 1], code[k], bytes[k], subgroup, shape % 2 != 0 ? 64 : 32, 0, shape >= 2 ? tallRows : 16, shape >= 2 ? tallAhead : 1);
                 if (k == 2 && !std::exchange(opened, true)) {
@@ -2368,6 +2384,8 @@ const std::uint32_t groupedCoopmatFoursCode[] = {
             for (auto& ofKind : widerStep)
                 for (StepShader& step : ofKind) closeMatrixProduct(step);
         }
+#else
+        VkPipeline recurrenceOf(std::uint32_t, std::uint32_t) const { return VK_NULL_HANDLE; }   // subgroupLanes stays 0: never asked for
 #endif
         struct Store {
             Buffer      buffer;
@@ -3122,8 +3140,9 @@ const std::uint32_t groupedCoopmatFoursCode[] = {
                 apart(read, {memory});
                 order(recording, {memory, query, written, taken, logits}, {memory, read});
                 // The shapes alone decide, never the tokens: the two shaders do not give the same bits.
-                if (subgroupLanes != 0 && z.keyDim % subgroupLanes == 0 && z.keyDim <= 8 * subgroupLanes && z.valueDim % 4 == 0) {
-                    dispatchGroups(recording, coopmatStep[3].pipeline, m.arena, {z.heads, z.keyDim, z.valueDim, z.updates, m.wordOffset, at[0], at[1], at[2], at[3], decay, beta, at[5], step.tokens, at[6], at[7]},
+                const bool wide = subgroupLanes != 0 && z.keyDim % subgroupLanes == 0 && z.keyDim <= 8 * subgroupLanes && z.valueDim % 4 == 0 && z.updates > 0;
+                if (const VkPipeline by = wide ? recurrenceOf(z.keyDim / subgroupLanes, z.updates) : VK_NULL_HANDLE; by != VK_NULL_HANDLE) {
+                    dispatchGroups(recording, by, m.arena, {z.heads, z.keyDim, z.valueDim, z.updates, m.wordOffset, at[0], at[1], at[2], at[3], decay, beta, at[5], step.tokens, at[6], at[7]},
                                    z.heads * z.valueDim / 4);
                     return;
                 }
@@ -3506,6 +3525,12 @@ const std::uint32_t groupedCoopmatFoursCode[] = {
         static constexpr std::uint32_t   tallAhead = 4;              // tiles of BF16, or pairs of tiles of bytes, that such a workgroup loads together: a line of cache of the weights (docs/adr/0163)
         bool                             pairs = true;   // whether grouped_coopmat decodes its weights together, where it can
         std::uint32_t                    matrixLanes = 0;             // the invocations of a subgroup of the cooperative matrices; 0: none
+        static constexpr std::uint32_t   usualColumns = 2, usualUpdates = 3;   // of the recurrence of Mistral 5 Nano, on subgroups of 64
+        struct Recurrence {
+            std::uint32_t columns, updates;
+            StepShader    step;
+        };
+        std::vector<Recurrence>          otherRecurrences;   // of other shapes
         std::uint32_t                    subgroupLanes = 0;           // the invocations of a subgroup of those
         std::uint32_t                    tilesFromOf[3] = {Program::tilesFrom, Program::tilesFrom, Program::tilesFrom};   // BF16, FP8, whole numbers: the fewest tokens of a tile; 0: never
         StepShader                       roundStep, quantStep, convolveStep, recurStep, gateStep, mixStep, writeStep, normStep, exactNormStep, activationStep, addStep, rowsStep, layerStep, scoreStep, topStep, attendStep, blockQuantStep, routeStep, mixExpertsStep, expertStep, groupedStep, groupedWideStep, groupedFoursStep, argsStep, matmulStep, encoderAttendStep;   // groupedWideStep: grouped_coopmat, if the driver has its types; groupedFoursStep: the same with PAIRS
