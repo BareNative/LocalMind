@@ -1481,13 +1481,16 @@ void groupedExperts(lm::compute::Device& device, bool pairs = true, std::vector<
 const Scenario gpuGroupedExperts{"Experts grouped by token in a GPU program give each token the bits it has alone", [] {
     given("every Vulkan adapter, experts in its cache and in the memory of the host, and tokens that share them", [] {
         then("a token gets the same bits whatever it is grouped with", [&] { onEveryAdapter([](lm::compute::Device& device) { groupedExperts<24, 64, 96, 70>(device); }); });
-        then("nor whether their weights are decoded two at a time, where the device can", [&] {
+        then("nor whether their weights are decoded several at a time, where the device can", [&] {
             std::vector<std::vector<float>> byPairs, oneByOne;
             onEveryAdapter([&](lm::compute::Device& device) {
                 groupedExperts<24, 64, 96, 70>(device, true, &byPairs.emplace_back());
-                std::printf("grouped experts: decoded %s\n", device.pairsExperts() ? "by pairs" : "one by one");
+                std::printf("grouped experts: decoded %s\n", device.pairsExperts() ? "together" : "one by one");
             });
             onEveryAdapter([&](lm::compute::Device& device) { groupedExperts<24, 64, 96, 70>(device, false, &oneByOne.emplace_back()); });
+            // Sizes that let the device read four groups of columns ahead.
+            onEveryAdapter([&](lm::compute::Device& device) { groupedExperts<24, 128, 256, 70>(device, true, &byPairs.emplace_back()); });
+            onEveryAdapter([&](lm::compute::Device& device) { groupedExperts<24, 128, 256, 70>(device, false, &oneByOne.emplace_back()); });
             expect(byPairs == oneByOne, "the same bits either way, on every adapter");
         });
         then("nor how many times the room of the experts of the host is filled", [&] { onEveryAdapter([](lm::compute::Device& device) { groupedExperts<150, 64, 96, 70>(device); }); });

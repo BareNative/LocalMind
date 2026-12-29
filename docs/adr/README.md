@@ -158,7 +158,7 @@ qui suit les choix existants n'en demande pas.
 | [0137](0137-enregistrer-la-suite-d-un-bloc-pendant-le-precedent.md) | Enregistrer la suite d'un bloc pendant que la carte calcule le précédent | proposée |
 | [0138](0138-une-plage-pour-des-etapes-regulieres.md) | Une seule plage pour des étapes côte à côte et régulières | proposée |
 | [0139](0139-ne-reserver-que-peu-de-memoire-partagee.md) | Ne réserver que peu de mémoire partagée dans les produits du prompt | proposée |
-| [0140](0140-decoder-les-poids-d-un-expert-deux-par-deux.md) | Décoder les poids d'un expert deux par deux | proposée |
+| [0140](0140-decoder-les-poids-d-un-expert-deux-par-deux.md) | Décoder les poids d'un expert deux par deux | remplacée par 0164 |
 | [0141](0141-de-grandes-reserves-d-experts.md) | De grandes réserves d'experts | proposée |
 | [0142](0142-garder-les-commandes-d-une-passe-a-l-autre.md) | Garder les commandes d'une passe à l'autre | proposée |
 | [0143](0143-attendre-moins-dans-l-attention-et-le-routeur.md) | Attendre moins dans l'attention et le routeur | proposée |
@@ -182,3 +182,4 @@ qui suit les choix existants n'en demande pas.
 | [0161](0161-envoyer-une-fois-les-plongements-d-un-prompt.md) | Envoyer une seule fois les plongements d'un prompt | proposée |
 | [0162](0162-croiser-plusieurs-lignes-de-tuiles-dans-les-produits-d-un-prompt.md) | Croiser plusieurs lignes de tuiles dans les produits d'un prompt | proposée |
 | [0163](0163-lire-les-poids-et-les-entrees-par-lignes-de-cache-entieres.md) | Lire les poids et les entrées par lignes de cache entières | proposée |
+| [0164](0164-decoder-les-experts-d-un-prompt-par-quatre.md) | Décoder les experts d'un prompt par quatre et lire plusieurs tours d'avance | proposée |

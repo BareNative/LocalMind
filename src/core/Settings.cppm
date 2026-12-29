@@ -158,10 +158,10 @@ const std::vector<Setting>& all() {
         s.push_back({.id = "wholeTrunk", .label = "Attention et tête sur un octet", .description = "Arrondir sur la carte les matrices que le modèle garde en BF16 : la moitié de la place, une génération plus rapide, des réponses un peu différentes. Désactivé : les valeurs du modèle.",
                      .type = Type::boolean, .results = Results::different, .part = Part::vram, .fallback = defaultWholeTrunk, .needsGpu = true, .needsExperts = true,
                      .flag = "whole-trunk", .flagHelp = "on or off: round the BF16 matrices of the trunk to one byte per weight on the device (Vulkan; faster, the outputs differ; default: on)"});
-        s.push_back({.id = "pairedExperts", .label = "Experts décodés par paires", .description = "Pendant la lecture d'un prompt, décoder les poids des experts deux par deux sur le GPU : plus rapide sur certaines cartes, plus lent ou impossible sur d'autres. auto : mesuré au chargement.",
+        s.push_back({.id = "pairedExperts", .label = "Experts décodés ensemble", .description = "Pendant la lecture d'un prompt, décoder les poids des experts plusieurs à la fois sur le GPU : plus rapide sur certaines cartes, plus lent ou impossible sur d'autres. auto : mesuré au chargement.",
                      .type = Type::choice, .part = Part::gpu, .fallback = "auto", .choices = {"auto", "on", "off"}, .needsGpu = true, .needsExperts = true,
                      .dependsOn = "device", .dependsOff = "cpu",
-                     .flag = "paired-experts", .flagHelp = "auto, on or off: decode the weights of the experts of a prompt two at a time\n (Vulkan, where the adapter can; default: measured at load)",
+                     .flag = "paired-experts", .flagHelp = "auto, on or off: decode the weights of the experts of a prompt several at a time\n (Vulkan, where the adapter can; default: measured at load)",
                      .use = Use::prompt});
         s.push_back({.id = "devicePrograms", .label = "Programmes GPU", .description = "Enchaîner sur le GPU les étapes d'une sous-couche en une soumission, au lieu de n'y faire que les produits.",
                      .type = Type::boolean, .results = Results::tolerance, .part = Part::gpu, .fallback = true, .needsGpu = true, .needsExperts = true,
