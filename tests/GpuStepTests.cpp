@@ -1129,6 +1129,20 @@ void stepSpeed(lm::compute::Device& device) {
     const lm::compute::CacheAt keyRows{take(positions * width / 4), take(positions * 2)}, indexRows{take(positions * indexWidth / 4), take(positions)};
     const auto scoresAt = take(positions), attendAt = take(queryHeads * (positions + 1)), attendedAt = take(queryHeads * width),
                topAt = take(lm::compute::Program::topKScratch(positions)), selectedAt = take(positions), routedAt = take(3 * chosen), hiddenAt = take(chosen * hidden), outputsAt = take(chosen * latent), listAt = take(lm::compute::Program::routedScratch(chosen)), expertsAt = take(layers * 3 * chosen);
+    constexpr std::uint32_t tallRows = 9216;
+    const auto              productAt = take(8 * tallRows);
+    std::vector<lm::compute::MatrixId> wholeIds, halfIds;
+    {
+        const auto                weights = halves(random, std::size_t{tallRows} * dim, 0.5F);
+        std::vector<std::int8_t>  numbers(weights.size());
+        std::vector<std::uint8_t> exponents(weights.size() / 32);
+        for (auto& n : numbers) n = static_cast<std::int8_t>(static_cast<int>(random() % 255) - 127);
+        for (auto& e : exponents) e = static_cast<std::uint8_t>(115 + random() % 4);
+        for (int i = 0; i < 3; ++i) {
+            halfIds.push_back(device.addMatrix(weights.data(), tallRows, dim));
+            if (device.takesWhole8()) wholeIds.push_back(device.addMatrixWhole8(numbers.data(), exponents.data(), tallRows, dim));
+        }
+    }
     device.reserveWorkingMemory(at);
     const auto               values = drawn(random, inputs, 1.0F);
     const float              factors[3] = {0.7F, 0.2F, 0.4F}, retention[3] = {0.8F, 0.6F, 0.9F};
@@ -1171,6 +1185,13 @@ void stepSpeed(lm::compute::Device& device) {
         std::printf("  %-24s %7.2f us, digest %016llx\n", name, 1e6 * best / times, static_cast<unsigned long long>(digest));
         expect(std::ranges::all_of(got, [](float f) { return std::isfinite(f); }), "the values are finite");
     };
+    // A few tokens of a pass, which read the weights once: three matrices in turn, more than the last cache of a card holds.
+    for (const std::uint32_t tokens : {1U, 2U, 4U, 8U})
+        for (const bool whole : {false, true}) {
+            if (whole && !device.takesWhole8()) continue;
+            measure((std::string(whole ? "whole numbers, tokens " : "BF16, tokens ") + std::to_string(tokens)).c_str(), productAt, tokens * tallRows,
+                    [&, turn = 0U](auto& p) mutable { p.matmat((whole ? wholeIds : halfIds)[turn++ % 3], streamsAt, productAt, tokens); });
+        }
     measure("mixStreams", otherAt, dim, [&](auto& p) { p.mixStreams(streamsAt, factors, otherAt, dim); });
     measure("writeStreams", streamsAt, 3 * dim, [&](auto& p) { p.writeStreams(valuesAt, factors, retention, streamsAt, dim); });
     measure("rmsNorm", otherAt, dim, [&](auto& p) { p.rmsNorm(gainId, valuesAt, otherAt, partialsAt, dim, 1e-5F); });
@@ -1526,6 +1547,19 @@ void productsOfSeveralTokens(lm::compute::Device& device) {
             else expect(std::ranges::all_of(given, [](float v) { return v == 0.0F; }), "and none once its flag is set");
         }
 
+    {   // columns that are no whole number of sixteen
+        constexpr std::uint32_t narrow = 184, tokens = 7;
+        const auto              id = device.addMatrix(weights.data(), rows, narrow);
+        const auto              one = perToken(id, tokens, narrow, rows);
+        std::vector<float>      given(one.size(), 1.0F);
+        Program                 program;
+        program.upload(x.data(), xAt, narrow * tokens);
+        program.matmat(id, xAt, yAt, tokens);
+        program.download(yAt, given.data(), rows * tokens);
+        device.run(program);
+        expect(same(one, given), "the bits of a product per token whatever the width");
+    }
+
     // Matrices of more than a mebibyte: an adapter limited to bindings of that size holds them in several runs of rows.
     for (int k = 0; k < 2; ++k) {
         const auto         one = perToken(tall[k], tallTokens, columns, tallRows[k]);
@@ -1596,6 +1630,13 @@ void reorderedProducts(lm::compute::Device& device) {
                 for (std::uint32_t t = 0; t < n; ++t) alike = alike && same(row(all, first + t, rows + 5), row(part, t, rows + 5));
             }
             expect(alike, "a token has the same bits in any chunk, alone included");
+            {   // a few tokens, in the order of matvec: they read the weights once
+                constexpr std::uint32_t few  = 7;
+                const auto              seven = products(0, few, 5, false, false);
+                bool                    each  = true;
+                for (std::uint32_t t = 0; t < few; ++t) each = each && same(row(seven, t, rows + 5), row(products(t, 1, 5, false, false), 0, rows + 5));
+                expect(each, "a few tokens together have the bits of each alone");
+            }
             {   // products of the same inputs one after the other, then of inputs written in between, at the same place
                 constexpr std::uint32_t few = 40;
                 const std::uint32_t     out = rows + 5, size = out * few;

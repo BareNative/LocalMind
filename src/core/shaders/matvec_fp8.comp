@@ -63,6 +63,32 @@ void main() {
     const uint begin = min(pairs, me * share), end = min(pairs, begin + share);
     const uint blocks    = p.columns / 32u;
     const uint scaleBase = p.weightOffset + p.rows * (p.columns / 4u);
+    if (inTurn && TOKENS > 1u) {
+        // The inputs of the tokens weigh four times the codes of a row for each of them: an invocation loads them once for all its rows. No
+        // branch stands between the loads and the sums (docs/adr/0117): rows past the end are computed as the last one.
+        precise float sum[ROWS * TOKENS];
+        for (uint i = 0u; i < ROWS * TOKENS; ++i) sum[i] = 0.0;
+        const uint most = p.rows - p.skipped - 1u;
+        for (uint i = me; i < p.columns / 16u; i += 64u) {
+            float held[16u * TOKENS];
+            uvec4 sixteen[ROWS];
+            uint  scales[ROWS];
+            for (uint t = 0u; t < TOKENS; ++t)
+                for (uint c = 0u; c < 16u; ++c) held[t * 16u + c] = x[p.inputOffset + t * p.inputStride + 16u * i + c];
+            for (uint r = 0u; r < ROWS; ++r) sixteen[r] = w4[(p.weightOffset + min(firstRow + r, most) * (p.columns / 4u)) / 4u + i];
+            for (uint r = 0u; r < ROWS; ++r) scales[r] = w[scaleBase + (min(firstRow + r, most) * blocks + i / 2u) / 4u];
+            for (uint r = 0u; r < ROWS; ++r) {
+                const float scale = uintBitsToFloat(((scales[r] >> (((min(firstRow + r, most) * blocks + i / 2u) % 4u) * 8u)) & 0xFFu) << 23u);
+                for (uint k = 0u; k < 8u; ++k) {
+                    const uint codes = sixteen[r][k / 2u] >> ((k & 1u) * 16u);
+                    const float w0 = value(codes & 0xFFu) * scale, w1 = value((codes >> 8u) & 0xFFu) * scale;
+                    for (uint t = 0u; t < TOKENS; ++t) sum[r * TOKENS + t] += w0 * held[t * 16u + 2u * k] + w1 * held[t * 16u + 2u * k + 1u];
+                }
+            }
+        }
+        for (uint i = 0u; i < ROWS * TOKENS; ++i) partial[i * 64u + me] = sum[i];
+    }
+    else
     for (uint r = 0u; r < rows; ++r) {
         const uint base  = p.weightOffset + (firstRow + r) * (p.columns / 4u);
         const uint first = (firstRow + r) * blocks;   // the scale byte of the row's first block
