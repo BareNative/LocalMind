@@ -520,6 +520,24 @@ const Scenario largestLogit{"The most likely token is the first of the largest l
     });
 }};
 
+const Scenario repeats{"A passage already read proposes what followed it", [] {
+    given("tokens read, some of them twice", [&] {
+        then("what followed the latest of the longest passages comes, more of it after a longer one", [&] {
+            using Ids       = std::vector<std::int32_t>;
+            const auto next = [](const Ids& read, std::int32_t id, std::size_t most = 3) { return lm::engine::afterRepeat(read, id, most, 1000); };
+            expect(next({1, 2, 3, 4, 50, 51, 52, 1, 2, 3}, 4) == Ids{50}, "one token after four that are the same");
+            expect(next({9, 1, 2, 3, 4, 50, 51, 52, 9, 1, 2, 3}, 4) == Ids{50, 51}, "two after five");
+            expect(next({8, 9, 1, 2, 3, 4, 50, 51, 52, 53, 8, 9, 1, 2, 3}, 4) == Ids{50, 51, 52}, "three after six, as many as asked");
+            expect(next({8, 9, 1, 2, 3, 4, 50, 51, 52, 53, 8, 9, 1, 2, 3}, 4, 1) == Ids{50}, "and no more");
+            expect(next({1, 2, 3, 4, 50, 60, 2, 3}, 4).empty() && next({}, 4).empty() && next({4, 4, 4}, 4).empty(), "nothing after fewer than four");
+            expect(next({1, 2, 3, 4, 50, 1, 2, 3, 4, 60, 1, 2, 3}, 4) == Ids{60}, "the latest passage, of two as long");
+            expect(next({7, 1, 2, 3, 4, 50, 51, 1, 2, 3, 4, 60, 7, 1, 2, 3}, 4) == Ids{50, 51}, "the longest, wherever it is");
+            expect(next({5, 5, 5, 5, 5, 5}, 5) == Ids{5, 5, 5} && next({5, 6, 5, 6, 5, 6, 5}, 6) == Ids{5, 6, 5}, "a passage goes on into itself");
+            expect(next({8, 9, 1, 2, 3, 4, 50, 1000, 52, 8, 9, 1, 2, 3}, 4) == Ids{50}, "not the pieces of an image");
+        });
+    });
+}};
+
 const Scenario likelihood{"The probability of the most likely token is that of the softmax", [] {
     given("logits of every length around the lanes of the sum, spread or close, and one that is not a number", [&] {
         then("it is the one that std::exp gives, to a few millionths", [&] {
@@ -572,6 +590,16 @@ const Scenario acceptanceRule{"The acceptance rule keeps the distribution of the
                 expect(worst < 0.006, "the frequencies are those of the trunk");
                 expect(accepted > 0 && accepted < draws, "some proposals are accepted and some refused");
             }
+            {   // a token copied from an earlier passage is proposed for certain
+                const auto          target = lm::engine::distribution(trunkLogits, {.temperature = 1.0F});
+                std::mt19937_64     random(11);
+                std::vector<double> seen(trunkLogits.size(), 0);
+                constexpr int       draws = 200000;
+                for (int i = 0; i < draws; ++i) seen[static_cast<std::size_t>(lm::engine::speculate(1, {.candidates = {{1.0F, 1}}, .total = 1}, target, random).token)] += 1.0 / draws;
+                double worst = 0;
+                for (std::size_t t = 0; t < seen.size(); ++t) worst = std::max(worst, std::fabs(seen[t] - target.probability(static_cast<std::int32_t>(t))));
+                expect(worst < 0.006, "the frequencies are those of the trunk after a proposal made for certain too");
+            }
             lm::engine::SamplingOptions greedy;
             greedy.temperature = 0;
             std::mt19937_64 random(7), untouched(7);
@@ -599,6 +627,21 @@ const Scenario tinySpeculation{"Greedy generation is the same with and without m
             engine->reset();
             const auto drafted = ask(*engine, question, 24);
             expect(drafted.ids == reference.ids && drafted.stats.draftedTokens > 0, "with the drafter of the checkpoint");
+            {   // what followed a token the last time it came: seldom right, and often proposed
+                const auto alone = ask(*plain, question, 120);
+                for (const bool copies : {true, false}) {
+                    lm::engine::SamplingOptions options;
+                    options.temperature  = 0;
+                    options.draftRepeats = copies;
+                    options.repeatLength = 1;
+                    engine->reset();
+                    const auto reply = ask(*engine, question, 120, options);
+                    std::printf("repeats: %llu tokens proposed from what was read, %llu of %llu proposals accepted\n", static_cast<unsigned long long>(reply.stats.repeatedTokens),
+                                static_cast<unsigned long long>(reply.stats.acceptedTokens), static_cast<unsigned long long>(reply.stats.draftedTokens));
+                    expect(reply.ids == alone.ids, "with repeats or without, the tokens of the trunk alone");
+                    expect((reply.stats.repeatedTokens > 0) == copies && reply.stats.repeatedTokens <= reply.stats.draftedTokens, "they are proposed as the setting says, and count among the proposals");
+                }
+            }
 
             // Proposals taken from the reference: all right, then right up to a depth that changes from one pass to the next.
             const auto promptTokens = static_cast<std::size_t>(reference.stats.promptTokens);

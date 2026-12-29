@@ -116,11 +116,15 @@ struct SamplingOptions {
     /// With a drafter: how many tokens it proposes before each pass of the trunk (at most its depth; 0: none). The generation
     /// is distributed as without it, and with temperature 0 is the same, only faster or slower.
     std::uint32_t draftTokens = settings::defaultDraftTokens;
+    /// Where the text repeats itself, what followed the first time is proposed in place of what the drafter would (afterRepeat()).
+    bool draftRepeats = true;
+    /// How many tokens have to come again before that. For the tests, whose small model never repeats four of them.
+    std::uint32_t repeatLength = 4;
     /// Judges every proposal of the drafter, even one that will probably be refused: for the tests, as it costs time.
     bool draftUnlikely = false;
     /// Threads of the CPU kernels while the prompt is read; 0: those of the rest. What is computed does not change.
     unsigned      promptThreads = 0;
-    /// For tests, with temperature 0: may replace what the drafter proposed before the trunk judges it.
+    /// For tests, with temperature 0: may replace what the drafter proposed before the trunk judges it. Repeats are then not proposed.
     std::function<void(std::vector<std::int32_t>&)> reviseDraft;
 };
 
@@ -159,6 +163,7 @@ struct Stats {
     std::uint64_t attentionCacheBytes = 0, indexerRuns = 0, selectionFaults = 0;
     // Multi-token prediction: tokens the drafter proposed to the trunk, those the trunk accepted, and the time the drafter took.
     std::uint64_t draftedTokens = 0, acceptedTokens = 0;
+    std::uint64_t repeatedTokens = 0;   // of the proposed ones, those copied from an earlier passage
     double        draftSeconds = 0;
     std::string   stopReason;               // eos, length, cancelled
     // Temporary buffers of the session (lm.scratch): the most held at once since the load, what alignment added to it, and
@@ -190,6 +195,9 @@ std::size_t  placeOfLargest(std::span<const float> values);
 /// The probability of the most likely token, to a few millionths: what the drafter goes on or stops by, once per proposal.
 double       likelihoodOfBest(std::span<const float> logits);
 std::int32_t draw(const Distribution& from, std::mt19937_64& random);
+/// What followed the last tokens of `read`, then `next`, the last time they came: at most `most` tokens, none unless `least` of them are
+/// the same, then one, and one more for each that is the same beyond those. Only ids below `vocabulary`: the others are pieces of images.
+std::vector<std::int32_t> afterRepeat(std::span<const std::int32_t> read, std::int32_t next, std::size_t most, std::size_t vocabulary, std::size_t least = 4);
 
 /// The verdict of the trunk on one drafted token (docs/spec, F.6). Accepted: `token` is the drafted one. Refused: `token`
 /// takes its place, and what was drafted after it is dropped.

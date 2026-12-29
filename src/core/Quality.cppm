@@ -317,7 +317,7 @@ Policy policyOf(const settings::Values& reference, const settings::Values& candi
         const std::string id(setting.id);
         if (reference.get(id).dump() == candidate.get(id).dump() || setting.results == settings::Results::identical) continue;
         changed     = true;
-        onlyDrafter = onlyDrafter && (id == "mtp" || id == "draftTokens");
+        onlyDrafter = onlyDrafter && (id == "mtp" || id == "draftTokens" || id == "draftRepeats");
     }
     return !changed ? Policy::identical : onlyDrafter ? Policy::sameTokens : Policy::margins;
 }

@@ -128,6 +128,11 @@ const std::vector<Setting>& all() {
                      .needsDrafter = true, .dependsOn = "mtp", .dependsOff = "off",
                      .flag = "draft-tokens", .flagHelp = "tokens the drafter proposes before each pass (0 to 3)",
                      .use = Use::generation, .tries = {1, 2}});
+        s.push_back({.id = "draftRepeats", .label = "Reprise des passages déjà lus", .description = "Quand les derniers tokens ont déjà été lus dans le même ordre, proposer ce qui les suivait plutôt que d'interroger la petite tête. Le modèle vérifie toujours.",
+                     .type = Type::boolean, .results = Results::tolerance, .part = Part::cpu, .fallback = true, .reload = false,
+                     .needsDrafter = true, .dependsOn = "mtp", .dependsOff = "off",
+                     .flag = "draft-repeats", .flagHelp = "on or off: where the text repeats itself, propose what followed the first time",
+                     .use = Use::generation, .tries = {false}});
         s.push_back({.id = "prefetch", .label = "Experts lancés avant le mélangeur", .description = "Démarrer les experts routés d'un bloc pendant que son attention calcule.",
                      .type = Type::boolean, .part = Part::cpu, .fallback = true, .needsExperts = true,
                      .flag = "no-prefetch", .flagValue = false, .flagHelp = "start the routed experts after the mixer of their block, not beside it",
