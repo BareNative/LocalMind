@@ -14,7 +14,7 @@ L'arène de tous les experts de Mistral 5 Nano (ADR 0113) en prend 44,6 Gio, et 
 
 - **LocalMind prend au plus ce que les autres programmes laissent de cette mémoire, moins une marge** : un huitième du total, et 4 Gio au moins. C'est la règle déjà suivie pour la mémoire vive.
 - **Le plan réduit l'arène à cette borne**, et le dit dans une note. Si la borne ne suffit pas aux experts que la carte n'a pas, il n'y a pas d'arène pour la carte.
-- **Le moteur vérifie la même borne avant d'allouer.** Une arène plus grande demandée par `--expert-ram` reste dans la mémoire du processus, où la carte ne lit pas.
+- **Le moteur relit l'usage et vérifie la même borne juste avant d'allouer.** L'arène prévue par le plan est réduite s'il le faut, tant qu'elle tient les experts que la carte n'a pas. Une arène plus grande demandée par `--expert-ram` reste dans la mémoire du processus, où la carte ne lit pas.
 - Quand le pilote ne dit pas le total, rien n'est borné, comme avant.
 
 ## Alternatives écartées
@@ -27,4 +27,4 @@ L'arène de tous les experts de Mistral 5 Nano (ADR 0113) en prend 44,6 Gio, et 
 
 - Avec la limite par défaut du pilote, l'arène de Nano passe de 44,6 à environ 40 Gio sur cette machine. Elle ne tient plus tous les experts : le drafter n'est pas chargé (ADR 0122), et la carte ne garde plus les experts qu'elle lit. **La génération est plus lente** ; ce coût n'est pas encore mesuré.
 - Une limite plus haute rend l'ancien plan. Avec `amdgpu`, elle vient du paramètre `pages_limit` du module `ttm`, en pages de 4 Kio ; il en faut environ 52 Gio pour Nano. LocalMind ne le change pas.
-- La marge est lue au chargement. Un autre programme qui prendrait ensuite plus que la marge n'est pas prévu.
+- L'usage est relu au chargement, pas ensuite. Un autre programme qui prendrait ensuite plus que la marge n'est pas prévu.

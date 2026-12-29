@@ -1652,7 +1652,14 @@ namespace {
         }
 
         // After the device, whose driver may give the memory of the arena.
-        if (options.expertArenaBytes > 0 && !usage.empty()) openStore(info, options.expertArenaBytes, options.expertArenaForDevice, options.deviceHostBytes);
+        if (options.expertArenaBytes > 0 && !usage.empty()) {
+            std::uint64_t arena = options.expertArenaBytes, reachable = options.deviceHostBytes;
+            // Counted again: the plan came before the device was opened, and other programs take of it too.
+            if (device && reachable != UINT64_MAX) reachable = std::min(reachable, hw::sharedLeft(options.gpu));
+            // A little less than planned still does, down to the experts that the device lacks.
+            if (options.expertArenaForDevice && reachable >= (usage.size() * g.experts - std::min(usage.size() * g.experts, cache.slots())) * bytesPerExpert()) arena = std::min(arena, reachable);
+            openStore(info, arena, options.expertArenaForDevice, reachable);
+        }
         settleMissingExperts(options.missingExperts);
         settlePairedExperts(options.pairedExperts);
         if (options.expertArenaForDevice && store && missingExperts != MissingExperts::inPlace) {   // the device does not read there: that memory is better used elsewhere

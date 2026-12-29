@@ -307,7 +307,7 @@ std::vector<Gpu> enumerateVulkan();
 /// Why Vulkan shows no adapter (not built in, no loader, no driver); empty when it shows some.
 std::string vulkanUnavailable();
 /// Fills the memory budget (used / total) of the adapter from VK_EXT_memory_budget; false when not available.
-bool vulkanMemoryBudget(int vulkanIndex, std::uint64_t& deviceUsed, std::uint64_t& deviceBudget, std::uint64_t& sharedUsed);
+bool vulkanMemoryBudget(int vulkanIndex, std::uint64_t& deviceUsed, std::uint64_t& deviceBudget, std::uint64_t& sharedUsed, std::uint64_t* sharedBudget = nullptr);
 
 /// The process-wide Vulkan instance and one of its physical devices, as opaque handles (VkInstance, VkPhysicalDevice)
 /// for the compute backend; null when Vulkan is not available.
@@ -359,6 +359,9 @@ constexpr std::uint64_t sharedRoom(std::uint64_t total, std::uint64_t used) {
     const std::uint64_t taken = used + std::max(total / 8, std::uint64_t{4} << 30);
     return total > taken ? total - taken : 0;
 }
+
+/// sharedRoom() of the adapter as its driver counts now, what this process took included; without limit when nothing tells.
+std::uint64_t sharedLeft(int vulkanIndex);
 
 // --- Host memory the device reads, imported (VK_EXT_external_memory_host) or allocated by the driver, in Gpu.cpp -----
 

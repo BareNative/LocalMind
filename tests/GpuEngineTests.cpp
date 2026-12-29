@@ -299,7 +299,15 @@ void missingOnTheDevice(const lm::model::ModelInfo& info, const Adapter& gpu) {
         const auto bounded      = loadAsAsked(info, options);
         expect(bounded->description()["expertArenaSlots"].asInt() > 0 && !bounded->description()["expertArenaFromDriver"].asBool(true), "without room in the memory shared with the device, the arena is in that of the process");
         expect(feed(*bounded, ids) == reference, "with the same logits");
-        options.deviceHostBytes = UINT64_MAX;
+        // Meant for the device, it takes what is left when that holds the experts the cache lacks.
+        options.deviceHostBytes      = 12 * 8192;
+        options.missingExperts       = MissingExperts::inPlace;
+        options.expertArenaForDevice = true;
+        const auto less              = loadAsAsked(info, options);
+        expect(less->description()["expertArenaFromDriver"].asBool(false) && less->description()["expertArenaSlots"].asInt() < bounded->description()["expertArenaSlots"].asInt(), "with a little less room, a smaller arena");
+        expect(feed(*less, ids) == reference, "and the same logits again");
+        options.expertArenaForDevice = false;
+        options.deviceHostBytes      = UINT64_MAX;
         // An arena that only the device would read goes back when the processor computes them.
         options.missingExperts       = MissingExperts::processor;
         const auto             beside = loadAsAsked(info, options);

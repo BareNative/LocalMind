@@ -44,7 +44,7 @@ std::string vulkanUnavailable() {
 DeviceBudget deviceBudget(int, std::uint64_t) {
     return {};
 }
-bool vulkanMemoryBudget(int, std::uint64_t&, std::uint64_t&, std::uint64_t&) {
+bool vulkanMemoryBudget(int, std::uint64_t&, std::uint64_t&, std::uint64_t&, std::uint64_t*) {
     return false;
 }
 GpuBench benchGpuTransfer(int vulkanIndex, const Progress&, const std::vector<BackgroundLoad>&) {
@@ -246,7 +246,7 @@ std::vector<Gpu> enumerateVulkan() {
     return gpus;
 }
 
-bool vulkanMemoryBudget(int vulkanIndex, std::uint64_t& deviceUsed, std::uint64_t& deviceBudget, std::uint64_t& sharedUsed) {
+bool vulkanMemoryBudget(int vulkanIndex, std::uint64_t& deviceUsed, std::uint64_t& deviceBudget, std::uint64_t& sharedUsed, std::uint64_t* sharedBudget) {
     auto& vk = instance();
     if (vulkanIndex < 0 || static_cast<std::size_t>(vulkanIndex) >= vk.devices.size()) return false;
     const VkPhysicalDevice device = vk.devices[static_cast<std::size_t>(vulkanIndex)];
@@ -266,13 +266,16 @@ bool vulkanMemoryBudget(int vulkanIndex, std::uint64_t& deviceUsed, std::uint64_
     memory.pNext = &budget;
     vkGetPhysicalDeviceMemoryProperties2(device, &memory);
     deviceUsed = deviceBudget = sharedUsed = 0;
+    if (sharedBudget != nullptr) *sharedBudget = 0;
     for (std::uint32_t h = 0; h < memory.memoryProperties.memoryHeapCount; ++h) {
         if (memory.memoryProperties.memoryHeaps[h].flags & VK_MEMORY_HEAP_DEVICE_LOCAL_BIT) {
             deviceUsed += budget.heapUsage[h];
             deviceBudget += budget.heapBudget[h];
         }
-        else
+        else {
             sharedUsed += budget.heapUsage[h];
+            if (sharedBudget != nullptr) *sharedBudget += budget.heapBudget[h];
+        }
     }
     return true;
 }

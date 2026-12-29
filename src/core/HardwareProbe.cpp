@@ -1206,4 +1206,19 @@ Json toJson(const GpuBench& bench) {
     return Json::object().set("vulkanIndex", bench.vulkanIndex).set("uploadGBps", bench.uploadGBps).set("downloadGBps", bench.downloadGBps).set("links", toJson(bench.links)).set("error", bench.error);
 }
 
+std::uint64_t sharedLeft(int vulkanIndex) {
+    if (vulkanIndex < 0) return UINT64_MAX;
+#if defined(__linux__)
+    for (const Gpu& gpu : enumerateVulkan()) {
+        if (gpu.vulkanIndex != vulkanIndex || gpu.pciAddress.empty()) continue;
+        const fs::path device = fs::path("/sys/bus/pci/devices") / gpu.pciAddress;   // counts every program, whatever the API
+        const auto     total = util::readNumber(device / "mem_info_gtt_total"), used = util::readNumber(device / "mem_info_gtt_used");
+        if (total && used) return sharedRoom(*total, *used);
+    }
+#endif
+    std::uint64_t deviceUsed = 0, deviceTotal = 0, used = 0, budget = 0;
+    if (!vulkanMemoryBudget(vulkanIndex, deviceUsed, deviceTotal, used, &budget)) return UINT64_MAX;
+    return sharedRoom(budget, used);
+}
+
 }   // namespace lm::hw
