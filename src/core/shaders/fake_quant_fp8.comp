@@ -24,10 +24,9 @@ float roundE4M3(float value) {
     if (!(magnitude < 448.0)) rounded = 448.0;
     else if (magnitude < 0.015625) rounded = roundEven(magnitude * 512.0) * (1.0 / 512.0);
     else {
-        int exponent;
-        frexp(magnitude, exponent);
-        const float step = ldexp(1.0, exponent - 4);
-        rounded = min(448.0, roundEven(magnitude / step) * step);
+        // Eight steps per binade: a power of two and its inverse, from the exponent alone.
+        const uint step = (floatBitsToUint(magnitude) & 0x7F800000u) - (3u << 23u);
+        rounded = min(448.0, roundEven(magnitude * uintBitsToFloat((254u << 23u) - step)) * uintBitsToFloat(step));
     }
     return value < 0.0 ? -rounded : rounded;
 }
