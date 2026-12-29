@@ -3,9 +3,9 @@
 // Created: 2026-12-28
 //
 // LocalMind — shaders
-// Role: Y = W X for the tokens of a prompt, W a matrix of whole numbers on one byte (lm::kernels::packWhole8), by the cooperative matrices of the driver: 16 or 48 rows and 32 or 64 tokens per workgroup.
+// Role: Y = W X for the tokens of a prompt, W a matrix of whole numbers on one byte (lm::kernels::packWhole8), by the cooperative matrices of the driver: 16 or 32 rows and 32 or 64 tokens per workgroup.
 // Thread: GPU invocations (one subgroup per workgroup) | Alloc: none
-// LLM: The order of the sums belongs to the driver: these are not the bits of matvec_fp8.comp (WHOLE), but those of a token must depend neither on its place nor on the tokens beside it (tests/GpuStepTests.cpp, docs/adr/0099, 0120), nor on TOGETHER and ROWS (docs/adr/0127, 0162). The inputs come from pack_tokens.comp
+// LLM: The order of the sums belongs to the driver: these are not the bits of matvec_fp8.comp (WHOLE), but those of a token must depend neither on its place nor on the tokens beside it (tests/GpuStepTests.cpp, docs/adr/0099, 0120), nor on TOGETHER, ROWS and AHEAD (docs/adr/0127, 0162, 0163). The inputs come from pack_tokens.comp
 //
 // The weights are numbers from -127 to 127 with one exponent byte per 32 weights of a row. BF16 holds every one, so they are converted as
 // they are, multiplied by the inputs in BF16, and each sum of 32 columns then takes the scale of its row.
@@ -20,6 +20,7 @@ layout(local_size_x_id = 4) in;                       // the invocations of a su
 layout(constant_id = 0) const uint HALTABLE = 0u;   // of a program that stops at its flag
 layout(constant_id = 5) const uint TOGETHER = 32u;  // the tokens of a workgroup, which read the weights once: a multiple of 16
 layout(constant_id = 6) const uint ROWS = 16u;      // the rows of a workgroup, which read the inputs once: a multiple of 16
+layout(constant_id = 7) const uint AHEAD = 1u;      // the blocks of 32 columns whose weights are loaded together: a divisor of RUN and of the blocks of a row
 layout(std430, set = 0, binding = 0) readonly buffer Codes { int8_t w[]; };
 layout(std430, set = 0, binding = 0) readonly buffer Exponents { uint8_t exponents[]; };
 layout(std430, set = 0, binding = 1) readonly buffer Input { bfloat16_t x[]; };
@@ -59,29 +60,35 @@ void main() {
     const uint inputs = 2u * p.inputOffset;
     SUMS sums[A * B];
     for (uint i = 0u; i < A * B; ++i) sums[i] = SUMS(0.0);
-    for (uint block = 0u; block < blocks; ++block) {
+    for (uint block = 0u; block < blocks; block += AHEAD) {
         if (block % RUN == 0u) {
             barrier();   // those of the run before are read
             for (uint i = gl_LocalInvocationID.x; i < min(RUN, blocks - block) * R; i += gl_WorkGroupSize.x)
                 scale[i] = uintBitsToFloat(uint(exponents[codes + p.rows * p.columns + (row + i % R) * blocks + block + i / R]) << 23);
             barrier();
         }
-        SUMS part[A * B];
-        for (uint i = 0u; i < A * B; ++i) part[i] = SUMS(0.0);
-        for (uint k = 32u * block; k < 32u * block + 32u; k += 16u) {
-            TOKENS b[B];
-            for (uint m = 0u; m < B; ++m) coopMatLoad(b[m], x, inputs + (firstToken + 16u * m) * p.columns + k, p.columns, gl_CooperativeMatrixLayoutColumnMajor);
-            for (uint i = 0u; i < A; ++i) {
-                coopmat<int8_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseA> a8;
-                coopMatLoad(a8, w, codes + (row + 16u * i) * p.columns + k, p.columns, gl_CooperativeMatrixLayoutRowMajor);
-                const coopmat<bfloat16_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseA> a = coopmat<bfloat16_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseA>(a8);
-                for (uint m = 0u; m < B; ++m) part[i * B + m] = coopMatMulAdd(a, b[m], part[i * B + m]);
+        // The tiles of a run of columns together: they share the lines of the cache, which many workgroups contend for.
+        coopmat<int8_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseA> ahead[A * 2u * AHEAD];
+        for (uint i = 0u; i < A * 2u * AHEAD; ++i)
+            coopMatLoad(ahead[i], w, codes + (row + 16u * (i / (2u * AHEAD))) * p.columns + 32u * block + 16u * (i % (2u * AHEAD)), p.columns, gl_CooperativeMatrixLayoutRowMajor);
+        for (uint next = 0u; next < AHEAD; ++next) {
+            SUMS part[A * B];
+            for (uint i = 0u; i < A * B; ++i) part[i] = SUMS(0.0);
+            for (uint side = 0u; side < 2u; ++side) {
+                const uint k = 32u * (block + next) + 16u * side;
+                TOKENS b[B];
+                for (uint m = 0u; m < B; ++m) coopMatLoad(b[m], x, inputs + (firstToken + 16u * m) * p.columns + 16u * k, 16u, gl_CooperativeMatrixLayoutColumnMajor);
+                for (uint i = 0u; i < A; ++i) {
+                    const coopmat<bfloat16_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseA> a =
+                        coopmat<bfloat16_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseA>(ahead[2u * (AHEAD * i + next) + side]);
+                    for (uint m = 0u; m < B; ++m) part[i * B + m] = coopMatMulAdd(a, b[m], part[i * B + m]);
+                }
             }
-        }
-        for (uint i = 0u; i < A; ++i) {
-            SUMS ofRows;   // read again for each token: a stride of zero
-            coopMatLoad(ofRows, scale, block % RUN * R + 16u * i, 0u, gl_CooperativeMatrixLayoutColumnMajor);
-            for (uint m = 0u; m < B; ++m) sums[i * B + m] += part[i * B + m] * ofRows;
+            for (uint i = 0u; i < A; ++i) {
+                SUMS ofRows;   // read again for each token: a stride of zero
+                coopMatLoad(ofRows, scale, (block + next) % RUN * R + 16u * i, 0u, gl_CooperativeMatrixLayoutColumnMajor);
+                for (uint m = 0u; m < B; ++m) sums[i * B + m] += part[i * B + m] * ofRows;
+            }
         }
     }
     for (uint i = 0u; i < A; ++i)

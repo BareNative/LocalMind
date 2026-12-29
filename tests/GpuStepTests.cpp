@@ -1666,16 +1666,18 @@ void productsOfSeveralTokens(lm::compute::Device& device) {
 void reorderedProducts(lm::compute::Device& device) {
     using namespace lm::kernels;
     using lm::compute::Program;
-    // Rows that end inside a workgroup of 48, a matrix that an adapter with small bindings cuts in runs of rows, and one too short for such a workgroup.
-    constexpr std::uint32_t columns = 192, most = 230, inputStride = columns + 8, rowsOf[3] = {201, 6000, 40};
+    // Rows that end inside a workgroup of 32, a matrix that an adapter with small bindings cuts in runs of rows, one whose bytes are no whole number
+    // of the runs of 128 that such a workgroup loads, and one too short for it.
+    constexpr std::uint32_t widest = 256, most = 230, inputStride = widest + 8, rowsOf[4] = {201, 6000, 40, 20};
     if (device.reorderedProducts()) std::printf("GPU cooperative matrices on %s\n", device.name().c_str());
     std::mt19937 random(73);
     std::vector<float> x(std::size_t{inputStride} * most);
     for (auto& v : x) v = roundBf16(std::uniform_real_distribution<float>(-2.0F, 2.0F)(random));   // BF16, as every input of the trunk
-    const std::uint32_t xAt = 8, wovenAt = xAt + inputStride * most + 1, yAt = wovenAt + Program::wovenFloats(most, columns);   // an address no shader could load from
+    const std::uint32_t xAt = 8, wovenAt = xAt + inputStride * most + 1, yAt = wovenAt + Program::wovenFloats(most, widest);   // an address no shader could load from
     device.reserveWorkingMemory(yAt + (rowsOf[1] + 5) * most);
     for (const std::uint32_t rows : rowsOf)
         for (int k = 0; k < (device.takesWhole8() ? 3 : 2); ++k) {
+            const std::uint32_t       columns = rows == 40 ? 192 : widest;
             auto                      weights = halves(random, std::size_t{rows} * columns, 0.5F);
             std::vector<std::uint8_t> codes(std::size_t{rows} * columns), exponents(codes.size() / 32);
             for (auto& c : codes) c = static_cast<std::uint8_t>(random());
@@ -1704,12 +1706,12 @@ void reorderedProducts(lm::compute::Device& device) {
             const auto same = [](std::span<const float> a, std::span<const float> b) { return a.size() == b.size() && std::memcmp(a.data(), b.data(), a.size_bytes()) == 0; };
 
             const auto measured = device.productRows(k);
-            expect(measured == 16 || measured == 48 || (measured == 0 && (k == 2 || !device.reorderedProducts())), "the device says how many rows a workgroup computes");   // some have none for whole numbers alone
+            expect(measured == 16 || measured == 32 || (measured == 0 && (k == 2 || !device.reorderedProducts())), "the device says how many rows a workgroup computes");   // some have none for whole numbers alone
             device.tallProducts(false);
             const auto low = products(0, most, 5, false, true);
             device.tallProducts(true);
             const auto all = products(0, most, 5, false, true);
-            expect(same(low, all), "sixteen rows or 48 together give the same bits");
+            expect(same(low, all), "sixteen rows or 32 together give the same bits");
             std::vector<float> expected(std::size_t{rows + 5} * most, 0.0F);
             for (std::uint32_t t = 0; t < most; ++t) {
                 if (k != 1) matvecBf16(weights.data(), rows, columns, x.data() + std::size_t{t} * inputStride, expected.data() + std::size_t{t} * (rows + 5));
