@@ -21,6 +21,8 @@ layout(push_constant) uniform Parameters {
 float load(uint at) { return uintBitsToFloat(s[at]); }
 void store(uint at, float value) { s[at] = floatBitsToUint(value); }
 
+const uint ahead = 16u;   // values loaded together, so that an invocation waits once for them all (docs/adr/0143)
+
 uint encode(float value) {
     const float magnitude = abs(value);
     float rounded;
@@ -45,14 +47,22 @@ void main() {
     if (b >= p.blocks) return;
     const uint source = p.inputAt + b * p.block;
     float amax = 0.0;
-    for (uint i = 0u; i < p.block; ++i) amax = max(amax, abs(load(source + i)));
+    for (uint first = 0u; first < p.block; first += ahead) {
+        float x[ahead];
+        for (uint i = 0u; i < ahead; ++i) x[i] = load(source + min(first + i, p.block - 1u));
+        for (uint i = 0u; i < ahead; ++i) amax = max(amax, abs(x[i]));
+    }
     const float scale   = uintBitsToFloat((floatBitsToUint(amax * (1.0 / 448.0)) + 0x007FFFFFu) & 0x7F800000u);
     const float inverse = scale == 0.0 ? 0.0 : 1.0 / scale;
     store(p.scalesAt + b, scale);
-    for (uint w = 0u; w < p.block / 4u; ++w) {
-        uint word = 0u;
-        for (uint i = 0u; i < 4u; ++i)
-            if (scale != 0.0) word |= encode(load(source + w * 4u + i) * inverse) << (8u * i);
-        s[p.codesAt + b * (p.block / 4u) + w] = word;
+    for (uint first = 0u; first < p.block; first += ahead) {
+        float x[ahead];
+        for (uint i = 0u; i < ahead; ++i) x[i] = load(source + min(first + i, p.block - 1u));
+        for (uint w = 0u; w < ahead / 4u && first + 4u * w < p.block; ++w) {
+            uint word = 0u;
+            if (scale != 0.0)
+                for (uint i = 0u; i < 4u; ++i) word |= encode(x[4u * w + i] * inverse) << (8u * i);
+            s[p.codesAt + b * (p.block / 4u) + first / 4u + w] = word;
+        }
     }
 }

@@ -30,14 +30,20 @@ float sigmoid(float x) { return 1.0 / (1.0 + exp(-x)); }
 
 const uint none  = 0xFFFFFFFFu;
 const uint share = 16u;        // experts of an invocation, at most
-shared float scoreOf[64];      // the best of each invocation's share, of those not picked yet
-shared float logitOf[64];
-shared uint  expertOf[64];     // `none` when all are
-shared uint  finalist[8];      // the invocation that has the best of eight: one reading the 64 was most of the time of a pick
-shared float picked[1024];     // the logits, for experts that are given
+// A candidate: its score, its logit, its number, and the invocation that has it. Read at once, and those to compare before the first comparison: an
+// invocation waits as long for a word as for four, and for one candidate as for eight (docs/adr/0143).
+shared uvec4 bestOf[64];       // of each invocation's share, of those not picked yet; `none` when all are
+shared uvec4 finalist[8];      // the best of eight: one invocation reading the 64 was most of the time of a pick
+shared float picked[1024];     // the logits of all, for experts that are given
+shared uvec2 chosen[1024];     // an expert and its logit, then its weight; best first
 
 // Decreasing scores, then increasing indices; an expert that is `none` comes last.
-bool before(float score, uint e, float ofScore, uint of) { return e != none && (of == none || score > ofScore || (score == ofScore && e < of)); }
+bool before(uvec4 a, uvec4 b) {
+    const float score = uintBitsToFloat(a.x), other = uintBitsToFloat(b.x);
+    return a.z != none && (b.z == none || score > other || (score == other && a.z < b.z));
+}
+uvec4 firstOf(uvec4 a, uvec4 b) { return before(b, a) ? b : a; }
+uvec4 firstOf(uvec4 c[8]) { return firstOf(firstOf(firstOf(c[0], c[1]), firstOf(c[2], c[3])), firstOf(firstOf(c[4], c[5]), firstOf(c[6], c[7]))); }
 
 void main() {
     // A flag that another token of this step raised stops nothing here.
@@ -46,8 +52,10 @@ void main() {
     const bool given = (p.scoreSpace & 2u) != 0u;
     float logits[share], scores[share];
     const uint mine = me < p.experts ? (p.experts - me + 63u) / 64u : 0u;
-    for (uint i = 0u; i < mine; ++i) logits[i] = uintBitsToFloat(s[logitsAt + me + 64u * i]);
-    for (uint i = 0u; i < mine; ++i) scores[i] = ((p.scoreSpace & 1u) != 0u ? sigmoid(logits[i]) : logits[i]) + uintBitsToFloat(w[p.biasOffset + me + 64u * i]);
+    const uint last = p.experts - 1u;   // read again past the end, and never looked at
+    for (uint i = 0u; i < share; ++i) logits[i] = uintBitsToFloat(s[logitsAt + min(me + 64u * i, last)]);
+    for (uint i = 0u; i < share; ++i) scores[i] = uintBitsToFloat(w[p.biasOffset + min(me + 64u * i, last)]);
+    for (uint i = 0u; i < share; ++i) scores[i] = ((p.scoreSpace & 1u) != 0u ? sigmoid(logits[i]) : logits[i]) + scores[i];
     if (given)
         for (uint i = 0u; i < mine; ++i) picked[me + 64u * i] = logits[i];
     uint left = (1u << mine) - 1u;   // those of its share not picked yet
@@ -58,47 +66,52 @@ void main() {
     for (uint pick = 0u; pick < p.k; ++pick) {
         if (stale) {   // only the invocation whose expert was picked looks again
             held = none;
-            for (uint i = 0u; i < mine; ++i)
-                if ((left & (1u << i)) != 0u && (held == none || scores[i] > scores[held])) held = i;
-            expertOf[me] = held == none ? none : me + 64u * held;
-            if (held != none) scoreOf[me] = scores[held], logitOf[me] = logits[held];
+            float score = 0.0, logit = 0.0;   // of `held`: registers indexed by a number each invocation has of its own are slow
+            for (uint i = 0u; i < share; ++i) {
+                const bool better = (left & (1u << i)) != 0u && (held == none || scores[i] > score);
+                held  = better ? i : held;
+                score = better ? scores[i] : score;
+                logit = better ? logits[i] : logit;
+            }
+            bestOf[me] = uvec4(floatBitsToUint(score), floatBitsToUint(logit), held == none ? none : me + 64u * held, me);
             stale = false;
         }
         barrier();
         if (me < 8u) {
-            uint  first = me * 8u, e = expertOf[first];
-            float score = scoreOf[first];
-            for (uint i = me * 8u + 1u; i < me * 8u + 8u; ++i) {
-                const uint  other      = expertOf[i];
-                const float otherScore = scoreOf[i];
-                if (before(otherScore, other, score, e)) first = i, e = other, score = otherScore;
-            }
-            finalist[me] = first;
+            uvec4 c[8];
+            for (uint i = 0u; i < 8u; ++i) c[i] = bestOf[me * 8u + i];
+            finalist[me] = firstOf(c);
         }
         barrier();
-        uint  winner = finalist[0], best = expertOf[winner];
-        float score  = scoreOf[winner];
-        for (uint i = 1u; i < 8u; ++i) {
-            const uint  at         = finalist[i], other = expertOf[at];
-            const float otherScore = scoreOf[at];
-            if (before(otherScore, other, score, best)) winner = at, best = other, score = otherScore;
-        }
-        float logit = logitOf[winner];
+        uvec4 c[8];
+        for (uint i = 0u; i < 8u; ++i) c[i] = finalist[i];
+        const uvec4 winner = firstOf(c);
         barrier();   // all of it is read before the next pick writes it
-        if (winner == me) left &= ~(1u << held), stale = true;
-        if (me != 0u) continue;
-        if (given) best = s[chosenAt + pick], logit = picked[best];
-        const float weight = sigmoid(logit);
-        const uint  slot   = s[p.tableAt + best];
-        total += weight;
-        s[chosenAt + pick]            = best;
-        s[chosenAt + p.k + pick]      = slot;
-        s[chosenAt + 2u * p.k + pick] = floatBitsToUint(weight);
-        missing = missing || slot == none;
+        if (winner.w == me) left &= ~(1u << held), stale = true;
+        if (me == 0u) chosen[pick] = winner.zy;
     }
+    barrier();
     if (me != 0u) return;
-    for (uint pick = 0u; pick < p.k; ++pick)
-        s[chosenAt + 2u * p.k + pick] = floatBitsToUint(uintBitsToFloat(s[chosenAt + 2u * p.k + pick]) / total * p.scale);
+    // Their slots are looked up once all are chosen: at each pick, the whole workgroup would wait for the memory of the device.
+    for (uint first = 0u; first < p.k; first += 8u) {
+        uvec2 c[8];
+        uint  slot[8];
+        for (uint i = 0u; i < 8u; ++i) c[i] = chosen[min(first + i, p.k - 1u)];
+        if (given)
+            for (uint i = 0u; i < 8u; ++i) c[i].x = s[chosenAt + min(first + i, p.k - 1u)];
+        if (given)
+            for (uint i = 0u; i < 8u; ++i) c[i].y = floatBitsToUint(picked[c[i].x]);
+        for (uint i = 0u; i < 8u; ++i) slot[i] = s[p.tableAt + c[i].x];
+        for (uint i = 0u; i < 8u && first + i < p.k; ++i) {
+            const float weight = sigmoid(uintBitsToFloat(c[i].y));
+            total += weight;
+            s[chosenAt + first + i]        = c[i].x;
+            s[chosenAt + p.k + first + i]  = slot[i];
+            chosen[first + i].y            = floatBitsToUint(weight);
+            missing = missing || slot[i] == none;
+        }
+    }
+    for (uint pick = 0u; pick < p.k; ++pick) s[chosenAt + 2u * p.k + pick] = floatBitsToUint(uintBitsToFloat(chosen[pick].y) / total * p.scale);
     if (missing && p.halt != 0u) {   // the lowest of those raised
         atomicCompSwap(s[0], 0u, p.halt + token);
         atomicMin(s[0], p.halt + token);
