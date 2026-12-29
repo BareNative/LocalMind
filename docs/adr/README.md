@@ -175,3 +175,4 @@ qui suit les choix existants n'en demande pas.
 | [0154](0154-ne-pas-attendre-les-experts-recrits.md) | Ne pas attendre les experts que la carte récrit | proposée |
 | [0155](0155-lire-les-longs-prompts-par-blocs-de-4096-jetons.md) | Lire les longs prompts par blocs de 4 096 jetons | proposée |
 | [0156](0156-precharger-aussi-les-experts-sans-historique.md) | Précharger aussi les experts dont l'historique ne dit rien | proposée |
+| [0157](0157-garder-dans-l-arene-les-doubles-des-experts-de-passage.md) | Garder dans l'arène les doubles des experts de passage | proposée |

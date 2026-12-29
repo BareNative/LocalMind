@@ -90,6 +90,7 @@ public:
         owner.assign(slotCount, noKey);
         taken = 0;
         random.restart();
+        spares.restart();
     }
     bool        enabled() const { return !slotOfKey.empty(); }
     std::size_t slots() const { return owner.size(); }
@@ -118,8 +119,25 @@ public:
         std::fill(owner.begin(), owner.end(), noKey);
         taken = 0;
     }
-    /// Puts the generator back to where a fresh load leaves it.
-    void reseed() { random.restart(); }
+    /// Puts the generators back to where a fresh load leaves them.
+    void reseed() {
+        random.restart();
+        spares.restart();
+    }
+
+    /// The worthiest of a few experts held, drawn at random among those that `eligible` accepts: the one that will probably stay the longest.
+    /// noKey when none of them is. It draws from a generator of its own: what admit() decides, which recordings replay, does not depend on it.
+    std::uint32_t lasting(const std::function<bool(std::uint32_t)>& eligible, const Worth& worth) {
+        std::uint32_t found = noKey;
+        std::uint64_t most  = 0;
+        for (int draw = 0; draw < candidates && !owner.empty(); ++draw) {
+            const std::uint32_t key = owner[spares() % owner.size()];
+            if (key == noKey) continue;
+            const std::uint64_t value = worth(key);
+            if ((found == noKey || value > most) && eligible(key)) found = key, most = value;
+        }
+        return found;
+    }
 
     /// Gives the next free slot to an expert that is not held: what is filled before the router asks.
     std::uint32_t put(std::uint32_t key) {
@@ -223,7 +241,7 @@ private:
     std::size_t                            layers = 0, experts = 0, taken = 0;
     std::vector<std::vector<std::int32_t>> slotOfKey;   // [layer][expert], -1 when not held
     std::vector<std::uint32_t>             owner;       // slot -> key
-    Draws                                  random{12345};
+    Draws                                  random{12345}, spares{54321};   // of admit(), of lasting()
 };
 
 }   // namespace lm::expertcache
