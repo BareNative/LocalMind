@@ -84,8 +84,7 @@ Die Oberfläche ist derzeit auf Französisch.
 ## Leistung
 
 Gemessen auf dem Entwicklungsrechner (Ryzen 9 3900X, 96 GiB DDR4, Radeon AI PRO R9700 32 GB, Linux, RADV), Mistral 5 Nano,
-256 Token bei Temperatur 0 über die API, mit den Standardeinstellungen des Entwicklungszweigs vom 30. Dezember 2026 und
-den Kopiereinheiten der Karte (je drei Läufe, 20 Sekunden nachdem das Modell bereit war):
+256 Token bei Temperatur 0 über die API, mit den Standardeinstellungen der Version 0.5 und den Kopiereinheiten der Karte (je drei Läufe, 20 Sekunden nachdem das Modell bereit war):
 
 | Prompt | Erstes Token | Erzeugung (Token/s) |
 | --- | --- | --- |

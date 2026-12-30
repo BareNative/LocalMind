@@ -84,8 +84,7 @@ La interfaz está por ahora en francés.
 ## Rendimiento
 
 Medido en la máquina de desarrollo (Ryzen 9 3900X, 96 GiB de DDR4, Radeon AI PRO R9700 de 32 GB, Linux, RADV), Mistral 5
-Nano, 256 tokens a temperatura 0 por la API, con los ajustes por defecto de la rama de desarrollo a 30 de diciembre
-de 2026 y los motores de copia de la tarjeta (tres ejecuciones cada uno, 20 segundos después de que el modelo esté listo):
+Nano, 256 tokens a temperatura 0 por la API, con los ajustes por defecto de la versión 0.5 y los motores de copia de la tarjeta (tres ejecuciones cada uno, 20 segundos después de que el modelo esté listo):
 
 | Prompt | Primer token | Generación (tokens/s) |
 | --- | --- | --- |
