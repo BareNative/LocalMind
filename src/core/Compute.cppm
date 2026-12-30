@@ -449,6 +449,11 @@ public:
     virtual std::uint32_t productRows(int) const { return 0; }
     /// Has them take the most rows, or the fewest, in the programs recorded from now on, whatever was measured.
     virtual void          tallProducts(bool) {}
+    /// How many attentions side by side (Program::sparseAttend) it takes for the device to weigh their values for four heads at a time: the same bits,
+    /// faster when enough of them fill the device (docs/adr/0166). 0: it has no such way.
+    virtual std::uint32_t fourHeadsFrom() const { return 0; }
+    /// Sets it for the programs recorded from now on; UINT32_MAX: never.
+    virtual void          weighFourHeadsFrom(std::uint32_t) {}
     /// Whether a program can compute experts its router did not choose (Program::route, `imposed`).
     virtual bool          imposesRoutes() const { return false; }
     virtual std::uint32_t expertSlots() const = 0;

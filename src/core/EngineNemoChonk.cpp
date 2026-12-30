@@ -33,6 +33,7 @@ module;
 #include <condition_variable>
 #include <cstdint>
 #include <cstring>
+#include <cstdlib>
 #include <deque>
 #include <filesystem>
 #include <functional>
@@ -288,6 +289,8 @@ namespace {
                 .set("placesOfReadExperts", keepsRead ? device->keptExperts() : 0U)
                 .set("missingExperts", missingExpertsNames[static_cast<std::size_t>(missingExperts)])
                 .set("pairedExpertsMeasured", Json::object().set("pairsSeconds", decodedByPairs).set("oneByOneSeconds", decodedOneByOne))
+                .set("fourHeadsFrom", device && device->fourHeadsFrom() != UINT32_MAX ? device->fourHeadsFrom() : 0U)
+                .set("attentionMeasured", attentionTimes)
                 .set("missingExpertsMeasured", Json::object().set("processorSeconds", missedByProcessor).set("linkSeconds", missedOverLink))
                 .set("promptChunk", static_cast<std::uint64_t>(chunkOfPrompt(groups())))
                 .set("groupedTokens", static_cast<std::uint64_t>(groups() ? groupedTokens : 0))
@@ -322,6 +325,8 @@ namespace {
         std::pair<double, double> timeMissingExperts(std::size_t count);
         /// Whether the experts of a prompt are decoded by pairs: as asked, or the faster way on this device (docs/adr/0140).
         void                      settlePairedExperts(std::optional<bool> asked);
+        /// Times the attention of a prompt with its values weighed for one head and for four, and sets from how many tokens four are faster (docs/adr/0171).
+        void                      settleAttention();
         /// Seconds the grouped products of many experts take by pairs, then one weight at a time; 0 and 0 without room for them.
         std::pair<double, double> timePairedExperts();
         /// The four tensors of an expert, at `base`: the start of its first one, in the mapped file or in the arena.
@@ -846,6 +851,7 @@ namespace {
         std::vector<std::uint32_t>                        arenaSlots;    // and what the device calls them; empty when it cannot read there
         MissingExperts                                    missingExperts = MissingExperts::processor;   // never `automatic` once loaded
         double                                            decodedByPairs = 0, decodedOneByOne = 0;       // seconds measured at load; 0: not measured
+        Json                                              attentionTimes = Json::array();                 // seconds measured at load, for each number of tokens
         double                                            missedByProcessor = 0, missedOverLink = 0;    // seconds measured at load; 0: not measured
         /// An expert of the arena that goes to a slot of the device; `back`: what the slot held takes its block.
         struct Arrival {
@@ -1188,6 +1194,46 @@ namespace {
         if (!device || !device->canPairExperts()) return;
         if (!asked && groups()) std::tie(decodedByPairs, decodedOneByOne) = timePairedExperts();
         device->pairExperts(asked.value_or(decodedByPairs <= decodedOneByOne));   // the same bits: either way will do when they are as fast
+    }
+
+    void NemoChonk::settleAttention() {
+        if (!device || device->fourHeadsFrom() == 0) return;
+        if (const auto forced = util::env("LOCALMIND_FOUR_HEADS_FROM"); !forced.empty()) {   // to compare speeds; 0: never
+            const auto least = static_cast<std::uint32_t>(std::strtoul(forced.c_str(), nullptr, 10));
+            return device->weighFourHeadsFrom(least == 0 ? UINT32_MAX : least);
+        }
+        if (!groups() || attentionsOnDevice == 0) return;
+        const auto block = std::ranges::find_if(blocks, [](const Block& b) { return !b.recurrent(); });
+        if (block == blocks.end()) return;
+        const auto             u = [](std::size_t v) { return static_cast<std::uint32_t>(v); };
+        constexpr std::uint32_t most = 64, repeats = 4;   // enough attentions in a submission for its own cost not to decide
+        const std::uint32_t    heads = u(g.queryHeads), width = u(g.headDim), positions = u(std::min(g.topK, deviceCapacity)), counts = std::min(most, u(groupedTokens));
+        const compute::Address selectedAt = deviceScratch, queriesAt = selectedAt + positions, weighedAt = queriesAt + counts * heads * width, outAt = weighedAt + counts * heads * (positions + 1);
+        std::vector<float>     selected(positions);
+        for (std::uint32_t i = 0; i < positions; ++i) selected[i] = std::bit_cast<float>(i);
+        const std::vector<float> queries(std::size_t{counts} * heads * width, 0.5F);
+        std::uint32_t            from = UINT32_MAX;
+        for (std::uint32_t tokens = counts; tokens >= 8; tokens /= 2) {
+            compute::Program program;
+            program.upload(selected.data(), selectedAt, positions);
+            program.upload(queries.data(), queriesAt, u(queries.size()));
+            for (std::uint32_t again = 0; again < repeats; ++again) {
+                for (std::uint32_t t = 0; t < tokens; ++t)
+                    program.sparseAttend(queriesAt + t * heads * width, block->keysAt, block->valuesAt, selectedAt, positions, positions, heads, width, weighedAt + t * heads * (positions + 1), outAt + t * heads * width);
+                program.abreast(tokens);
+            }
+            const auto timed = [&](std::uint32_t least) {
+                device->weighFourHeadsFrom(least);
+                const double began = util::seconds();
+                device->run(program);
+                return (util::seconds() - began) / repeats;
+            };
+            const auto times = trials::against([&] { return timed(1); }, [&] { return timed(UINT32_MAX); });
+            attentionTimes.push(Json::object().set("tokens", tokens).set("fourSeconds", times.first).set("oneSeconds", times.second));
+            if (times.first > times.second) break;   // fewer tokens fill the device even less
+            from = tokens;
+        }
+        device->weighFourHeadsFrom(from);   // the same bits either way
     }
 
     std::pair<double, double> NemoChonk::timePairedExperts() {
@@ -1762,6 +1808,7 @@ namespace {
         }
         settleMissingExperts(options.missingExperts);
         settlePairedExperts(options.pairedExperts);
+        settleAttention();
         if (options.expertArenaForDevice && store && missingExperts != MissingExperts::inPlace) {   // the device does not read there: that memory is better used elsewhere
             store.reset();
             arenaSlots.clear();
