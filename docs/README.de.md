@@ -84,17 +84,17 @@ Die Oberfläche ist derzeit auf Französisch.
 ## Leistung
 
 Gemessen auf dem Entwicklungsrechner (Ryzen 9 3900X, 96 GiB DDR4, Radeon AI PRO R9700 32 GB, Linux, RADV), Mistral 5 Nano,
-256 Token bei Temperatur 0 über die API, mit den Standardeinstellungen der Version 0.4 und den Kopiereinheiten der Karte
-(je zwei Läufe):
+256 Token bei Temperatur 0 über die API, mit den Standardeinstellungen des Entwicklungszweigs vom 30. Dezember 2026 und
+den Kopiereinheiten der Karte (je drei Läufe, 20 Sekunden nachdem das Modell bereit war):
 
 | Prompt | Erstes Token | Erzeugung (Token/s) |
 | --- | --- | --- |
-| Prosa, 2.077 Token | 1,9 s | 76 bis 79 |
-| Code, 2.077 Token | 1,9 s | 80 bis 82 |
-| Prosa, 11.439 Token | 10,3 bis 10,5 s | 80 bis 82 |
+| Prosa, 2.077 Token | 1,1 bis 1,2 s | 87 bis 89 |
+| Code, 2.077 Token | 1,1 bis 1,2 s | 84 bis 86 |
+| Prosa, 11.439 Token | 5,5 bis 5,6 s | 84 bis 85 |
 
 Standardmäßig werden einige Matrizen der Karte auf ein Byte pro Gewicht gerundet, was die Antworten ändert;
-`--whole-trunk off` stellt die Werte des Modells wieder her, bei 59 bis 68 Token/s ([ADR 0152](adr/0152-arrondir-par-defaut-les-matrices-bf16-de-la-carte.md)).
+`--whole-trunk off` stellt die Werte des Modells wieder her, bei 59 bis 68 Token/s mit Version 0.4 ([ADR 0152](adr/0152-arrondir-par-defaut-les-matrices-bf16-de-la-carte.md)).
 Die CPU allein (12 Kerne) erreicht 3,0 bis 3,2 Token/s, mit Multi-Token-Vorhersage 3,3 bis 3,8.
 
 Auf einer GeForce RTX 4060 Ti mit 16 GB, deren Speicher ein Sechstel der Experten fasst, läuft ein Durchgang Schicht für
@@ -109,7 +109,7 @@ Mistral 5 Nano, Greedy-Erzeugung. Die Läufe unterscheiden sich in Länge und Pr
 
 | Rechner | Token/s | Was ausgeführt wurde |
 | --- | --- | --- |
-| Ryzen 9 3900X, 96 GiB, Radeon AI PRO R9700 32 GB (Linux) | 76 bis 82 | 256 Token, etwa 7.000 Experten im Cache der GPU, die übrigen aus dem RAM gelesen |
+| Ryzen 9 3900X, 96 GiB, Radeon AI PRO R9700 32 GB (Linux) | 84 bis 89 | 256 Token, etwa 7.000 Experten im Cache der GPU, die übrigen aus dem RAM gelesen |
 | Core i7-8700, 16 GB, GeForce RTX 4060 Ti 16 GB (Windows) | 3,6 | 100 Token, etwa 2.300 Experten im Cache der GPU, der Rest aus RAM und SSD |
 | MacBook Air M2, 16 GB (macOS, MoltenVK) | 0,86 | 200 Token, 5,8 GB von Rumpf und Kopf auf der GPU, ohne Experten-Cache |
 
