@@ -198,12 +198,14 @@ private:
     const bool& answers;
 };
 
+/// What a search chose, and the longest prompt it read. Out of the scenario: MSVC does not find a type of a lambda in those inside it.
+struct Found {
+    Json        choice;
+    std::size_t longest = 0;
+};
+
 const Scenario searchingLong{"The automatic choice judges the settings of the prompt on a long one where the machine reads it quickly", [] {
     given("an engine whose chunk only shows on a long prompt", [&] {
-        struct Found {
-            Json        choice;
-            std::size_t longest = 0;
-        };
         const auto searched = [](LengthEngine::Rate rate) {
             Found             found;
             settings::Context context;
