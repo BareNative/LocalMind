@@ -25,7 +25,12 @@ layout(push_constant) uniform Parameters {
     uint selectedAt;   // count indices; 0xFFFFFFFF: positions 0 to count - 1
     uint scratchAt;    // heads x (count + 1)
     uint outputAt;     // heads x width
+    uint queryStride;   // of the next token, from this one: several tokens go in one dispatch, one after the other at the depth of its groups (docs/adr/0167)
+    uint selectedStride;
+    uint scratchStride;
+    uint outputStride;
 } p;
+#define TOKEN gl_WorkGroupID.z
 float load(uint at) { return uintBitsToFloat(s[at]); }
 void store(uint at, float value) { s[at] = floatBitsToUint(value); }
 // The value of an E4M3 code: below 8 a subnormal, a multiple of 2^-9; above, only the bias moves.
@@ -41,7 +46,7 @@ float roundBf16(float value) {
     return uintBitsToFloat(bits & 0xFFFF0000u);
 }
 
-uint position(uint n) { return p.selectedAt == 0xFFFFFFFFu ? n : s[p.selectedAt + n]; }
+uint position(uint n) { return p.selectedAt == 0xFFFFFFFFu ? n : s[p.selectedAt + TOKEN * p.selectedStride + n]; }
 
 // A sum in order waits for each of its terms: the loads go many at a time before it, so that it waits once for them all. No branch may
 // stand between the loads and the sums: the compiler would move each load down to its use (docs/adr/0115). What is past the end is added as 0.
@@ -61,7 +66,7 @@ vec4 valuesOf(uint codes) { return vec4(valueOf[codes & 0xFFu], valueOf[(codes >
 /// The logits of four heads for a position per invocation. Every head reads the same key: it is decoded once for the four.
 void logits() {
     const uint me = gl_LocalInvocationID.x, index = gl_GlobalInvocationID.x, h = gl_WorkGroupID.y * H, W = 32u;   // words of codes at a time
-    const uvec4 queryAt = p.queryAt + headsFrom(h) * p.width;
+    const uvec4 queryAt = (p.queryAt + TOKEN * p.queryStride) + headsFrom(h) * p.width;
     fillValues(me);
     const uint j = position(min(index, p.count - 1u)), codesAt = p.keyCodesAt + j * (p.width / 4u);
     const float scales[2] = {load(p.keyScalesAt + 2u * j), load(p.keyScalesAt + 2u * j + 1u)};
@@ -81,7 +86,7 @@ void logits() {
         barrier();   // the queries are read before the next ones take their place
     }
     if (index >= p.count) return;
-    for (uint i = 0u; i < H && h + i < p.heads; ++i) store(p.scratchAt + (h + i) * p.count + index, dots[i] * (1.0 / sqrt(float(p.width))));
+    for (uint i = 0u; i < H && h + i < p.heads; ++i) store((p.scratchAt + TOKEN * p.scratchStride) + (h + i) * p.count + index, dots[i] * (1.0 / sqrt(float(p.width))));
 }
 
 const uint segment = 512u;     // positions whose exponentials wait for their sum
@@ -90,7 +95,7 @@ shared vec4 best[64];          // the largest logits of each invocation's share
 /// The weights of four heads: only their sums, whose order counts, are left to one invocation each.
 void weigh() {
     const uint me = gl_LocalInvocationID.x, h = gl_WorkGroupID.x * H, A = segment / 64u;
-    const uvec4 row = p.scratchAt + headsFrom(h) * p.count;
+    const uvec4 row = (p.scratchAt + TOKEN * p.scratchStride) + headsFrom(h) * p.count;
     vec4 maximum = load4(row);
     for (uint first = me; first < p.count; first += segment) {
         vec4 x[A];
@@ -123,7 +128,7 @@ void weigh() {
             }
         barrier();   // the terms are read before those of the next segment take their place
     }
-    if (me < H && h + me < p.heads) store(p.scratchAt + p.heads * p.count + h + me, total);
+    if (me < H && h + me < p.heads) store((p.scratchAt + TOKEN * p.scratchStride) + p.heads * p.count + h + me, total);
 }
 
 // What a workgroup needs of each position of a run: every invocation reads them all, and loads a part (docs/adr/0121).
@@ -135,7 +140,7 @@ shared uvec4 ofPosition[run];   // where the codes of the value begin, a scale f
 void average(const uint together) {
     const uint me = gl_LocalInvocationID.x, words = p.width / 4u, perHead = (words + 63u) / 64u;
     const uint h = gl_WorkGroupID.x / perHead * together, word = (gl_WorkGroupID.x % perHead) * 64u + me, last = p.count - 1u;
-    const uvec4 weightsAt = p.scratchAt + headsFrom(h) * p.count;
+    const uvec4 weightsAt = (p.scratchAt + TOKEN * p.scratchStride) + headsFrom(h) * p.count;
     fillValues(me);
     const uint half_ = uint(word >= p.width / 8u);
     vec4 sum[H];
@@ -171,8 +176,8 @@ void average(const uint together) {
     }
     if (word >= words) return;
     for (uint k = 0u; k < together && h + k < p.heads; ++k) {
-        const float inverse = 1.0 / load(p.scratchAt + p.heads * p.count + h + k);
-        for (uint i = 0u; i < 4u; ++i) store(p.outputAt + (h + k) * p.width + 4u * word + i, roundBf16(sum[k][i] * inverse));
+        const float inverse = 1.0 / load((p.scratchAt + TOKEN * p.scratchStride) + p.heads * p.count + h + k);
+        for (uint i = 0u; i < 4u; ++i) store((p.outputAt + TOKEN * p.outputStride) + (h + k) * p.width + 4u * word + i, roundBf16(sum[k][i] * inverse));
     }
 }
 

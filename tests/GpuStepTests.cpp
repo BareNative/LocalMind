@@ -1814,6 +1814,75 @@ const Scenario gpuReorderedProducts{"The products of a prompt on a GPU give a to
     });
 }};
 
+/// The steps of the tokens of a prompt, side by side: a device may take them in one dispatch, with the bits of a dispatch per token (docs/adr/0167).
+void stepsSideBySide(lm::compute::Device& device) {
+    using lm::compute::Address;
+    using lm::compute::Program;
+    constexpr std::uint32_t tokens = 37, dim = 200, partials = 8, heads = 5, width = 32, cached = 300, first = cached - tokens, chosen = 50, k = 6;
+    std::mt19937            random(23);
+    const auto              constants = halves(random, 2 * dim, 1.5F);
+    const auto              gains     = device.addData(constants.data(), constants.size() * 2);
+    Address                 next      = 16;
+    const auto              room      = [&next](std::uint32_t floats) { return std::exchange(next, next + floats); };
+    const Address given = room(tokens * dim * 3), updates = room(tokens * dim), raw = room(cached * width), weights = room(tokens * heads), few = room(tokens * 3 * k), outputs = room(tokens * k * dim);
+    const std::uint32_t inputs = next - given;
+    const Address streams = room(tokens * dim * 3), mixed = room(tokens * dim), normed = room(tokens * dim), layered = room(tokens * dim), summed = room(tokens * dim);
+    // The scores of a token leave a gap before those of the next, where its selection goes: runs that are interleaved, and share nothing.
+    const std::uint32_t stride = cached + chosen;
+    const Address scores = room(tokens * stride), selected = scores + cached, attended = room(tokens * heads * width), piled = room(3 * dim + tokens * 4);
+    const std::uint32_t results = next - streams;
+    const Address sums = room(tokens * partials), scratch = room(tokens * Program::topKScratch(cached)), weighed = room(tokens * heads * (chosen + 1));
+    const lm::compute::CacheAt rows{room(cached * width / 4), room(cached)}, attendedRows{room(cached * width / 4), room(2 * cached)};
+    device.reserveWorkingMemory(next);
+    const auto  values  = drawn(random, inputs, 2.0F);
+    const float read[3] = {0.7F, 0.2F, 0.4F}, write[3] = {0.3F, 0.9F, 0.5F}, retention[3] = {0.8F, 0.6F, 1.0F};
+
+    std::uint64_t dispatches[2] = {};
+    const auto    run = [&](bool together) {
+        std::vector<float> out(results);
+        Program            program;
+        const auto         each = [&](auto&& step) {
+            for (std::uint32_t t = 0; t < tokens; ++t) step(t);
+            if (together) program.abreast(tokens);
+        };
+        program.upload(values.data(), given, inputs);
+        program.zero(streams, results);
+        program.copy(given, streams, tokens * dim * 3);
+        program.fp8Rows(raw, rows, cached, width);
+        program.fp8Rows(raw, attendedRows, 2 * cached, width / 2);
+        each([&](std::uint32_t t) { program.mixStreams(streams + t * 3 * dim, read, mixed + t * dim, dim); });
+        each([&](std::uint32_t t) { program.rmsNorm(gains, mixed + t * dim, normed + t * dim, sums + t * partials, dim, 1e-5F); });
+        if (device.exactNorms()) each([&](std::uint32_t t) { program.rmsNorm(gains, mixed + t * dim, mixed + t * dim, sums + t * partials, dim, 1e-5F, true); });   // in place
+        each([&](std::uint32_t t) { program.layerNorm(gains, normed + t * dim, layered + t * dim, sums + t * partials, dim, 1e-6F); });
+        each([&](std::uint32_t t) { program.mixExperts(few + t * 3 * k, outputs + t * k * dim, k, dim, summed + t * dim); });
+        each([&](std::uint32_t t) { program.writeStreams(updates + t * dim, write, retention, streams + t * 3 * dim, dim); });
+        // A token sees one position more than the one before it.
+        each([&](std::uint32_t t) { program.indexerScores(rows, first + t, normed + t * dim, weights + t * heads, heads, width, 0.5F, scores + t * stride); });
+        each([&](std::uint32_t t) { program.topK(scores + t * stride, first + t, chosen, scratch + t * Program::topKScratch(cached), selected + t * stride); });
+        each([&](std::uint32_t t) {
+            program.sparseAttend(layered + t * dim, attendedRows, attendedRows, selected + t * stride, chosen, first + t, heads, width, weighed + t * heads * (chosen + 1), attended + t * heads * width);
+        });
+        // Steps said to share nothing that do: each one writes over a part of what the one before wrote, and they stay in their order.
+        each([&](std::uint32_t t) { program.writeStreams(updates + t * dim, write, retention, piled + t * 4, dim); });
+        program.download(streams, out.data(), results);
+        const auto before = device.activity().steps;
+        device.run(program);
+        dispatches[together ? 1 : 0] = device.activity().steps - before;
+        return out;
+    };
+    const auto alone = run(false), beside = run(true);
+    expect(std::ranges::all_of(alone, [](float v) { return !std::isnan(v); }) && std::ranges::count(alone, 0.0F) < results / 2, "the steps compute something");
+    expect(std::memcmp(alone.data(), beside.data(), results * sizeof(float)) == 0, "the steps side by side leave the bits they leave one after the other");
+    std::printf("steps of %u tokens: %llu dispatches one by one, %llu side by side\n", tokens, static_cast<unsigned long long>(dispatches[0]), static_cast<unsigned long long>(dispatches[1]));
+    expect(dispatches[1] <= dispatches[0], "with no more dispatches");
+}
+
+const Scenario gpuStepsSideBySide{"The steps of several tokens go together on a GPU", [] {
+    given("every adapter, and the steps a prompt repeats for each of its tokens", [] {
+        then("they leave the bits of the same steps one after the other", [&] { onEveryAdapter(stepsSideBySide); });
+    });
+}};
+
 /// Every product a workgroup computes by rows, on an adapter opened with several counts of them, against the CPU.
 void rowsOfWorkgroups(int vulkanIndex) {
     const auto opened = [&](std::uint32_t rows) { return lm::compute::open(vulkanIndex, 0, lm::compute::HostMemory::asFound, rows); };
