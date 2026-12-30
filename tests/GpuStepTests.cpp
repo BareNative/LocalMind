@@ -646,6 +646,12 @@ void routedSublayer(lm::compute::Device& device) {
         for (std::uint32_t e = 0; e < experts; ++e) table[e] = e;
         runWith(9);
         expect(got == fromCache, "and so do the experts copied, from the cache");
+        // In several calls, the later ones on their way beside the first: one more than are kept apart.
+        device.storeExperts(wrong);
+        for (std::uint32_t part = 0; part < 3; ++part) device.bringExperts(std::span(coming).subspan(part * experts / 3, experts / 3), part > 0);
+        device.awaitExperts();
+        runWith(9);
+        expect(got == fromCache, "and those copied in several calls");
         bool refused = false;
         try {
             device.bringExperts(std::vector<lm::compute::Device::ExpertBrought>{{device.hostSlot(blocks[0]), blocks[0]}});

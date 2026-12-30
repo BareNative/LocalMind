@@ -497,7 +497,8 @@ public:
     virtual bool bringsExperts() const { return false; }
     /// Those queues are engines that only copy: they fill the link while the programs compute (docs/adr/0134).
     virtual bool copyEngines() const { return false; }
-    virtual void bringExperts(std::span<const ExpertBrought> /*experts*/) { throw std::runtime_error("this device copies no expert beside its programs"); }
+    /// `more`: beside those of the call before, which the host does not wait for; a third call does (docs/adr/0168).
+    virtual void bringExperts(std::span<const ExpertBrought> /*experts*/, bool /*more*/ = false) { throw std::runtime_error("this device copies no expert beside its programs"); }
     virtual void awaitExperts() {}
     /// How many experts of the host a token may keep on its way (Program::routedProducts); 0: the device cannot.
     virtual std::uint32_t keptExperts() const { return 0; }
