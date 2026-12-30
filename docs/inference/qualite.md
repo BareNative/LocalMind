@@ -194,3 +194,20 @@ python3 tools/bench/engine_pairs.py quality juge.json --earlier docs/inference/d
 ```
 
 Les chiffres sont dans [`donnees/justesse-2026-12-28-60-textes.json`](donnees/justesse-2026-12-28-60-textes.json). C'est un second examen, décidé après un premier verdict indécis : il laisse un peu plus de place au hasard qu'un seul.
+
+### Avec les réglages par défaut, 30 décembre 2026
+
+Depuis l'[ADR 0152](../adr/0152-arrondir-par-defaut-les-matrices-bf16-de-la-carte.md), les matrices BF16 de la carte sont arrondies par défaut, et la lecture des prompts a changé. Nouvelles réponses des deux moteurs aux 60 textes, `develop` à `6ebd4f4`, Strata 0.2.38. **Le juge est Vulkan
+avec les poids d'origine (`--whole-trunk off`), pas le processeur**, qui demande des heures. Verdict de l'outil : **`undecided`**, pour cette seule raison.
+
+| | Strata | LocalMind | Permis |
+|---|---:|---:|---:|
+| Regret moyen (nat par jeton) | 0,00786 | 0,00650 | |
+| Écart avec Strata | | −0,0014 [−0,0035 ; 0,0008] | 0,002 |
+| Jetons que le juge aurait choisis | 96,8 % | 97,2 % | |
+| Écart avec Strata, en points | | +0,42 [−0,13 ; 0,97] | −1 |
+| Questions justes, sur 54 | 51 | 53 | 1 de moins |
+
+Les trois mesures tiennent dans les marges. Mais ce juge partage ses noyaux avec le moteur jugé : une erreur commune aux deux ne se verrait pas, et pourrait même favoriser LocalMind. Les questions justes, elles, ne dépendent pas du juge.
+
+Les chiffres sont dans [`donnees/justesse-2026-12-30.json`](donnees/justesse-2026-12-30.json).

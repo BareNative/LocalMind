@@ -69,7 +69,30 @@ Sinon `summary` dit tout ce qui manque. Un gain avec d'autres réponses est anno
 
 Les **cibles absolues** du ticket #433 sont données à part, atteintes ou non : 1 000, 1 400 et 1 600 jetons/s en lecture, 60, 90 et 100 en génération.
 
-## Résultats
+## Résultats du 30 décembre 2026
+
+Même poste, Mesa 26.2.4, `develop` à `6ebd4f4`, réglages par défaut, avec les files de copie de la carte (`RADV_EXPERIMENTAL=transfer_queue`). Strata est toujours en 0.2.38, avec son drafter. **Dix tours par bras**, aucun échec, 256 jetons à chaque
+fois, version 2 du travail (les six prompts sont ceux de la version 1). Chaque serveur est laissé 20 s en repos avant les mesures. Médianes ; entre crochets, l'intervalle à 95 % du rapport des paires.
+
+| Prompt | Lecture (jetons/s), Strata → LocalMind | Rapport | Génération (jetons/s) | Rapport | Premier jeton | Écarts p50 / p95 / p99 (ms) |
+|---|---:|---:|---:|---:|---:|---:|
+| `french-short` | 1 051,0 → 1 958,4 | 1,87 [1,74 ; 1,90] | 85,4 → 90,6 | 1,06 [1,05 ; 1,08] | 1,98 → 1,06 s | 0,1 / 33,7 / 40,6 → 14,8 / 27,6 / 46,4 |
+| `french-long` | 1 164,4 → 2 064,5 | 1,77 [1,74 ; 1,78] | 73,1 → 98,4 | 1,34 [1,31 ; 1,36] | 9,82 → 5,54 s | 18,1 / 33,7 / 40,3 → 0,2 / 27,9 / 57,6 |
+| `prose-short` | 1 052,9 → 1 925,4 | 1,82 [1,81 ; 1,85] | 80,3 → 89,5 | 1,11 [1,08 ; 1,12] | 1,97 → 1,08 s | 18,0 / 29,3 / 39,8 → 15,1 / 25,1 / 32,5 |
+| `prose-long` | 1 174,1 → 2 084,1 | 1,78 [1,76 ; 1,79] | 83,8 → 85,9 | 1,02 [**1,00** ; 1,03] | 9,74 → 5,49 s | 16,2 / 27,8 / 42,3 → 15,2 / 26,4 / 30,3 |
+| `code-short` | 994,7 → 1 778,6 | 1,78 [1,76 ; 1,82] | 77,8 → 84,0 | 1,08 [1,06 ; 1,09] | 2,09 → 1,17 s | 18,3 / 30,7 / 40,1 → 14,6 / 30,9 / 43,1 |
+| `code-long` | 1 154,2 → 2 069,5 | 1,80 [1,77 ; 1,80] | 75,2 → 97,3 | 1,28 [1,26 ; 1,29] | 9,91 → 5,53 s | 16,3 / 30,6 / 43,1 → 0,1 / 33,0 / 66,2 |
+
+- **LocalMind lit 1,8 à 1,9 fois plus vite sur les six prompts, et génère plus vite sur cinq.** Sur `prose-long`, les deux génèrent à égalité : l'intervalle n'exclut pas 1.
+- **Ce n'est pas une victoire au sens de cette page**, pour deux raisons : cette égalité, et la qualité, jugée [par la carte et non par le processeur](qualite.md#avec-les-réglages-par-défaut-30-décembre-2026).
+- Les pauses les plus longues (p99) restent plus longues que celles de Strata sur quatre prompts, surtout `french-long` et `code-long`.
+- Les textes générés diffèrent entre les deux moteurs. Quand la prédiction multi-jetons réussit souvent, la génération va plus vite : une part de l'écart vient donc du texte, pas du seul moteur.
+- Cibles absolues : 1 600 jetons/s en lecture sont atteints partout ; 90 en génération sur `french-short`, `french-long` et `code-long` ; 100 nulle part.
+- Une seule machine a été mesurée. Un garde-fou arrêtait chaque serveur au-delà d'une limite de mémoire ; il n'a pas servi.
+
+Les données brutes sont dans [`donnees/comparaison-2026-12-30.json`](donnees/comparaison-2026-12-30.json), sans le texte des réponses ni les chemins du poste.
+
+## Résultats du 26 décembre 2026
 
 Radeon AI PRO R9700 (32 Gio), Ryzen 9 3900X, 92 Gio de RAM, Linux 7.0, Mesa 26.2.4, HIP 7.1.52801. Mistral 5 Nano ; LocalMind a 26 Gio de VRAM pour les poids et une arène de 26 Gio. **Dix tours par bras, le
 26 décembre 2026**, aucun échec, aucun préfixe réutilisé, 256 jetons générés à chaque fois. Médianes ; entre crochets, l'intervalle à 95 % du rapport des paires.
