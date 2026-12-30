@@ -352,6 +352,8 @@ namespace {
         void                 fillDevice(const std::function<bool()>& cancelled);
         /// Between two passes: up to two times `experts` more, without ever waiting for the storage. False when nothing is left or on its way.
         bool                 fillBeside(std::size_t experts);
+        /// Waits for what is on its way: an expert being read keeps its place in the store, whatever is decided meanwhile.
+        void                 settleFillings();
         void                 forgetCachedExperts();
         /// Starts the figures of a generation over, those of the store included.
         void                 resetCounters();
@@ -1290,6 +1292,7 @@ namespace {
     }
 
     void NemoChonk::setFixedRoutes(routes::FixedRoutes* to) {
+        if (to != nullptr) settleFillings();
         if (to != nullptr && (to->layers() != usage.size() || to->experts() != g.experts || to->expertsPerToken() != g.expertsPerToken))
             throw std::runtime_error("the recorded routes are those of a model of another shape");
         fixed = to;
@@ -1341,6 +1344,7 @@ namespace {
     }
 
     void NemoChonk::setRouteRecorder(routes::Recorder* to) {
+        if (to != nullptr) settleFillings();
         if (store) store->observe({});
         recorder = to;
         if (recorder == nullptr) return;
@@ -1372,7 +1376,7 @@ namespace {
 
     void NemoChonk::restartCaches() {
         reset();
-        for (; !fillings.empty(); fillings.pop_front()) (void)requestExperts(fillings.front().keys).drained();   // what is being read keeps its place in the store
+        settleFillings();
         // A device that holds every expert was filled at load and keeps them: there is nothing it could hold differently.
         const bool emptied = cache.slots() > 0 && !cache.holdsAll();
         if (emptied) cache.forget();
@@ -1457,6 +1461,10 @@ namespace {
             requestExperts(fillings.back().keys);   // the places are given back at once, the reads go on
         }
         return !fillings.empty();
+    }
+
+    void NemoChonk::settleFillings() {
+        for (; !fillings.empty(); fillings.pop_front()) (void)requestExperts(fillings.front().keys).drained();
     }
 
     NemoChonk::Filling NemoChonk::nextFilling(std::size_t experts) {
