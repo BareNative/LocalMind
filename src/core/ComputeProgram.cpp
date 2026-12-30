@@ -24,7 +24,7 @@ namespace {
     const char* nameOf(Program::Kind kind) {
         static constexpr const char* names[] = {"upload", "download", "zero", "copy", "save", "restore", "matvec", "roundBf16", "fakeQuantFp8", "gdpConvolve", "gdpRecur", "gdpGate",
                                                 "mixStreams", "writeStreams", "rmsNorm", "clampedRelu2", "add", "fp8Rows", "layerNorm", "indexerScores", "topK", "sparseAttend",
-                                                "route", "routedProducts", "mixExperts", "mark", "matmat", "groupedProducts"};
+                                                "route", "routedProducts", "mixExperts", "mark", "matmat", "groupedProducts", "milestone"};
         const auto index = static_cast<std::size_t>(kind);
         return index < std::size(names) ? names[index] : "step";
     }
@@ -32,7 +32,7 @@ namespace {
     /// Whether a step runs shaders, which a stopping program makes read its flag.
     bool computes(Program::Kind kind) {
         using Kind = Program::Kind;
-        return kind != Kind::upload && kind != Kind::download && kind != Kind::zero && kind != Kind::copy && kind != Kind::save && kind != Kind::restore && kind != Kind::mark;
+        return kind != Kind::upload && kind != Kind::download && kind != Kind::zero && kind != Kind::copy && kind != Kind::save && kind != Kind::restore && kind != Kind::mark && kind != Kind::milestone;
     }
 
 }   // namespace
@@ -217,7 +217,8 @@ Footprint footprint(const Program::Step& step, const Geometry& geometry, bool st
         write(work(at[2], width));
         break;
     }
-    case Kind::mark: break;
+    case Kind::mark:
+    case Kind::milestone: break;
     }
     if (stopping && computes(step.kind)) read(work(0, 1));
     return out;

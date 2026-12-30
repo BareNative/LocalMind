@@ -462,7 +462,7 @@ namespace {
             std::size_t count = 0, rows = 0;   // 0 tokens: there is none
         };
         std::array<PassRun, 8>                                      passRuns;   // of the programs that run, by their count, less one
-        std::array<PassAhead, compute::Device::preparedPlaces - 2>  passesReady;   // each in the place of its number, plus one; the last place is for promptOnDevice()
+        std::array<PassAhead, compute::Device::preparedPlaces - 3>  passesReady;   // each in the place of its number, plus one; the last two are for promptOnDevice()
         std::array<double, 8>                                       recordingSeconds{}, passSeconds{};   // the last time each count took
         std::array<double, 8>                                       passMeans{};                         // of whole passes, the latest weighing most
         std::size_t                                                 longDeclined = 0;
@@ -675,10 +675,13 @@ namespace {
             Scored*                                       scored = nullptr;   // what appendRouting() left, already received
             compute::Address                              out    = 0;
             const std::function<void()>&                  over;               // once they are computed: what they were read from is free
+            const std::function<void()>&                  before;             // when the first program is recorded: waits for the one that is still running
+            const std::function<void()>&                  begun;              // once the device has something to do, if it can begin: what the program before left to the host
         };
         void        routedExpertsGrouped(Block& b, std::size_t count, const float* in, float* out, std::size_t first, const InMemory* there = nullptr);
         /// Has the experts that `count` tokens will probably ask of a block, and that the cache lacks, copied beside the programs (docs/adr/0125).
         void        bringAhead(const Block& b, std::size_t count);
+        static constexpr std::uint32_t promptPlace = compute::Device::preparedPlaces - 1;   // of the next section of a prompt; the one before is for the experts of this one
         /// How many experts bringAhead() has room for in a chunk of `count` tokens: as many as the time the programs leave.
         std::size_t aheadRoom(std::size_t count) const {
             const std::size_t whole = std::max<std::size_t>(groupedChunk, 1);
@@ -688,7 +691,8 @@ namespace {
         void        lendAhead(std::size_t count);
         /// The scores of the router for `count` rows from `from` on, into the host, and the latents of the experts: to the host as they are, or
         /// without `latentsTo` left at latentsPlace() as the experts read them. `from` is then out of the scratch.
-        void        appendRouting(compute::Program& program, const Block& b, std::size_t count, compute::Address from, float* logitsTo, float* latentsTo) const;
+        /// `between`, if any, appends what comes after the scores and before the latents; it may use all of the scratch.
+        void        appendRouting(compute::Program& program, const Block& b, std::size_t count, compute::Address from, float* logitsTo, float* latentsTo, const std::function<void()>& between = {}) const;
         compute::Address latentsPlace() const { return (deviceScratch + 3) / 4 * 4; }   // the products of the experts load four values at a time
         /// The experts a prompt missed are offered to the cache once, by what the whole of it asked of them.
         void admitPrompt(const std::vector<std::vector<std::uint32_t>>& before);
@@ -3822,13 +3826,14 @@ namespace {
         broughtCount = some;
     }
 
-    void NemoChonk::appendRouting(compute::Program& program, const Block& b, std::size_t count, compute::Address from, float* logitsTo, float* latentsTo) const {
+    void NemoChonk::appendRouting(compute::Program& program, const Block& b, std::size_t count, compute::Address from, float* logitsTo, float* latentsTo, const std::function<void()>& between) const {
         const auto             u        = [](std::size_t v) { return static_cast<std::uint32_t>(v); };
         const bool             stays    = latentsTo == nullptr;
         const compute::Address downAt   = stays ? latentsPlace() : deviceScratch + u(count * g.dim), logitsAt = downAt + u(count * g.latent), wovenAt = logitsAt + u(count * g.experts);
         program.matmat(b.gate.onDevice, from, logitsAt, u(count), 0, 0, wovenAt, false, readingPrompt);
-        program.matmat(b.down.onDevice, from, downAt, u(count), 0, 0, wovenAt, stays, readingPrompt);
         program.download(logitsAt, logitsTo, u(count * g.experts));
+        if (between) between();
+        program.matmat(b.down.onDevice, from, downAt, u(count), 0, 0, wovenAt, stays, readingPrompt);
         if (!stays) program.download(downAt, latentsTo, u(count * g.latent));
         else if (quantize) program.fakeQuantFp8(downAt, downAt, u(count * g.latent));   // roundLatent()
     }
@@ -3979,8 +3984,15 @@ namespace {
                 compute::Program first;
                 begin(first);
                 append(first, std::exchange(ready, {}));
-                sent = device->submit(first);
+                if (there != nullptr) {
+                    device->prepare(std::move(first), promptPlace - 1);
+                    if (from == 0) there->before();
+                    sent = device->submitPrepared(promptPlace - 1);
+                }
+                else sent = device->submit(first);
             }
+            else if (there != nullptr && from == 0) there->before();
+            if (there != nullptr && from == 0) there->begun();
             {
                 const auto wait = late.empty() ? probe.aside(probe.here(), timeline::Kind::work, timeline::Queue::engine) : probe.wait(timeline::Queue::storage);
                 bool       lost = false;
@@ -4175,38 +4187,59 @@ namespace {
             compute::Program&   program = made.program;
             const std::size_t   from    = next;
             while (next < all.size() && !routes(all[next])) ++next;
-            const auto          due     = std::span<const Due>(all).subspan(from, next - from);
+            // The router reads what the block does before its mixer: it goes first, and the host chooses the experts while the device computes the
+            // mixer (docs/adr/0159). `due` is what comes before the router, `beside` the rest: what the mixer reads is of the piece, and goes with it.
+            std::vector<Due> due(all.begin() + static_cast<std::ptrdiff_t>(from), all.begin() + static_cast<std::ptrdiff_t>(next)), beside;
+            if (next < all.size()) {
+                const Block* const routed = all[next].block;
+                const auto         reads  = [&](const Due& d) { return d.block == routed && d.move->kind == Move::Kind::read; };
+                const auto         itsOwn = std::ranges::find_if(due, [&](const Due& d) { return reads(d) && routed->sublayers[d.move->sublayer].kind == Sublayer::Kind::routedExperts; });
+                if (itsOwn != due.end()) {
+                    beside.assign(itsOwn + 1, due.end());
+                    due.erase(itsOwn + 1, due.end());
+                    const auto others = std::ranges::find_if(due, reads);   // up to its own: the reads of the same streams
+                    beside.insert(beside.begin(), others, due.end() - 1);
+                    due.erase(others, due.end() - 1);
+                }
+            }
             std::optional<Part> marked;
             const auto          mark = [&](Part part) {
                 if (marked != part) program.mark(part);
                 marked = part;
             };
             mark(residualPart);
-            for (std::size_t first = 0; first < count; first += devicePiece) {
-                const std::size_t n      = std::min(devicePiece, count - first);
-                Places            places = pieceOf;
-                places.n                 = u(n);
-                places.streams           = streamsAt + u(first * width);
-                places.in[1]             = routedIn + u(first * g.dim);
-                places.in[2]             = sharedIn + u(first * g.dim);
-                places.out[1]            = routedOut + u(first * g.dim);
-                if (from == 0) program.upload(state + first * width, places.streams, u(n * width));
-                for (const auto& [block, move] : due) {
-                    mark(move->kind != Move::Kind::compute ? residualPart : partOf(block->sublayers[move->sublayer].kind));
-                    appendMove(program, *block, *move, places, [&](std::size_t s) {
-                        switch (block->sublayers[s].kind) {
-                        case Sublayer::Kind::linearAttention: return appendMixer(program, *block, n, places.in[s], places.out[s], deviceScratch, std::nullopt, count);
-                        case Sublayer::Kind::sparseAttention: return appendAttention(program, *block, n, places.in[s], places.out[s], deviceScratch, made.attending.emplace_back(block, Attending{}).second, first);
-                        case Sublayer::Kind::feedForward: return appendFeedForward(program, *block, u(n), places.in[s], places.out[s], deviceScratch);
-                        case Sublayer::Kind::routedExperts: return;   // apart
-                        }
-                    });
+            const auto pieces = [&](std::span<const Due> some, bool begins) {
+                for (std::size_t first = 0; first < count; first += devicePiece) {
+                    const std::size_t n      = std::min(devicePiece, count - first);
+                    Places            places = pieceOf;
+                    places.n                 = u(n);
+                    places.streams           = streamsAt + u(first * width);
+                    places.in[1]             = routedIn + u(first * g.dim);
+                    places.in[2]             = sharedIn + u(first * g.dim);
+                    places.out[1]            = routedOut + u(first * g.dim);
+                    if (begins) program.upload(state + first * width, places.streams, u(n * width));
+                    for (const auto& [block, move] : some) {
+                        mark(move->kind != Move::Kind::compute ? residualPart : partOf(block->sublayers[move->sublayer].kind));
+                        appendMove(program, *block, *move, places, [&](std::size_t s) {
+                            switch (block->sublayers[s].kind) {
+                            case Sublayer::Kind::linearAttention: return appendMixer(program, *block, n, places.in[s], places.out[s], deviceScratch, std::nullopt, count);
+                            case Sublayer::Kind::sparseAttention: return appendAttention(program, *block, n, places.in[s], places.out[s], deviceScratch, made.attending.emplace_back(block, Attending{}).second, first);
+                            case Sublayer::Kind::feedForward: return appendFeedForward(program, *block, u(n), places.in[s], places.out[s], deviceScratch);
+                            case Sublayer::Kind::routedExperts: return;   // apart
+                            }
+                        });
+                    }
                 }
-            }
+            };
+            pieces(due, from == 0);
             if (next < all.size()) {
                 made.routed = all[next++].block;
-                program.mark(routedPart);
-                appendRouting(program, *made.routed, count, routedIn, scored[turn].logits.data(), nullptr);
+                mark(routedPart);
+                appendRouting(program, *made.routed, count, routedIn, scored[turn].logits.data(), nullptr, [&] {
+                    program.milestone();
+                    pieces(beside, false);
+                    mark(routedPart);
+                });
                 turn = 1 - turn;
                 return made;
             }
@@ -4234,7 +4267,7 @@ namespace {
                 }
             }
         } const copies{*device};
-        constexpr std::uint32_t place   = compute::Device::preparedPlaces - 1;
+        constexpr std::uint32_t place   = promptPlace;
         Section                 running = section();
         auto                    sent    = device->submit(running.program);
         if (running.routed != nullptr) bringAhead(*running.routed, count);
@@ -4244,10 +4277,24 @@ namespace {
                 following = section();
                 device->prepare(std::move(following->program), place);
             }
-            countParts(waitFor(sent));
-            for (auto& [block, run] : running.attending) finishAttention(*block, run);
-            if (running.routed == nullptr) break;
-            if (stopPrompt && stopPrompt()) return false;
+            const std::function<void()> before = [&] { countParts(waitFor(sent)); };
+            const std::function<void()> begun  = [&] {
+                for (auto& [block, run] : running.attending) finishAttention(*block, run);
+            };
+            if (running.routed == nullptr) {
+                before();
+                begun();
+                break;
+            }
+            {
+                const auto wait = probe.wait(timeline::Queue::deviceCompute);
+                device->waitMilestone(sent);
+            }
+            if (stopPrompt && stopPrompt()) {
+                before();
+                begun();
+                return false;
+            }
             {
                 const std::size_t           said = following ? turn : 1 - turn;   // `turn` has moved on once for each section recorded
                 const Block* const          then = following ? following->routed : nullptr;
@@ -4255,7 +4302,7 @@ namespace {
                     if (then != nullptr) bringAhead(*then, count);
                 };
                 const auto     span = probe.part(timeline::Segment::routedExperts, static_cast<std::int32_t>(running.routed - blocks.data()));
-                const InMemory there{&scored[said], routedOut, over};
+                const InMemory there{&scored[said], routedOut, over, before, begun};
                 routedExpertsGrouped(*running.routed, count, nullptr, nullptr, 0, &there);
             }
             if (following) {

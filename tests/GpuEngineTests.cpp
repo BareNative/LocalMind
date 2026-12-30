@@ -318,10 +318,13 @@ void missingOnTheDevice(const lm::model::ModelInfo& info, const Adapter& gpu) {
         expect(less->description()["expertArenaFromDriver"].asBool(false) && less->description()["expertArenaSlots"].asInt() < bounded->description()["expertArenaSlots"].asInt(), "with a little less room, a smaller arena");
         expect(feed(*less, ids) == reference, "and the same logits again");
         options.drafter = options.drafterIfInPlace = true;
-        const auto drafts = [&] { return loadAsAsked(info, options)->description()["drafter"].asBool(false); };
-        expect(drafts(), "a drafter nobody asked for stays while the cache holds many more experts than the arena lacks");
+        const auto drafting = [&] { return loadAsAsked(info, options)->description(); };
+        // The arena takes what the other programs leave at that moment: with less than a moment ago, the drafter may rightly go.
+        if (const auto told = drafting(); told["expertArenaSlots"].asInt() >= less->description()["expertArenaSlots"].asInt())
+            expect(told["drafter"].asBool(false), "a drafter nobody asked for stays while the cache holds many more experts than the arena lacks");
+        else std::printf("the memory shared with %s shrank meanwhile\n", gpu.name.c_str());
         options.deviceHostBytes = 8 * 8192;
-        expect(!drafts(), "and goes when the arena lacks nearly as many as the cache holds");
+        expect(!drafting()["drafter"].asBool(true), "and goes when the arena lacks nearly as many as the cache holds");
         options.drafter = options.drafterIfInPlace = false;
         options.expertArenaForDevice = false;
         options.deviceHostBytes      = UINT64_MAX;
@@ -511,6 +514,7 @@ void promptsByGroups(const lm::model::ModelInfo& info, const Adapter& gpu) {
     options.gpu              = gpu.vulkanIndex;
     options.deviceApi        = gpu.api;
     options.missingExperts   = lm::engine::MissingExperts::inPlace;
+    options.vramBudgetBytes  = std::uint64_t{1} << 28;   // whatever the other programs leave
     options.expertArenaBytes = std::uint64_t{1} << 24;
     std::string text;
     for (int i = 0; i < 6; ++i) text += "Shelf " + std::to_string(i * 7) + " holds the books on rivers, stones and the winter; a reader keeps one for three weeks. ";

@@ -1057,6 +1057,75 @@ void preparedPrograms(lm::compute::Device& device) {
     expect(gotLater == std::vector<float>(4, 15), "and leaves the device usable");
 }
 
+/// The downloads before a milestone are in the host once it is passed, the others once the program is over: in a program that stops at its flag too,
+/// recorded each time or replayed, prepared or not.
+void milestones(lm::compute::Device& device) {
+    device.reserveWorkingMemory(4096);
+    std::vector<float> from(4), early(4), late(4);
+    const float        lowered = 0;
+    const auto         program = [&](bool stops) {
+        lm::compute::Program p;
+        if (stops) {
+            p.upload(&lowered, 0, 1);
+            p.stopAtFlag();
+        }
+        p.upload(from.data(), 16, 4);
+        p.copy(16, 24, 4);
+        p.add(16, 24, 4);
+        p.download(24, early.data(), 4);
+        p.milestone();
+        p.add(16, 24, 4);
+        p.download(24, late.data(), 4);
+        return p;
+    };
+    bool passed = true, over = true;
+    for (int round = 0; round < 12; ++round) {
+        const auto value = static_cast<float>(round + 1);
+        from.assign(4, value);
+        early.assign(4, -1);
+        late.assign(4, -1);
+        if (round % 4 >= 2) device.prepare(program(round % 2 == 0));
+        const auto ticket = round % 4 >= 2 ? device.submitPrepared() : device.submit(program(round % 2 == 0));
+        device.waitMilestone(ticket);
+        passed = passed && early == std::vector<float>(4, 2 * value);
+        early.assign(4, -1);   // written once
+        device.wait(ticket);
+        over = over && late == std::vector<float>(4, 3 * value);
+    }
+    expect(passed, "the host has the first results at the milestone");
+    expect(over, "and the others at the end");
+
+    // Another program is sent before the end of the first is waited for. A device without milestones gives everything at the first wait.
+    from.assign(4, 1);
+    late.assign(4, -1);
+    const auto first = device.submit(program(false));
+    device.waitMilestone(first);
+    lm::compute::Program other;
+    other.zero(24, 4);
+    device.run(other);
+    device.wait(first);
+    expect(late == std::vector<float>(4, 3), "what follows the milestone outlives the next program");
+
+    lm::compute::Program none;
+    none.download(24, late.data(), 4);
+    device.waitMilestone(device.submit(none));
+    expect(late == std::vector<float>(4, 0), "a program without a milestone is waited for whole");
+
+    const auto throws = [](const auto& call) {
+        try {
+            call();
+        }
+        catch (const std::runtime_error&) {
+            return true;
+        }
+        return false;
+    };
+    early.assign(4, -1);
+    const auto unwanted = device.submit(program(false));
+    device.cancel(unwanted);
+    expect(throws([&] { device.waitMilestone(unwanted); }) && early == std::vector<float>(4, -1), "a cancelled program gives nothing at its milestone");
+}
+
 /// Programs that stop at their flag, as those of a token: what a device keeps of the commands of the last ones changes no result, whatever changes
 /// between two of them.
 void repeatedPrograms(lm::compute::Device& device) {
@@ -1231,6 +1300,7 @@ const Scenario gpuPrepared{"A GPU program prepared while another one runs gives 
     given("an adapter", [] {
         then("it takes the values its uploads have when it is submitted, whatever ran in between", [&] { onEveryAdapter(preparedPrograms); });
         then("programs that repeat give the results of their own values, whatever changed since the last one", [&] { onEveryAdapter(repeatedPrograms); });
+        then("one with a milestone gives its first results there and the others at its end", [&] { onEveryAdapter(milestones); });
     });
 }};
 
