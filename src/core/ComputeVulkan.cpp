@@ -2666,10 +2666,14 @@ const std::uint32_t groupedCoopmatPairsCode[] = {
             }
             case Kind::copy: {
                 if (n == 0) return;
-                apart(in(at[1], n), {in(at[0], n)});   // Vulkan forbids overlapping regions of one buffer
-                order(recording, {in(at[0], n)}, {in(at[1], n)});
-                const VkBufferCopy region{VkDeviceSize{at[0]} * sizeof(float), VkDeviceSize{at[1]} * sizeof(float), VkDeviceSize{n} * sizeof(float)};
-                vkCmdCopyBuffer(command, work.buffer, work.buffer, 1, &region);
+                if (step.tokens > 1 && (at[2] < n || at[3] < n)) throw std::runtime_error("the rows of a copy overlap");
+                const Range from = in(at[0], std::uint64_t{at[2]} * (step.tokens - 1) + n), to = in(at[1], std::uint64_t{at[3]} * (step.tokens - 1) + n);
+                apart(to, {from});   // Vulkan forbids overlapping regions of one buffer
+                order(recording, {from}, {to});
+                std::vector<VkBufferCopy> regions(step.tokens);
+                for (std::uint32_t t = 0; t < step.tokens; ++t)
+                    regions[t] = {(from.begin + std::uint64_t{at[2]} * t) * sizeof(float), (to.begin + std::uint64_t{at[3]} * t) * sizeof(float), VkDeviceSize{n} * sizeof(float)};
+                vkCmdCopyBuffer(command, work.buffer, work.buffer, step.tokens, regions.data());
                 return;
             }
             case Kind::save:

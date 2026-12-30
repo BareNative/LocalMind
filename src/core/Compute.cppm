@@ -80,7 +80,7 @@ public:
         StoreId       store{};
         Address       at[8]{};
         std::uint32_t count = 0;
-        std::uint32_t tokens = 1;   // of the steps of a GDP mixer and of a router: alone() is the step of one of them
+        std::uint32_t tokens = 1;   // of the steps of a GDP mixer and of a router, and the rows of a copy: alone() is the step of one of them
         GdpSizes      gdp{};
         float         epsilon = 0;    // or the scale of an activation
         float         factors[6]{};   // of the residual streams
@@ -96,6 +96,10 @@ public:
     void download(Address from, float* to, std::uint32_t count) { add({.kind = Kind::download, .at = {from}, .count = count, .to = to}); }
     void zero(Address at, std::uint32_t count) { add({.kind = Kind::zero, .at = {at}, .count = count}); }
     void copy(Address from, Address to, std::uint32_t count) { add({.kind = Kind::copy, .at = {from, to}, .count = count}); }
+    /// `rows` copies of `count` floats, from one every `fromStride` floats to one every `toStride`.
+    void copyRows(Address from, Address to, std::uint32_t count, std::uint32_t rows, std::uint32_t fromStride, std::uint32_t toStride) {
+        add({.kind = Kind::copy, .at = {from, to, fromStride, toStride}, .count = count, .tokens = rows});
+    }
     void save(Address from, StoreId store, std::uint32_t offset, std::uint32_t count) { add({.kind = Kind::save, .store = store, .at = {from, offset}, .count = count}); }
     void restore(StoreId store, std::uint32_t offset, Address to, std::uint32_t count) { add({.kind = Kind::restore, .store = store, .at = {offset, to}, .count = count}); }
     /// y = W x, both in the working memory. `rounded`: each result to BF16, the bits of a roundBf16 step that would follow, without
@@ -145,6 +149,10 @@ public:
             for (const int i : places) step.at[i] += t * floats;
         };
         switch (step.kind) {
+        case Kind::copy:
+            move({0}, step.at[2]);
+            move({1}, step.at[3]);
+            break;
         case Kind::gdpConvolve: move({0, 2}, step.count); break;
         case Kind::gdpRecur:
             move({1, 2, 3}, step.at[6]);

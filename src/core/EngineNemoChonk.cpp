@@ -526,7 +526,8 @@ namespace {
         bool        layerByLayer(std::size_t count, float* state, bool journaled);
         /// The same for the tokens of a prompt whose streams stay on the device from the first block to the last: the host only chooses the
         /// experts (docs/adr/0123). False when stopPrompt asked to stop.
-        bool        promptOnDevice(std::span<const std::int32_t> chunk, float* state);
+        /// `rows`: the embedding of each token. `state` receives the streams when a drafter of the host is to read them.
+        bool        promptOnDevice(std::span<const std::int32_t> chunk, const float* rows, float* state);
         bool        promptOnDevicePossible(std::size_t count) const { return promptRoom != 0 && groupedPrompt && count <= groupedTokens && !insight && !fixed && wholeTokenOnDevice(count); }
         /// What it keeps of `tokens` tokens beside the scratch of the programs, in floats.
         std::size_t promptFloats(std::size_t tokens) const { return tokens * (streams + 3) * g.dim + devicePiece * (4 * g.dim + 2 * ((g.dim + 63) / 64)) + 32; }   // and what aligns each area
@@ -4173,7 +4174,7 @@ namespace {
         return true;
     }
 
-    bool NemoChonk::promptOnDevice(std::span<const std::int32_t> chunk, float* state) {
+    bool NemoChonk::promptOnDevice(std::span<const std::int32_t> chunk, const float* rows, float* state) {
         const std::size_t count = chunk.size();
         const auto        u     = [](std::size_t v) { return static_cast<std::uint32_t>(v); };
         const std::size_t width = streams * g.dim;
@@ -4210,9 +4211,8 @@ namespace {
             for (const Move& move : b.movesInTurn) all.push_back({&b, &move});
         Scored scored[2];   // of the block whose experts are computed, and of the next
         for (Scored& of : scored) of.logits.resize(count * g.experts);
-        std::size_t        next = 0, turn = 0;   // of `all`, and of `scored`: where the next section begins and leaves what its router says
-        std::vector<float> embedded;             // of the token after each
-        const auto lastSection = [&] { return std::none_of(all.begin() + static_cast<std::ptrdiff_t>(next), all.end(), routes); };
+        std::size_t next = 0, turn = 0;   // of `all`, and of `scored`: where the next section begins and leaves what its router says
+        if (drafter && drafter->onDevice && !fed.empty()) drafterCommit(chunk[0], drafter->hidden.data());   // by a program of its own, before any other is recorded
         const auto section     = [&] {
             Section             made;
             compute::Program&   program = made.program;
@@ -4248,7 +4248,10 @@ namespace {
                     places.in[1]             = routedIn + u(first * g.dim);
                     places.in[2]             = sharedIn + u(first * g.dim);
                     places.out[1]            = routedOut + u(first * g.dim);
-                    if (begins) program.upload(state + first * width, places.streams, u(n * width));
+                    if (begins) {   // every stream begins with the embedding
+                        program.upload(rows + first * g.dim, deviceScratch, u(n * g.dim));
+                        for (std::size_t s = 0; s < streams; ++s) program.copyRows(deviceScratch, places.streams + u(s * g.dim), u(g.dim), u(n), u(g.dim), u(width));
+                    }
                     for (const auto& [block, move] : some) {
                         mark(move->kind != Move::Kind::compute ? residualPart : partOf(block->sublayers[move->sublayer].kind));
                         appendMove(program, *block, *move, places, [&](std::size_t s) {
@@ -4275,15 +4278,8 @@ namespace {
                 return made;
             }
             // Nothing but the drafter reads the streams of a prompt: where it is on the device, they stay there.
-            if (drafter && drafter->onDevice) {
-                if (!fed.empty()) drafterCommit(chunk[0], drafter->hidden.data());
-                embedded.resize((count - 1) * g.dim);
-                kernels::parallelFor(count - 1, 8, [&](std::size_t begin, std::size_t end) {
-                    for (std::size_t t = begin; t < end; ++t) std::copy_n(state + (t + 1) * width, g.dim, embedded.data() + t * g.dim);   // `state` still holds them, in every stream
-                });
-            }
             program.mark(residualPart);
-            if (drafter && drafter->onDevice) appendDrafterRows(program, count, streamsAt, embedded.data(), made.attending);
+            if (drafter && drafter->onDevice) appendDrafterRows(program, count, streamsAt, rows + g.dim, made.attending);   // each with the token that follows
             else if (drafter) program.download(streamsAt, state, u(count * width));
             return made;
         };
@@ -4304,7 +4300,7 @@ namespace {
         if (running.routed != nullptr) bringAhead(*running.routed, count);
         while (true) {
             std::optional<Section> following;
-            if (running.routed != nullptr && !lastSection()) {   // the last one asks the drafter for work of its own first
+            if (running.routed != nullptr) {
                 following = section();
                 device->prepare(std::move(following->program), place);
             }
@@ -4327,8 +4323,8 @@ namespace {
                 return false;
             }
             {
-                const std::size_t           said = following ? turn : 1 - turn;   // `turn` has moved on once for each section recorded
-                const Block* const          then = following ? following->routed : nullptr;
+                const std::size_t           said = following->routed != nullptr ? turn : 1 - turn;   // `turn` has moved on once for each router recorded
+                const Block* const          then = following->routed;
                 const std::function<void()> over = [&] {
                     if (then != nullptr) bringAhead(*then, count);
                 };
@@ -4336,14 +4332,8 @@ namespace {
                 const InMemory there{&scored[said], routedOut, over, before, begun};
                 routedExpertsGrouped(*running.routed, count, nullptr, nullptr, 0, &there);
             }
-            if (following) {
-                running = std::move(*following);
-                sent    = device->submitPrepared(place);
-            }
-            else {
-                running = section();
-                sent    = device->submit(running.program);
-            }
+            running = std::move(*following);
+            sent    = device->submitPrepared(place);
         }
         return true;
     }
@@ -4494,12 +4484,14 @@ namespace {
             return true;
         }
         const std::size_t   width = streams * g.dim;
-        const auto          state = std::make_unique_for_overwrite<float[]>(count * width);   // the threads that fill it touch it first: zeros would cost a long prompt more than its embeddings
+        // The threads that fill them touch them first: zeros would cost a long prompt more than its embeddings.
+        const bool          kept  = !prompted || (drafter && !drafter->onDevice);   // a prompt on the device makes the streams there
+        const auto          state = std::make_unique_for_overwrite<float[]>(kept ? count * width : 0), rows = std::make_unique_for_overwrite<float[]>(prompted ? count * g.dim : 0);
         kernels::parallelFor(count, 8, [&](std::size_t begin, std::size_t end) {
             for (std::size_t t = begin; t < end; ++t) {
                 const std::uint16_t* row = embeddingOf(chunk[t]);
-                for (std::size_t s = 0; s < streams; ++s)
-                    for (std::size_t i = 0; i < g.dim; ++i) state[t * width + s * g.dim + i] = bf16ToFloat(row[i]);
+                for (std::size_t s = 0; s < (prompted ? 1 : streams); ++s)
+                    for (std::size_t i = 0; i < g.dim; ++i) (prompted ? rows[t * g.dim + i] : state[t * width + s * g.dim + i]) = bf16ToFloat(row[i]);
             }
         });
         if (insight) showTokens(chunk);
@@ -4538,7 +4530,7 @@ namespace {
                 waitFor(headsSent);
             }
         }
-        else if (!(prompted ? promptOnDevice(chunk, state.get()) : layerByLayer(count, state.get(), logitsOut != nullptr))) return false;
+        else if (!(prompted ? promptOnDevice(chunk, rows.get(), state.get()) : layerByLayer(count, state.get(), logitsOut != nullptr))) return false;
         if (insight) insight->end();
         if (drafter && !(prompted && drafter->onDevice)) {   // its last program did it there
             if (!together) readAll(state.get());
