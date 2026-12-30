@@ -8,6 +8,7 @@ Pour les évolutions proposées, voir [Inférence locale sur plusieurs accélér
 src/core/            le cœur, en modules C++23 (aucun en-tête propre ; les en-têtes tiers restent dans les fragments globaux)
   Json.cppm            lm.json       valeur, analyseur et écriture JSON
   Util.cppm            lm.util       fichiers, processus, chemins
+  Trials.cppm          lm.trials     deux voies chronométrées l'une contre l'autre au chargement, pour les choix selon le matériel (ADR 0170)
   Settings.cppm        lm.settings   chaque réglage de vitesse et de mémoire, déclaré une fois (ADR 0028)
   Image.cppm           lm.image      images PNG et JPEG décodées comme PIL (ADR 0022)
     ImagePng.cpp, ImageJpeg.cpp        les décodeurs, sans dépendance

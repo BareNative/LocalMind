@@ -11,6 +11,8 @@ Ce que LocalMind choisit selon la machine, comment, et ce qui ne l'est pas encor
 | Experts d'un prompt décodés ensemble ou un à la fois | Vulkan | `--paired-experts` | [0140](../adr/0140-decoder-les-poids-d-un-expert-deux-par-deux.md), [0164](../adr/0164-decoder-les-experts-d-un-prompt-par-quatre.md) |
 | Experts absents de la carte : calculés par le processeur, ou lus par la carte dans l'arène | Vulkan | `--missing-experts` | [0101](../adr/0101-calculer-les-experts-absents-sur-la-carte.md) |
 
+Ces quatre mesures ont la même forme (`lm.trials`) : un tour pour réveiller la carte, puis les deux voies en alternance, le meilleur temps de chacune, jusqu'à trois tours d'accord à 5 % près, seize au plus. Chaque choix garde sa propre marge.
+
 ## Constantes
 
 Toutes viennent de la Radeon AI PRO R9700, sauf mention contraire.

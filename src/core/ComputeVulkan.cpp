@@ -38,6 +38,7 @@ module lm.compute;
 import lm.execution;
 import lm.segment;
 import lm.timeline;
+import lm.trials;
 import lm.util;
 import lm.hw;
 import lm.kernels;
@@ -719,16 +720,9 @@ const std::uint32_t groupedCoopmatFoursCode[] = {
                         launch(tileStep[k].pipeline, {rows, columns, 0, wovenAt, yAt, tokens, rows}, (rows + 1) / 2);
                       }
                     };
-                    // A card that was idle takes several runs to reach its clocks, and the two times do not rise together: the best of
-                    // each, once three runs in a row come within a twentieth of it. Near 32 tokens the answer can still go either way
-                    // from one opening to the next: the two paths then take the same time, and give the same bits.
-                    double one = 1e30, all = 1e30;
-                    for (int round = 0, settled = 0; round < 16 && settled < 3; ++round) {
-                        const double a = std::max(timed(perToken) - empty, 1e-9) / passes, b = std::max(timed(tile) - empty, 1e-9) / tiles;
-                        settled = a <= one * 1.05 && b <= all * 1.05 && a >= one * 0.95 && b >= all * 0.95 ? settled + 1 : 0;
-                        one     = std::min(one, a);
-                        all     = std::min(all, b);
-                    }
+                    // Near 32 tokens the answer can still go either way from one opening to the next: the two paths then take the same time, and
+                    // give the same bits.
+                    const auto [one, all, rounds, settled] = trials::against([&] { return std::max(timed(perToken) - empty, 1e-9) / passes; }, [&] { return std::max(timed(tile) - empty, 1e-9) / tiles; });
                     // A tile must beat the products by a margin, or noise decides; beyond 32 tokens another tile starts.
                     const double from = std::floor(all * 1.05 / one) + 1;
                     tilesFromOf[k]    = from > tokens ? 0 : static_cast<std::uint32_t>(std::max(from, 2.0));
@@ -743,14 +737,8 @@ const std::uint32_t groupedCoopmatFoursCode[] = {
                         const std::uint32_t across = tall ? tallRows : 16;
                         for (int i = 0; i < passes; ++i) launch(widerStep[k][tall ? 2 : 0].pipeline, {rows, columns, 0, wovenAt, yAt, 2 * tokens, rows, 0}, (rows + across - 1) / across);
                     };
-                    double tall = 1e30, low = 1e30;
-                    for (int round = 0, settled = 0; round < 16 && settled < 3; ++round) {
-                        const double a = timed([&] { product(true); }), b = timed([&] { product(false); });
-                        settled = a <= tall * 1.05 && b <= low * 1.05 && a >= tall * 0.95 && b >= low * 0.95 ? settled + 1 : 0;
-                        tall    = std::min(tall, a);
-                        low     = std::min(low, b);
-                    }
-                    tallOf[k] = tall <= low;
+                    const auto times = trials::against([&] { return timed([&] { product(true); }); }, [&] { return timed([&] { product(false); }); });
+                    tallOf[k]        = times.first <= times.second;
                 }
             }
             catch (const std::runtime_error&) {   // no memory to spare for a trial: the default

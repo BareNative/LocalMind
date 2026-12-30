@@ -69,6 +69,7 @@ target_sources(localmind_core
     PUBLIC FILE_SET CXX_MODULES BASE_DIRS src/core FILES
         src/core/Json.cppm
         src/core/Settings.cppm
+        src/core/Trials.cppm
         src/core/Util.cppm
         src/core/Timeline.cppm
         src/core/ExpertCache.cppm

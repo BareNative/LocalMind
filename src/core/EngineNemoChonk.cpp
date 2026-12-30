@@ -75,6 +75,7 @@ import lm.tokenizer;
 import lm.image;
 import lm.timeline;
 import lm.vision;
+import lm.trials;
 import lm.util;
 
 namespace lm::engine {
@@ -1190,7 +1191,7 @@ namespace {
     }
 
     std::pair<double, double> NemoChonk::timePairedExperts() {
-        constexpr std::size_t rounds = 9, each = compute::Program::usesPerJob;
+        constexpr std::size_t each = compute::Program::usesPerJob;
         const auto            u    = [](std::size_t v) { return static_cast<std::uint32_t>(v); };
         // Other experts in every job, as in a prompt: none waits in a cache of the device. Within the room of routedExpertsGrouped().
         const std::size_t     jobs = std::min({groupedUses / each, groupedTokens * g.expertsPerToken / each, static_cast<std::size_t>(device->expertSlots())}), uses = jobs * each, count = std::min<std::size_t>(groupedTokens, 256);
@@ -1207,31 +1208,23 @@ namespace {
         program.upload(table.data(), jobsAt, u(table.size()));
         program.upload(rows.data(), usesAt, u(rows.size()));
         program.groupedProducts(table.data(), u(jobs), jobsAt, usesAt, u(uses), latentsAt, u(count), hiddenAt, outputsAt, u(uses), true);
-        std::vector<double> seconds[2];   // one by one, by pairs
-        for (std::size_t round = 0; round <= rounds; ++round)
-            for (const bool pairs : {false, true}) {
-                device->pairExperts(pairs);
-                const double began = util::seconds();
-                device->run(program);
-                if (round > 0) seconds[pairs ? 1 : 0].push_back(util::seconds() - began);   // the first round wakes the device
-            }
-        for (auto& of : seconds) std::ranges::nth_element(of, of.begin() + rounds / 2);
-        return {seconds[1][rounds / 2], seconds[0][rounds / 2]};
+        const auto timed = [&](bool pairs) {
+            device->pairExperts(pairs);
+            const double began = util::seconds();
+            device->run(program);
+            return util::seconds() - began;
+        };
+        const auto times = trials::against([&] { return timed(true); }, [&] { return timed(false); });
+        return {times.first, times.second};
     }
 
     std::pair<double, double> NemoChonk::timeMissingExperts(std::size_t count) {
-        constexpr std::size_t rounds = 9;
         const auto            k = static_cast<std::uint32_t>(count), latent = static_cast<std::uint32_t>(g.latent), hidden = static_cast<std::uint32_t>(g.expertHidden);
         const compute::Address latentAt = deviceToken, chosenAt = latentAt + latent, hiddenAt = chosenAt + 3 * k, outputsAt = hiddenAt + k * hidden, scratchAt = outputsAt + k * latent;
         std::vector<float>    in(g.latent, 0.5F), slots(count), out(count * g.latent), flag(1);
-        std::vector<double>   processor, link;
-        const auto            median = [](std::vector<double>& of) {
-            std::ranges::nth_element(of, of.begin() + static_cast<std::ptrdiff_t>(of.size() / 2));
-            return of[of.size() / 2];
-        };
         std::size_t next = 0;   // other experts at each round: none is in a cache of the processor or of the device
         const auto  take = [&] { return next++ % arenaBlocks.size(); };
-        for (std::size_t round = 0; round <= rounds; ++round) {
+        const auto  link = [&] {
             for (auto& slot : slots) slot = std::bit_cast<float>(arenaSlots[take()]);
             compute::Program program;
             program.upload(in.data(), latentAt, latent);
@@ -1240,7 +1233,10 @@ namespace {
             program.download(outputsAt, out.data(), k * latent);
             const double began = util::seconds();
             device->run(program);
-            const double read = util::seconds();
+            return util::seconds() - began;
+        };
+        const auto processor = [&] {
+            const double began = util::seconds();
             std::vector<const std::uint8_t*> from(count);
             for (auto& block : from) block = arenaBlocks[take()];
             kernels::parallelFor(count, 1, [&](std::size_t begin, std::size_t end) {
@@ -1251,12 +1247,10 @@ namespace {
             resumed.upload(out.data(), latentAt, latent);
             resumed.download(latentAt, flag.data(), 1);
             device->run(resumed);
-            const double computed = util::seconds();
-            if (round == 0) continue;   // the first one wakes the threads and the device
-            link.push_back(read - began);
-            processor.push_back(computed - read);
-        }
-        return {median(processor), median(link)};
+            return util::seconds() - began;
+        };
+        const auto times = trials::against(processor, link);
+        return {times.first, times.second};
     }
 
     void NemoChonk::resetCounters() {
