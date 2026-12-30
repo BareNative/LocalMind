@@ -8,12 +8,14 @@
 // LLM: The engine here computes nothing: its speeds are exact, so that each rule of the search can be checked alone
 
 #include <algorithm>
+#include <chrono>
 #include <cstddef>
 #include <cstdint>
 #include <functional>
 #include <memory>
 #include <stdexcept>
 #include <string>
+#include <thread>
 #include <vector>
 
 #include <webfront/testing/bdd/Core.hpp>
@@ -150,6 +152,110 @@ const Scenario searching{"The automatic choice keeps the values that are clearly
             expect(dropped, "a chunk clearly slower is given up after one run");
             expect(firstLoads < measured.items().size(), "live settings reuse the loaded engine");
         });
+    });
+}};
+
+/// One whose speed also depends on how long the prompt is.
+class LengthEngine : public TimedEngine {
+public:
+    using Rate = std::function<double(std::size_t chunk, bool isLong)>;
+    LengthEngine(Rate rate, std::size_t& longest) : TimedEngine([](const settings::Values&, std::size_t) { return Speeds{}; }, {}), rate(std::move(rate)), longest(longest) {}
+    void          setPromptChunk(std::size_t n) override { chunk = n; }
+    engine::Stats generate(const std::vector<lm::ChatMessage>& messages, const engine::SamplingOptions& options, const std::function<bool(const engine::TokenEvent&)>&) override {
+        engine::Stats     stats;
+        const std::size_t tokens = messages.front().content.size() / 4 + 1;
+        longest                  = std::max(longest, tokens);
+        stats.promptTokens       = tokens;
+        stats.promptSeconds      = static_cast<double>(tokens) / rate(chunk, tokens > 500);
+        stats.generatedTokens    = options.maxTokens;
+        stats.generationSeconds  = options.maxTokens / 10.0;
+        stats.stopReason         = "length";
+        return stats;
+    }
+
+private:
+    Rate         rate;
+    std::size_t& longest;
+    std::size_t  chunk = 0;
+};
+
+/// One that reads until it is told to stop, once it is given a limit it cannot hold.
+class StoppedEngine : public LengthEngine {
+public:
+    StoppedEngine(std::size_t& longest, const bool& answers) : LengthEngine([](std::size_t, bool) { return 1e6; }, longest), answers(answers) {}
+    std::uint64_t contextWindow() const override { return 5000; }
+    engine::Stats generate(const std::vector<lm::ChatMessage>& messages, const engine::SamplingOptions& options, const std::function<bool(const engine::TokenEvent&)>& onToken) override {
+        auto stats = LengthEngine::generate(messages, options, onToken);
+        if (answers) onToken({});   // the prompt is read: what follows is not timed
+        for (int i = 0; i < 20 && stats.stopReason != "cancelled"; ++i) {
+            std::this_thread::sleep_for(std::chrono::milliseconds(1));
+            if (options.cancelled()) stats.stopReason = "cancelled";
+        }
+        return stats;
+    }
+
+private:
+    const bool& answers;
+};
+
+const Scenario searchingLong{"The automatic choice judges the settings of the prompt on a long one where the machine reads it quickly", [] {
+    given("an engine whose chunk only shows on a long prompt", [&] {
+        struct Found {
+            Json        choice;
+            std::size_t longest = 0;
+        };
+        const auto searched = [](LengthEngine::Rate rate) {
+            Found             found;
+            settings::Context context;
+            context.cores = 4;
+            bench::Session session({"tiny", {{"one", "?"}}, 8, 0, 2}, [&](const settings::Values&) {
+                return bench::Loaded{std::make_unique<LengthEngine>(rate, found.longest), Json::object().set("device", "cpu").set("promptChunk", 0)};
+            });
+            Json measured = Json::array();
+            found.choice  = optimise::search(session, context, {}, measured);
+            return found;
+        };
+        then("the chunk that reads it faster is kept, with the length it was judged on", [&] {
+            const Found found = searched([](std::size_t chunk, bool isLong) { return isLong && chunk == 2048 ? 1500.0 : 1000.0; });
+            expect(found.choice["values"]["promptChunk"].asInt() == 2048, "chosen from the long prompt");
+            expect(found.longest > 3000 && found.longest < 5000, "of about four seconds of reading");
+            const auto& effects = found.choice["effects"]["promptChunk"].items();
+            expect(!effects.empty() && effects.back()["promptTokens"].asNumber() > 3000, "the effect says how long it was");
+        });
+        then("it is not kept when the short prompts lose by it", [&] {
+            const Found found = searched([](std::size_t chunk, bool isLong) { return chunk != 2048 ? 1000.0 : isLong ? 1500.0 : 700.0; });
+            expect(!found.choice.isNull() && !found.choice["values"].contains("promptChunk"), "the value holds for every prompt");
+        });
+        then("a machine that reads slowly keeps the prompts of the benchmark", [&] {
+            const Found found = searched([](std::size_t, bool) { return 100.0; });
+            expect(found.longest < 100, "no long prompt was read");
+        });
+        then("a chunk that reads it far too slowly is stopped, and said to be at least that slow", [&] {
+            Json              found;
+            std::size_t       longest = 0;
+            bool              answers = false;
+            bench::Session    session({"tiny", {{"one", "?"}}, 8, 0, 2}, [&](const settings::Values&) {
+                return bench::Loaded{std::make_unique<StoppedEngine>(longest, answers), Json::object()};
+            });
+            const Json usual = session.read({}, 2000), slow = session.read({}, 2000, 0.01), other = session.read({}, 3000);
+            expect(!usual["dropped"].asBool(false) && slow["dropped"].asBool(false) && slow["atMost"].asBool(false), "stopped");
+            expect(slow["promptTokensPerSecond"]["median"].asNumber() == usual["promptTokens"].asNumber() / 0.01, "from the tokens the prompt really has");
+            expect(optimise::whyNot(slow, usual, settings::Use::prompt, "0").find("au moins") != std::string::npos, "the reason says it is a bound");
+            expect(!other.contains("divergences"), "an answer is not compared with that to another text");
+            answers = true;
+            expect(!session.read({}, 2000, 0.01)["dropped"].asBool(false), "the answer that follows does not count");
+            longest = 0;
+            (void)session.read({}, 8000);
+            expect(longest > 2000 && longest < 3000, "the prompt keeps to half of the context");
+        });
+        then("an engine that refuses the long prompt is judged on those of the benchmark", [&] {
+            const Found found = searched([](std::size_t chunk, bool isLong) -> double {
+                if (isLong) throw std::runtime_error("too long");
+                return chunk == 128 ? 2000.0 : 1000.0;
+            });
+            expect(found.choice["values"]["promptChunk"].asInt() == 128, "chosen from the short ones");
+        });
+        then("the long prompt is the same every time", [&] { expect(bench::longPrompt(2000) == bench::longPrompt(2000) && bench::longPrompt(2000).size() >= 8000, "same text"); });
     });
 }};
 

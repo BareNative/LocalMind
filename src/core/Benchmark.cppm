@@ -193,6 +193,11 @@ public:
     /// The figures of one configuration; `error` says why there are none, `dropped` that it was given up after one run.
     /// A null result: cancelled.
     Json measure(const settings::Values& values, const Hopeless& hopeless = {});
+    /// The reading of one long prompt of about `tokens` tokens, `level.runs` times after a warm-up: what shows a setting of the prompt that a few
+    /// hundred tokens hide (docs/adr/0172). A run longer than `longest` seconds ends there and drops the configuration, whose speed is then the most
+    /// it could be (`atMost`); 0: none is too long. `waitedSeconds` is what to set it from: it counts the same time, until the first token.
+    /// `once`: a single run and no warm-up, to learn about how fast it reads.
+    Json read(const settings::Values& values, std::size_t tokens, double longest = 0, bool once = false);
     bool cancelled() const { return stopped; }
     /// {level, promptSet, prompts, tokens, runs, cancelled} and these configurations.
     Json report(Json configurations) const;
@@ -207,13 +212,22 @@ private:
     double            loadSeconds = 0;
     std::uint64_t     loadPeak    = 0;   // of the engine in memory
     Outputs           reference;
+    Outputs           longReference;      // what the first long prompt of `longAsked` tokens was answered, for the others of that length
+    std::size_t       longAsked = 0;
+    double            longLength = 0;     // the tokens it really had
     bool              stopped = false, first = true;
     std::size_t       expected, count = 0, done = 0;
+
+    bool ready(const settings::Values& values);
 };
 
 /// Measures the configurations one after the other. A configuration that fails says why in its `error` and the others go
 /// on. Returns {level, promptSet, tokens, runs, cancelled, configurations: [...]}.
 Json measure(const std::vector<settings::Values>& configurations, const Level& level, const Loader& load, const Hooks& hooks = {});
+
+/// About `tokens` tokens of made-up sentences, the same on every machine: words drawn from the prompts of the levels, so that a mixture of
+/// experts does not read the same passage again and again.
+std::string longPrompt(std::size_t tokens);
 
 /// The paired comparison of two configurations (docs/inference/mesures.md).
 struct Protocol {
@@ -292,6 +306,92 @@ namespace {
 Session::Session(Level level, Loader load, Hooks hooks, std::size_t expected)
     : level(std::move(level)), load(std::move(load)), hooks(std::move(hooks)), expected(std::max<std::size_t>(1, expected)) {}
 
+/// Loads the model unless the engine in memory will do, and gives it the settings that act without a load. Whether it was loaded.
+bool Session::ready(const settings::Values& values) {
+    const bool loads = !current.engine || !sameLoad(loadedAs, values);
+    if (loads) {
+        current.engine.reset();   // the memory of the last one is given back before the next is taken
+        MemoryWatch        loading;
+        const double start = util::seconds();
+        current            = load(values);
+        loadSeconds        = util::seconds() - start;
+        loadPeak           = loading.stop();
+        loadedAs           = values;
+    }
+    // Threads, prompt chunk; the length of a draft goes with the sampling.
+    current.engine->setThreads(static_cast<unsigned>(values.get("threads").asInt(0)));
+    current.engine->setPromptChunk(static_cast<std::size_t>(values.get("promptChunk").asInt(static_cast<std::int64_t>(settings::defaultPromptChunk))));
+    return loads;
+}
+
+Json Session::read(const settings::Values& values, std::size_t tokens, double longest, bool once) {
+    Json result = Json::object();
+    result.set("settings", values.toJson());
+    try {
+        const auto cancelled = [&] { return hooks.cancelled && hooks.cancelled(); };
+        if (stopped || cancelled()) {
+            stopped = true;
+            return {};
+        }
+        const double share = std::min(1.0, static_cast<double>(count) / static_cast<double>(std::max(expected, count)));
+        if (hooks.progress) hooks.progress(share, "long prompt");
+        ready(values);
+        auto&                         engine = *current.engine;
+        if (const auto window = engine.contextWindow(); window > 0) tokens = std::min<std::size_t>(tokens, window / 2);   // the text may have more than asked
+        const std::vector<ChatMessage> messages{{"user", longPrompt(tokens)}};
+        MemoryWatch                   watch;
+        std::vector<double>           rates;
+        Outputs                       outputs;
+        bool                          dropped = false;
+        double                        waited  = 0;   // the longest of the runs, from the request to the first token
+        if (tokens != longAsked) longAsked = tokens, longLength = 0, longReference.clear();   // another text
+        const unsigned                warmups = once ? 0 : level.warmups, runs = once ? 1 : level.runs;
+        for (unsigned r = 0; r < warmups + runs && !dropped; ++r) {
+            engine.restartCaches();
+            engine.reset();
+            const double            began = util::seconds();
+            const auto              late  = [&] { return longest > 0 && util::seconds() - began > longest; };
+            engine::SamplingOptions sampling;
+            engine::apply(values, sampling);
+            sampling.temperature = 0;
+            sampling.maxTokens   = 8;   // enough to see an answer change
+            std::vector<std::int32_t> ids;
+            sampling.cancelled = [&] { return cancelled() || (ids.empty() && late()); };   // the prompt alone is timed
+            double     first = 0;
+            const auto stats = engine.generate(messages, sampling, [&](const engine::TokenEvent& event) {
+                if (ids.empty()) first = util::seconds() - began;
+                ids.push_back(event.id);
+                return true;
+            });
+            if (cancelled()) {
+                stopped = true;
+                return {};
+            }
+            if (stats.stopReason == "cancelled") {   // at best this fast
+                dropped = true;
+                rates.assign(1, (longLength > 0 ? longLength : static_cast<double>(tokens)) / longest);
+                break;
+            }
+            longLength = static_cast<double>(stats.promptTokens - stats.reusedTokens);
+            if (r < warmups) continue;
+            waited = std::max(waited, first);
+            if (stats.promptSeconds > 0) rates.push_back(longLength / stats.promptSeconds);
+            if (outputs.empty()) outputs.push_back(std::move(ids));
+        }
+        const Json description = engine.description();
+        result.set("inUse", current.inUse).set("engine", description).set("promptTokensPerSecond", spread(rates)).set("promptTokens", longLength).set("waitedSeconds", waited);
+        result.set("peakRamBytes", std::max(loadPeak, watch.stop())).set("vramBytes", description["vramBytes"]);
+        if (dropped) result.set("dropped", true).set("atMost", true);
+        else if (longReference.empty()) longReference = std::move(outputs);
+        else result.set("divergences", divergences(level, longReference, outputs));
+    }
+    catch (const std::exception& e) {
+        result.set("error", e.what());
+        current.engine.reset();
+    }
+    return result;
+}
+
 Json Session::measure(const settings::Values& values, const Hopeless& hopeless) {
     const std::size_t each  = (level.warmups + level.runs) * level.prompts.size();
     const std::size_t index = count++;
@@ -310,20 +410,9 @@ Json Session::measure(const settings::Values& values, const Hopeless& hopeless) 
             return {};
         }
         const bool reused = current.engine && sameLoad(loadedAs, values);
-        if (!reused) {
-            tell("loading the model");
-            current.engine.reset();   // the memory of the last one is given back before the next is taken
-            MemoryWatch        loading;
-            const double start = util::seconds();
-            current            = load(values);
-            loadSeconds        = util::seconds() - start;
-            loadPeak           = loading.stop();
-            loadedAs           = values;
-        }
+        if (!reused) tell("loading the model");
+        ready(values);
         auto& engine = *current.engine;
-        // The settings that act without a load: threads, prompt chunk, draft length.
-        engine.setThreads(static_cast<unsigned>(values.get("threads").asInt(0)));
-        engine.setPromptChunk(static_cast<std::size_t>(values.get("promptChunk").asInt(static_cast<std::int64_t>(settings::defaultPromptChunk))));
         engine::SamplingOptions sampling;
         sampling.temperature = 0;   // greedy: the same ids from the same computation
         sampling.maxTokens   = level.tokens;
@@ -694,6 +783,30 @@ Json compare(const settings::Values& first, const settings::Values& second, cons
         .set("sameOutputs", sameOutputs)
         .set("verdict", verdict)
         .set("divergences", apart);
+}
+
+std::string longPrompt(std::size_t tokens) {
+    std::vector<std::string> words;
+    for (const auto& prompt : level("thorough").prompts) {
+        std::size_t at = 0;
+        while (at < prompt.text.size()) {
+            const std::size_t end = std::min(prompt.text.find(' ', at), prompt.text.size());
+            if (end > at) words.push_back(prompt.text.substr(at, end - at));
+            at = end + 1;
+        }
+    }
+    // A generator of our own: the distributions of the standard library differ from one to the next.
+    std::uint32_t state = 2463534242U;
+    const auto    drawn = [&](std::size_t below) {
+        state ^= state << 13, state ^= state >> 17, state ^= state << 5;
+        return static_cast<std::size_t>(state) % below;
+    };
+    std::string text = "Read these notes, then answer with one word.\n\n";
+    while (text.size() < tokens * 4) {   // about four characters a token
+        for (std::size_t left = 6 + drawn(12); left > 0; --left) text += words[drawn(words.size())] + ' ';
+        text += drawn(6) == 0 ? "\n\n" : "\n";
+    }
+    return text;
 }
 
 Level level(const std::string& name) {
