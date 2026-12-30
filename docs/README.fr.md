@@ -82,8 +82,7 @@ la répartition sur trois niveaux de stockage praticable. Il exécute aussi les 
 ## Performances
 
 Mesuré sur la machine de développement (Ryzen 9 3900X, 96 Gio de DDR4, Radeon AI PRO R9700 32 Go, Linux, RADV), Mistral 5
-Nano, 256 tokens à température 0 par l'API, avec les réglages par défaut de la branche de développement au 30 décembre
-2026 et les moteurs de copie de la carte (trois courses chacun, 20 secondes après que le modèle est prêt) :
+Nano, 256 tokens à température 0 par l'API, avec les réglages par défaut de la version 0.5 et les moteurs de copie de la carte (trois courses chacun, 20 secondes après que le modèle est prêt) :
 
 | Prompt | Premier token | Génération (tokens/s) |
 | --- | --- | --- |

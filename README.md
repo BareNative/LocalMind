@@ -84,8 +84,7 @@ The interface is currently in French.
 ## Performance
 
 Measured on the development machine (Ryzen 9 3900X, 96 GiB of DDR4, Radeon AI PRO R9700 32 GB, Linux, RADV), Mistral 5
-Nano, 256 tokens at temperature 0 through the API, with the default settings of the development branch on 30 December 2026 and
-the copy engines of the card (three runs each, 20 seconds after the model was ready):
+Nano, 256 tokens at temperature 0 through the API, with the default settings of version 0.5 and the copy engines of the card (three runs each, 20 seconds after the model was ready):
 
 | Prompt | First token | Generation (tokens/s) |
 | --- | --- | --- |
