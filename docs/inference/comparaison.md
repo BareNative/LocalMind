@@ -85,12 +85,29 @@ fois, version 2 du travail (les six prompts sont ceux de la version 1). Chaque s
 
 - **LocalMind lit 1,8 à 1,9 fois plus vite sur les six prompts, et génère plus vite sur cinq.** Sur `prose-long`, les deux génèrent à égalité : l'intervalle n'exclut pas 1.
 - **Ce n'est pas une victoire au sens de cette page**, pour deux raisons : cette égalité, et la qualité, jugée [par la carte et non par le processeur](qualite.md#avec-les-réglages-par-défaut-30-décembre-2026).
-- Les pauses les plus longues (p99) restent plus longues que celles de Strata sur quatre prompts, surtout `french-long` et `code-long`.
+- Les pauses les plus longues (p99) dépassent celles de Strata sur quatre prompts, surtout `french-long` et `code-long`. Sur ces deux-là, elles [livrent près de huit jetons d'un coup](#ce-que-livre-chaque-passe).
 - Les textes générés diffèrent entre les deux moteurs. Quand la prédiction multi-jetons réussit souvent, la génération va plus vite : une part de l'écart vient donc du texte, pas du seul moteur.
 - Cibles absolues : 1 600 jetons/s en lecture sont atteints partout ; 90 en génération sur `french-short`, `french-long` et `code-long` ; 100 nulle part.
 - Une seule machine a été mesurée. Un garde-fou arrêtait chaque serveur au-delà d'une limite de mémoire ; il n'a pas servi.
 
 Les données brutes sont dans [`donnees/comparaison-2026-12-30.json`](donnees/comparaison-2026-12-30.json), sans le texte des réponses ni les chemins du poste.
+
+### Ce que livre chaque passe
+
+Calculé sur les mêmes courses. Une passe est ici un groupe de morceaux de texte reçus à moins de 1 ms l'un de l'autre ; les nombres de jetons sont donc ceux des morceaux.
+
+| Prompt | Durée moyenne d'une passe (ms), Strata → LocalMind | Jetons par passe | Pauses de plus de 45 ms par réponse | Jetons livrés après une telle pause |
+|---|---:|---:|---:|---:|
+| `french-short` | 25,4 → 21,0 | 2,15 → 1,88 | 2,1 → 3,1 | 4,5 → 5,9 |
+| `french-long` | 25,2 → 21,4 | 1,85 → 2,09 | 1,2 → 5,2 | 3,5 → 7,8 |
+| `prose-short` | 23,1 → 19,0 | 1,86 → 1,68 | 1,2 → 0 | 5,0 → aucun |
+| `prose-long` | 24,6 → 19,2 | 1,93 → 1,62 | 2,3 → 0 | 5,0 → aucun |
+| `code-short` | 23,3 → 21,5 | 1,80 → 1,76 | 1,4 → 2,8 | 4,5 → 2,1 |
+| `code-long` | 23,8 → 23,8 | 1,80 → 2,29 | 2,4 → 7,0 | 7,1 → 7,7 |
+
+- **Sur les longs textes, les longues pauses de LocalMind sont des passes de sept jetons repris** ([ADR 0147](../adr/0147-reprendre-sept-jetons-apres-un-long-passage.md)) : le débit y gagne. Sur `code-short`, elles ne livrent que deux jetons : ce sont de vraies pauses.
+- **L'égalité sur `prose-long` vient du nombre de jetons par passe**, pas de leur durée. Les textes générés diffèrent : une part de cet écart peut venir d'eux.
+- **Proposer plus de jetons n'y change rien.** Juger dès 40 % et continuer dès 75 %, au lieu de 50 % et 90 % ([ADR 0148](../adr/0148-juger-une-proposition-a-une-chance-sur-deux.md)), essayé deux à cinq fois par texte avec les mêmes réponses, donne environ 5 % de plus sur `code-short`, 2 % de moins sur `code-long`, et moins de 3 % d'écart ailleurs. Les seuils restent. Il faudrait rendre moins cher chaque jeton de plus dans une passe : de un à trois jetons, elle passe d'environ 17 à 25 ms.
 
 ## Résultats du 26 décembre 2026
 
