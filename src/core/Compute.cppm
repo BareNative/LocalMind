@@ -437,8 +437,8 @@ public:
     virtual bool          reorderedProducts() const { return false; }
     /// Whether a program can compute a float expert of these sizes for several tokens at once (Program::groupedProducts).
     virtual bool          groupedExperts(std::size_t, std::size_t) const { return false; }
-    /// Whether the reordered groupedProducts() can also decode the weights two at a time: the same bits, faster or slower with the device
-    /// (docs/adr/0140). Known after configureExperts().
+    /// Whether the reordered groupedProducts() can also decode the weights several at a time: the same bits, faster or slower with the device
+    /// (docs/adr/0164; the name is of the time of pairs, docs/adr/0140). Known after configureExperts().
     virtual bool          canPairExperts() const { return false; }
     /// Has them do so, where they can, in the programs recorded from now on. They do until told not to.
     virtual void          pairExperts(bool) {}

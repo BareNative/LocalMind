@@ -84,7 +84,7 @@ struct LoadOptions {
     /// outputs differ. The host keeps them in BF16. Off: BF16 everywhere, the reference, and what an engine does
     /// unless it is asked; LocalMind asks for it when nobody chose (docs/adr/0152).
     bool wholeTrunk = false;
-    /// Decode the weights of the experts of a prompt two at a time where the device can (compute::Device::pairExperts()): the same bits.
+    /// Decode the weights of the experts of a prompt several at a time where the device can (compute::Device::pairExperts()): the same bits.
     /// Without a value, the faster way, measured on the device at load.
     std::optional<bool> pairedExperts;
     /// With a device: chain the steps of a sublayer there, in one submission, the recurrent state staying in its memory
