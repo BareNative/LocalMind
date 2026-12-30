@@ -69,7 +69,7 @@ class Comparison(unittest.TestCase):
             made = [arm(directory, *a) for a in arms]
             file.write_text(json.dumps({"arms": made}))
             for total in (1, count):  # the second call goes on from the first
-                pairs.run(types.SimpleNamespace(arms=str(file), arm=None, prompt=list(prompts), out=str(out), pairs=total))
+                pairs.run(types.SimpleNamespace(arms=str(file), arm=None, prompt=list(prompts), out=str(out), pairs=total, settle=0))
             return json.loads(out.read_text())
 
     def test_a_faster_server_wins_with_its_quality_clearance_only(self):
@@ -119,13 +119,17 @@ class Comparison(unittest.TestCase):
     def test_rounds_are_only_added_to_the_same_comparison(self):
         with tempfile.TemporaryDirectory() as directory:
             file, out, made = Path(directory) / "arms.json", Path(directory) / "raw.json", arm(directory, "a", 0.001)
-            options = types.SimpleNamespace(arms=str(file), arm=None, prompt=["french-short"], out=str(out), pairs=1)
+            options = types.SimpleNamespace(arms=str(file), arm=None, prompt=["french-short"], out=str(out), pairs=1, settle=0)
             for request in ({}, {"cache_prompt": False}):
                 file.write_text(json.dumps({"arms": [{**made, "request": request}]}))
                 if request:
                     self.assertRaises(SystemExit, pairs.run, options)
                 else:
                     pairs.run(options)
+                    options.settle = 1   # what the servers did before a timed request is part of the comparison
+                    self.assertRaises(SystemExit, pairs.run, options)
+                    options.settle = 0
+                    self.assertEqual(json.loads(out.read_text())["settleSeconds"], 0)
 
     def test_an_answer_cut_before_its_end_is_no_measurement(self):
         with tempfile.TemporaryDirectory() as directory:
