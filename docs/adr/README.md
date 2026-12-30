@@ -186,3 +186,4 @@ qui suit les choix existants n'en demande pas.
 | [0165](0165-lire-d-avance-ce-qu-un-jeton-apporte-a-la-recurrence.md) | Lire d'avance tout ce qu'un jeton apporte à la récurrence GDP | proposée |
 | [0166](0166-calculer-l-attention-eparse-par-quatre-tetes.md) | Calculer l'attention éparse par quatre têtes | proposée |
 | [0167](0167-lancer-ensemble-les-pas-des-jetons-d-un-prompt.md) | Lancer ensemble les pas des jetons d'un prompt | proposée |
+| [0168](0168-copier-les-experts-choisis-des-que-le-routeur-a-repondu.md) | Copier les experts choisis dès que le routeur a répondu | proposée |

@@ -3849,7 +3849,8 @@ namespace {
         store->locate(static_cast<std::uint32_t>(first), where);
         for (std::uint32_t e = 0; e < g.experts; ++e)
             if (where[e] != expertcache::noKey && !cache.holds(static_cast<std::uint32_t>(first + e))) likely.push_back(e);
-        const std::size_t some = std::min(room, likely.size());
+        // Only the surest: the others are often copied for nothing, and the router says early enough which ones it wants (docs/adr/0168).
+        const std::size_t some = std::min((2 * room + 4) / 5, likely.size());
         std::ranges::partial_sort(likely, likely.begin() + static_cast<std::ptrdiff_t>(some), [&](std::uint32_t x, std::uint32_t y) {
             const auto a = worth(first + x), c = worth(first + y);
             return a != c ? a > c : x < y;
@@ -4006,6 +4007,18 @@ namespace {
             experts::Store::Batch batch;
             if (some > 0) batch = requestExperts(keys);
             for (std::size_t i = 0; i < some; ++i) store->locate(keys[i], {&where[i], 1});
+            // The router has said which experts the guess of bringAhead() missed: they follow, while the device computes the mixer and the experts it has.
+            if (there != nullptr && from == 0 && broughtCount > 0) {
+                std::vector<compute::Device::ExpertBrought> chosen;
+                const std::size_t                           free = cache.slots() + broughtCount, end = aheadFrom + aheadSlots;
+                for (std::size_t i = 0; i < some && free + chosen.size() < end; ++i) {
+                    const auto expert = away[from + i].expert;
+                    if (where[i] == expertcache::noKey || broughtAt(expert) != compute::Device::noSlot) continue;
+                    brought[expert] = u(free + chosen.size());
+                    chosen.push_back({brought[expert], arenaBlocks[where[i]]});
+                }
+                if (!chosen.empty()) device->bringExperts(chosen, true);
+            }
             std::vector<Asked*> late, coming;   // to be read, and on their way since the block before
             for (std::size_t i = 0; i < some; ++i) {
                 if (where[i] == expertcache::noKey) {

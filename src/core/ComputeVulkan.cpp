@@ -374,8 +374,10 @@ const std::uint32_t groupedCoopmatFoursCode[] = {
                 commandInfo.commandPool = beside.pool;
                 for (std::uint32_t q = 0; q < beside.queues; ++q) {
                     vkGetDeviceQueue(device, beside.family, q, &beside.queue[q]);
-                    check(vkAllocateCommandBuffers(device, &commandInfo, &beside.command[q]), "vkAllocateCommandBuffers");
-                    check(vkCreateFence(device, &fenceInfo, nullptr, &beside.fence[q]), "vkCreateFence");
+                    for (auto& batch : beside.batches) {
+                        check(vkAllocateCommandBuffers(device, &commandInfo, &batch.command[q]), "vkAllocateCommandBuffers");
+                        check(vkCreateFence(device, &fenceInfo, nullptr, &batch.fence[q]), "vkCreateFence");
+                    }
                     VkSemaphoreCreateInfo semaphoreInfo{};
                     semaphoreInfo.sType = VK_STRUCTURE_TYPE_SEMAPHORE_CREATE_INFO;
                     VkSemaphoreTypeCreateInfo counted{};
@@ -820,8 +822,9 @@ const std::uint32_t groupedCoopmatFoursCode[] = {
             if (fence != VK_NULL_HANDLE) vkDestroyFence(device, fence, nullptr);
             if (event != VK_NULL_HANDLE) vkDestroyEvent(device, event, nullptr);
             if (keeping.fence != VK_NULL_HANDLE) vkDestroyFence(device, keeping.fence, nullptr);
-            for (const VkFence over : beside.fence)
-                if (over != VK_NULL_HANDLE) vkDestroyFence(device, over, nullptr);
+            for (const auto& batch : beside.batches)
+                for (const VkFence over : batch.fence)
+                    if (over != VK_NULL_HANDLE) vkDestroyFence(device, over, nullptr);
             for (const VkSemaphore copied : beside.copied)
                 if (copied != VK_NULL_HANDLE) vkDestroySemaphore(device, copied, nullptr);
             if (beside.pool != VK_NULL_HANDLE) vkDestroyCommandPool(device, beside.pool, nullptr);
@@ -1341,8 +1344,10 @@ const std::uint32_t groupedCoopmatFoursCode[] = {
         bool bringsExperts() const override { return beside.queues > 0; }
         bool copyEngines() const override { return beside.engines; }
 
-        void bringExperts(std::span<const ExpertBrought> experts) override {
-            awaitExperts();
+        void bringExperts(std::span<const ExpertBrought> experts, bool more) override {
+            if (!more || beside.batch + 1 == Beside::together) awaitExperts();
+            else ++beside.batch;
+            auto& batch = beside.batches[beside.batch];
             waitKept();   // it may still write a slot that these take, from another queue
             const VkDeviceSize bytes = VkDeviceSize{slotWords} * 4;
             for (const auto& e : experts)
@@ -1353,17 +1358,17 @@ const std::uint32_t groupedCoopmatFoursCode[] = {
                 VkCommandBufferBeginInfo info{};
                 info.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO;
                 info.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
-                check(vkBeginCommandBuffer(beside.command[q], &info), "vkBeginCommandBuffer");
+                check(vkBeginCommandBuffer(batch.command[q], &info), "vkBeginCommandBuffer");
                 for (const auto& e : experts.subspan(first, end - first)) {
                     const std::uint32_t from = hostSlot(e.block);
                     const VkBufferCopy  region{VkDeviceSize{from % slotsPerArena} * bytes, VkDeviceSize{e.slot % slotsPerArena} * bytes, bytes};
-                    vkCmdCopyBuffer(beside.command[q], expertArenas.at(from / slotsPerArena).buffer.buffer, expertArenas.at(e.slot / slotsPerArena).buffer.buffer, 1, &region);
+                    vkCmdCopyBuffer(batch.command[q], expertArenas.at(from / slotsPerArena).buffer.buffer, expertArenas.at(e.slot / slotsPerArena).buffer.buffer, 1, &region);
                 }
-                check(vkEndCommandBuffer(beside.command[q]), "vkEndCommandBuffer");
+                check(vkEndCommandBuffer(batch.command[q]), "vkEndCommandBuffer");
                 VkSubmitInfo submit{};
                 submit.sType              = VK_STRUCTURE_TYPE_SUBMIT_INFO;
                 submit.commandBufferCount = 1;
-                submit.pCommandBuffers    = &beside.command[q];
+                submit.pCommandBuffers    = &batch.command[q];
                 submit.signalSemaphoreCount = 1;
                 submit.pSignalSemaphores    = &beside.copied[q];
                 const std::uint64_t           next = beside.made[q] + 1;
@@ -1372,22 +1377,22 @@ const std::uint32_t groupedCoopmatFoursCode[] = {
                 counted.signalSemaphoreValueCount = 1;
                 counted.pSignalSemaphoreValues    = &next;
                 submit.pNext                      = &counted;
-                check(vkResetFences(device, 1, &beside.fence[q]), "vkResetFences");
-                const VkResult result = vkQueueSubmit(beside.queue[q], 1, &submit, beside.fence[q]);
+                check(vkResetFences(device, 1, &batch.fence[q]), "vkResetFences");
+                const VkResult result = vkQueueSubmit(beside.queue[q], 1, &submit, batch.fence[q]);
                 lostWhen(result);
                 check(result, "vkQueueSubmit");
                 beside.made[q] = next;
-                beside.out[q]  = true;
+                batch.out[q]   = true;
             }
             done.straight += experts.size();
         }
 
         void awaitExperts() override {   // for the host; the next submission waits for them on the device, which makes what they wrote visible to it
-            for (std::uint32_t q = 0; q < beside.queues; ++q)
-                if (std::exchange(beside.out[q], false)) {
-                    waitFor(beside.fence[q], done.expertWait);
-                    beside.over[q] = beside.made[q];
-                }
+            for (auto& batch : beside.batches)
+                for (std::uint32_t q = 0; q < beside.queues; ++q)
+                    if (std::exchange(batch.out[q], false)) waitFor(batch.fence[q], done.expertWait);
+            std::ranges::copy(beside.made, beside.over);
+            beside.batch = 0;
         }
 
         void keepExperts(std::span<const KeptExpert> experts) override {
@@ -1984,10 +1989,14 @@ const std::uint32_t groupedCoopmatFoursCode[] = {
             bool                           engines = false;   // they only copy
             VkQueue                        queue[most]{};
             VkCommandPool                  pool = VK_NULL_HANDLE;
-            VkCommandBuffer                command[most]{};
-            VkFence                        fence[most]{};
+            static constexpr std::uint32_t together = 2;   // calls of bringExperts() on their way at once: the experts guessed, then those chosen (docs/adr/0168)
+            struct Batch {
+                VkCommandBuffer command[most]{};
+                VkFence         fence[most]{};
+                bool            out[most]{};   // the host has not waited for them
+            } batches[together];
+            std::uint32_t                  batch = 0;   // the last one submitted
             VkSemaphore                    copied[most]{};
-            bool                           out[most]{};   // the host has not waited for them
             std::uint64_t                  made[most]{}, over[most]{}, seen[most]{};   // copies submitted, those the host has waited for, and those the queue of the programs has
         };
         /// The copies of awaitExperts() that no submission of this one has waited for; those still on their way delay no program. A fence says to the host that they are over, only a
