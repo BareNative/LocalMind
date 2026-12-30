@@ -9,7 +9,7 @@
 # LLM: Nothing here knows an engine: an arm is a command in a file. A request that reused a prefix, or read another number of tokens than the workload says, is a failure in the report and never a figure
 """Paired comparison of inference servers on the frozen workload (docs/inference/comparaison.md).
 
-    python3 tools/bench/engine_pairs.py run arms.json --out raw.json [--pairs 10] [--arm NAME]... [--prompt NAME]...
+    python3 tools/bench/engine_pairs.py run arms.json --out raw.json [--pairs 10] [--settle SECONDS] [--arm NAME]... [--prompt NAME]...
     python3 tools/bench/engine_pairs.py summary raw.json --reference NAME --candidate NAME [--quality verdict.json --quality-by build/localmind]
     python3 tools/bench/engine_pairs.py answers arms.json --out answers.json [--arm NAME]... [--added --control earlier-answers.json]
     python3 tools/bench/engine_pairs.py quality judged.json --reference NAME --candidate NAME [--earlier judged.json] > verdict.json
@@ -320,7 +320,7 @@ def judged(answer, prompt, arm):
     return None
 
 
-def round_of(arm, prompts, max_tokens, log):
+def round_of(arm, prompts, max_tokens, log, settle=0):
     out = {"arm": arm["name"], "requests": []}
     server = None
     try:
@@ -334,6 +334,8 @@ def round_of(arm, prompts, max_tokens, log):
         for length in sorted({p["tokens"] for p in prompts}):
             text = next(p for p in prompts if p["tokens"] == length)["text"]
             ask(arm["port"], text[len(text) // 2 :], 32, arm.get("model", ""), arm.get("request"))
+        # A server may say it is ready and go on filling its caches while nothing is asked. The first answer after the start is another question.
+        time.sleep(settle)
         for i, prompt in enumerate(prompts):
             entry = {"prompt": prompt["name"]}
             try:
@@ -383,10 +385,12 @@ def run(options):
     if document is None:
         document = {
             "format": "localmind.engine-pairs", "version": 1, "workloadVersion": workload["version"], "workloadSha256": fingerprint, "workloadPrompts": [p["name"] for p in workload["prompts"]], "prompts": [{k: p[k] for k in ("name", "family", "tokens", "sha256")} for p in prompts],
-            "decoding": {"temperature": 0, "maxTokens": workload["decoding"]["maxTokens"]}, "machine": machine(), "arms": description, "rounds": [],
+            "decoding": {"temperature": 0, "maxTokens": workload["decoding"]["maxTokens"]}, "machine": machine(), "arms": description, "settleSeconds": options.settle, "rounds": [],
         }
     elif document["arms"] != description or document["workloadSha256"] != fingerprint or [p["name"] for p in document["prompts"]] != [p["name"] for p in prompts]:
         raise SystemExit(f"{out} was made with other arms, prompts or decoding settings")  # rounds only add to those of the same comparison
+    elif document.get("settleSeconds", 0) != options.settle:
+        raise SystemExit(f"{out} was made with another --settle")
     elif document["machine"] != machine():
         raise SystemExit(f"{out} was made on another machine, or on this one set otherwise")
     for index in range(len(document["rounds"]), options.pairs):
@@ -394,7 +398,7 @@ def run(options):
         runs = []
         for arm in order:
             print(f"round {index + 1}/{options.pairs}: {arm['name']}", file=sys.stderr, flush=True)
-            runs.append(round_of(arm, prompts, workload["decoding"]["maxTokens"], out.with_suffix(f".{arm['name']}.log")))
+            runs.append(round_of(arm, prompts, workload["decoding"]["maxTokens"], out.with_suffix(f".{arm['name']}.log"), options.settle))
         document["rounds"].append({"date": time.strftime("%Y-%m-%dT%H:%M:%S%z"), "runs": runs})
         # Written after each round: an interruption loses one, and the next call goes on from there.
         partial = out.with_suffix(".partial")
@@ -633,6 +637,7 @@ def summarise(document, reference, candidate, quality=None, quality_by=None):
               for arm in (reference, candidate)}
     return {"reference": reference, "candidate": candidate, "cells": cells, "memory": memory, "failures": failures,
             # Two texts are not the same work: such a win stands apart from that of a path which changes no token.
+            "settleSeconds": document.get("settleSeconds", 0),
             "sameAnswers": all(c["sameText"] for c in cells), "win": not reasons, "reasons": reasons}
 
 
@@ -649,6 +654,8 @@ def table(summary):
         gaps = lambda f: " / ".join(value(f[k], 1000) for k in ("gapP50Seconds", "gapP95Seconds", "gapP99Seconds"))
         lines.append(f"| {c['prompt']} | {value(a['promptTokensPerSecond'])} → {value(b['promptTokensPerSecond'])} | {shown(r['promptTokensPerSecond'])} | {value(a['tokensPerSecond'])} → {value(b['tokensPerSecond'])} "
                      f"| {shown(r['tokensPerSecond'])} | {value(a['firstTokenSeconds'], digits=2)} → {value(b['firstTokenSeconds'], digits=2)} | {gaps(a)} → {gaps(b)} | {'oui' if c['sameText'] else 'non'} |")
+    if summary.get("settleSeconds"):
+        lines += ["", f"Chaque serveur a été laissé en repos {summary['settleSeconds']:g} s avant les mesures."]
     met = lambda yes: "atteinte" if yes else "non atteinte"
     lines += ["", f"Cibles absolues, pour {summary['candidate']} :", ""]
     for c in summary["cells"]:
@@ -663,6 +670,7 @@ def main():
     measure.add_argument("arms")
     measure.add_argument("--out", required=True)
     measure.add_argument("--pairs", type=int, default=10)
+    measure.add_argument("--settle", type=float, default=0, help="seconds every server is left alone before what is timed")
     measure.add_argument("--arm", action="append")
     measure.add_argument("--prompt", action="append")
     told = commands.add_parser("summary")
