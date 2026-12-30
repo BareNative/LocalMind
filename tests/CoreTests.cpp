@@ -39,12 +39,39 @@ import lm.openai;
 import lm.plan;
 import lm.settings;
 import lm.tokenizer;
+import lm.trials;
 import lm.util;
 
 using namespace webfront::bdd;
 using lm::Json;
 
 namespace {
+const Scenario twoWaysTimed{"Two ways of doing the same thing are timed against each other", [] {
+    given("durations made up for each call", [&] {
+        then("the best of each counts once the rounds agree, and the first round does not", [&] {
+            int        calls  = 0;
+            const auto steady = lm::trials::against([&] { return ++calls == 1 ? 0.1 : 2.0; }, [] { return 3.0; });
+            expect(steady.first == 2.0 && steady.second == 3.0, "what the first round took is forgotten, even when it is less");
+            expect(steady.settled && steady.rounds == 4, "a round gives the times, three more confirm them");
+        });
+        then("a machine whose clocks rise is waited for", [&] {
+            double     slow   = 16;
+            const auto rising = lm::trials::against([&] { return slow = std::max(1.0, slow / 2); }, [&] { return 2 * slow; });
+            expect(rising.settled && rising.first == 1.0 && rising.second == 2.0, "the times are those of the clocks it reached");
+        });
+        then("a machine that never agrees with itself is left after sixteen rounds", [&] {
+            int        calls  = 0;
+            const auto uneven = lm::trials::against([&] { return ++calls % 2 == 0 ? 1.0 : 2.0; }, [] { return 1.0; });
+            expect(!uneven.settled && uneven.rounds == 16 && uneven.first == 1.0, "with the best of them, and it is said");
+        });
+        then("neither way always goes first", [&] {
+            std::string order;
+            (void)lm::trials::against([&] { return order += 'a', 1.0; }, [&] { return order += 'b', 1.0; });
+            expect(order == "ababbaabba", "the order is reversed from one round to the next");
+        });
+    });
+}};
+
 const Scenario jsonDocuments{"JSON documents", [] {
     given("a JSON text with arrays, nested objects and escaped characters", [&] {
         then("it reads back the values it holds, writes the same text again and refuses malformed input", [&] {
