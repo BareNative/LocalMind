@@ -125,9 +125,9 @@ std::vector<std::uint16_t> halves(std::mt19937& random, std::size_t count, float
 }
 
 /// Three tokens of a GDP mixer between its projections and its output projection, in one program, then on the CPU; then the three in one step.
-void gdpMixer(lm::compute::Device& device, std::uint32_t keyDim, std::uint32_t valueDim) {
+void gdpMixer(lm::compute::Device& device, std::uint32_t keyDim, std::uint32_t valueDim, std::uint32_t updates = 3) {
     using namespace lm::kernels;
-    constexpr std::uint32_t heads = 5, updates = 3, tokens = 3;
+    constexpr std::uint32_t heads = 5, tokens = 3;
     const std::uint32_t q = heads * keyDim, k = q * updates, v = heads * valueDim * updates, channels = q + k + v;
     const std::uint32_t out = heads * valueDim, decays = heads * (1 + updates);
     std::mt19937 random(31);
@@ -301,7 +301,7 @@ void exactNorms(lm::compute::Device& device) {
 /// The sparse attention of one token as one program: the cache rows written in FP8, the indexer's LayerNorm, scores and
 /// selection, then the attention, against the CPU kernels. `topK` below the positions runs the selection.
 void sparseAttention(lm::compute::Device& device) {
-    constexpr std::uint32_t positions = 700, width = 64, indexWidth = 32, heads = 3, indexHeads = 2, few = 1000, many = 96;
+    constexpr std::uint32_t positions = 700, width = 64, indexWidth = 32, heads = 5, indexHeads = 2, few = 1000, many = 96, beside = 40;
     constexpr float         headScale = 0.125F, epsilon = 1e-6F;
     std::mt19937                          random(11);
     std::uniform_real_distribution<float> value(-1.0F, 1.0F);
@@ -347,7 +347,7 @@ void sparseAttention(lm::compute::Device& device) {
     const lm::compute::CacheAt keyRows{take(positions * width / 4), take(positions * 2)}, valueRows{take(positions * width / 4), take(positions * 2)},
         indexRows{take(positions * indexWidth / 4), take(positions)};
     const auto scoresAt = take(positions), scratchAt = take(lm::compute::Program::topKScratch(positions)), selectedAt = take(positions), attendAt = take(heads * (positions + 1)),
-               outAt = take(heads * width);
+               outAt = take(heads * width), besideAt = take(beside * heads * (positions + 1)), outsAt = take(beside * heads * width);
     device.reserveWorkingMemory(at);
 
     lm::compute::Program program;
@@ -429,6 +429,19 @@ void sparseAttention(lm::compute::Device& device) {
         const double out = difference(expected.data(), got.data(), expected.size());
         std::printf("sparse attention over %u of %u positions: differs from the CPU's by %.2e\n", count, positions, out);
         expect(out < 1e-2, "the attention over the cached rows is that of the CPU");
+
+        // As many as a prompt takes side by side: a device may then share its work otherwise.
+        std::vector<float> gotBeside(beside * got.size());
+        program.clear();
+        if (!all) program.upload(picked.data(), selectedAt, count);
+        for (std::uint32_t t = 0; t < beside; ++t)
+            program.sparseAttend(queriesAt, keyRows, valueRows, all ? lm::compute::Program::everyPosition : selectedAt, count, all ? count : positions, heads, width, besideAt + t * heads * (positions + 1), outsAt + t * heads * width);
+        program.abreast(beside);
+        program.download(outsAt, gotBeside.data(), beside * heads * width);
+        device.run(program);
+        bool same = true;
+        for (std::uint32_t t = 0; t < beside; ++t) same = same && std::equal(got.begin(), got.end(), gotBeside.begin() + static_cast<std::ptrdiff_t>(t * got.size()));
+        expect(same, "and has the same bits among others side by side");
     }
 }
 
@@ -633,6 +646,12 @@ void routedSublayer(lm::compute::Device& device) {
         for (std::uint32_t e = 0; e < experts; ++e) table[e] = e;
         runWith(9);
         expect(got == fromCache, "and so do the experts copied, from the cache");
+        // In several calls, the later ones on their way beside the first: one more than are kept apart.
+        device.storeExperts(wrong);
+        for (std::uint32_t part = 0; part < 3; ++part) device.bringExperts(std::span(coming).subspan(part * experts / 3, experts / 3), part > 0);
+        device.awaitExperts();
+        runWith(9);
+        expect(got == fromCache, "and those copied in several calls");
         bool refused = false;
         try {
             device.bringExperts(std::vector<lm::compute::Device::ExpertBrought>{{device.hostSlot(blocks[0]), blocks[0]}});
@@ -703,6 +722,7 @@ void routedSublayer(lm::compute::Device& device) {
         stay.push_back({std::bit_cast<std::uint32_t>(kept[2]), order[1], blocks[order[2]]});
         stay.push_back({std::bit_cast<std::uint32_t>(kept[1]), order[2], nullptr});
         device.keepExperts(stay);
+        device.awaitKept();
         expect(std::ranges::equal(whole(weights[(order[1] + 1) % experts]), std::span(blocks[order[1]], bytesOfOne)), "what the slot held is in the block given for it");
         expect(std::ranges::equal(whole(weights[order[1]]), std::span(blocks[order[2]], bytesOfOne)), "and what came just before, when the slot is taken again");
         for (std::uint32_t k = 3; k < chosen; ++k) table[order[k]] = order[k];
@@ -828,6 +848,7 @@ void chainedSteps(lm::compute::Device& device) {
     expect(refuses([&] { program.matvec(matrix, 0, 32); }), "a product that writes over its input is refused");
     expect(refuses([&] { program.matvec(matrix, xAt, yAt, false, rows + 1); }), "more rows than the matrix has are refused");
     expect(refuses([&] { program.copy(0, 32, 64); }), "a copy onto a part of its source is refused");
+    expect(refuses([&] { program.copyRows(0, 64, 8, 2, 8, 4); }), "rows copied one over the other are refused");
     expect(refuses([&] { program.fakeQuantFp8(0, 16, 64); }), "an FP8 rounding shifted over its input is refused");
     expect(refuses([&] { program.gdpConvolve(matrix, 0, 32, 160, 64); }), "a convolution whose state covers its input is refused");
     const float factors[3] = {1.0F, 1.0F, 1.0F};
@@ -1056,6 +1077,90 @@ void preparedPrograms(lm::compute::Device& device) {
     expect(gotLater == std::vector<float>(4, 15), "and leaves the device usable");
 }
 
+/// The downloads before a milestone are in the host once it is passed, the others once the program is over: in a program that stops at its flag too,
+/// recorded each time or replayed, prepared or not.
+void milestones(lm::compute::Device& device) {
+    device.reserveWorkingMemory(4096);
+    std::vector<float> from(4), early(4), late(4);
+    const float        lowered = 0;
+    const auto         program = [&](bool stops) {
+        lm::compute::Program p;
+        if (stops) {
+            p.upload(&lowered, 0, 1);
+            p.stopAtFlag();
+        }
+        p.upload(from.data(), 16, 4);
+        p.copy(16, 24, 4);
+        p.add(16, 24, 4);
+        p.download(24, early.data(), 4);
+        p.milestone();
+        p.add(16, 24, 4);
+        p.download(24, late.data(), 4);
+        return p;
+    };
+    bool passed = true, over = true;
+    for (int round = 0; round < 12; ++round) {
+        const auto value = static_cast<float>(round + 1);
+        from.assign(4, value);
+        early.assign(4, -1);
+        late.assign(4, -1);
+        if (round % 4 >= 2) device.prepare(program(round % 2 == 0));
+        const auto ticket = round % 4 >= 2 ? device.submitPrepared() : device.submit(program(round % 2 == 0));
+        device.waitMilestone(ticket);
+        passed = passed && early == std::vector<float>(4, 2 * value);
+        early.assign(4, -1);   // written once
+        device.wait(ticket);
+        over = over && late == std::vector<float>(4, 3 * value);
+    }
+    expect(passed, "the host has the first results at the milestone");
+    expect(over, "and the others at the end");
+
+    std::vector<float>   rows(12), spread(24, -1);
+    std::iota(rows.begin(), rows.end(), 1.0F);
+    lm::compute::Program spreads;
+    spreads.zero(64, 24);
+    spreads.upload(rows.data(), 32, 12);
+    for (std::uint32_t s = 0; s < 2; ++s) spreads.copyRows(32, 64 + 3 * s, 3, 4, 3, 6);
+    spreads.download(64, spread.data(), 24);
+    device.run(spreads);
+    bool everywhere = true;
+    for (std::size_t i = 0; i < spread.size(); ++i) everywhere = everywhere && spread[i] == rows[i / 6 * 3 + i % 3];
+    std::string found = device.name() + ":";
+    for (const float value : spread) found += " " + std::to_string(static_cast<int>(value));
+    const auto context = info(found.c_str());
+    expect(everywhere, "rows copied with a stride go where they are asked");
+
+    // Another program is sent before the end of the first is waited for. A device without milestones gives everything at the first wait.
+    from.assign(4, 1);
+    late.assign(4, -1);
+    const auto first = device.submit(program(false));
+    device.waitMilestone(first);
+    lm::compute::Program other;
+    other.zero(24, 4);
+    device.run(other);
+    device.wait(first);
+    expect(late == std::vector<float>(4, 3), "what follows the milestone outlives the next program");
+
+    lm::compute::Program none;
+    none.download(24, late.data(), 4);
+    device.waitMilestone(device.submit(none));
+    expect(late == std::vector<float>(4, 0), "a program without a milestone is waited for whole");
+
+    const auto throws = [](const auto& call) {
+        try {
+            call();
+        }
+        catch (const std::runtime_error&) {
+            return true;
+        }
+        return false;
+    };
+    early.assign(4, -1);
+    const auto unwanted = device.submit(program(false));
+    device.cancel(unwanted);
+    expect(throws([&] { device.waitMilestone(unwanted); }) && early == std::vector<float>(4, -1), "a cancelled program gives nothing at its milestone");
+}
+
 /// Programs that stop at their flag, as those of a token: what a device keeps of the commands of the last ones changes no result, whatever changes
 /// between two of them.
 void repeatedPrograms(lm::compute::Device& device) {
@@ -1131,6 +1236,8 @@ void stepSpeed(lm::compute::Device& device) {
                topAt = take(lm::compute::Program::topKScratch(positions)), selectedAt = take(positions), routedAt = take(3 * chosen), hiddenAt = take(chosen * hidden), outputsAt = take(chosen * latent), listAt = take(lm::compute::Program::routedScratch(chosen)), expertsAt = take(layers * 3 * chosen);
     constexpr std::uint32_t tallRows = 9216;
     const auto              productAt = take(8 * tallRows);
+    constexpr std::uint32_t mostBeside = 64, attendRoom = queryHeads * (positions / 2 + 1), attended = queryHeads * width;
+    const auto              besideAt = take(mostBeside * attendRoom), outsAt = take(mostBeside * attended);
     std::vector<lm::compute::MatrixId> wholeIds, halfIds;
     {
         const auto                weights = halves(random, std::size_t{tallRows} * dim, 0.5F);
@@ -1206,6 +1313,11 @@ void stepSpeed(lm::compute::Device& device) {
     measure("sparseAttend", attendedAt, queryHeads * width, [&](auto& p) { p.sparseAttend(queriesAt, keyRows, keyRows, lm::compute::Program::everyPosition, positions, positions, queryHeads, width, attendAt, attendedAt); });
     measure("topK", selectedAt, positions / 2, [&](auto& p) { p.topK(streamsAt, positions, positions / 2, topAt, selectedAt); });
     measure("sparseAttend, selected", attendedAt, queryHeads * width, [&](auto& p) { p.sparseAttend(queriesAt, keyRows, keyRows, selectedAt, positions / 2, positions, queryHeads, width, attendAt, attendedAt); });
+    for (const std::uint32_t beside : {4U, 16U, 64U})
+        measure(("sparseAttend, " + std::to_string(beside) + " abreast").c_str(), outsAt, beside * attended, [&](auto& p) {
+            for (std::uint32_t t = 0; t < beside; ++t) p.sparseAttend(queriesAt, keyRows, keyRows, selectedAt, positions / 2, positions, queryHeads, width, besideAt + t * attendRoom, outsAt + t * attended);
+            p.abreast(beside);
+        });
     measure("routedProducts", outputsAt, chosen * latent, [&, layer = 0U](auto& p) mutable { p.routedProducts(expertsAt + layer++ % layers * 3 * chosen, chosen, valuesAt, hiddenAt, outputsAt, listAt); });
     measure("mixExperts", readAt, latent, [&](auto& p) { p.mixExperts(expertsAt, outputsAt, chosen, latent, readAt); });
     measure("route", routedAt + 2 * chosen, chosen, [&](auto& p) { p.route(biasId, streamsAt, experts, chosen, true, 3.16F, valuesAt, routedAt, 0); });
@@ -1230,6 +1342,7 @@ const Scenario gpuPrepared{"A GPU program prepared while another one runs gives 
     given("an adapter", [] {
         then("it takes the values its uploads have when it is submitted, whatever ran in between", [&] { onEveryAdapter(preparedPrograms); });
         then("programs that repeat give the results of their own values, whatever changed since the last one", [&] { onEveryAdapter(repeatedPrograms); });
+        then("one with a milestone gives its first results there and the others at its end", [&] { onEveryAdapter(milestones); });
     });
 }};
 
@@ -1238,6 +1351,7 @@ const Scenario gpuGdpMixer{"A GDP mixer in one GPU program computes what the CPU
         then("the convolution, the recurrence and the gate give the values of the CPU kernels, the state staying on the adapter", [&] {
             onEveryAdapter([](lm::compute::Device& device) { gdpMixer(device, 24, 40); });
             onEveryAdapter([](lm::compute::Device& device) { gdpMixer(device, 128, 64); });   // those of Nano, which the subgroups of a device may share
+            onEveryAdapter([](lm::compute::Device& device) { gdpMixer(device, 256, 64, 2); });   // another shape for the same shader
         });
     });
 }};
@@ -1394,13 +1508,16 @@ void groupedExperts(lm::compute::Device& device, bool pairs = true, std::vector<
 const Scenario gpuGroupedExperts{"Experts grouped by token in a GPU program give each token the bits it has alone", [] {
     given("every Vulkan adapter, experts in its cache and in the memory of the host, and tokens that share them", [] {
         then("a token gets the same bits whatever it is grouped with", [&] { onEveryAdapter([](lm::compute::Device& device) { groupedExperts<24, 64, 96, 70>(device); }); });
-        then("nor whether their weights are decoded two at a time, where the device can", [&] {
+        then("nor whether their weights are decoded several at a time, where the device can", [&] {
             std::vector<std::vector<float>> byPairs, oneByOne;
             onEveryAdapter([&](lm::compute::Device& device) {
                 groupedExperts<24, 64, 96, 70>(device, true, &byPairs.emplace_back());
-                std::printf("grouped experts: decoded %s\n", device.pairsExperts() ? "by pairs" : "one by one");
+                std::printf("grouped experts: decoded %s\n", device.pairsExperts() ? "together" : "one by one");
             });
             onEveryAdapter([&](lm::compute::Device& device) { groupedExperts<24, 64, 96, 70>(device, false, &oneByOne.emplace_back()); });
+            // Sizes that let the device read four groups of columns ahead.
+            onEveryAdapter([&](lm::compute::Device& device) { groupedExperts<24, 128, 256, 70>(device, true, &byPairs.emplace_back()); });
+            onEveryAdapter([&](lm::compute::Device& device) { groupedExperts<24, 128, 256, 70>(device, false, &oneByOne.emplace_back()); });
             expect(byPairs == oneByOne, "the same bits either way, on every adapter");
         });
         then("nor how many times the room of the experts of the host is filled", [&] { onEveryAdapter([](lm::compute::Device& device) { groupedExperts<150, 64, 96, 70>(device); }); });
@@ -1579,16 +1696,18 @@ void productsOfSeveralTokens(lm::compute::Device& device) {
 void reorderedProducts(lm::compute::Device& device) {
     using namespace lm::kernels;
     using lm::compute::Program;
-    // Rows that end inside a workgroup of sixteen, and a matrix that an adapter with small bindings cuts in runs of rows.
-    constexpr std::uint32_t columns = 192, most = 230, inputStride = columns + 8, rowsOf[2] = {201, 6000};
+    // Rows that end inside a workgroup of 32, a matrix that an adapter with small bindings cuts in runs of rows, one whose bytes are no whole number
+    // of the runs of 128 that such a workgroup loads, and one too short for it.
+    constexpr std::uint32_t widest = 256, most = 230, inputStride = widest + 8, rowsOf[4] = {201, 6000, 40, 20};
     if (device.reorderedProducts()) std::printf("GPU cooperative matrices on %s\n", device.name().c_str());
     std::mt19937 random(73);
     std::vector<float> x(std::size_t{inputStride} * most);
     for (auto& v : x) v = roundBf16(std::uniform_real_distribution<float>(-2.0F, 2.0F)(random));   // BF16, as every input of the trunk
-    const std::uint32_t xAt = 8, wovenAt = xAt + inputStride * most + 1, yAt = wovenAt + Program::wovenFloats(most, columns);   // an address no shader could load from
+    const std::uint32_t xAt = 8, wovenAt = xAt + inputStride * most + 1, yAt = wovenAt + Program::wovenFloats(most, widest);   // an address no shader could load from
     device.reserveWorkingMemory(yAt + (rowsOf[1] + 5) * most);
     for (const std::uint32_t rows : rowsOf)
         for (int k = 0; k < (device.takesWhole8() ? 3 : 2); ++k) {
+            const std::uint32_t       columns = rows == 40 ? 192 : widest;
             auto                      weights = halves(random, std::size_t{rows} * columns, 0.5F);
             std::vector<std::uint8_t> codes(std::size_t{rows} * columns), exponents(codes.size() / 32);
             for (auto& c : codes) c = static_cast<std::uint8_t>(random());
@@ -1616,7 +1735,13 @@ void reorderedProducts(lm::compute::Device& device) {
             const auto row = [](const std::vector<float>& of, std::uint32_t token, std::uint32_t stride) { return std::span(of).subspan(std::size_t{token} * stride, stride); };
             const auto same = [](std::span<const float> a, std::span<const float> b) { return a.size() == b.size() && std::memcmp(a.data(), b.data(), a.size_bytes()) == 0; };
 
-            const auto         all = products(0, most, 5, false, true);
+            const auto measured = device.productRows(k);
+            expect(measured == 16 || measured == 32 || (measured == 0 && (k == 2 || !device.reorderedProducts())), "the device says how many rows a workgroup computes");   // some have none for whole numbers alone
+            device.tallProducts(false);
+            const auto low = products(0, most, 5, false, true);
+            device.tallProducts(true);
+            const auto all = products(0, most, 5, false, true);
+            expect(same(low, all), "sixteen rows or 32 together give the same bits");
             std::vector<float> expected(std::size_t{rows + 5} * most, 0.0F);
             for (std::uint32_t t = 0; t < most; ++t) {
                 if (k != 1) matvecBf16(weights.data(), rows, columns, x.data() + std::size_t{t} * inputStride, expected.data() + std::size_t{t} * (rows + 5));
@@ -1659,6 +1784,7 @@ void reorderedProducts(lm::compute::Device& device) {
             expect(same(products(0, most, 5, true, true), rounded), "rounded in the step as roundBf16 rounds");
             for (const std::uint32_t some : {128U, 77U, rows - 3}) {   // the drafter chooses among the first tokens of the vocabulary
                 if (k == 1) break;   // which no FP8 matrix holds
+                if (some > rows) continue;
                 std::vector<float>      few(some + 1), whole(rows);
                 Program                 program;
                 program.upload(x.data(), xAt, columns);
@@ -1691,6 +1817,75 @@ void reorderedProducts(lm::compute::Device& device) {
 const Scenario gpuReorderedProducts{"The products of a prompt on a GPU give a token the same bits in any chunk", [] {
     given("every Vulkan adapter, matrices of BF16, of FP8 and of whole numbers, and chunks of one to 230 tokens", [] {
         then("they are the products of the CPU, and depend neither on the place of a token nor on those beside it", [&] { onEveryAdapter(reorderedProducts); });
+    });
+}};
+
+/// The steps of the tokens of a prompt, side by side: a device may take them in one dispatch, with the bits of a dispatch per token (docs/adr/0167).
+void stepsSideBySide(lm::compute::Device& device) {
+    using lm::compute::Address;
+    using lm::compute::Program;
+    constexpr std::uint32_t tokens = 37, dim = 200, partials = 8, heads = 5, width = 32, cached = 300, first = cached - tokens, chosen = 50, k = 6;
+    std::mt19937            random(23);
+    const auto              constants = halves(random, 2 * dim, 1.5F);
+    const auto              gains     = device.addData(constants.data(), constants.size() * 2);
+    Address                 next      = 16;
+    const auto              room      = [&next](std::uint32_t floats) { return std::exchange(next, next + floats); };
+    const Address given = room(tokens * dim * 3), updates = room(tokens * dim), raw = room(cached * width), weights = room(tokens * heads), few = room(tokens * 3 * k), outputs = room(tokens * k * dim);
+    const std::uint32_t inputs = next - given;
+    const Address streams = room(tokens * dim * 3), mixed = room(tokens * dim), normed = room(tokens * dim), layered = room(tokens * dim), summed = room(tokens * dim);
+    // The scores of a token leave a gap before those of the next, where its selection goes: runs that are interleaved, and share nothing.
+    const std::uint32_t stride = cached + chosen;
+    const Address scores = room(tokens * stride), selected = scores + cached, attended = room(tokens * heads * width), piled = room(3 * dim + tokens * 4);
+    const std::uint32_t results = next - streams;
+    const Address sums = room(tokens * partials), scratch = room(tokens * Program::topKScratch(cached)), weighed = room(tokens * heads * (chosen + 1));
+    const lm::compute::CacheAt rows{room(cached * width / 4), room(cached)}, attendedRows{room(cached * width / 4), room(2 * cached)};
+    device.reserveWorkingMemory(next);
+    const auto  values  = drawn(random, inputs, 2.0F);
+    const float read[3] = {0.7F, 0.2F, 0.4F}, write[3] = {0.3F, 0.9F, 0.5F}, retention[3] = {0.8F, 0.6F, 1.0F};
+
+    std::uint64_t dispatches[2] = {};
+    const auto    run = [&](bool together) {
+        std::vector<float> out(results);
+        Program            program;
+        const auto         each = [&](auto&& step) {
+            for (std::uint32_t t = 0; t < tokens; ++t) step(t);
+            if (together) program.abreast(tokens);
+        };
+        program.upload(values.data(), given, inputs);
+        program.zero(streams, results);
+        program.copy(given, streams, tokens * dim * 3);
+        program.fp8Rows(raw, rows, cached, width);
+        program.fp8Rows(raw, attendedRows, 2 * cached, width / 2);
+        each([&](std::uint32_t t) { program.mixStreams(streams + t * 3 * dim, read, mixed + t * dim, dim); });
+        each([&](std::uint32_t t) { program.rmsNorm(gains, mixed + t * dim, normed + t * dim, sums + t * partials, dim, 1e-5F); });
+        if (device.exactNorms()) each([&](std::uint32_t t) { program.rmsNorm(gains, mixed + t * dim, mixed + t * dim, sums + t * partials, dim, 1e-5F, true); });   // in place
+        each([&](std::uint32_t t) { program.layerNorm(gains, normed + t * dim, layered + t * dim, sums + t * partials, dim, 1e-6F); });
+        each([&](std::uint32_t t) { program.mixExperts(few + t * 3 * k, outputs + t * k * dim, k, dim, summed + t * dim); });
+        each([&](std::uint32_t t) { program.writeStreams(updates + t * dim, write, retention, streams + t * 3 * dim, dim); });
+        // A token sees one position more than the one before it.
+        each([&](std::uint32_t t) { program.indexerScores(rows, first + t, normed + t * dim, weights + t * heads, heads, width, 0.5F, scores + t * stride); });
+        each([&](std::uint32_t t) { program.topK(scores + t * stride, first + t, chosen, scratch + t * Program::topKScratch(cached), selected + t * stride); });
+        each([&](std::uint32_t t) {
+            program.sparseAttend(layered + t * dim, attendedRows, attendedRows, selected + t * stride, chosen, first + t, heads, width, weighed + t * heads * (chosen + 1), attended + t * heads * width);
+        });
+        // Steps said to share nothing that do: each one writes over a part of what the one before wrote, and they stay in their order.
+        each([&](std::uint32_t t) { program.writeStreams(updates + t * dim, write, retention, piled + t * 4, dim); });
+        program.download(streams, out.data(), results);
+        const auto before = device.activity().steps;
+        device.run(program);
+        dispatches[together ? 1 : 0] = device.activity().steps - before;
+        return out;
+    };
+    const auto alone = run(false), beside = run(true);
+    expect(std::ranges::all_of(alone, [](float v) { return !std::isnan(v); }) && std::ranges::count(alone, 0.0F) < results / 2, "the steps compute something");
+    expect(std::memcmp(alone.data(), beside.data(), results * sizeof(float)) == 0, "the steps side by side leave the bits they leave one after the other");
+    std::printf("steps of %u tokens: %llu dispatches one by one, %llu side by side\n", tokens, static_cast<unsigned long long>(dispatches[0]), static_cast<unsigned long long>(dispatches[1]));
+    expect(dispatches[1] <= dispatches[0], "with no more dispatches");
+}
+
+const Scenario gpuStepsSideBySide{"The steps of several tokens go together on a GPU", [] {
+    given("every adapter, and the steps a prompt repeats for each of its tokens", [] {
+        then("they leave the bits of the same steps one after the other", [&] { onEveryAdapter(stepsSideBySide); });
     });
 }};
 

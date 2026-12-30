@@ -37,7 +37,7 @@ struct Shape {
     std::size_t dim = 64, vocabulary = 272;
     std::size_t gdpHeads = 2, keyDim = 8, valueDim = 8, updates = 3;
     std::size_t queryHeads = 2, headDim = 32, topK = 8, indexHeads = 2, indexDim = 16;
-    std::size_t maxPositions = 4096;
+    std::size_t maxPositions = 8192;   // more than a prompt takes in one block
     std::size_t experts = 8, expertsPerToken = 2, latent = 32, hidden = 64, denseHidden = 96;
     /// Two blocks of each mixer, with a dense feed-forward and a mixture of experts behind each kind.
     std::string pattern = "M-*EME*-";

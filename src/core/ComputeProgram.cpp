@@ -24,7 +24,7 @@ namespace {
     const char* nameOf(Program::Kind kind) {
         static constexpr const char* names[] = {"upload", "download", "zero", "copy", "save", "restore", "matvec", "roundBf16", "fakeQuantFp8", "gdpConvolve", "gdpRecur", "gdpGate",
                                                 "mixStreams", "writeStreams", "rmsNorm", "clampedRelu2", "add", "fp8Rows", "layerNorm", "indexerScores", "topK", "sparseAttend",
-                                                "route", "routedProducts", "mixExperts", "mark", "matmat", "groupedProducts"};
+                                                "route", "routedProducts", "mixExperts", "mark", "matmat", "groupedProducts", "milestone"};
         const auto index = static_cast<std::size_t>(kind);
         return index < std::size(names) ? names[index] : "step";
     }
@@ -32,7 +32,7 @@ namespace {
     /// Whether a step runs shaders, which a stopping program makes read its flag.
     bool computes(Program::Kind kind) {
         using Kind = Program::Kind;
-        return kind != Kind::upload && kind != Kind::download && kind != Kind::zero && kind != Kind::copy && kind != Kind::save && kind != Kind::restore && kind != Kind::mark;
+        return kind != Kind::upload && kind != Kind::download && kind != Kind::zero && kind != Kind::copy && kind != Kind::save && kind != Kind::restore && kind != Kind::mark && kind != Kind::milestone;
     }
 
 }   // namespace
@@ -74,8 +74,8 @@ Footprint footprint(const Program::Step& step, const Geometry& geometry, bool st
         break;
     case Kind::zero: write(work(at[0], n)); break;
     case Kind::copy:
-        read(work(at[0], n));
-        write(work(at[1], n));
+        read(work(at[0], n == 0 ? 0 : std::uint64_t{at[2]} * (step.tokens - 1) + n));
+        write(work(at[1], n == 0 ? 0 : std::uint64_t{at[3]} * (step.tokens - 1) + n));
         break;
     case Kind::save:
         read(work(at[0], n));
@@ -217,7 +217,8 @@ Footprint footprint(const Program::Step& step, const Geometry& geometry, bool st
         write(work(at[2], width));
         break;
     }
-    case Kind::mark: break;
+    case Kind::mark:
+    case Kind::milestone: break;
     }
     if (stopping && computes(step.kind)) read(work(0, 1));
     return out;
@@ -234,6 +235,7 @@ void verify(const Program::Step& step, const Geometry& geometry, bool stopping) 
     need(step.tokens != 0, "a step needs a token");
     switch (step.kind) {
     case Kind::fakeQuantFp8: need(at[2] != 0 && n % at[2] == 0, "FP8 rounding goes by whole blocks"); break;
+    case Kind::copy: need(step.tokens == 1 || (at[2] >= n && at[3] >= n), "the rows of a copy overlap"); break;
     case Kind::fp8Rows: need(at[3] != 0 && at[3] % 4 == 0, "an FP8 cache goes by blocks of a multiple of 4 values"); break;
     case Kind::topK: need(at[3] != 0 && at[3] <= n, "a selection keeps between one and all of its scores"); break;
     case Kind::indexerScores: need(at[6] != 0 && at[6] % 4 == 0, "an indexer reads keys of a multiple of 4 values"); break;

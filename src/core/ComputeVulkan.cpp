@@ -15,16 +15,19 @@ module;
 #include <algorithm>
 #include <array>
 #include <bit>
+#include <chrono>
 #include <cmath>
 #include <cstdint>
 #include <cstdlib>
 #include <cstring>
 #include <initializer_list>
 #include <memory>
+#include <numeric>
 #include <optional>
 #include <span>
 #include <stdexcept>
 #include <string>
+#include <thread>
 #include <tuple>
 #include <utility>
 #include <vector>
@@ -90,8 +93,8 @@ namespace {
 const std::uint32_t groupedCoopmatCode[] = {
 #include "grouped_coopmat.spv.inc"
 };
-const std::uint32_t groupedCoopmatPairsCode[] = {
-#include "grouped_coopmat_pairs.spv.inc"
+const std::uint32_t groupedCoopmatFoursCode[] = {
+#include "grouped_coopmat_fours.spv.inc"
 };
 #endif
     const std::uint32_t matvecQ8Code[] = {
@@ -198,6 +201,7 @@ const std::uint32_t groupedCoopmatPairsCode[] = {
 
     class VulkanDevice final : public Device, private execution::Driver {
         struct Frame;
+        struct Run;
         struct Recording;
         struct Section;
         /// What the commands of a program will leave to read.
@@ -205,6 +209,7 @@ const std::uint32_t groupedCoopmatPairsCode[] = {
             std::size_t                received = 0;   // floats of its downloads
             std::vector<std::uint32_t> marked;         // the part of each of its timestamps
             std::uint32_t              place = 0;      // whose spare frame has them, when they were prepared
+            bool                       tells = false;  // they set the event of their frame at the milestone
         };
 
     public:
@@ -235,6 +240,7 @@ const std::uint32_t groupedCoopmatPairsCode[] = {
             offsetAlignment = std::max<VkDeviceSize>(properties.limits.minStorageBufferOffsetAlignment, 1);
             maxGroups  = properties.limits.maxComputeWorkGroupCount[0];
             maxGroupsDown = properties.limits.maxComputeWorkGroupCount[1];
+            maxGroupsDeep = properties.limits.maxComputeWorkGroupCount[2];
             vkGetPhysicalDeviceMemoryProperties(physical, &memory);
 
             std::uint32_t familyCount = 0;
@@ -368,8 +374,10 @@ const std::uint32_t groupedCoopmatPairsCode[] = {
                 commandInfo.commandPool = beside.pool;
                 for (std::uint32_t q = 0; q < beside.queues; ++q) {
                     vkGetDeviceQueue(device, beside.family, q, &beside.queue[q]);
-                    check(vkAllocateCommandBuffers(device, &commandInfo, &beside.command[q]), "vkAllocateCommandBuffers");
-                    check(vkCreateFence(device, &fenceInfo, nullptr, &beside.fence[q]), "vkCreateFence");
+                    for (auto& batch : beside.batches) {
+                        check(vkAllocateCommandBuffers(device, &commandInfo, &batch.command[q]), "vkAllocateCommandBuffers");
+                        check(vkCreateFence(device, &fenceInfo, nullptr, &batch.fence[q]), "vkCreateFence");
+                    }
                     VkSemaphoreCreateInfo semaphoreInfo{};
                     semaphoreInfo.sType = VK_STRUCTURE_TYPE_SEMAPHORE_CREATE_INFO;
                     VkSemaphoreTypeCreateInfo counted{};
@@ -381,6 +389,13 @@ const std::uint32_t groupedCoopmatPairsCode[] = {
             }
             check(vkCreateFence(device, &fenceInfo, nullptr, &keeping.fence), "vkCreateFence");
             for (Frame* spare : frames()) check(vkCreateFence(device, &fenceInfo, nullptr, &spare->fence), "vkCreateFence");
+            VkEventCreateInfo eventInfo{};
+            eventInfo.sType = VK_STRUCTURE_TYPE_EVENT_CREATE_INFO;
+            const auto make = [&](VkEvent& of) {   // some layers over other interfaces have none: the milestones are then not told
+                if (vkCreateEvent(device, &eventInfo, nullptr, &of) != VK_SUCCESS) of = VK_NULL_HANDLE;
+            };
+            make(event);
+            for (Frame* spare : frames()) make(spare->event);
 
             // Pipeline: three storage buffers (weights, inputs, outputs) and the geometry as push constants.
             // A fourth one for the table of the activation, which the shaders that compute one read.
@@ -618,7 +633,7 @@ const std::uint32_t groupedCoopmatPairsCode[] = {
             try {
                 const VkBufferUsageFlags usage = VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT;
                 weights = makeBuffer(weightBytes, usage, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT);
-                scratch = makeBuffer((VkDeviceSize{yAt} + VkDeviceSize{rowsOf[1]} * tokens) * sizeof(float), usage, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT);
+                scratch = makeBuffer((VkDeviceSize{yAt} + VkDeviceSize{rowsOf[1]} * 2 * tokens) * sizeof(float), usage, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT);
                 const VkDescriptorPoolSize poolSize{VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 4};
                 VkDescriptorPoolCreateInfo poolInfo{};
                 poolInfo.sType         = VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO;
@@ -719,6 +734,24 @@ const std::uint32_t groupedCoopmatPairsCode[] = {
                     tilesFromOf[k]    = from > tokens ? 0 : static_cast<std::uint32_t>(std::max(from, 2.0));
                 }
                 tilesFromOf[2] = tilesFromOf[1];   // the same bytes, decoded in fewer instructions
+                // The rows of a workgroup of the cooperative matrices (docs/adr/0162): more of them read the inputs fewer times and hold more
+                // registers. The bits are the same.
+                for (std::uint32_t k = 0; k < 3; ++k) {
+                    if (coopmatStep[k].pipeline == VK_NULL_HANDLE) continue;
+                    const std::uint32_t rows    = rowsOf[k == 0 ? 0 : 1];
+                    const auto          product = [&](bool tall) {
+                        const std::uint32_t across = tall ? tallRows : 16;
+                        for (int i = 0; i < passes; ++i) launch(widerStep[k][tall ? 2 : 0].pipeline, {rows, columns, 0, wovenAt, yAt, 2 * tokens, rows, 0}, (rows + across - 1) / across);
+                    };
+                    double tall = 1e30, low = 1e30;
+                    for (int round = 0, settled = 0; round < 16 && settled < 3; ++round) {
+                        const double a = timed([&] { product(true); }), b = timed([&] { product(false); });
+                        settled = a <= tall * 1.05 && b <= low * 1.05 && a >= tall * 0.95 && b >= low * 0.95 ? settled + 1 : 0;
+                        tall    = std::min(tall, a);
+                        low     = std::min(low, b);
+                    }
+                    tallOf[k] = tall <= low;
+                }
             }
             catch (const std::runtime_error&) {   // no memory to spare for a trial: the default
                 tilesFromOf[0] = tilesFromOf[1] = tilesFromOf[2] = Program::tilesFrom;
@@ -741,11 +774,16 @@ const std::uint32_t groupedCoopmatPairsCode[] = {
                 destroy(spare->hostDownload);
                 if (spare->queryPool != VK_NULL_HANDLE) vkDestroyQueryPool(device, spare->queryPool, nullptr);
                 if (spare->fence != VK_NULL_HANDLE) vkDestroyFence(device, spare->fence, nullptr);
+                if (spare->event != VK_NULL_HANDLE) vkDestroyEvent(device, spare->event, nullptr);
             }
             for (auto& store : stores) destroy(store.buffer);
-            for (const StepShader& step : {weaveStep, tileStep[0], tileStep[1], tileStep[2], packStep, coopmatStep[0], coopmatStep[1], coopmatStep[2], coopmatStep[3], widerStep[0][0], widerStep[0][1], widerStep[1][0], widerStep[1][1], roundStep, quantStep, convolveStep, recurStep, gateStep, mixStep, writeStep, normStep, exactNormStep, activationStep, addStep, rowsStep, layerStep, scoreStep, topStep, attendStep, blockQuantStep, routeStep, mixExpertsStep, expertStep, groupedStep, groupedWideStep, groupedPairsStep, argsStep, matmulStep, encoderAttendStep}) {
+            for (const StepShader& step : {weaveStep, tileStep[0], tileStep[1], tileStep[2], packStep, coopmatStep[0], coopmatStep[1], coopmatStep[2], coopmatStep[3], widerStep[0][0], widerStep[0][1], widerStep[0][2], widerStep[1][0], widerStep[1][1], widerStep[1][2], widerStep[2][0], widerStep[2][1], widerStep[2][2], roundStep, quantStep, convolveStep, recurStep, gateStep, mixStep, writeStep, normStep, exactNormStep, activationStep, addStep, rowsStep, layerStep, scoreStep, topStep, attendStep, blockQuantStep, routeStep, mixExpertsStep, expertStep, groupedStep, groupedWideStep, groupedFoursStep, argsStep, matmulStep, encoderAttendStep}) {
                 if (step.pipeline != VK_NULL_HANDLE) vkDestroyPipeline(device, step.pipeline, nullptr);
                 if (step.module != VK_NULL_HANDLE) vkDestroyShaderModule(device, step.module, nullptr);
+            }
+            for (const Recurrence& other : otherRecurrences) {
+                vkDestroyPipeline(device, other.step.pipeline, nullptr);
+                vkDestroyShaderModule(device, other.step.module, nullptr);
             }
             for (auto& arena : expertArenas)
                 if (!arena.ofHost) destroy(arena.buffer);
@@ -782,9 +820,11 @@ const std::uint32_t groupedCoopmatPairsCode[] = {
             if (pipelineLayout != VK_NULL_HANDLE) vkDestroyPipelineLayout(device, pipelineLayout, nullptr);
             if (setLayout != VK_NULL_HANDLE) vkDestroyDescriptorSetLayout(device, setLayout, nullptr);
             if (fence != VK_NULL_HANDLE) vkDestroyFence(device, fence, nullptr);
+            if (event != VK_NULL_HANDLE) vkDestroyEvent(device, event, nullptr);
             if (keeping.fence != VK_NULL_HANDLE) vkDestroyFence(device, keeping.fence, nullptr);
-            for (const VkFence over : beside.fence)
-                if (over != VK_NULL_HANDLE) vkDestroyFence(device, over, nullptr);
+            for (const auto& batch : beside.batches)
+                for (const VkFence over : batch.fence)
+                    if (over != VK_NULL_HANDLE) vkDestroyFence(device, over, nullptr);
             for (const VkSemaphore copied : beside.copied)
                 if (copied != VK_NULL_HANDLE) vkDestroySemaphore(device, copied, nullptr);
             if (beside.pool != VK_NULL_HANDLE) vkDestroyCommandPool(device, beside.pool, nullptr);
@@ -1033,6 +1073,22 @@ const std::uint32_t groupedCoopmatPairsCode[] = {
             deliver(ticket);
         }
 
+        void waitMilestone(const execution::Ticket& ticket) override {
+            if (!current || current->ticket != ticket || current->over || !current->tells || current->to.size() < current->early) return wait(ticket);   // the last: cancelled
+            const double began = util::seconds();
+            VkResult     told  = VK_EVENT_RESET;
+            // An event cannot be waited for by the host: it is asked for its state, and so is the fence, which a program that failed signals too.
+            while ((told = vkGetEventStatus(device, event)) == VK_EVENT_RESET && !signalled(fence)) std::this_thread::sleep_for(std::chrono::microseconds(10));
+            done.programWait += util::seconds() - began;
+            if (told != VK_EVENT_SET) return wait(ticket);
+            const double      gives = util::seconds();
+            std::size_t       from  = 0;
+            for (std::size_t i = 0; i < current->early; ++i) from += current->to[i].second;
+            toRead(hostDownload, 0, from * sizeof(float));
+            give(*current, downloadData, current->early);
+            done.readback += util::seconds() - gives;
+        }
+
         void cancel(const execution::Ticket& ticket) override {
             if (ticket.value == 0) return;
             tickets.cancel(ticket);
@@ -1133,14 +1189,16 @@ const std::uint32_t groupedCoopmatPairsCode[] = {
 #if defined(LOCALMIND_COOPMAT)
             if (matrixLanes != 0) {
                 if (!openSubgroupStep(groupedWideStep, groupedCoopmatCode, sizeof groupedCoopmatCode, matrixLanes, 32, activationAt)) closeMatrixProduct(groupedWideStep);
-                else if (keepsHalves() && !openSubgroupStep(groupedPairsStep, groupedCoopmatPairsCode, sizeof groupedCoopmatPairsCode, matrixLanes, 32, activationAt)) closeMatrixProduct(groupedPairsStep);
+                else if (!openSubgroupStep(groupedFoursStep, groupedCoopmatFoursCode, sizeof groupedCoopmatFoursCode, matrixLanes, 32, activationAt, 16, std::gcd(groupsAhead, std::gcd(latent, hidden) / 32))) closeMatrixProduct(groupedFoursStep);
             }
 #endif
         }
 
         bool          groupedExperts(std::size_t latentSize, std::size_t hiddenSize) const override { return std::max(latentSize, hiddenSize) <= maxGroups; }   // a row each
-        bool          canPairExperts() const override { return groupedPairsStep.pipeline != VK_NULL_HANDLE && quantize; }   // the others do not go through these products
+        bool          canPairExperts() const override { return groupedFoursStep.pipeline != VK_NULL_HANDLE && quantize; }   // the others do not go through these products
         void          pairExperts(bool wanted) override { pairs = wanted; }
+        void          tallProducts(bool wanted) override { std::ranges::fill(tallOf, wanted); }
+        std::uint32_t productRows(int format) const override { return coopmatStep[format].pipeline == VK_NULL_HANDLE ? 0 : tallOf[format] ? tallRows : 16; }
         bool          pairsExperts() const override { return pairs && canPairExperts(); }
         bool          imposesRoutes() const override { return true; }
         std::uint32_t expertSlots() const override { return slotCount; }
@@ -1286,8 +1344,10 @@ const std::uint32_t groupedCoopmatPairsCode[] = {
         bool bringsExperts() const override { return beside.queues > 0; }
         bool copyEngines() const override { return beside.engines; }
 
-        void bringExperts(std::span<const ExpertBrought> experts) override {
-            awaitExperts();
+        void bringExperts(std::span<const ExpertBrought> experts, bool more) override {
+            if (!more || beside.batch + 1 == Beside::together) awaitExperts();
+            else ++beside.batch;
+            auto& batch = beside.batches[beside.batch];
             waitKept();   // it may still write a slot that these take, from another queue
             const VkDeviceSize bytes = VkDeviceSize{slotWords} * 4;
             for (const auto& e : experts)
@@ -1298,17 +1358,17 @@ const std::uint32_t groupedCoopmatPairsCode[] = {
                 VkCommandBufferBeginInfo info{};
                 info.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO;
                 info.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
-                check(vkBeginCommandBuffer(beside.command[q], &info), "vkBeginCommandBuffer");
+                check(vkBeginCommandBuffer(batch.command[q], &info), "vkBeginCommandBuffer");
                 for (const auto& e : experts.subspan(first, end - first)) {
                     const std::uint32_t from = hostSlot(e.block);
                     const VkBufferCopy  region{VkDeviceSize{from % slotsPerArena} * bytes, VkDeviceSize{e.slot % slotsPerArena} * bytes, bytes};
-                    vkCmdCopyBuffer(beside.command[q], expertArenas.at(from / slotsPerArena).buffer.buffer, expertArenas.at(e.slot / slotsPerArena).buffer.buffer, 1, &region);
+                    vkCmdCopyBuffer(batch.command[q], expertArenas.at(from / slotsPerArena).buffer.buffer, expertArenas.at(e.slot / slotsPerArena).buffer.buffer, 1, &region);
                 }
-                check(vkEndCommandBuffer(beside.command[q]), "vkEndCommandBuffer");
+                check(vkEndCommandBuffer(batch.command[q]), "vkEndCommandBuffer");
                 VkSubmitInfo submit{};
                 submit.sType              = VK_STRUCTURE_TYPE_SUBMIT_INFO;
                 submit.commandBufferCount = 1;
-                submit.pCommandBuffers    = &beside.command[q];
+                submit.pCommandBuffers    = &batch.command[q];
                 submit.signalSemaphoreCount = 1;
                 submit.pSignalSemaphores    = &beside.copied[q];
                 const std::uint64_t           next = beside.made[q] + 1;
@@ -1317,22 +1377,22 @@ const std::uint32_t groupedCoopmatPairsCode[] = {
                 counted.signalSemaphoreValueCount = 1;
                 counted.pSignalSemaphoreValues    = &next;
                 submit.pNext                      = &counted;
-                check(vkResetFences(device, 1, &beside.fence[q]), "vkResetFences");
-                const VkResult result = vkQueueSubmit(beside.queue[q], 1, &submit, beside.fence[q]);
+                check(vkResetFences(device, 1, &batch.fence[q]), "vkResetFences");
+                const VkResult result = vkQueueSubmit(beside.queue[q], 1, &submit, batch.fence[q]);
                 lostWhen(result);
                 check(result, "vkQueueSubmit");
                 beside.made[q] = next;
-                beside.out[q]  = true;
+                batch.out[q]   = true;
             }
             done.straight += experts.size();
         }
 
         void awaitExperts() override {   // for the host; the next submission waits for them on the device, which makes what they wrote visible to it
-            for (std::uint32_t q = 0; q < beside.queues; ++q)
-                if (std::exchange(beside.out[q], false)) {
-                    waitFor(beside.fence[q], done.expertWait);
-                    beside.over[q] = beside.made[q];
-                }
+            for (auto& batch : beside.batches)
+                for (std::uint32_t q = 0; q < beside.queues; ++q)
+                    if (std::exchange(batch.out[q], false)) waitFor(batch.fence[q], done.expertWait);
+            std::ranges::copy(beside.made, beside.over);
+            beside.batch = 0;
         }
 
         void keepExperts(std::span<const KeptExpert> experts) override {
@@ -1342,8 +1402,8 @@ const std::uint32_t groupedCoopmatPairsCode[] = {
             const auto         place = [&](std::uint32_t slot) { return std::pair{expertArenas.at(slot / slotsPerArena).buffer.buffer, VkDeviceSize{slot % slotsPerArena} * bytes}; };
             for (const auto& e : experts)
                 if (e.slot >= slotCount || e.kept >= passingSlots || (e.block != nullptr && hostSlot(e.block) == noSlot)) throw std::runtime_error("an expert kept goes to a slot of the cache");
-            // In a frame of its own, waited for only when something comes back to the host: the programs that follow on the queue start with a
-            // barrier, and every other work of the host waits for it (docs/adr/0119).
+            // In a frame of its own, which nobody waits for here: the programs that follow on the queue start with a barrier, and every other work
+            // of the host waits for it, awaitKept() before it reads or replaces a block (docs/adr/0119, 0154).
             waitKept();
             std::swap(command, keeping.command);
             const struct Back {
@@ -1371,6 +1431,7 @@ const std::uint32_t groupedCoopmatPairsCode[] = {
                     copyRegion(passing.buffer.buffer, e.kept * bytes, slot, at, bytes);
                 }
             }
+            if (back) toHost(command);
             const bool idle = !programOut;
             send(command, keeping.fence);
             if (idle) ended(programOut);
@@ -1378,8 +1439,8 @@ const std::uint32_t groupedCoopmatPairsCode[] = {
             done.recording += util::seconds() - began;
             ++done.immediate;
             done.straight += experts.size();
-            if (back) waitKept();
         }
+        void awaitKept() override { waitKept(); }
 
         void storeExperts(std::span<const ExpertUpload> uploads) override {
             awaitExperts();
@@ -1503,18 +1564,23 @@ const std::uint32_t groupedCoopmatPairsCode[] = {
             recording.stops = program.stops();
             const Geometry shapes = geometry();
             std::size_t sent = 0, received = 0;
+            std::vector<EvenRun> runs;
             try {
                 const auto& steps = program.steps();
                 if (recording.stops) recordInWaves(steps, shapes, recording, received);
                 else for (std::size_t first = 0; first < steps.size(); first += steps[first].abreast) {
                     const std::uint32_t passes = steps[first].abreast > 1 ? passesOf(steps[first].kind) : 1;
+                    evenRuns(std::span(steps).subspan(first, steps[first].abreast), shapes, runs);
                     for (std::uint32_t pass = 0; pass < passes; ++pass)
-                        for (std::size_t i = first; i < first + steps[first].abreast; ++i) {
+                        for (std::size_t i = first, run = 0; run < runs.size(); i += runs[run++].tokens) {
                             recording.declared = footprint(steps[i], shapes, recording.stops);
+                            recording.run      = runs[run];
                             recording.pass     = passes > 1 ? pass : everyPass;
                             recording.follows  = i != first;
+                            recording.abreast  = steps[first].abreast;
                             record(steps[i], recording, sent, received);
                         }
+                    recording.run = {};
                 }
             }
             catch (...) {   // a refused step: the command buffer must not stay in the recording state
@@ -1524,7 +1590,7 @@ const std::uint32_t groupedCoopmatPairsCode[] = {
                 throw;
             }
             close(command);
-            return {received, marked, 0};
+            return {received, marked, 0, event != VK_NULL_HANDLE && std::ranges::find(program.steps(), Program::Kind::milestone, &Program::Step::kind) != program.steps().end()};
         }
 
         /// The steps of a program that stops at its flag, in waves: between two steps that may raise it, each pass of a step goes with
@@ -1561,11 +1627,14 @@ const std::uint32_t groupedCoopmatPairsCode[] = {
             std::uint32_t              part = Program::parts, timed = Program::parts;   // none yet
             std::size_t                sent = 0, number = 0;
             for (std::size_t first = 0, end = 0; first < steps.size(); first = end) {
-                for (end = first; end < steps.size() && !mayStop(steps[end]); ++end) {}
+                for (end = first; end < steps.size() && !mayStop(steps[end]) && steps[end].kind != Kind::milestone; ++end) {}
                 if (end < steps.size()) ++end;
                 if (number == sections.size()) sections.emplace_back();
                 Section&             section = sections[number++];
                 const Section::State before{sent, received, marked.size(), part, timed};
+                const auto           tell = [&] {   // after all that the section holds, and outside its commands
+                    if (steps[end - 1].kind == Kind::milestone) record(steps[end - 1], recording, sent, received);
+                };
                 const bool           again = !recordAnew && section.epoch == epoch && section.before == before && std::ranges::equal(section.steps, std::span(steps).subspan(first, end - first), alike);
                 if (again && section.held) {
                     replay(section, recording);
@@ -1573,6 +1642,7 @@ const std::uint32_t groupedCoopmatPairsCode[] = {
                     done += section.counted;
                     done.reused += section.counted.steps;
                     std::tie(sent, received, part, timed) = std::tuple(section.after.sent, section.after.received, section.after.part, section.after.timed);
+                    tell();
                     continue;
                 }
                 section.held = false;
@@ -1590,6 +1660,7 @@ const std::uint32_t groupedCoopmatPairsCode[] = {
                         part = step.count;
                         continue;
                     }
+                    if (step.kind == Kind::milestone) continue;
                     if (count == members.size()) members.emplace_back();
                     Member& member  = members[count];
                     member.declared = footprint(step, shapes, recording.stops);
@@ -1642,6 +1713,7 @@ const std::uint32_t groupedCoopmatPairsCode[] = {
                     section.counted -= uncounted;
                     replay(section, recording);
                 }
+                tell();
             }
         }
 
@@ -1713,7 +1785,10 @@ const std::uint32_t groupedCoopmatPairsCode[] = {
                     sent += step.count;
                 }
                 if (step.kind == Program::Kind::download && step.count != 0) run.to.emplace_back(step.to, step.count);
+                if (step.kind == Program::Kind::milestone) run.early = run.to.size();
             }
+            run.tells = commands.tells && hostDownload.coherent;   // else what is invalidated for the first results may reach what the device still writes
+            if (run.tells) check(vkResetEvent(device, event), "vkResetEvent");
             written(hostUpload, 0, sent * sizeof(float));
             seconds = {};
             enqueue(command, fence);
@@ -1730,6 +1805,7 @@ const std::uint32_t groupedCoopmatPairsCode[] = {
         void swapFrames(Frame& spare) {
             std::swap(command, spare.command);
             std::swap(fence, spare.fence);
+            std::swap(event, spare.event);
             std::swap(queryPool, spare.queryPool);
             std::swap(hostUpload, spare.hostUpload);
             std::swap(hostDownload, spare.hostDownload);
@@ -1798,14 +1874,21 @@ const std::uint32_t groupedCoopmatPairsCode[] = {
             current.reset();
         }
 
+        /// Writes the downloads of a run that are not written yet, up to `end`.
+        static void give(Run& run, const float* from, std::size_t end) {
+            for (std::size_t i = 0; i < end; ++i) {
+                const auto& [to, count] = run.to[i];
+                if (i >= run.given) kernels::copyFloats(to, from, count);
+                from += count;
+            }
+            run.given = std::max(run.given, end);
+        }
+
         /// Writes the downloads of a ticket where its program asked.
         void deliver(const execution::Ticket& ticket) {
-            const auto copy = [this](const Run& run, const float* from) {
+            const auto copy = [this](Run& run, const float* from) {
                 const double began = util::seconds();
-                for (const auto& [to, count] : run.to) {
-                    kernels::copyFloats(to, from, count);
-                    from += count;
-                }
+                give(run, from, run.to.size());
                 done.readback += util::seconds() - began;
             };
             if (current && current->ticket == ticket) {
@@ -1906,10 +1989,14 @@ const std::uint32_t groupedCoopmatPairsCode[] = {
             bool                           engines = false;   // they only copy
             VkQueue                        queue[most]{};
             VkCommandPool                  pool = VK_NULL_HANDLE;
-            VkCommandBuffer                command[most]{};
-            VkFence                        fence[most]{};
+            static constexpr std::uint32_t together = 2;   // calls of bringExperts() on their way at once: the experts guessed, then those chosen (docs/adr/0168)
+            struct Batch {
+                VkCommandBuffer command[most]{};
+                VkFence         fence[most]{};
+                bool            out[most]{};   // the host has not waited for them
+            } batches[together];
+            std::uint32_t                  batch = 0;   // the last one submitted
             VkSemaphore                    copied[most]{};
-            bool                           out[most]{};   // the host has not waited for them
             std::uint64_t                  made[most]{}, over[most]{}, seen[most]{};   // copies submitted, those the host has waited for, and those the queue of the programs has
         };
         /// The copies of awaitExperts() that no submission of this one has waited for; those still on their way delay no program. A fence says to the host that they are over, only a
@@ -2242,22 +2329,11 @@ const std::uint32_t groupedCoopmatPairsCode[] = {
             if (step.module != VK_NULL_HANDLE) vkDestroyShaderModule(device, step.module, nullptr);
             step = {};
         }
-        /// Whether a shader may ask that subnormal halves keep their value, as grouped_coopmat.comp does to decode its weights (docs/adr/0140).
-        bool keepsHalves() const {
-            VkPhysicalDeviceFloatControlsProperties floats{};
-            floats.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FLOAT_CONTROLS_PROPERTIES;
-            VkPhysicalDeviceProperties2 properties{};
-            properties.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2;
-            properties.pNext = &floats;
-            vkGetPhysicalDeviceProperties2(physical, &properties);
-            // Without independence, asking it of the halves alone is not allowed.
-            return floats.shaderDenormPreserveFloat16 != VK_FALSE && floats.denormBehaviorIndependence != VK_SHADER_FLOAT_CONTROLS_INDEPENDENCE_NONE;
-        }
         /// A shader that runs one whole subgroup of `lanes` invocations per workgroup, plain and for the programs that stop. `together`: the
         /// tokens of a workgroup, `activation`: where the table of the experts lies, for the shaders that have the constant. False when the driver refuses it.
-        bool openSubgroupStep(StepShader& step, const std::uint32_t* code, std::size_t bytes, std::uint32_t lanes, std::uint32_t together = 32, std::uint32_t activation = 0) {
+        bool openSubgroupStep(StepShader& step, const std::uint32_t* code, std::size_t bytes, std::uint32_t lanes, std::uint32_t together = 32, std::uint32_t activation = 0, std::uint32_t rows = 16, std::uint32_t ahead = 1) {
             constexpr std::uint32_t        word = sizeof(std::uint32_t);
-            const VkSpecializationMapEntry entries[4] = {{0, 0, word}, {4, word, word}, {5, 2 * word, word}, {1, 3 * word, word}};
+            const VkSpecializationMapEntry entries[6] = {{0, 0, word}, {4, word, word}, {5, 2 * word, word}, {1, 3 * word, word}, {6, 4 * word, word}, {7, 5 * word, word}};
             VkPipelineShaderStageRequiredSubgroupSizeCreateInfoEXT size{};
             size.sType                = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_REQUIRED_SUBGROUP_SIZE_CREATE_INFO_EXT;
             size.requiredSubgroupSize = lanes;
@@ -2267,8 +2343,8 @@ const std::uint32_t groupedCoopmatPairsCode[] = {
             moduleInfo.pCode    = code;
             if (vkCreateShaderModule(device, &moduleInfo, nullptr, &step.module) != VK_SUCCESS) return false;
             for (std::uint32_t stops = 0; stops < 2; ++stops) {
-                const std::uint32_t         constants[4] = {stops, lanes, together, activation};
-                const VkSpecializationInfo  specialised{4, entries, sizeof constants, constants};
+                const std::uint32_t         constants[6] = {stops, lanes, together, activation, rows, ahead};
+                const VkSpecializationInfo  specialised{6, entries, sizeof constants, constants};
                 VkComputePipelineCreateInfo info{};
                 info.sType                     = VK_STRUCTURE_TYPE_COMPUTE_PIPELINE_CREATE_INFO;
                 info.stage.sType               = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO;
@@ -2286,17 +2362,33 @@ const std::uint32_t groupedCoopmatPairsCode[] = {
             }
             return true;
         }
+        bool openRecurrence(StepShader& step, std::uint32_t lanes, std::uint32_t columns, std::uint32_t updates) { return openSubgroupStep(step, gdpRecurWideCode, sizeof gdpRecurWideCode, lanes, columns, 0, updates); }
+        /// The recurrence over whole subgroups, for keys of `columns` times their size and `updates` of the memory per token: its loops are
+        /// unrolled, so that a token waits once for all that it loads (docs/adr/0165). Other shapes than the usual one are opened when first met.
+        /// None when the driver refuses it: gdp_recur.comp takes them all.
+        VkPipeline recurrenceOf(std::uint32_t columns, std::uint32_t updates) {
+            if (columns == usualColumns && updates == usualUpdates) return coopmatStep[3].pipeline;
+            const auto known = std::ranges::find_if(otherRecurrences, [&](const Recurrence& r) { return r.columns == columns && r.updates == updates; });
+            if (known != otherRecurrences.end()) return known->step.pipeline;
+            StepShader step;
+            if (!openRecurrence(step, subgroupLanes, columns, updates)) closeMatrixProduct(step);   // kept as refused: a shape never changes its shader
+            return otherRecurrences.emplace_back(columns, updates, step).step.pipeline;
+        }
         /// The pipelines of the cooperative matrix products. A driver that refuses one leaves the device without any, but for that of the whole
         /// numbers, which the others do without.
         void openMatrixProducts(std::uint32_t subgroup, bool sums, bool wholes) {
-            const std::uint32_t* const code[4]  = {coopmatBf16Code, coopmatFp8Code, coopmatInt8Code, gdpRecurWideCode};
-            const std::size_t          bytes[4] = {sizeof coopmatBf16Code, sizeof coopmatFp8Code, sizeof coopmatInt8Code, sizeof gdpRecurWideCode};
+            const std::uint32_t* const code[3]  = {coopmatBf16Code, coopmatFp8Code, coopmatInt8Code};
+            const std::size_t          bytes[3] = {sizeof coopmatBf16Code, sizeof coopmatFp8Code, sizeof coopmatInt8Code};
             bool                       opened   = true;
             for (std::size_t k = 0; k < (sums ? 4 : 3) && opened; ++k) {
                 if (k == 2 && !wholes) continue;
-                opened = openSubgroupStep(coopmatStep[k], code[k], bytes[k], subgroup);
-                for (std::uint32_t wider = 0; wider < 2 && k < 2 && opened; ++wider) opened = openSubgroupStep(widerStep[k][wider], code[k], bytes[k], subgroup, 64U << wider);
-                if (k == 2 && !std::exchange(opened, true)) closeMatrixProduct(coopmatStep[k]);
+                opened = k == 3 ? openRecurrence(coopmatStep[k], subgroup, usualColumns, usualUpdates) : openSubgroupStep(coopmatStep[k], code[k], bytes[k], subgroup);
+                for (std::uint32_t shape = 1; shape < 4 && k < 3 && opened; ++shape)
+                    opened = openSubgroupStep(widerStep[k][shape - 1], code[k], bytes[k], subgroup, shape % 2 != 0 ? 64 : 32, 0, shape >= 2 ? tallRows : 16, shape >= 2 ? tallAhead : 1);
+                if (k == 2 && !std::exchange(opened, true)) {
+                    closeMatrixProduct(coopmatStep[k]);
+                    for (StepShader& step : widerStep[k]) closeMatrixProduct(step);
+                }
             }
             if (opened) {
                 matrixLanes   = subgroup;
@@ -2307,6 +2399,8 @@ const std::uint32_t groupedCoopmatPairsCode[] = {
             for (auto& ofKind : widerStep)
                 for (StepShader& step : ofKind) closeMatrixProduct(step);
         }
+#else
+        VkPipeline recurrenceOf(std::uint32_t, std::uint32_t) const { return VK_NULL_HANDLE; }   // subgroupLanes stays 0: never asked for
 #endif
         struct Store {
             Buffer      buffer;
@@ -2336,6 +2430,7 @@ const std::uint32_t groupedCoopmatPairsCode[] = {
         struct Frame {
             VkCommandBuffer command   = VK_NULL_HANDLE;
             VkFence         fence     = VK_NULL_HANDLE;
+            VkEvent         event     = VK_NULL_HANDLE;   // set at the milestone of its program; none on a device without events
             VkQueryPool     queryPool = VK_NULL_HANDLE;
             Buffer          hostUpload, hostDownload;
             float *         uploadData = nullptr, *downloadData = nullptr;
@@ -2365,6 +2460,8 @@ const std::uint32_t groupedCoopmatPairsCode[] = {
             std::vector<float>                           kept;
             std::size_t                                  received = 0;
             bool                                         over     = false;
+            bool                                         tells    = false;       // that it passed its milestone, by the event of its frame
+            std::size_t                                  early = 0, given = 0;   // of `to`: those before the milestone, and those written
         };
         static constexpr std::size_t mostUnwaited = 4;   // programs whose downloads are held
         /// Floats of the working memory (space 0) or of a store (space 1 + its number) that a step reads or writes.
@@ -2374,18 +2471,119 @@ const std::uint32_t groupedCoopmatPairsCode[] = {
         };
         /// What has been accessed since the last barrier, and the pipeline and set bound.
         static constexpr std::uint32_t everyPass = UINT32_MAX;
+        /// Steps abreast that differ only by addresses that move by as much from one to the next: one dispatch does for them all, where recording
+        /// one per token kept the host busy longer than the device (docs/adr/0167).
+        struct EvenRun {
+            std::uint32_t                              tokens = 1;
+            std::uint32_t                              more   = 0;   // what the count grows by
+            std::array<std::uint32_t, 8>               strides{};    // of Step::at
+            std::array<std::uint64_t, Footprint::most> readsGrow{}, writesGrow{};   // how much further the last step ends than the first, place by place
+        };
         struct Recording {
             std::vector<Range> read, written;
             VkPipeline         pipeline = VK_NULL_HANDLE;
             std::uint32_t      arena    = UINT32_MAX;
             bool               stops    = false;
-            Footprint          declared{};   // of the step being recorded
+            Footprint          declared{};   // of the step being recorded, the first of its run
+            EvenRun            run{};
             std::uint32_t      pass = everyPass;   // the only one to record, of a step among steps abreast
+            std::uint32_t      abreast = 1;         // the steps of that group, where they are recorded so
             bool               follows = false;     // the step before is abreast with this one, and the same but for its addresses
             std::array<std::uint64_t, 5> packed{};   // the inputs the step before packed for the cooperative matrices: from, tokens, columns, stride, to
 
             bool makes(std::uint32_t which) const { return pass == everyPass || pass == which; }
         };
+        /// The addresses a shader moves from one token to the next, a bit per place of Step::at; none for a step that takes no run.
+        static std::uint32_t movingOf(Program::Kind kind) {
+            using Kind = Program::Kind;
+            switch (kind) {
+            case Kind::mixStreams:
+            case Kind::writeStreams: return 0b11;
+            case Kind::rmsNorm:
+            case Kind::layerNorm:
+            case Kind::mixExperts:
+            case Kind::topK: return 0b111;
+            case Kind::indexerScores: return 0b11100;
+            case Kind::sparseAttend: return 0b11100001;
+            default: return 0;
+            }
+        }
+
+        /// Cuts steps abreast into runs, the longest ones whose steps can go in one dispatch.
+        void evenRuns(std::span<const Program::Step> steps, const Geometry& shapes, std::vector<EvenRun>& runs) const {
+            using Kind = Program::Kind;
+            runs.clear();
+            const Kind          kind   = steps.front().kind;
+            const std::uint32_t moving = movingOf(kind);
+            const bool          grows  = kind == Kind::indexerScores || kind == Kind::topK;
+            const std::size_t   most   = kind == Kind::sparseAttend ? maxGroupsDeep : maxGroupsDown;
+            const auto          same   = [](const Program::Step& a, const Program::Step& b) {
+                return a.kind == b.kind && a.matrix.value == b.matrix.value && a.tokens == b.tokens && a.gdp.heads == b.gdp.heads && a.gdp.keyDim == b.gdp.keyDim && a.gdp.valueDim == b.gdp.valueDim &&
+                       (a.gdp.updates == b.gdp.updates || (a.kind == Kind::sparseAttend && a.at[5] != Program::everyPosition && a.gdp.updates < b.gdp.updates)) &&   // the rows the cache holds: only declared
+                       a.epsilon == b.epsilon && std::ranges::equal(a.factors, b.factors) && a.exact == b.exact;
+            };
+            const auto follows = [&](const Program::Step& a, const Program::Step& b, const EvenRun& run) {
+                for (std::size_t k = 0; k < run.strides.size(); ++k)
+                    if (b.at[k] < a.at[k] || b.at[k] - a.at[k] != run.strides[k]) return false;
+                return b.count >= a.count && b.count - a.count == run.more && same(a, b);
+            };
+            for (std::size_t first = 0; first < steps.size(); first += runs.back().tokens) {
+                EvenRun run;
+                if (moving != 0 && first + 1 < steps.size()) {
+                    const Program::Step &a = steps[first], &b = steps[first + 1];
+                    run.more     = b.count - a.count;
+                    bool allowed = grows || run.more == 0;
+                    for (std::size_t k = 0; k < run.strides.size(); ++k) {
+                        run.strides[k] = b.at[k] - a.at[k];
+                        allowed        = allowed && (run.strides[k] == 0 || (moving >> k & 1U) != 0);
+                    }
+                    std::size_t end = first + 1;
+                    while (allowed && end < steps.size() && end - first < most && follows(steps[end - 1], steps[end], run)) ++end;
+                    run.tokens = static_cast<std::uint32_t>(end - first);
+                    if (run.tokens > 1 && !shareNothing(footprint(a, shapes, false), footprint(steps[end - 1], shapes, false), run)) run.tokens = 1;
+                }
+                if (run.tokens == 1) run = {};
+                runs.push_back(run);
+            }
+        }
+
+        /// Whether no step of a run writes what another one touches, or what it reads itself but in place: they are then free to run at once. Sets how
+        /// far the places grow. Steps that would not be are recorded one by one, where order() puts the barriers they need.
+        static bool shareNothing(const Footprint& first, const Footprint& last, EvenRun& run) {
+            if (first.readCount != last.readCount || first.writeCount != last.writeCount) return false;
+            struct Moving {
+                std::uint64_t begin, length, stride, end;   // of the first step, the longest of a step, from one to the next, of the last one
+            };
+            const std::uint64_t others = run.tokens - 1;
+            bool                even   = true;
+            const auto          movingOver = [&](const Place& a, const Place& b, std::uint64_t& grows) {
+                even  = even && a.space == Place::Space::work && b.space == Place::Space::work && b.begin >= a.begin && b.end >= a.end;
+                grows = b.end - a.end;
+                return Moving{a.begin, b.end - b.begin, (b.begin - a.begin) / others, b.end};
+            };
+            std::array<Moving, Footprint::most> reads{}, writes{};
+            for (std::size_t i = 0; i < first.readCount; ++i) reads[i] = movingOver(first.reads[i], last.reads[i], run.readsGrow[i]);
+            for (std::size_t i = 0; i < first.writeCount; ++i) writes[i] = movingOver(first.writes[i], last.writes[i], run.writesGrow[i]);
+            if (!even) return false;
+            const auto apartAlways = [](const Moving& a, const Moving& b) {
+                if (a.end <= b.begin || b.end <= a.begin) return true;
+                if (a.stride != b.stride || a.stride == 0) return false;   // interleaved: what one leaves between two steps must hold the other
+                const std::uint64_t after = b.begin >= a.begin ? (b.begin - a.begin) % a.stride : (a.stride - (a.begin - b.begin) % a.stride) % a.stride;
+                return after >= a.length && after + b.length <= a.stride;
+            };
+            for (std::size_t w = 0; w < first.writeCount; ++w) {
+                const Moving& written = writes[w];
+                if (written.stride < written.length) return false;
+                for (std::size_t other = 0; other < w; ++other)
+                    if (!apartAlways(written, writes[other])) return false;
+                for (std::size_t r = 0; r < first.readCount; ++r) {
+                    const bool inPlace = first.inPlace && reads[r].begin == written.begin && reads[r].length == written.length && reads[r].stride == written.stride;
+                    if (!inPlace && !apartAlways(written, reads[r])) return false;
+                }
+            }
+            return true;
+        }
+
         /// Whether `range` lies in one of the places a footprint declares, in its space.
         static bool declares(std::span<const Place> places, const Range& range) {
             if (range.begin == range.end) return true;
@@ -2500,20 +2698,34 @@ const std::uint32_t groupedCoopmatPairsCode[] = {
 
         /// A barrier when the step touches what an earlier one wrote, or writes what an earlier one read.
         void order(Recording& recording, std::initializer_list<Range> reads, std::initializer_list<Range> writes) {
+            const auto along = [&recording](Range r) {   // over the steps of the run
+                if (recording.run.tokens == 1 || r.begin == r.end) return r;
+                std::uint64_t grows = 0;
+                const auto    in    = [&](std::span<const Place> places, const auto& growing) {
+                    for (std::size_t i = 0; i < places.size(); ++i)
+                        if (places[i].begin <= r.begin && r.end <= places[i].end) grows = std::max(grows, growing[i]);
+                };
+                in(recording.declared.read(), recording.run.readsGrow);
+                in(recording.declared.written(), recording.run.writesGrow);
+                r.end += grows;
+                return r;
+            };
             const auto check_ = [&](const Range& r) {
                 const std::size_t size = r.space == 0 ? workFloats : stores.at(r.space - 1).floats;
                 if (r.begin > r.end || r.end > size) throw std::runtime_error("a step of the program leaves its buffer");
             };
             // A stopping step reads the flag, whatever else it reads: a transfer that set it must be over.
             bool needed = recording.stops && overlap(recording.written, {0, 0, 1});
-            for (const auto& r : reads) {
+            for (const auto& one : reads) {
+                const Range r = along(one);
                 check_(r);
-                if (!declares(recording.declared.read(), r) && !declares(recording.declared.written(), r)) throw std::runtime_error("a step of the program reads what it does not declare");
+                if (!declares(recording.declared.read(), one) && !declares(recording.declared.written(), one)) throw std::runtime_error("a step of the program reads what it does not declare");
                 needed = needed || overlap(recording.written, r);
             }
-            for (const auto& r : writes) {
+            for (const auto& one : writes) {
+                const Range r = along(one);
                 check_(r);
-                if (!declares(recording.declared.written(), r)) throw std::runtime_error("a step of the program writes what it does not declare");
+                if (!declares(recording.declared.written(), one)) throw std::runtime_error("a step of the program writes what it does not declare");
                 needed = needed || overlap(recording.written, r) || overlap(recording.read, r);
             }
             if (needed) {
@@ -2542,8 +2754,8 @@ const std::uint32_t groupedCoopmatPairsCode[] = {
                 }
                 list.push_back(r);
             };
-            for (const auto& r : reads) keep_(recording.read, r);
-            for (const auto& r : writes) keep_(recording.written, r);
+            for (const auto& r : reads) keep_(recording.read, along(r));
+            for (const auto& r : writes) keep_(recording.written, along(r));
         }
 
         void bind(Recording& recording, VkPipeline wanted, std::uint32_t arena, std::initializer_list<std::uint32_t> values) {
@@ -2568,13 +2780,13 @@ const std::uint32_t groupedCoopmatPairsCode[] = {
         }
 
         void dispatch(Recording& recording, VkPipeline wanted, std::uint32_t arena, std::initializer_list<std::uint32_t> values, std::uint32_t items) {
-            dispatchGroups(recording, wanted, arena, values, (std::uint64_t{items} + 63) / 64);
+            dispatchGroups(recording, wanted, arena, values, (std::uint64_t{items} + 63) / 64, recording.run.tokens);
         }
-        void dispatchGroups(Recording& recording, VkPipeline wanted, std::uint32_t arena, std::initializer_list<std::uint32_t> values, std::uint64_t groups, std::uint32_t down = 1) {
-            if (groups > maxGroups || down > maxGroupsDown) throw std::runtime_error("a step of the program is larger than the device dispatches at once");
+        void dispatchGroups(Recording& recording, VkPipeline wanted, std::uint32_t arena, std::initializer_list<std::uint32_t> values, std::uint64_t groups, std::uint32_t down = 1, std::uint32_t deep = 1) {
+            if (groups > maxGroups || down > maxGroupsDown || deep > maxGroupsDeep) throw std::runtime_error("a step of the program is larger than the device dispatches at once");
             bind(recording, wanted, arena, values);
             ++done.steps;
-            vkCmdDispatch(command, static_cast<std::uint32_t>(groups), down, 1);
+            vkCmdDispatch(command, static_cast<std::uint32_t>(groups), down, deep);
         }
 
         /// The dispatches a step makes one after the other, for those that steps abreast interleave.
@@ -2586,6 +2798,7 @@ const std::uint32_t groupedCoopmatPairsCode[] = {
         void record(const Program::Step& step, Recording& recording, std::size_t& sent, std::size_t& received) {
             using Kind            = Program::Kind;
             const auto*        at = step.at;
+            const auto&        by = recording.run.strides;
             const auto         bits = [](float value) { return std::bit_cast<std::uint32_t>(value); };
             const auto         n  = step.count;
             const auto         in = [](std::uint64_t begin, std::uint64_t count) { return Range{0, begin, begin + count}; };
@@ -2616,10 +2829,14 @@ const std::uint32_t groupedCoopmatPairsCode[] = {
             }
             case Kind::copy: {
                 if (n == 0) return;
-                apart(in(at[1], n), {in(at[0], n)});   // Vulkan forbids overlapping regions of one buffer
-                order(recording, {in(at[0], n)}, {in(at[1], n)});
-                const VkBufferCopy region{VkDeviceSize{at[0]} * sizeof(float), VkDeviceSize{at[1]} * sizeof(float), VkDeviceSize{n} * sizeof(float)};
-                vkCmdCopyBuffer(command, work.buffer, work.buffer, 1, &region);
+                if (step.tokens > 1 && (at[2] < n || at[3] < n)) throw std::runtime_error("the rows of a copy overlap");
+                const Range from = in(at[0], std::uint64_t{at[2]} * (step.tokens - 1) + n), to = in(at[1], std::uint64_t{at[3]} * (step.tokens - 1) + n);
+                apart(to, {from});   // Vulkan forbids overlapping regions of one buffer
+                order(recording, {from}, {to});
+                std::vector<VkBufferCopy> regions(step.tokens);
+                for (std::uint32_t t = 0; t < step.tokens; ++t)
+                    regions[t] = {(from.begin + std::uint64_t{at[2]} * t) * sizeof(float), (to.begin + std::uint64_t{at[3]} * t) * sizeof(float), VkDeviceSize{n} * sizeof(float)};
+                vkCmdCopyBuffer(command, work.buffer, work.buffer, step.tokens, regions.data());
                 return;
             }
             case Kind::save:
@@ -2664,9 +2881,9 @@ const std::uint32_t groupedCoopmatPairsCode[] = {
                 // The cooperative matrices read the weights once for 32 tokens too, in an order of the driver. The matrix alone decides
                 // whether they serve, never the tokens: a token must have the same bits in any chunk.
                 if (at[6] != 0 && at[4] != 0 && takesCoopmat(step.matrix)) {
-                    // A workgroup takes 64 tokens of a matrix of whole numbers. It then reads the places of tokens that are not there,
-                    // whatever they hold, and leaves their sums: no more than the area, or the few floats that end the working memory.
-                    // Of the others it takes 128, then 64, then 32 for those left: never more than were packed (docs/adr/0127).
+                    // A workgroup takes 64 tokens, then 32 for those left: never more than were packed (docs/adr/0127). Where that was measured
+                    // to be faster it computes 32 rows of a matrix that has them, which read the tokens once (docs/adr/0162), and loads the weights
+                    // by whole lines of the cache, when the rows are made of such (docs/adr/0163).
                     const std::uint32_t groups = (n + 31) / 32;
                     const std::uint64_t packed = std::uint64_t{(n + 31) / 32} * 16 * head.columns, area = std::uint64_t{(n + 31) / 32} * 32 * head.columns;
                     const Address       packedAt = (at[4] + 3) / 4 * 4;   // the shader loads whole runs of 16 bytes
@@ -2683,19 +2900,17 @@ const std::uint32_t groupedCoopmatPairsCode[] = {
                     done.reordered += n;
                     Address out = at[1];
                     for (const Matrix& m : segmentsOf(step.matrix)) {
-                        const auto send = [&](VkPipeline by, std::uint32_t from, std::uint32_t down) {
-                            bind(recording, by, m.arena, {m.rows, m.columns, m.wordOffset, packedAt + from * (m.columns / 2), out + from * stride, n - from, stride, at[5]});
+                        const bool          tall = tallOf[m.kind] && m.rows >= tallRows && m.columns % (tallAhead * (m.kind == 0 ? 16 : 32)) == 0;
+                        const std::uint32_t rows = tall ? tallRows : 16;
+                        for (std::uint32_t from = 0, left = groups; left > 0;) {   // in groups of 32 tokens
+                            const std::uint32_t wide = left >= 2 ? 2 : 1, down = left / wide, shape = (tall ? 2 : 0) + wide - 1, token = from * 32;
+                            bind(recording, shape == 0 ? coopmatStep[m.kind].pipeline : widerStep[m.kind][shape - 1].pipeline, m.arena,
+                                 {m.rows, m.columns, m.wordOffset, packedAt + token * (m.columns / 2), out + token * stride, n - token, stride, at[5]});
                             ++done.steps;
-                            vkCmdDispatch(command, (m.rows + 15) / 16, down, 1);
-                        };
-                        if (m.kind == 2) send(coopmatStep[2].pipeline, 0, (n + 63) / 64);
-                        else
-                            for (std::uint32_t from = 0, left = groups; left > 0;) {   // in groups of 32 tokens
-                                const std::uint32_t wide = left >= 4 ? 4 : left >= 2 ? 2 : 1, down = left / wide;
-                                send(wide == 1 ? coopmatStep[m.kind].pipeline : widerStep[m.kind][wide / 4].pipeline, from * 32, down);
-                                from += down * wide;
-                                left -= down * wide;
-                            }
+                            vkCmdDispatch(command, (m.rows + rows - 1) / rows, down, 1);
+                            from += down * wide;
+                            left -= down * wide;
+                        }
                         out += m.rows;
                     }
                     return;
@@ -2753,7 +2968,7 @@ const std::uint32_t groupedCoopmatPairsCode[] = {
                 const auto streams = in(at[0], std::uint64_t{n} * 3);
                 apart(in(at[1], n), {streams});
                 order(recording, {streams}, {in(at[1], n)});
-                dispatch(recording, mixStep.pipeline, any, {n, at[0], at[1], bits(step.factors[0]), bits(step.factors[1]), bits(step.factors[2])}, n);
+                dispatch(recording, mixStep.pipeline, any, {n, at[0], at[1], bits(step.factors[0]), bits(step.factors[1]), bits(step.factors[2]), by[0], by[1]}, n);
                 return;
             }
             case Kind::writeStreams: {
@@ -2761,7 +2976,7 @@ const std::uint32_t groupedCoopmatPairsCode[] = {
                 apart(streams, {in(at[0], n)});
                 order(recording, {in(at[0], n), streams}, {streams});
                 const float* f = step.factors;
-                dispatch(recording, writeStep.pipeline, any, {n, at[0], at[1], bits(f[0]), bits(f[1]), bits(f[2]), bits(f[3]), bits(f[4]), bits(f[5])}, n);
+                dispatch(recording, writeStep.pipeline, any, {n, at[0], at[1], bits(f[0]), bits(f[1]), bits(f[2]), bits(f[3]), bits(f[4]), bits(f[5]), by[0], by[1]}, n);
                 return;
             }
             case Kind::rmsNorm: {
@@ -2774,7 +2989,7 @@ const std::uint32_t groupedCoopmatPairsCode[] = {
                     if (!recording.makes(pass)) continue;
                     if (pass == 0) order(recording, {in(at[0], n)}, {partials});
                     else order(recording, {in(at[0], n), partials}, {in(at[1], n)});
-                    dispatch(recording, (step.exact ? exactNormStep : normStep).pipeline, m.arena, {pass, n, m.wordOffset, at[0], at[1], at[2], bits(step.epsilon)}, pass == 0 ? blocks : n);
+                    dispatch(recording, (step.exact ? exactNormStep : normStep).pipeline, m.arena, {pass, n, m.wordOffset, at[0], at[1], at[2], bits(step.epsilon), by[0], by[1], by[2]}, pass == 0 ? blocks : n);
                 }
                 return;
             }
@@ -2806,20 +3021,20 @@ const std::uint32_t groupedCoopmatPairsCode[] = {
                 for (std::uint32_t pass = 0; pass < 3; ++pass) {
                     if (!recording.makes(pass)) continue;
                     order(recording, {in(at[0], n), partials}, {pass < 2 ? in(std::uint64_t{at[2]} + pass * blocks, blocks) : in(at[1], n)});
-                    dispatch(recording, layerStep.pipeline, m.arena, {pass, n, m.wordOffset, n, at[0], at[1], at[2], bits(step.epsilon)}, pass < 2 ? blocks : n);
+                    dispatch(recording, layerStep.pipeline, m.arena, {pass, n, m.wordOffset, n, at[0], at[1], at[2], bits(step.epsilon), by[0], by[1], by[2]}, pass < 2 ? blocks : n);
                 }
                 return;
             }
             case Kind::indexerScores: {
-                const std::uint32_t heads = at[5], width = at[6];
+                const std::uint32_t heads = at[5], width = at[6], last = n + (recording.run.tokens - 1) * recording.run.more;   // of the last token
                 const auto          codes = in(at[0], std::uint64_t{n} * (width / 4)), scales = in(at[1], n), queries = in(at[2], std::uint64_t{heads} * width), weights = in(at[3], heads), out = in(at[4], n);
                 apart(out, {codes, scales, queries, weights});
                 order(recording, {codes, scales, queries, weights}, {out});
-                dispatch(recording, scoreStep.pipeline, any, {n, heads, width, at[0], at[1], at[2], at[3], at[4], bits(step.epsilon)}, n);
+                dispatch(recording, scoreStep.pipeline, any, {n, heads, width, at[0], at[1], at[2], at[3], at[4], bits(step.epsilon), by[2], by[3], by[4], recording.run.more}, last);
                 return;
             }
             case Kind::topK: {
-                const std::uint32_t k = at[3], blocks = (n + 63) / 64;
+                const std::uint32_t k = at[3], last = n + (recording.run.tokens - 1) * recording.run.more, blocks = (last + 63) / 64;   // of the last token of a run
                 if (k == 0 || k > n) throw std::runtime_error("a selection keeps between one and all of its scores");
                 const auto scores = in(at[0], n), scratch = in(at[1], Program::topKScratch(n)), out = in(at[2], k);
                 apart(scratch, {scores});
@@ -2828,11 +3043,11 @@ const std::uint32_t groupedCoopmatPairsCode[] = {
                 const auto    pass   = [&](std::uint32_t which, std::uint32_t byte, std::uint32_t items) {
                     if (!recording.makes(passes++)) return;
                     order(recording, {scores, scratch}, {scratch, out});
-                    dispatch(recording, topStep.pipeline, any, {which, n, k, byte, at[0], at[1], at[2]}, items);
+                    dispatch(recording, topStep.pipeline, any, {which, n, k, byte, at[0], at[1], at[2], by[0], by[1], by[2], recording.run.more}, items);
                 };
                 pass(5, 0, 256);
                 for (std::uint32_t byte = 4; byte-- > 0;) {
-                    pass(0, byte, n);
+                    pass(0, byte, last);
                     pass(1, byte, 1);
                 }
                 pass(2, 0, blocks);
@@ -2851,11 +3066,14 @@ const std::uint32_t groupedCoopmatPairsCode[] = {
                             chosen = in(all ? 0 : at[5], all ? 0 : n);
                 for (const Range& written : {scratch, out}) apart(written, {queries, keyCodes, keyScales, valueCodes, valueScales, chosen});
                 apart(out, {scratch});
-                const std::uint64_t groups[3] = {(std::uint64_t{n} + 63) / 64, heads, std::uint64_t{heads} * ((width / 4 + 63) / 64)};   // the logits: of the positions, for four heads at a time
+                // Four heads at a time: for the logits of the positions, for the weights, and for the values when enough tokens fill the device. The bits are
+                // the same (docs/adr/0166).
+                const std::uint32_t fours = (heads + 3) / 4, together = recording.abreast >= fillingTokens ? fours : heads;
+                const std::uint64_t groups[3] = {(std::uint64_t{n} + 63) / 64, fours, std::uint64_t{together} * ((width / 4 + 63) / 64)};
                 for (std::uint32_t pass = 0; pass < 3; ++pass) {
                     if (!recording.makes(pass)) continue;
                     order(recording, {queries, scratch, keyCodes, keyScales, valueCodes, valueScales, chosen}, {pass < 2 ? scratch : out});
-                    dispatchGroups(recording, attendStep.pipeline, any, {pass, heads, width, n, at[0], at[1], at[2], at[3], at[4], at[5], at[6], at[7]}, groups[pass], pass == 0 ? (heads + 3) / 4 : 1);
+                    dispatchGroups(recording, attendStep.pipeline, any, {pass == 2 && together == fours ? 3 : pass, heads, width, n, at[0], at[1], at[2], at[3], at[4], at[5], at[6], at[7], by[0], by[5], by[6], by[7]}, groups[pass], pass == 0 ? fours : 1, recording.run.tokens);
                 }
                 return;
             }
@@ -2928,7 +3146,7 @@ const std::uint32_t groupedCoopmatPairsCode[] = {
                         throw std::runtime_error("a job of grouped experts is out of range, or out of order");
                 constexpr std::uint32_t asListed = UINT32_MAX;
                 // The cooperative matrices take their inputs in BF16, which holds what the FP8 rounding of the activations leaves and nothing finer.
-                const VkPipeline by = step.reordered && quantize && groupedWideStep.pipeline != VK_NULL_HANDLE ? (pairsExperts() ? groupedPairsStep : groupedWideStep).pipeline : groupedStep.pipeline;
+                const VkPipeline by = step.reordered && quantize && groupedWideStep.pipeline != VK_NULL_HANDLE ? (pairsExperts() ? groupedFoursStep : groupedWideStep).pipeline : groupedStep.pipeline;
                 /// Jobs of one arena; `slot`: where all of them find their expert, if not where the table says.
                 const auto product = [&](bool second, std::uint32_t arena, std::uint32_t first, std::uint32_t some, std::uint32_t slot) {
                     const std::uint32_t rows = second ? latent : hidden, columns = second ? hidden : latent;
@@ -3015,7 +3233,7 @@ const std::uint32_t groupedCoopmatPairsCode[] = {
                 const auto          weights = in(at[0] + 2 * std::uint64_t{k}, k), outputs = in(at[1], std::uint64_t{k} * n), mixed = in(at[2], n);
                 apart(mixed, {weights, outputs});
                 order(recording, {weights, outputs}, {mixed});
-                dispatch(recording, mixExpertsStep.pipeline, any, {n, k, at[0] + 2 * k, at[1], at[2]}, n);
+                dispatch(recording, mixExpertsStep.pipeline, any, {n, k, at[0] + 2 * k, at[1], at[2], by[0], by[1], by[2]}, n);
                 return;
             }
             case Kind::mark:
@@ -3024,6 +3242,16 @@ const std::uint32_t groupedCoopmatPairsCode[] = {
                 vkCmdWriteTimestamp(command, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, queryPool, static_cast<std::uint32_t>(marked.size()));
                 marked.push_back(n);
                 return;
+            case Kind::milestone: {
+                if (event == VK_NULL_HANDLE) return;
+                VkMemoryBarrier b{};
+                b.sType         = VK_STRUCTURE_TYPE_MEMORY_BARRIER;
+                b.srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
+                b.dstAccessMask = VK_ACCESS_HOST_READ_BIT;
+                vkCmdPipelineBarrier(command, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_HOST_BIT, 0, 1, &b, 0, nullptr, 0, nullptr);
+                vkCmdSetEvent(command, event, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT);
+                return;
+            }
             case Kind::gdpConvolve: {
                 const Matrix& m = constants(step.matrix);
                 const Range state = in(at[1], std::uint64_t{n} * 3), raw = in(at[0], std::uint64_t{n} * step.tokens), out = in(at[2], std::uint64_t{n} * step.tokens);
@@ -3046,8 +3274,9 @@ const std::uint32_t groupedCoopmatPairsCode[] = {
                 apart(read, {memory});
                 order(recording, {memory, query, written, taken, logits}, {memory, read});
                 // The shapes alone decide, never the tokens: the two shaders do not give the same bits.
-                if (subgroupLanes != 0 && z.keyDim % subgroupLanes == 0 && z.keyDim <= 8 * subgroupLanes && z.valueDim % 4 == 0) {
-                    dispatchGroups(recording, coopmatStep[3].pipeline, m.arena, {z.heads, z.keyDim, z.valueDim, z.updates, m.wordOffset, at[0], at[1], at[2], at[3], decay, beta, at[5], step.tokens, at[6], at[7]},
+                const bool wide = subgroupLanes != 0 && z.keyDim % subgroupLanes == 0 && z.keyDim <= 8 * subgroupLanes && z.valueDim % 4 == 0 && z.updates > 0;
+                if (const VkPipeline by = wide ? recurrenceOf(z.keyDim / subgroupLanes, z.updates) : VK_NULL_HANDLE; by != VK_NULL_HANDLE) {
+                    dispatchGroups(recording, by, m.arena, {z.heads, z.keyDim, z.valueDim, z.updates, m.wordOffset, at[0], at[1], at[2], at[3], decay, beta, at[5], step.tokens, at[6], at[7]},
                                    z.heads * z.valueDim / 4);
                     return;
                 }
@@ -3338,6 +3567,7 @@ const std::uint32_t groupedCoopmatPairsCode[] = {
         VkCommandPool                    commandPool = VK_NULL_HANDLE;
         VkCommandBuffer                  command     = VK_NULL_HANDLE, primary = VK_NULL_HANDLE;   // primary: that of the program, while a section is recorded in its own
         VkFence                          fence       = VK_NULL_HANDLE;
+        VkEvent                          event       = VK_NULL_HANDLE;
         VkDescriptorSetLayout            setLayout   = VK_NULL_HANDLE;
         VkPipelineLayout                 pipelineLayout = VK_NULL_HANDLE;
         VkShaderModule                   shader         = VK_NULL_HANDLE;
@@ -3422,18 +3652,29 @@ const std::uint32_t groupedCoopmatPairsCode[] = {
         StepShader                       weaveStep, tileStep[3];   // weave_tokens, then matmat_bf16 and matmat_fp8, twice: FP8, whole numbers
         bool                             hasTiles = true;         // off with LOCALMIND_NO_TILES
         StepShader                       packStep, coopmatStep[4];   // pack_tokens, then coopmat_bf16, coopmat_fp8, coopmat_int8 and gdp_recur_wide: none where the driver lacks their types
-        StepShader                       widerStep[2][2];            // coopmat_bf16 and coopmat_fp8 again, for 64 and 128 tokens per workgroup instead of 32
-        bool                             pairs = true;   // whether grouped_coopmat decodes two weights at a time, where it can
+        StepShader                       widerStep[3][3];            // the first three again, for more than 16 rows and 32 tokens per workgroup: 16 and 64, tallRows and 32, tallRows and 64
+        bool                             tallOf[3] = {true, true, true};   // BF16, FP8, whole numbers: whether a workgroup of those computes tallRows rows; measureTiles() found out
+        static constexpr std::uint32_t   tallRows = 32;              // a multiple of 16; more hold too many registers for a gain (docs/adr/0162)
+        static constexpr std::uint32_t   fillingTokens = 32;         // attentions side by side from which their values are weighed for four heads at a time (docs/adr/0166)
+        static constexpr std::uint32_t   groupsAhead = 4;            // groups of 32 columns of an expert that a workgroup reads together, where its sizes are multiples of them; eight gain nothing more (docs/adr/0164)
+        static constexpr std::uint32_t   tallAhead = 4;              // tiles of BF16, or pairs of tiles of bytes, that such a workgroup loads together: a line of cache of the weights (docs/adr/0163)
+        bool                             pairs = true;   // whether grouped_coopmat decodes its weights together, where it can
         std::uint32_t                    matrixLanes = 0;             // the invocations of a subgroup of the cooperative matrices; 0: none
+        static constexpr std::uint32_t   usualColumns = 2, usualUpdates = 3;   // of the recurrence of Mistral 5 Nano, on subgroups of 64
+        struct Recurrence {
+            std::uint32_t columns, updates;
+            StepShader    step;
+        };
+        std::vector<Recurrence>          otherRecurrences;   // of other shapes
         std::uint32_t                    subgroupLanes = 0;           // the invocations of a subgroup of those
         std::uint32_t                    tilesFromOf[3] = {Program::tilesFrom, Program::tilesFrom, Program::tilesFrom};   // BF16, FP8, whole numbers: the fewest tokens of a tile; 0: never
-        StepShader                       roundStep, quantStep, convolveStep, recurStep, gateStep, mixStep, writeStep, normStep, exactNormStep, activationStep, addStep, rowsStep, layerStep, scoreStep, topStep, attendStep, blockQuantStep, routeStep, mixExpertsStep, expertStep, groupedStep, groupedWideStep, groupedPairsStep, argsStep, matmulStep, encoderAttendStep;   // groupedWideStep: grouped_coopmat, if the driver has its types; groupedPairsStep: the same with PAIRS
+        StepShader                       roundStep, quantStep, convolveStep, recurStep, gateStep, mixStep, writeStep, normStep, exactNormStep, activationStep, addStep, rowsStep, layerStep, scoreStep, topStep, attendStep, blockQuantStep, routeStep, mixExpertsStep, expertStep, groupedStep, groupedWideStep, groupedFoursStep, argsStep, matmulStep, encoderAttendStep;   // groupedWideStep: grouped_coopmat, if the driver has its types; groupedFoursStep: the same with PAIRS
         Buffer                           encoder, encoderUpload, encoderDownload;
         std::uint8_t *                   encoderSent = nullptr, *encoderReceived = nullptr;
         VkDescriptorSet                  encoderSet = VK_NULL_HANDLE;
         VkDeviceSize                     maxRange = 0, offsetAlignment = 1;
         VkDeviceSize                     largestArena = arenaBytes;   // of experts. A program dispatches the products of a token for each arena, held there or not: the fewer, the faster (docs/adr/0141)
-        std::uint32_t                    maxGroups = 0, maxGroupsDown = 0;
+        std::uint32_t                    maxGroups = 0, maxGroupsDown = 0, maxGroupsDeep = 0;
         std::uint32_t                    rowsOfGroup = maxRowsPerGroup;   // of a matrix, that a workgroup computes
         std::string                      deviceName;
     };

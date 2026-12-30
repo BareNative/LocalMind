@@ -84,7 +84,7 @@ struct LoadOptions {
     /// outputs differ. The host keeps them in BF16. Off: BF16 everywhere, the reference, and what an engine does
     /// unless it is asked; LocalMind asks for it when nobody chose (docs/adr/0152).
     bool wholeTrunk = false;
-    /// Decode the weights of the experts of a prompt two at a time where the device can (compute::Device::pairExperts()): the same bits.
+    /// Decode the weights of the experts of a prompt several at a time where the device can (compute::Device::pairExperts()): the same bits.
     /// Without a value, the faster way, measured on the device at load.
     std::optional<bool> pairedExperts;
     /// With a device: chain the steps of a sublayer there, in one submission, the recurrent state staying in its memory
@@ -160,6 +160,7 @@ struct Stats {
     // Expert cache in device memory (zero on the CPU engine)
     std::uint64_t expertHits = 0, expertMisses = 0;   // reads served by the cache / computed by the CPU
     std::uint64_t expertUploads = 0, expertUploadBytes = 0;   // experts copied to the device
+    std::uint64_t expertWriteBacks = 0;   // those that left it for an arena that had no copy of them
     std::uint64_t expertsAhead = 0;                           // copied for a block of a prompt before its router spoke, and then asked for
     std::uint32_t cacheSlots = 0, cacheUsed = 0;
     // Programs that computed whole tokens on the device: one per token when the router never asked for an expert it lacked.
@@ -306,8 +307,8 @@ public:
     /// Threads of the CPU kernels, for the whole process (0: the physical cores). What is computed does not change.
     virtual void             setThreads(unsigned count);
     /// Fills the expert caches from the profile given at load, at most `experts` of them per call: the device memory with
-    /// the most used, the system memory with those that follow. To call while nothing is generated, as long as it returns
-    /// true. What is computed does not change, only where the weights are read from.
+    /// the most used, the system memory with those that follow. Where the device reads in the arena what it lacks and both hold every
+    /// expert, those that no profile names come last (docs/adr/0156). To call while nothing is generated, as long as it returns true. What is computed does not change, only where the weights are read from.
     virtual bool             warm(std::size_t /*experts*/) { return false; }
     /// Forgets the conversation and puts the expert caches back to what a fresh load leaves of them, filled from the profile
     /// given at load, so that two measurements start from the same state. The counts of expertUsage() start over: not for an

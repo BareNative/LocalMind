@@ -8,20 +8,21 @@
 // LLM: The parameters are those of grouped_expert.comp, not its bits: the order of the sums belongs to the driver. Those of a token must depend neither on its place in a job nor on the tokens beside it (tests/GpuStepTests.cpp, docs/adr/0128)
 //
 // The E2M1 codes are converted to BF16, which holds each of them, and multiplied by the inputs in BF16, which the FP8 rounding of the
-// engine leaves unchanged. Each sum of 32 columns then takes the scale of its row.
+// engine leaves unchanged. Each sum of 32 columns then takes the scale of its row. The buffers are read AHEAD groups of columns at a time,
+// into registers: a wait for all of them, not one each (docs/adr/0164).
 #version 460
 #extension GL_KHR_cooperative_matrix : require
 #extension GL_KHR_memory_scope_semantics : require
 #extension GL_EXT_shader_explicit_arithmetic_types : require
 #extension GL_EXT_shader_16bit_storage : require
 #extension GL_EXT_bfloat16 : require
-#ifdef PAIRS   // two codes at a time, on the devices that keep subnormal halves and are faster so (docs/adr/0140)
-#extension GL_EXT_spirv_intrinsics : require
-spirv_execution_mode(extensions = ["SPV_KHR_float_controls"], capabilities = [4464], 4459, 16);   // DenormPreserve: valuesOf() reads subnormal halves
+#ifdef FOURS   // four codes at a time, as E4M3, on the devices that are faster so (docs/adr/0164)
+#extension GL_EXT_float_e4m3 : require
 #endif
 layout(local_size_x_id = 4) in;                       // the invocations of a subgroup
 layout(constant_id = 0) const uint HALTABLE = 0u;   // of a program that stops at its flag
 layout(constant_id = 1) const uint activationAt = 0u;
+layout(constant_id = 7) const uint AHEAD = 1u;   // groups of 32 columns read together; p.groups is a multiple of it
 layout(std430, set = 0, binding = 0) readonly buffer Weights { uint w[]; };   // one arena of expert slots
 layout(std430, set = 0, binding = 1) buffer Work { float s[]; };
 layout(std430, set = 0, binding = 1) readonly buffer Inputs { uvec4 s4[]; };   // the same, four values at a time
@@ -42,13 +43,21 @@ layout(push_constant) uniform Parameters {   // those of grouped_expert.comp
 } p;
 
 const uint USES = 16u, R = 16u, N = 4u;   // uses of a job, rows of a cooperative matrix, matrices of a workgroup
+const uint OF_INPUTS = (USES * 8u + gl_WorkGroupSize.x - 1u) / gl_WorkGroupSize.x, OF_CODES = (R * N * 4u + gl_WorkGroupSize.x - 1u) / gl_WorkGroupSize.x,
+           OF_SCALES = (R * N + gl_WorkGroupSize.x - 1u) / gl_WorkGroupSize.x;   // vectors, words and scales that an invocation reads of a group
 #define SUMS coopmat<float, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator>
 #define TOKENS coopmat<bfloat16_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseB>
 #define CODES coopmat<bfloat16_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseA>
+#ifdef FOURS
+#define FACTOR 64.0   // what the values of fourOf() lack
+shared uint       weights[8u * R * N];    // [row][column], of 32 columns, four to a word
+#else
+#define FACTOR 1.0
 shared bfloat16_t weights[32u * R * N];   // [row][column], of 32 columns
+#endif
 shared bfloat16_t inputs[32u * USES];     // [use][column], of the same
 shared float      scale[R * N];
-shared float      result[USES * R * N];   // [matrix][use][row]
+shared float      result[USES * R];       // [use][row], of one matrix
 shared uint       at[USES];               // the inputs of a use, in vectors
 
 float roundBf16(float value) {
@@ -64,9 +73,13 @@ float activation(float x) {
 
 bfloat16_t packed(uint bits) { return uintBitsToBFloat16EXT(uint16_t((bits + 0x7FFFu + ((bits >> 16) & 1u)) >> 16)); }
 
-#ifdef PAIRS
-/// The values of the codes in bits 0 to 3 and 16 to 19: their bits, in their place among those of two halves, make them 2^14 times too small.
-uvec2 valuesOf(uint two) { return floatBitsToUint(unpackHalf2x16(((two & 0x00070007u) << 9) | ((two & 0x00080008u) << 12)) * 16384.0); }
+#ifdef FOURS
+/// The values of the four codes in the low half of `x`, each an E4M3 code of its own byte: their bits, in their place there, make them 2^6 times too small.
+uint fourOf(uint x) {
+    x = (x | (x << 8)) & 0x00FF00FFu;
+    x = (x | (x << 4)) & 0x0F0F0F0Fu;
+    return ((x & 0x07070707u) << 2) | ((x & 0x08080808u) << 4);
+}
 #else
 /// The value of the code in bits 0 to 3: in halves, 0 1 2 3 4 6 8 12, a digit of the constant each.
 uint valueOf(uint code) { return floatBitsToUint(float((0xC8643210u >> ((code & 7u) * 4u)) & 15u) * 0.5) | ((code & 8u) << 28); }
@@ -86,44 +99,66 @@ void main() {
     barrier();
     SUMS sums[N];
     for (uint n = 0u; n < N; ++n) sums[n] = SUMS(0.0);
-    for (uint group = 0u; group < p.groups; ++group) {
-        for (uint i = me; i < USES * 8u; i += lanes) {   // four values each
-            const uvec4 four = s4[at[i >> 3] + group * 8u + (i & 7u)];
-            for (uint k = 0u; k < 4u; ++k) inputs[4u * i + k] = packed(four[k]);
-        }
-        for (uint i = me; i < R * N * 4u; i += lanes) {   // eight codes each; past the last row, that row again
-            const uint word = w[codes + (min(first + (i >> 2), last) * p.groups + group) * 4u + (i & 3u)];
-            uvec2 two[4];
-            for (uint k = 0u; k < 4u; ++k) two[k] = valuesOf(word >> (4u * k));
-            for (uint k = 0u; k < 4u; ++k) weights[8u * i + k] = uintBitsToBFloat16EXT(uint16_t(two[k].x >> 16));
-            for (uint k = 0u; k < 4u; ++k) weights[8u * i + 4u + k] = uintBitsToBFloat16EXT(uint16_t(two[k].y >> 16));
-        }
-        for (uint r = me; r < R * N; r += lanes) {
-            const uint of = min(first + r, last) * p.groups + group;
-            scale[r] = uintBitsToFloat(((w[scales + (of >> 2)] >> (8u * (of & 3u))) & 0xFFu) << 23);
-        }
-        barrier();
-        TOKENS b[2];
-        for (uint h = 0u; h < 2u; ++h) coopMatLoad(b[h], inputs, 16u * h, 32u, gl_CooperativeMatrixLayoutColumnMajor);
-        for (uint n = 0u; n < N; ++n) {
-            SUMS part = SUMS(0.0);
-            for (uint h = 0u; h < 2u; ++h) {
-                CODES m;
-                coopMatLoad(m, weights, 32u * R * n + 16u * h, 32u, gl_CooperativeMatrixLayoutRowMajor);
-                part = coopMatMulAdd(m, b[h], part);
+    for (uint run = 0u; run < p.groups; run += AHEAD) {
+        uvec4 fours[AHEAD * OF_INPUTS];
+        uint  words[AHEAD * OF_CODES], exponents[AHEAD * OF_SCALES];
+        for (uint g = 0u; g < AHEAD; ++g) {   // past the last row, that row again
+            for (uint i = me; i < USES * 8u; i += lanes) fours[g * OF_INPUTS + i / lanes] = s4[at[i >> 3] + (run + g) * 8u + (i & 7u)];
+            for (uint i = me; i < R * N * 4u; i += lanes) words[g * OF_CODES + i / lanes] = w[codes + (min(first + (i >> 2), last) * p.groups + run + g) * 4u + (i & 3u)];
+            for (uint r = me; r < R * N; r += lanes) {
+                const uint of = min(first + r, last) * p.groups + run + g;
+                exponents[g * OF_SCALES + r / lanes] = (w[scales + (of >> 2)] >> (8u * (of & 3u))) & 0xFFu;
             }
-            SUMS ofRows;   // read again for each use: a stride of zero
-            coopMatLoad(ofRows, scale, R * n, 0u, gl_CooperativeMatrixLayoutColumnMajor);
-            sums[n] += part * ofRows;
         }
-        barrier();   // the columns are read before the next ones take their place
+        for (uint g = 0u; g < AHEAD; ++g) {
+            for (uint i = me; i < USES * 8u; i += lanes) {   // four values each
+                const uvec4 four = fours[g * OF_INPUTS + i / lanes];
+                for (uint k = 0u; k < 4u; ++k) inputs[4u * i + k] = packed(four[k]);
+            }
+            for (uint i = me; i < R * N * 4u; i += lanes) {   // eight codes each
+                const uint word = words[g * OF_CODES + i / lanes];
+#ifdef FOURS
+                weights[2u * i]      = fourOf(word & 0xFFFFu);
+                weights[2u * i + 1u] = fourOf(word >> 16);
+#else
+                uvec2 two[4];
+                for (uint k = 0u; k < 4u; ++k) two[k] = valuesOf(word >> (4u * k));
+                for (uint k = 0u; k < 4u; ++k) weights[8u * i + k] = uintBitsToBFloat16EXT(uint16_t(two[k].x >> 16));
+                for (uint k = 0u; k < 4u; ++k) weights[8u * i + 4u + k] = uintBitsToBFloat16EXT(uint16_t(two[k].y >> 16));
+#endif
+            }
+            for (uint r = me; r < R * N; r += lanes) scale[r] = uintBitsToFloat(exponents[g * OF_SCALES + r / lanes] << 23);
+            barrier();
+            TOKENS b[2];
+            for (uint h = 0u; h < 2u; ++h) coopMatLoad(b[h], inputs, 16u * h, 32u, gl_CooperativeMatrixLayoutColumnMajor);
+            for (uint n = 0u; n < N; ++n) {
+                SUMS part = SUMS(0.0);
+                for (uint h = 0u; h < 2u; ++h) {
+#ifdef FOURS
+                    coopmat<floate4m3_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseA> m;
+                    coopMatLoad(m, weights, 8u * R * n + 4u * h, 8u, gl_CooperativeMatrixLayoutRowMajor);
+#else
+                    CODES m;
+                    coopMatLoad(m, weights, 32u * R * n + 16u * h, 32u, gl_CooperativeMatrixLayoutRowMajor);
+#endif
+                    part = coopMatMulAdd(CODES(m), b[h], part);
+                }
+                SUMS ofRows;   // read again for each use: a stride of zero
+                coopMatLoad(ofRows, scale, R * n, 0u, gl_CooperativeMatrixLayoutColumnMajor);
+                sums[n] += part * FACTOR * ofRows;
+            }
+            barrier();   // the columns are read before the next ones take their place
+        }
     }
-    for (uint n = 0u; n < N; ++n) coopMatStore(sums[n], result, USES * R * n, R, gl_CooperativeMatrixLayoutColumnMajor);
-    barrier();
-    for (uint i = me; i < USES * R * N; i += lanes) {
-        const uint n = i / (USES * R), u = i / R % USES, row = first + R * n + i % R;
-        if (u >= uses || row > last) continue;
-        const uint into = p.second != 0u ? floatBitsToUint(s[p.usesAt + firstUse + u]) : firstUse + u;
-        s[p.outputAt + into * p.rows + row] = p.second == 0u ? activation(roundBf16(result[i])) : result[i];
+    for (uint n = 0u; n < N; ++n) {
+        coopMatStore(sums[n], result, 0u, R, gl_CooperativeMatrixLayoutColumnMajor);
+        barrier();
+        for (uint i = me; i < USES * R; i += lanes) {
+            const uint u = i / R, row = first + R * n + i % R;
+            if (u >= uses || row > last) continue;
+            const uint into = p.second != 0u ? floatBitsToUint(s[p.usesAt + firstUse + u]) : firstUse + u;
+            s[p.outputAt + into * p.rows + row] = p.second == 0u ? activation(roundBf16(result[i])) : result[i];
+        }
+        barrier();   // read before those of the next matrix take their place
     }
 }

@@ -84,17 +84,16 @@ The interface is currently in French.
 ## Performance
 
 Measured on the development machine (Ryzen 9 3900X, 96 GiB of DDR4, Radeon AI PRO R9700 32 GB, Linux, RADV), Mistral 5
-Nano, 256 tokens at temperature 0 through the API, with the default settings of version 0.4 and the copy engines of the card
-(two runs each):
+Nano, 256 tokens at temperature 0 through the API, with the default settings of version 0.5 and the copy engines of the card (three runs each, 20 seconds after the model was ready):
 
 | Prompt | First token | Generation (tokens/s) |
 | --- | --- | --- |
-| Prose, 2,077 tokens | 1.9 s | 76 to 79 |
-| Code, 2,077 tokens | 1.9 s | 80 to 82 |
-| Prose, 11,439 tokens | 10.3 to 10.5 s | 80 to 82 |
+| Prose, 2,077 tokens | 1.1 to 1.2 s | 87 to 89 |
+| Code, 2,077 tokens | 1.1 to 1.2 s | 84 to 86 |
+| Prose, 11,439 tokens | 5.5 to 5.6 s | 84 to 85 |
 
 The defaults round some matrices of the card to one byte per weight, which changes the answers; `--whole-trunk off` gives the
-values of the model back, at 59 to 68 tokens/s ([ADR 0152](docs/adr/0152-arrondir-par-defaut-les-matrices-bf16-de-la-carte.md)).
+values of the model back, at 59 to 68 tokens/s with version 0.4 ([ADR 0152](docs/adr/0152-arrondir-par-defaut-les-matrices-bf16-de-la-carte.md)).
 The CPU alone (12 cores) gives 3.0 to 3.2 tokens/s, and 3.3 to 3.8 with multi-token prediction.
 
 On a GeForce RTX 4060 Ti 16 GB, whose memory holds a sixth of the experts, a pass goes layer by layer with a single
@@ -109,7 +108,7 @@ Mistral 5 Nano, greedy generation. The runs differ in length and prompt: read th
 
 | Machine | tokens/s | What was run |
 | --- | --- | --- |
-| Ryzen 9 3900X, 96 GiB, Radeon AI PRO R9700 32 GB (Linux) | 76 to 82 | 256 tokens, about 7,000 experts cached on the GPU, the others read from RAM |
+| Ryzen 9 3900X, 96 GiB, Radeon AI PRO R9700 32 GB (Linux) | 84 to 89 | 256 tokens, about 7,000 experts cached on the GPU, the others read from RAM |
 | Core i7-8700, 16 GB, GeForce RTX 4060 Ti 16 GB (Windows) | 3.6 | 100 tokens, about 2,300 experts cached on the GPU, the rest from RAM and SSD |
 | MacBook Air M2, 16 GB (macOS, MoltenVK) | 0.86 | 200 tokens, 5.8 GB of the trunk and head on the GPU, no expert cache |
 

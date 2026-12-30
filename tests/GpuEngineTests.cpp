@@ -294,6 +294,17 @@ void missingOnTheDevice(const lm::model::ModelInfo& info, const Adapter& gpu) {
     if (chosen["expertArenaFromDriver"].asBool(false)) {
         std::printf("missing experts on %s: %.3f ms by the processor, %.3f ms over the link\n", gpu.name.c_str(), 1e3 * measured["processorSeconds"].asNumber(), 1e3 * measured["linkSeconds"].asNumber());
         expect(measured["linkSeconds"].asNumber() > 0 && (chosen["missingExperts"].asString() == "link") == faster, "nobody asked: the faster of the two, as measured at load");
+        // Without a profile, every expert is brought in before anyone asks for it (docs/adr/0156).
+        options.missingExperts = MissingExperts::inPlace;
+        const auto fresh       = loadAsAsked(info, options);
+        while (fresh->warm(5)) {
+        }
+        fresh->reset();   // the figures start over: what warm() read is not counted
+        expect(feed(*fresh, ids) == reference && fresh->stats().expertReads > 0 && fresh->stats().ssdReads == 0, "a first use reads no expert from the storage");
+        options.expertArenaBytes = 1;
+        expect(!loadAsAsked(info, options)->warm(5), "unless the two memories cannot hold them all");
+        options.expertArenaBytes = every;
+        options.missingExperts = MissingExperts::automatic;
         // Memory that the driver has to share with the other programs is not taken beyond the room left there (docs/adr/0150).
         options.deviceHostBytes = 1;
         const auto bounded      = loadAsAsked(info, options);
@@ -307,7 +318,13 @@ void missingOnTheDevice(const lm::model::ModelInfo& info, const Adapter& gpu) {
         expect(less->description()["expertArenaFromDriver"].asBool(false) && less->description()["expertArenaSlots"].asInt() < bounded->description()["expertArenaSlots"].asInt(), "with a little less room, a smaller arena");
         expect(feed(*less, ids) == reference, "and the same logits again");
         options.drafter = options.drafterIfInPlace = true;
-        expect(!loadAsAsked(info, options)->description()["drafter"].asBool(true), "a drafter nobody asked for does not stay beside an arena that lacks experts");
+        const auto drafting = [&] { return loadAsAsked(info, options)->description(); };
+        // The arena takes what the other programs leave at that moment: with less than a moment ago, the drafter may rightly go.
+        if (const auto told = drafting(); told["expertArenaSlots"].asInt() >= less->description()["expertArenaSlots"].asInt())
+            expect(told["drafter"].asBool(false), "a drafter nobody asked for stays while the cache holds many more experts than the arena lacks");
+        else std::printf("the memory shared with %s shrank meanwhile\n", gpu.name.c_str());
+        options.deviceHostBytes = 8 * 8192;
+        expect(!drafting()["drafter"].asBool(true), "and goes when the arena lacks nearly as many as the cache holds");
         options.drafter = options.drafterIfInPlace = false;
         options.expertArenaForDevice = false;
         options.deviceHostBytes      = UINT64_MAX;
@@ -497,6 +514,7 @@ void promptsByGroups(const lm::model::ModelInfo& info, const Adapter& gpu) {
     options.gpu              = gpu.vulkanIndex;
     options.deviceApi        = gpu.api;
     options.missingExperts   = lm::engine::MissingExperts::inPlace;
+    options.vramBudgetBytes  = std::uint64_t{1} << 28;   // whatever the other programs leave
     options.expertArenaBytes = std::uint64_t{1} << 24;
     std::string text;
     for (int i = 0; i < 6; ++i) text += "Shelf " + std::to_string(i * 7) + " holds the books on rivers, stones and the winter; a reader keeps one for three weeks. ";

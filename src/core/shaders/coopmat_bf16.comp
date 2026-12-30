@@ -3,9 +3,9 @@
 // Created: 2026-12-26
 //
 // LocalMind — shaders
-// Role: Y = W X for the tokens of a prompt, W a BF16 matrix, by the cooperative matrices of the driver: 16 rows and 32, 64 or 128 tokens per workgroup.
+// Role: Y = W X for the tokens of a prompt, W a BF16 matrix, by the cooperative matrices of the driver: 16 or 32 rows and 32 or 64 tokens per workgroup.
 // Thread: GPU invocations (one subgroup per workgroup) | Alloc: none
-// LLM: The order of the sums belongs to the driver: these are not the bits of matvec_bf16.comp, but those of a token must depend neither on its place nor on the tokens beside it (tests/GpuStepTests.cpp, docs/adr/0099), nor on TOGETHER (docs/adr/0127). The inputs come from pack_tokens.comp
+// LLM: The order of the sums belongs to the driver: these are not the bits of matvec_bf16.comp, but those of a token must depend neither on its place nor on the tokens beside it (tests/GpuStepTests.cpp, docs/adr/0099), nor on TOGETHER, ROWS and AHEAD (docs/adr/0127, 0162, 0163). The inputs come from pack_tokens.comp
 #version 460
 #extension GL_KHR_cooperative_matrix : require
 #extension GL_KHR_memory_scope_semantics : require
@@ -15,6 +15,8 @@
 layout(local_size_x_id = 4) in;                       // the invocations of a subgroup
 layout(constant_id = 0) const uint HALTABLE = 0u;   // of a program that stops at its flag
 layout(constant_id = 5) const uint TOGETHER = 32u;  // the tokens of a workgroup, which read the weights once: a multiple of 16
+layout(constant_id = 6) const uint ROWS = 16u;      // the rows of a workgroup, which read the inputs once: a multiple of 16
+layout(constant_id = 7) const uint AHEAD = 1u;      // the tiles of 16 columns whose weights are loaded together: a divisor of those of a row
 layout(std430, set = 0, binding = 0) readonly buffer Weights { bfloat16_t w[]; };
 layout(std430, set = 0, binding = 1) readonly buffer Input { bfloat16_t x[]; };
 layout(std430, set = 0, binding = 2) buffer Output { float y[]; };
@@ -29,10 +31,11 @@ layout(push_constant) uniform Parameters {
     uint rounded;        // 1: the results to BF16
 } p;
 
-const uint R = 16u, T = TOGETHER;
+const uint R = ROWS, T = TOGETHER;
 #define SUMS coopmat<float, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator>
 #define TOKENS coopmat<bfloat16_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseB>
-shared float result[R * T];   // [token][row]
+const uint A = R / 16u, B = T / 16u;
+shared float result[256];   // [token][row] of a product that the output does not take as it is
 
 /// lm::kernels::roundBf16, when the program asks for it (Program::matmat).
 float stored(float value) {
@@ -44,25 +47,36 @@ float stored(float value) {
 
 void main() {
     if (HALTABLE != 0u && floatBitsToUint(y[0]) != 0u) return;
-    // The last workgroup starts sixteen rows before the end, and only writes the rows the one before does not have.
+    // The last workgroup starts R rows before the end, and only writes the rows the one before does not have.
     const uint first = gl_WorkGroupID.x * R, row = min(first, p.rows - R), firstToken = gl_WorkGroupID.y * T;
     const uint weights = 2u * p.weightOffset;
     const uint inputs = 2u * p.inputOffset;
-    SUMS sums[T / 16u];
-    for (uint m = 0u; m < T / 16u; ++m) sums[m] = SUMS(0.0);
-    for (uint k = 0u; k < p.columns; k += 16u) {
-        coopmat<bfloat16_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseA> a;
-        coopMatLoad(a, w, weights + row * p.columns + k, p.columns, gl_CooperativeMatrixLayoutRowMajor);
-        for (uint m = 0u; m < T / 16u; ++m) {
-            TOKENS b;
-            coopMatLoad(b, x, inputs + (firstToken + 16u * m) * p.columns + k, p.columns, gl_CooperativeMatrixLayoutColumnMajor);
-            sums[m] = coopMatMulAdd(a, b, sums[m]);
+    SUMS sums[A * B];
+    for (uint i = 0u; i < A * B; ++i) sums[i] = SUMS(0.0);
+    for (uint run = 0u; run < p.columns; run += 16u * AHEAD) {
+        // The tiles of a run of columns together: they share the lines of the cache, which many workgroups contend for.
+        coopmat<bfloat16_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseA> ahead[A * AHEAD];
+        for (uint i = 0u; i < A * AHEAD; ++i) coopMatLoad(ahead[i], w, weights + (row + 16u * (i / AHEAD)) * p.columns + run + 16u * (i % AHEAD), p.columns, gl_CooperativeMatrixLayoutRowMajor);
+        for (uint next = 0u; next < AHEAD; ++next) {
+            TOKENS b[B];
+            for (uint m = 0u; m < B; ++m) coopMatLoad(b[m], x, inputs + (firstToken + 16u * m) * p.columns + 16u * (run + 16u * next), 16u, gl_CooperativeMatrixLayoutColumnMajor);
+            for (uint i = 0u; i < A; ++i)
+                for (uint m = 0u; m < B; ++m) sums[i * B + m] = coopMatMulAdd(ahead[AHEAD * i + next], b[m], sums[i * B + m]);
         }
     }
-    for (uint m = 0u; m < T / 16u; ++m) coopMatStore(sums[m], result, 16u * m * R, R, gl_CooperativeMatrixLayoutColumnMajor);
-    barrier();
-    for (uint i = gl_LocalInvocationID.x; i < R * T; i += gl_WorkGroupSize.x) {
-        const uint r = row + i % R, token = firstToken + i / R;
-        if (r >= first && token < p.tokens) y[p.outputOffset + token * p.outputStride + r] = stored(result[i]);
-    }
+    for (uint i = 0u; i < A; ++i)
+        for (uint m = 0u; m < B; ++m) {
+            const uint r = row + 16u * i, token = firstToken + 16u * m, to = p.outputOffset + token * p.outputStride + r;
+            if (r + 16u <= first || token >= p.tokens) continue;
+            if (r >= first && token + 16u <= p.tokens && ((to | p.outputStride) & 3u) == 0u) {
+                for (uint e = 0u; e < sums[i * B + m].length(); ++e) sums[i * B + m][e] = stored(sums[i * B + m][e]);
+                coopMatStore(sums[i * B + m], y, to, p.outputStride, gl_CooperativeMatrixLayoutColumnMajor);
+                continue;
+            }
+            barrier();   // the values of the product before are read
+            coopMatStore(sums[i * B + m], result, 0u, 16u, gl_CooperativeMatrixLayoutColumnMajor);
+            barrier();
+            for (uint e = gl_LocalInvocationID.x; e < 256u; e += gl_WorkGroupSize.x)
+                if (r + e % 16u >= first && token + e / 16u < p.tokens) y[to + e / 16u * p.outputStride + e % 16u] = stored(result[e]);
+        }
 }

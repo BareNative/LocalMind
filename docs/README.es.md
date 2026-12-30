@@ -84,17 +84,16 @@ La interfaz está por ahora en francés.
 ## Rendimiento
 
 Medido en la máquina de desarrollo (Ryzen 9 3900X, 96 GiB de DDR4, Radeon AI PRO R9700 de 32 GB, Linux, RADV), Mistral 5
-Nano, 256 tokens a temperatura 0 por la API, con los ajustes por defecto de la versión 0.4 y los motores de copia de la
-tarjeta (dos ejecuciones cada uno):
+Nano, 256 tokens a temperatura 0 por la API, con los ajustes por defecto de la versión 0.5 y los motores de copia de la tarjeta (tres ejecuciones cada uno, 20 segundos después de que el modelo esté listo):
 
 | Prompt | Primer token | Generación (tokens/s) |
 | --- | --- | --- |
-| Prosa, 2.077 tokens | 1,9 s | de 76 a 79 |
-| Código, 2.077 tokens | 1,9 s | de 80 a 82 |
-| Prosa, 11.439 tokens | de 10,3 a 10,5 s | de 80 a 82 |
+| Prosa, 2.077 tokens | de 1,1 a 1,2 s | de 87 a 89 |
+| Código, 2.077 tokens | de 1,1 a 1,2 s | de 84 a 86 |
+| Prosa, 11.439 tokens | de 5,5 a 5,6 s | de 84 a 85 |
 
 Por defecto, algunas matrices de la tarjeta se redondean a un byte por peso, lo que cambia las respuestas;
-`--whole-trunk off` devuelve los valores del modelo, a entre 59 y 68 tokens/s ([ADR 0152](adr/0152-arrondir-par-defaut-les-matrices-bf16-de-la-carte.md)).
+`--whole-trunk off` devuelve los valores del modelo, a entre 59 y 68 tokens/s con la versión 0.4 ([ADR 0152](adr/0152-arrondir-par-defaut-les-matrices-bf16-de-la-carte.md)).
 La CPU sola (12 núcleos) da de 3,0 a 3,2 tokens/s, y de 3,3 a 3,8 con la predicción multitoken.
 
 En una GeForce RTX 4060 Ti de 16 GB, cuya memoria contiene la sexta parte de los expertos, una pasada va capa por capa con
@@ -109,7 +108,7 @@ Mistral 5 Nano, generación voraz. Las ejecuciones difieren en longitud y en pro
 
 | Máquina | tokens/s | Qué se ejecutó |
 | --- | --- | --- |
-| Ryzen 9 3900X, 96 GiB, Radeon AI PRO R9700 de 32 GB (Linux) | de 76 a 82 | 256 tokens, unos 7.000 expertos en la caché de la GPU, los demás leídos de la RAM |
+| Ryzen 9 3900X, 96 GiB, Radeon AI PRO R9700 de 32 GB (Linux) | de 84 a 89 | 256 tokens, unos 7.000 expertos en la caché de la GPU, los demás leídos de la RAM |
 | Core i7-8700, 16 GB, GeForce RTX 4060 Ti de 16 GB (Windows) | 3,6 | 100 tokens, unos 2300 expertos en la caché de la GPU, el resto desde la RAM y el SSD |
 | MacBook Air M2, 16 GB (macOS, MoltenVK) | 0,86 | 200 tokens, 5,8 GB del tronco y la cabeza en la GPU, sin caché de expertos |
 

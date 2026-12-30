@@ -1210,6 +1210,7 @@ namespace {
                 context->stamp(main, slot.marks[slot.run.marked.size()]);
                 slot.run.marked.push_back(n);
                 return;
+            case Kind::milestone: return;   // waitMilestone() waits for the whole program
             }
         }
 

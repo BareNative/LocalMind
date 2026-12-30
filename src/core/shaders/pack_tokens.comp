@@ -3,7 +3,7 @@
 // Created: 2026-12-26
 //
 // LocalMind — shaders
-// Role: Lays the inputs of the tokens of a chunk one after the other in BF16, two values per word, for coopmat_*.comp.
+// Role: Lays the inputs of the tokens of a chunk in BF16, two values per word, by tiles of 16 tokens and 16 columns, for coopmat_*.comp.
 // Thread: GPU invocations (64 per workgroup) | Alloc: none
 // LLM: A group of 32 tokens takes 16 * columns words, zeros for the tokens the chunk does not have. The inputs of the engine are BF16 values already; others are rounded as lm::kernels::roundBf16 does
 
@@ -16,7 +16,7 @@ layout(push_constant) uniform Parameters {
     uint from;          // of token 0; token t at t * inputStride
     uint to;
     uint tokens;
-    uint columns;       // even
+    uint columns;       // a multiple of 16
     uint inputStride;
 } p;
 
@@ -29,6 +29,7 @@ void main() {
     if (HALTABLE != 0u && s[0] != 0u) return;
     const uint i = gl_GlobalInvocationID.x;
     if (i >= p.count) return;
-    const uint token = 2u * i / p.columns, column = 2u * i % p.columns, at = p.from + token * p.inputStride + column;
+    const uint row = 16u * p.columns, value = 2u * i, inRow = value % row;   // of tiles, sixteen tokens high
+    const uint token = value / row * 16u + inRow % 256u / 16u, column = inRow / 256u * 16u + inRow % 16u, at = p.from + token * p.inputStride + column;
     s[p.to + i] = token < p.tokens ? packed(s[at]) | (packed(s[at + 1u]) << 16) : 0u;
 }

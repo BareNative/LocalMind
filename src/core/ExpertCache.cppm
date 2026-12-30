@@ -44,9 +44,10 @@ private:
 };
 
 /// Whether an arena of `held` experts and a cache of `slots` on the device hold all the `experts` between them. The arena gives up first those
-/// that the device has; when it lacks no more than a quarter of what the device holds, few of the experts that leave the cache have to be
-/// written back to it, and none is read from the storage again (docs/adr/0151).
-constexpr bool coverAll(std::uint64_t held, std::uint64_t slots, std::uint64_t experts) { return held + slots / 4 >= experts; }
+/// that the device has. It may lack as many as three quarters of what the device holds: the fewer it has, the more of the experts that leave the
+/// cache are written back to it, which costs less than going without the drafter (docs/adr/0153). The last quarter is for the slots that a
+/// prompt borrows from the cache.
+constexpr bool coverAll(std::uint64_t held, std::uint64_t slots, std::uint64_t experts) { return held + slots / 4 * 3 >= experts; }
 
 inline constexpr std::size_t   noSlot = static_cast<std::size_t>(-1);
 inline constexpr std::uint32_t noKey  = UINT32_MAX;
@@ -89,6 +90,7 @@ public:
         owner.assign(slotCount, noKey);
         taken = 0;
         random.restart();
+        spares.restart();
     }
     bool        enabled() const { return !slotOfKey.empty(); }
     std::size_t slots() const { return owner.size(); }
@@ -117,8 +119,25 @@ public:
         std::fill(owner.begin(), owner.end(), noKey);
         taken = 0;
     }
-    /// Puts the generator back to where a fresh load leaves it.
-    void reseed() { random.restart(); }
+    /// Puts the generators back to where a fresh load leaves them.
+    void reseed() {
+        random.restart();
+        spares.restart();
+    }
+
+    /// The worthiest of a few experts held, drawn at random among those that `eligible` accepts: the one that will probably stay the longest.
+    /// noKey when none of them is. It draws from a generator of its own: what admit() decides, which recordings replay, does not depend on it.
+    std::uint32_t lasting(const std::function<bool(std::uint32_t)>& eligible, const Worth& worth) {
+        std::uint32_t found = noKey;
+        std::uint64_t most  = 0;
+        for (int draw = 0; draw < candidates && !owner.empty(); ++draw) {
+            const std::uint32_t key = owner[spares() % owner.size()];
+            if (key == noKey) continue;
+            const std::uint64_t value = worth(key);
+            if ((found == noKey || value > most) && eligible(key)) found = key, most = value;
+        }
+        return found;
+    }
 
     /// Gives the next free slot to an expert that is not held: what is filled before the router asks.
     std::uint32_t put(std::uint32_t key) {
@@ -222,7 +241,7 @@ private:
     std::size_t                            layers = 0, experts = 0, taken = 0;
     std::vector<std::vector<std::int32_t>> slotOfKey;   // [layer][expert], -1 when not held
     std::vector<std::uint32_t>             owner;       // slot -> key
-    Draws                                  random{12345};
+    Draws                                  random{12345}, spares{54321};   // of admit(), of lasting()
 };
 
 }   // namespace lm::expertcache

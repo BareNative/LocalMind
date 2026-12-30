@@ -158,7 +158,7 @@ qui suit les choix existants n'en demande pas.
 | [0137](0137-enregistrer-la-suite-d-un-bloc-pendant-le-precedent.md) | Enregistrer la suite d'un bloc pendant que la carte calcule le précédent | proposée |
 | [0138](0138-une-plage-pour-des-etapes-regulieres.md) | Une seule plage pour des étapes côte à côte et régulières | proposée |
 | [0139](0139-ne-reserver-que-peu-de-memoire-partagee.md) | Ne réserver que peu de mémoire partagée dans les produits du prompt | proposée |
-| [0140](0140-decoder-les-poids-d-un-expert-deux-par-deux.md) | Décoder les poids d'un expert deux par deux | proposée |
+| [0140](0140-decoder-les-poids-d-un-expert-deux-par-deux.md) | Décoder les poids d'un expert deux par deux | remplacée par 0164 |
 | [0141](0141-de-grandes-reserves-d-experts.md) | De grandes réserves d'experts | proposée |
 | [0142](0142-garder-les-commandes-d-une-passe-a-l-autre.md) | Garder les commandes d'une passe à l'autre | proposée |
 | [0143](0143-attendre-moins-dans-l-attention-et-le-routeur.md) | Attendre moins dans l'attention et le routeur | proposée |
@@ -171,3 +171,19 @@ qui suit les choix existants n'en demande pas.
 | [0150](0150-laisser-de-la-memoire-partagee-aux-autres-programmes.md) | Laisser de la mémoire partagée aux autres programmes | proposée |
 | [0151](0151-couvrir-les-experts-avec-l-arene-et-la-carte.md) | Couvrir les experts avec l'arène et la carte | proposée |
 | [0152](0152-arrondir-par-defaut-les-matrices-bf16-de-la-carte.md) | Arrondir par défaut les matrices BF16 de la carte | proposée |
+| [0153](0153-laisser-l-arene-manquer-plus-d-experts.md) | Laisser l'arène manquer plus d'experts que la carte tient | proposée |
+| [0154](0154-ne-pas-attendre-les-experts-recrits.md) | Ne pas attendre les experts que la carte récrit | proposée |
+| [0155](0155-lire-les-longs-prompts-par-blocs-de-4096-jetons.md) | Lire les longs prompts par blocs de 4 096 jetons | proposée |
+| [0156](0156-precharger-aussi-les-experts-sans-historique.md) | Précharger aussi les experts dont l'historique ne dit rien | proposée |
+| [0157](0157-garder-dans-l-arene-les-doubles-des-experts-de-passage.md) | Garder dans l'arène les doubles des experts de passage | proposée |
+| [0158](0158-ecrire-les-lignes-du-drafter-avec-la-proposition-suivante.md) | Écrire les lignes du drafter avec la proposition suivante | proposée |
+| [0159](0159-lire-les-premiers-resultats-d-un-programme-avant-sa-fin.md) | Lire les premiers résultats d'un programme avant sa fin | proposée |
+| [0160](0160-calculer-les-scores-dans-le-programme-de-la-passe.md) | Calculer les scores dans le programme de la passe | proposée |
+| [0161](0161-envoyer-une-fois-les-plongements-d-un-prompt.md) | Envoyer une seule fois les plongements d'un prompt | proposée |
+| [0162](0162-croiser-plusieurs-lignes-de-tuiles-dans-les-produits-d-un-prompt.md) | Croiser plusieurs lignes de tuiles dans les produits d'un prompt | proposée |
+| [0163](0163-lire-les-poids-et-les-entrees-par-lignes-de-cache-entieres.md) | Lire les poids et les entrées par lignes de cache entières | proposée |
+| [0164](0164-decoder-les-experts-d-un-prompt-par-quatre.md) | Décoder les experts d'un prompt par quatre et lire plusieurs tours d'avance | proposée |
+| [0165](0165-lire-d-avance-ce-qu-un-jeton-apporte-a-la-recurrence.md) | Lire d'avance tout ce qu'un jeton apporte à la récurrence GDP | proposée |
+| [0166](0166-calculer-l-attention-eparse-par-quatre-tetes.md) | Calculer l'attention éparse par quatre têtes | proposée |
+| [0167](0167-lancer-ensemble-les-pas-des-jetons-d-un-prompt.md) | Lancer ensemble les pas des jetons d'un prompt | proposée |
+| [0168](0168-copier-les-experts-choisis-des-que-le-routeur-a-repondu.md) | Copier les experts choisis dès que le routeur a répondu | proposée |

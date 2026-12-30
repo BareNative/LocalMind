@@ -1,6 +1,6 @@
 # 0140. Décoder les poids d'un expert deux par deux
 
-- **Statut** : proposée
+- **Statut** : remplacée par [0164](0164-decoder-les-experts-d-un-prompt-par-quatre.md)
 - **Date** : 2026-12-28
 - **Tickets et PR liés** : #424 ; complète l'ADR [0128](0128-calculer-les-experts-d-un-prompt-par-les-matrices-cooperatives.md)
 

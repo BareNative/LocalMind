@@ -73,14 +73,14 @@ struct GdpSizes {
 /// (Device::reserveWorkingMemory). The pointers given to upload() and download() must stay valid until run() returns.
 class Program {
 public:
-    enum class Kind { upload, download, zero, copy, save, restore, matvec, roundBf16, fakeQuantFp8, gdpConvolve, gdpRecur, gdpGate, mixStreams, writeStreams, rmsNorm, clampedRelu2, add, fp8Rows, layerNorm, indexerScores, topK, sparseAttend, route, routedProducts, mixExperts, mark, matmat, groupedProducts };
+    enum class Kind { upload, download, zero, copy, save, restore, matvec, roundBf16, fakeQuantFp8, gdpConvolve, gdpRecur, gdpGate, mixStreams, writeStreams, rmsNorm, clampedRelu2, add, fp8Rows, layerNorm, indexerScores, topK, sparseAttend, route, routedProducts, mixExperts, mark, matmat, groupedProducts, milestone };
     struct Step {
         Kind          kind{};
         MatrixId      matrix{};   // of a product, or the constants of a step
         StoreId       store{};
         Address       at[8]{};
         std::uint32_t count = 0;
-        std::uint32_t tokens = 1;   // of the steps of a GDP mixer and of a router: alone() is the step of one of them
+        std::uint32_t tokens = 1;   // of the steps of a GDP mixer and of a router, and the rows of a copy: alone() is the step of one of them
         GdpSizes      gdp{};
         float         epsilon = 0;    // or the scale of an activation
         float         factors[6]{};   // of the residual streams
@@ -96,6 +96,10 @@ public:
     void download(Address from, float* to, std::uint32_t count) { add({.kind = Kind::download, .at = {from}, .count = count, .to = to}); }
     void zero(Address at, std::uint32_t count) { add({.kind = Kind::zero, .at = {at}, .count = count}); }
     void copy(Address from, Address to, std::uint32_t count) { add({.kind = Kind::copy, .at = {from, to}, .count = count}); }
+    /// `rows` copies of `count` floats, from one every `fromStride` floats to one every `toStride`.
+    void copyRows(Address from, Address to, std::uint32_t count, std::uint32_t rows, std::uint32_t fromStride, std::uint32_t toStride) {
+        add({.kind = Kind::copy, .at = {from, to, fromStride, toStride}, .count = count, .tokens = rows});
+    }
     void save(Address from, StoreId store, std::uint32_t offset, std::uint32_t count) { add({.kind = Kind::save, .store = store, .at = {from, offset}, .count = count}); }
     void restore(StoreId store, std::uint32_t offset, Address to, std::uint32_t count) { add({.kind = Kind::restore, .store = store, .at = {offset, to}, .count = count}); }
     /// y = W x, both in the working memory. `rounded`: each result to BF16, the bits of a roundBf16 step that would follow, without
@@ -145,6 +149,10 @@ public:
             for (const int i : places) step.at[i] += t * floats;
         };
         switch (step.kind) {
+        case Kind::copy:
+            move({0}, step.at[2]);
+            move({1}, step.at[3]);
+            break;
         case Kind::gdpConvolve: move({0, 2}, step.count); break;
         case Kind::gdpRecur:
             move({1, 2, 3}, step.at[6]);
@@ -245,6 +253,8 @@ public:
     /// The time the device spends from here to the next mark is `part`'s (below parts): Device::partSeconds().
     void mark(std::uint32_t part) { add({.kind = Kind::mark, .count = part}); }
     static constexpr std::uint32_t parts = 8;
+    /// The host may have the downloads added so far while the device computes the steps that follow: Device::waitMilestone(). Once in a program.
+    void milestone() { add({.kind = Kind::milestone}); }
     /// Float 0 of the working memory becomes a flag: once it is not zero, the steps that follow compute nothing (their
     /// copies, saves and transfers still happen). The program must not write it otherwise, and the host clears it.
     void stopAtFlag() { stopping = true; }
@@ -252,6 +262,7 @@ public:
 
     /// The last `count` steps, all of one kind, share nothing they write: those that go in several passes may then go pass by pass
     /// together, with a wait between two passes rather than between two passes of each. What they compute does not change.
+    /// With addresses that move by as much from one to the next, a device may take them all in one dispatch (docs/adr/0167).
     void abreast(std::uint32_t count) {
         if (count > 1) list.at(list.size() - count).abreast = count;
     }
@@ -383,10 +394,13 @@ public:
     virtual void prepare(Program program, std::uint32_t place = 0) = 0;
     /// submit() of the program prepare() was given for this place, once. Throws when there is none.
     virtual execution::Ticket submitPrepared(std::uint32_t place = 0) = 0;
-    static constexpr std::uint32_t preparedPlaces = 10;
+    static constexpr std::uint32_t preparedPlaces = 11;
     /// Whether the work of a ticket is over, without waiting. Throws when it failed or was cancelled.
     virtual bool complete(const execution::Ticket& ticket) = 0;
     virtual void wait(const execution::Ticket& ticket)     = 0;
+    /// Waits until the program has passed its Program::milestone(), then writes the downloads before it; wait() is still due, and writes the
+    /// others. A device that cannot tell waits for the whole program, as for one without a milestone (docs/adr/0159).
+    virtual void waitMilestone(const execution::Ticket& ticket) { wait(ticket); }
     /// The results are no longer wanted: they are never written. The work, once started, goes on.
     virtual void cancel(const execution::Ticket& ticket) = 0;
 
@@ -424,12 +438,17 @@ public:
     virtual bool          reorderedProducts() const { return false; }
     /// Whether a program can compute a float expert of these sizes for several tokens at once (Program::groupedProducts).
     virtual bool          groupedExperts(std::size_t, std::size_t) const { return false; }
-    /// Whether the reordered groupedProducts() can also decode the weights two at a time: the same bits, faster or slower with the device
-    /// (docs/adr/0140). Known after configureExperts().
+    /// Whether the reordered groupedProducts() can also decode the weights several at a time: the same bits, faster or slower with the device
+    /// (docs/adr/0164; the name is of the time of pairs, docs/adr/0140). Known after configureExperts().
     virtual bool          canPairExperts() const { return false; }
     /// Has them do so, where they can, in the programs recorded from now on. They do until told not to.
     virtual void          pairExperts(bool) {}
     virtual bool          pairsExperts() const { return false; }
+    /// The rows that a workgroup of the reordered matmat() computes together, for a matrix of BF16 (0), of FP8 (1) or of whole numbers (2) that
+    /// has as many: what the device was measured to do faster, the same bits either way (docs/adr/0162). 0: no such products.
+    virtual std::uint32_t productRows(int) const { return 0; }
+    /// Has them take the most rows, or the fewest, in the programs recorded from now on, whatever was measured.
+    virtual void          tallProducts(bool) {}
     /// Whether a program can compute experts its router did not choose (Program::route, `imposed`).
     virtual bool          imposesRoutes() const { return false; }
     virtual std::uint32_t expertSlots() const = 0;
@@ -466,7 +485,9 @@ public:
         std::uint32_t kept, slot;
         std::uint8_t* block;
     };
+    /// Does not wait for the copies: whatever the device does next comes after them, and the host calls awaitKept() before it touches a block.
     virtual void keepExperts(std::span<const KeptExpert> /*experts*/) { throw std::runtime_error("this device keeps no expert it reads in the host"); }
+    virtual void awaitKept() {}
     /// Copies the experts of blocks that have a hostSlot() into slots, beside the programs that run: no program may use those slots until
     /// awaitExperts(), nor anything write the blocks. Only for a device with bringsExperts(), which says whether it has queues for that.
     struct ExpertBrought {
@@ -476,7 +497,8 @@ public:
     virtual bool bringsExperts() const { return false; }
     /// Those queues are engines that only copy: they fill the link while the programs compute (docs/adr/0134).
     virtual bool copyEngines() const { return false; }
-    virtual void bringExperts(std::span<const ExpertBrought> /*experts*/) { throw std::runtime_error("this device copies no expert beside its programs"); }
+    /// `more`: beside those of the call before, which the host does not wait for; a third call does (docs/adr/0168).
+    virtual void bringExperts(std::span<const ExpertBrought> /*experts*/, bool /*more*/ = false) { throw std::runtime_error("this device copies no expert beside its programs"); }
     virtual void awaitExperts() {}
     /// How many experts of the host a token may keep on its way (Program::routedProducts); 0: the device cannot.
     virtual std::uint32_t keptExperts() const { return 0; }
