@@ -165,6 +165,12 @@ public:
         std::ranges::copy(std::span(readable).subspan(first, out.size()), out.begin());
     }
 
+    /// Whether one of these experts is being read, for a batch still held or not.
+    bool reading(std::span<const std::uint32_t> experts) const {
+        const std::scoped_lock lock(mutex);
+        return std::ranges::any_of(experts, [this](std::uint32_t expert) { return resident.at(expert) != none && slots[resident[expert]].state == State::reading; });
+    }
+
     /// The slot of `held`, which nobody waits for, now holds `instead`: its owner has written it over. An expert the arena already holds
     /// elsewhere leaves that other place. lm::expertcache::noKey: the slot holds nothing any more.
     void exchange(std::uint32_t held, std::uint32_t instead) {
@@ -217,6 +223,13 @@ public:
         /// The bytes of the i-th expert asked for, once its read is over; null when it failed. It does not throw: the
         /// threads that wait here are those of the kernels, which an exception would end.
         const std::uint8_t* wait(std::size_t i) const { return store->wait(held.at(i)); }
+
+        /// Waits for the reads of all of them; whether none failed.
+        bool drained() const {
+            bool whole = true;
+            for (std::size_t i = 0; i < held.size(); ++i) whole = wait(i) != nullptr && whole;
+            return whole;
+        }
 
     private:
         friend class Store;

@@ -337,6 +337,23 @@ namespace {
         /// The experts warm() brings in, the most used of the saved profile first: as many as the caches hold. Those
         /// it does not name come too when the device reads what it lacks in an arena with room for all.
         void                 rankExperts(const std::vector<float>& profile);
+        /// Experts of the ranking, and whether each is for the device.
+        struct Filling {
+            std::vector<std::uint32_t> keys;
+            std::vector<bool>          forDevice;
+        };
+        Filling              nextFilling(std::size_t experts);
+        /// Reads them, those that are not there yet, and puts in the cache those that are for the device.
+        void                 fill(const Filling& filling);
+        /// Whether a request goes on with what warm() has not brought in yet: where every expert has a place, an expert
+        /// that is not there yet stops a pass until the storage gives it (docs/adr/0169).
+        bool                 fillsForRequests() const;
+        /// Before the prompt: what the device holds, all at once rather than one miss after another.
+        void                 fillDevice(const std::function<bool()>& cancelled);
+        /// Between two passes: up to two times `experts` more, without ever waiting for the storage. False when nothing is left or on its way.
+        bool                 fillBeside(std::size_t experts);
+        /// Waits for what is on its way: an expert being read keeps its place in the store, whatever is decided meanwhile.
+        void                 settleFillings();
         void                 forgetCachedExperts();
         /// Starts the figures of a generation over, those of the store included.
         void                 resetCounters();
@@ -511,6 +528,9 @@ namespace {
         std::size_t                  cacheRowFloats() const { return 2 * (g.headDim / 4 + 2) + g.indexDim / 4 + 1; }
         std::size_t                  attentionPiece(std::size_t capacity, std::size_t tokens) const;
         static constexpr std::size_t aheadShare = 7, aheadShareByEngines = 13;   // sixteenths of the experts of a block that bringAhead() has room for: more where engines that only copy bring them (docs/adr/0134)
+        static constexpr std::size_t besideAnswer = 64;   // experts asked for at once beside an answer, twice: what the storage gives in about one pass (docs/adr/0169)
+        static constexpr std::size_t beforePrompt = 256;  // the same while a prompt waits for them
+        static constexpr double      longestFilling = 6;  // seconds before the prompt is read all the same: a slow storage would keep it waiting for a minute
         static constexpr std::size_t groupedUses = 4096;  // uses of experts whose hidden values the working memory holds at once
         static constexpr std::size_t leastPiece = 32, mostPiece = 256;
         std::size_t                  devicePiece = leastPiece;   // tokens a sublayer program takes at once: what the working memory holds, chosen at load
@@ -937,6 +957,7 @@ namespace {
         std::size_t                             aged = 0;   // tokens since they were halved
         std::vector<std::uint32_t>              ranking;   // what warm() has to bring in: keys, most used first
         std::size_t                             warmed = 0;
+        std::deque<Filling>                     fillings;   // on their way from the storage, the oldest first; they hold no place of the store, whose experts a pass may exchange
         std::vector<float>                      loadedProfile;   // what rankExperts() was given, for restartCaches()
         std::optional<Helper>                   helper;   // last: it stops before what its jobs use goes
     };
@@ -1271,6 +1292,7 @@ namespace {
     }
 
     void NemoChonk::setFixedRoutes(routes::FixedRoutes* to) {
+        if (to != nullptr) settleFillings();
         if (to != nullptr && (to->layers() != usage.size() || to->experts() != g.experts || to->expertsPerToken() != g.expertsPerToken))
             throw std::runtime_error("the recorded routes are those of a model of another shape");
         fixed = to;
@@ -1322,6 +1344,7 @@ namespace {
     }
 
     void NemoChonk::setRouteRecorder(routes::Recorder* to) {
+        if (to != nullptr) settleFillings();
         if (store) store->observe({});
         recorder = to;
         if (recorder == nullptr) return;
@@ -1353,6 +1376,7 @@ namespace {
 
     void NemoChonk::restartCaches() {
         reset();
+        settleFillings();
         // A device that holds every expert was filled at load and keeps them: there is nothing it could hold differently.
         const bool emptied = cache.slots() > 0 && !cache.holdsAll();
         if (emptied) cache.forget();
@@ -1395,31 +1419,83 @@ namespace {
     }
 
     bool NemoChonk::warm(std::size_t experts) {
+        if (!fillings.empty()) {   // what a request has asked for: one batch a call, so that the next request may come in between
+            fill(fillings.front());
+            fillings.pop_front();
+            return !fillings.empty() || warmed < ranking.size();
+        }
         if (warmed >= ranking.size() || experts == 0) return false;
+        fill(nextFilling(experts));
+        return warmed < ranking.size();
+    }
+
+    bool NemoChonk::fillsForRequests() const {
+        // A recorded or replayed run depends on its calls only, never on when a read ends.
+        // Nor in a small arena: an expert being read keeps its place, and the passes ask for up to three blocks of them at once.
+        return store && missingExperts == MissingExperts::inPlace && cache.slots() + store->capacity() >= usage.size() * g.experts && store->capacity() >= 4 * g.experts && recorder == nullptr && fixed == nullptr;
+    }
+
+    void NemoChonk::fillDevice(const std::function<bool()>& cancelled) {
+        if (!fillsForRequests()) return;
+        const double start = util::seconds();
+        const auto   coming = [&] { return std::ranges::any_of(fillings, [](const Filling& f) { return std::ranges::find(f.forDevice, true) != f.forDevice.end(); }); };
+        while ((warmed < std::min(cache.slots(), ranking.size()) || coming()) && util::seconds() - start < longestFilling && !(cancelled && cancelled())) {
+            if (!fillBeside(beforePrompt)) return;
+            std::this_thread::sleep_for(std::chrono::microseconds(200));
+        }
+    }
+
+    bool NemoChonk::fillBeside(std::size_t experts) {
+        if ((warmed >= ranking.size() && fillings.empty()) || !fillsForRequests()) return false;
+        while (!fillings.empty() && !store->reading(fillings.front().keys)) {
+            // Those a pass has sent away meanwhile, or whose read failed, are not waited for: a pass that needs one asks for it.
+            Filling there;
+            for (std::size_t i = 0; i < fillings.front().keys.size(); ++i)
+                if (const auto key = fillings.front().keys[i]; fillings.front().forDevice[i] && inArena(key)) there.keys.push_back(key), there.forDevice.push_back(true);
+            fillings.pop_front();
+            if (!there.keys.empty()) fill(there);
+        }
+        const std::size_t some = std::min(experts, store->capacity() / 16);
+        while (some > 0 && fillings.size() < 2 && warmed < ranking.size()) {
+            fillings.push_back(nextFilling(some));
+            requestExperts(fillings.back().keys);   // the places are given back at once, the reads go on
+        }
+        return !fillings.empty();
+    }
+
+    void NemoChonk::settleFillings() {
+        for (; !fillings.empty(); fillings.pop_front()) (void)requestExperts(fillings.front().keys).drained();
+    }
+
+    NemoChonk::Filling NemoChonk::nextFilling(std::size_t experts) {
         const std::size_t first = warmed;
         std::size_t       count = std::min(experts, ranking.size() - first);
         if (store) count = std::min(count, store->capacity());
         warmed += count;
 
         // The first of the ranking go to the free slots of the device, those after them to the system memory.
-        std::vector<std::uint32_t> keys;
-        std::vector<bool>          forDevice;
-        std::size_t                free = cache.slots() - cache.used();
+        Filling     filling;
+        std::size_t free = cache.slots() - cache.used();
         for (std::size_t i = first; i < first + count; ++i) {
             const std::uint32_t key = ranking[i];
             if (cache.holds(key)) continue;   // a generation has taken it in
             const bool device_ = i < cache.slots() && free > 0;
             if (device_) --free;
-            keys.push_back(key);
-            forDevice.push_back(device_);
+            filling.keys.push_back(key);
+            filling.forDevice.push_back(device_);
         }
+        return filling;
+    }
+
+    void NemoChonk::fill(const Filling& filling) {
+        const auto&           keys = filling.keys;
+        experts::Store::Batch held;
+        if (store) held = requestExperts(keys);
         std::vector<const Block*> mixtures(usage.size(), nullptr);
         for (const auto& b : blocks)
             if (b.mixture()) mixtures[static_cast<std::size_t>(b.moeIndex)] = &b;
 
-        experts::Store::Batch      held;
         std::vector<Expert>        sources(keys.size());
-        if (store) held = requestExperts(keys);
         std::atomic<bool> lost{false};
         kernels::parallelFor(keys.size(), 1, [&](std::size_t begin, std::size_t end) {
             for (std::size_t i = begin; i < end; ++i) {
@@ -1447,14 +1523,13 @@ namespace {
         std::vector<compute::Device::ExpertUpload> uploads;
         std::vector<std::uint32_t>                 put;
         for (std::size_t i = 0; i < keys.size(); ++i) {
-            if (!forDevice[i]) continue;
+            if (!filling.forDevice[i] || cache.holds(keys[i]) || cache.used() >= cache.slots()) continue;   // a pass may have taken it in, or the last free slot
             const std::uint32_t slot = cache.put(keys[i]);
             put.push_back(keys[i]);
             uploads.push_back({slot, sources[i].w1, sources[i].s1, sources[i].w2, sources[i].s2});
         }
         if (recorder && !put.empty()) recorder->put(put);
         if (!uploads.empty()) device->storeExperts(uploads);
-        return warmed < ranking.size();
     }
 
     void NemoChonk::seedProfile(const std::vector<float>& profile) {
@@ -5004,6 +5079,7 @@ namespace {
             counters.stopReason = "cancelled";
             return withMemory(counters);
         }
+        fillDevice(options.cancelled);
         const std::size_t         reused = resume(prompt, std::uint64_t{options.keptMiB} << 20);
         const std::vector<float>* next   = nullptr;
         std::size_t               done   = reused;
@@ -5033,6 +5109,7 @@ namespace {
             const std::size_t depth      = partial && !byProgram ? std::min<std::size_t>(draftDepth, 1) : draftDepth;
             passesAhead                  = byProgram && options.draftTokens > 0 ? 1 + std::min<std::size_t>(options.draftTokens, depth) : 0;
             while (reply.emit(id) && fed.size() < g.maxPositions) {   // the window is full: a length stop
+                fillBeside(besideAnswer);
                 // The drafter proposes what follows `id`; the trunk reads `id` and the proposals in one pass, and judges them.
                 const std::size_t wanted = std::min<std::size_t>({drafter ? options.draftTokens : 0U, depth, options.maxTokens - counters.generatedTokens,
                                                                   g.maxPositions - fed.size() - 1});

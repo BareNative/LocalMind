@@ -301,6 +301,14 @@ void missingOnTheDevice(const lm::model::ModelInfo& info, const Adapter& gpu) {
         }
         fresh->reset();   // the figures start over: what warm() read is not counted
         expect(feed(*fresh, ids) == reference && fresh->stats().expertReads > 0 && fresh->stats().ssdReads == 0, "a first use reads no expert from the storage");
+        // A request that does not wait for that brings them in itself, before its prompt and beside its answer (docs/adr/0169).
+        const auto hurried = loadAsAsked(info, options);
+        expect(generate(*hurried, "When is the library open?") == generate(*fresh, "When is the library open?"), "asked before the memories are full, the same answer");
+        expect(hurried->stats().cacheUsed == hurried->stats().cacheSlots, "and the cache of the device is full after it");
+        while (hurried->warm(5)) {
+        }
+        hurried->reset();
+        expect(feed(*hurried, ids) == reference && hurried->stats().ssdReads == 0, "what was left comes in afterwards");
         options.expertArenaBytes = 1;
         expect(!loadAsAsked(info, options)->warm(5), "unless the two memories cannot hold them all");
         options.expertArenaBytes = every;
@@ -585,6 +593,8 @@ void promptsByGroups(const lm::model::ModelInfo& info, const Adapter& gpu) {
         // Stopped between two layers of its only chunk: the conversation before it is still there.
         engine->reset();
         engine->setPromptChunk(0);
+        while (engine->warm(64)) {   // a request that has caches to fill asks more often whether to stop
+        }
         (void)ask(*engine, text);
         int        left    = 3;   // the first is asked before the chunk
         const auto stopped = ask(*engine, text + "And then? " + text, [&left] { return --left <= 0; });
@@ -594,7 +604,9 @@ void promptsByGroups(const lm::model::ModelInfo& info, const Adapter& gpu) {
     }
     // The few tokens that would be left after a whole chunk are read with it: the engine asks whether to stop as often as for any prompt of one chunk.
     {
-        const auto        engine = loadAsAsked(info, options);
+        const auto engine = loadAsAsked(info, options);
+        while (engine->warm(64)) {   // likewise
+        }
         const std::size_t room   = static_cast<std::size_t>(engine->description()["groupedTokens"].asInt());
         const std::size_t around = ask(*engine, "a").promptTokens - 1, few = 100;   // a token for each letter, and those of the format
         const auto        asked  = [&](std::size_t tokens, std::size_t chunk) {   // `tokens` before the last, which is read alone
