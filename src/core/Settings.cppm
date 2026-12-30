@@ -127,7 +127,7 @@ const std::vector<Setting>& all() {
         s.push_back({.id = "promptChunk", .label = "Lot de lecture du prompt", .description = "Tokens du prompt traités ensemble, couche par couche. 1 : un par un. 0 : le choix de LocalMind.",
                      .type = Type::integer, .part = Part::cpu, .fallback = static_cast<double>(defaultPromptChunk), .minimum = 0, .maximum = static_cast<double>(maxPromptChunk), .unit = "tokens", .reload = false,
                      .flag = "prompt-chunk", .flagHelp = "tokens of the prompt processed together (1: one by one; 0: what LocalMind chooses)",
-                     .use = Use::prompt, .tries = {8, 128}});
+                     .use = Use::prompt, .tries = {8, 128, 1024, 2048}});
         s.push_back({.id = "mtp", .label = "Prédiction multi-tokens", .description = "Une petite tête propose les tokens suivants, que le modèle vérifie en une passe. auto : selon le placement.",
                      .type = Type::choice, .results = Results::tolerance, .part = Part::cpu, .fallback = "auto", .choices = {"auto", "on", "off"}, .needsDrafter = true,
                      .flag = "mtp", .flagHelp = "multi-token prediction: auto, on or off (default: as the placement plan says)",

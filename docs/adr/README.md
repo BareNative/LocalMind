@@ -190,3 +190,4 @@ qui suit les choix existants n'en demande pas.
 | [0169](0169-remplir-les-caches-pendant-les-premieres-requetes.md) | Remplir les caches pendant les premières requêtes | proposée |
 | [0170](0170-choisir-chaque-optimisation-selon-le-materiel.md) | Choisir chaque optimisation selon le matériel | proposée |
 | [0171](0171-mesurer-a-partir-de-combien-de-jetons-peser-quatre-tetes.md) | Mesurer à partir de combien de jetons peser quatre têtes | proposée |
+| [0172](0172-juger-les-reglages-de-lecture-sur-un-long-prompt.md) | Juger les réglages de lecture sur un long prompt | proposée |
