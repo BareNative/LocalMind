@@ -301,7 +301,7 @@ void exactNorms(lm::compute::Device& device) {
 /// The sparse attention of one token as one program: the cache rows written in FP8, the indexer's LayerNorm, scores and
 /// selection, then the attention, against the CPU kernels. `topK` below the positions runs the selection.
 void sparseAttention(lm::compute::Device& device) {
-    constexpr std::uint32_t positions = 700, width = 64, indexWidth = 32, heads = 3, indexHeads = 2, few = 1000, many = 96;
+    constexpr std::uint32_t positions = 700, width = 64, indexWidth = 32, heads = 5, indexHeads = 2, few = 1000, many = 96, beside = 40;
     constexpr float         headScale = 0.125F, epsilon = 1e-6F;
     std::mt19937                          random(11);
     std::uniform_real_distribution<float> value(-1.0F, 1.0F);
@@ -347,7 +347,7 @@ void sparseAttention(lm::compute::Device& device) {
     const lm::compute::CacheAt keyRows{take(positions * width / 4), take(positions * 2)}, valueRows{take(positions * width / 4), take(positions * 2)},
         indexRows{take(positions * indexWidth / 4), take(positions)};
     const auto scoresAt = take(positions), scratchAt = take(lm::compute::Program::topKScratch(positions)), selectedAt = take(positions), attendAt = take(heads * (positions + 1)),
-               outAt = take(heads * width);
+               outAt = take(heads * width), besideAt = take(beside * heads * (positions + 1)), outsAt = take(beside * heads * width);
     device.reserveWorkingMemory(at);
 
     lm::compute::Program program;
@@ -429,6 +429,19 @@ void sparseAttention(lm::compute::Device& device) {
         const double out = difference(expected.data(), got.data(), expected.size());
         std::printf("sparse attention over %u of %u positions: differs from the CPU's by %.2e\n", count, positions, out);
         expect(out < 1e-2, "the attention over the cached rows is that of the CPU");
+
+        // As many as a prompt takes side by side: a device may then share its work otherwise.
+        std::vector<float> gotBeside(beside * got.size());
+        program.clear();
+        if (!all) program.upload(picked.data(), selectedAt, count);
+        for (std::uint32_t t = 0; t < beside; ++t)
+            program.sparseAttend(queriesAt, keyRows, valueRows, all ? lm::compute::Program::everyPosition : selectedAt, count, all ? count : positions, heads, width, besideAt + t * heads * (positions + 1), outsAt + t * heads * width);
+        program.abreast(beside);
+        program.download(outsAt, gotBeside.data(), beside * heads * width);
+        device.run(program);
+        bool same = true;
+        for (std::uint32_t t = 0; t < beside; ++t) same = same && std::equal(got.begin(), got.end(), gotBeside.begin() + static_cast<std::ptrdiff_t>(t * got.size()));
+        expect(same, "and has the same bits among others side by side");
     }
 }
 
@@ -1217,6 +1230,8 @@ void stepSpeed(lm::compute::Device& device) {
                topAt = take(lm::compute::Program::topKScratch(positions)), selectedAt = take(positions), routedAt = take(3 * chosen), hiddenAt = take(chosen * hidden), outputsAt = take(chosen * latent), listAt = take(lm::compute::Program::routedScratch(chosen)), expertsAt = take(layers * 3 * chosen);
     constexpr std::uint32_t tallRows = 9216;
     const auto              productAt = take(8 * tallRows);
+    constexpr std::uint32_t mostBeside = 64, attendRoom = queryHeads * (positions / 2 + 1), attended = queryHeads * width;
+    const auto              besideAt = take(mostBeside * attendRoom), outsAt = take(mostBeside * attended);
     std::vector<lm::compute::MatrixId> wholeIds, halfIds;
     {
         const auto                weights = halves(random, std::size_t{tallRows} * dim, 0.5F);
@@ -1292,6 +1307,11 @@ void stepSpeed(lm::compute::Device& device) {
     measure("sparseAttend", attendedAt, queryHeads * width, [&](auto& p) { p.sparseAttend(queriesAt, keyRows, keyRows, lm::compute::Program::everyPosition, positions, positions, queryHeads, width, attendAt, attendedAt); });
     measure("topK", selectedAt, positions / 2, [&](auto& p) { p.topK(streamsAt, positions, positions / 2, topAt, selectedAt); });
     measure("sparseAttend, selected", attendedAt, queryHeads * width, [&](auto& p) { p.sparseAttend(queriesAt, keyRows, keyRows, selectedAt, positions / 2, positions, queryHeads, width, attendAt, attendedAt); });
+    for (const std::uint32_t beside : {4U, 16U, 64U})
+        measure(("sparseAttend, " + std::to_string(beside) + " abreast").c_str(), outsAt, beside * attended, [&](auto& p) {
+            for (std::uint32_t t = 0; t < beside; ++t) p.sparseAttend(queriesAt, keyRows, keyRows, selectedAt, positions / 2, positions, queryHeads, width, besideAt + t * attendRoom, outsAt + t * attended);
+            p.abreast(beside);
+        });
     measure("routedProducts", outputsAt, chosen * latent, [&, layer = 0U](auto& p) mutable { p.routedProducts(expertsAt + layer++ % layers * 3 * chosen, chosen, valuesAt, hiddenAt, outputsAt, listAt); });
     measure("mixExperts", readAt, latent, [&](auto& p) { p.mixExperts(expertsAt, outputsAt, chosen, latent, readAt); });
     measure("route", routedAt + 2 * chosen, chosen, [&](auto& p) { p.route(biasId, streamsAt, experts, chosen, true, 3.16F, valuesAt, routedAt, 0); });
