@@ -445,14 +445,20 @@ namespace {
         bool roomForNext() const;
         /// The body of forward(), its token number *keep of a chunk whose journal is being kept, if any.
         const std::vector<float>* readToken(std::int32_t token, bool wantLogits, std::optional<std::size_t> keep, std::size_t chunk);
-        enum Part : std::uint32_t { residualPart, linearPart, sparsePart, routedPart, sharedPart };   // of a program, whose times are apart
+        enum Part : std::uint32_t { residualPart, linearPart, sparsePart, routedPart, sharedPart, headPart };   // of a program, whose times are apart
         /// The tokens of a pass of multi-token prediction, whose residual streams are in `state`, through every block in one program that
         /// reads each matrix once for all of them: the bits tokenOnDevice() gives each. The journal receives the state after each.
         /// `computed` is called with the streams after the last block, before the host does its accounts: what it submits is computed meanwhile.
-        void        passOnDevice(std::size_t count, float* state, const std::function<void(const float*)>& computed);
+        /// `scores`: receives what the head says after each token, when headInPass().
+        void        passOnDevice(std::size_t count, float* state, const std::function<void(const float*)>& computed, std::vector<std::vector<float>>& scores);
+        /// Whether a pass computes its scores itself, after its milestone, from the streams it leaves on the device (docs/adr/0160).
+        bool        headInPass(std::size_t count) const {
+            return head.onDevice.valid() && drafter && drafter->onDevice && device->exactNorms() && count * (g.dim + g.vocabulary + 2 * ((g.dim + 63) / 64)) <= deviceScratchFloats;
+        }
         bool        passOnDevicePossible(std::size_t count) const;
         /// What the program of a pass reads from the host and gives back to it, as a TokenRun.
         struct PassRun {
+            std::vector<std::vector<float>> scores;   // of the head after each token, when the pass computes them (headInPass())
             std::vector<float>     table, chosen, kept, flag, state, firstPlaces;
             std::vector<Attending> attending;
         };
@@ -3148,6 +3154,19 @@ namespace {
         program.mark(residualPart);
         program.download(0, run.flag.data(), 1);
         program.download(places.streams, run.state.data(), n * width);
+        if (!headInPass(count)) return program;
+        program.milestone();   // the host does the accounts of the pass meanwhile
+        program.mark(headPart);   // apart from the others: headSeconds counts what the host waits for it
+        const compute::Address scoresAt = deviceScratch + n * dim, partialsAt = scoresAt + n * u(g.vocabulary);
+        for (std::uint32_t t = 0; t < n; ++t) program.mixStreams(places.streams + t * width, readout, deviceScratch + t * dim, dim);
+        for (std::uint32_t t = 0; t < n; ++t) program.rmsNorm(drafter->readoutGain, deviceScratch + t * dim, deviceScratch + t * dim, partialsAt + t * 2 * partials, dim, g.normEpsilon, true);   // with the bits of readOut()
+        program.abreast(n);
+        program.matmat(head.onDevice, deviceScratch, scoresAt, n);
+        run.scores.resize(count);
+        for (std::uint32_t t = 0; t < n; ++t) {
+            run.scores[t].resize(g.vocabulary);
+            program.download(scoresAt + t * u(g.vocabulary), run.scores[t].data(), u(g.vocabulary));
+        }
         return program;
     }
 
@@ -3182,7 +3201,7 @@ namespace {
         return std::nullopt;
     }
 
-    void NemoChonk::passOnDevice(std::size_t count, float* state, const std::function<void(const float*)>& computed) {
+    void NemoChonk::passOnDevice(std::size_t count, float* state, const std::function<void(const float*)>& computed, std::vector<std::vector<float>>& scores) {
         const auto        k     = static_cast<std::uint32_t>(g.expertsPerToken);
         const std::size_t row   = 3 * std::size_t{k};
         const bool        ahead = helper.has_value();   // the order of the moves of tokenOnDevice(): the journal and the caches do not depend on it
@@ -3208,6 +3227,7 @@ namespace {
 
         std::size_t next = 0, from = 0;   // where a program starts: a block, and a move of it when that block lacked an expert
         bool        first = true, rerouted = false;
+        execution::Ticket running;   // the program that ended the pass, once it is out of the loop
         while (next < blocks.size()) {
             run.table.resize(g.experts * blocks.size());
             locateExperts(next, blocks.size(), run.table);
@@ -3215,14 +3235,19 @@ namespace {
             const auto   sent  = first && recorded ? device->submitPrepared(static_cast<std::uint32_t>(*recorded + 1)) : device->submit(composePass(count, run, next, from, first, 0));
             const double sentAt = util::seconds();
             if (first) preparePasses(count, sent, sentAt);
-            countProgram(waitFor(sent));
+            {
+                const auto wait = probe.wait(timeline::Queue::deviceCompute);
+                device->waitMilestone(sent);
+            }
             if (first) passSeconds[count - 1] = util::seconds() - sentAt;
             if (first && !recorded) recordingSeconds[count - 1] = sentAt - began;
             first = false;
 
             const std::uint32_t stopped = std::bit_cast<std::uint32_t>(run.flag[0]);
             const std::size_t   halted  = stopped == 0 ? blocks.size() : (stopped - 1) / count;
-            if (halted == blocks.size()) computed(run.state.data());
+            running = sent;
+            if (halted != blocks.size()) countProgram(waitFor(sent));
+            else computed(run.state.data());
             for (std::size_t i = next; i < blocks.size() && (ahead ? i < halted : i <= halted); ++i) {
                 Block& b = blocks[i];
                 if (!b.recurrent() && (!rerouted || i != next || ahead)) finishAttention(b, run.attending[i]);
@@ -3271,6 +3296,12 @@ namespace {
             ageUses(count);
         }
         std::ranges::copy(run.state, state);
+        {
+            const Timer timer(counters.headSeconds);
+            const auto  span = probe.part(timeline::Segment::head);
+            countProgram(waitFor(running));
+        }
+        for (std::size_t t = 0; t < count && headInPass(count); ++t) std::swap(scores[t], run.scores[t]);
         counters.cacheSlots = static_cast<std::uint32_t>(cache.slots());
         counters.cacheUsed  = static_cast<std::uint32_t>(cache.used());
         countStorageReads();
@@ -4481,7 +4512,8 @@ namespace {
         };
         // The head is the largest matrix, read once for all the tokens. The device computes it while the host does the accounts of the pass.
         const auto       u         = [](std::size_t v) { return static_cast<std::uint32_t>(v); };
-        const bool       headAhead = together && head.onDevice.valid() && count * (g.dim + g.vocabulary) <= deviceScratchFloats;
+        const bool       inPass    = together && headInPass(count);
+        const bool       headAhead = together && !inPass && head.onDevice.valid() && count * (g.dim + g.vocabulary) <= deviceScratchFloats;
         compute::Program heads;
         execution::Ticket headsSent;
         const auto        startHead = [&](const float* from) {
@@ -4498,7 +4530,8 @@ namespace {
             headsSent = device->submit(heads);
         };
         if (together) {
-            passOnDevice(count, state.get(), startHead);
+            if (logitsOut->size() < count) logitsOut->resize(count);
+            passOnDevice(count, state.get(), startHead, *logitsOut);
             if (headAhead) {
                 const Timer timer(counters.headSeconds);
                 const auto  span = probe.part(timeline::Segment::head);
@@ -4541,7 +4574,7 @@ namespace {
         if (logitsOut == nullptr) return true;
 
         journal.tokens = count;
-        if (headAhead) return true;
+        if (headAhead || inPass) return true;
         const Timer        timer(counters.headSeconds);
         const auto         span = probe.part(timeline::Segment::head);
         std::vector<float> all(count * g.vocabulary);
