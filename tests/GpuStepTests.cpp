@@ -125,9 +125,9 @@ std::vector<std::uint16_t> halves(std::mt19937& random, std::size_t count, float
 }
 
 /// Three tokens of a GDP mixer between its projections and its output projection, in one program, then on the CPU; then the three in one step.
-void gdpMixer(lm::compute::Device& device, std::uint32_t keyDim, std::uint32_t valueDim) {
+void gdpMixer(lm::compute::Device& device, std::uint32_t keyDim, std::uint32_t valueDim, std::uint32_t updates = 3) {
     using namespace lm::kernels;
-    constexpr std::uint32_t heads = 5, updates = 3, tokens = 3;
+    constexpr std::uint32_t heads = 5, tokens = 3;
     const std::uint32_t q = heads * keyDim, k = q * updates, v = heads * valueDim * updates, channels = q + k + v;
     const std::uint32_t out = heads * valueDim, decays = heads * (1 + updates);
     std::mt19937 random(31);
@@ -1325,6 +1325,7 @@ const Scenario gpuGdpMixer{"A GDP mixer in one GPU program computes what the CPU
         then("the convolution, the recurrence and the gate give the values of the CPU kernels, the state staying on the adapter", [&] {
             onEveryAdapter([](lm::compute::Device& device) { gdpMixer(device, 24, 40); });
             onEveryAdapter([](lm::compute::Device& device) { gdpMixer(device, 128, 64); });   // those of Nano, which the subgroups of a device may share
+            onEveryAdapter([](lm::compute::Device& device) { gdpMixer(device, 256, 64, 2); });   // another shape for the same shader
         });
     });
 }};

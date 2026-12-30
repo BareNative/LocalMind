@@ -5,14 +5,18 @@
 // LocalMind — shaders
 // Role: gdp_recur.comp for a device of known subgroups: a subgroup holds four rows of a head's memory in its registers, over all the tokens.
 // Thread: GPU invocations (one subgroup per workgroup) | Alloc: none
-// LLM: The sums go by the reductions of the subgroup: not the bits of gdp_recur.comp, but those of a token never depend on the tokens given with it, one alone included (docs/adr/0108). keyDim is a multiple of the subgroup, at most eight times; valueDim a multiple of 4
+// LLM: The sums go by the reductions of the subgroup: not the bits of gdp_recur.comp, but those of a token never depend on the tokens given with it, one alone included (docs/adr/0108). keyDim is COLUMNS times the subgroup, updates is UPDATES; valueDim a multiple of 4
 
 // gdp_recur.comp gives a row to an invocation, which adds the values of its key one after the other: 1536 invocations on Nano, a fifth of what
 // the R9700 runs at once, each waiting for its own sums, and the whole memory read and written for every update of every token.
+// Here an invocation loads all that a token brings before computing with it, and waits once for it, not for each key, then for each value
+// (docs/adr/0165). No branch may stand between the loads and the sums: the compiler would move each load down to its use.
 #version 460
 #extension GL_KHR_shader_subgroup_arithmetic : require
 layout(local_size_x_id = 4) in;                       // the invocations of a subgroup
 layout(constant_id = 0) const uint HALTABLE = 0u;   // of a program that stops at its flag
+layout(constant_id = 5) const uint COLUMNS = 2u;   // of an invocation: keyDim / its subgroup
+layout(constant_id = 6) const uint UPDATES = 3u;   // of a token: p.updates
 layout(std430, set = 0, binding = 0) readonly buffer Constants { uint w[]; };   // aLog then dtBias, one float per head
 layout(std430, set = 0, binding = 1) buffer Work { float s[]; };
 layout(push_constant) uniform Parameters {   // those of gdp_recur.comp
@@ -48,47 +52,54 @@ float logOnePlus(float x) {
     return log(u) * (x / d);
 }
 
-const uint R = 4u, most = 8u;   // rows of a workgroup, columns of an invocation
+const uint R = 4u;   // rows of a workgroup
 
 void main() {
     if (HALTABLE != 0u && floatBitsToUint(s[0]) != 0u) return;
     const uint first = gl_WorkGroupID.x * R, head = first / p.valueDim, v = first % p.valueDim;
-    const uint lane = gl_SubgroupInvocationID, lanes = gl_WorkGroupSize.x, columns = p.keyDim / lanes;
+    const uint lane = gl_SubgroupInvocationID, lanes = gl_WorkGroupSize.x;
     const uint rowsAt = p.memoryAt + first * p.keyDim + lane;
-    vec4 rows[most];
-    for (uint c = 0u; c < columns; ++c)
+    vec4 rows[COLUMNS];
+    for (uint c = 0u; c < COLUMNS; ++c)
         for (uint r = 0u; r < R; ++r) rows[c][r] = s[rowsAt + r * p.keyDim + c * lanes];
     const float rate = exp(uintBitsToFloat(w[p.parameterOffset + head])), shift = uintBitsToFloat(w[p.parameterOffset + p.heads + head]);
     const float ofQuery = inversesqrt(float(p.keyDim));
 
     for (uint token = 0u; token < p.tokens; ++token) {
         const uint  inputs = token * p.stride, logits = token * p.logitStride;
-        const float t      = s[p.decayAt + logits + head] + shift;
-        const float decay  = exp(-rate * (t <= 20.0 ? logOnePlus(exp(t)) : t));
-        for (uint c = 0u; c < columns; ++c) rows[c] *= decay;
-        for (uint j = 0u; j <= p.updates; ++j) {
-            const uint at = inputs + (j < p.updates ? p.keyAt + (head * p.updates + j) * p.keyDim : p.queryAt + head * p.keyDim) + lane;
-            float key[most];
+        float key[(UPDATES + 1u) * COLUMNS];   // of the updates, then of the query
+        vec4  value[UPDATES];
+        float gate[UPDATES];
+        for (uint j = 0u; j <= UPDATES; ++j) {
+            const uint at = inputs + (j < UPDATES ? p.keyAt + (head * UPDATES + j) * p.keyDim : p.queryAt + head * p.keyDim) + lane;
+            for (uint c = 0u; c < COLUMNS; ++c) key[j * COLUMNS + c] = s[at + c * lanes];
+        }
+        for (uint j = 0u; j < UPDATES; ++j) {
+            const uint at = inputs + p.valueAt + (head * UPDATES + j) * p.valueDim + v;
+            value[j] = vec4(s[at], s[at + 1u], s[at + 2u], s[at + 3u]);
+            gate[j]  = s[p.betaAt + logits + head * UPDATES + j];
+        }
+        const float t     = s[p.decayAt + logits + head] + shift;
+        const float decay = exp(-rate * (t <= 20.0 ? logOnePlus(exp(t)) : t));
+        for (uint c = 0u; c < COLUMNS; ++c) rows[c] *= decay;
+        for (uint j = 0u; j <= UPDATES; ++j) {
             float square = 0.0;
             vec4  read   = vec4(0.0);
-            for (uint c = 0u; c < columns; ++c) key[c] = s[at + c * lanes];
-            for (uint c = 0u; c < columns; ++c) {
-                square += key[c] * key[c];
-                read += rows[c] * key[c];
+            for (uint c = 0u; c < COLUMNS; ++c) {
+                square += key[j * COLUMNS + c] * key[j * COLUMNS + c];
+                read += rows[c] * key[j * COLUMNS + c];
             }
             const float inverse = inversesqrt(subgroupAdd(square) + 1e-6);
             read = subgroupAdd(read) * inverse;
-            if (j == p.updates) {
+            if (j == UPDATES) {
                 if (lane < R) s[p.readAt + token * p.heads * p.valueDim + first + lane] = roundBf16(read[lane] * ofQuery);
                 break;
             }
-            const uint  valuesAt = inputs + p.valueAt + (head * p.updates + j) * p.valueDim + v;
-            const vec4  value    = vec4(s[valuesAt], s[valuesAt + 1u], s[valuesAt + 2u], s[valuesAt + 3u]);
-            const float beta     = 1.0 / (1.0 + exp(-s[p.betaAt + logits + head * p.updates + j]));
-            const vec4  residue  = beta * (value - read) * inverse;
-            for (uint c = 0u; c < columns; ++c) rows[c] += residue * key[c];
+            const float beta    = 1.0 / (1.0 + exp(-gate[j]));
+            const vec4  residue = beta * (value[j] - read) * inverse;
+            for (uint c = 0u; c < COLUMNS; ++c) rows[c] += residue * key[j * COLUMNS + c];
         }
     }
-    for (uint c = 0u; c < columns; ++c)
+    for (uint c = 0u; c < COLUMNS; ++c)
         for (uint r = 0u; r < R; ++r) s[rowsAt + r * p.keyDim + c * lanes] = rows[c][r];
 }

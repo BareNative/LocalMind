@@ -183,3 +183,4 @@ qui suit les choix existants n'en demande pas.
 | [0162](0162-croiser-plusieurs-lignes-de-tuiles-dans-les-produits-d-un-prompt.md) | Croiser plusieurs lignes de tuiles dans les produits d'un prompt | proposée |
 | [0163](0163-lire-les-poids-et-les-entrees-par-lignes-de-cache-entieres.md) | Lire les poids et les entrées par lignes de cache entières | proposée |
 | [0164](0164-decoder-les-experts-d-un-prompt-par-quatre.md) | Décoder les experts d'un prompt par quatre et lire plusieurs tours d'avance | proposée |
+| [0165](0165-lire-d-avance-ce-qu-un-jeton-apporte-a-la-recurrence.md) | Lire d'avance tout ce qu'un jeton apporte à la récurrence GDP | proposée |
