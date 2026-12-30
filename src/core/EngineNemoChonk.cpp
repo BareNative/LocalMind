@@ -2447,7 +2447,8 @@ namespace {
                 normed = queryQuantAt;
             }
             const std::uint32_t asked = indexHeads * indexDim;
-            eachSelecting([&](std::uint32_t t) { program.matvec(b.indexQuery.onDevice, normed + t * dim, indexQueryAt + t * asked, true); });
+            // In the order of the reference: the products that reorder their sums save 2 % more of a prompt, and changed an answer.
+            program.matmat(b.indexQuery.onDevice, normed + first * dim, indexQueryAt + first * asked, selecting, 0, 0, woven, true);
             program.fakeQuantFp8(indexQueryAt + first * asked, indexQueryAt + first * asked, selecting * asked, indexDim);
             eachSelecting([&](std::uint32_t t) { program.indexerScores(b.indexAt, positionsOf(t), indexQueryAt + t * asked, headAt + t * indexHeads, indexHeads, indexDim, headScale, scoresAt + t * capacity); });
             eachSelecting([&](std::uint32_t t) { program.topK(scoresAt + t * capacity, positionsOf(t), topK, topScratchAt + t * topRoom, pickedAt + t * topK); });
