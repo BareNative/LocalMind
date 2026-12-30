@@ -180,3 +180,4 @@ qui suit les choix existants n'en demande pas.
 | [0159](0159-lire-les-premiers-resultats-d-un-programme-avant-sa-fin.md) | Lire les premiers résultats d'un programme avant sa fin | proposée |
 | [0160](0160-calculer-les-scores-dans-le-programme-de-la-passe.md) | Calculer les scores dans le programme de la passe | proposée |
 | [0161](0161-envoyer-une-fois-les-plongements-d-un-prompt.md) | Envoyer une seule fois les plongements d'un prompt | proposée |
+| [0162](0162-croiser-plusieurs-lignes-de-tuiles-dans-les-produits-d-un-prompt.md) | Croiser plusieurs lignes de tuiles dans les produits d'un prompt | proposée |

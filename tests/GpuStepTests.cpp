@@ -1666,8 +1666,8 @@ void productsOfSeveralTokens(lm::compute::Device& device) {
 void reorderedProducts(lm::compute::Device& device) {
     using namespace lm::kernels;
     using lm::compute::Program;
-    // Rows that end inside a workgroup of sixteen, and a matrix that an adapter with small bindings cuts in runs of rows.
-    constexpr std::uint32_t columns = 192, most = 230, inputStride = columns + 8, rowsOf[2] = {201, 6000};
+    // Rows that end inside a workgroup of 48, a matrix that an adapter with small bindings cuts in runs of rows, and one too short for such a workgroup.
+    constexpr std::uint32_t columns = 192, most = 230, inputStride = columns + 8, rowsOf[3] = {201, 6000, 40};
     if (device.reorderedProducts()) std::printf("GPU cooperative matrices on %s\n", device.name().c_str());
     std::mt19937 random(73);
     std::vector<float> x(std::size_t{inputStride} * most);
@@ -1703,7 +1703,13 @@ void reorderedProducts(lm::compute::Device& device) {
             const auto row = [](const std::vector<float>& of, std::uint32_t token, std::uint32_t stride) { return std::span(of).subspan(std::size_t{token} * stride, stride); };
             const auto same = [](std::span<const float> a, std::span<const float> b) { return a.size() == b.size() && std::memcmp(a.data(), b.data(), a.size_bytes()) == 0; };
 
-            const auto         all = products(0, most, 5, false, true);
+            const auto measured = device.productRows(k);
+            expect(measured == 16 || measured == 48 || (measured == 0 && (k == 2 || !device.reorderedProducts())), "the device says how many rows a workgroup computes");   // some have none for whole numbers alone
+            device.tallProducts(false);
+            const auto low = products(0, most, 5, false, true);
+            device.tallProducts(true);
+            const auto all = products(0, most, 5, false, true);
+            expect(same(low, all), "sixteen rows or 48 together give the same bits");
             std::vector<float> expected(std::size_t{rows + 5} * most, 0.0F);
             for (std::uint32_t t = 0; t < most; ++t) {
                 if (k != 1) matvecBf16(weights.data(), rows, columns, x.data() + std::size_t{t} * inputStride, expected.data() + std::size_t{t} * (rows + 5));
@@ -1746,6 +1752,7 @@ void reorderedProducts(lm::compute::Device& device) {
             expect(same(products(0, most, 5, true, true), rounded), "rounded in the step as roundBf16 rounds");
             for (const std::uint32_t some : {128U, 77U, rows - 3}) {   // the drafter chooses among the first tokens of the vocabulary
                 if (k == 1) break;   // which no FP8 matrix holds
+                if (some > rows) continue;
                 std::vector<float>      few(some + 1), whole(rows);
                 Program                 program;
                 program.upload(x.data(), xAt, columns);
