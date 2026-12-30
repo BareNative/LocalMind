@@ -438,10 +438,18 @@ void sparseAttention(lm::compute::Device& device) {
             program.sparseAttend(queriesAt, keyRows, valueRows, all ? lm::compute::Program::everyPosition : selectedAt, count, all ? count : positions, heads, width, besideAt + t * heads * (positions + 1), outsAt + t * heads * width);
         program.abreast(beside);
         program.download(outsAt, gotBeside.data(), beside * heads * width);
-        device.run(program);
-        bool same = true;
-        for (std::uint32_t t = 0; t < beside; ++t) same = same && std::equal(got.begin(), got.end(), gotBeside.begin() + static_cast<std::ptrdiff_t>(t * got.size()));
-        expect(same, "and has the same bits among others side by side");
+        // Whether it weighs their values for one head at a time or for four, wherever the device was told to begin (docs/adr/0171).
+        const std::uint32_t usual = device.fourHeadsFrom();
+        for (const std::uint32_t from : {usual, 1U, UINT32_MAX}) {
+            device.weighFourHeadsFrom(from);
+            std::ranges::fill(gotBeside, 0.0F);
+            device.run(program);
+            bool same = true;
+            for (std::uint32_t t = 0; t < beside; ++t) same = same && std::equal(got.begin(), got.end(), gotBeside.begin() + static_cast<std::ptrdiff_t>(t * got.size()));
+            expect(same, "and has the same bits among others side by side");
+            expect(usual == 0 || device.fourHeadsFrom() == from, "the device says from how many it weighs four heads together");
+        }
+        device.weighFourHeadsFrom(usual);
     }
 }
 

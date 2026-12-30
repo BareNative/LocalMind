@@ -189,3 +189,4 @@ qui suit les choix existants n'en demande pas.
 | [0168](0168-copier-les-experts-choisis-des-que-le-routeur-a-repondu.md) | Copier les experts choisis dès que le routeur a répondu | proposée |
 | [0169](0169-remplir-les-caches-pendant-les-premieres-requetes.md) | Remplir les caches pendant les premières requêtes | proposée |
 | [0170](0170-choisir-chaque-optimisation-selon-le-materiel.md) | Choisir chaque optimisation selon le matériel | proposée |
+| [0171](0171-mesurer-a-partir-de-combien-de-jetons-peser-quatre-tetes.md) | Mesurer à partir de combien de jetons peser quatre têtes | proposée |

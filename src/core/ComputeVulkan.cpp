@@ -1186,6 +1186,8 @@ const std::uint32_t groupedCoopmatFoursCode[] = {
         bool          canPairExperts() const override { return groupedFoursStep.pipeline != VK_NULL_HANDLE && quantize; }   // the others do not go through these products
         void          pairExperts(bool wanted) override { pairs = wanted; }
         void          tallProducts(bool wanted) override { std::ranges::fill(tallOf, wanted); }
+        std::uint32_t fourHeadsFrom() const override { return attendStep.pipeline == VK_NULL_HANDLE ? 0 : fillingTokens; }
+        void          weighFourHeadsFrom(std::uint32_t attentions) override { fillingTokens = std::max(attentions, 1U); }
         std::uint32_t productRows(int format) const override { return coopmatStep[format].pipeline == VK_NULL_HANDLE ? 0 : tallOf[format] ? tallRows : 16; }
         bool          pairsExperts() const override { return pairs && canPairExperts(); }
         bool          imposesRoutes() const override { return true; }
@@ -3643,7 +3645,7 @@ const std::uint32_t groupedCoopmatFoursCode[] = {
         StepShader                       widerStep[3][3];            // the first three again, for more than 16 rows and 32 tokens per workgroup: 16 and 64, tallRows and 32, tallRows and 64
         bool                             tallOf[3] = {true, true, true};   // BF16, FP8, whole numbers: whether a workgroup of those computes tallRows rows; measureTiles() found out
         static constexpr std::uint32_t   tallRows = 32;              // a multiple of 16; more hold too many registers for a gain (docs/adr/0162)
-        static constexpr std::uint32_t   fillingTokens = 32;         // attentions side by side from which their values are weighed for four heads at a time (docs/adr/0166)
+        std::uint32_t                    fillingTokens = 32;         // attentions side by side from which their values are weighed for four heads at a time, until an engine measures it (docs/adr/0171)
         static constexpr std::uint32_t   groupsAhead = 4;            // groups of 32 columns of an expert that a workgroup reads together, where its sizes are multiples of them; eight gain nothing more (docs/adr/0164)
         static constexpr std::uint32_t   tallAhead = 4;              // tiles of BF16, or pairs of tiles of bytes, that such a workgroup loads together: a line of cache of the weights (docs/adr/0163)
         bool                             pairs = true;   // whether grouped_coopmat decodes its weights together, where it can
