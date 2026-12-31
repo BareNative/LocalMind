@@ -7,6 +7,7 @@ Ce que LocalMind choisit selon la machine, comment, et ce qui ne l'est pas encor
 | Choix | API | Pour l'imposer | ADR |
 |---|---|---|---|
 | Nombre de jetons à partir duquel une tuile est utile | Vulkan | `LOCALMIND_TILES_FROM` | [0076](../adr/0076-prompts-vulkan-par-tuiles-a-ordre-garde.md) |
+| Matrices coopératives, ou tuiles et produits jeton par jeton ; change les réponses, donc mesurées une fois par processus, et abandonnées seulement si elles sont une fois et demie plus lentes | Vulkan | `LOCALMIND_NO_COOPMAT` | [0128](../adr/0128-calculer-les-experts-d-un-prompt-par-les-matrices-cooperatives.md), [0182](../adr/0182-mesurer-les-matrices-cooperatives.md) |
 | 16 ou 32 lignes par groupe dans les produits d'un prompt, avec la lecture par lignes de cache | Vulkan | aucun moyen pour l'utilisateur | [0162](../adr/0162-croiser-plusieurs-lignes-de-tuiles-dans-les-produits-d-un-prompt.md), [0163](../adr/0163-lire-les-poids-et-les-entrees-par-lignes-de-cache-entieres.md) |
 | Experts d'un prompt décodés ensemble ou un à la fois | Vulkan | `--paired-experts` | [0140](../adr/0140-decoder-les-poids-d-un-expert-deux-par-deux.md), [0164](../adr/0164-decoder-les-experts-d-un-prompt-par-quatre.md) |
 | Experts absents de la carte : calculés par le processeur, ou lus par la carte dans l'arène | Vulkan, HIP | `--missing-experts` | [0101](../adr/0101-calculer-les-experts-absents-sur-la-carte.md) |
@@ -35,7 +36,6 @@ Toutes viennent de la Radeon AI PRO R9700, sauf mention contraire.
 
 | Choix | Ce qui décide | Pour l'imposer | Niveau visé | ADR |
 |---|---|---|---|---|
-| Matrices coopératives au lieu des tuiles | l'extension est là | `LOCALMIND_NO_COOPMAT` | au chargement | [0128](../adr/0128-calculer-les-experts-d-un-prompt-par-les-matrices-cooperatives.md) |
 | Positions de l'attention creuse gardées sur la carte | mémoire laissée aux experts | `--context` | aucun : la place prise se calcule | [0176](../adr/0176-garder-plus-de-positions-sur-la-carte.md) |
 | Matrices BF16 du tronc arrondies sur six bits au lieu de huit | la carte a des matrices coopératives pour elles | `--six-bit-trunk` ; change les réponses | aucun : une mesure ferait dépendre les réponses de la charge | [0175](../adr/0175-arrondir-sur-six-bits-par-defaut.md) |
 | Lignes d'une matrice par groupe | fabricant et type de carte | `--rows-per-group` ; la recherche peut le changer | au chargement | [0075](../adr/0075-une-ligne-par-groupe-sur-les-cartes-amd-dediees.md) |

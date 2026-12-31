@@ -295,6 +295,8 @@ namespace {
                 .set("fourHeadsFrom", device && device->fourHeadsFrom() != UINT32_MAX ? device->fourHeadsFrom() : 0U)
                 .set("sharedKeysFrom", device && device->sharedKeysFrom() != UINT32_MAX ? device->sharedKeysFrom() : 0U)
                 .set("attentionMeasured", attentionTimes)
+                .set("cooperativeMatrices", device && device->reorderedProducts())
+                .set("matricesMeasured", Json::object().set("matrixSeconds", device ? device->matricesMeasured().first : 0.0).set("otherSeconds", device ? device->matricesMeasured().second : 0.0))
                 .set("wideRecurrence", device && device->spreadsRecurrence())
                 .set("recurrenceMeasured", Json::object().set("wideSeconds", recurredWide).set("rowByRowSeconds", recurredByRow))
                 .set("missingExpertsMeasured", Json::object().set("processorSeconds", missedByProcessor).set("linkSeconds", missedOverLink))
