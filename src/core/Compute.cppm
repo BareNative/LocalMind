@@ -449,6 +449,12 @@ public:
     /// Has them do so, where they can, in the programs recorded from now on. They do until told not to.
     virtual void          pairExperts(bool) {}
     virtual bool          pairsExperts() const { return false; }
+    /// Whether the recurrence of a GDP mixer (Program::gdpRecur) can be spread over whole subgroups: other bits, much faster where a card is large
+    /// (docs/adr/0108). It is, where the shapes allow it, until told not to.
+    virtual bool          canSpreadRecurrence() const { return false; }
+    /// Has the programs recorded from now on do so or not. The choice holds for the states it computes: never between two tokens of a text.
+    virtual void          spreadRecurrence(bool) {}
+    virtual bool          spreadsRecurrence() const { return false; }
     /// The rows that a workgroup of the reordered matmat() computes together, for a matrix of BF16 (0), of FP8 (1) of whole numbers on a byte (2)
     /// or on six bits (3) that has as many: what the device was measured to do faster, the same bits either way (docs/adr/0162). 0: no such products.
     virtual std::uint32_t productRows(int) const { return 0; }

@@ -295,6 +295,8 @@ namespace {
                 .set("fourHeadsFrom", device && device->fourHeadsFrom() != UINT32_MAX ? device->fourHeadsFrom() : 0U)
                 .set("sharedKeysFrom", device && device->sharedKeysFrom() != UINT32_MAX ? device->sharedKeysFrom() : 0U)
                 .set("attentionMeasured", attentionTimes)
+                .set("wideRecurrence", device && device->spreadsRecurrence())
+                .set("recurrenceMeasured", Json::object().set("wideSeconds", recurredWide).set("rowByRowSeconds", recurredByRow))
                 .set("missingExpertsMeasured", Json::object().set("processorSeconds", missedByProcessor).set("linkSeconds", missedOverLink))
                 .set("promptChunk", static_cast<std::uint64_t>(chunkOfPrompt(groups())))
                 .set("groupedTokens", static_cast<std::uint64_t>(groups() ? groupedTokens : 0))
@@ -331,6 +333,8 @@ namespace {
         void                      settlePairedExperts(std::optional<bool> asked);
         /// Times the attention of a prompt with its values weighed for one head and for four, and sets from how many tokens four are faster (docs/adr/0171).
         void                      settleAttention();
+        /// Has the device spread the recurrence over its subgroups, or not: where the choice is open, by a measurement.
+        void                      settleRecurrence(int adapter);
         /// From how many tokens side by side a way of the device that only pays when they fill it is the faster one, halved from `most` while it wins;
         /// `record` appends their steps, `from` sets the threshold of the device, left at what was found.
         template <class Record, class From>
@@ -865,6 +869,7 @@ namespace {
         std::vector<std::uint32_t>                        arenaSlots;    // and what the device calls them; empty when it cannot read there
         MissingExperts                                    missingExperts = MissingExperts::processor;   // never `automatic` once loaded
         double                                            decodedByPairs = 0, decodedOneByOne = 0;       // seconds measured at load; 0: not measured
+        double                                            recurredWide = 0, recurredByRow = 0;           // the same, of a token in the recurrences of a layer
         Json                                              attentionTimes = Json::array();                 // seconds measured at load, for each number of tokens
         double                                            missedByProcessor = 0, missedOverLink = 0;    // seconds measured at load; 0: not measured
         /// An expert of the arena that goes to a slot of the device; `back`: what the slot held takes its block.
@@ -1276,6 +1281,47 @@ namespace {
                 program.abreast(tokens);
             }, sharing);
         }
+    }
+
+    void NemoChonk::settleRecurrence(int adapter) {
+        if (!device || !device->canSpreadRecurrence()) return;
+        if (const auto asked = util::env("LOCALMIND_WIDE_RECURRENCE"); !asked.empty()) return device->spreadRecurrence(asked != "0");
+        // Beside the cooperative matrices it always was the faster by far: their answers stay what they are (docs/adr/0108).
+        const auto block = std::ranges::find_if(blocks, [](const Block& b) { return b.recurrent() && b.decayParameters.valid(); });
+        if (device->reorderedProducts() || block == blocks.end()) return;
+        // The two do not give the same bits. One measurement holds for the process, so that every engine of it answers alike.
+        static std::mutex                                              access;
+        static std::map<std::string, std::pair<double, double>>        measured;
+        const std::string                                              of = device->name() + "/" + std::to_string(adapter) + "/" + std::to_string(g.heads) + "x" + std::to_string(g.keyDim) + "x" + std::to_string(g.valueDim) + "x" + std::to_string(g.updates);
+        const std::lock_guard                                          lock(access);
+        auto                                                           known = measured.find(of);
+        if (known == measured.end()) {
+            const auto          u = [](std::size_t v) { return static_cast<std::uint32_t>(v); };
+            const std::uint32_t memory = u(memorySize()), all = u(channels(*block)), logits = u(g.heads * (1 + g.updates)), row = u(g.heads * g.valueDim);
+            const std::size_t   room   = deviceScratchFloats > memory ? (deviceScratchFloats - memory) / (std::size_t{all} + logits + row) : 0;
+            const auto          tokens = u(std::min<std::size_t>(room, 32));   // of a prompt
+            constexpr std::uint32_t      repeats  = 4;
+            const compute::Address       memoryAt = deviceScratch, inputsAt = memoryAt + memory, logitsAt = inputsAt + tokens * all, readAt = logitsAt + tokens * logits;
+            const std::vector<float>     zeros(memory, 0.0F), inputs(std::size_t{tokens} * (std::size_t{all} + logits), 0.5F);
+            const compute::GdpSizes      sizes{u(g.heads), u(g.keyDim), u(g.valueDim), u(g.updates)};
+            compute::Program             program;
+            program.upload(zeros.data(), memoryAt, memory);
+            program.upload(inputs.data(), inputsAt, u(inputs.size()));
+            for (std::uint32_t again = 0; again < repeats; ++again)
+                program.gdpRecur(block->decayParameters, sizes, memoryAt, inputsAt, inputsAt + u(block->wq.rows), inputsAt + u(block->wq.rows + block->wk.rows), logitsAt, readAt, tokens, all, logits);
+            const auto timed = [&](bool wide) {
+                device->spreadRecurrence(wide);
+                const double began = util::seconds();
+                device->run(program);
+                return (util::seconds() - began) / repeats;
+            };
+            // No room for a token: not measured, and as binding for the engines that follow.
+            const auto times = tokens == 0 ? trials::Times{} : trials::against([&] { return timed(true); }, [&] { return timed(false); });
+            known            = measured.emplace(of, std::pair{times.first, times.second}).first;
+        }
+        std::tie(recurredWide, recurredByRow) = known->second;
+        // Twice as fast at least: near a tie, the answers would change from one load to the next for nothing.
+        device->spreadRecurrence(recurredWide > 0 && 2 * recurredWide <= recurredByRow);
     }
 
     std::pair<double, double> NemoChonk::timePairedExperts() {
@@ -1855,6 +1901,7 @@ namespace {
         settleMissingExperts(options.missingExperts);
         settlePairedExperts(options.pairedExperts);
         settleAttention();
+        settleRecurrence(options.gpu);
         if (options.expertArenaForDevice && store && missingExperts != MissingExperts::inPlace) {   // the device does not read there: that memory is better used elsewhere
             store.reset();
             arenaSlots.clear();

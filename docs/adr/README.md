@@ -197,3 +197,4 @@ qui suit les choix existants n'en demande pas.
 | [0176](0176-garder-plus-de-positions-sur-la-carte.md) | Garder plus de positions sur la carte quand elle a de la place | proposée |
 | [0177](0177-noter-les-positions-pour-64-jetons-a-la-fois.md) | Noter les positions pour 64 jetons à la fois | proposée |
 | [0178](0178-enregistrer-d-avance-la-longue-passe-d-un-passage-recopie.md) | Enregistrer d'avance la longue passe d'un passage recopié | proposée |
+| [0179](0179-choisir-la-recurrence-etalee-sans-les-matrices-cooperatives.md) | Choisir la récurrence étalée sans les matrices coopératives | proposée |

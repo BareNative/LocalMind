@@ -12,6 +12,7 @@ Ce que LocalMind choisit selon la machine, comment, et ce qui ne l'est pas encor
 | Experts absents de la carte : calculés par le processeur, ou lus par la carte dans l'arène | Vulkan, HIP | `--missing-experts` | [0101](../adr/0101-calculer-les-experts-absents-sur-la-carte.md) |
 | Experts absents lus par la carte elle-même, ou copiés par des fils du processeur pendant qu'elle calcule | Vulkan | `LOCALMIND_COURIER` | [0174](../adr/0174-copier-les-experts-absents-pendant-que-la-carte-calcule.md) |
 | Attention éparse d'un prompt : nombre de jetons à partir duquel peser quatre têtes ensemble | Vulkan | `LOCALMIND_FOUR_HEADS_FROM` | [0166](../adr/0166-calculer-l-attention-eparse-par-quatre-tetes.md), [0171](../adr/0171-mesurer-a-partir-de-combien-de-jetons-peser-quatre-tetes.md) |
+| Récurrence des mixeurs GDP étalée sur les sous-groupes, ou une ligne par invocation ; change les réponses, donc mesurée une fois par processus, et seulement sans matrices coopératives | Vulkan | `LOCALMIND_WIDE_RECURRENCE` | [0179](../adr/0179-choisir-la-recurrence-etalee-sans-les-matrices-cooperatives.md) |
 | Attention éparse d'un prompt : nombre de jetons à partir duquel noter les positions pour 64 jetons à la fois | Vulkan | `LOCALMIND_SHARED_KEYS_FROM` | [0177](../adr/0177-noter-les-positions-pour-64-jetons-a-la-fois.md) |
 
 Ces mesures ont la même forme (`lm.trials`) : un tour pour réveiller la carte, puis les deux voies en alternance, le meilleur temps de chacune, jusqu'à trois tours d'accord à 5 % près, seize au plus. Chaque choix garde sa propre marge.

@@ -1365,6 +1365,13 @@ const Scenario gpuGdpMixer{"A GDP mixer in one GPU program computes what the CPU
     given("every Vulkan adapter and three tokens of random projections", [&] {
         then("the convolution, the recurrence and the gate give the values of the CPU kernels, the state staying on the adapter", [&] {
             onEveryAdapter([](lm::compute::Device& device) { gdpMixer(device, 24, 40); });
+            onEveryAdapter([](lm::compute::Device& device) {   // the recurrence of a row at a time, where the others may take the one of the subgroups
+                device.spreadRecurrence(false);
+                expect(!device.spreadsRecurrence(), "a device told not to spread its recurrence does not");
+                gdpMixer(device, 128, 64);
+                device.spreadRecurrence(true);
+                expect(device.spreadsRecurrence() == device.canSpreadRecurrence(), "and does again when told to, where it can");
+            });
             onEveryAdapter([](lm::compute::Device& device) { gdpMixer(device, 128, 64); });   // those of Nano, which the subgroups of a device may share
             onEveryAdapter([](lm::compute::Device& device) { gdpMixer(device, 256, 64, 2); });   // another shape for the same shader
         });
