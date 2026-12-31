@@ -3226,7 +3226,7 @@ namespace {
         const bool lately = keepsRead && !promptTokens;
         for (const auto e : order)
             if (lately) recent[layer * g.experts + e] += routes::recentUse;
-        if (recorder) recorder->use(layer, order, lately);
+        if (recorder) recorder->use(layer, order, lately, !promptTokens);
     }
 
     void NemoChonk::ageUses(std::size_t count) {
@@ -3341,7 +3341,7 @@ namespace {
         const auto            mixed = frame.floats(g.latent);
         if (!b.drafter) {
             for (std::size_t k = 0; k < g.expertsPerToken; ++k) ++usage[static_cast<std::size_t>(b.moeIndex)][order[k]];
-            if (recorder) recorder->use(static_cast<std::size_t>(b.moeIndex), order);
+            if (recorder) recorder->use(static_cast<std::size_t>(b.moeIndex), order, false, !promptTokens);
         }
         kernels::mixOutputs(weight.data(), outputs.data(), g.expertsPerToken, g.latent, mixed.data());
         if (!b.drafter) {
@@ -4446,7 +4446,7 @@ namespace {
 
         for (std::size_t t = 0; t < count; ++t) {
             for (const auto e : orders[t]) ++usage[layer][e];
-            if (recorder) recorder->use(layer, orders[t]);
+            if (recorder) recorder->use(layer, orders[t], false, !promptTokens);
         }
         counters.expertReads += uses;
         counters.expertBytes += uses * bytesPerExpert();
