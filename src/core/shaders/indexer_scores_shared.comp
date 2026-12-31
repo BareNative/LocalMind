@@ -1,0 +1,65 @@
+// SPDX-License-Identifier: EUPL-1.2
+// Author: Ambroise Leclerc
+// Created: 2026-12-31
+//
+// LocalMind — shaders
+// Role: indexer_scores.comp for the tokens of a prompt: 64 of them score the same 16 positions together, whose keys are read and decoded once.
+// Thread: GPU invocations (one token each, 64 per workgroup) | Alloc: none
+// LLM: The bits of indexer_scores.comp: the same sums in the same order, whatever the tokens beside. At most 4 heads, keys of a multiple of 16 values
+
+#version 450
+layout(local_size_x = 64) in;
+layout(constant_id = 0) const uint HALTABLE = 0u;   // of a program that stops at its flag
+layout(std430, set = 0, binding = 1) restrict writeonly buffer Work { uint s[]; };   // floats as their bits
+layout(std430, set = 0, binding = 1) restrict readonly buffer Read { uint r[]; };    // the same words: what is written here is read by later steps only
+layout(push_constant) uniform Parameters {   // those of indexer_scores.comp
+    uint positions;
+    uint heads;
+    uint width;
+    uint codesAt;
+    uint scalesAt;
+    uint queryAt;
+    uint weightsAt;
+    uint outputAt;
+    float headScale;
+    uint queryStride;
+    uint weightsStride;
+    uint outputStride;
+    uint more;
+    uint tokens;
+} p;
+const uint ROWS = 16u, VALUES = 16u;   // the positions of a workgroup, and the values of a key it takes at once
+float load(uint at) { return uintBitsToFloat(r[at]); }
+float e4m3(uint code) {
+    const uint magnitude = code & 0x7Fu;
+    const uint bits = magnitude < 8u ? floatBitsToUint(float(magnitude) * 0.001953125) : (magnitude << 20u) + (120u << 23u);
+    return uintBitsToFloat(bits | ((code & 0x80u) << 24u));
+}
+
+void main() {
+    if (HALTABLE != 0u && r[0] != 0u) return;
+    const uint token = gl_WorkGroupID.y * 64u + gl_LocalInvocationID.x, firstRow = gl_WorkGroupID.x * ROWS;
+    if (token >= p.tokens) return;
+    const uint last = p.positions + (p.tokens - 1u) * p.more, mine = p.positions + token * p.more;
+    const uvec4 queryAt = p.queryAt + token * p.queryStride + min(uvec4(0u, 1u, 2u, 3u), uvec4(p.heads - 1u)) * p.width;
+    float scale[ROWS];
+    for (uint row = 0u; row < ROWS; ++row) scale[row] = load(p.scalesAt + min(firstRow + row, last - 1u));
+    vec4 dots[ROWS];
+    for (uint row = 0u; row < ROWS; ++row) dots[row] = vec4(0.0);
+    for (uint first = 0u; first < p.width; first += VALUES) {
+        vec4 q[VALUES];
+        for (uint i = 0u; i < VALUES; ++i) q[i] = vec4(load(queryAt.x + first + i), load(queryAt.y + first + i), load(queryAt.z + first + i), load(queryAt.w + first + i));
+        for (uint row = 0u; row < ROWS; ++row) {
+            const uint at = p.codesAt + min(firstRow + row, last - 1u) * (p.width / 4u) + first / 4u;
+            const uvec4 codes = uvec4(r[at], r[at + 1u], r[at + 2u], r[at + 3u]);
+            for (uint i = 0u; i < VALUES; ++i) dots[row] += q[i] * (e4m3((codes[i / 4u] >> (8u * (i % 4u))) & 0xFFu) * scale[row]);
+        }
+    }
+    vec4 weight = vec4(0.0);
+    for (uint h = 0u; h < p.heads; ++h) weight[h] = load(p.weightsAt + token * p.weightsStride + h) * p.headScale;
+    for (uint row = 0u; row < ROWS && firstRow + row < mine; ++row) {
+        float score = 0.0;
+        for (uint h = 0u; h < p.heads; ++h) score += weight[h] * max(0.0, dots[row][h]);
+        s[p.outputAt + token * p.outputStride + firstRow + row] = floatBitsToUint(score);
+    }
+}

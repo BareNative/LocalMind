@@ -171,6 +171,9 @@ const std::uint32_t groupedCoopmatFoursCode[] = {
     const std::uint32_t indexerScoresCode[] = {
 #include "indexer_scores.spv.inc"
     };
+    const std::uint32_t indexerScoresSharedCode[] = {
+#include "indexer_scores_shared.spv.inc"
+    };
     const std::uint32_t layerNormCode[] = {
 #include "layer_norm.spv.inc"
     };
@@ -553,6 +556,7 @@ const std::uint32_t groupedCoopmatFoursCode[] = {
             stepPipeline(fp8RowsCode, sizeof fp8RowsCode, rowsStep);
             stepPipeline(layerNormCode, sizeof layerNormCode, layerStep);
             stepPipeline(indexerScoresCode, sizeof indexerScoresCode, scoreStep);
+            stepPipeline(indexerScoresSharedCode, sizeof indexerScoresSharedCode, sharedScoreStep);
             stepPipeline(topKCode, sizeof topKCode, topStep);
             stepPipeline(sparseAttendCode, sizeof sparseAttendCode, attendStep);
             stepPipeline(routeCode, sizeof routeCode, routeStep);
@@ -783,7 +787,7 @@ const std::uint32_t groupedCoopmatFoursCode[] = {
                 if (spare->event != VK_NULL_HANDLE) vkDestroyEvent(device, spare->event, nullptr);
             }
             for (auto& store : stores) destroy(store.buffer);
-            for (const StepShader& step : {weaveStep, tileStep[0], tileStep[1], tileStep[2], packStep, coopmatStep[0], coopmatStep[1], coopmatStep[2], coopmatStep[3], recurWideStep, widerStep[3][0], widerStep[3][1], widerStep[3][2], widerStep[0][0], widerStep[0][1], widerStep[0][2], widerStep[1][0], widerStep[1][1], widerStep[1][2], widerStep[2][0], widerStep[2][1], widerStep[2][2], roundStep, quantStep, convolveStep, recurStep, gateStep, mixStep, writeStep, normStep, exactNormStep, activationStep, addStep, rowsStep, layerStep, scoreStep, topStep, attendStep, blockQuantStep, routeStep, mixExpertsStep, expertStep, groupedStep, groupedWideStep, groupedFoursStep, argsStep, matmulStep, encoderAttendStep}) {
+            for (const StepShader& step : {weaveStep, tileStep[0], tileStep[1], tileStep[2], packStep, coopmatStep[0], coopmatStep[1], coopmatStep[2], coopmatStep[3], recurWideStep, widerStep[3][0], widerStep[3][1], widerStep[3][2], widerStep[0][0], widerStep[0][1], widerStep[0][2], widerStep[1][0], widerStep[1][1], widerStep[1][2], widerStep[2][0], widerStep[2][1], widerStep[2][2], roundStep, quantStep, convolveStep, recurStep, gateStep, mixStep, writeStep, normStep, exactNormStep, activationStep, addStep, rowsStep, layerStep, scoreStep, sharedScoreStep, topStep, attendStep, blockQuantStep, routeStep, mixExpertsStep, expertStep, groupedStep, groupedWideStep, groupedFoursStep, argsStep, matmulStep, encoderAttendStep}) {
                 if (step.pipeline != VK_NULL_HANDLE) vkDestroyPipeline(device, step.pipeline, nullptr);
                 if (step.module != VK_NULL_HANDLE) vkDestroyShaderModule(device, step.module, nullptr);
             }
@@ -1218,6 +1222,8 @@ const std::uint32_t groupedCoopmatFoursCode[] = {
         void          tallProducts(bool wanted) override { std::ranges::fill(tallOf, wanted); }
         std::uint32_t fourHeadsFrom() const override { return attendStep.pipeline == VK_NULL_HANDLE ? 0 : fillingTokens; }
         void          weighFourHeadsFrom(std::uint32_t attentions) override { fillingTokens = std::max(attentions, 1U); }
+        std::uint32_t sharedKeysFrom() const override { return sharedScoreStep.pipeline == VK_NULL_HANDLE ? 0 : sharingTokens; }
+        void          shareKeysFrom(std::uint32_t tokens) override { sharingTokens = std::max(tokens, 1U); }
         std::uint32_t productRows(int format) const override { return coopmatStep[format].pipeline == VK_NULL_HANDLE ? 0 : tallOf[format] ? tallRows : 16; }
         bool          pairsExperts() const override { return pairs && canPairExperts(); }
         bool          imposesRoutes() const override { return true; }
@@ -3415,6 +3421,12 @@ const std::uint32_t groupedCoopmatFoursCode[] = {
                 const auto          codes = in(at[0], std::uint64_t{n} * (width / 4)), scales = in(at[1], n), queries = in(at[2], std::uint64_t{heads} * width), weights = in(at[3], heads), out = in(at[4], n);
                 apart(out, {codes, scales, queries, weights});
                 order(recording, {codes, scales, queries, weights}, {out});
+                if (recording.run.tokens >= sharingTokens && heads <= 4 && width % 16 == 0) {   // what indexer_scores_shared.comp takes
+                    constexpr std::uint32_t positions = 16, tokens = 64;   // of a workgroup
+                    dispatchGroups(recording, sharedScoreStep.pipeline, any, {n, heads, width, at[0], at[1], at[2], at[3], at[4], bits(step.epsilon), by[2], by[3], by[4], recording.run.more, recording.run.tokens},
+                                   (std::uint64_t{last} + positions - 1) / positions, (recording.run.tokens + tokens - 1) / tokens);
+                    return;
+                }
                 dispatch(recording, scoreStep.pipeline, any, {n, heads, width, at[0], at[1], at[2], at[3], at[4], bits(step.epsilon), by[2], by[3], by[4], recording.run.more}, last);
                 return;
             }
@@ -4069,6 +4081,7 @@ const std::uint32_t groupedCoopmatFoursCode[] = {
         bool                             tallOf[4] = {true, true, true, true};   // BF16, FP8, whole numbers on one byte, on six bits: whether a workgroup of those computes tallRows rows; measureTiles() found out
         static constexpr std::uint32_t   tallRows = 32;              // a multiple of 16; more hold too many registers for a gain (docs/adr/0162)
         std::uint32_t                    fillingTokens = 32;         // attentions side by side from which their values are weighed for four heads at a time, until an engine measures it (docs/adr/0171)
+        std::uint32_t                    sharingTokens = 16;         // tokens side by side from which positions are scored for 64 of them at once, until an engine measures it (docs/adr/0177)
         static constexpr std::uint32_t   groupsAhead = 4;            // groups of 32 columns of an expert that a workgroup reads together, where its sizes are multiples of them; eight gain nothing more (docs/adr/0164)
         static constexpr std::uint32_t   tallAhead = 4;              // tiles of BF16, or pairs of tiles of bytes, that such a workgroup loads together: a line of cache of the weights (docs/adr/0163)
         bool                             pairs = true;   // whether grouped_coopmat decodes its weights together, where it can
@@ -4081,7 +4094,7 @@ const std::uint32_t groupedCoopmatFoursCode[] = {
         std::vector<Recurrence>          otherRecurrences;   // of other shapes
         std::uint32_t                    subgroupLanes = 0;           // the invocations of a subgroup of those
         std::uint32_t                    tilesFromOf[3] = {Program::tilesFrom, Program::tilesFrom, Program::tilesFrom};   // BF16, FP8, whole numbers: the fewest tokens of a tile; 0: never
-        StepShader                       roundStep, quantStep, convolveStep, recurStep, gateStep, mixStep, writeStep, normStep, exactNormStep, activationStep, addStep, rowsStep, layerStep, scoreStep, topStep, attendStep, blockQuantStep, routeStep, mixExpertsStep, expertStep, groupedStep, groupedWideStep, groupedFoursStep, argsStep, matmulStep, encoderAttendStep;   // groupedWideStep: grouped_coopmat, if the driver has its types; groupedFoursStep: the same with PAIRS
+        StepShader                       roundStep, quantStep, convolveStep, recurStep, gateStep, mixStep, writeStep, normStep, exactNormStep, activationStep, addStep, rowsStep, layerStep, scoreStep, sharedScoreStep, topStep, attendStep, blockQuantStep, routeStep, mixExpertsStep, expertStep, groupedStep, groupedWideStep, groupedFoursStep, argsStep, matmulStep, encoderAttendStep;   // groupedWideStep: grouped_coopmat, if the driver has its types; groupedFoursStep: the same with PAIRS
         Buffer                           encoder, encoderUpload, encoderDownload;
         std::uint8_t *                   encoderSent = nullptr, *encoderReceived = nullptr;
         VkDescriptorSet                  encoderSet = VK_NULL_HANDLE;
