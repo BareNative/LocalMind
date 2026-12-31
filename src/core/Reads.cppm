@@ -12,6 +12,7 @@ module;
 #include <condition_variable>
 #include <cstddef>
 #include <cstdint>
+#include <cstdlib>
 #include <cstring>
 #include <deque>
 #include <functional>
@@ -22,6 +23,10 @@ module;
 #include <thread>
 #include <utility>
 #include <vector>
+#if defined(__x86_64__) || defined(_M_X64)
+#include <emmintrin.h>
+#define LM_STREAMS 1
+#endif
 export module lm.reads;
 import lm.io;
 
@@ -58,6 +63,23 @@ public:
     /// Takes a request; the completion comes later, from another thread. It may throw: the request is then not taken.
     virtual void submit(const Request& request) = 0;
 };
+
+/// Copies `bytes` without bringing the destination into the caches, where the processor can: std::memcpy() reads every line it is about to write,
+/// and a reader that fills gigabytes is held back by the memory, not by the drive (docs/adr/0180). What it wrote is visible to who hears of it next.
+void copyPastCache(std::uint8_t* to, const std::uint8_t* from, std::size_t bytes) {
+#if defined(LM_STREAMS)
+    constexpr std::size_t each = sizeof(__m128i), line = 4 * each;
+    const std::size_t     head = std::min(bytes, (line - reinterpret_cast<std::uintptr_t>(to) % line) % line);
+    std::memcpy(to, from, head);
+    std::size_t at = head;
+    for (; at + line <= bytes; at += line)
+        for (std::size_t i = 0; i < line; i += each) _mm_stream_si128(reinterpret_cast<__m128i*>(to + at + i), _mm_loadu_si128(reinterpret_cast<const __m128i*>(from + at + i)));
+    _mm_sfence();
+    std::memcpy(to + at, from + at, bytes - at);
+#else
+    std::memcpy(to, from, bytes);
+#endif
+}
 
 /// Opens a route on the weight files of a model.
 using Factory = std::function<std::unique_ptr<Backend>(const std::vector<std::string>& paths, Done done)>;
@@ -136,7 +158,8 @@ private:
             }
             // No more than what is asked for: the destination may end there.
             const auto kept = static_cast<std::size_t>(std::clamp<std::int64_t>(n, 0, needed));
-            if (bounced && kept > request.skipped) std::memcpy(request.destination, to + request.skipped, kept - request.skipped);
+            if (bounced && kept > request.skipped) (pastCache ? copyPastCache(request.destination, to + request.skipped, kept - request.skipped)
+                                                              : static_cast<void>(std::memcpy(request.destination, to + request.skipped, kept - request.skipped)));
             done({request.ticket, n, throughCache});
         }
     }
@@ -144,6 +167,10 @@ private:
     std::vector<std::string> paths;
     Done                     done;
     bool                     direct, bounced;
+    const bool               pastCache = [] {   // LOCALMIND_COPY_PAST_CACHE=0: to compare speeds
+        const char* const asked = std::getenv("LOCALMIND_COPY_PAST_CACHE");
+        return asked == nullptr || std::strcmp(asked, "0") != 0;
+    }();
     std::mutex               mutex;   // guards the queue and stopping
     std::condition_variable  work;
     std::deque<Request>      queue;
