@@ -39,3 +39,4 @@ Les réponses sont les mêmes que celles d'une lecture entière. La question ref
 
 - Un repère de Nano prend environ 30 Mio : la conversation vivante peut en tenir 240 de plus.
 - Ce qui suit le dernier repère partagé est relu, jusqu'à 4 096 jetons et un peu plus.
+- Un prompt arrêté pendant sa lecture laisse ses repères. Ils servent si la même demande revient, et sont oubliés dès qu'une autre suite est lue à leur place.
