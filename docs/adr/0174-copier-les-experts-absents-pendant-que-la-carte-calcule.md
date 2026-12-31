@@ -26,14 +26,14 @@ Radeon AI PRO R9700, Ryzen 9 3900X, Mistral 5 Nano, réponses de 256 jetons, tro
 
 | Texte | Sans le coursier | Avec | Écart |
 |---|---:|---:|---:|
-| Prose, prompt court | 70,1 | 70,6 | +0,6 % |
+| Prose, prompt court | 88,7 | 91,9 | +3,6 % |
 | Code, prompt court | 88,4 | 91,5 | +3,6 % |
 | Français, prompt court | 86,9 | 90,4 | +4,0 % |
-| Prose, prompt long | 72,8 | 73,7 | +1,3 % |
+| Prose, prompt long | 81,2 | 85,0 | +4,7 % |
 | Français, prompt long | 95,8 | 99,9 | +4,4 % |
 | Code, prompt long | 89,3 | 91,7 | +2,6 % |
 
-Les réponses sont les mêmes. Les deux écarts en prose sont de l'ordre du bruit. Dans les passes comparables, le gain est d'environ 0,5 ms quand il manque 10 à 20 experts, et nul quand il n'en manque pas.
+Les réponses sont les mêmes. Aucune n'est la première après le chargement, pendant laquelle les caches se remplissent encore ([ADR 0169](0169-remplir-les-caches-pendant-les-premieres-requetes.md)) : celle-là est plus lente, et gagne 0,6 à 2,2 % selon le texte. Dans les passes comparables, le gain est d'environ 0,5 ms quand il manque 10 à 20 experts, et nul quand il n'en manque pas.
 
 Au chargement, quatre experts prennent 0,59 ms aux fils et 0,57 à 0,59 ms à la carte.
 

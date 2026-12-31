@@ -21,6 +21,7 @@ module;
 #include <condition_variable>
 #include <cstdint>
 #include <cstdlib>
+#include <exception>
 #include <cstring>
 #include <initializer_list>
 #include <memory>
