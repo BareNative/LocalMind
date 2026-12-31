@@ -786,12 +786,13 @@ const Scenario positionsOnGpu{"A GPU keeps as many positions of the attention as
                 options.gpu            = gpu.vulkanIndex;
                 options.deviceApi      = gpu.api;
                 options.devicePrograms = true;
-                const auto kept        = [&](const lm::engine::LoadOptions& with) { return loadAsAsked(info, with)->description()["cachePositions"].asInt(); };
-                const auto roomy       = loadAsAsked(info, options)->description();
+                const auto kept         = [&](const lm::engine::LoadOptions& with) { return loadAsAsked(info, with)->description()["cachePositions"].asInt(); };
+                options.vramBudgetBytes = std::uint64_t{1} << 30;   // the same on every machine: what the model takes of it is small
+                const auto roomy        = loadAsAsked(info, options)->description();
                 if (roomy["attentionsOnDevice"].asInt() == 0) continue;   // a device without these programs
                 some = true;
                 std::printf("GPU positions on %s: %lld when nobody chose\n", gpu.name.c_str(), static_cast<long long>(roomy["cachePositions"].asInt()));
-                expect(roomy["cachePositions"].asInt() >= 65536, "with room for them, more than usual");
+                expect(roomy["cachePositions"].asInt() == 131072, "with room for all of them, all of them");
                 auto tight            = options;
                 tight.vramBudgetBytes = static_cast<std::uint64_t>(roomy["matrixBytes"].asNumber()) + (std::uint64_t{48} << 20);
                 expect(kept(tight) == 32768, "with little room, no more than usual");

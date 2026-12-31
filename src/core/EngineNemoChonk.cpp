@@ -2298,29 +2298,31 @@ namespace {
         for (const Block* b : mixers) recurrent += stateSize(*b);
         const std::size_t   kept  = drafter ? repeatDepth : 0;   // journal stores of multi-token prediction
         const auto          total = [&] { return (states + recurrent * (kept) + resident + piece + promptRoom) * sizeof(float) + constants; };
+        // Within the budget with that many bytes left, and within what the device takes in one buffer.
+        const auto          fits  = [&](std::uint64_t left = 0) { return total() + left <= budget && 1 + states + resident + piece + promptRoom <= device->mostWorkingFloats(); };
         // A sublayer goes faster over more tokens at once, but not at the price of the experts: a sixteenth of the budget at most.
         devicePiece = mostPiece;
-        while (devicePiece > leastPiece && (piece = pieceOf(devicePiece), total() + 15 * (piece * sizeof(float)) > budget)) devicePiece /= 2;
+        while (devicePiece > leastPiece && (piece = pieceOf(devicePiece), !fits(15 * (piece * sizeof(float))))) devicePiece /= 2;
         piece = pieceOf(devicePiece);
         // Room for the experts of a chunk (DeviceExperts), if the budget has it: on Nano a little less than the sublayers above take.
         const std::size_t   alone = piece;
         if (!integerExperts && std::ranges::any_of(blocks, [](const Block& b) { return b.mixture(); })) piece = std::max(piece, leastPiece * expertRow());
-        if (total() > budget) piece = alone;
+        if (!fits()) piece = alone;
         groupedTokens = groupedChunk = promptRoom = 0;
         if (groupsAsked && whole && device->groupedExperts(g.latent, g.expertHidden))   // the experts of a long prompt: as many tokens together as there is room for
             for (std::size_t tokens = settings::groupedPromptChunk; tokens >= leastPiece && groupedTokens == 0; tokens /= 2) {
                 const std::size_t most    = tokens + tokens / settings::groupedPromptRest;
                 const std::size_t without = std::exchange(piece, std::max(piece, groupedFloats(most)));
                 // No more than a sixteenth of what the experts would have.
-                if (total() + 15 * (groupedFloats(most) * sizeof(float)) <= budget) groupedTokens = most, groupedChunk = tokens;
+                if (fits(15 * (groupedFloats(most) * sizeof(float)))) groupedTokens = most, groupedChunk = tokens;
                 else piece = without;
             }
         if (groupedTokens != 0 && device->exactNorms()) {   // and their streams, by the same measure
             promptRoom = promptFloats(groupedTokens);
-            if (total() + 15 * (promptRoom * sizeof(float)) > budget) promptRoom = 0;
+            if (!fits(15 * (promptRoom * sizeof(float)))) promptRoom = 0;
         }
         const std::uint64_t bytes = total();
-        if (bytes > budget || 1 + states + resident + piece + promptRoom > device->mostWorkingFloats()) {
+        if (!fits()) {
             // The caches are what takes room: shorter ones first, then none, rather than leave the other sublayers on the host.
             if (!attentions.empty()) placePrograms(budget, capacity > 1024 ? capacity / 2 : 0);
             return;

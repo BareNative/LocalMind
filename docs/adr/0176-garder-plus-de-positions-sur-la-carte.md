@@ -12,7 +12,7 @@ Les couches d'attention creuse gardent sur la carte les clés et les valeurs de 
 
 - **Sans choix, le moteur garde 32 768 positions, et double ce nombre tant que tous les caches d'attention tiennent dans un vingt-quatrième de la mémoire laissée aux experts**, sans dépasser ce que le modèle sait lire. Une carte de 32 Go en garde 131 072 pour Mistral 5 Nano ; une carte de 16 Go reste à 32 768.
 - **`contextTokens` (`--context`) fixe ce nombre** quand il est donné. En dessous de 32 768, il ne change que le plan : raccourcir le contexte ne doit pas ralentir une conversation.
-- **Le périphérique dit la mémoire de travail qu'il accepte** (`mostWorkingFloats()`). Un cache qui la dépasserait est raccourci, comme quand la mémoire manque, au lieu de renvoyer toutes les couches au processeur.
+- **Le périphérique dit la mémoire de travail qu'il accepte** (`mostWorkingFloats()`). Quand elle serait dépassée, le moteur réduit d'abord les morceaux de prompt, puis le cache, comme quand la mémoire manque, au lieu de renvoyer toutes les couches au processeur.
 - La description du moteur donne le nombre retenu (`cachePositions`).
 
 ## Mesures
