@@ -272,7 +272,8 @@ namespace {
                 .set("deviceFallback", deviceFallback)
                 .set("rowsPerGroup", device ? device->rowsPerGroup() : 0)
                 .set("pairedExperts", device && device->pairsExperts())
-                .set("promptProductRows", Json::object().set("bf16", device ? device->productRows(0) : 0U).set("fp8", device ? device->productRows(1) : 0U).set("whole", device ? device->productRows(2) : 0U))
+                .set("sixBitTrunk", roundsToSixBits())
+                .set("promptProductRows", Json::object().set("bf16", device ? device->productRows(0) : 0U).set("fp8", device ? device->productRows(1) : 0U).set("whole", device ? device->productRows(2) : 0U).set("whole6", device && device->takesWhole6() ? device->productRows(3) : 0U))
                 .set("vramBytes", device ? device->allocatedBytes() : 0)
                 .set("matricesOnDevice", matricesOnDevice)
                 .set("mixersOnDevice", static_cast<std::uint64_t>(mixersOnDevice))
@@ -387,6 +388,7 @@ namespace {
         void cacheAttention(Block& b, const float* key, const float* value, const float* indexed);
         void sparseAttend(Block& b, const float* x, const float* query, const float* key, const float* value, const float* indexed, float* attended);
         void sparseAttentionChunk(Block& b, std::size_t count, const float* x, float* out);
+        bool roundsToSixBits() const;   // the matrices of wholeTrunk
         void upload(Matrix& m, std::uint64_t& budget);
 
         // --- Mixers on the device ------------------------------------------------------------------------------------
@@ -829,7 +831,8 @@ namespace {
         double                                            conversionSeconds = 0;
         std::vector<std::vector<std::uint16_t>>           owned;    // FP8-rounded matrices in BF16
         std::vector<std::vector<std::uint8_t>>            owned8;   // ... or on one byte per weight: codes then exponents
-        bool                                              packedTrunk = true, wholeTrunk = false, sixBitTrunk = false;
+        bool                                              packedTrunk = true, wholeTrunk = false;
+        std::optional<bool>                               sixBitTrunk = false;
         std::uint64_t                                     matrixBytesOnDevice = 0;
         std::unique_ptr<compute::Device>                  device;
         compute::Api deviceApi = compute::Api::vulkan;   // what drives it
@@ -1598,7 +1601,7 @@ namespace {
         integerExperts = options.integerExperts;
         packedTrunk    = options.packedTrunk;
         wholeTrunk     = options.wholeTrunk;
-        sixBitTrunk    = options.wholeTrunk && options.sixBitTrunk;
+        sixBitTrunk    = options.sixBitTrunk;
         devicePrograms = options.devicePrograms;
         deviceCachePositions = options.deviceCachePositions;
         kernels::setThreads(options.threads);
@@ -2051,11 +2054,13 @@ namespace {
 
     // --- Building blocks --------------------------------------------------------------------------------------------
 
+    bool NemoChonk::roundsToSixBits() const { return wholeTrunk && device && device->takesWhole6() && sixBitTrunk.value_or(device->productRows(3) != 0); }
+
     void NemoChonk::upload(Matrix& m, std::uint64_t& budget) {
         if ((m.data == nullptr && !m.packed()) || m.columns % 8 != 0) return;
         std::uint64_t taken = std::uint64_t{m.rows} * (m.columns + m.columns / 32);
         try {
-            if (const std::uint64_t packed = m.rows * (m.columns / 2 + m.columns / 4 + m.columns / 32); sixBitTrunk && !m.packed() && m.columns % 32 == 0 && packed <= budget && device->takesWhole6()) {
+            if (const std::uint64_t packed = m.rows * (m.columns / 2 + m.columns / 4 + m.columns / 32); roundsToSixBits() && !m.packed() && m.columns % 32 == 0 && packed <= budget) {
                 std::vector<std::uint8_t> low(m.rows * m.columns / 2), high(low.size() / 2), scales(m.rows * m.columns / 32);
                 if (kernels::packWhole6(m.data, m.rows, m.columns, low.data(), high.data(), scales.data())) {
                     m.onDevice = device->addMatrixWhole6(low.data(), high.data(), scales.data(), m.rows, m.columns);

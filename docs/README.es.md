@@ -84,18 +84,17 @@ La interfaz está por ahora en francés.
 ## Rendimiento
 
 Medido en la máquina de desarrollo (Ryzen 9 3900X, 96 GiB de DDR4, Radeon AI PRO R9700 de 32 GB, Linux, RADV), Mistral 5
-Nano, 256 tokens a temperatura 0 por la API, con los ajustes por defecto de la versión 0.5 y los motores de copia de la tarjeta (tres ejecuciones cada uno, 20 segundos después de que el modelo esté listo):
+Nano, 256 tokens a temperatura 0 por la API, con los ajustes por defecto del 31 de diciembre de 2026, posteriores a la versión 0.5, y los motores de copia de la tarjeta (tres ejecuciones cada uno, 20 segundos después de que el modelo esté listo):
 
 | Prompt | Primer token | Generación (tokens/s) |
 | --- | --- | --- |
-| Prosa, 2.077 tokens | de 1,1 a 1,2 s | de 87 a 89 |
-| Código, 2.077 tokens | de 1,1 a 1,2 s | de 84 a 86 |
-| Prosa, 11.439 tokens | de 5,5 a 5,6 s | de 84 a 85 |
+| Prosa, 2.077 tokens | 1,4 s | de 89 a 92 |
+| Código, 2.077 tokens | de 1,2 a 1,3 s | de 97 a 99 |
+| Prosa, 11.439 tokens | de 5,6 a 5,7 s | 97 |
 
-Por defecto, algunas matrices de la tarjeta se redondean a un byte por peso, lo que cambia las respuestas;
+Por defecto, algunas matrices de la tarjeta se redondean a seis bits por peso, donde la tarjeta tiene matrices cooperativas para ellas, y a un byte en las demás. Esto cambia las respuestas;
+`--six-bit-trunk off` conserva un byte: entre un 3 % más rápido y un 14 % más lento según el texto, con respuestas algo más cercanas a las del modelo ([ADR 0175](adr/0175-arrondir-sur-six-bits-par-defaut.md)).
 `--whole-trunk off` devuelve los valores del modelo, a entre 59 y 68 tokens/s con la versión 0.4 ([ADR 0152](adr/0152-arrondir-par-defaut-les-matrices-bf16-de-la-carte.md)).
-`--six-bit-trunk on` las redondea más, a seis bits: entre un 3 % más lento y un 16 % más rápido según el texto, con respuestas algo más
-alejadas de las del modelo ([ADR 0173](adr/0173-proposer-d-arrondir-sur-six-bits-les-matrices-bf16-de-la-carte.md)).
 La CPU sola (12 núcleos) da de 3,0 a 3,2 tokens/s, y de 3,3 a 3,8 con la predicción multitoken.
 
 En una GeForce RTX 4060 Ti de 16 GB, cuya memoria contiene la sexta parte de los expertos, una pasada va capa por capa con

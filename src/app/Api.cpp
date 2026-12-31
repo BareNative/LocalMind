@@ -289,6 +289,7 @@ namespace {
         plan::apply(values, request);
         options.gpu        = gpuFor(s, info, request);
         options.wholeTrunk = settings::defaultWholeTrunk;
+        options.sixBitTrunk.reset();   // as the device allows (docs/adr/0175)
         engine::apply(values, options);
         const auto placement = planFor(s, info, request, options.gpu);
         if (options.gpu >= 0) options.deviceHostBytes = s.machineOn(options.gpu).sharedBytes;
