@@ -1085,16 +1085,14 @@ void ActivationTable::apply(float* x, std::size_t count) const {
     }
 }
 
+// On the bits of the number, with neither a branch nor a call: a trunk has billions of weights to convert at load. The code is that of roundE4M3().
 std::uint8_t encodeE4M3(float value) {
-    const float         rounded = roundE4M3(value);
-    const std::uint8_t  sign    = std::signbit(rounded) ? 0x80 : 0;
-    const float         m       = std::fabs(rounded);
-    if (m == 0.0F) return sign;
-    if (m < 0.015625F) return static_cast<std::uint8_t>(sign | static_cast<int>(std::lrint(m * 512.0F)));   // subnormal: m = mantissa / 512 (8 is 2^-6, the first normal)
-    int         exponent = 0;
-    const float fraction = std::frexp(m, &exponent);   // m = fraction * 2^exponent, fraction in [0.5, 1)
-    const int   mantissa = static_cast<int>(std::lrint((fraction * 2.0F - 1.0F) * 8.0F));
-    return static_cast<std::uint8_t>(sign | ((exponent + 6) << 3) | mantissa);
+    const std::uint32_t bits = std::bit_cast<std::uint32_t>(value), magnitude = bits & 0x7FFFFFFFU;
+    // To three bits of mantissa, ties to even; an infinity, a NaN and what is above 448 give 448. The exponent of a code starts at 2^-7.
+    const std::uint32_t normal = ((std::min(magnitude, 0x43E00000U) + 0x7FFFFU + ((magnitude >> 20) & 1U)) >> 20) - (120U << 3);
+    // Below 2^-6, a multiple of 2^-9: added to 1.5 x 2^23, its nearest whole number is in the last bits. The eighth is the first normal code.
+    const std::uint32_t subnormal = std::bit_cast<std::uint32_t>(std::min(std::bit_cast<float>(magnitude), 0.015625F) * 512.0F + 12582912.0F) & 0xFU;
+    return static_cast<std::uint8_t>(((bits >> 24) & 0x80U) | (magnitude < 0x3C800000U ? subnormal : normal));
 }
 
 namespace detail {

@@ -856,6 +856,14 @@ const Scenario fp8AttentionCache{"FP8 attention cache", [] {
                 codesRoundTrip = codesRoundTrip && lm::kernels::roundE4M3(v) == v && (v == 0.0F || lm::kernels::encodeE4M3(v) == code);
             }
             expect(codesRoundTrip, "E4M3 codes decode and encode back");
+            bool nearest = true;
+            for (std::uint64_t bits = 0; bits < (std::uint64_t{1} << 32); bits += 1009) {   // numbers of every size and sign, ties, infinities and NaNs among them
+                for (const std::uint64_t one : {bits, bits & 0xFFFF0000U, bits & 0xFFF80000U}) {
+                    const float v = std::bit_cast<float>(static_cast<std::uint32_t>(one)), rounded = lm::kernels::roundE4M3(v), given = lm::kernels::decodeE4M3(lm::kernels::encodeE4M3(v));
+                    nearest = nearest && given == rounded && std::signbit(given) == std::signbit(rounded);
+                }
+            }
+            expect(nearest, "a code is the one of the nearest value, ties to even");
             expect(lm::kernels::encodeE4M3(1.0F) == 0x38 && lm::kernels::encodeE4M3(-448.0F) == 0xFE && lm::kernels::decodeE4M3(0x01) == 1.0F / 512.0F, "E4M3 known codes");
             std::mt19937                          random(7);
             std::normal_distribution<float>       normal(0.0F, 3.0F);
