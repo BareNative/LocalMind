@@ -238,6 +238,62 @@ void everyReading(const lm::model::ModelInfo& info, const Adapter& gpu) {
     expect(generate(*drafting, "When is the library open?") == generate(*cpu, "When is the library open?"), "with multi-token prediction, the same generation");
 }
 
+/// LOCALMIND_COURIER as asked, until the end of the scope.
+class Courier {
+public:
+    explicit Courier(const char* wanted) {
+        if (const char* const value = std::getenv(name)) given = value;
+        set(wanted);
+    }
+    ~Courier() { set(given.c_str()); }
+    Courier(const Courier&)            = delete;
+    Courier& operator=(const Courier&) = delete;
+
+private:
+    static constexpr const char* name = "LOCALMIND_COURIER";
+    std::string                  given;
+
+    static void set(const char* value) {
+#if defined(_WIN32)
+        ::_putenv_s(name, value);
+#else
+        ::setenv(name, value, 1);
+#endif
+    }
+};
+
+/// Threads of the processor copy the experts the cache lacks into the memory of the device while it computes (docs/adr/0174). The places they
+/// are copied to serve again and again: a program that read one too early would compute the expert that was there before.
+void expertsCarried(const lm::model::ModelInfo& info, const Adapter& gpu) {
+    lm::engine::LoadOptions options;
+    options.gpu            = gpu.vulkanIndex;
+    options.deviceApi      = gpu.api;
+    const auto   whole     = loadAsAsked(info, options);
+    const auto   ids       = whole->tokenizer().encode("A library opens at nine and closes at five; a book is lent for three weeks and renewed once.");
+    const Logits reference = feed(*whole, ids);
+    whole->reset();
+    const auto together    = whole->forwardMany(std::span(ids).first(4));
+    options.deviceExperts    = 5;
+    options.missingExperts   = lm::engine::MissingExperts::inPlace;
+    options.expertArenaBytes = std::uint64_t{1} << 24;
+    for (const char* const wanted : {"0", "1"}) {
+        const Courier courier(wanted);
+        const auto    engine = loadAsAsked(info, options);
+        const auto    told   = engine->description();
+        if (!told["expertArenaFromDriver"].asBool(false)) return;   // the processor computes them
+        const bool carries = told["carriesExperts"].asBool(false);
+        expect(!carries || *wanted == '1', "no thread copies them when told not to");
+        std::printf("%s: LOCALMIND_COURIER=%s, %s\n", gpu.name.c_str(), wanted, carries ? "threads copy the experts" : "the device reads them");
+        for (int again = 0; again < 4; ++again) {
+            engine->reset();
+            expect(feed(*engine, ids) == reference, "one token at a time, the logits of a cache that holds every expert");
+            engine->reset();
+            expect(engine->forwardMany(std::span(ids).first(4)) == together, "and four tokens together");
+        }
+        expect(engine->stats().expertMisses > 0, "experts were missing");
+    }
+}
+
 /// The device computes the experts its cache lacks, read in the expert arena: the logits are then those of a cache
 /// that holds them all, bit for bit, whatever its size and that of the arena.
 void missingOnTheDevice(const lm::model::ModelInfo& info, const Adapter& gpu) {
@@ -690,6 +746,12 @@ const Scenario promptChunksOnGpu{"What follows a prompt read on a GPU does not d
 const Scenario missingExpertsOnGpu{"A GPU that computes the experts its cache lacks gives the same tokens whatever the size of the cache", [] {
     given("every Vulkan adapter and a NemoChonk checkpoint of random weights", [&] {
         then("the logits are those of a cache that holds every expert, bit for bit", [&] { onEveryAdapter(missingOnTheDevice); });
+    });
+}};
+
+const Scenario carriedExpertsOnGpu{"Experts that threads copy while a GPU computes give the tokens of those it reads itself", [] {
+    given("every Vulkan adapter and a NemoChonk checkpoint of random weights", [&] {
+        then("the logits are the same bits, one token at a time and several together", [&] { onEveryAdapter(expertsCarried); });
     });
 }};
 

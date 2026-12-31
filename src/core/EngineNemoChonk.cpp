@@ -285,6 +285,7 @@ namespace {
                 .set("expertsTotal", static_cast<std::uint64_t>(usage.size() * g.experts))
                 .set("expertArenaSlots", store ? static_cast<std::uint64_t>(store->capacity()) : 0)
                 .set("expertArenaFromDriver", store && store->inGivenMemory())
+                .set("carriesExperts", device && device->carriesExperts())
                 .set("keepsReadExperts", keepsRead)
                 .set("placesOfReadExperts", keepsRead ? device->keptExperts() : 0U)
                 .set("missingExperts", missingExpertsNames[static_cast<std::size_t>(missingExperts)])

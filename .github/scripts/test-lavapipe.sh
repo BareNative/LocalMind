@@ -33,6 +33,7 @@ scenario() {   # scenario <title> [<pattern>...]: starts it once fewer than four
 # The longest first, so that none is left alone at the end.
 scenario "The products are those of the CPU whatever the rows a workgroup computes" "^GPU steps on llvmpipe"
 scenario "A GPU that computes the experts its cache lacks gives the same tokens whatever the size of the cache" "^GPU .* on llvmpipe"
+scenario "Experts that threads copy while a GPU computes give the tokens of those it reads itself" "llvmpipe.*LOCALMIND_COURIER=1, threads copy the experts"
 scenario "A GPU that computes every expert of a prompt gives the same bits whatever the chunks and the cache" "^GPU .* on llvmpipe"
 scenario "A GPU gives the tokens it judges together the logits each has alone" "^GPU .* on llvmpipe"
 scenario "The mixers on the GPU read tokens as the CPU engine does" "^GPU programs on llvmpipe"

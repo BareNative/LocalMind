@@ -510,6 +510,8 @@ public:
     virtual void awaitExperts() {}
     /// How many experts of the host a token may keep on its way (Program::routedProducts); 0: the device cannot.
     virtual std::uint32_t keptExperts() const { return 0; }
+    /// Whether threads of the processor copy those there while the device computes something else, rather than the device reading them.
+    virtual bool carriesExperts() const { return false; }
     /// Where the four tensors of a slot can be written by the processor, or read from a file, one after the other as ExpertUpload gives
     /// them; empty when only storeExperts() reaches the slot. Nothing submitted may use the slot until they are.
     /// Slots follow one another without padding: they start on a page when their size is a whole number of pages, as that of Mistral 5 is. A
