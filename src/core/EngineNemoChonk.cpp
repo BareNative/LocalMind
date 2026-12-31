@@ -293,6 +293,7 @@ namespace {
                 .set("missingExperts", missingExpertsNames[static_cast<std::size_t>(missingExperts)])
                 .set("pairedExpertsMeasured", Json::object().set("pairsSeconds", decodedByPairs).set("oneByOneSeconds", decodedOneByOne))
                 .set("fourHeadsFrom", device && device->fourHeadsFrom() != UINT32_MAX ? device->fourHeadsFrom() : 0U)
+                .set("sharedKeysFrom", device && device->sharedKeysFrom() != UINT32_MAX ? device->sharedKeysFrom() : 0U)
                 .set("attentionMeasured", attentionTimes)
                 .set("missingExpertsMeasured", Json::object().set("processorSeconds", missedByProcessor).set("linkSeconds", missedOverLink))
                 .set("promptChunk", static_cast<std::uint64_t>(chunkOfPrompt(groups())))
@@ -330,6 +331,10 @@ namespace {
         void                      settlePairedExperts(std::optional<bool> asked);
         /// Times the attention of a prompt with its values weighed for one head and for four, and sets from how many tokens four are faster (docs/adr/0171).
         void                      settleAttention();
+        /// From how many tokens side by side a way of the device that only pays when they fill it is the faster one, halved from `most` while it wins;
+        /// `record` appends their steps, `from` sets the threshold of the device, left at what was found.
+        template <class Record, class From>
+        std::uint32_t             fewestTokens(std::uint32_t most, std::uint32_t least, const char* step, const Record& record, const From& from);
         /// Seconds the grouped products of many experts take by pairs, then one weight at a time; 0 and 0 without room for them.
         std::pair<double, double> timePairedExperts();
         /// The four tensors of an expert, at `base`: the start of its first one, in the mapped file or in the arena.
@@ -1203,44 +1208,72 @@ namespace {
         device->pairExperts(asked.value_or(decodedByPairs <= decodedOneByOne));   // the same bits: either way will do when they are as fast
     }
 
-    void NemoChonk::settleAttention() {
-        if (!device || device->fourHeadsFrom() == 0) return;
-        if (const auto forced = util::env("LOCALMIND_FOUR_HEADS_FROM"); !forced.empty()) {   // to compare speeds; 0: never
-            const auto least = static_cast<std::uint32_t>(std::strtoul(forced.c_str(), nullptr, 10));
-            return device->weighFourHeadsFrom(least == 0 ? UINT32_MAX : least);
-        }
-        if (!groups() || attentionsOnDevice == 0) return;
-        const auto block = std::ranges::find_if(blocks, [](const Block& b) { return !b.recurrent(); });
-        if (block == blocks.end()) return;
-        const auto             u = [](std::size_t v) { return static_cast<std::uint32_t>(v); };
-        constexpr std::uint32_t most = 64, repeats = 4;   // enough attentions in a submission for its own cost not to decide
-        const std::uint32_t    heads = u(g.queryHeads), width = u(g.headDim), positions = u(std::min(g.topK, deviceCapacity)), counts = std::min(most, u(groupedTokens));
-        const compute::Address selectedAt = deviceScratch, queriesAt = selectedAt + positions, weighedAt = queriesAt + counts * heads * width, outAt = weighedAt + counts * heads * (positions + 1);
-        std::vector<float>     selected(positions);
-        for (std::uint32_t i = 0; i < positions; ++i) selected[i] = std::bit_cast<float>(i);
-        const std::vector<float> queries(std::size_t{counts} * heads * width, 0.5F);
-        std::uint32_t            from = UINT32_MAX;
-        for (std::uint32_t tokens = counts; tokens >= 8; tokens /= 2) {
+    template <class Record, class From>
+    std::uint32_t NemoChonk::fewestTokens(std::uint32_t most, std::uint32_t least, const char* step, const Record& record, const From& from) {
+        constexpr std::uint32_t repeats = 4;   // enough steps in a submission for its own cost not to decide
+        std::uint32_t           found   = UINT32_MAX;
+        for (std::uint32_t tokens = most; tokens >= least; tokens /= 2) {
             compute::Program program;
-            program.upload(selected.data(), selectedAt, positions);
-            program.upload(queries.data(), queriesAt, u(queries.size()));
-            for (std::uint32_t again = 0; again < repeats; ++again) {
-                for (std::uint32_t t = 0; t < tokens; ++t)
-                    program.sparseAttend(queriesAt + t * heads * width, block->keysAt, block->valuesAt, selectedAt, positions, positions, heads, width, weighedAt + t * heads * (positions + 1), outAt + t * heads * width);
-                program.abreast(tokens);
-            }
-            const auto timed = [&](std::uint32_t least) {
-                device->weighFourHeadsFrom(least);
+            for (std::uint32_t again = 0; again < repeats; ++again) record(program, tokens, again == 0);
+            const auto timed = [&](std::uint32_t threshold) {
+                from(threshold);
                 const double began = util::seconds();
                 device->run(program);
                 return (util::seconds() - began) / repeats;
             };
             const auto times = trials::against([&] { return timed(1); }, [&] { return timed(UINT32_MAX); });
-            attentionTimes.push(Json::object().set("tokens", tokens).set("fourSeconds", times.first).set("oneSeconds", times.second));
+            attentionTimes.push(Json::object().set("step", step).set("tokens", tokens).set("togetherSeconds", times.first).set("apartSeconds", times.second));
             if (times.first > times.second) break;   // fewer tokens fill the device even less
-            from = tokens;
+            found = tokens;
         }
-        device->weighFourHeadsFrom(from);   // the same bits either way
+        from(found);   // the same bits either way
+        return found;
+    }
+
+    void NemoChonk::settleAttention() {
+        if (!device) return;
+        const auto u = [](std::size_t v) { return static_cast<std::uint32_t>(v); };
+        // Whether the user chose, to compare speeds; 0: never.
+        const auto forced = [&](const char* name, const auto& from) {
+            const auto value = util::env(name);
+            if (value.empty()) return false;
+            const auto least = static_cast<std::uint32_t>(std::strtoul(value.c_str(), nullptr, 10));
+            from(least == 0 ? UINT32_MAX : least);
+            return true;
+        };
+        const auto fourHeads = [&](std::uint32_t tokens) { device->weighFourHeadsFrom(tokens); };
+        const auto sharing   = [&](std::uint32_t tokens) { device->shareKeysFrom(tokens); };
+        const bool weighs = device->fourHeadsFrom() != 0 && !forced("LOCALMIND_FOUR_HEADS_FROM", fourHeads), scores = device->sharedKeysFrom() != 0 && !forced("LOCALMIND_SHARED_KEYS_FROM", sharing);
+        if (!groups() || attentionsOnDevice == 0) return;
+        const auto block = std::ranges::find_if(blocks, [](const Block& b) { return !b.recurrent(); });
+        if (block == blocks.end()) return;
+        const std::uint32_t counts = std::min(64U, u(groupedTokens));
+        if (weighs) {
+            const std::uint32_t      heads = u(g.queryHeads), width = u(g.headDim), positions = u(std::min(g.topK, deviceCapacity));
+            const compute::Address   selectedAt = deviceScratch, queriesAt = selectedAt + positions, weighedAt = queriesAt + counts * heads * width, outAt = weighedAt + counts * heads * (positions + 1);
+            const std::vector<float> queries(std::size_t{counts} * heads * width, 0.5F);
+            std::vector<float>       selected(positions);
+            for (std::uint32_t i = 0; i < positions; ++i) selected[i] = std::bit_cast<float>(i);
+            fewestTokens(counts, 8, "attend", [&](compute::Program& program, std::uint32_t tokens, bool begins) {
+                if (begins) program.upload(selected.data(), selectedAt, positions), program.upload(queries.data(), queriesAt, u(queries.size()));
+                for (std::uint32_t t = 0; t < tokens; ++t)
+                    program.sparseAttend(queriesAt + t * heads * width, block->keysAt, block->valuesAt, selectedAt, positions, positions, heads, width, weighedAt + t * heads * (positions + 1), outAt + t * heads * width);
+                program.abreast(tokens);
+            }, fourHeads);
+        }
+        if (scores) {
+            const std::uint32_t      heads = u(g.indexHeads), width = u(g.indexDim), row = heads * (width + 1);
+            const auto               room      = static_cast<std::uint32_t>(std::min<std::size_t>(deviceScratchFloats / counts, UINT32_MAX));
+            const std::uint32_t      positions = room > row ? std::min({room - row, u(deviceCapacity), 8192U}) : 0;   // of a conversation long enough for this to count
+            if (positions == 0) return;
+            const compute::Address   queriesAt = deviceScratch, weightsAt = queriesAt + counts * heads * width, scoresAt = weightsAt + counts * heads;
+            const std::vector<float> asked(std::size_t{counts} * row, 0.5F);
+            fewestTokens(counts, 8, "score", [&](compute::Program& program, std::uint32_t tokens, bool begins) {
+                if (begins) program.upload(asked.data(), queriesAt, u(asked.size()));
+                for (std::uint32_t t = 0; t < tokens; ++t) program.indexerScores(block->indexAt, positions, queriesAt + t * heads * width, weightsAt + t * heads, heads, width, 0.5F, scoresAt + t * positions);
+                program.abreast(tokens);
+            }, sharing);
+        }
     }
 
     std::pair<double, double> NemoChonk::timePairedExperts() {

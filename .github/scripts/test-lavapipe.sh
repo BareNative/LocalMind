@@ -49,6 +49,7 @@ scenario "Routed experts in one GPU program compute what the CPU computes" "^GPU
 scenario "Experts grouped by token in a GPU program give each token the bits it has alone" "^GPU steps on llvmpipe"
 scenario "A sparse attention in GPU programs computes what the CPU computes" "^GPU steps on llvmpipe"
 scenario "A GPU selects among the positions of a long conversation as the CPU does" "^GPU steps on llvmpipe"
+scenario "The tokens of a prompt that share the keys of a position score it as each does alone" "^GPU steps on llvmpipe"
 scenario "A GPU device says how much working memory it takes" "^GPU steps on llvmpipe"
 scenario "A GPU keeps as many positions of the attention as its memory affords" "^GPU positions on llvmpipe"
 scenario "A feed-forward sublayer in one GPU program computes what the CPU computes" "^GPU steps on llvmpipe"

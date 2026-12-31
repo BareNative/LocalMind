@@ -1934,6 +1934,49 @@ void stepsSideBySide(lm::compute::Device& device) {
     expect(dispatches[1] <= dispatches[0], "with no more dispatches");
 }
 
+/// The scores of many tokens over the same positions, their keys decoded for each token or once for all of them (docs/adr/0177).
+void sharedKeys(lm::compute::Device& device) {
+    using lm::compute::Program;
+    constexpr std::uint32_t tokens = 100, cached = 1003, first = cached - tokens, width = 32, stride = cached + 3;
+    std::mt19937            random(31);
+    const std::uint32_t     usual = device.sharedKeysFrom();
+    const auto              keys  = drawn(random, cached * width, 2.0F);
+    device.reserveWorkingMemory(16 + cached * width * 2 + tokens * (4 * width + 4 + stride));
+    for (const std::uint32_t heads : {1U, 2U, 4U, 5U}) {   // five: more than the shared way takes
+        const lm::compute::Address raw = 16, queriesAt = raw + cached * width, weightsAt = queriesAt + tokens * 4 * width, scoresAt = weightsAt + tokens * 4;
+        const lm::compute::CacheAt rows{scoresAt + tokens * stride, scoresAt + tokens * stride + cached * width / 4};
+        const std::uint32_t        some = heads > 4 ? 70 : tokens;   // as many as have room
+        const auto                 queries = drawn(random, some * heads * width, 1.0F), weights = drawn(random, some * heads, 1.0F);
+        const std::vector<float>   untouched(tokens * stride, 7.0F);
+        const auto                 scored = [&](std::uint32_t from) {
+            device.shareKeysFrom(from);
+            std::vector<float> out(some * stride);
+            Program            program;
+            program.upload(keys.data(), raw, cached * width);
+            program.fp8Rows(raw, rows, cached, width);
+            program.upload(queries.data(), queriesAt, some * heads * width);
+            program.upload(weights.data(), weightsAt, some * heads);
+            program.upload(untouched.data(), scoresAt, some * stride);
+            for (std::uint32_t t = 0; t < some; ++t) program.indexerScores(rows, first + t, queriesAt + t * heads * width, weightsAt + t * heads, heads, width, 0.5F, scoresAt + t * stride);
+            program.abreast(some);
+            program.download(scoresAt, out.data(), some * stride);
+            device.run(program);
+            return out;
+        };
+        const auto alone = scored(UINT32_MAX), shared = scored(1);
+        expect(std::ranges::count(alone, 0.0F) < some * stride / 2, "the positions have scores");
+        expect(std::memcmp(alone.data(), shared.data(), alone.size() * sizeof(float)) == 0, "tokens that share the keys give the bits of each alone, and write nothing past their own positions");
+        expect(usual == 0 || device.sharedKeysFrom() == 1, "the device says from how many tokens it shares them");
+    }
+    device.shareKeysFrom(usual);
+}
+
+const Scenario gpuSharedKeys{"The tokens of a prompt that share the keys of a position score it as each does alone", [] {
+    given("every adapter, and tokens that each see one position more than the one before", [] {
+        then("no bit of a score depends on the tokens beside", [&] { onEveryAdapter(sharedKeys); });
+    });
+}};
+
 const Scenario gpuStepsSideBySide{"The steps of several tokens go together on a GPU", [] {
     given("every adapter, and the steps a prompt repeats for each of its tokens", [] {
         then("they leave the bits of the same steps one after the other", [&] { onEveryAdapter(stepsSideBySide); });

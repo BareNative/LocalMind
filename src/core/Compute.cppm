@@ -459,6 +459,11 @@ public:
     virtual std::uint32_t fourHeadsFrom() const { return 0; }
     /// Sets it for the programs recorded from now on; UINT32_MAX: never.
     virtual void          weighFourHeadsFrom(std::uint32_t) {}
+    /// How many tokens side by side (Program::indexerScores) it takes for the device to score positions for 64 of them at once, their keys read once:
+    /// the same bits, faster when enough tokens share a key (docs/adr/0177). 0: it has no such way.
+    virtual std::uint32_t sharedKeysFrom() const { return 0; }
+    /// Sets it for the programs recorded from now on; UINT32_MAX: never.
+    virtual void          shareKeysFrom(std::uint32_t) {}
     /// Whether a program can compute experts its router did not choose (Program::route, `imposed`).
     virtual bool          imposesRoutes() const { return false; }
     virtual std::uint32_t expertSlots() const = 0;
