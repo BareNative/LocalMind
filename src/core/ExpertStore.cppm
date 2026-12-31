@@ -319,22 +319,23 @@ private:
     static std::optional<layout::Window> windowOf(const Extent& e) { return layout::window(e.offset, e.bytes, io::directAlignment); }
     static double elapsed(std::chrono::steady_clock::time_point since) { return std::chrono::duration<double>(std::chrono::steady_clock::now() - since).count(); }
 
-    /// The whole arena is allocated and written once before the first read: the page faults of a buffer met for the first
-    /// time by a direct read would halve its throughput.
+    /// The whole arena is allocated, and written once before the first read when it is memory of the process: the page faults of a buffer met for the
+    /// first time by a direct read would halve its throughput. Given memory is filled by copies of the readers, which meet its pages as they go:
+    /// writing 43 GB of it from every thread took five seconds, waiting for one another in the kernel.
     void prepare(const Memory& give) {
         const auto blocks = give ? give(exact ? expertBytes : slotBytes, slots.size()) : std::vector<std::uint8_t*>{};
         given             = !blocks.empty() && blocks.size() == slots.size();
-        const std::size_t room = given && exact ? expertBytes : slotBytes;
         for (std::size_t s = 0; s < slots.size(); ++s) {
             if (!given) slots[s].memory = io::allocateAligned(slotBytes);
             slots[s].at = given ? blocks[s] : slots[s].memory.get();
             if (slots[s].at == nullptr) throw std::runtime_error("not enough memory for the expert arena");
         }
+        if (given && exact) return;   // another route may read straight into it
         const std::size_t        parts = std::min<std::size_t>(slots.size(), std::max(1U, std::thread::hardware_concurrency()));
         std::vector<std::thread> touching;
         for (std::size_t part = 0; part < parts; ++part)
-            touching.emplace_back([this, part, parts, room] {
-                for (std::size_t s = part; s < slots.size(); s += parts) std::memset(slots[s].at, 0, room);
+            touching.emplace_back([this, part, parts] {
+                for (std::size_t s = part; s < slots.size(); s += parts) std::memset(slots[s].at, 0, slotBytes);
             });
         for (auto& t : touching) t.join();
     }

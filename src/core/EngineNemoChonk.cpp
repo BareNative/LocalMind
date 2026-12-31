@@ -1322,9 +1322,12 @@ namespace {
             return util::seconds() - began;
         };
         const auto processor = [&] {
-            const double began = util::seconds();
             std::vector<const std::uint8_t*> from(count);
-            for (auto& block : from) block = arenaBlocks[take()];
+            for (auto& block : from) {
+                block = arenaBlocks[take()];
+                for (std::size_t at = 0; at < bytesPerExpert(); at += 4096) (void)*const_cast<const volatile std::uint8_t*>(block + at);   // nothing has met these pages yet: their faults are not the time of an expert
+            }
+            const double began = util::seconds();
             kernels::parallelFor(count, 1, [&](std::size_t begin, std::size_t end) {
                 std::vector<float> between(g.expertHidden);
                 for (std::size_t e = begin; e < end; ++e) computeExpert(expertAt(from[e]), in.data(), between.data(), out.data() + e * g.latent);
