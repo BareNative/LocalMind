@@ -55,6 +55,7 @@ scenario "A GPU device says how much working memory it takes" "^GPU steps on llv
 scenario "A GPU keeps as many positions of the attention as its memory affords" "^GPU positions on llvmpipe"
 scenario "A feed-forward sublayer in one GPU program computes what the CPU computes" "^GPU steps on llvmpipe"
 scenario "The activation in a GPU program gives the bits of the CPU for every BF16 value" "^GPU steps on llvmpipe"
+scenario "A GPU program rounds to FP8 as the CPU does whatever the size of the blocks" "^GPU steps on llvmpipe"
 scenario "A GDP mixer in one GPU program computes what the CPU computes" "^GPU steps on llvmpipe"
 scenario "The steps of a GPU program see what the steps before them wrote" "^GPU steps on llvmpipe"
 scenario "A GPU device refuses what a binding or a 32-bit address cannot hold" "^GPU steps on llvmpipe"

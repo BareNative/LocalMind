@@ -15,8 +15,17 @@ layout(push_constant) uniform Parameters {
     uint blocks;
     uint inputAt;
     uint outputAt;
-    uint block;   // values per block
+    uint block;      // values per block, a multiple of 4
+    uint together;   // blocks of a workgroup: as many as have 256 values, or one
 } p;
+
+const uint held = 4u;   // words of four values that an invocation loads at once: it waits once for them all (docs/adr/0143)
+
+// A block is shared by the invocations of a workgroup, or several small blocks are: one alone waited for the memory a dozen times in a row
+// (docs/adr/0186). The largest value of each block, as its bits, which compare as the values do when none is negative.
+shared uint largest[64];
+
+vec4 load4(uint at) { return vec4(s[at], s[at + 1u], s[at + 2u], s[at + 3u]); }
 
 float roundE4M3(float value) {
     const float magnitude = abs(value);
@@ -33,12 +42,34 @@ float roundE4M3(float value) {
 
 void main() {
     if (HALTABLE != 0u && floatBitsToUint(s[0]) != 0u) return;
-    const uint b = gl_GlobalInvocationID.x;
-    if (b >= p.blocks) return;
-    const uint source = p.inputAt + b * p.block, target = p.outputAt + b * p.block;
+    const uint me = gl_LocalInvocationID.x, words = p.block / 4u;
+    const uint which = p.together > 1u ? me / words : 0u, mine = p.together > 1u ? me % words : me;   // the block, and the first word of it
+    const uint b = (gl_WorkGroupID.y * gl_NumWorkGroups.x + gl_WorkGroupID.x) * p.together + which;
+    const bool some = b < p.blocks && mine < words;
+    const uint source = p.inputAt + b * p.block;
+    largest[me] = 0u;
+    barrier();
+    vec4  x[held];
     float amax = 0.0;
-    for (uint i = 0u; i < p.block; ++i) amax = max(amax, abs(s[source + i]));
-    const float scale   = uintBitsToFloat((floatBitsToUint(amax * (1.0 / 448.0)) + 0x007FFFFFu) & 0x7F800000u);
+    if (some)
+        for (uint first = mine; first < words; first += 64u * held) {
+            for (uint i = 0u; i < held; ++i) x[i] = load4(source + 4u * min(first + 64u * i, words - 1u));
+            for (uint i = 0u; i < held; ++i) {
+                const vec4 magnitude = abs(x[i]);
+                amax = max(amax, max(max(magnitude.x, magnitude.y), max(magnitude.z, magnitude.w)));
+            }
+        }
+    atomicMax(largest[which], floatBitsToUint(amax));
+    barrier();
+    if (!some) return;
+    const float scale   = uintBitsToFloat((floatBitsToUint(uintBitsToFloat(largest[which]) * (1.0 / 448.0)) + 0x007FFFFFu) & 0x7F800000u);
     const float inverse = scale == 0.0 ? 0.0 : 1.0 / scale;
-    for (uint i = 0u; i < p.block; ++i) s[target + i] = roundE4M3(s[source + i] * inverse) * scale;
+    for (uint first = mine; first < words; first += 64u * held) {
+        if (words > 64u * held)   // else they are still there
+            for (uint i = 0u; i < held; ++i) x[i] = load4(source + 4u * min(first + 64u * i, words - 1u));
+        for (uint i = 0u; i < held && first + 64u * i < words; ++i) {
+            const uint target = p.outputAt + b * p.block + 4u * (first + 64u * i);
+            for (uint k = 0u; k < 4u; ++k) s[target + k] = roundE4M3(x[i][k] * inverse) * scale;
+        }
+    }
 }
