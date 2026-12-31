@@ -272,6 +272,7 @@ namespace {
                 .set("deviceFallback", deviceFallback)
                 .set("rowsPerGroup", device ? device->rowsPerGroup() : 0)
                 .set("pairedExperts", device && device->pairsExperts())
+                .set("cachePositions", attentionsOnDevice > 0 ? deviceCapacity : 0)
                 .set("sixBitTrunk", roundsToSixBits())
                 .set("promptProductRows", Json::object().set("bf16", device ? device->productRows(0) : 0U).set("fp8", device ? device->productRows(1) : 0U).set("whole", device ? device->productRows(2) : 0U).set("whole6", device && device->takesWhole6() ? device->productRows(3) : 0U))
                 .set("vramBytes", device ? device->allocatedBytes() : 0)
@@ -394,6 +395,7 @@ namespace {
         // --- Mixers on the device ------------------------------------------------------------------------------------
         /// Gives the sublayers whose matrices are on the device their place in its working memory, within `budget`.
         /// The attention caches take at most `capacity` positions each.
+        std::size_t positionsWithin(std::uint64_t budget) const;   // that the attention caches of the device may hold, when nobody chose
         void        placePrograms(std::uint64_t& budget, std::size_t capacity);
         /// For `count` tokens whose residual streams are `streamsOf` (count x streams x dim): the write of the mixer's output
         /// `mixed` (count x dim), then the feed-forward sublayer, its shared expert added to the routed ones (`routed`, or
@@ -839,7 +841,8 @@ namespace {
         std::string  deviceFallback;                       // why it is not what was asked for
         bool                                              devicePrograms = true;
         std::size_t                                       mixersOnDevice = 0, feedForwardsOnDevice = 0, attentionsOnDevice = 0, deviceStateSize = 0;
-        std::size_t                                       deviceCachePositions = 0, deviceCapacity = 0;   // asked for, and reserved
+        std::optional<std::size_t>                        deviceCachePositions;   // asked for
+        std::size_t                                       deviceCapacity = 0;     // reserved
         compute::Address                                  deviceScratch = 0;   // of the working memory, after the states
         compute::Address                                  deviceToken = 0;     // what tokenOnDevice() keeps there, before the scratch
         bool                                              tokenPrograms = false;
@@ -1745,7 +1748,7 @@ namespace {
                 for (Matrix* m : {&drafter->input, &b.wq, &b.wk, &b.wv, &b.wo, &b.indexQuery, &b.indexKey, &b.indexHeadWeights, &b.w1, &b.w2, &b.gate, &b.down, &b.up}) upload(*m, budget);
             }
             groupsAsked = options.expertArenaBytes > 0 && !integerExperts && (options.missingExperts == MissingExperts::automatic || options.missingExperts == MissingExperts::inPlace);
-            if (devicePrograms) placePrograms(budget, std::min<std::size_t>(deviceCachePositions, g.maxPositions));
+            if (devicePrograms) placePrograms(budget, std::min<std::size_t>(deviceCachePositions.value_or(positionsWithin(budget)), g.maxPositions));
             if (groupsAsked && groupedTokens != 0) {   // room for those on their way from the arena, that a cache with nearly every expert does not give up places for
                 const std::uint64_t fits = budget / bytesPerExpert(), every = usage.size() * g.experts, least = compute::Device::passingExperts;
                 const std::uint64_t room = fits >= every + least ? std::min<std::uint64_t>(fits - every, device->passingBeside(every)) : device->passingBeside(fits);
@@ -2218,6 +2221,14 @@ namespace {
 
     /// Gated DeltaProduct: per head, a matrix memory S (value x key). Each token decays S once, writes three
     /// (key, value) pairs with the delta rule, then reads with its query.
+    std::size_t NemoChonk::positionsWithin(std::uint64_t budget) const {
+        const auto  caches    = static_cast<std::uint64_t>(std::ranges::count_if(blocks, [](const Block& b) { return !b.recurrent(); })) + (drafter ? 1 : 0);
+        std::size_t positions = LoadOptions::usualCachePositions;
+        // The experts that give up their place are missed by every answer, the positions only by the long ones: hence a small share.
+        while (2 * positions <= g.maxPositions && 2 * positions * cacheRowFloats() * sizeof(float) * caches <= budget / 24) positions *= 2;
+        return positions;
+    }
+
     void NemoChonk::placePrograms(std::uint64_t& budget, std::size_t capacity) {
         std::vector<Block*> mixers, feedForwards, attentions;
         std::size_t         states = 0, piece = 0;
@@ -2287,29 +2298,31 @@ namespace {
         for (const Block* b : mixers) recurrent += stateSize(*b);
         const std::size_t   kept  = drafter ? repeatDepth : 0;   // journal stores of multi-token prediction
         const auto          total = [&] { return (states + recurrent * (kept) + resident + piece + promptRoom) * sizeof(float) + constants; };
+        // Within the budget with that many bytes left, and within what the device takes in one buffer.
+        const auto          fits  = [&](std::uint64_t left = 0) { return total() + left <= budget && 1 + states + resident + piece + promptRoom <= device->mostWorkingFloats(); };
         // A sublayer goes faster over more tokens at once, but not at the price of the experts: a sixteenth of the budget at most.
         devicePiece = mostPiece;
-        while (devicePiece > leastPiece && (piece = pieceOf(devicePiece), total() + 15 * (piece * sizeof(float)) > budget)) devicePiece /= 2;
+        while (devicePiece > leastPiece && (piece = pieceOf(devicePiece), !fits(15 * (piece * sizeof(float))))) devicePiece /= 2;
         piece = pieceOf(devicePiece);
         // Room for the experts of a chunk (DeviceExperts), if the budget has it: on Nano a little less than the sublayers above take.
         const std::size_t   alone = piece;
         if (!integerExperts && std::ranges::any_of(blocks, [](const Block& b) { return b.mixture(); })) piece = std::max(piece, leastPiece * expertRow());
-        if (total() > budget) piece = alone;
+        if (!fits()) piece = alone;
         groupedTokens = groupedChunk = promptRoom = 0;
         if (groupsAsked && whole && device->groupedExperts(g.latent, g.expertHidden))   // the experts of a long prompt: as many tokens together as there is room for
             for (std::size_t tokens = settings::groupedPromptChunk; tokens >= leastPiece && groupedTokens == 0; tokens /= 2) {
                 const std::size_t most    = tokens + tokens / settings::groupedPromptRest;
                 const std::size_t without = std::exchange(piece, std::max(piece, groupedFloats(most)));
                 // No more than a sixteenth of what the experts would have.
-                if (total() + 15 * (groupedFloats(most) * sizeof(float)) <= budget) groupedTokens = most, groupedChunk = tokens;
+                if (fits(15 * (groupedFloats(most) * sizeof(float)))) groupedTokens = most, groupedChunk = tokens;
                 else piece = without;
             }
         if (groupedTokens != 0 && device->exactNorms()) {   // and their streams, by the same measure
             promptRoom = promptFloats(groupedTokens);
-            if (total() + 15 * (promptRoom * sizeof(float)) > budget) promptRoom = 0;
+            if (!fits(15 * (promptRoom * sizeof(float)))) promptRoom = 0;
         }
         const std::uint64_t bytes = total();
-        if (bytes > budget) {
+        if (!fits()) {
             // The caches are what takes room: shorter ones first, then none, rather than leave the other sublayers on the host.
             if (!attentions.empty()) placePrograms(budget, capacity > 1024 ? capacity / 2 : 0);
             return;

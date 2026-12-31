@@ -1011,12 +1011,13 @@ const std::uint32_t groupedCoopmatFoursCode[] = {
             return place(std::span(&whole, 1), 1, bytes, std::uint8_t{0});
         }
 
+        static constexpr std::size_t pastWork = 4;   // floats that no program addresses: the last group of coopmat_int8.comp may load them
+        std::size_t mostWorkingFloats() const override { return static_cast<std::size_t>(maxRange / sizeof(float)) - pastWork; }
         void reserveWorkingMemory(std::size_t floats) override {
             if (work.buffer != VK_NULL_HANDLE) throw std::runtime_error("the working memory is already allocated");
             // Within the range of a binding, every address of a program is a 32-bit index the shaders can hold.
-            constexpr std::size_t past = 4;   // that no program addresses: the last group of coopmat_int8.comp may load them
-            if (floats == 0 || floats + past > maxRange / sizeof(float)) throw std::runtime_error("unsupported size of working memory");
-            const VkDeviceSize bytes = VkDeviceSize{floats + past} * sizeof(float);
+            if (floats == 0 || floats > mostWorkingFloats()) throw std::runtime_error("unsupported size of working memory");
+            const VkDeviceSize bytes = VkDeviceSize{floats + pastWork} * sizeof(float);
             work = makeBuffer(bytes, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_SRC_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT | VK_BUFFER_USAGE_INDIRECT_BUFFER_BIT,
                               VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT);
             workFloats = floats;

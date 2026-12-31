@@ -54,6 +54,8 @@ void apply(const settings::Values& values, LoadOptions& options) {
     options.threads     = static_cast<unsigned>(values.get("threads").asInt(options.threads));
     options.promptChunk = static_cast<std::size_t>(values.get("promptChunk").asInt(static_cast<std::int64_t>(options.promptChunk)));
     gib("vramGiB", options.vramBudgetBytes);
+    // A plan for a short context gives its room to the weights, but a conversation that outgrows the device is many times slower.
+    if (const auto v = values.get("contextTokens"); v.isNumber()) options.deviceCachePositions = std::max(static_cast<std::size_t>(v.asInt()), LoadOptions::usualCachePositions);
     gib("expertRamGiB", options.expertArenaBytes);
     if (const auto v = values.get("missingExperts"); v.isString())
         for (std::size_t m = 0; m < std::size(missingExpertsNames); ++m)

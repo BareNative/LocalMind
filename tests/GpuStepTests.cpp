@@ -1404,6 +1404,33 @@ const Scenario gpuSparseAttention{"A sparse attention in GPU programs computes w
     });
 }};
 
+const Scenario gpuManyPositions{"A GPU selects among the positions of a long conversation as the CPU does", [] {
+    given("the scores of more positions than 16 bits count, many of them equal", [] {
+        then("the highest are kept, ties to the lowest position", [] {
+            onEveryAdapter([](lm::compute::Device& device) {
+                constexpr std::uint32_t positions = 100003, many = 2048;
+                std::vector<float>      scores(positions), got(many);
+                std::mt19937            random(7);
+                for (auto& score : scores) score = static_cast<float>(random() % 4000) / 16.0F;
+                std::vector<std::uint32_t> highest(positions);
+                std::iota(highest.begin(), highest.end(), 0U);
+                std::ranges::stable_sort(highest, std::greater{}, [&](std::uint32_t j) { return scores[j]; });
+                highest.resize(many);
+                std::ranges::sort(highest);
+                const lm::compute::Address scratchAt = positions, selectedAt = scratchAt + lm::compute::Program::topKScratch(positions);
+                device.reserveWorkingMemory(selectedAt + many);
+                lm::compute::Program program;
+                program.upload(scores.data(), 0, positions);
+                program.topK(0, positions, many, scratchAt, selectedAt);
+                program.download(selectedAt, got.data(), many);
+                device.run(program);
+                expect(highest.back() > 65536, "some of them lie beyond 65,536");
+                expect(std::ranges::equal(got, highest, {}, [](float kept) { return std::bit_cast<std::uint32_t>(kept); }), "the selection is that of the CPU");
+            });
+        });
+    });
+}};
+
 const Scenario gpuRoutedSublayer{"Routed experts in one GPU program compute what the CPU computes", [] {
     given("every Vulkan adapter, random experts in its cache and a router", [] {
         then("the choice, the experts and their mix are those of the CPU, wherever the device reads them, and an absent expert stops the program", [&] { onEveryAdapter(routedSublayer); });
@@ -2098,6 +2125,25 @@ const Scenario timedTiles{"An adapter that times its tiles starts them within a 
 const Scenario gpuSplitTokens{"The products of several tokens are the same when a matrix larger than a binding is held in runs of rows", [] {
     given("adapters limited to bindings of one mebibyte", [] {
         then("matrices held in several runs of rows give the same products", [] { onEveryAdapter(productsOfSeveralTokens, std::uint64_t{1} << 20); });
+    });
+}};
+
+const Scenario workingMemoryLimit{"A GPU device says how much working memory it takes", [] {
+    given("a device whose bindings hold a mebibyte", [] {
+        then("it refuses one float more than it says, and takes as many", [] {
+            onEveryAdapter([](lm::compute::Device& device) {
+                bool refused = false;
+                try {
+                    device.reserveWorkingMemory(device.mostWorkingFloats() + 1);
+                }
+                catch (const std::runtime_error&) {
+                    refused = true;
+                }
+                expect(refused, "one float more is refused");
+                device.reserveWorkingMemory(device.mostWorkingFloats());
+                expect(device.mostWorkingFloats() < (1U << 18), "the limit is that of a binding");
+            }, std::uint64_t{1} << 20);
+        });
     });
 }};
 

@@ -101,8 +101,9 @@ struct LoadOptions {
     std::size_t deviceExperts = static_cast<std::size_t>(-1);
     MissingExperts missingExperts = MissingExperts::automatic;
     /// Positions the attention cache of a sparse layer keeps on the device with devicePrograms; a longer conversation is
-    /// attended on the host.
-    std::size_t deviceCachePositions = 32768;
+    /// attended on the host, many times slower. Without a value: usualCachePositions, or as many more as take little of the device (docs/adr/0176).
+    std::optional<std::size_t> deviceCachePositions;
+    static constexpr std::size_t usualCachePositions = 32768;
     /// Tokens of a prompt processed together (Engine::setPromptChunk).
     std::size_t promptChunk = settings::defaultPromptChunk;
 };
