@@ -366,6 +366,9 @@ public:
     virtual MatrixId addMatrixWhole8(const std::int8_t*, const std::uint8_t*, std::size_t, std::size_t) { throw std::runtime_error("this device has no products of whole numbers"); }
     /// The same for a matrix of GGUF blocks, as the file holds them (rows one after the other, `columns` a whole number of blocks). Its
     /// products are those of lm::kernels::matvecQuant up to the order of the sums.
+    /// The same with six bits per weight (lm::kernels::packWhole6): a quarter less to read, for other weights than the published ones.
+    virtual bool     takesWhole6() const { return false; }
+    virtual MatrixId addMatrixWhole6(const std::uint8_t* /*low*/, const std::uint8_t* /*high*/, const std::uint8_t* /*scales*/, std::size_t, std::size_t) { throw std::runtime_error("this device has no products of whole numbers on six bits"); }
     virtual MatrixId addMatrixBlocks(BlockFormat format, const std::uint8_t* blocks, std::size_t rows, std::size_t columns) = 0;
     /// Runs the products in one submission and waits for their results.
     virtual void run(std::span<const Operation> operations) = 0;

@@ -998,3 +998,38 @@ const Scenario tinyWholeTrunk{"The matrices of the trunk rounded to whole number
         });
     });
 }};
+
+const Scenario sixBitTrunk{"The trunk on six bits on a GPU", [] {
+    given("the small model with weights that whole numbers on six bits hold", [] {
+        then("each GPU answers as with a byte per weight, with fewer bytes", [] {
+            const tiny::Checkpoint    checkpoint{tiny::Shape{.fewLevels = true}};
+            const auto                info = checkpoint.info();
+            std::vector<std::int32_t> ids;
+            for (std::int32_t i = 0; i < 24; ++i) ids.push_back(16 + (i * 37) % 250);
+            const bool softwareGpu = std::getenv("LOCALMIND_TEST_SOFTWARE_GPU") != nullptr;
+            bool       some        = false;
+            if (lm::compute::available())
+                for (const auto& gpu : adapters()) {
+                    if (gpu.kind == lm::hw::GpuKind::software && !softwareGpu) continue;
+                    lm::engine::LoadOptions options;
+                    options.gpu          = gpu.vulkanIndex;
+                    options.deviceApi    = gpu.api;
+                    options.wholeTrunk   = true;
+                    const auto byte      = loadAsAsked(info, options);
+                    options.sixBitTrunk = true;
+                    const auto six       = loadAsAsked(info, options);
+                    const auto before = byte->description(), after = six->description();
+                    expect(after["matricesOnDevice"].asInt() == before["matricesOnDevice"].asInt(), "the same matrices are on the device");
+                    if (after["matrixBytes"].asInt() >= before["matrixBytes"].asInt()) continue;   // a device without these products
+                    some = true;
+                    expect(difference(feed(*byte, ids, false).first, feed(*six, ids, false).first) < 2e-3, "the same logits, but for the order of the sums");
+                    byte->reset();
+                    six->reset();
+                    expect(difference(byte->forwardMany(ids), six->forwardMany(ids)) < 2e-3, "and with every token in one pass");
+                    options.wholeTrunk = false;
+                    expect(loadAsAsked(info, options)->description()["matrixBytes"].asInt() > before["matrixBytes"].asInt(), "nothing is rounded without wholeTrunk");
+                }
+            if (!some) skip("no device with these products");
+        });
+    });
+}};

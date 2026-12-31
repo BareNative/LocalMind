@@ -8,6 +8,7 @@
 // LLM: The shapes must keep what the engine requires: scaled matrices and experts a multiple of 32 wide, widths a multiple of 8 for the GPU
 
 #pragma once
+#include <algorithm>
 #include <bit>
 #include <cmath>
 #include <cstdint>
@@ -43,6 +44,7 @@ struct Shape {
     std::string pattern = "M-*EME*-";
     bool        scattered = false;   // another tensor between the two matrices of each expert
     bool        variedScales = false;   // a scale drawn for each block of the scaled matrices, instead of one for all
+    bool        fewLevels = false;   // BF16 values that whole numbers on six bits hold: -31 to 31 times a step, each block of 32 reaching 31 (LoadOptions::sixBitTrunk)
     bool        coarse = false;   // BF16 values with few digits, that whole numbers on one byte hold too (LoadOptions::wholeTrunk)
     /// A vision tower of one layer, and a tokeniser that cuts images into patches of 2 pixels merged two by two, 16 pixels at
     /// most. The vocabulary must then be `visionVocabulary`.
@@ -152,6 +154,11 @@ private:
             const float drawn = draw(random);
             v                 = static_cast<std::uint16_t>(std::bit_cast<std::uint32_t>(s.coarse ? std::nearbyint(drawn / step) * step : drawn) >> 16);
         }
+        if (s.fewLevels)
+            for (std::size_t i = 0; i < values.size(); ++i) {
+                const float unit = std::ldexp(1.0F, std::ilogb(std::fabs(centre) + spread) - 5);
+                values[i]        = static_cast<std::uint16_t>(std::bit_cast<std::uint32_t>(i % 32 == 0 ? 31 * unit : std::clamp(std::nearbyint(draw(random) / unit), -31.0F, 31.0F) * unit) >> 16);
+            }
         add(name, "BF16", shape, values.data(), values.size() * 2);
     }
     void full(const std::string& name, const std::vector<std::size_t>& shape, float spread, float centre = 0) {

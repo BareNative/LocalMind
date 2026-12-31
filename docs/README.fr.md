@@ -92,6 +92,8 @@ Nano, 256 tokens à température 0 par l'API, avec les réglages par défaut de 
 
 Par défaut, certaines matrices de la carte sont arrondies à un octet par poids, ce qui change les réponses ;
 `--whole-trunk off` rend les valeurs du modèle, à 59 à 68 tokens/s avec la version 0.4 ([ADR 0152](adr/0152-arrondir-par-defaut-les-matrices-bf16-de-la-carte.md)).
+`--six-bit-trunk on` les arrondit davantage, à six bits : de 3 % plus lent à 16 % plus rapide selon le texte, avec des réponses un peu plus
+éloignées de celles du modèle ([ADR 0173](adr/0173-proposer-d-arrondir-sur-six-bits-les-matrices-bf16-de-la-carte.md)).
 Le CPU seul (12 cœurs) donne 3,0 à 3,2 tokens/s, et 3,3 à 3,8 avec la prédiction multi-tokens.
 
 Sur une GeForce RTX 4060 Ti 16 Go, dont la mémoire tient un sixième des experts, une passe va couche par couche avec une

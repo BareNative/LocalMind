@@ -84,6 +84,8 @@ struct LoadOptions {
     /// outputs differ. The host keeps them in BF16. Off: BF16 everywhere, the reference, and what an engine does
     /// unless it is asked; LocalMind asks for it when nobody chose (docs/adr/0152).
     bool wholeTrunk = false;
+    /// With wholeTrunk, hold these matrices on six bits per weight instead of a byte (docs/adr/0173): faster again, and rounded more. The CPU ignores it, and so does a device without such products.
+    bool sixBitTrunk = false;
     /// Decode the weights of the experts of a prompt several at a time where the device can (compute::Device::pairExperts()): the same bits.
     /// Without a value, the faster way, measured on the device at load.
     std::optional<bool> pairedExperts;

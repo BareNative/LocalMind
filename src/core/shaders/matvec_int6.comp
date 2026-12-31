@@ -1,0 +1,80 @@
+// SPDX-License-Identifier: EUPL-1.2
+// Author: Ambroise Leclerc
+// Created: 2026-12-31
+//
+// LocalMind — shaders
+// Role: y = W x for one to a few tokens, W a matrix of whole numbers on six bits (lm::kernels::packWhole6): the low four bits of the codes of all the rows, then their high two, then one scale byte per 32 weights of a row.
+// Thread: GPU invocations (64 per workgroup) | Alloc: none
+// LLM: ROWS and TOKENS change no bit: a token has the same alone or with others (tests/GpuStepTests.cpp). The sums differ from those of the CPU in their order alone, since BF16 holds every weight.
+
+#version 450
+layout(local_size_x = 64) in;
+layout(constant_id = 2) const uint ROWS = 4u;       // of the matrix, that a workgroup computes
+layout(constant_id = 4) const uint TOKENS = 1u;     // whose inputs a workgroup takes, the weights read once: ROWS * TOKENS is at most 64
+layout(constant_id = 0) const uint HALTABLE = 0u;   // of a program that stops at its flag
+layout(std430, set = 0, binding = 0) readonly buffer Weights { uint w[]; };
+layout(std430, set = 0, binding = 0) readonly buffer Codes { uvec2 w2[]; };   // the same, the low bits of sixteen codes at a time
+layout(std430, set = 0, binding = 1) readonly buffer Input { float x[]; };
+layout(std430, set = 0, binding = 2) writeonly buffer Output { float y[]; };
+layout(push_constant) uniform Parameters {
+    uint rows;
+    uint columns;
+    uint weightOffset;   // in words, of the first row: even
+    uint inputOffset;    // in floats
+    uint outputOffset;   // in floats
+    uint rounded;        // 1: the results to BF16
+    uint inputStride;    // between two tokens, when there are several
+    uint outputStride;
+    uint skipped;        // rows at the end of the matrix that are not computed: `rows` also tells where the scales are
+} p;
+
+shared float partial[ROWS * TOKENS * 64u];   // [row][token][invocation]
+
+/// lm::kernels::roundBf16, when the program asks for it (Program::matvec).
+float stored(float value) {
+    uint bits = floatBitsToUint(value);
+    if (p.rounded == 0u || (bits & 0x7F800000u) == 0x7F800000u) return value;
+    bits += 0x7FFFu + ((bits >> 16) & 1u);
+    return uintBitsToFloat(bits & 0xFFFF0000u);
+}
+
+void main() {
+    if (HALTABLE != 0u && floatBitsToUint(x[0]) != 0u) return;
+    const uint me        = gl_LocalInvocationID.x;
+    const uint firstRow  = gl_WorkGroupID.x * ROWS;
+    const uint most      = p.rows - p.skipped - 1u;   // rows past the end are computed as the last one: no branch between the loads and the sums (docs/adr/0117)
+    const uint blocks    = p.columns / 32u;
+    const uint highBase  = p.weightOffset + p.rows * (p.columns / 8u);
+    const uint scaleBase = highBase + p.rows * (p.columns / 16u);
+    precise float sum[ROWS * TOKENS];
+    for (uint i = 0u; i < ROWS * TOKENS; ++i) sum[i] = 0.0;
+    for (uint i = me; i < p.columns / 16u; i += 64u) {
+        float held[16u * TOKENS];
+        uvec2 sixteen[ROWS];
+        uint  high[ROWS], scales[ROWS];
+        for (uint t = 0u; t < TOKENS; ++t)
+            for (uint c = 0u; c < 16u; ++c) held[t * 16u + c] = x[p.inputOffset + t * p.inputStride + 16u * i + c];
+        for (uint r = 0u; r < ROWS; ++r) sixteen[r] = w2[(p.weightOffset + min(firstRow + r, most) * (p.columns / 8u)) / 2u + i];
+        for (uint r = 0u; r < ROWS; ++r) high[r] = w[highBase + min(firstRow + r, most) * (p.columns / 16u) + i];
+        for (uint r = 0u; r < ROWS; ++r) scales[r] = w[scaleBase + (min(firstRow + r, most) * blocks + i / 2u) / 4u];
+        for (uint r = 0u; r < ROWS; ++r) {
+            const uint  code  = (scales[r] >> (((min(firstRow + r, most) * blocks + i / 2u) % 4u) * 8u)) & 0xFFu;
+            const float scale = code == 0u ? 0.0 : uintBitsToFloat((code << 21u) + (65u << 23u));   // lm::kernels::scaleOfWhole6
+            precise float part[TOKENS];
+            for (uint t = 0u; t < TOKENS; ++t) part[t] = 0.0;
+            for (uint k = 0u; k < 16u; ++k) {
+                const float value = float(bitfieldInsert(bitfieldExtract(int(high[r]), int(k) * 2, 2) << 4, int(sixteen[r][k / 8u] >> (4u * (k % 8u))), 0, 4));
+                for (uint t = 0u; t < TOKENS; ++t) part[t] = fma(value, held[t * 16u + k], part[t]);
+            }
+            for (uint t = 0u; t < TOKENS; ++t) sum[r * TOKENS + t] += part[t] * scale;
+        }
+    }
+    for (uint i = 0u; i < ROWS * TOKENS; ++i) partial[i * 64u + me] = sum[i];
+    barrier();
+    if (me >= ROWS * TOKENS) return;
+    const uint r = me / TOKENS, token = me % TOKENS;   // an invocation for each sum
+    if (firstRow + r > most) return;
+    precise float total = 0.0;
+    for (uint i = 0u; i < 64u; ++i) total += partial[me * 64u + i];
+    y[p.outputOffset + token * p.outputStride + firstRow + r] = stored(total);
+}
