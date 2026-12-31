@@ -26,6 +26,7 @@ Toutes viennent de la Radeon AI PRO R9700, sauf mention contraire.
 |---|---|---|---|
 | Part de la place donnée aux experts devinés | 2/5 | recherche automatique | [0168](../adr/0168-copier-les-experts-choisis-des-que-le-routeur-a-repondu.md) |
 | Part d'un bloc copiée d'avance | 7/16, ou 13/16 avec les moteurs de copie | recherche automatique | [0125](../adr/0125-copier-d-avance-les-experts-probables-du-bloc-suivant.md), [0134](../adr/0134-copier-les-experts-par-les-moteurs-de-copie.md) |
+| Part de ces places prise par un prompt, et experts admis après lui | racine carrée de ses jetons, jusqu'à la moitié ; un pour huit jetons, 256 au plus | recherche automatique | [0183](../adr/0183-donner-plus-de-place-aux-copies-des-prompts-courts.md) |
 | Files de copie employées à la fois | 2 | recherche automatique | [0125](../adr/0125-copier-d-avance-les-experts-probables-du-bloc-suivant.md) |
 | Jetons d'un prompt lus ensemble | 4 096, réduits si la mémoire manque | recherche automatique (`promptChunk`) | [0155](../adr/0155-lire-les-longs-prompts-par-blocs-de-4096-jetons.md) |
 | 32, 64 ou 128 jetons par groupe dans les produits | selon le nombre de jetons | au chargement | [0127](../adr/0127-prendre-jusqu-a-128-jetons-par-groupe-dans-les-produits-du-prompt.md) |

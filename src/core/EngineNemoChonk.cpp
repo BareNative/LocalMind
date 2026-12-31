@@ -741,10 +741,17 @@ namespace {
         /// Has the experts that `count` tokens will probably ask of a block, and that the cache lacks, copied beside the programs (docs/adr/0125).
         void        bringAhead(const Block& b, std::size_t count);
         static constexpr std::uint32_t promptPlace = compute::Device::preparedPlaces - 1;   // of the next section of a prompt; the one before is for the experts of this one
-        /// How many experts bringAhead() has room for in a chunk of `count` tokens: as many as the time the programs leave.
-        std::size_t aheadRoom(std::size_t count) const {
+        /// What bringAhead() takes two fifths of, for the experts it guesses for a chunk of `count` tokens: they follow the time the programs leave.
+        std::size_t aheadEven(std::size_t count) const {
             const std::size_t whole = std::max<std::size_t>(groupedChunk, 1);
             return (aheadSlots * std::min(count, whole) + whole - 1) / whole;
+        }
+        /// And the room for them and for those the router then asks for. A short prompt asks for more of them by token than a long one, whose
+        /// tokens share theirs: the room follows the square root of its tokens, up to half of it all (docs/adr/0183).
+        std::size_t aheadRoom(std::size_t count) const {
+            const double whole = static_cast<double>(std::max<std::size_t>(groupedChunk, 1));
+            const auto   root  = static_cast<std::size_t>(std::ceil(aheadSlots * std::min(0.5, std::sqrt(static_cast<double>(count) / whole))));
+            return std::max(aheadEven(count), root);
         }
         /// The cache has all the room of bringAhead() but what a chunk of `count` tokens needs; 0: all of it.
         void        lendAhead(std::size_t count);
@@ -754,7 +761,8 @@ namespace {
         void        appendRouting(compute::Program& program, const Block& b, std::size_t count, compute::Address from, float* logitsTo, float* latentsTo, const std::function<void()>& between = {}) const;
         compute::Address latentsPlace() const { return (deviceScratch + 3) / 4 * 4; }   // the products of the experts load four values at a time
         /// The experts a prompt missed are offered to the cache once, by what the whole of it asked of them.
-        void admitPrompt(const std::vector<std::vector<std::uint32_t>>& before);
+        /// `read`: its tokens, since `before`.
+        void admitPrompt(const std::vector<std::vector<std::uint32_t>>& before, std::size_t read);
         /// Takes into the cache those of the missed experts of a layer it admits. The expert whose slot one takes goes to the arena, unless it is
         /// there, in the place of one that the cache holds: the arena and the cache together lose none. The device makes the exchanges at settleExchanges().
         /// `kept`: where the device kept each expert of `order` as it read it (Program::routedProducts); only those are then admitted.
@@ -4181,7 +4189,7 @@ namespace {
         for (std::uint32_t e = 0; e < g.experts; ++e)
             if (where[e] != expertcache::noKey && !cache.holds(static_cast<std::uint32_t>(first + e))) likely.push_back(e);
         // Only the surest: the others are often copied for nothing, and the router says early enough which ones it wants (docs/adr/0168).
-        const std::size_t some = std::min((2 * room + 4) / 5, likely.size());
+        const std::size_t some = std::min({(2 * aheadEven(count) + 4) / 5, room, likely.size()});
         std::ranges::partial_sort(likely, likely.begin() + static_cast<std::ptrdiff_t>(some), [&](std::uint32_t x, std::uint32_t y) {
             const auto a = worth(first + x), c = worth(first + y);
             return a != c ? a > c : x < y;
@@ -4447,9 +4455,11 @@ namespace {
         countStorageReads();
     }
 
-    void NemoChonk::admitPrompt(const std::vector<std::vector<std::uint32_t>>& before) {
-        // Reading an expert in place costs a third of an exchange, so that few of them pay for theirs: those asked for the most.
-        constexpr std::size_t      most = 256;
+    void NemoChonk::admitPrompt(const std::vector<std::vector<std::uint32_t>>& before, std::size_t read) {
+        // Reading an expert in place costs a third of an exchange, so that few of them pay for theirs: those asked for the most. The answer waits for
+        // the exchanges: they stay a small part of the reading, which says little of what follows when it is short (docs/adr/0183).
+        const std::size_t          most = std::min<std::size_t>(256, read / 8);
+        if (most == 0) return;
         std::vector<std::uint32_t> wanted, slots(g.experts);
         for (std::size_t layer = 0; layer < usage.size(); ++layer) {
             store->locate(static_cast<std::uint32_t>(layer * g.experts), slots);
@@ -5266,7 +5276,7 @@ namespace {
             if (boundary != 0 && done == boundary) takeSnapshot(prompt, boundary);
             if (done + 1 == n) {
                 lendAhead(0);
-                if (byGroups) admitPrompt(asked);
+                if (byGroups) admitPrompt(asked, done - from);
                 // The next turn starts with this prompt, but not with what follows: the chat format drops the reasoning
                 // from the history. Saved before the last token, so that the same prompt can also be answered again.
                 saveCheckpoint();
