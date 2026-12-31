@@ -198,3 +198,4 @@ qui suit les choix existants n'en demande pas.
 | [0177](0177-noter-les-positions-pour-64-jetons-a-la-fois.md) | Noter les positions pour 64 jetons à la fois | proposée |
 | [0178](0178-enregistrer-d-avance-la-longue-passe-d-un-passage-recopie.md) | Enregistrer d'avance la longue passe d'un passage recopié | proposée |
 | [0179](0179-choisir-la-recurrence-etalee-sans-les-matrices-cooperatives.md) | Choisir la récurrence étalée sans les matrices coopératives | proposée |
+| [0180](0180-remplir-l-arene-a-la-vitesse-de-la-memoire.md) | Remplir l'arène à la vitesse de la mémoire | proposée |

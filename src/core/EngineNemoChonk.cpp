@@ -370,6 +370,8 @@ namespace {
         void                 fillDevice(const std::function<bool()>& cancelled);
         /// Between two passes: up to two times `experts` more, without ever waiting for the storage. False when nothing is left or on its way.
         bool                 fillBeside(std::size_t experts);
+        /// Asks the storage for more of what the caches are to hold, by batches of `experts`, until `batches` of them are on their way.
+        void                 askAhead(std::size_t experts, std::size_t batches);
         /// Waits for what is on its way: an expert being read keeps its place in the store, whatever is decided meanwhile.
         void                 settleFillings();
         void                 forgetCachedExperts();
@@ -1550,7 +1552,9 @@ namespace {
     }
 
     bool NemoChonk::warm(std::size_t experts) {
-        if (!fillings.empty()) {   // what a request has asked for: one batch a call, so that the next request may come in between
+        // The storage has more to read while a batch is put in its place: waiting for one before asking for the next left the drive idle (docs/adr/0180).
+        if (fillsForRequests()) askAhead(experts, 3);
+        if (!fillings.empty()) {   // of these, or of what a request has asked for: one batch a call, so that the next request may come in between
             fill(fillings.front());
             fillings.pop_front();
             return !fillings.empty() || warmed < ranking.size();
@@ -1586,12 +1590,16 @@ namespace {
             fillings.pop_front();
             if (!there.keys.empty()) fill(there);
         }
+        askAhead(experts, 2);
+        return !fillings.empty();
+    }
+
+    void NemoChonk::askAhead(std::size_t experts, std::size_t batches) {
         const std::size_t some = std::min(experts, store->capacity() / 16);
-        while (some > 0 && fillings.size() < 2 && warmed < ranking.size()) {
+        while (some > 0 && fillings.size() < batches && warmed < ranking.size()) {
             fillings.push_back(nextFilling(some));
             requestExperts(fillings.back().keys);   // the places are given back at once, the reads go on
         }
-        return !fillings.empty();
     }
 
     void NemoChonk::settleFillings() {

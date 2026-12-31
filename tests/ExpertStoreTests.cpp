@@ -157,6 +157,26 @@ const Scenario arenaInGivenMemory{"An expert arena in the memory it is given hol
     });
 }};
 
+const Scenario copiesPastTheCache{"A copy that goes past the caches gives the bytes of an ordinary one", [] {
+    given("two hundred bytes copied from and to every place of a line of cache", [] {
+        std::vector<std::uint8_t> from(600), to(600);
+        for (std::size_t i = 0; i < from.size(); ++i) from[i] = static_cast<std::uint8_t>(i * 7 + 1);
+        then("they arrive whole, and nothing is written around them", [&] {
+            bool same = true, around = true;
+            for (std::size_t source = 0; source < 64; source += 5)
+                for (std::size_t place = 0; place < 64; ++place)
+                    for (const std::size_t bytes : {0, 1, 63, 64, 65, 200}) {
+                        std::ranges::fill(to, std::uint8_t{0xEE});
+                        lm::reads::copyPastCache(to.data() + 64 + place, from.data() + source, bytes);
+                        same   = same && std::equal(to.begin() + static_cast<std::ptrdiff_t>(64 + place), to.begin() + static_cast<std::ptrdiff_t>(64 + place + bytes), from.begin() + static_cast<std::ptrdiff_t>(source));
+                        around = around && to[63 + place] == 0xEE && to[64 + place + bytes] == 0xEE;
+                    }
+            expect(same, "the bytes are those of the source");
+            expect(around, "those before and after are untouched");
+        });
+    });
+}};
+
 const Scenario arenaRoom{"An arena that cannot be paged out leaves the machine an eighth of its memory, and 4 GiB at least", [] {
     given("machines of 16 and of 96 GiB", [] {});
     then("the arena is refused when less would stay", [] {
