@@ -8,6 +8,7 @@
 // LLM: The shapes must keep what the engine requires: scaled matrices and experts a multiple of 32 wide, widths a multiple of 8 for the GPU
 
 #pragma once
+#include <algorithm>
 #include <bit>
 #include <cmath>
 #include <cstdint>
