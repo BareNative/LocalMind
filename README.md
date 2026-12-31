@@ -84,18 +84,17 @@ The interface is currently in French.
 ## Performance
 
 Measured on the development machine (Ryzen 9 3900X, 96 GiB of DDR4, Radeon AI PRO R9700 32 GB, Linux, RADV), Mistral 5
-Nano, 256 tokens at temperature 0 through the API, with the default settings of version 0.5 and the copy engines of the card (three runs each, 20 seconds after the model was ready):
+Nano, 256 tokens at temperature 0 through the API, with the default settings of 31 December 2026, after version 0.5, and the copy engines of the card (three runs each, 20 seconds after the model was ready):
 
 | Prompt | First token | Generation (tokens/s) |
 | --- | --- | --- |
-| Prose, 2,077 tokens | 1.1 to 1.2 s | 87 to 89 |
-| Code, 2,077 tokens | 1.1 to 1.2 s | 84 to 86 |
-| Prose, 11,439 tokens | 5.5 to 5.6 s | 84 to 85 |
+| Prose, 2,077 tokens | 1.4 s | 89 to 92 |
+| Code, 2,077 tokens | 1.2 to 1.3 s | 97 to 99 |
+| Prose, 11,439 tokens | 5.6 to 5.7 s | 97 |
 
-The defaults round some matrices of the card to one byte per weight, which changes the answers; `--whole-trunk off` gives the
-values of the model back, at 59 to 68 tokens/s with version 0.4 ([ADR 0152](docs/adr/0152-arrondir-par-defaut-les-matrices-bf16-de-la-carte.md)).
-`--six-bit-trunk on` rounds them further, to six bits: 3 % slower to 16 % faster depending on the text, with answers a little further
-from those of the model ([ADR 0173](docs/adr/0173-proposer-d-arrondir-sur-six-bits-les-matrices-bf16-de-la-carte.md)).
+The defaults round some matrices of the card to six bits per weight, where the card has cooperative matrices for them, and to one byte elsewhere. This changes the answers;
+`--six-bit-trunk off` keeps one byte: 3 % faster to 14 % slower depending on the text, with answers a little closer to those of the model ([ADR 0175](docs/adr/0175-arrondir-sur-six-bits-par-defaut.md)).
+`--whole-trunk off` gives the values of the model back, at 59 to 68 tokens/s with version 0.4 ([ADR 0152](docs/adr/0152-arrondir-par-defaut-les-matrices-bf16-de-la-carte.md)).
 The CPU alone (12 cores) gives 3.0 to 3.2 tokens/s, and 3.3 to 3.8 with multi-token prediction.
 
 On a GeForce RTX 4060 Ti 16 GB, whose memory holds a sixth of the experts, a pass goes layer by layer with a single

@@ -158,10 +158,10 @@ const std::vector<Setting>& all() {
         s.push_back({.id = "wholeTrunk", .label = "Attention et tête sur un octet", .description = "Arrondir sur la carte les matrices que le modèle garde en BF16 : la moitié de la place, une génération plus rapide, des réponses un peu différentes. Désactivé : les valeurs du modèle.",
                      .type = Type::boolean, .results = Results::different, .part = Part::vram, .fallback = defaultWholeTrunk, .needsGpu = true, .needsExperts = true,
                      .flag = "whole-trunk", .flagHelp = "on or off: round the BF16 matrices of the trunk to one byte per weight on the device (Vulkan; faster, the outputs differ; default: on)"});
-        s.push_back({.id = "sixBitTrunk", .label = "Attention et tête sur six bits", .description = "Arrondir ces mêmes matrices sur six bits au lieu de huit : une génération plus rapide encore, des réponses un peu plus éloignées de celles du modèle. Demande le réglage précédent.",
-                     .type = Type::boolean, .results = Results::different, .part = Part::vram, .fallback = false, .needsGpu = true, .needsExperts = true,
+        s.push_back({.id = "sixBitTrunk", .label = "Attention et tête sur six bits", .description = "Arrondir ces mêmes matrices sur six bits au lieu de huit : une génération plus rapide encore, des réponses un peu plus éloignées de celles du modèle. Demande le réglage précédent. auto : si la carte lit aussi les prompts de cette façon.",
+                     .type = Type::choice, .results = Results::different, .part = Part::vram, .fallback = "auto", .choices = {"auto", "on", "off"}, .needsGpu = true, .needsExperts = true,
                      .dependsOn = "wholeTrunk", .dependsOff = false,
-                     .flag = "six-bit-trunk", .flagHelp = "on or off: with --whole-trunk, round these matrices to six bits per weight instead of eight\n (Vulkan; faster again, the outputs differ more; default: off)"});
+                     .flag = "six-bit-trunk", .flagHelp = "auto, on or off: with --whole-trunk, round these matrices to six bits per weight instead of eight\n (Vulkan; faster again, the outputs differ more; default: where the adapter has cooperative matrices for them)"});
         s.push_back({.id = "pairedExperts", .label = "Experts décodés ensemble", .description = "Pendant la lecture d'un prompt, décoder les poids des experts plusieurs à la fois sur le GPU : plus rapide sur certaines cartes, plus lent ou impossible sur d'autres. auto : mesuré au chargement.",
                      .type = Type::choice, .part = Part::gpu, .fallback = "auto", .choices = {"auto", "on", "off"}, .needsGpu = true, .needsExperts = true,
                      .dependsOn = "device", .dependsOff = "cpu",

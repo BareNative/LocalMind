@@ -82,18 +82,17 @@ la répartition sur trois niveaux de stockage praticable. Il exécute aussi les 
 ## Performances
 
 Mesuré sur la machine de développement (Ryzen 9 3900X, 96 Gio de DDR4, Radeon AI PRO R9700 32 Go, Linux, RADV), Mistral 5
-Nano, 256 tokens à température 0 par l'API, avec les réglages par défaut de la version 0.5 et les moteurs de copie de la carte (trois courses chacun, 20 secondes après que le modèle est prêt) :
+Nano, 256 tokens à température 0 par l'API, avec les réglages par défaut du 31 décembre 2026, après la version 0.5, et les moteurs de copie de la carte (trois courses chacun, 20 secondes après que le modèle est prêt) :
 
 | Prompt | Premier token | Génération (tokens/s) |
 | --- | --- | --- |
-| Prose, 2 077 tokens | 1,1 à 1,2 s | 87 à 89 |
-| Code, 2 077 tokens | 1,1 à 1,2 s | 84 à 86 |
-| Prose, 11 439 tokens | 5,5 à 5,6 s | 84 à 85 |
+| Prose, 2 077 tokens | 1,4 s | 89 à 92 |
+| Code, 2 077 tokens | 1,2 à 1,3 s | 97 à 99 |
+| Prose, 11 439 tokens | 5,6 à 5,7 s | 97 |
 
-Par défaut, certaines matrices de la carte sont arrondies à un octet par poids, ce qui change les réponses ;
+Par défaut, certaines matrices de la carte sont arrondies à six bits par poids, là où la carte a des matrices coopératives pour elles, et à un octet ailleurs. Cela change les réponses ;
+`--six-bit-trunk off` garde un octet : de 3 % plus rapide à 14 % plus lent selon le texte, avec des réponses un peu plus proches de celles du modèle ([ADR 0175](adr/0175-arrondir-sur-six-bits-par-defaut.md)).
 `--whole-trunk off` rend les valeurs du modèle, à 59 à 68 tokens/s avec la version 0.4 ([ADR 0152](adr/0152-arrondir-par-defaut-les-matrices-bf16-de-la-carte.md)).
-`--six-bit-trunk on` les arrondit davantage, à six bits : de 3 % plus lent à 16 % plus rapide selon le texte, avec des réponses un peu plus
-éloignées de celles du modèle ([ADR 0173](adr/0173-proposer-d-arrondir-sur-six-bits-les-matrices-bf16-de-la-carte.md)).
 Le CPU seul (12 cœurs) donne 3,0 à 3,2 tokens/s, et 3,3 à 3,8 avec la prédiction multi-tokens.
 
 Sur une GeForce RTX 4060 Ti 16 Go, dont la mémoire tient un sixième des experts, une passe va couche par couche avec une

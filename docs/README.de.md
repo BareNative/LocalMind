@@ -84,18 +84,17 @@ Die Oberfläche ist derzeit auf Französisch.
 ## Leistung
 
 Gemessen auf dem Entwicklungsrechner (Ryzen 9 3900X, 96 GiB DDR4, Radeon AI PRO R9700 32 GB, Linux, RADV), Mistral 5 Nano,
-256 Token bei Temperatur 0 über die API, mit den Standardeinstellungen der Version 0.5 und den Kopiereinheiten der Karte (je drei Läufe, 20 Sekunden nachdem das Modell bereit war):
+256 Token bei Temperatur 0 über die API, mit den Standardeinstellungen vom 31. Dezember 2026, nach Version 0.5, und den Kopiereinheiten der Karte (je drei Läufe, 20 Sekunden nachdem das Modell bereit war):
 
 | Prompt | Erstes Token | Erzeugung (Token/s) |
 | --- | --- | --- |
-| Prosa, 2.077 Token | 1,1 bis 1,2 s | 87 bis 89 |
-| Code, 2.077 Token | 1,1 bis 1,2 s | 84 bis 86 |
-| Prosa, 11.439 Token | 5,5 bis 5,6 s | 84 bis 85 |
+| Prosa, 2.077 Token | 1,4 s | 89 bis 92 |
+| Code, 2.077 Token | 1,2 bis 1,3 s | 97 bis 99 |
+| Prosa, 11.439 Token | 5,6 bis 5,7 s | 97 |
 
-Standardmäßig werden einige Matrizen der Karte auf ein Byte pro Gewicht gerundet, was die Antworten ändert;
+Standardmäßig werden einige Matrizen der Karte auf sechs Bit pro Gewicht gerundet, wo die Karte kooperative Matrizen dafür hat, und sonst auf ein Byte. Das ändert die Antworten;
+`--six-bit-trunk off` behält ein Byte: je nach Text 3 % schneller bis 14 % langsamer, mit Antworten, die etwas näher an denen des Modells liegen ([ADR 0175](adr/0175-arrondir-sur-six-bits-par-defaut.md)).
 `--whole-trunk off` stellt die Werte des Modells wieder her, bei 59 bis 68 Token/s mit Version 0.4 ([ADR 0152](adr/0152-arrondir-par-defaut-les-matrices-bf16-de-la-carte.md)).
-`--six-bit-trunk on` rundet sie stärker, auf sechs Bit: je nach Text 3 % langsamer bis 16 % schneller, mit Antworten, die sich etwas weiter
-von denen des Modells entfernen ([ADR 0173](adr/0173-proposer-d-arrondir-sur-six-bits-les-matrices-bf16-de-la-carte.md)).
 Die CPU allein (12 Kerne) erreicht 3,0 bis 3,2 Token/s, mit Multi-Token-Vorhersage 3,3 bis 3,8.
 
 Auf einer GeForce RTX 4060 Ti mit 16 GB, deren Speicher ein Sechstel der Experten fasst, läuft ein Durchgang Schicht für

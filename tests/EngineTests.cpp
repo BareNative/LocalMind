@@ -1026,6 +1026,14 @@ const Scenario sixBitTrunk{"The trunk on six bits on a GPU", [] {
                     byte->reset();
                     six->reset();
                     expect(difference(byte->forwardMany(ids), six->forwardMany(ids)) < 2e-3, "and with every token in one pass");
+                    expect(after["sixBitTrunk"].asBool(false) && !before["sixBitTrunk"].asBool(true), "the engine says which");
+                    options.sixBitTrunk.reset();
+                    const auto chosen = loadAsAsked(info, options);
+                    const auto told   = chosen->description();
+                    const bool reads  = told["promptProductRows"]["whole6"].asInt() > 0;
+                    std::printf("%s: six bits when nobody chose: %s\n", gpu.name.c_str(), reads ? "yes" : "no");
+                    expect(told["sixBitTrunk"].asBool(!reads) == reads && told["matrixBytes"].asInt() == (reads ? after : before)["matrixBytes"].asInt(), "when nobody chose, only where a prompt is read that way too");
+                    expect(lm::engine::inUse(options, *chosen)["sixBitTrunk"].asString() == (reads ? "on" : "off"), "and the settings in use say so");
                     options.wholeTrunk = false;
                     expect(loadAsAsked(info, options)->description()["matrixBytes"].asInt() > before["matrixBytes"].asInt(), "nothing is rounded without wholeTrunk");
                 }

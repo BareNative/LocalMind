@@ -193,3 +193,4 @@ qui suit les choix existants n'en demande pas.
 | [0172](0172-juger-les-reglages-de-lecture-sur-un-long-prompt.md) | Juger les réglages de lecture sur un long prompt | proposée |
 | [0173](0173-proposer-d-arrondir-sur-six-bits-les-matrices-bf16-de-la-carte.md) | Proposer d'arrondir sur six bits les matrices BF16 de la carte | proposée |
 | [0174](0174-copier-les-experts-absents-pendant-que-la-carte-calcule.md) | Copier les experts absents pendant que la carte calcule | proposée |
+| [0175](0175-arrondir-sur-six-bits-par-defaut.md) | Arrondir sur six bits par défaut | proposée |
