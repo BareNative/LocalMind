@@ -753,47 +753,59 @@ bool packWhole8(const std::uint16_t* weights, std::size_t rows, std::size_t colu
 float scaleOfWhole6(std::uint8_t code) { return code == 0 ? 0.0F : std::bit_cast<float>((std::uint32_t{code} << 21) + (65U << 23)); }
 
 bool packWhole6(const std::uint16_t* weights, std::size_t rows, std::size_t columns, std::uint8_t* low, std::uint8_t* high, std::uint8_t* scales) {
-    constexpr int     tried  = 14;   // scales from one that holds the largest weight, however it is rounded, down to about half of it: clipping a few weights may round the others better
+    // The scales tried go from one that holds the largest weight, however it is rounded, down to about half of it: clipping a few weights may round
+    // the others better. A scale has two bits of mantissa: no more than seven stand in that range. They go side by side, one a lane, and the
+    // losses of each add up in the order of the weights: the scale kept does not depend on how many lanes the processor has.
+    constexpr std::size_t   tried = 8;
+    constexpr std::uint32_t bias  = 65U << 2;   // of the exponents, that start at 2^-62
+    // 1.5 x 2^23: a number added to it is rounded to the nearest whole one, whose last bits are those of the sum. std::nearbyint is a call, a number at a
+    // time, on the targets without an instruction for it.
+    constexpr float         whole = 12582912.0F;
     const std::size_t blocks = columns / 32;
     std::atomic<bool> fits{true};
     parallelFor(rows, 8, [&](std::size_t begin, std::size_t end) {
         for (std::size_t r = begin; r < end; ++r)
             for (std::size_t block = 0; block < blocks; ++block) {
-                std::array<float, 32> x;
-                float                 most = 0;
+                std::array<float, 32>         x;
+                std::array<std::uint32_t, 32> q{};
+                std::uint32_t                 magnitude = 0;   // the bits of floats without their sign are in their order, an infinity and a NaN above all
                 for (std::size_t i = 0; i < 32; ++i) {
-                    x[i] = bf16ToFloat(weights[r * columns + block * 32 + i]);
-                    most = std::max(most, std::fabs(x[i]));
-                    if (!(std::fabs(x[i]) < 16.0F)) fits.store(false, std::memory_order_relaxed);
+                    const std::uint32_t weight = weights[r * columns + block * 32 + i];
+                    x[i]                       = std::bit_cast<float>(weight << 16);
+                    magnitude                  = std::max(magnitude, weight & 0x7FFFU);
                 }
+                const float most = std::bit_cast<float>(magnitude << 16);
+                if (!(most < 16.0F)) fits.store(false, std::memory_order_relaxed);
                 std::uint8_t* const four = low + (r * columns + block * 32) / 2;
                 std::uint8_t* const two  = high + (r * columns + block * 32) / 4;
                 float               best = std::numeric_limits<float>::max();
                 std::uint8_t        kept = 0;
-                std::array<int, 32> q{};
-                if (most < 16.0F)
-                    for (int k = 0; k < tried; ++k) {
-                        // The nearest scale: two bits of mantissa, rounded, above an exponent that starts at 2^-62.
-                        const float wanted = most / 31.0F * (1.125F - 0.05F * static_cast<float>(k));
-                        const auto  bits   = (std::bit_cast<std::uint32_t>(wanted) + (1U << 20)) >> 21;
-                        if (bits <= (65U << 2) || bits > (65U << 2) + 255U) continue;
-                        const auto  code    = static_cast<std::uint8_t>(bits - (65U << 2));
-                        const float scale   = scaleOfWhole6(code), inverse = 1.0F / scale;
-                        float       lost    = 0;
-                        for (const float v : x) {
-                            const float d = v - std::clamp(std::nearbyint(v * inverse), -31.0F, 31.0F) * scale;
-                            lost += d * d;
+                if (most < 16.0F) {
+                    const auto nearest = [&](float part) { return (std::bit_cast<std::uint32_t>(most / 31.0F * part) + (1U << 20)) >> 21; };
+                    const auto largest = std::min(nearest(1.125F), bias + 255U), smallest = std::max(nearest(1.125F - 0.05F * 13.0F), bias + 1U);
+                    if (largest >= smallest) {
+                        std::array<float, tried> scale, inverse, lost{};
+                        for (std::uint32_t k = 0; k < tried; ++k) {   // past the smallest, that one again
+                            scale[k]   = scaleOfWhole6(static_cast<std::uint8_t>(std::max(largest - k, smallest) - bias));
+                            inverse[k] = 1.0F / scale[k];
                         }
-                        if (lost < best) best = lost, kept = code;
+                        for (const float v : x)
+                            for (std::size_t k = 0; k < tried; ++k) {
+                                // Bounded before the sum, not after: a compiler may not then make one operation, rounded once, of the product and the sum.
+                                const float near = std::min(std::max(v * inverse[k], -31.0F), 31.0F) + whole - whole, d = v - near * scale[k];
+                                lost[k] += d * d;
+                            }
+                        for (std::uint32_t k = 0; k < tried; ++k)
+                            if (lost[k] < best) best = lost[k], kept = static_cast<std::uint8_t>(std::max(largest - k, smallest) - bias);
                     }
+                }
                 scales[r * blocks + block] = kept;
                 if (kept != 0) {
                     const float inverse = 1.0F / scaleOfWhole6(kept);
-                    for (std::size_t i = 0; i < 32; ++i) q[i] = static_cast<int>(std::clamp(std::nearbyint(x[i] * inverse), -31.0F, 31.0F));
+                    for (std::size_t i = 0; i < 32; ++i) q[i] = std::bit_cast<std::uint32_t>(std::min(std::max(x[i] * inverse, -31.0F), 31.0F) + whole) & 0x3FU;
                 }
-                for (std::size_t i = 0; i < 16; ++i) four[i] = static_cast<std::uint8_t>((q[2 * i] & 0xF) | ((q[2 * i + 1] & 0xF) << 4));
-                for (std::size_t i = 0; i < 8; ++i)
-                    two[i] = static_cast<std::uint8_t>((q[4 * i] >> 4 & 3) | ((q[4 * i + 1] >> 4 & 3) << 2) | ((q[4 * i + 2] >> 4 & 3) << 4) | ((q[4 * i + 3] >> 4 & 3) << 6));
+                for (std::size_t i = 0; i < 16; ++i) four[i] = static_cast<std::uint8_t>((q[2 * i] & 0xFU) | ((q[2 * i + 1] & 0xFU) << 4));
+                for (std::size_t i = 0; i < 8; ++i) two[i] = static_cast<std::uint8_t>((q[4 * i] >> 4) | ((q[4 * i + 1] >> 4) << 2) | ((q[4 * i + 2] >> 4) << 4) | ((q[4 * i + 3] >> 4) << 6));
             }
     });
     return fits.load(std::memory_order_relaxed);
