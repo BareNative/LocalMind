@@ -181,6 +181,88 @@ const Scenario keptConversations{"A conversation left for another is taken up ag
     });
 }};
 
+const Scenario marksInsideAPrompt{"A prompt that leaves a conversation midway goes on from the last state kept before", [] {
+    given("a synthetic checkpoint and a long text followed by one question or another", [&] {
+        then("only what follows that state is read, with the tokens of a full reading", [&] {
+            const tiny::Checkpoint checkpoint;
+            std::string            shelves;
+            for (int i = 0; i < 24; ++i) shelves += "Shelf " + std::to_string(i * 7) + " holds the books on rivers and stones. ";
+            const auto check = [&](lm::engine::LoadOptions load) {
+                load.promptChunk  = 64;   // a state is kept at the start of a chunk
+                const auto engine = loadAsAsked(checkpoint.info(), load);
+                const auto ask = [&](const std::vector<lm::ChatMessage>& messages, std::uint32_t keptMiB, std::uint64_t stopAt = 0) {
+                    lm::engine::SamplingOptions options;
+                    options.temperature = 0;
+                    options.maxTokens   = 10;
+                    options.keptMiB     = keptMiB;
+                    if (stopAt != 0) options.cancelled = [&engine, stopAt] { return engine->position() >= stopAt; };
+                    Generation g;
+                    g.stats = engine->generate(messages, options, [&](const lm::engine::TokenEvent& event) {
+                        g.ids.push_back(event.id);
+                        return true;
+                    });
+                    return g;
+                };
+                const auto full = [&](const std::vector<lm::ChatMessage>& messages) {
+                    engine->reset();
+                    return ask(messages, 0).ids;
+                };
+                const std::vector<lm::ChatMessage> all{{"user", shelves + "Is that all?"}}, first{{"user", shelves + "Which is the first?"}}, other{{"user", "Hello. " + shelves + "Which is the last?"}};
+                auto                               next = all, reworded = all;
+                next.push_back({"assistant", "Yes."}), next.push_back({"user", "And the others?"});
+                reworded.push_back({"assistant", "Yes."}), reworded.push_back({"user", "Where are the maps?"});
+                const auto ofAll = full(all), ofFirst = full(first), ofNext = full(next), ofReworded = full(reworded);
+
+                engine->reset();
+                const auto read = ask(all, 64);
+                const auto asked = ask(first, 64);
+                expect(asked.stats.reusedTokens >= 256 && asked.stats.reusedTokens < read.stats.promptTokens, "another question on the same text goes on from inside of it");
+                expect(asked.ids == ofFirst, "and gives the tokens of a full reading");
+                const auto again = ask(all, 64);
+                expect(again.stats.reusedTokens >= 256 && again.ids == ofAll, "so does the first question, asked again");
+                expect(ask(next, 64).ids == ofNext, "the conversation goes on");
+                const auto changed = ask(reworded, 64);
+                expect(changed.stats.reusedTokens + 1 >= read.stats.promptTokens && changed.ids == ofReworded, "its last question in other words goes on from the end of the prompt before");
+                ask(other, 64);
+                const auto back = ask(first, 64);
+                expect(back.stats.reusedTokens >= 256 && back.ids == ofFirst, "a conversation left for another keeps these states");
+
+                std::string readers;
+                for (int i = 0; i < 24; ++i) readers += "Reader " + std::to_string(i * 5) + " came back late with a map of the coast. ";
+                const auto goingOn = [&](const std::string& text) {
+                    auto messages = all;
+                    messages.push_back({"assistant", "Yes."}), messages.push_back({"user", text});
+                    return messages;
+                };
+                const auto ofLate = full(goingOn(readers + "Who was the last?"));
+                engine->reset();
+                ask(all, 64);
+                const auto stopped = ask(goingOn(shelves + "Once more."), 64, read.stats.promptTokens + 400);
+                expect(stopped.ids.empty() && stopped.stats.promptTokens > read.stats.promptTokens, "a longer prompt is stopped while it is read");
+                ask(goingOn(readers + "Who was the first?"), 64);
+                const auto late = ask(goingOn(readers + "Who was the last?"), 64);
+                expect(late.stats.reusedTokens > read.stats.promptTokens && late.ids == ofLate, "what was kept of it does not pass for a state of the prompt read in its place");
+
+                engine->reset();
+                ask(all, 64);
+                const auto without = ask(first, 0);
+                expect(without.stats.reusedTokens == 0 && without.ids == ofFirst, "without memory for them, the prompt is read from its start");
+            };
+            check({});
+            const bool softwareGpu = std::getenv("LOCALMIND_TEST_SOFTWARE_GPU") != nullptr;
+            if (lm::compute::available())
+                for (const auto& gpu : adapters()) {
+                    if (gpu.kind == lm::hw::GpuKind::software && !softwareGpu) continue;
+                    lm::engine::LoadOptions load;
+                    load.gpu       = gpu.vulkanIndex;
+                    load.deviceApi = gpu.api;
+                    load.drafter   = true;
+                    check(load);
+                }
+        });
+    });
+}};
+
 const Scenario misalignedCheckpoint{"A checkpoint whose tensors are at odd addresses computes the same", [] {
     given("the same synthetic checkpoint written on a multiple of 8 and one byte off it", [] {
         then("both load and generate the same tokens with the same experts", [] {
