@@ -775,7 +775,7 @@ const Scenario wholeNumbersOnSixBits{"BF16 weights rounded to whole numbers on s
                 weights[5] = kept;
             }
             expect(packWhole6(weights.data(), rows, columns, low.data(), high.data(), scales.data()), "ordinary weights are packed");
-            bool within = true, exact = true, held = true;
+            bool within = true, exact = true, held = true, best = true;
             for (std::size_t b = 0; b < scales.size(); ++b) {
                 float most = 0, lost = 0;
                 for (std::size_t i = b * 32; i < b * 32 + 32; ++i) {
@@ -789,9 +789,20 @@ const Scenario wholeNumbersOnSixBits{"BF16 weights rounded to whole numbers on s
                 const float step = most / 31 * 1.27F;
                 within = within && lost <= 32 * step * step / 4 * 1.01F;
                 if (b % 7 == 3 || b % 7 == 5) exact = exact && lost == 0;
+                for (int k = 0; k < 14 && most > 0; ++k) {   // the scales it chooses from, one after the other
+                    const auto  bits  = (std::bit_cast<std::uint32_t>(most / 31.0F * (1.125F - 0.05F * static_cast<float>(k))) + (1U << 20)) >> 21 << 21;
+                    const float scale = std::bit_cast<float>(bits);
+                    float       other = 0;
+                    for (std::size_t i = b * 32; i < b * 32 + 32; ++i) {
+                        const float weight = bf16ToFloat(weights[i]), value = std::clamp(std::nearbyint(weight / scale), -31.0F, 31.0F) * scale;
+                        other += (value - weight) * (value - weight);
+                    }
+                    best = best && lost <= other * 1.0001F;
+                }
             }
             expect(held, "the numbers go from -31 to 31, and BF16 holds each weight");
             expect(within, "a block loses at most half a step per weight");
+            expect(best, "no other scale near that of its largest weight loses less");
             expect(exact, "zeros and weights that such numbers hold are kept as they are");
         });
     });
