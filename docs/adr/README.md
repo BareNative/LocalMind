@@ -200,3 +200,4 @@ qui suit les choix existants n'en demande pas.
 | [0179](0179-choisir-la-recurrence-etalee-sans-les-matrices-cooperatives.md) | Choisir la récurrence étalée sans les matrices coopératives | proposée |
 | [0180](0180-remplir-l-arene-a-la-vitesse-de-la-memoire.md) | Remplir l'arène à la vitesse de la mémoire | proposée |
 | [0181](0181-reprendre-un-prompt-en-son-milieu.md) | Reprendre un prompt en son milieu | proposée |
+| [0182](0182-mesurer-les-matrices-cooperatives.md) | Mesurer les matrices coopératives avant de les employer | proposée |

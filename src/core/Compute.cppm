@@ -441,6 +441,9 @@ public:
     /// True when the products of a matmat step that asks for `reordered` have an arithmetic of their own on this device, so that every
     /// token of a prompt has to go through them for its answer not to depend on how it was cut.
     virtual bool          reorderedProducts() const { return false; }
+    /// What decided of them where they are cooperative matrices: the seconds of the same products by them and by the faster of the other ways
+    /// (docs/adr/0182). 0: not timed.
+    virtual std::pair<double, double> matricesMeasured() const { return {}; }
     /// Whether a program can compute a float expert of these sizes for several tokens at once (Program::groupedProducts).
     virtual bool          groupedExperts(std::size_t, std::size_t) const { return false; }
     /// Whether the reordered groupedProducts() can also decode the weights several at a time: the same bits, faster or slower with the device

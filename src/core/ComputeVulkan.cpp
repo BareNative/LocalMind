@@ -24,6 +24,7 @@ module;
 #include <exception>
 #include <cstring>
 #include <initializer_list>
+#include <map>
 #include <memory>
 #include <mutex>
 #include <numeric>
@@ -634,6 +635,7 @@ const std::uint32_t groupedCoopmatFoursCode[] = {
             expertInputData = static_cast<float*>(mapped);
             check(vkMapMemory(device, expertOutputs.memory, 0, VK_WHOLE_SIZE, 0, &mapped), "vkMapMemory");
             expertOutputData = static_cast<float*>(mapped);
+            adapterKey = deviceName + "/" + std::to_string(vulkanIndex);
             measureTiles(properties.deviceType == VK_PHYSICAL_DEVICE_TYPE_CPU);
             discrete = properties.deviceType == VK_PHYSICAL_DEVICE_TYPE_DISCRETE_GPU;
         }
@@ -645,11 +647,14 @@ const std::uint32_t groupedCoopmatFoursCode[] = {
         /// bits of a product per token.
         void measureTiles(bool software) {
             tilesFromOf[0] = tilesFromOf[1] = tilesFromOf[2] = Program::tilesFrom;
-            if (!hasTiles) return;
-            if (const char* forced = std::getenv("LOCALMIND_TILES_FROM"); forced != nullptr && *forced != 0) {   // to compare speeds; 0: never
-                tilesFromOf[0] = tilesFromOf[1] = tilesFromOf[2] = static_cast<std::uint32_t>(std::strtoul(forced, nullptr, 10));
-                return;
-            }
+            if (!hasTiles) return;   // LOCALMIND_NO_TILES, for comparisons: the cooperative matrices are then not measured either
+            const char* const forced = std::getenv("LOCALMIND_TILES_FROM");   // to compare speeds; 0: never
+            const bool        asked  = forced != nullptr && *forced != 0;
+            if (!asked || matrixLanes != 0) timeProducts(software);           // which also decides on the cooperative matrices
+            if (asked) tilesFromOf[0] = tilesFromOf[1] = tilesFromOf[2] = static_cast<std::uint32_t>(std::strtoul(forced, nullptr, 10));
+        }
+
+        void timeProducts(bool software) {
             constexpr std::uint32_t columns = 3072, tokens = 32, rowsOf[2] = {8192, 12288};   // 48 MiB of BF16, 37 MiB of FP8
             constexpr VkDeviceSize  weightBytes = VkDeviceSize{rowsOf[0]} * columns * 2;
             static_assert(weightBytes >= VkDeviceSize{rowsOf[1]} * (columns + columns / 32));
@@ -740,6 +745,7 @@ const std::uint32_t groupedCoopmatFoursCode[] = {
                 constexpr int passes = 16, tiles = 2;
                 double        empty  = 1e30;
                 for (int i = 0; i < 4; ++i) empty = std::min(empty, timed([] {}));
+                double others[2] = {};   // the seconds of a tile's tokens without the cooperative matrices, by the faster way
                 for (std::uint32_t k = 0; k < 2; ++k) {
                     const std::uint32_t rows = rowsOf[k];
                     const auto perToken = [&] {
@@ -762,6 +768,7 @@ const std::uint32_t groupedCoopmatFoursCode[] = {
                     // A tile must beat the products by a margin, or noise decides; beyond 32 tokens another tile starts.
                     const double from = std::floor(all * 1.05 / one) + 1;
                     tilesFromOf[k]    = from > tokens ? 0 : static_cast<std::uint32_t>(std::max(from, 2.0));
+                    others[k]         = std::min(all, tokens * one);
                 }
                 tilesFromOf[2] = tilesFromOf[1];   // the same bytes, decoded in fewer instructions
                 // The rows of a workgroup of the cooperative matrices (docs/adr/0162): more of them read the inputs fewer times and hold more
@@ -775,13 +782,33 @@ const std::uint32_t groupedCoopmatFoursCode[] = {
                     };
                     const auto times = trials::against([&] { return timed([&] { product(true); }); }, [&] { return timed([&] { product(false); }); });
                     tallOf[k]        = times.first <= times.second;
+                    if (k >= 2) continue;
+                    matricesTimed.first += std::max(std::min(times.first, times.second) - empty, 1e-9) / passes / 2;   // of twice the tokens of a tile
+                    matricesTimed.second += others[k];
                 }
             }
             catch (const std::runtime_error&) {   // no memory to spare for a trial: the default
+                matricesTimed = {};
                 tilesFromOf[0] = tilesFromOf[1] = tilesFromOf[2] = Program::tilesFrom;
             }
             vkDeviceWaitIdle(device);
             release();
+            if (matrixLanes != 0) keepMatrices();
+        }
+
+        /// Gives the cooperative matrices up where they are much slower than what they replace: a driver that offers them may emulate them. As
+        /// without them, nothing asks for their arithmetic any more. The answers are then others: far from a tie only, and once per process and
+        /// adapter, so that every engine of it answers alike (docs/adr/0182). A first trial without memory holds too: the matrices stay.
+        void keepMatrices() {
+            constexpr double margin = 1.5;
+            if (const char* asked = std::getenv("LOCALMIND_NO_COOPMAT"); asked != nullptr && std::strcmp(asked, "0") == 0) return;
+            static std::mutex                                       access;
+            static std::map<std::string, std::pair<double, double>> known;
+            {
+                const std::lock_guard lock(access);
+                matricesTimed = known.emplace(adapterKey, matricesTimed).first->second;
+            }
+            if (matricesTimed.first > margin * matricesTimed.second) closeMatrixProducts();
         }
 
         ~VulkanDevice() override {
@@ -1239,6 +1266,7 @@ const std::uint32_t groupedCoopmatFoursCode[] = {
         void          weighFourHeadsFrom(std::uint32_t attentions) override { fillingTokens = std::max(attentions, 1U); }
         std::uint32_t sharedKeysFrom() const override { return sharedScoreStep.pipeline == VK_NULL_HANDLE ? 0 : sharingTokens; }
         void          shareKeysFrom(std::uint32_t tokens) override { sharingTokens = std::max(tokens, 1U); }
+        std::pair<double, double> matricesMeasured() const override { return matricesTimed; }
         std::uint32_t productRows(int format) const override { return coopmatStep[format].pipeline == VK_NULL_HANDLE ? 0 : tallOf[format] ? tallRows : 16; }
         bool          pairsExperts() const override { return pairs && canPairExperts(); }
         bool          canSpreadRecurrence() const override { return subgroupLanes != 0; }
@@ -2713,11 +2741,15 @@ const std::uint32_t groupedCoopmatFoursCode[] = {
                 matrixLanes = subgroup;
                 return;
             }
+            closeMatrixProducts();
+        }
+#endif
+        void closeMatrixProducts() {
             for (StepShader& step : coopmatStep) closeSubgroupStep(step);
             for (auto& ofKind : widerStep)
                 for (StepShader& step : ofKind) closeSubgroupStep(step);
+            matrixLanes = 0;
         }
-#endif
         struct Store {
             Buffer      buffer;
             std::size_t floats = 0;
@@ -4120,6 +4152,8 @@ const std::uint32_t groupedCoopmatFoursCode[] = {
         static constexpr std::uint32_t   tallAhead = 4;              // tiles of BF16, or pairs of tiles of bytes, that such a workgroup loads together: a line of cache of the weights (docs/adr/0163)
         bool                             pairs = true;   // whether grouped_coopmat decodes its weights together, where it can
         std::uint32_t                    matrixLanes = 0;             // the invocations of a subgroup of the cooperative matrices; 0: none
+        std::pair<double, double>        matricesTimed;               // the seconds of the products of 32 tokens by them, and by the faster of the other ways; 0: not timed
+        std::string                      adapterKey;                  // tells the adapters of a process apart
         static constexpr std::uint32_t   usualColumns = 2, usualUpdates = 3;   // of the recurrence of Mistral 5 Nano, on subgroups of 64
         struct Recurrence {
             std::uint32_t columns, updates;
