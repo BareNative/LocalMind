@@ -90,7 +90,7 @@ toujours en 0.2.38, avec son drafter. **Dix tours par bras**, aucun échec, 256 
 
 - **LocalMind lit 1,6 à 1,8 fois plus vite et génère 1,16 à 1,29 fois plus vite, sur les six prompts.** Aucun intervalle ne contient 1, `prose-long` compris, qui était à égalité la veille.
 - **Ce n'est pas encore une victoire au sens de cette page** : il manque l'accord de la qualité pour l'exécutable mesuré. Les réponses avec ces six bits [tiennent dans les marges](qualite.md#avec-le-tronc-sur-six-bits-31-décembre-2026), mais le juge était la carte et non le processeur.
-- **La première réponse après le chargement attend plus longtemps** : les experts sont encore sur le disque. Du lancement à cette réponse, il faut 14 s à LocalMind et 61 à Strata.
+- **La première réponse après le chargement attend plus longtemps** : les experts sont encore sur le disque. Du lancement à cette réponse, il faut 14 s à LocalMind et 61 à Strata. Depuis, les ADR [0180](../adr/0180-remplir-l-arene-a-la-vitesse-de-la-memoire.md) et [0184](../adr/0184-lire-d-abord-ce-que-les-passes-attendent.md) ont raccourci cette attente, d'une à deux secondes, et cette réponse ; Strata garde l'avantage sur ce seul délai.
 - **Le pic de RAM de LocalMind ne compte pas l'arène des experts**, environ 43 Go que le pilote de la carte réserve en dehors du processus.
 - `french-short`, premier texte demandé après le repos, se lit moins vite que la veille (1 958,4 jetons/s). Une version de midi, d'avant les six bits, donne le même temps ce soir-là : l'écart vient de l'état de la machine, sans que la cause soit établie.
 - Les pauses les plus longues (p99) dépassent celles de Strata sur `french-long`, `code-short` et `code-long`.
@@ -107,6 +107,33 @@ Hors protocole : une course par moteur et par texte, 256 jetons, l'une après l'
 |---|---:|---:|
 | 39 155 jetons | 35,9 → 19,6 s | 75,7 → 91,6 |
 | 103 041 jetons | 73,3 → 56,8 s | 76,4 → 92,9 |
+
+### Autres usages
+
+Hors protocole, le soir du 31 décembre, avec la version de la pull request #569 : deux courses par moteur, chaque serveur seul sur la machine, température 0 sauf mention contraire. Les deux valeurs sont celles des deux courses.
+
+| Délai avant le premier texte | Strata | LocalMind |
+|---|---:|---:|
+| Question de 21 à 26 jetons, médiane de dix | 0,17 ; 0,18 s | 0,18 ; 0,18 s |
+| Prompt de 343 à 423 jetons, médiane de dix | 0,72 ; 0,76 s | 0,67 ; 0,67 s |
+| Document de 11 400 jetons | 11,2 ; 11,4 s | 5,9 ; 5,9 s |
+| Question suivante sur ce document | 2,9 ; 2,9 s | 0,1 ; 0,2 s |
+| Même question refaite | 3,2 ; 3,2 s | 0,1 ; 0,1 s |
+| Retour à cette conversation après une autre, dernière question changée | 9,9 ; 9,9 s | 0,2 ; 0,2 s |
+| Même document, autre consigne à la fin | 2,9 ; 2,9 s | 1,8 ; 1,8 s |
+
+| Débit | Strata | LocalMind |
+|---|---:|---:|
+| 300 jetons à température 0,7, deux prompts de 2 077 jetons | 56 à 57 jetons/s | 90 à 97 jetons/s |
+| Une réponse de 2 000 jetons | 81 ; 82 jetons/s | 98 ; 98 jetons/s |
+| Deux demandes simultanées, 200 jetons chacune, jusqu'à la fin des deux | 9,2 ; 9,2 s | 4,9 ; 4,9 s |
+| Quatre demandes simultanées | 16,8 ; 16,9 s | 10,1 ; 10,2 s |
+
+- **Sur une question très courte, les deux sont à égalité.** Ailleurs dans ces tableaux, LocalMind est devant.
+- LocalMind repart de la fin du prompt précédent, ou d'un point intermédiaire ([ADR 0181](../adr/0181-reprendre-un-prompt-en-son-milieu.md)). Strata dit avoir repris 8 192 jetons quand il en reprend.
+- Pour la question suivante, Strata relit aussi sa réponse d'avant, environ 200 jetons. Celle de LocalMind n'était que du raisonnement, que le format du dialogue retire : il en avait donc moins à lire.
+- Aucun des deux ne calcule plusieurs demandes ensemble dans ces essais : elles passent l'une après l'autre.
+- Les pauses les plus longues (p99, 400 jetons) sont proches : 35 à 47 ms pour LocalMind, 37 à 52 pour Strata. Strata reste devant sur `french-long`, 37 et 38 ms contre 45 et 47.
 
 ## Résultats du 30 décembre 2026
 
