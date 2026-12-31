@@ -4,7 +4,7 @@
 //
 // LocalMind — core
 // Role: Vulkan compute device: arenas of weights, matrix products, programs of chained steps, routed experts, device submissions.
-// Thread: single (the engine serialises its calls) | Alloc: heap-init (arenas at load)
+// Thread: single (the engine serialises its calls), and three of its own that copy experts while a program runs | Alloc: heap-init (arenas at load)
 // LLM: Shaders are in shaders/*.comp and compiled to SPIR-V by cmake/Shaders.cmake; a submission of run(operations) holds at most 2^20 floats of inputs and outputs; run(Program) records the barriers its steps need from the ranges they read and write, and orders those of a stopping program by them; the commands of a program that stops are kept for the next one like it, so whatever they name beside its steps must move `epoch` when it changes
 
 module;
@@ -14,14 +14,17 @@ module;
 #include <deque>
 #include <algorithm>
 #include <array>
+#include <atomic>
 #include <bit>
 #include <chrono>
 #include <cmath>
+#include <condition_variable>
 #include <cstdint>
 #include <cstdlib>
 #include <cstring>
 #include <initializer_list>
 #include <memory>
+#include <mutex>
 #include <numeric>
 #include <optional>
 #include <span>
@@ -216,6 +219,7 @@ const std::uint32_t groupedCoopmatFoursCode[] = {
             std::size_t                received = 0;   // floats of its downloads
             std::vector<std::uint32_t> marked;         // the part of each of its timestamps
             std::uint32_t              place = 0;      // whose spare frame has them, when they were prepared
+            std::uint32_t              asks = 0;       // of the courier
             bool                       tells = false;  // they set the event of their frame at the milestone
         };
 
@@ -764,6 +768,7 @@ const std::uint32_t groupedCoopmatFoursCode[] = {
             if (device == VK_NULL_HANDLE) return;
             tickets.drain();   // what nobody waited for is never delivered
             vkDeviceWaitIdle(device);
+            closeCourier();
             for (auto& arena : arenas) destroy(arena.buffer);
             releaseEncoder();
             destroy(work);
@@ -1259,6 +1264,7 @@ const std::uint32_t groupedCoopmatFoursCode[] = {
         void releaseHostBlocks() override {
             keep();
             vkDeviceWaitIdle(device);
+            closeCourier();
             if (hostArenas) {
                 expertArenas.resize(*hostArenas);
                 total -= VkDeviceSize{passingSlots} * slotWords * 4;
@@ -1279,13 +1285,16 @@ const std::uint32_t groupedCoopmatFoursCode[] = {
             // Two halves, or a single slot where a binding or the memory takes no more.
             for (passingSlots = slotsPerArena == 1 ? 1 : std::min(slotsPerArena, passingBeside(slotCount)) / 2 * 2; passing.buffer.buffer == VK_NULL_HANDLE; passingSlots = passingSlots == 2 ? 1 : passingSlots / 4 * 2) {
                 if (passingSlots == 0) return;
-                try {
-                    passing.buffer = makeBuffer(VkDeviceSize{passingSlots} * slotWords * 4, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_SRC_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT,
-                                                VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT);
-                    break;
+                constexpr VkMemoryPropertyFlags local = VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT, shown = local | VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT;
+                for (const VkMemoryPropertyFlags wanted : {mayCarry() ? shown : local, local}) {   // the card may show the processor less than that
+                    try {
+                        passing.buffer = makeBuffer(VkDeviceSize{passingSlots} * slotWords * 4, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_SRC_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT, wanted, local);
+                        break;
+                    }
+                    catch (const std::exception&) {   // a smaller one does, with less copied beside each product
+                    }
                 }
-                catch (const std::exception&) {   // a smaller one does, with less copied beside each product
-                }
+                if (passing.buffer.buffer != VK_NULL_HANDLE) break;
             }
             total += VkDeviceSize{passingSlots} * slotWords * 4;
             bindSets(passing);
@@ -1298,6 +1307,7 @@ const std::uint32_t groupedCoopmatFoursCode[] = {
                 expertArenas.push_back(arena);
             }
             hostArenas = own;
+            openCourier();
             ++epoch;
         }
 
@@ -1347,11 +1357,221 @@ const std::uint32_t groupedCoopmatFoursCode[] = {
             }
         }
 
+        /// Whether threads of the processor may copy the experts a program lacks: LOCALMIND_COURIER=0 or 1 decides for the measure, to compare speeds.
+        bool mayCarry() const {
+            const char* const asked = std::getenv("LOCALMIND_COURIER");
+            if (asked != nullptr && (*asked == '0' || *asked == '1')) return *asked == '1';
+            return discrete && std::thread::hardware_concurrency() >= 8;   // three threads are taken while a program runs
+        }
+
+        /// Where the processor reaches the memory the device keeps experts in, as with the cards that show their whole memory on the bus, and copies
+        /// them there as fast as the device does.
+        void openCourier() {
+            if (courier.on || !mayCarry() || !passing.buffer.reached || !passing.buffer.coherent) return;
+            try {
+                void* places = nullptr;
+                check(vkMapMemory(device, passing.buffer.memory, 0, VK_WHOLE_SIZE, 0, &places), "vkMapMemory");
+                courier.places  = static_cast<std::uint8_t*>(places);
+                // The system maps that memory at its first use, page by page, which made the copies of the first passes ten times longer.
+                for (std::size_t at = 0, bytes = std::size_t{passingSlots} * slotWords * 4; at < bytes; at += 4096) [[maybe_unused]] const std::uint8_t mapped = *const_cast<const volatile std::uint8_t*>(courier.places + at);
+                const auto open = [&](Asks& of) {
+                    constexpr auto kind = VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT;
+                    of.words = makeBuffer(VkDeviceSize{Asks::together} * 2 * Asks::most * 4, VK_BUFFER_USAGE_TRANSFER_DST_BIT, kind | VK_MEMORY_PROPERTY_HOST_CACHED_BIT, kind);
+                    void* at = nullptr;
+                    check(vkMapMemory(device, of.words.memory, 0, VK_WHOLE_SIZE, 0, &at), "vkMapMemory");
+                    of.at = static_cast<std::uint32_t*>(at);
+                };
+                open(asks);
+                for (Frame* spare : frames()) open(spare->asks);
+                VkEvent           trial = VK_NULL_HANDLE;   // some layers over other interfaces have none
+                VkEventCreateInfo eventInfo{};
+                eventInfo.sType = VK_STRUCTURE_TYPE_EVENT_CREATE_INFO;
+                check(vkCreateEvent(device, &eventInfo, nullptr, &trial), "vkCreateEvent");
+                vkDestroyEvent(device, trial, nullptr);
+                courier.leaves = false;
+                courier.left   = std::vector<std::atomic<std::uint32_t>>(Asks::together);
+                courier.pieces.reserve(std::size_t{passingSlots} * (std::size_t{slotWords} * 4 / Courier::pieceBytes + 1));   // never moved while they are read
+                courier.threads.emplace_back([this] { runCourier(); });
+                for (std::size_t h = 0; h < Courier::helpers; ++h) courier.threads.emplace_back([this] { helpCourier(); });
+                const char* const asked = std::getenv("LOCALMIND_COURIER");
+                courier.on              = asked != nullptr && *asked == '1' ? true : carriesFaster();
+                if (!courier.on) closeCourier();
+            }
+            catch (const std::exception&) {   // the device reads what it lacks in the host
+                closeCourier();
+            }
+        }
+
+        /// Whether the threads copy experts in no more than five quarters of the time the device takes: it computes something else meanwhile, and nothing
+        /// while it reads them itself. That hides a quarter of the copies of a block that lacks four, and more when it lacks fewer.
+        bool carriesFaster() {
+            const std::size_t bytes = std::size_t{slotWords} * 4, experts = std::min<std::size_t>({4, passingSlots, hostRegions.front().bytes / bytes});
+            const auto        empty = [&] {
+                const double from = util::seconds();
+                begin();
+                submitAndWait();
+                return util::seconds() - from;
+            };
+            const auto threads = [&] {
+                std::vector<std::uint32_t> slots(experts), places(experts);
+                for (std::size_t i = 0; i < experts; ++i) slots[i] = static_cast<std::uint32_t>(*hostArenas * slotsPerArena + i), places[i] = static_cast<std::uint32_t>(i);
+                const double from = util::seconds();
+                startCarrying();
+                givePieces(slots, places.data(), 0);
+                while (carryPiece(courier)) {}
+                while (courier.left[0].load() != 0) std::this_thread::yield();
+                arrived();
+                const double spent = util::seconds() - from;
+                std::unique_lock held(courier.lock);
+                stopCarrying(held);
+                return spent;
+            };
+            const auto card = [&] {
+                const double from = util::seconds();
+                begin();
+                copyRegion(hostRegions.front().buffer.buffer, 0, passing.buffer.buffer, 0, VkDeviceSize{experts} * bytes);
+                submitAndWait();
+                return util::seconds() - from;
+            };
+            double nothing = 1e30;
+            for (int i = 0; i < 4; ++i) nothing = std::min(nothing, empty());
+            const auto times = trials::against(threads, card);
+            return times.first <= 1.25 * (times.second - nothing);
+        }
+
+        /// The device is at rest.
+        void closeCourier() {
+            {
+                const std::lock_guard held(courier.lock);
+                courier.leaves = true;
+            }
+            courier.changed.notify_all();
+            for (auto& thread : courier.threads) thread.join();
+            courier.threads.clear();
+            courier.places = nullptr;   // unmapped with its memory
+            const auto close = [&](Asks& of) {
+                for (const auto& one : of.all) vkDestroyEvent(device, one.asked, nullptr), vkDestroyEvent(device, one.brought, nullptr);
+                destroy(of.words);
+                of = {};
+            };
+            close(asks);
+            for (Frame* spare : frames()) close(spare->asks);
+            courier.on = false;
+            ++epoch;
+        }
+
+        /// The program just sent is in flight, with its first `count` asks.
+        void sendCourier(std::uint32_t count) {
+            {
+                const std::lock_guard held(courier.lock);
+                courier.errand = Courier::Errand{{asks.all.begin(), asks.all.begin() + count}, asks.at, fence};
+            }
+            courier.changed.notify_all();
+        }
+
+        /// The errand of a program that is over is too.
+        void courierBack() {
+            if (!courier.on) return;
+            std::unique_lock held(courier.lock);
+            courier.changed.wait(held, [&] { return !courier.errand; });
+            done.passed += std::exchange(courier.carried, 0);
+            if (const auto failed = std::exchange(courier.failed, nullptr)) std::rethrow_exception(failed);
+        }
+
+        void runCourier() {
+            std::unique_lock held(courier.lock);
+            while (true) {
+                courier.changed.wait(held, [&] { return courier.leaves || courier.errand; });
+                if (courier.leaves) return;
+                held.unlock();
+                startCarrying();
+                std::exception_ptr failed;
+                std::uint64_t      carried = 0;
+                try {
+                    carried = carry(*courier.errand);
+                }
+                catch (const std::exception&) {
+                    failed = std::current_exception();
+                    for (const auto& one : courier.errand->asks) vkSetEvent(device, one.brought);   // the device must not wait for ever
+                }
+                held.lock();
+                stopCarrying(held);
+                courier.errand.reset();
+                courier.failed = failed;
+                courier.carried += carried;
+                courier.changed.notify_all();
+            }
+        }
+        /// The helpers take the pieces that are given from now on, until stopCarrying().
+        void startCarrying() {
+            {
+                const std::lock_guard held(courier.lock);
+                courier.pieces.clear();
+                courier.given = courier.taken = 0;
+                courier.running               = true;
+            }
+            courier.changed.notify_all();
+        }
+        void stopCarrying(std::unique_lock<std::mutex>& held) {
+            courier.running = false;
+            courier.changed.wait(held, [&] { return courier.helping == 0; });
+        }
+        /// The writes of the threads may still be on the bus when the device sees an event, which need not take the same way: a read of that memory
+        /// comes back after them. Without it, some experts were computed from what the place held before.
+        void arrived() const { [[maybe_unused]] const std::uint8_t last = *const_cast<const volatile std::uint8_t*>(courier.places); }
+
+        void helpCourier() {
+            std::unique_lock held(courier.lock);
+            while (true) {
+                courier.changed.wait(held, [&] { return courier.leaves || courier.running; });
+                if (courier.leaves) return;
+                ++courier.helping;
+                held.unlock();
+                while (courier.running)
+                    if (!carryPiece(courier)) std::this_thread::yield();
+                held.lock();
+                --courier.helping;
+                courier.changed.notify_all();
+            }
+        }
+
+        /// Tells the courier what `experts` experts chosen have for slots and for places, in the words from there on.
+        void ask(std::uint32_t number, std::uint32_t experts, Address slotsAt, Address placesAt) {
+            if (number >= Asks::together) throw std::runtime_error("a program asks for experts too many times");
+            VkEventCreateInfo info{};
+            info.sType = VK_STRUCTURE_TYPE_EVENT_CREATE_INFO;
+            while (asks.all.size() <= number) {
+                Asks::One one;
+                check(vkCreateEvent(device, &info, nullptr, &one.asked), "vkCreateEvent");
+                if (const auto made = vkCreateEvent(device, &info, nullptr, &one.brought); made != VK_SUCCESS) {
+                    vkDestroyEvent(device, one.asked, nullptr);
+                    check(made, "vkCreateEvent");
+                }
+                asks.all.push_back(one);
+            }
+            asks.all[number].experts = experts;
+            const VkDeviceSize at = VkDeviceSize{number} * 2 * Asks::most * 4;
+            copyRegion(work.buffer, VkDeviceSize{slotsAt} * 4, asks.words.buffer, at, VkDeviceSize{experts} * 4);
+            copyRegion(work.buffer, VkDeviceSize{placesAt} * 4, asks.words.buffer, at + Asks::most * 4, VkDeviceSize{experts} * 4);
+            toHost(command);
+            vkCmdSetEvent(command, asks.all[number].asked, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT);
+        }
+
+        /// The steps that follow find in their places the experts of an ask.
+        void awaitErrand(std::uint32_t number) {
+            VkMemoryBarrier b{};
+            b.sType         = VK_STRUCTURE_TYPE_MEMORY_BARRIER;
+            b.srcAccessMask = VK_ACCESS_HOST_WRITE_BIT;
+            b.dstAccessMask = VK_ACCESS_SHADER_READ_BIT;
+            vkCmdWaitEvents(command, 1, &asks.all[number].brought, VK_PIPELINE_STAGE_HOST_BIT, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, 1, &b, 0, nullptr, 0, nullptr);
+        }
+
         std::uint32_t passingBeside(std::uint64_t slots) const override {
             // A pass keeps no more of the experts it lacked than there are places, and the next one reads the others again: a pass of eight
             // tokens lacked 148 with Mistral 5 Nano. One place for 56 slots takes less than 2 % of the cache (docs/adr/0147).
             return static_cast<std::uint32_t>(std::clamp<std::uint64_t>(slots / 56, passingExperts, 128));
         }
+        bool          carriesExperts() const override { return courier.on; }
         std::uint32_t keptExperts() const override { return hostArenas ? passingSlots : 0; }
 
         bool bringsExperts() const override { return beside.queues > 0; }
@@ -1580,9 +1800,11 @@ const std::uint32_t groupedCoopmatFoursCode[] = {
             std::vector<EvenRun> runs;
             try {
                 const auto& steps = program.steps();
+                // Beyond what the courier can be asked in a program, the device reads all that program lacks.
+                carrying = courier.on && std::cmp_less_equal(std::ranges::count(steps, Program::Kind::routedProducts, &Program::Step::kind), Asks::together);
                 if (recording.stops) recordInWaves(steps, shapes, recording, received);
                 else for (std::size_t first = 0; first < steps.size(); first += steps[first].abreast) {
-                    const std::uint32_t passes = steps[first].abreast > 1 ? passesOf(steps[first].kind) : 1;
+                    const std::uint32_t passes = steps[first].abreast > 1 ? passesOf(steps[first]) : 1;
                     evenRuns(std::span(steps).subspan(first, steps[first].abreast), shapes, runs);
                     for (std::uint32_t pass = 0; pass < passes; ++pass)
                         for (std::size_t i = first, run = 0; run < runs.size(); i += runs[run++].tokens) {
@@ -1603,7 +1825,7 @@ const std::uint32_t groupedCoopmatFoursCode[] = {
                 throw;
             }
             close(command);
-            return {received, marked, 0, event != VK_NULL_HANDLE && std::ranges::find(program.steps(), Program::Kind::milestone, &Program::Step::kind) != program.steps().end()};
+            return {received, marked, 0, recording.asks, event != VK_NULL_HANDLE && std::ranges::find(program.steps(), Program::Kind::milestone, &Program::Step::kind) != program.steps().end()};
         }
 
         /// The steps of a program that stops at its flag, in waves: between two steps that may raise it, each pass of a step goes with
@@ -1620,7 +1842,7 @@ const std::uint32_t groupedCoopmatFoursCode[] = {
                 std::vector<Touched>       reads, writes;
                 std::vector<std::uint32_t> then;   // the members that wait for it
                 const Program::Step*       step = nullptr;
-                std::uint32_t              waiting = 0, pass = 0, part = 0;
+                std::uint32_t              waiting = 0, pass = 0, part = 0, ask = 0;
                 std::size_t                sent = 0, received = 0;   // where its transfer goes in the buffers of the host: in the order of the program
             };
             const auto list = [](std::span<const Place> places, std::vector<Touched>& into) {
@@ -1634,6 +1856,25 @@ const std::uint32_t groupedCoopmatFoursCode[] = {
                         if (x.begin < y.end && y.begin < x.end && x.space == y.space) return true;
                 return false;
             };
+            // The wave by which what the courier brings is needed, for the steps that wait for it not to end later than the others: they go through
+            // `fromFetched` passes first.
+            const auto dueOf = [this](const std::vector<Member>& of, std::uint32_t count) {
+                constexpr std::uint32_t    fromFetched = 3;
+                std::vector<std::uint32_t> begins(count, 0), before(count);
+                const auto                 lasts = [&](std::uint32_t i) { return passesOf(*of[i].step); };
+                std::uint32_t              waves = 0;
+                for (std::uint32_t i = 0; i < count; ++i) {
+                    waves = std::max(waves, begins[i] + lasts(i));
+                    for (const auto j : of[i].then) begins[j] = std::max(begins[j], begins[i] + lasts(i));
+                }
+                std::uint32_t due = waves;
+                for (std::uint32_t i = count; i-- > 0;) {
+                    before[i] = waves;
+                    for (const auto j : of[i].then) before[i] = std::min(before[i], before[j] - lasts(j));
+                    if (fetches(*of[i].step)) due = std::min(due, before[i] - fromFetched);
+                }
+                return due;
+            };
             const auto mayStop = [](const Program::Step& step) { return step.kind == Kind::route && step.gdp.valueDim != 0; };
             std::vector<Member>        members;
             std::vector<std::uint32_t> over;
@@ -1644,7 +1885,7 @@ const std::uint32_t groupedCoopmatFoursCode[] = {
                 if (end < steps.size()) ++end;
                 if (number == sections.size()) sections.emplace_back();
                 Section&             section = sections[number++];
-                const Section::State before{sent, received, marked.size(), part, timed};
+                const Section::State before{sent, received, marked.size(), part, timed, recording.asks, carrying};
                 const auto           tell = [&] {   // after all that the section holds, and outside its commands
                     if (steps[end - 1].kind == Kind::milestone) record(steps[end - 1], recording, sent, received);
                 };
@@ -1654,7 +1895,7 @@ const std::uint32_t groupedCoopmatFoursCode[] = {
                     marked.insert(marked.end(), section.marked.begin(), section.marked.end());
                     done += section.counted;
                     done.reused += section.counted.steps;
-                    std::tie(sent, received, part, timed) = std::tuple(section.after.sent, section.after.received, section.after.part, section.after.timed);
+                    std::tie(sent, received, part, timed, recording.asks) = std::tuple(section.after.sent, section.after.received, section.after.part, section.after.timed, section.after.asks);
                     tell();
                     continue;
                 }
@@ -1694,13 +1935,13 @@ const std::uint32_t groupedCoopmatFoursCode[] = {
                         }
                     ++count;
                 }
-                for (std::uint32_t left = count; left > 0;) {
+                const std::uint32_t due = dueOf(members, count);
+                for (std::uint32_t left = count, wave = 0; left > 0; ++wave) {
                     over.clear();
-                    bool begun = false;
-                    for (std::uint32_t i = 0; i < count; ++i) {
+                    bool       begun = false;
+                    const auto make  = [&](std::uint32_t i) {
                         Member&             member = members[i];
-                        const std::uint32_t passes = passesOf(member.step->kind);
-                        if (member.waiting != 0 || member.pass == passes) continue;
+                        const std::uint32_t passes = passesOf(*member.step);
                         if (!std::exchange(begun, true) && member.part != timed && member.part < Program::parts) {
                             Program::Step mark;
                             mark.kind  = Kind::mark;
@@ -1710,17 +1951,28 @@ const std::uint32_t groupedCoopmatFoursCode[] = {
                         }
                         recording.declared = member.declared;
                         recording.pass     = passes > 1 ? member.pass : everyPass;
+                        recording.ask      = member.ask;
                         std::size_t to = member.sent, from = member.received;
                         record(*member.step, recording, to, from);
                         if (++member.pass == passes) over.push_back(i);
-                    }
+                    };
+                    const auto at = [&](const Member& member, std::uint32_t pass) { return member.waiting == 0 && member.pass == pass && fetches(*member.step); };
+                    // The courier is asked before anything else is launched, since the device tells it when all that precedes is over; and what waits for
+                    // it comes last, since nothing is launched meanwhile.
+                    for (std::uint32_t i = 0; i < count; ++i)
+                        if (at(members[i], askPass)) members[i].ask = recording.asks++, make(i);
+                    for (std::uint32_t i = 0; i < count; ++i)
+                        if (members[i].waiting == 0 && members[i].pass != passesOf(*members[i].step) && !at(members[i], fetchedPass)) make(i);
+                    if (wave >= due || !begun)
+                        for (std::uint32_t i = 0; i < count; ++i)
+                            if (at(members[i], fetchedPass)) make(i);
                     left -= static_cast<std::uint32_t>(over.size());
                     for (const auto i : over)
                         for (const auto j : members[i].then) --members[j].waiting;
                 }
                 if (again) {
                     endSection(section);
-                    section.after = {sent, received, marked.size(), part, timed};
+                    section.after = {sent, received, marked.size(), part, timed, recording.asks, carrying};
                     section.marked.assign(marked.begin() + static_cast<std::ptrdiff_t>(before.marks), marked.end());
                     section.counted = done;
                     section.counted -= uncounted;
@@ -1804,7 +2056,11 @@ const std::uint32_t groupedCoopmatFoursCode[] = {
             if (run.tells) check(vkResetEvent(device, event), "vkResetEvent");
             written(hostUpload, 0, sent * sizeof(float));
             seconds = {};
+            if (commands.asks > 0)
+                for (const Asks::One& one : std::span(asks.all).first(commands.asks))
+                    check(vkResetEvent(device, one.asked), "vkResetEvent"), check(vkResetEvent(device, one.brought), "vkResetEvent");
             enqueue(command, fence);
+            if (commands.asks > 0) sendCourier(commands.asks);
             done.recording += util::seconds() - began;
             ++done.programs;
             run.ticket   = ticket;
@@ -1827,6 +2083,7 @@ const std::uint32_t groupedCoopmatFoursCode[] = {
             std::swap(uploadFloats, spare.uploadFloats);
             std::swap(downloadFloats, spare.downloadFloats);
             std::swap(sections, spare.sections);
+            std::swap(asks, spare.asks);
             std::swap(shape, spare.shape);
             std::swap(lastRecorded, spare.lastRecorded);
         }
@@ -1853,6 +2110,7 @@ const std::uint32_t groupedCoopmatFoursCode[] = {
             current->over = true;
             ended(programOut);
             try {
+                courierBack();
                 toRead(hostDownload, 0, current->received * sizeof(float));
                 const auto& marks = current->marked;
                 if (marks.size() > 1) {
@@ -2183,6 +2441,7 @@ const std::uint32_t groupedCoopmatFoursCode[] = {
             VkDeviceMemory memory = VK_NULL_HANDLE;
             VkDeviceSize   allocated = 0;
             bool           coherent  = true;   // the host and the device see each other without a flush
+            bool           reached   = false;  // the host may map it
         };
         struct HostRegion {
             Buffer        buffer;
@@ -2430,6 +2689,8 @@ const std::uint32_t groupedCoopmatFoursCode[] = {
             struct State {
                 std::size_t   sent = 0, received = 0, marks = 0;
                 std::uint32_t part = Program::parts, timed = Program::parts;   // none yet
+                std::uint32_t asks = 0;
+                bool          carrying = false;
                 bool          operator==(const State&) const = default;
             };
             std::vector<Program::Step> steps;
@@ -2440,6 +2701,104 @@ const std::uint32_t groupedCoopmatFoursCode[] = {
             std::vector<std::uint32_t> marked;                      // the parts of its timestamps
             timeline::DeviceActivity   counted;
         };
+        /// What the programs of a frame ask of the courier: each time, the experts one token chose and where the device keeps those it lacks.
+        struct Asks {
+            static constexpr std::uint32_t most = 32, together = 2048;   // experts of one, and how many a program makes
+            struct One {
+                VkEvent       asked = VK_NULL_HANDLE, brought = VK_NULL_HANDLE;
+                std::uint32_t experts = 0;
+            };
+            std::vector<One> all;
+            Buffer           words;   // of one: the slots, then the places
+            std::uint32_t*   at = nullptr;
+        };
+        /// The threads that copy the experts a program lacks into the memory of the device, while it computes what does not need them
+        /// (docs/adr/0174). They write there themselves: a copy submitted to a queue may wait for the program in flight, which would be waiting for
+        /// it. One errand at a time, that of the program in flight.
+        struct Courier {
+            struct Errand {
+                std::vector<Asks::One> asks;
+                const std::uint32_t*   at   = nullptr;
+                VkFence                over = VK_NULL_HANDLE;   // of the program
+            };
+            struct Piece {
+                std::uint8_t*       to;
+                const std::uint8_t* from;
+                std::size_t         bytes;
+                std::size_t         ask;
+            };
+            static constexpr std::size_t helpers = 2, pieceBytes = std::size_t{128} << 10;   // three threads fill the link of the card they were timed on
+            bool                         on      = false;
+            std::uint8_t*                places  = nullptr;   // where the device keeps the experts
+            std::vector<std::thread>     threads;
+            std::mutex                   lock;
+            std::condition_variable      changed;
+            std::optional<Errand>        errand;   // until it is done
+            bool                         leaves = false;
+            std::exception_ptr           failed;
+            std::uint64_t                carried = 0;
+            // Of the errand: pieces are given before `given` tells it, and taken one by one.
+            std::vector<Piece>                      pieces;
+            std::vector<std::atomic<std::uint32_t>> left;   // of the pieces of each ask
+            std::atomic<std::size_t>                given{0}, taken{0};
+            std::atomic<bool>                       running{false};
+            std::size_t                             helping = 0;
+        };
+        /// Copies a piece that nobody has taken; false when there is none.
+        static bool carryPiece(Courier& courier) {
+            std::size_t next = courier.taken.load(std::memory_order_relaxed);
+            while (true) {
+                if (next >= courier.given.load(std::memory_order_acquire)) return false;
+                if (courier.taken.compare_exchange_weak(next, next + 1, std::memory_order_relaxed)) break;
+            }
+            const Courier::Piece& piece = courier.pieces[next];
+            std::memcpy(piece.to, piece.from, piece.bytes);
+            courier.left[piece.ask].fetch_sub(1);   // in order after the copy, write-combined as it is
+            return true;
+        }
+
+        /// Copies what the program of an errand asks for, as it asks for it. How many experts.
+        std::uint64_t carry(const Courier::Errand& errand) {
+            std::uint64_t experts = 0;
+            std::uint32_t idle    = 0;
+            for (std::size_t asked = 0, brought = 0; brought < errand.asks.size();) {
+                bool moved = false;
+                if (asked < errand.asks.size() && vkGetEventStatus(device, errand.asks[asked].asked) == VK_EVENT_SET) {
+                    const auto* slots = errand.at + asked * 2 * Asks::most;
+                    experts += givePieces(std::span(slots, errand.asks[asked].experts), slots + Asks::most, asked);
+                    ++asked, moved = true;
+                }
+                while (brought < asked && courier.left[brought].load() == 0) {
+                    if (courier.given.load() > 0) arrived();
+                    check(vkSetEvent(device, errand.asks[brought].brought), "vkSetEvent");
+                    ++brought, moved = true;
+                }
+                if (carryPiece(courier) || moved) continue;
+                if (++idle % 64 == 0 && signalled(errand.over)) break;   // it asks for nothing more; throws when the device is lost
+                std::this_thread::yield();
+            }
+            return experts;
+        }
+
+        /// Gives the threads the experts of the host among `slots`, for their places.
+        std::uint64_t givePieces(std::span<const std::uint32_t> slots, const std::uint32_t* places, std::size_t ask) {
+            const std::size_t   bytes = std::size_t{slotWords} * 4;
+            const std::uint32_t first = static_cast<std::uint32_t>(*hostArenas) * slotsPerArena;
+            const std::size_t   before = courier.pieces.size();
+            std::uint64_t       experts = 0;
+            for (std::size_t j = 0; j < slots.size(); ++j) {
+                if (places[j] == noSlot || slots[j] == noSlot || slots[j] < first) continue;
+                const std::size_t region = (slots[j] - first) / slotsPerArena, at = slots[j] % slotsPerArena * bytes;
+                if (courier.pieces.size() + bytes / Courier::pieceBytes + 1 > courier.pieces.capacity() || places[j] >= passingSlots || region >= hostRegions.size() || at + bytes > hostRegions[region].bytes) throw std::runtime_error("an expert is asked for that nobody has");
+                for (std::size_t from = 0; from < bytes; from += Courier::pieceBytes)
+                    courier.pieces.push_back({courier.places + places[j] * bytes + from, hostRegions[region].at + at + from, std::min(Courier::pieceBytes, bytes - from), ask});
+                ++experts;
+            }
+            courier.left[ask].store(static_cast<std::uint32_t>(courier.pieces.size() - before));
+            courier.given.store(courier.pieces.size(), std::memory_order_release);
+            return experts;
+        }
+
         /// What a program needs of its own to be recorded while another one is in flight. The members of the same names are those of
         /// the submissions; swapFrames() exchanges them with those of a spare one.
         struct Frame {
@@ -2451,6 +2810,7 @@ const std::uint32_t groupedCoopmatFoursCode[] = {
             float *         uploadData = nullptr, *downloadData = nullptr;
             std::size_t     uploadFloats = 0, downloadFloats = 0;
             std::vector<Section> sections;           // of the last program that stops recorded here
+            Asks                 asks;
             std::uint64_t        shape = 0, lastRecorded = 0;   // of that program: 0, there is none
         };
         struct Prepared {
@@ -2486,6 +2846,8 @@ const std::uint32_t groupedCoopmatFoursCode[] = {
         };
         /// What has been accessed since the last barrier, and the pipeline and set bound.
         static constexpr std::uint32_t everyPass = UINT32_MAX;
+        /// Of the products of routed experts that the courier completes: the first one asks it, another waits for it.
+        static constexpr std::uint32_t askPass = 1, fetchedPass = 5;
         /// Steps abreast that differ only by addresses that move by as much from one to the next: one dispatch does for them all, where recording
         /// one per token kept the host busy longer than the device (docs/adr/0167).
         struct EvenRun {
@@ -2501,6 +2863,8 @@ const std::uint32_t groupedCoopmatFoursCode[] = {
             bool               stops    = false;
             Footprint          declared{};   // of the step being recorded, the first of its run
             EvenRun            run{};
+            std::uint32_t      asks = 0;           // of the courier, so far
+            std::uint32_t      ask  = 0;           // of the step being recorded
             std::uint32_t      pass = everyPass;   // the only one to record, of a step among steps abreast
             std::uint32_t      abreast = 1;         // the steps of that group, where they are recorded so
             bool               follows = false;     // the step before is abreast with this one, and the same but for its addresses
@@ -2805,10 +3169,14 @@ const std::uint32_t groupedCoopmatFoursCode[] = {
         }
 
         /// The dispatches a step makes one after the other, for those that steps abreast interleave.
-        static std::uint32_t passesOf(Program::Kind kind) {
+        std::uint32_t passesOf(const Program::Step& step) const {
             using Kind = Program::Kind;
-            return kind == Kind::rmsNorm ? 2 : kind == Kind::layerNorm || kind == Kind::sparseAttend ? 3 : kind == Kind::topK ? 12 : kind == Kind::routedProducts ? 4 : 1;
+            const Kind kind = step.kind;
+            return kind == Kind::rmsNorm ? 2 : kind == Kind::layerNorm || kind == Kind::sparseAttend ? 3 : kind == Kind::topK ? 12 : fetches(step) ? fetchedPass + 3 : kind == Kind::routedProducts ? 4 : 1;
         }
+        /// Whether the experts of a step that the device lacks are copied by the courier while it computes something else. Only a program that
+        /// stops at its flag keeps experts, and goes in waves. Their list takes the place of one more arena in the scratch of the step.
+        bool fetches(const Program::Step& step) const { return step.kind == Program::Kind::routedProducts && step.at[5] != 0 && step.count <= Asks::most && hostArenas && carrying && expertArenas.size() < Program::maxExpertArenas; }
 
         void record(const Program::Step& step, Recording& recording, std::size_t& sent, std::size_t& received) {
             using Kind            = Program::Kind;
@@ -3118,32 +3486,54 @@ const std::uint32_t groupedCoopmatFoursCode[] = {
                 apart(outputs, {activations, scratch_});
                 apart(activations, {scratch_});
                 const std::uint32_t listAt = at[4] + 6 * Program::maxExpertArenas;
+                const bool          fetched = recording.stops && fetches(step);
                 if (recording.makes(0)) {
                     order(recording, {chosen, count}, {scratch_, kept, count});
                     dispatch(recording, argsStep.pipeline, any,
                              {at[0], n, arenaCount, slotsPerArena, groupsOfExpert(hidden), groupsOfExpert(latent), at[4], listAt, recording.stops ? 1U : 0U, at[5], at[6], at[7] == 0 ? keptExperts() : std::min(at[7], keptExperts()),
-                              hostArenas ? static_cast<std::uint32_t>(*hostArenas) * slotsPerArena : noSlot},
+                              hostArenas ? static_cast<std::uint32_t>(*hostArenas) * slotsPerArena : noSlot, fetched ? 1U : 0U},
                              1);
                 }
+                if (fetched && recording.makes(askPass)) {
+                    order(recording, {chosen, kept}, {});
+                    ask(recording.ask, n, at[0] + n, at[5]);
+                    return;
+                }
+                const std::uint32_t late = fetched ? 1 : 0;   // the passes that follow it
                 const auto products = [&](std::uint32_t matrix, std::uint32_t rows, std::uint32_t columns, std::uint32_t codeBase, std::uint32_t scaleBase, Address from, std::uint32_t stride, Address to,
                                           std::uint32_t mode) {
                     for (std::uint32_t a = 0; a < arenaCount; ++a) {
-                        bind(recording, expertStep.pipeline, expertArenaBase + a, {rows, columns / 32, listAt + a * n, slotsPerArena, slotWords, codeBase, scaleBase, from, stride, to, at[0] + n, mode, hostArenas && a >= *hostArenas ? at[5] : 0});
+                        bind(recording, expertStep.pipeline, expertArenaBase + a, {rows, columns / 32, listAt + a * n, slotsPerArena, slotWords, codeBase, scaleBase, from, stride, to, at[0] + n, mode, !fetched && hostArenas && a >= *hostArenas ? at[5] : 0});
                         ++done.steps;
                         vkCmdDispatchIndirect(command, work.buffer, VkDeviceSize{at[4] + 6 * a + 3 * matrix} * sizeof(float));
                     }
                 };
-                if (recording.makes(1)) {
+                const auto fetchedProducts = [&](std::uint32_t matrix, std::uint32_t rows, std::uint32_t columns, std::uint32_t codeBase, std::uint32_t scaleBase, Address from, std::uint32_t stride, Address to,
+                                                 std::uint32_t mode) {
+                    bind(recording, expertStep.pipeline, passingArena, {rows, columns / 32, listAt + arenaCount * n, slotsPerArena, slotWords, codeBase, scaleBase, from, stride, to, at[5], mode, 0});
+                    ++done.steps;
+                    vkCmdDispatchIndirect(command, work.buffer, VkDeviceSize{at[4] + 6 * arenaCount + 3 * matrix} * sizeof(float));
+                };
+                if (recording.makes(1 + late)) {
                     order(recording, {chosen, input, scratch_, kept}, {activations});
                     products(0, hidden, latent, 0, codeWords, at[1], 0, at[2], 1);
                 }
-                if (quantize && recording.makes(2)) {
+                // Those of the device go on without the others, whose activations are rounded again once they are there.
+                if (fetched && recording.makes(fetchedPass)) {
+                    order(recording, {chosen, input, scratch_, kept}, {activations});
+                    awaitErrand(recording.ask);
+                    fetchedProducts(0, hidden, latent, 0, codeWords, at[1], 0, at[2], 1);
+                    return;
+                }
+                if (quantize && (recording.makes(2 + late) || (fetched && recording.makes(fetchedPass + 1)))) {
                     order(recording, {activations}, {activations});
                     dispatch(recording, quantStep.pipeline, noConstants, {n * hidden / 32, at[2], at[2]}, n * hidden / 32);
                 }
-                if (!recording.makes(3)) return;
+                const bool last = fetched && recording.makes(fetchedPass + 2);
+                if (!last && !recording.makes(3 + late)) return;
                 order(recording, {chosen, activations, scratch_, kept}, {outputs});
-                products(1, latent, hidden, codeWords + scaleWords1, 2 * codeWords + scaleWords1, at[2], hidden, at[3], 0);
+                if (last) fetchedProducts(1, latent, hidden, codeWords + scaleWords1, 2 * codeWords + scaleWords1, at[2], hidden, at[3], 0);
+                else products(1, latent, hidden, codeWords + scaleWords1, 2 * codeWords + scaleWords1, at[2], hidden, at[3], 0);
                 return;
             }
             case Kind::groupedProducts: {
@@ -3511,6 +3901,7 @@ const std::uint32_t groupedCoopmatFoursCode[] = {
             check(vkBindBufferMemory(device, out.buffer, out.memory, 0), "vkBindBufferMemory");
             out.allocated = requirements.size;
             out.coherent  = !flushAlways && (memory.memoryTypes[type].propertyFlags & VK_MEMORY_PROPERTY_HOST_COHERENT_BIT) != 0;
+            out.reached   = (memory.memoryTypes[type].propertyFlags & VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT) != 0;
             return out;
         }
         /// What the shaders and copies wrote is made visible to reads of the host, which the fence alone does not do.
@@ -3609,6 +4000,8 @@ const std::uint32_t groupedCoopmatFoursCode[] = {
         std::optional<std::size_t>       hostArenas;    // the first of them among the arenas of experts, when the shaders read them
         std::uint32_t                    passingSlots = 0;
         Beside                           beside;
+        Courier                          courier;
+        bool                             carrying = false;   // for the program being recorded
         std::uint32_t                    programFamily = 0;
         Arena                            passing;       // experts on their way between the two memories: in two halves, one computed while the other fills
         bool                             discrete = false;
@@ -3645,6 +4038,7 @@ const std::uint32_t groupedCoopmatFoursCode[] = {
         std::array<Frame, preparedPlaces>                   spares;
         std::array<Frame, 6>                                resting;   // for chooseFrame(): they hold no program to send
         std::vector<Section>                                sections;  // these three: of the frame of the submissions, as in Frame
+        Asks                                                asks;      // too
         std::uint64_t                                       shape = 0, lastRecorded = 0;
         std::uint64_t                                       recordings = 0;
         bool                                                recordAnew = false;   // with LOCALMIND_RECORD_ANEW, to compare speeds

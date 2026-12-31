@@ -24,8 +24,10 @@ layout(push_constant) uniform Parameters {
     uint countAt;    // the first slot that is free
     uint most;       // where they stop
     uint hostFrom;   // the first slot of the host
+    uint fetched;    // 1: an expert that is kept is computed from there, where somebody copies it meanwhile: it is in the list after those of the arenas
 } p;
 
+shared uint places[1024];   // where each is kept
 shared uint slots[1024];   // of the chosen experts: read once, all together. One invocation that read them again for every arena took as long as the experts
 
 void main() {
@@ -33,19 +35,31 @@ void main() {
     const bool stopped = p.stops != 0u && s[0] != 0u;
     for (uint j = me; j < p.k; j += 64u) slots[j] = s[p.chosenAt + p.k + j];
     barrier();
-    if (me == 0u && p.keptAt != 0u && !stopped) {
-        uint taken = s[p.countAt];   // counted here: on a virtual Apple GPU, a count read again from the buffer gave several experts one place
+    if (me == 0u && p.keptAt != 0u && (!stopped || p.fetched != 0u)) {
+        uint taken = stopped ? p.most : s[p.countAt];   // counted here: on a virtual Apple GPU, a count read again from the buffer gave several experts one place
         for (uint j = 0u; j < p.k; ++j) {
             const bool keeps = slots[j] >= p.hostFrom && slots[j] != 0xFFFFFFFFu && taken < p.most;
-            s[p.keptAt + j]  = keeps ? taken : 0xFFFFFFFFu;
+            places[j]        = keeps ? taken : 0xFFFFFFFFu;
+            s[p.keptAt + j]  = places[j];
             taken += uint(keeps);
         }
-        s[p.countAt] = taken;
+        if (!stopped) s[p.countAt] = taken;
+    }
+    if (p.fetched != 0u) {
+        barrier();
+        if (me == 0u) {
+            uint held = 0u;
+            for (uint j = 0u; j < p.k && !stopped; ++j)
+                if (places[j] != 0xFFFFFFFFu) s[p.listAt + p.arenas * p.k + held++] = j;
+            const uint at = p.argsAt + 6u * p.arenas;
+            s[at] = p.groups1, s[at + 1u] = held, s[at + 2u] = 1u;
+            s[at + 3u] = p.groups2, s[at + 4u] = held, s[at + 5u] = 1u;
+        }
     }
     for (uint a = me; a < p.arenas; a += 64u) {
         uint held = 0u;
         for (uint j = 0u; j < p.k && !stopped; ++j)
-            if (slots[j] / p.perArena == a) s[p.listAt + a * p.k + held++] = j;
+            if (slots[j] / p.perArena == a && (p.fetched == 0u || places[j] == 0xFFFFFFFFu)) s[p.listAt + a * p.k + held++] = j;
         s[p.argsAt + 6u * a]      = p.groups1;
         s[p.argsAt + 6u * a + 1u] = held;
         s[p.argsAt + 6u * a + 2u] = 1u;

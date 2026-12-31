@@ -10,6 +10,7 @@ Ce que LocalMind choisit selon la machine, comment, et ce qui ne l'est pas encor
 | 16 ou 32 lignes par groupe dans les produits d'un prompt, avec la lecture par lignes de cache | Vulkan | aucun moyen pour l'utilisateur | [0162](../adr/0162-croiser-plusieurs-lignes-de-tuiles-dans-les-produits-d-un-prompt.md), [0163](../adr/0163-lire-les-poids-et-les-entrees-par-lignes-de-cache-entieres.md) |
 | Experts d'un prompt décodés ensemble ou un à la fois | Vulkan | `--paired-experts` | [0140](../adr/0140-decoder-les-poids-d-un-expert-deux-par-deux.md), [0164](../adr/0164-decoder-les-experts-d-un-prompt-par-quatre.md) |
 | Experts absents de la carte : calculés par le processeur, ou lus par la carte dans l'arène | Vulkan, HIP | `--missing-experts` | [0101](../adr/0101-calculer-les-experts-absents-sur-la-carte.md) |
+| Experts absents lus par la carte elle-même, ou copiés par des fils du processeur pendant qu'elle calcule | Vulkan | `LOCALMIND_COURIER` | [0174](../adr/0174-copier-les-experts-absents-pendant-que-la-carte-calcule.md) |
 | Attention éparse d'un prompt : nombre de jetons à partir duquel peser quatre têtes ensemble | Vulkan | `LOCALMIND_FOUR_HEADS_FROM` | [0166](../adr/0166-calculer-l-attention-eparse-par-quatre-tetes.md), [0171](../adr/0171-mesurer-a-partir-de-combien-de-jetons-peser-quatre-tetes.md) |
 
 Ces mesures ont la même forme (`lm.trials`) : un tour pour réveiller la carte, puis les deux voies en alternance, le meilleur temps de chacune, jusqu'à trois tours d'accord à 5 % près, seize au plus. Chaque choix garde sa propre marge.
