@@ -211,3 +211,17 @@ avec les poids d'origine (`--whole-trunk off`), pas le processeur**, qui demande
 Les trois mesures tiennent dans les marges. Mais ce juge partage ses noyaux avec le moteur jugé : une erreur commune aux deux ne se verrait pas, et pourrait même favoriser LocalMind. Les questions justes, elles, ne dépendent pas du juge.
 
 Les chiffres sont dans [`donnees/justesse-2026-12-30.json`](donnees/justesse-2026-12-30.json).
+
+### Avec le tronc sur six bits, 31 décembre 2026
+
+`--six-bit-trunk on` ([ADR 0173](../adr/0173-proposer-d-arrondir-sur-six-bits-les-matrices-bf16-de-la-carte.md)) arrondit davantage les mêmes matrices. Nouvelles réponses de LocalMind aux 60 textes, même juge ; les réponses et les notes de Strata sont celles de la veille. Verdict de l'outil : **`undecided`**, encore pour la seule raison du juge.
+
+| | Strata | LocalMind, six bits | Permis |
+|---|---:|---:|---:|
+| Regret moyen (nat par jeton) | 0,00786 | 0,00738 | |
+| Écart avec Strata | | −0,0005 [−0,0022 ; 0,0019] | 0,002 |
+| Jetons que le juge aurait choisis | 96,8 % | 97,3 % | |
+| Écart avec Strata, en points | | +0,53 [−0,04 ; 1,02] | −1 |
+| Questions justes, sur 54 | 51 | 53 | 1 de moins |
+
+Les mesures tiennent dans les marges, celle du regret de justesse. Les chiffres sont dans [`donnees/justesse-2026-12-31-six-bits.json`](donnees/justesse-2026-12-31-six-bits.json).

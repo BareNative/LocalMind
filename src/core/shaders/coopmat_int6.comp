@@ -1,0 +1,125 @@
+// SPDX-License-Identifier: EUPL-1.2
+// Author: Ambroise Leclerc
+// Created: 2026-12-31
+//
+// LocalMind — shaders
+// Role: Y = W X for the tokens of a prompt, W a matrix of whole numbers on six bits (lm::kernels::packWhole6), by the cooperative matrices of the driver: 16 or 32 rows and 32 or 64 tokens per workgroup.
+// Thread: GPU invocations (one subgroup per workgroup) | Alloc: none
+// LLM: The order of the sums belongs to the driver: these are not the bits of matvec_int6.comp, but those of a token must depend neither on its place nor on the tokens beside it (tests/GpuStepTests.cpp, docs/adr/0099).
+//
+// The codes are spread to bytes in shared memory, which the driver loads as int8. BF16 holds every one, so they are converted as they are,
+// multiplied by the inputs in BF16, and each sum of 32 columns then takes the scale of its row.
+#version 460
+#extension GL_KHR_cooperative_matrix : require
+#extension GL_KHR_memory_scope_semantics : require
+#extension GL_EXT_shader_explicit_arithmetic_types : require
+#extension GL_EXT_shader_16bit_storage : require
+#extension GL_EXT_bfloat16 : require
+layout(local_size_x_id = 4) in;                       // the invocations of a subgroup
+layout(constant_id = 0) const uint HALTABLE = 0u;   // of a program that stops at its flag
+layout(constant_id = 5) const uint TOGETHER = 32u;  // the tokens of a workgroup, which read the weights once: a multiple of 16
+layout(constant_id = 6) const uint ROWS = 16u;      // the rows of a workgroup, which read the inputs once: a multiple of 16
+layout(constant_id = 7) const uint AHEAD = 1u;      // the blocks of 32 columns whose weights are loaded together: a divisor of RUN and of the blocks of a row
+layout(std430, set = 0, binding = 0) readonly buffer Codes { uint w[]; };
+layout(std430, set = 0, binding = 1) readonly buffer Input { bfloat16_t x[]; };
+layout(std430, set = 0, binding = 2) buffer Output { float y[]; };
+layout(push_constant) uniform Parameters {
+    uint rows;           // of this segment of the matrix, at least 16
+    uint columns;        // a multiple of 32
+    uint weightOffset;   // in words, of the first row of the segment: a multiple of 4
+    uint inputOffset;    // in words, of the packed inputs of token 0: a multiple of 4
+    uint outputOffset;   // of row 0 of the segment for token 0; token t at t * outputStride
+    uint tokens;
+    uint outputStride;
+    uint rounded;        // 1: the results to BF16
+} p;
+
+const uint R = ROWS, T = TOGETHER;
+#define SUMS coopmat<float, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator>
+#define TOKENS coopmat<bfloat16_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseB>
+const uint A = R / 16u, B = T / 16u;
+shared float result[256];   // [token][row] of a product that the output does not take as it is
+const uint RUN = 32u;           // blocks whose scales are held at a time: what a workgroup reserves decides how many run together (docs/adr/0139)
+shared float scale[RUN * R];   // [block of the run][row]
+shared uint  bytes[8u * R * AHEAD];   // [row][column / 4], of the blocks loaded together
+
+/// lm::kernels::roundBf16, when the program asks for it (Program::matmat).
+float stored(float value) {
+    uint bits = floatBitsToUint(value);
+    if (p.rounded == 0u || (bits & 0x7F800000u) == 0x7F800000u) return value;
+    bits += 0x7FFFu + ((bits >> 16) & 1u);
+    return uintBitsToFloat(bits & 0xFFFF0000u);
+}
+
+/// The four codes whose low bits are in the low half of `x` and whose high two are in the low byte of `y`, each sign extended in a byte of its own.
+uint spread(uint x, uint y) {
+    x = (x | (x << 8)) & 0x00FF00FFu;
+    x = (x | (x << 4)) & 0x0F0F0F0Fu;
+    y = (y | (y << 12)) & 0x000F000Fu;
+    y = (y | (y << 6)) & 0x03030303u;
+    return x | (y << 4) | ((y & 0x02020202u) * 0x60u);   // bit 5, the sign, again in bits 6 and 7
+}
+
+void main() {
+    if (HALTABLE != 0u && floatBitsToUint(y[0]) != 0u) return;
+    // The last workgroup starts R rows before the end, and only writes the rows the one before does not have.
+    const uint first = gl_WorkGroupID.x * R, row = min(first, p.rows - R), firstToken = gl_WorkGroupID.y * T;
+    const uint codes = p.weightOffset, blocks = p.columns / 32u, high = codes + p.rows * (p.columns / 8u), scales = high + p.rows * (p.columns / 16u);
+    const uint inputs = 2u * p.inputOffset;
+    SUMS sums[A * B];
+    for (uint i = 0u; i < A * B; ++i) sums[i] = SUMS(0.0);
+    for (uint block = 0u; block < blocks; block += AHEAD) {
+        if (block % RUN == 0u) {
+            barrier();   // those of the run before are read
+            for (uint i = gl_LocalInvocationID.x; i < min(RUN, blocks - block) * R; i += gl_WorkGroupSize.x)
+            {
+                const uint of = (row + i % R) * blocks + block + i / R, code = (w[scales + of / 4u] >> (8u * (of % 4u))) & 0xFFu;
+                scale[i] = code == 0u ? 0.0 : uintBitsToFloat((code << 21u) + (65u << 23u));
+            }
+            barrier();
+        }
+        barrier();   // the codes of the blocks before are read
+        for (uint i = gl_LocalInvocationID.x; i < 4u * R * AHEAD; i += gl_WorkGroupSize.x) {   // eight codes each, a row after the other
+            const uint of   = row + i / (4u * AHEAD), at = 4u * block + i % (4u * AHEAD);
+            const uint word = w[codes + of * (p.columns / 8u) + at], two = w[high + of * (p.columns / 16u) + at / 2u] >> (16u * (at % 2u));
+            bytes[2u * i]      = spread(word & 0xFFFFu, two & 0xFFu);
+            bytes[2u * i + 1u] = spread(word >> 16, (two >> 8) & 0xFFu);
+        }
+        barrier();
+        for (uint next = 0u; next < AHEAD; ++next) {
+            SUMS part[A * B];
+            for (uint i = 0u; i < A * B; ++i) part[i] = SUMS(0.0);
+            for (uint side = 0u; side < 2u; ++side) {
+                const uint k = 32u * (block + next) + 16u * side;
+                TOKENS b[B];
+                for (uint m = 0u; m < B; ++m) coopMatLoad(b[m], x, inputs + (firstToken + 16u * m) * p.columns + 16u * k, 16u, gl_CooperativeMatrixLayoutColumnMajor);
+                for (uint i = 0u; i < A; ++i) {
+                    coopmat<int8_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseA> held;
+                    coopMatLoad(held, bytes, 8u * AHEAD * 16u * i + 8u * next + 4u * side, 8u * AHEAD, gl_CooperativeMatrixLayoutRowMajor);
+                    const coopmat<bfloat16_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseA> a = coopmat<bfloat16_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseA>(held);
+                    for (uint m = 0u; m < B; ++m) part[i * B + m] = coopMatMulAdd(a, b[m], part[i * B + m]);
+                }
+            }
+            for (uint i = 0u; i < A; ++i) {
+                SUMS ofRows;   // read again for each token: a stride of zero
+                coopMatLoad(ofRows, scale, (block + next) % RUN * R + 16u * i, 0u, gl_CooperativeMatrixLayoutColumnMajor);
+                for (uint m = 0u; m < B; ++m) sums[i * B + m] += part[i * B + m] * ofRows;
+            }
+        }
+    }
+    for (uint i = 0u; i < A; ++i)
+        for (uint m = 0u; m < B; ++m) {
+            const uint r = row + 16u * i, token = firstToken + 16u * m, to = p.outputOffset + token * p.outputStride + r;
+            if (r + 16u <= first || token >= p.tokens) continue;
+            if (r >= first && token + 16u <= p.tokens && ((to | p.outputStride) & 3u) == 0u) {
+                for (uint e = 0u; e < sums[i * B + m].length(); ++e) sums[i * B + m][e] = stored(sums[i * B + m][e]);
+                coopMatStore(sums[i * B + m], y, to, p.outputStride, gl_CooperativeMatrixLayoutColumnMajor);
+                continue;
+            }
+            barrier();   // the values of the product before are read
+            coopMatStore(sums[i * B + m], result, 0u, 16u, gl_CooperativeMatrixLayoutColumnMajor);
+            barrier();
+            for (uint e = gl_LocalInvocationID.x; e < 256u; e += gl_WorkGroupSize.x)
+                if (r + e % 16u >= first && token + e / 16u < p.tokens) y[to + e / 16u * p.outputStride + e % 16u] = stored(result[e]);
+        }
+}

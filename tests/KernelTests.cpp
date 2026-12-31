@@ -753,6 +753,50 @@ const Scenario packedFp8Products{"Packed FP8 products give the bits of the BF16 
     });
 }};
 
+const Scenario wholeNumbersOnSixBits{"BF16 weights rounded to whole numbers on six bits", [] {
+    given("weights of every size, zeros, and blocks that such numbers hold exactly", [] {
+        then("each block loses no more than with the scale of its largest weight, and the exact ones lose nothing", [] {
+            using namespace lm::kernels;
+            constexpr std::size_t      rows = 65, columns = 96;
+            std::mt19937               random(173);
+            std::vector<std::uint16_t> weights(rows * columns);
+            const auto                 half = [](float v) { return static_cast<std::uint16_t>(std::bit_cast<std::uint32_t>(v) >> 16); };
+            for (std::size_t i = 0; i < weights.size(); ++i) {
+                const std::size_t block = i / 32;
+                const float       size  = std::ldexp(1.0F, static_cast<int>(block % 24) - 24);
+                if (block % 7 == 3) weights[i] = 0;
+                else if (block % 7 == 5) weights[i] = half((i % 32 == 9 ? -31.0F : static_cast<float>(static_cast<int>(random() % 63) - 31)) * static_cast<float>(4 + block % 4) * size / 32);
+                else weights[i] = half(std::normal_distribution<float>(0.0F, size)(random));
+            }
+            std::vector<std::uint8_t> low(weights.size() / 2), high(weights.size() / 4), scales(weights.size() / 32);
+            for (const std::uint16_t bad : {std::uint16_t{0x7F80}, std::uint16_t{0x7FC0}, half(16.0F)}) {
+                const auto kept = std::exchange(weights[5], bad);
+                expect(!packWhole6(weights.data(), rows, columns, low.data(), high.data(), scales.data()), "an infinity, a NaN and a weight too large for the scales are refused");
+                weights[5] = kept;
+            }
+            expect(packWhole6(weights.data(), rows, columns, low.data(), high.data(), scales.data()), "ordinary weights are packed");
+            bool within = true, exact = true, held = true;
+            for (std::size_t b = 0; b < scales.size(); ++b) {
+                float most = 0, lost = 0;
+                for (std::size_t i = b * 32; i < b * 32 + 32; ++i) {
+                    const int   code  = (low[i / 2] >> (i % 2 * 4) & 0xF) | (high[i / 4] >> (i % 4 * 2) & 3) << 4, number = code - (code & 32) * 2;
+                    const float value = static_cast<float>(number) * scaleOfWhole6(scales[b]), weight = bf16ToFloat(weights[i]);
+                    held = held && number >= -31 && bf16ToFloat(half(value)) == value;
+                    most = std::max(most, std::fabs(weight));
+                    lost += (value - weight) * (value - weight);
+                }
+                // Half a step of the first scale tried, which is at most 1.27 times the smallest one that holds the block.
+                const float step = most / 31 * 1.27F;
+                within = within && lost <= 32 * step * step / 4 * 1.01F;
+                if (b % 7 == 3 || b % 7 == 5) exact = exact && lost == 0;
+            }
+            expect(held, "the numbers go from -31 to 31, and BF16 holds each weight");
+            expect(within, "a block loses at most half a step per weight");
+            expect(exact, "zeros and weights that such numbers hold are kept as they are");
+        });
+    });
+}};
+
 const Scenario wholeNumbers{"BF16 weights rounded to whole numbers on one byte", [] {
     given("weights of every size, zeros, and blocks whose largest weight would round to 128", [] {
         then("each is the nearest number under the smallest power of two that holds its block", [] {

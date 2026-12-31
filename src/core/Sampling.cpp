@@ -62,6 +62,7 @@ void apply(const settings::Values& values, LoadOptions& options) {
     boolean("prefetch", options.prefetch);
     boolean("packedTrunk", options.packedTrunk);
     boolean("wholeTrunk", options.wholeTrunk);
+    boolean("sixBitTrunk", options.sixBitTrunk);
     if (const auto v = values.get("pairedExperts"); v.isString() && v.str() != "auto") options.pairedExperts = v.str() == "on";
     boolean("devicePrograms", options.devicePrograms);
     boolean("fp8Emulation", options.trainedQuantization);
@@ -91,6 +92,7 @@ Json inUse(const LoadOptions& options) {
         .set("prefetch", options.prefetch)
         .set("packedTrunk", options.packedTrunk)
         .set("wholeTrunk", options.wholeTrunk)
+        .set("sixBitTrunk", options.sixBitTrunk)
         .set("pairedExperts", !options.pairedExperts ? "auto" : *options.pairedExperts ? "on" : "off")
         .set("devicePrograms", options.devicePrograms)
         .set("fp8Emulation", options.trainedQuantization)

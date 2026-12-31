@@ -1307,6 +1307,13 @@ void stepSpeed(lm::compute::Device& device) {
             measure((std::string(whole ? "whole numbers, tokens " : "BF16, tokens ") + std::to_string(tokens)).c_str(), productAt, tokens * tallRows,
                     [&, turn = 0U](auto& p) mutable { p.matmat((whole ? wholeIds : halfIds)[turn++ % 3], streamsAt, productAt, tokens); });
         }
+    if (device.takesWhole6()) {
+        std::vector<std::uint8_t> low(std::size_t{tallRows} * dim / 2, 0x3D), high(low.size() / 2, 0x72), scales(low.size() / 16, 218);
+        std::vector<lm::compute::MatrixId> ids;
+        for (int i = 0; i < 4; ++i) ids.push_back(device.addMatrixWhole6(low.data(), high.data(), scales.data(), tallRows, dim));   // together more than the last cache of a card
+        for (const std::uint32_t tokens : {1U, 2U, 4U, 8U})
+            measure(("six bits, tokens " + std::to_string(tokens)).c_str(), productAt, tokens * tallRows, [&, turn = 0U](auto& p) mutable { p.matmat(ids[turn++ % 4], streamsAt, productAt, tokens); });
+    }
     measure("mixStreams", otherAt, dim, [&](auto& p) { p.mixStreams(streamsAt, factors, otherAt, dim); });
     measure("writeStreams", streamsAt, 3 * dim, [&](auto& p) { p.writeStreams(valuesAt, factors, retention, streamsAt, dim); });
     measure("rmsNorm", otherAt, dim, [&](auto& p) { p.rmsNorm(gainId, valuesAt, otherAt, partialsAt, dim, 1e-5F); });
@@ -1714,7 +1721,8 @@ void reorderedProducts(lm::compute::Device& device) {
     const std::uint32_t xAt = 8, wovenAt = xAt + inputStride * most + 1, yAt = wovenAt + Program::wovenFloats(most, widest);   // an address no shader could load from
     device.reserveWorkingMemory(yAt + (rowsOf[1] + 5) * most);
     for (const std::uint32_t rows : rowsOf)
-        for (int k = 0; k < (device.takesWhole8() ? 3 : 2); ++k) {
+        for (int k = 0; k < 4; ++k) {
+            if ((k == 2 && !device.takesWhole8()) || (k == 3 && !device.takesWhole6())) continue;
             const std::uint32_t       columns = rows == 40 ? 192 : widest;
             auto                      weights = halves(random, std::size_t{rows} * columns, 0.5F);
             std::vector<std::uint8_t> codes(std::size_t{rows} * columns), exponents(codes.size() / 32);
@@ -1727,7 +1735,15 @@ void reorderedProducts(lm::compute::Device& device) {
                 expect(lm::kernels::packWhole8(weights.data(), rows, columns, numbers.data(), exponents.data()), "ordinary weights fit");
                 for (std::size_t i = 0; i < numbers.size(); ++i) weights[i] = static_cast<std::uint16_t>(std::bit_cast<std::uint32_t>(std::ldexp(static_cast<float>(numbers[i]), exponents[i / 32] - 127)) >> 16);
             }
-            const auto id = k == 0 ? device.addMatrix(weights.data(), rows, columns) : k == 1 ? device.addMatrixFp8(codes.data(), exponents.data(), rows, columns) : device.addMatrixWhole8(numbers.data(), exponents.data(), rows, columns);
+            std::vector<std::uint8_t> fours(k == 3 ? codes.size() / 2 : 0), twos(fours.size() / 2);
+            if (k == 3) {
+                expect(lm::kernels::packWhole6(weights.data(), rows, columns, fours.data(), twos.data(), exponents.data()), "ordinary weights fit on six bits");
+                for (std::size_t i = 0; i < weights.size(); ++i) {
+                    const int code = (fours[i / 2] >> (i % 2 * 4) & 0xF) | (twos[i / 4] >> (i % 4 * 2) & 3) << 4;
+                    weights[i]     = static_cast<std::uint16_t>(std::bit_cast<std::uint32_t>(static_cast<float>(code - (code & 32) * 2) * lm::kernels::scaleOfWhole6(exponents[i / 32])) >> 16);
+                }
+            }
+            const auto id = k == 3 ? device.addMatrixWhole6(fours.data(), twos.data(), exponents.data(), rows, columns) : k == 0 ? device.addMatrix(weights.data(), rows, columns) : k == 1 ? device.addMatrixFp8(codes.data(), exponents.data(), rows, columns) : device.addMatrixWhole8(numbers.data(), exponents.data(), rows, columns);
             // Tokens `first` to `first` + n of x, in one step.
             const auto products = [&](std::uint32_t first, std::uint32_t n, std::uint32_t gap, bool rounded, bool reordered) {
                 const std::uint32_t out = rows + gap;
@@ -1744,7 +1760,7 @@ void reorderedProducts(lm::compute::Device& device) {
             const auto same = [](std::span<const float> a, std::span<const float> b) { return a.size() == b.size() && std::memcmp(a.data(), b.data(), a.size_bytes()) == 0; };
 
             const auto measured = device.productRows(k);
-            expect(measured == 16 || measured == 32 || (measured == 0 && (k == 2 || !device.reorderedProducts())), "the device says how many rows a workgroup computes");   // some have none for whole numbers alone
+            expect(measured == 16 || measured == 32 || (measured == 0 && (k >= 2 || !device.reorderedProducts())), "the device says how many rows a workgroup computes");   // some have none for whole numbers alone
             device.tallProducts(false);
             const auto low = products(0, most, 5, false, true);
             device.tallProducts(true);

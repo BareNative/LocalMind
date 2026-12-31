@@ -65,6 +65,9 @@ namespace {
     const std::uint32_t matvecFp8Code[] = {
 #include "matvec_fp8.spv.inc"
     };
+    const std::uint32_t matvecInt6Code[] = {
+#include "matvec_int6.spv.inc"
+    };
     const std::uint32_t matmatBf16Code[] = {
 #include "matmat_bf16.spv.inc"
     };
@@ -87,6 +90,9 @@ namespace {
     };
     const std::uint32_t coopmatInt8Code[] = {
 #include "coopmat_int8.spv.inc"
+    };
+    const std::uint32_t coopmatInt6Code[] = {
+#include "coopmat_int6.spv.inc"
     };
     const std::uint32_t gdpRecurWideCode[] = {
 #include "gdp_recur_wide.spv.inc"
@@ -465,14 +471,20 @@ const std::uint32_t groupedCoopmatFoursCode[] = {
                 pipelineInfo.stage.pSpecializationInfo = &plainly;
                 haltingOf.emplace_back(wholePipeline, halts);
             }
+            moduleInfo.codeSize = sizeof matvecInt6Code;
+            moduleInfo.pCode    = matvecInt6Code;
+            check(vkCreateShaderModule(device, &moduleInfo, nullptr, &whole6Shader), "vkCreateShaderModule");
+            pipelineInfo.stage.module = whole6Shader;
+            check(vkCreateComputePipelines(device, VK_NULL_HANDLE, 1, &pipelineInfo, nullptr, &whole6Pipeline), "vkCreateComputePipelines");
+            variant(whole6Shader, whole6Pipeline);
             // The same for the few tokens of a pass of multi-token prediction: the weights are read once, the order of the sums is kept.
-            for (std::uint32_t k = 0; k < 3; ++k)
+            for (std::uint32_t k = 0; k < 4; ++k)
                 for (std::uint32_t tokens = 2; tokens <= fewTokens; ++tokens) {
                     const Constants            going{0, 0, rowsOfFew(tokens), columnsInTurn(), tokens, k == 2 ? 1U : 0U}, stopped{1, 0, rowsOfFew(tokens), columnsInTurn(), tokens, k == 2 ? 1U : 0U};
                     const VkSpecializationInfo goes = specialisation(going), stops = specialisation(stopped);
                     VkPipeline&                plain = fewPipeline[k][tokens - 2];
                     VkPipeline                 halts = VK_NULL_HANDLE;
-                    pipelineInfo.stage.module              = k == 0 ? shader : fp8Shader;
+                    pipelineInfo.stage.module              = k == 0 ? shader : k == 3 ? whole6Shader : fp8Shader;
                     pipelineInfo.stage.pSpecializationInfo = &goes;
                     check(vkCreateComputePipelines(device, VK_NULL_HANDLE, 1, &pipelineInfo, nullptr, &plain), "vkCreateComputePipelines");
                     pipelineInfo.stage.pSpecializationInfo = &stops;
@@ -730,7 +742,7 @@ const std::uint32_t groupedCoopmatFoursCode[] = {
                 tilesFromOf[2] = tilesFromOf[1];   // the same bytes, decoded in fewer instructions
                 // The rows of a workgroup of the cooperative matrices (docs/adr/0162): more of them read the inputs fewer times and hold more
                 // registers. The bits are the same.
-                for (std::uint32_t k = 0; k < 3; ++k) {
+                for (std::uint32_t k = 0; k < 4; ++k) {
                     if (coopmatStep[k].pipeline == VK_NULL_HANDLE) continue;
                     const std::uint32_t rows    = rowsOf[k == 0 ? 0 : 1];
                     const auto          product = [&](bool tall) {
@@ -765,7 +777,7 @@ const std::uint32_t groupedCoopmatFoursCode[] = {
                 if (spare->event != VK_NULL_HANDLE) vkDestroyEvent(device, spare->event, nullptr);
             }
             for (auto& store : stores) destroy(store.buffer);
-            for (const StepShader& step : {weaveStep, tileStep[0], tileStep[1], tileStep[2], packStep, coopmatStep[0], coopmatStep[1], coopmatStep[2], coopmatStep[3], widerStep[0][0], widerStep[0][1], widerStep[0][2], widerStep[1][0], widerStep[1][1], widerStep[1][2], widerStep[2][0], widerStep[2][1], widerStep[2][2], roundStep, quantStep, convolveStep, recurStep, gateStep, mixStep, writeStep, normStep, exactNormStep, activationStep, addStep, rowsStep, layerStep, scoreStep, topStep, attendStep, blockQuantStep, routeStep, mixExpertsStep, expertStep, groupedStep, groupedWideStep, groupedFoursStep, argsStep, matmulStep, encoderAttendStep}) {
+            for (const StepShader& step : {weaveStep, tileStep[0], tileStep[1], tileStep[2], packStep, coopmatStep[0], coopmatStep[1], coopmatStep[2], coopmatStep[3], recurWideStep, widerStep[3][0], widerStep[3][1], widerStep[3][2], widerStep[0][0], widerStep[0][1], widerStep[0][2], widerStep[1][0], widerStep[1][1], widerStep[1][2], widerStep[2][0], widerStep[2][1], widerStep[2][2], roundStep, quantStep, convolveStep, recurStep, gateStep, mixStep, writeStep, normStep, exactNormStep, activationStep, addStep, rowsStep, layerStep, scoreStep, topStep, attendStep, blockQuantStep, routeStep, mixExpertsStep, expertStep, groupedStep, groupedWideStep, groupedFoursStep, argsStep, matmulStep, encoderAttendStep}) {
                 if (step.pipeline != VK_NULL_HANDLE) vkDestroyPipeline(device, step.pipeline, nullptr);
                 if (step.module != VK_NULL_HANDLE) vkDestroyShaderModule(device, step.module, nullptr);
             }
@@ -801,6 +813,8 @@ const std::uint32_t groupedCoopmatFoursCode[] = {
             if (fp8Pipeline != VK_NULL_HANDLE) vkDestroyPipeline(device, fp8Pipeline, nullptr);
             if (wholePipeline != VK_NULL_HANDLE) vkDestroyPipeline(device, wholePipeline, nullptr);
             if (fp8Shader != VK_NULL_HANDLE) vkDestroyShaderModule(device, fp8Shader, nullptr);
+            if (whole6Pipeline != VK_NULL_HANDLE) vkDestroyPipeline(device, whole6Pipeline, nullptr);
+            if (whole6Shader != VK_NULL_HANDLE) vkDestroyShaderModule(device, whole6Shader, nullptr);
             for (std::size_t f = 0; f < 3; ++f) {
                 if (blockPipeline[f] != VK_NULL_HANDLE) vkDestroyPipeline(device, blockPipeline[f], nullptr);
                 if (blockShader[f] != VK_NULL_HANDLE) vkDestroyShaderModule(device, blockShader[f], nullptr);
@@ -845,11 +859,20 @@ const std::uint32_t groupedCoopmatFoursCode[] = {
             });
         }
 
+        bool     takesWhole6() const override { return true; }
+        MatrixId addMatrixWhole6(const std::uint8_t* low, const std::uint8_t* high, const std::uint8_t* scales, std::size_t rows, std::size_t columns) override {
+            if (columns % 32 != 0) throw std::runtime_error("the width of a matrix of whole numbers must be a multiple of 32");
+            matrixBytes(layout::Format::fp8, rows, columns);   // more bytes than it takes: a shape that has them is one these products take
+            return placeRows(rows, columns, std::uint8_t{3}, columns / 2 + columns / 4 + columns / 32, [&](std::size_t first, std::size_t count) {
+                return std::vector<Part>{{low + first * (columns / 2), count * (columns / 2)}, {high + first * (columns / 4), count * (columns / 4)}, {scales + first * (columns / 32), count * (columns / 32)}};
+            });
+        }
+
         MatrixId addMatrixBlocks(BlockFormat format, const std::uint8_t* blocks, std::size_t rows, std::size_t columns) override {
             const layout::Format layoutFormat = format == BlockFormat::q8_0 ? layout::Format::q8_0 : format == BlockFormat::q6_k ? layout::Format::q6_k : layout::Format::q4_k;
             if (rows == 0 || columns == 0 || columns % layout::blockOf(layoutFormat).weights != 0) throw std::runtime_error("the width of a matrix of blocks must be a whole number of blocks");
             const std::size_t rowBytes = matrixBytes(layoutFormat, rows, columns) / rows;
-            return placeRows(rows, columns, static_cast<std::uint8_t>(3 + static_cast<int>(format)), rowBytes, [&](std::size_t first, std::size_t count) {
+            return placeRows(rows, columns, static_cast<std::uint8_t>(firstBlocks + static_cast<int>(format)), rowBytes, [&](std::size_t first, std::size_t count) {
                 return std::vector<Part>{{blocks + first * rowBytes, count * rowBytes}};
             });
         }
@@ -2140,7 +2163,7 @@ const std::uint32_t groupedCoopmatFoursCode[] = {
             Geometry out;
             out.matrix = [this](MatrixId id) {
                 const Matrix& head = matrices.at(id.value);
-                return Geometry::Matrix{head.wholeRows, head.columns, head.kind >= 3};
+                return Geometry::Matrix{head.wholeRows, head.columns, head.kind >= firstBlocks};
             };
             out.stores.reserve(stores.size());
             for (const Store& s : stores) out.stores.push_back(s.floats);
@@ -2175,9 +2198,10 @@ const std::uint32_t groupedCoopmatFoursCode[] = {
         };
         /// A matrix, or a run of its rows: one that no binding holds whole, or no dispatch computes whole, is kept as consecutive entries, each in the
         /// layout of the checkpoint, and `wholeRows` of the first one says how many rows they make together.
+        static constexpr std::uint8_t firstBlocks = 4;
         struct Matrix {
             std::uint32_t arena, wordOffset, rows, columns;
-            std::uint8_t  kind;   // 0: BF16, 1: FP8, 2: whole numbers on one byte, 3 + BlockFormat: blocks of a GGUF file
+            std::uint8_t  kind;   // 0: BF16, 1: FP8, 2: whole numbers on one byte, 3: on six bits, firstBlocks + BlockFormat: blocks of a GGUF file
             std::uint32_t wholeRows;
         };
         /// The constants of the shaders, by their constant_id. `inTurn` is part of the arithmetic of a product, since it orders its sums; the
@@ -2204,7 +2228,7 @@ const std::uint32_t groupedCoopmatFoursCode[] = {
         std::uint32_t rowsOfExpert() const { return columnsInTurn() != 0 ? std::max(rowsOfGroup, 8U) : rowsOfGroup; }
         std::uint32_t groupsOfExpert(std::uint32_t rows) const { return (rows + rowsOfExpert() - 1) / rowsOfExpert(); }
         std::uint32_t groupsOfRows(std::uint32_t rows) const { return (rows + rowsOfGroup - 1) / rowsOfGroup; }
-        std::uint32_t groupsOf(const Matrix& m) const { return m.kind < 3 ? groupsOfRows(m.rows) : (m.rows + 63) / 64; }   // one row per invocation for the blocks of a GGUF file
+        std::uint32_t groupsOf(const Matrix& m) const { return m.kind < firstBlocks ? groupsOfRows(m.rows) : (m.rows + 63) / 64; }   // one row per invocation for the blocks of a GGUF file
         std::span<const Matrix> segmentsOf(MatrixId id) const {
             const Matrix& head = matrices.at(id.value);
             std::size_t   end  = id.value;
@@ -2221,10 +2245,10 @@ const std::uint32_t groupedCoopmatFoursCode[] = {
         /// the scales of 16 rows in shared memory.
         bool takesCoopmat(MatrixId id) const {
             const Matrix& head = matrices.at(id.value);
-            if (head.kind > 2 || coopmatStep[head.kind].pipeline == VK_NULL_HANDLE || head.columns % (head.kind == 0 ? 16 : 32) != 0 || (head.kind != 0 && head.columns > 16384)) return false;
+            if (head.kind >= firstBlocks || coopmatStep[head.kind].pipeline == VK_NULL_HANDLE || head.columns % (head.kind == 0 ? 16 : 32) != 0 || (head.kind != 0 && head.columns > 16384)) return false;
             return std::ranges::all_of(segmentsOf(id), [&](const Matrix& m) { return m.rows >= 16 && (std::uint64_t{m.rows} + 15) / 16 <= maxGroups; });
         }
-        VkPipeline pipelineOf(const Matrix& m) const { return m.kind == 0 ? pipeline : m.kind == 1 ? fp8Pipeline : m.kind == 2 ? wholePipeline : blockPipeline[m.kind - 3]; }
+        VkPipeline pipelineOf(const Matrix& m) const { return m.kind == 0 ? pipeline : m.kind == 1 ? fp8Pipeline : m.kind == 2 ? wholePipeline : m.kind == 3 ? whole6Pipeline : blockPipeline[m.kind - firstBlocks]; }
         struct StepShader {
             VkShaderModule module   = VK_NULL_HANDLE;
             VkPipeline     pipeline = VK_NULL_HANDLE;
@@ -2357,7 +2381,7 @@ const std::uint32_t groupedCoopmatFoursCode[] = {
         /// unrolled, so that a token waits once for all that it loads (docs/adr/0165). Other shapes than the usual one are opened when first met.
         /// None when the driver refuses it: gdp_recur.comp takes them all.
         VkPipeline recurrenceOf(std::uint32_t columns, std::uint32_t updates) {
-            if (columns == usualColumns && updates == usualUpdates) return coopmatStep[3].pipeline;
+            if (columns == usualColumns && updates == usualUpdates) return recurWideStep.pipeline;
             const auto known = std::ranges::find_if(otherRecurrences, [&](const Recurrence& r) { return r.columns == columns && r.updates == updates; });
             if (known != otherRecurrences.end()) return known->step.pipeline;
             StepShader step;
@@ -2367,15 +2391,15 @@ const std::uint32_t groupedCoopmatFoursCode[] = {
         /// The pipelines of the cooperative matrix products. A driver that refuses one leaves the device without any, but for that of the whole
         /// numbers, which the others do without.
         void openMatrixProducts(std::uint32_t subgroup, bool sums, bool wholes) {
-            const std::uint32_t* const code[3]  = {coopmatBf16Code, coopmatFp8Code, coopmatInt8Code};
-            const std::size_t          bytes[3] = {sizeof coopmatBf16Code, sizeof coopmatFp8Code, sizeof coopmatInt8Code};
-            bool                       opened   = true;
-            for (std::size_t k = 0; k < (sums ? 4 : 3) && opened; ++k) {
-                if (k == 2 && !wholes) continue;
-                opened = k == 3 ? openRecurrence(coopmatStep[k], subgroup, usualColumns, usualUpdates) : openSubgroupStep(coopmatStep[k], code[k], bytes[k], subgroup);
-                for (std::uint32_t shape = 1; shape < 4 && k < 3 && opened; ++shape)
+            const std::uint32_t* const code[4]  = {coopmatBf16Code, coopmatFp8Code, coopmatInt8Code, coopmatInt6Code};
+            const std::size_t          bytes[4] = {sizeof coopmatBf16Code, sizeof coopmatFp8Code, sizeof coopmatInt8Code, sizeof coopmatInt6Code};
+            bool                       opened   = !sums || openRecurrence(recurWideStep, subgroup, usualColumns, usualUpdates);
+            for (std::size_t k = 0; k < 4 && opened; ++k) {
+                if (k >= 2 && !wholes) continue;
+                opened = openSubgroupStep(coopmatStep[k], code[k], bytes[k], subgroup);
+                for (std::uint32_t shape = 1; shape < 4 && opened; ++shape)
                     opened = openSubgroupStep(widerStep[k][shape - 1], code[k], bytes[k], subgroup, shape % 2 != 0 ? 64 : 32, 0, shape >= 2 ? tallRows : 16, shape >= 2 ? tallAhead : 1);
-                if (k == 2 && !std::exchange(opened, true)) {
+                if (k >= 2 && !std::exchange(opened, true)) {
                     closeMatrixProduct(coopmatStep[k]);
                     for (StepShader& step : widerStep[k]) closeMatrixProduct(step);
                 }
@@ -2385,6 +2409,7 @@ const std::uint32_t groupedCoopmatFoursCode[] = {
                 subgroupLanes = sums ? subgroup : 0;
                 return;
             }
+            closeMatrixProduct(recurWideStep);
             for (StepShader& step : coopmatStep) closeMatrixProduct(step);
             for (auto& ofKind : widerStep)
                 for (StepShader& step : ofKind) closeMatrixProduct(step);
@@ -2845,7 +2870,7 @@ const std::uint32_t groupedCoopmatFoursCode[] = {
             }
             case Kind::matvec: {
                 const Matrix& head = matrices.at(step.matrix.value);
-                if (n != 0 && ((head.kind != 0 && head.kind != 2) || n > head.wholeRows)) throw std::runtime_error("this matrix does not give its first rows");
+                if (n != 0 && ((head.kind != 0 && head.kind != 2 && head.kind != 3) || n > head.wholeRows)) throw std::runtime_error("this matrix does not give its first rows");
                 std::uint32_t left = n != 0 ? n : head.wholeRows;
                 apart(in(at[1], left), {in(at[0], head.columns)});
                 order(recording, {in(at[0], head.columns)}, {in(at[1], left)});
@@ -2855,7 +2880,7 @@ const std::uint32_t groupedCoopmatFoursCode[] = {
                     const std::uint32_t whole = m.rows;
                     m.rows = std::min(m.rows, left);
                     // The scales on one byte lie after all the rows of the segment: the shader is given these, and the ones to leave.
-                    const bool scaled = m.kind == 1 || m.kind == 2;
+                    const bool scaled = m.kind >= 1 && m.kind < firstBlocks;
                     dispatchGroups(recording, pipelineOf(m), m.arena, {scaled ? whole : m.rows, m.columns, m.wordOffset, at[0], out, at[2], 0, 0, scaled ? whole - m.rows : 0}, groupsOf(m));
                     out += m.rows;
                     left -= m.rows;
@@ -2931,7 +2956,7 @@ const std::uint32_t groupedCoopmatFoursCode[] = {
                 for (const Matrix& m : segmentsOf(step.matrix)) {   // a few tokens at a time, which share the weights; those of a GGUF file one by one
                     const auto groupsFor = [&](std::uint32_t tokens) { return tokens == 1 ? groupsOf(m) : (m.rows + rowsOfFew(tokens) - 1) / rowsOfFew(tokens); };
                     for (std::uint32_t t = 0, few = 1; t < n; t += few) {
-                        few = m.kind < 3 ? std::min(n - t, fewTokens) : 1;
+                        few = m.kind < firstBlocks ? std::min(n - t, fewTokens) : 1;
                         if (groupsFor(few) > maxGroups) few = 1;   // which the segments of a matrix are cut for
                         dispatchGroups(recording, few == 1 ? pipelineOf(m) : fewPipeline[m.kind][few - 2], m.arena, {m.rows, m.columns, m.wordOffset, at[0] + t * inputStride, out + t * stride, at[5], inputStride, stride},
                                        groupsFor(few));
@@ -3376,7 +3401,7 @@ const std::uint32_t groupedCoopmatFoursCode[] = {
         template <class Parts>
         MatrixId placeRows(std::size_t rows, std::size_t columns, std::uint8_t kind, std::size_t rowBytes, const Parts& partsOf) {
             const VkDeviceSize binding = maxRange / 4 * 4;
-            const std::uint64_t dispatched = std::uint64_t{maxGroups} * (kind < 3 ? rowsOfGroup : 64);   // rows of one dispatch
+            const std::uint64_t dispatched = std::uint64_t{maxGroups} * (kind < firstBlocks ? rowsOfGroup : 64);   // rows of one dispatch
             if (rows * VkDeviceSize{rowBytes} <= binding && rows <= dispatched) return place(partsOf(0, rows), rows, columns, kind);
             const auto perRun = static_cast<std::size_t>(std::min<std::uint64_t>(binding / rowBytes, dispatched));
             if (perRun == 0) throw std::runtime_error("a row of the matrix is larger than the device accepts in one buffer");
@@ -3564,9 +3589,11 @@ const std::uint32_t groupedCoopmatFoursCode[] = {
         VkPipeline                       pipeline       = VK_NULL_HANDLE;
         VkShaderModule                   fp8Shader      = VK_NULL_HANDLE;
         VkPipeline                       fp8Pipeline    = VK_NULL_HANDLE;
+        VkShaderModule                   whole6Shader   = VK_NULL_HANDLE;
+        VkPipeline                       whole6Pipeline = VK_NULL_HANDLE;   // whole numbers on six bits
         VkPipeline                       wholePipeline  = VK_NULL_HANDLE;   // of fp8Shader: the codes are whole numbers
         static constexpr std::uint32_t   fewTokens = 8;
-        VkPipeline                       fewPipeline[3][fewTokens - 1]{};   // of the products for 2 to fewTokens tokens: BF16, FP8, whole numbers
+        VkPipeline                       fewPipeline[4][fewTokens - 1]{};   // of the products for 2 to fewTokens tokens: BF16, FP8, whole numbers on one byte, on six bits
         VkShaderModule                   blockShader[3]   = {VK_NULL_HANDLE, VK_NULL_HANDLE, VK_NULL_HANDLE};
         VkPipeline                       blockPipeline[3] = {VK_NULL_HANDLE, VK_NULL_HANDLE, VK_NULL_HANDLE};
         VkDescriptorPool                 descriptorPool = VK_NULL_HANDLE;
@@ -3641,9 +3668,9 @@ const std::uint32_t groupedCoopmatFoursCode[] = {
         std::vector<Store>               stores;
         StepShader                       weaveStep, tileStep[3];   // weave_tokens, then matmat_bf16 and matmat_fp8, twice: FP8, whole numbers
         bool                             hasTiles = true;         // off with LOCALMIND_NO_TILES
-        StepShader                       packStep, coopmatStep[4];   // pack_tokens, then coopmat_bf16, coopmat_fp8, coopmat_int8 and gdp_recur_wide: none where the driver lacks their types
-        StepShader                       widerStep[3][3];            // the first three again, for more than 16 rows and 32 tokens per workgroup: 16 and 64, tallRows and 32, tallRows and 64
-        bool                             tallOf[3] = {true, true, true};   // BF16, FP8, whole numbers: whether a workgroup of those computes tallRows rows; measureTiles() found out
+        StepShader                       packStep, coopmatStep[4], recurWideStep;   // pack_tokens, then coopmat_bf16, coopmat_fp8, coopmat_int8 and coopmat_int6, and gdp_recur_wide: none where the driver lacks their types
+        StepShader                       widerStep[4][3];            // the products again, for more than 16 rows and 32 tokens per workgroup: 16 and 64, tallRows and 32, tallRows and 64
+        bool                             tallOf[4] = {true, true, true, true};   // BF16, FP8, whole numbers on one byte, on six bits: whether a workgroup of those computes tallRows rows; measureTiles() found out
         static constexpr std::uint32_t   tallRows = 32;              // a multiple of 16; more hold too many registers for a gain (docs/adr/0162)
         std::uint32_t                    fillingTokens = 32;         // attentions side by side from which their values are weighed for four heads at a time, until an engine measures it (docs/adr/0171)
         static constexpr std::uint32_t   groupsAhead = 4;            // groups of 32 columns of an expert that a workgroup reads together, where its sizes are multiples of them; eight gain nothing more (docs/adr/0164)

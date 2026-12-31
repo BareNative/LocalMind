@@ -828,7 +828,7 @@ namespace {
         double                                            conversionSeconds = 0;
         std::vector<std::vector<std::uint16_t>>           owned;    // FP8-rounded matrices in BF16
         std::vector<std::vector<std::uint8_t>>            owned8;   // ... or on one byte per weight: codes then exponents
-        bool                                              packedTrunk = true, wholeTrunk = false;
+        bool                                              packedTrunk = true, wholeTrunk = false, sixBitTrunk = false;
         std::uint64_t                                     matrixBytesOnDevice = 0;
         std::unique_ptr<compute::Device>                  device;
         compute::Api deviceApi = compute::Api::vulkan;   // what drives it
@@ -1597,6 +1597,7 @@ namespace {
         integerExperts = options.integerExperts;
         packedTrunk    = options.packedTrunk;
         wholeTrunk     = options.wholeTrunk;
+        sixBitTrunk    = options.wholeTrunk && options.sixBitTrunk;
         devicePrograms = options.devicePrograms;
         deviceCachePositions = options.deviceCachePositions;
         kernels::setThreads(options.threads);
@@ -2053,7 +2054,14 @@ namespace {
         if ((m.data == nullptr && !m.packed()) || m.columns % 8 != 0) return;
         std::uint64_t taken = std::uint64_t{m.rows} * (m.columns + m.columns / 32);
         try {
-            if (wholeTrunk && !m.packed() && m.columns % 32 == 0 && taken <= budget && device->takesWhole8()) {
+            if (const std::uint64_t packed = m.rows * (m.columns / 2 + m.columns / 4 + m.columns / 32); sixBitTrunk && !m.packed() && m.columns % 32 == 0 && packed <= budget && device->takesWhole6()) {
+                std::vector<std::uint8_t> low(m.rows * m.columns / 2), high(low.size() / 2), scales(m.rows * m.columns / 32);
+                if (kernels::packWhole6(m.data, m.rows, m.columns, low.data(), high.data(), scales.data())) {
+                    m.onDevice = device->addMatrixWhole6(low.data(), high.data(), scales.data(), m.rows, m.columns);
+                    taken      = packed;
+                }
+            }
+            if (!m.onDevice.valid() && wholeTrunk && !m.packed() && m.columns % 32 == 0 && taken <= budget && device->takesWhole8()) {
                 std::vector<std::int8_t>  codes(m.rows * m.columns);
                 std::vector<std::uint8_t> exponents(codes.size() / 32);
                 if (kernels::packWhole8(m.data, m.rows, m.columns, codes.data(), exponents.data())) m.onDevice = device->addMatrixWhole8(codes.data(), exponents.data(), m.rows, m.columns);
