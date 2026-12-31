@@ -64,6 +64,7 @@ scenario "The products of several tokens are the same when a matrix larger than 
 # lavapipe must have taken the tiles, not a product per token.
 scenario "The products of several tokens in one GPU step are those of the CPU for each token" "^GPU steps on llvmpipe" "^GPU tiles on llvmpipe"
 scenario "A device copies what the host wrote in the memory it imports or allocates for it" "^host import on llvmpipe"
+scenario "A prompt that leaves a conversation midway goes on from the last state kept before"
 wait
 
 for title in "$logs"/*.title; do cat "$title" "${title%.title}"; done

@@ -199,3 +199,4 @@ qui suit les choix existants n'en demande pas.
 | [0178](0178-enregistrer-d-avance-la-longue-passe-d-un-passage-recopie.md) | Enregistrer d'avance la longue passe d'un passage recopié | proposée |
 | [0179](0179-choisir-la-recurrence-etalee-sans-les-matrices-cooperatives.md) | Choisir la récurrence étalée sans les matrices coopératives | proposée |
 | [0180](0180-remplir-l-arene-a-la-vitesse-de-la-memoire.md) | Remplir l'arène à la vitesse de la mémoire | proposée |
+| [0181](0181-reprendre-un-prompt-en-son-milieu.md) | Reprendre un prompt en son milieu | proposée |
