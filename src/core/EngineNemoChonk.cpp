@@ -507,8 +507,10 @@ namespace {
         std::array<double, 8>                                       passMeans{};                         // of whole passes, the latest weighing most
         std::size_t                                                 longDeclined = 0;
         std::size_t                                                 passesAhead = 0;   // tokens of the largest pass worth recording ahead; 0: none is
+        std::size_t                                                 longAhead   = 0;   // of the longer one that follows if the copy of a passage goes on; 0: none does
         compute::Program composePass(std::size_t count, PassRun& run, std::size_t next, std::size_t from, bool first, std::size_t later);
-        /// While the pass of `count` tokens of `running` is computed, records those that may follow: if all its tokens are kept, then if the last is refused; the smallest first.
+        /// While the pass of `count` tokens of `running` is computed, records those that may follow: if all its tokens are kept, then if the last is refused; the smallest first,
+        /// but for that of longAhead tokens, whose recording is the longest to wait for.
         /// (docs/adr/0118).
         void preparePasses(std::size_t count, const execution::Ticket& running, double since);
         /// The number of the pass of `count` tokens recorded ahead for the rows the caches have now, if there is one.
@@ -3358,19 +3360,27 @@ namespace {
         if (passesAhead == 0 || readingPrompt || journal.onHost || missingExperts != MissingExperts::inPlace) return;
         std::size_t       place = 0;
         const std::size_t rows  = fed.size();
+        const auto        room  = [&](std::size_t kept, std::size_t n) {
+            return n <= 1 + journalStores.size() && std::ranges::all_of(blocks, [&](const Block& b) { return b.recurrent() || b.keys.rows() + kept + n <= deviceCapacity; });
+        };
+        // A recording that outlasts the pass delays the one that follows, which may not even use it. The first pass of its length takes at least what a shorter one did.
+        const double lasts  = passSeconds[count - 1] > 0 ? passSeconds[count - 1] : *std::ranges::max_element(passSeconds.begin(), passSeconds.begin() + static_cast<std::ptrdiff_t>(count));
+        const auto   inTime = [&](std::size_t n) { return util::seconds() - since + recordingSeconds[n - 1] <= lasts && !device->complete(running); };
+        const auto record = [&](std::size_t kept, std::size_t n) {
+            const double began = util::seconds();
+            PassAhead&   ready = passesReady[place++];
+            device->prepare(composePass(n, ready.run, 0, 0, true, kept), static_cast<std::uint32_t>(place));
+            recordingSeconds[n - 1] = util::seconds() - began;
+            ready.count             = n;
+            ready.rows              = rows + kept;
+        };
+        if (longAhead > passesAhead && longAhead <= passTokens && room(count, longAhead) && inTime(longAhead)) record(count, longAhead);
         // Of those that follow a refusal, only the last token refused: it is the one the drafter was the least sure of.
         for (std::size_t kept = count; kept > 0 && kept + 1 >= count; --kept)
             for (std::size_t n = 1; n <= std::min(passesAhead, passTokens) && place < passesReady.size(); ++n) {
-                const auto room = [&](const Block& b) { return b.recurrent() || b.keys.rows() + kept + n <= deviceCapacity; };
-                if (n > 1 + journalStores.size() || !std::ranges::all_of(blocks, room)) break;
-                // A recording that outlasts the pass delays the one that follows, which may not even use it.
-                const double began = util::seconds();
-                if (began - since + recordingSeconds[n - 1] > passSeconds[count - 1] || device->complete(running)) return;
-                PassAhead& ready = passesReady[place++];
-                device->prepare(composePass(n, ready.run, 0, 0, true, kept), static_cast<std::uint32_t>(place));
-                recordingSeconds[n - 1] = util::seconds() - began;
-                ready.count             = n;
-                ready.rows              = rows + kept;
+                if (!room(kept, n)) break;
+                if (!inTime(n)) return;
+                record(kept, n);
             }
     }
 
@@ -5224,6 +5234,7 @@ namespace {
                 std::vector<std::int32_t> chunk{id};
                 std::vector<Distribution> drafts;
                 bool                      copied = false;   // from an earlier passage
+                longAhead                        = 0;
                 {
                     const Timer timer(counters.draftSeconds);
                     if (options.draftRepeats && !options.reviseDraft) {
@@ -5237,6 +5248,17 @@ namespace {
                         for (const auto token : repeated) {
                             chunk.push_back(token);
                             drafts.push_back({.candidates = {{1.0F, token}}, .total = 1});   // proposed for certain: the rule then keeps it as often as the trunk would draw it
+                        }
+                        // If the trunk agrees with this copy and with the token after it, is the next one long? It is the test above, that far ahead.
+                        const std::size_t after = chunk.size();
+                        if (byProgram && !repeated.empty() && longer > draftDepth && passOnDevicePossible(longer + 1) && counters.generatedTokens + after + longer <= options.maxTokens) {
+                            const auto further = afterRepeat(fed, id, after, g.vocabulary, options.repeatLength);
+                            if (further.size() == after) {
+                                std::vector<std::int32_t> then = fed;
+                                then.insert(then.end(), chunk.begin(), chunk.end());
+                                if (!afterRepeat(then, further.back(), 1, g.vocabulary, 4 * options.repeatLength).empty() && afterRepeat(then, further.back(), longer, g.vocabulary, options.repeatLength).size() == longer)
+                                    longAhead = longer + 1;
+                            }
                         }
                     }
                     copied = !drafts.empty();
@@ -5273,6 +5295,7 @@ namespace {
                 id = following;
             }
         }
+        longAhead = 0;
         reply.close();
         std::uint64_t distinct = 0;
         for (const auto& layer : usage)
