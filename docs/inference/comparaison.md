@@ -69,6 +69,45 @@ Sinon `summary` dit tout ce qui manque. Un gain avec d'autres réponses est anno
 
 Les **cibles absolues** du ticket #433 sont données à part, atteintes ou non : 1 000, 1 400 et 1 600 jetons/s en lecture, 60, 90 et 100 en génération.
 
+## Résultats du 31 décembre 2026
+
+Même poste et même protocole que la veille, `b99b43d` (ce que `develop` contient depuis la pull request #560), réglages par défaut : depuis l'[ADR 0175](../adr/0175-arrondir-sur-six-bits-par-defaut.md), les matrices BF16 du tronc sont arrondies sur six bits. Strata est
+toujours en 0.2.38, avec son drafter. **Dix tours par bras**, aucun échec, 256 jetons à chaque fois, 20 s de repos avant les mesures. Médianes ; entre crochets, l'intervalle à 95 % du rapport des paires.
+
+| Prompt | Lecture (jetons/s), Strata → LocalMind | Rapport | Génération (jetons/s) | Rapport | Premier jeton | Écarts p50 / p95 / p99 (ms) |
+|---|---:|---:|---:|---:|---:|---:|
+| `french-short` | 979,0 → 1 593,0 | 1,63 [1,59 ; 1,72] | 85,0 → 108,7 | 1,28 [1,27 ; 1,29] | 2,12 → 1,30 s | 0,1 / 32,7 / 40,9 → 0,3 / 23,1 / 40,2 |
+| `french-long` | 1 199,9 → 2 071,7 | 1,73 [1,69 ; 1,74] | 75,2 → 96,5 | 1,29 [1,25 ; 1,29] | 9,53 → 5,52 s | 17,5 / 33,7 / 38,3 → 13,4 / 24,5 / 45,3 |
+| `prose-short` | 1 074,3 → 1 827,9 | 1,69 [1,66 ; 1,78] | 80,6 → 97,3 | 1,20 [1,20 ; 1,22] | 1,93 → 1,14 s | 17,9 / 27,7 / 34,8 → 13,4 / 22,8 / 31,0 |
+| `prose-long` | 1 212,4 → 2 058,7 | 1,70 [1,68 ; 1,73] | 85,5 → 98,7 | 1,16 [1,14 ; 1,18] | 9,43 → 5,56 s | 16,6 / 27,6 / 38,7 → 13,6 / 22,0 / 25,1 |
+| `code-short` | 1 007,5 → 1 851,8 | 1,84 [1,82 ; 1,85] | 79,8 → 93,3 | 1,17 [1,16 ; 1,18] | 2,06 → 1,12 s | 17,8 / 29,8 / 38,7 → 13,4 / 27,5 / 42,7 |
+| `code-long` | 1 188,9 → 2 066,1 | 1,74 [1,72 ; 1,75] | 78,3 → 94,8 | 1,21 [1,19 ; 1,24] | 9,62 → 5,54 s | 16,7 / 30,5 / 42,2 → 13,3 / 27,4 / 44,7 |
+
+| Bras | Chargement (médiane) | Première réponse, juste après | Pic de RAM | Pic de VRAM, autres programmes compris |
+|---|---:|---:|---:|---:|
+| LocalMind | 8,0 s | 5,9 s | 13,0 Go, sans l'arène | 33,3 Go |
+| Strata | 59,3 s | 1,7 s | 47,4 Go | 31,1 Go |
+
+- **LocalMind lit 1,6 à 1,8 fois plus vite et génère 1,16 à 1,29 fois plus vite, sur les six prompts.** Aucun intervalle ne contient 1, `prose-long` compris, qui était à égalité la veille.
+- **Ce n'est pas encore une victoire au sens de cette page** : il manque l'accord de la qualité pour l'exécutable mesuré. Les réponses avec ces six bits [tiennent dans les marges](qualite.md#avec-le-tronc-sur-six-bits-31-décembre-2026), mais le juge était la carte et non le processeur.
+- **La première réponse après le chargement attend plus longtemps** : les experts sont encore sur le disque. Du lancement à cette réponse, il faut 14 s à LocalMind et 61 à Strata.
+- **Le pic de RAM de LocalMind ne compte pas l'arène des experts**, environ 43 Go que le pilote de la carte réserve en dehors du processus.
+- `french-short`, premier texte demandé après le repos, se lit moins vite que la veille (1 958,4 jetons/s). Une version de midi, d'avant les six bits, donne le même temps ce soir-là : l'écart vient de l'état de la machine, sans que la cause soit établie.
+- Les pauses les plus longues (p99) dépassent celles de Strata sur `french-long`, `code-short` et `code-long`.
+- Cibles absolues : 1 600 jetons/s en lecture sont atteints sauf sur `french-short` ; 90 en génération partout ; 100 sur `french-short`.
+- Les textes générés diffèrent entre les deux moteurs, et une seule machine a été mesurée.
+
+Les données brutes sont dans [`donnees/comparaison-2026-12-31.json`](donnees/comparaison-2026-12-31.json), sans le texte des réponses ni les chemins du poste.
+
+### Longs contextes
+
+Hors protocole : une course par moteur et par texte, 256 jetons, l'une après l'autre et non en alternance, après un prompt court, sur deux textes français qui ne sont pas dans le travail figé.
+
+| Prompt | Premier jeton, Strata → LocalMind | Génération (jetons/s) |
+|---|---:|---:|
+| 39 155 jetons | 35,9 → 19,6 s | 75,7 → 91,6 |
+| 103 041 jetons | 73,3 → 56,8 s | 76,4 → 92,9 |
+
 ## Résultats du 30 décembre 2026
 
 Même poste, Mesa 26.2.4, `develop` à `6ebd4f4`, réglages par défaut, avec les files de copie de la carte (`RADV_EXPERIMENTAL=transfer_queue`). Strata est toujours en 0.2.38, avec son drafter. **Dix tours par bras**, aucun échec, 256 jetons à chaque
