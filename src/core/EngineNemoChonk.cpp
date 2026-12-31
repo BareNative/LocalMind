@@ -2537,17 +2537,6 @@ namespace {
             program.fakeQuantFp8(xAt, quantizedAt, n * dim);
             input = quantizedAt;
         }
-        // The tokens of the piece together: each matrix is read once for all of them where the device has tiles.
-        program.matmat(b.wq.onDevice, input, queryAt, n, 0, 0, woven, true, readingPrompt);
-        program.matmat(b.wk.onDevice, input, keyAt, n, 0, 0, woven, true, readingPrompt);
-        program.matmat(b.wv.onDevice, input, valueAt, n, 0, 0, woven, true, readingPrompt);
-        program.matmat(b.indexKey.onDevice, xAt, indexKeyAt, n, 0, 0, woven, true, readingPrompt);
-        program.matmat(b.indexHeadWeights.onDevice, xAt, headAt, n, 0, 0, woven, true, readingPrompt);
-        for (std::uint32_t t = 0; t < n; ++t) program.layerNorm(b.indexKeyNorm, indexKeyAt + t * indexDim, normedAt + t * indexDim, partialsAt + t * partials, indexDim, g.indexEpsilon);
-        program.abreast(n);
-        appendRows(program, b, run, {keyAt, valueAt, normedAt});
-
-        const float headScale = 1.0F / std::sqrt(static_cast<float>(g.indexDim)) / std::sqrt(static_cast<float>(g.indexHeads));
         // Every key of the piece is in the cache, and a token only looks at those before it and its own: the tokens go side by side.
         const std::uint32_t first = u(run.first), selecting = n - first;
         const auto          positionsOf = [&](std::uint32_t t) { return u(base) + t + 1; };
@@ -2555,16 +2544,25 @@ namespace {
             for (std::uint32_t t = first; t < n; ++t) append(t);
             program.abreast(selecting);
         };
+        // The device waits before a step that needs one still running, and for all of them then. So the choice of the positions, a long chain of
+        // small steps, goes beside the large products, not after them.
+        if (selecting > 0) eachSelecting([&](std::uint32_t t) { program.layerNorm(b.indexQueryNorm, xAt + t * dim, queryInAt + t * dim, partialsAt + t * partials, dim, g.indexEpsilon); });
+        // The tokens of the piece together: each matrix is read once for all of them where the device has tiles.
+        program.matmat(b.indexKey.onDevice, xAt, indexKeyAt, n, 0, 0, woven, true, readingPrompt);
+        program.matmat(b.indexHeadWeights.onDevice, xAt, headAt, n, 0, 0, woven, true, readingPrompt);
+        program.matmat(b.wq.onDevice, input, queryAt, n, 0, 0, woven, true, readingPrompt);
+        program.matmat(b.wk.onDevice, input, keyAt, n, 0, 0, woven, true, readingPrompt);
+        program.matmat(b.wv.onDevice, input, valueAt, n, 0, 0, woven, true, readingPrompt);
+        if (selecting > 0 && b.indexQuery.scaled) program.fakeQuantFp8(queryInAt + first * dim, queryQuantAt + first * dim, selecting * dim);
+        for (std::uint32_t t = 0; t < n; ++t) program.layerNorm(b.indexKeyNorm, indexKeyAt + t * indexDim, normedAt + t * indexDim, partialsAt + t * partials, indexDim, g.indexEpsilon);
+        program.abreast(n);
+        const std::uint32_t asked = indexHeads * indexDim;
+        // In the order of the reference: the products that reorder their sums save 2 % more of a prompt, and changed an answer.
+        if (selecting > 0) program.matmat(b.indexQuery.onDevice, (b.indexQuery.scaled ? queryQuantAt : queryInAt) + first * dim, indexQueryAt + first * asked, selecting, 0, 0, woven, true);
+        appendRows(program, b, run, {keyAt, valueAt, normedAt});
+
+        const float headScale = 1.0F / std::sqrt(static_cast<float>(g.indexDim)) / std::sqrt(static_cast<float>(g.indexHeads));
         if (selecting > 0) {
-            eachSelecting([&](std::uint32_t t) { program.layerNorm(b.indexQueryNorm, xAt + t * dim, queryInAt + t * dim, partialsAt + t * partials, dim, g.indexEpsilon); });
-            compute::Address normed = queryInAt;
-            if (b.indexQuery.scaled) {
-                program.fakeQuantFp8(queryInAt + first * dim, queryQuantAt + first * dim, selecting * dim);
-                normed = queryQuantAt;
-            }
-            const std::uint32_t asked = indexHeads * indexDim;
-            // In the order of the reference: the products that reorder their sums save 2 % more of a prompt, and changed an answer.
-            program.matmat(b.indexQuery.onDevice, normed + first * dim, indexQueryAt + first * asked, selecting, 0, 0, woven, true);
             program.fakeQuantFp8(indexQueryAt + first * asked, indexQueryAt + first * asked, selecting * asked, indexDim);
             eachSelecting([&](std::uint32_t t) { program.indexerScores(b.indexAt, positionsOf(t), indexQueryAt + t * asked, headAt + t * indexHeads, indexHeads, indexDim, headScale, scoresAt + t * capacity); });
             eachSelecting([&](std::uint32_t t) { program.topK(scoresAt + t * capacity, positionsOf(t), topK, topScratchAt + t * topRoom, pickedAt + t * topK); });
