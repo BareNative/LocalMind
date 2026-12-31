@@ -46,6 +46,7 @@ import lm.metal;
 import lm.hw;
 import lm.insight;
 import lm.routes;
+import lm.settings;
 import lm.tokenizer;
 
 using namespace webfront::bdd;
@@ -770,6 +771,41 @@ const Scenario passesOnGpu{"A GPU gives the tokens it judges together the logits
 const Scenario groupedPromptsOnGpu{"A GPU that computes every expert of a prompt gives the same bits whatever the chunks and the cache", [] {
     given("every Vulkan adapter and a NemoChonk checkpoint of random weights", [&] {
         then("the chunks, the size of the cache and a cancelled reading change nothing to what follows", [&] { onEveryAdapter(promptsByGroups); });
+    });
+}};
+
+const Scenario positionsOnGpu{"A GPU keeps as many positions of the attention as its memory affords", [] {
+    given("a model that reads 131,072 positions, on each GPU", [] {
+        then("a device with room keeps more than the usual number, unless told otherwise", [] {
+            const tiny::Checkpoint checkpoint{tiny::Shape{.maxPositions = 131072}};
+            const auto             info = checkpoint.info();
+            bool                   some = false;
+            for (const auto& gpu : adapters()) {
+                if (gpu.kind == lm::hw::GpuKind::software && std::getenv("LOCALMIND_TEST_SOFTWARE_GPU") == nullptr) continue;
+                lm::engine::LoadOptions options;
+                options.gpu            = gpu.vulkanIndex;
+                options.deviceApi      = gpu.api;
+                options.devicePrograms = true;
+                const auto kept        = [&](const lm::engine::LoadOptions& with) { return loadAsAsked(info, with)->description()["cachePositions"].asInt(); };
+                const auto roomy       = loadAsAsked(info, options)->description();
+                if (roomy["attentionsOnDevice"].asInt() == 0) continue;   // a device without these programs
+                some = true;
+                std::printf("GPU positions on %s: %lld when nobody chose\n", gpu.name.c_str(), static_cast<long long>(roomy["cachePositions"].asInt()));
+                expect(roomy["cachePositions"].asInt() >= 65536, "with room for them, more than usual");
+                auto tight            = options;
+                tight.vramBudgetBytes = static_cast<std::uint64_t>(roomy["matrixBytes"].asNumber()) + (std::uint64_t{48} << 20);
+                expect(kept(tight) == 32768, "with little room, no more than usual");
+                lm::settings::Values asked;
+                asked.set("contextTokens", 65536);
+                auto told = options;
+                lm::engine::apply(asked, told);
+                expect(kept(told) == 65536, "the context that was asked for wins");
+                asked.set("contextTokens", 2048);
+                lm::engine::apply(asked, told);
+                expect(kept(told) == 32768, "but a short one never makes the device forget what it keeps by default");
+            }
+            if (!some) skip("no device with the programs of the attention");
+        });
     });
 }};
 

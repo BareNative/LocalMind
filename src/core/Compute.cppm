@@ -380,6 +380,8 @@ public:
     /// Allocates the working memory of the programs, `floats` floats; once, before the first run(Program). Its content is
     /// whatever the programs write, and stays from one to the next.
     virtual void reserveWorkingMemory(std::size_t floats) = 0;
+    /// The most floats that takes.
+    virtual std::size_t mostWorkingFloats() const { return UINT32_MAX; }
     /// Allocates a buffer of `floats` floats that save() and restore() use.
     virtual StoreId addStore(std::size_t floats) = 0;
     /// Runs the steps in one submission and waits; the downloads are then in the host: wait(submit(program)).

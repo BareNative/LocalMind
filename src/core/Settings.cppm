@@ -117,7 +117,7 @@ const std::vector<Setting>& all() {
                      .type = Type::choice, .results = Results::tolerance, .part = Part::gpu, .fallback = "auto", .choices = {"auto", "processor", "link"}, .needsGpu = true, .needsExperts = true,
                      .dependsOn = "device", .dependsOff = "cpu",
                      .flag = "missing-experts", .flagHelp = "auto, processor or link: what computes the experts the adapter lacks during a\n generation (link: the adapter, from the expert arena; default: measured at load)"});
-        s.push_back({.id = "contextTokens", .label = "Taille du contexte", .description = "Tokens que le placement prévoit pour le cache d'attention : un plus grand contexte laisse moins de place aux poids.",
+        s.push_back({.id = "contextTokens", .label = "Taille du contexte", .description = "Tokens que le placement prévoit pour le cache d'attention : un plus grand contexte laisse moins de place aux poids. Au-delà, une conversation continue bien plus lentement. Sans choix, Mistral 5 Nano en garde plus si la carte a de la place.",
                      .type = Type::integer, .results = Results::tolerance, .part = Part::ram, .fallback = static_cast<double>(defaultContextTokens), .minimum = 1024, .maximum = 1048576, .unit = "tokens",
                      .flag = "context", .flagHelp = "tokens of context the placement plans for"});
         s.push_back({.id = "keptMiB", .label = "Conversations gardées", .description = "Mémoire vive où garder l'état des conversations quittées pour une autre, afin de les reprendre sans les relire. 0 : aucune. Jamais plus du quart de la mémoire libre.",
