@@ -132,7 +132,8 @@ ModelCloud modelCloud(double layer, double opened, double serial);
 ///                                              the telemetry ({benchmark: {repository, level, optimise, fraction, stage,
 ///                                              elapsedSeconds, expectedSeconds, live: {prompt, generation} (tokens per second of what
 ///                                              is being measured, as far as it is known), search (lm.optimise, Followed: what is
-///                                              tried, what came out, the speeds of what is kept)}}). The
+///                                              tried, what came out, the speeds and the scores of what is
+///                                              kept)}}). The
 ///                                              loaded model is put away meanwhile and requests are refused. With optimise, the
 ///                                              fastest settings are searched and kept as `choice`, which later loads apply under
 ///                                              what they ask; `settings` then says which values come from it (`measured`).
@@ -142,6 +143,7 @@ ModelCloud modelCloud(double layer, double opened, double serial);
 ///   cancelBenchmark
 ///   benchmarkResults {repository}              the kept results of a model, the oldest first, each with `stale`: why it no longer
 ///                                              applies ("machine", "driver", "model", "version", "prompts"); empty: it does
+///                                              and `summary` (lm.score): the score, and the best configurations
 ///   clearHistory
 ///   stop                                       interrupts the generation in progress
 ///   builtinTools                               {enabled, directory, definitions}: the functions LocalMind can run; none
