@@ -521,6 +521,28 @@ void passesOfSeveralTokens(const lm::model::ModelInfo& info, const Adapter& gpu)
         const auto all = greedy(*engine, 3, true);
         expect(all.first == plain && all.second > 0, "the generation is the same when every proposal is judged");
         expect(greedy(*engine, 3, false).first == plain, "and when only those likely to be right are");
+        // The best scores alone, or all of them: the same tokens, whether few are near the best one or too many for the list.
+        std::uint64_t listed = 0;
+        for (const float temperature : {0.0F, 0.02F, 1.0F}) {
+            const auto drawn = [&](bool wholeScores) {
+                lm::engine::SamplingOptions sampling;
+                sampling.temperature   = temperature;
+                sampling.seed          = 5;
+                sampling.maxTokens     = 16;
+                sampling.draftTokens   = 3;
+                sampling.draftUnlikely = true;
+                sampling.wholeScores   = wholeScores;
+                std::vector<std::int32_t> ids;
+                sampling.chosen = [&](std::int32_t id) { ids.push_back(id); };
+                engine->reset();
+                const auto stats = engine->generate({{"user", "When is the library open?"}}, sampling, [](const lm::engine::TokenEvent&) { return true; });
+                return std::make_pair(ids, stats.listedScores);
+            };
+            const auto whole = drawn(true), best = drawn(false);
+            expect(whole.first == best.first && whole.second == 0, "what is drawn from the best scores is what all of them give");
+            listed += best.second;
+        }
+        expect(listed > 0 || !told["drafterOnDevice"].asBool(false) || engine->description()["backend"].asString() != "vulkan", "and some were drawn that way");
         const auto copying = [&](std::uint32_t most) {
             lm::engine::SamplingOptions sampling;
             sampling.temperature  = 0;

@@ -169,6 +169,9 @@ const std::uint32_t groupedCoopmatFoursCode[] = {
     const std::uint32_t topKCode[] = {
 #include "top_k.spv.inc"
     };
+    const std::uint32_t shortlistCode[] = {
+#include "shortlist.spv.inc"
+    };
     const std::uint32_t indexerScoresCode[] = {
 #include "indexer_scores.spv.inc"
     };
@@ -519,6 +522,7 @@ const std::uint32_t groupedCoopmatFoursCode[] = {
             stepPipeline(indexerScoresCode, sizeof indexerScoresCode, scoreStep);
             stepPipeline(indexerScoresSharedCode, sizeof indexerScoresSharedCode, sharedScoreStep);
             stepPipeline(topKCode, sizeof topKCode, topStep);
+            stepPipeline(shortlistCode, sizeof shortlistCode, listStep);
             stepPipeline(sparseAttendCode, sizeof sparseAttendCode, attendStep);
             stepPipeline(routeCode, sizeof routeCode, routeStep);
             stepPipeline(expertArgsCode, sizeof expertArgsCode, argsStep);
@@ -773,7 +777,7 @@ const std::uint32_t groupedCoopmatFoursCode[] = {
                 if (spare->event != VK_NULL_HANDLE) vkDestroyEvent(device, spare->event, nullptr);
             }
             for (auto& store : stores) destroy(store.buffer);
-            for (const StepShader& step : {weaveStep, tileStep[0], tileStep[1], tileStep[2], packStep, coopmatStep[0], coopmatStep[1], coopmatStep[2], coopmatStep[3], recurWideStep, widerStep[3][0], widerStep[3][1], widerStep[3][2], widerStep[0][0], widerStep[0][1], widerStep[0][2], widerStep[1][0], widerStep[1][1], widerStep[1][2], widerStep[2][0], widerStep[2][1], widerStep[2][2], roundStep, quantStep, convolveStep, recurStep, gateStep, mixStep, writeStep, normStep, exactNormStep, activationStep, addStep, rowsStep, layerStep, scoreStep, sharedScoreStep, topStep, attendStep, blockQuantStep, routeStep, mixExpertsStep, expertStep, groupedStep, groupedWideStep, groupedFoursStep, argsStep, matmulStep, encoderAttendStep}) {
+            for (const StepShader& step : {weaveStep, tileStep[0], tileStep[1], tileStep[2], packStep, coopmatStep[0], coopmatStep[1], coopmatStep[2], coopmatStep[3], recurWideStep, widerStep[3][0], widerStep[3][1], widerStep[3][2], widerStep[0][0], widerStep[0][1], widerStep[0][2], widerStep[1][0], widerStep[1][1], widerStep[1][2], widerStep[2][0], widerStep[2][1], widerStep[2][2], roundStep, quantStep, convolveStep, recurStep, gateStep, mixStep, writeStep, normStep, exactNormStep, activationStep, addStep, rowsStep, layerStep, scoreStep, sharedScoreStep, topStep, listStep, attendStep, blockQuantStep, routeStep, mixExpertsStep, expertStep, groupedStep, groupedWideStep, groupedFoursStep, argsStep, matmulStep, encoderAttendStep}) {
                 if (step.module != VK_NULL_HANDLE) vkDestroyShaderModule(device, step.module, nullptr);
             }
             for (const Recurrence& other : otherRecurrences) vkDestroyShaderModule(device, other.step.module, nullptr);
@@ -1102,6 +1106,7 @@ const std::uint32_t groupedCoopmatFoursCode[] = {
 
         bool integerDotProduct() const override { return hasIntegerDot; }
         bool exactNorms() const override { return true; }
+        bool shortlists() const override { return true; }
         bool productTiles() const override { return hasTiles && (tilesFromOf[0] != 0 || tilesFromOf[1] != 0); }
         std::uint32_t tilesFrom(bool fp8) const override { return hasTiles ? tilesFromOf[fp8 ? 1 : 0] : 0; }
 
@@ -3209,7 +3214,7 @@ const std::uint32_t groupedCoopmatFoursCode[] = {
         std::uint32_t passesOf(const Program::Step& step) const {
             using Kind = Program::Kind;
             const Kind kind = step.kind;
-            return kind == Kind::rmsNorm ? 2 : kind == Kind::layerNorm || kind == Kind::sparseAttend ? 3 : kind == Kind::topK ? 12 : fetches(step) ? fetchedPass + 3 : kind == Kind::routedProducts ? 4 : 1;
+            return kind == Kind::rmsNorm ? 2 : kind == Kind::layerNorm || kind == Kind::sparseAttend || kind == Kind::shortlist ? 3 : kind == Kind::topK ? 12 : fetches(step) ? fetchedPass + 3 : kind == Kind::routedProducts ? 4 : 1;
         }
         /// Whether the experts of a step that the device lacks are copied by the courier while it computes something else. Only a program that
         /// stops at its flag keeps experts, and goes in waves. Their list takes the place of one more arena in the scratch of the step.
@@ -3482,6 +3487,18 @@ const std::uint32_t groupedCoopmatFoursCode[] = {
                 pass(2, 0, blocks);
                 pass(3, 0, 1);
                 pass(4, 0, blocks);
+                return;
+            }
+            case Kind::shortlist: {
+                constexpr std::uint32_t each = 1024;   // values of a workgroup
+                const auto values = in(at[0], n), list = in(at[1], Program::shortlistFloats(at[2]));
+                if (n == 0 || at[2] == 0 || !(step.epsilon >= 0)) throw std::runtime_error("a list of the largest values needs values, room and a reach");
+                apart(list, {values});
+                for (std::uint32_t pass = 0; pass < 3; ++pass) {
+                    if (!recording.makes(pass)) continue;
+                    order(recording, {values, list}, {list});
+                    dispatchGroups(recording, listStep.pipeline, any, {pass, n, at[0], at[1], at[2], std::bit_cast<std::uint32_t>(step.epsilon)}, pass == 0 ? 1 : (std::uint64_t{n} + each - 1) / each);
+                }
                 return;
             }
             case Kind::sparseAttend: {
@@ -4130,7 +4147,7 @@ const std::uint32_t groupedCoopmatFoursCode[] = {
         std::uint32_t                    subgroupLanes = 0;           // the invocations of a subgroup of the wide recurrence; 0: none
         bool                             spreads       = true;        // whether it is used where it can be
         std::uint32_t                    tilesFromOf[3] = {Program::tilesFrom, Program::tilesFrom, Program::tilesFrom};   // BF16, FP8, whole numbers: the fewest tokens of a tile; 0: never
-        StepShader                       roundStep, quantStep, convolveStep, recurStep, gateStep, mixStep, writeStep, normStep, exactNormStep, activationStep, addStep, rowsStep, layerStep, scoreStep, sharedScoreStep, topStep, attendStep, blockQuantStep, routeStep, mixExpertsStep, expertStep, groupedStep, groupedWideStep, groupedFoursStep, argsStep, matmulStep, encoderAttendStep;   // groupedWideStep: grouped_coopmat, if the driver has its types; groupedFoursStep: the same with PAIRS
+        StepShader                       roundStep, quantStep, convolveStep, recurStep, gateStep, mixStep, writeStep, normStep, exactNormStep, activationStep, addStep, rowsStep, layerStep, scoreStep, sharedScoreStep, topStep, listStep, attendStep, blockQuantStep, routeStep, mixExpertsStep, expertStep, groupedStep, groupedWideStep, groupedFoursStep, argsStep, matmulStep, encoderAttendStep;   // groupedWideStep: grouped_coopmat, if the driver has its types; groupedFoursStep: the same with PAIRS
         Buffer                           encoder, encoderUpload, encoderDownload;
         std::uint8_t *                   encoderSent = nullptr, *encoderReceived = nullptr;
         VkDescriptorSet                  encoderSet = VK_NULL_HANDLE;

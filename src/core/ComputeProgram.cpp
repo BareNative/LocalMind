@@ -143,6 +143,10 @@ Footprint footprint(const Program::Step& step, const Geometry& geometry, bool st
         write(work(at[1], Program::topKScratch(step.count)));
         write(work(at[2], at[3]));
         break;
+    case Kind::shortlist:
+        read(work(at[0], n));
+        write(work(at[1], Program::shortlistFloats(at[2])));
+        break;
     case Kind::sparseAttend: {
         const std::uint64_t heads = step.gdp.heads, width = step.gdp.valueDim, rows = step.gdp.updates;
         read(work(at[0], heads * width));

@@ -14,7 +14,9 @@ module;
 #include <cmath>
 #include <cstdint>
 #include <functional>
+#include <optional>
 #include <random>
+#include <span>
 #include <unordered_map>
 #include <utility>
 #include <vector>
@@ -159,20 +161,28 @@ double likelihoodOfBest(std::span<const float> logits) {
     return 1 / sum;
 }
 
-Distribution distribution(const std::vector<float>& logits, const SamplingOptions& options) {
+std::optional<float> reachOf(const SamplingOptions& options) {
+    if (options.temperature <= 0) return 0.0F;
+    if (!(options.minP > 0)) return std::nullopt;
+    return std::max(0.0F, -std::log(options.minP) * options.temperature);
+}
+
+namespace {
+
+/// `each` calls what it is given with every token that may be drawn and its logit, in increasing order of the tokens.
+Distribution drawnFrom(std::int32_t best, float peak, const SamplingOptions& options, const auto& each) {
     Distribution d;
-    const auto   best = static_cast<std::int32_t>(placeOfLargest(logits));
     if (options.temperature <= 0) {
         d.greedy     = true;
         d.candidates = {{1.0F, best}};
         d.total      = 1;
         return d;
     }
-    const float peak = logits[static_cast<std::size_t>(best)];
     // Candidates within min_p of the most likely token (in probability), then nucleus.
     const float floor = options.minP > 0 ? std::log(options.minP) * options.temperature : -INFINITY;
-    for (std::size_t i = 0; i < logits.size(); ++i)
-        if (logits[i] - peak >= floor) d.candidates.emplace_back(std::exp((logits[i] - peak) / options.temperature), static_cast<std::int32_t>(i));
+    each([&](std::int32_t token, float logit) {
+        if (logit - peak >= floor) d.candidates.emplace_back(std::exp((logit - peak) / options.temperature), token);
+    });
     std::sort(d.candidates.begin(), d.candidates.end(), [](const auto& l, const auto& r) { return l.first > r.first; });
     for (const auto& c : d.candidates) d.total += c.first;
     if (options.topP < 1.0F) {
@@ -183,6 +193,22 @@ Distribution distribution(const std::vector<float>& logits, const SamplingOption
         d.total = kept;
     }
     return d;
+}
+
+}   // namespace
+
+Distribution distribution(const std::vector<float>& logits, const SamplingOptions& options) {
+    const std::size_t best = placeOfLargest(logits);
+    return drawnFrom(static_cast<std::int32_t>(best), logits[best], options, [&](const auto& take) {
+        for (std::size_t i = 0; i < logits.size(); ++i) take(static_cast<std::int32_t>(i), logits[i]);
+    });
+}
+
+Distribution distribution(std::span<const std::pair<std::int32_t, float>> some, const SamplingOptions& options) {
+    const auto best = std::ranges::max_element(some, {}, &std::pair<std::int32_t, float>::second);   // the first of the largest
+    return drawnFrom(best->first, best->second, options, [&](const auto& take) {
+        for (const auto& [token, logit] : some) take(token, logit);
+    });
 }
 
 std::int32_t draw(const Distribution& d, std::mt19937_64& random) {

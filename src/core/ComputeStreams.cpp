@@ -1231,6 +1231,7 @@ namespace {
                 context->stamp(main, slot.marks[slot.run.marked.size()]);
                 slot.run.marked.push_back(n);
                 return;
+            case Kind::shortlist: throw std::runtime_error("this device does not list the largest values");
             case Kind::milestone: return;   // waitMilestone() waits for the whole program
             }
         }
