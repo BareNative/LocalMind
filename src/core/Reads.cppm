@@ -41,6 +41,7 @@ struct Request {
     std::size_t   needed      = 0;         // bytes that must arrive; a read may stop short at the end of the file
     std::uint8_t* destination = nullptr;   // `length` bytes, aligned
     std::size_t   skipped     = 0;         // leading bytes a route that reads through a buffer of its own leaves out of the destination, which holds the rest of `needed`
+    bool          ahead       = false;     // nobody waits for it yet: a route may do the others first (docs/adr/0184)
 };
 
 /// The end of a read: the destination is visible to the thread that receives it and is not written any more.
@@ -62,6 +63,8 @@ public:
     virtual void reserve(std::span<std::uint8_t* const> /*destinations*/, std::size_t /*bytes*/) {}
     /// Takes a request; the completion comes later, from another thread. It may throw: the request is then not taken.
     virtual void submit(const Request& request) = 0;
+    /// Somebody now waits for a request submitted `ahead`: a route that has not begun it may put it with the others.
+    virtual void hasten(std::uint64_t /*ticket*/) {}
 };
 
 /// Copies `bytes` without bringing the destination into the caches, where the processor can: std::memcpy() reads every line it is about to write,
@@ -106,9 +109,23 @@ public:
     void submit(const Request& request) override {
         {
             const std::scoped_lock lock(mutex);
-            queue.push_back(request);
+            (request.ahead ? later : queue).push_back(request);
         }
         work.notify_one();
+    }
+
+    void hasten(std::uint64_t ticket) override {
+        const std::scoped_lock lock(mutex);
+        const auto             found = std::ranges::find(later, ticket, &Request::ticket);
+        if (found == later.end()) return;   // begun, or over
+        queue.push_back(*found);
+        later.erase(found);
+    }
+
+    /// The requests no reader has begun.
+    std::size_t waiting() {
+        const std::scoped_lock lock(mutex);
+        return queue.size() + later.size();
     }
 
 private:
@@ -131,10 +148,11 @@ private:
             Request request;
             {
                 std::unique_lock lock(mutex);
-                work.wait(lock, [&] { return stopping || !queue.empty(); });
+                work.wait(lock, [&] { return stopping || !queue.empty() || !later.empty(); });
                 if (stopping) return;
-                request = queue.front();
-                queue.pop_front();
+                auto& from = queue.empty() ? later : queue;
+                request    = from.front();
+                from.pop_front();
             }
             const auto needed = static_cast<std::int64_t>(request.needed);
             if (bounced && room < request.length) {
@@ -171,9 +189,9 @@ private:
         const char* const asked = std::getenv("LOCALMIND_COPY_PAST_CACHE");
         return asked == nullptr || std::strcmp(asked, "0") != 0;
     }();
-    std::mutex               mutex;   // guards the queue and stopping
+    std::mutex               mutex;   // guards the queues and stopping
     std::condition_variable  work;
-    std::deque<Request>      queue;
+    std::deque<Request>      queue, later;   // the second for what was asked ahead: read when the first is empty
     bool                     stopping = false;
     std::vector<std::thread> threads;
 };

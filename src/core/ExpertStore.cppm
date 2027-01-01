@@ -254,8 +254,9 @@ public:
         random.restart();
     }
 
-    /// Asks for distinct experts, at most capacity() of them together with those of the batches still held.
-    Batch request(std::span<const std::uint32_t> experts, const Heat& heat) {
+    /// Asks for distinct experts, at most capacity() of them together with those of the batches still held. `ahead`: nobody waits for them yet, so
+    /// that the reads of the other requests go first, those of the same experts included.
+    Batch request(std::span<const std::uint32_t> experts, const Heat& heat, bool ahead = false) {
         Batch batch;
         batch.store = this;
         std::unique_lock lock(mutex);
@@ -270,7 +271,10 @@ public:
             else {
                 ++slots[slot].pins;
                 batch.held[i] = slot;
-                if (slots[slot].state == State::reading) ++totals.joined;
+                if (slots[slot].state == State::reading) {
+                    ++totals.joined;
+                    if (!ahead && std::exchange(slots[slot].ahead, false)) route->hasten(slots[slot].ticket);
+                }
                 else if (slots[slot].state == State::failed) again.push_back(slot);   // held by another batch: read anew
             }
         }
@@ -294,10 +298,10 @@ public:
             // Pinned before the read is asked: one that is refused at once must stay with this batch.
             ++slots[chosen].pins;
             batch.held[i] = chosen;
-            if (taken) start(chosen);
+            if (taken) start(chosen, ahead);
         }
         for (const auto index : again)
-            if (slots[index].state == State::failed) start(index);
+            if (slots[index].state == State::failed) start(index, ahead);
         if (observer) observer(experts, read);
         return batch;
     }
@@ -311,6 +315,7 @@ private:
         State             state  = State::empty;
         unsigned          pins   = 0;
         std::uint64_t     ticket = 0;   // of the read in flight
+        bool              ahead  = false;   // whether nobody waits for that read yet
     };
     static constexpr std::size_t   none     = SIZE_MAX;
     static constexpr std::uint32_t noExpert = UINT32_MAX;
@@ -376,17 +381,18 @@ private:
     }
 
     /// Asks the route for the expert of a slot. `mutex` held.
-    void start(std::size_t index) {
+    void start(std::size_t index, bool ahead) {
         Slot&         slot   = slots[index];
         const Extent& extent = extents[slot.expert];
         slot.state           = State::reading;
+        slot.ahead           = ahead;
         readable[slot.expert] = expertcache::noKey;
         slot.ticket          = (++submitted << 32) | index;
         if (inFlight++ == 0) busySince = std::chrono::steady_clock::now();
         try {
             const auto window = *windowOf(extent);
             route->submit({slot.ticket, extent.shard, window.offset, static_cast<std::size_t>(window.length),
-                           static_cast<std::size_t>(window.needed), slot.at, given && exact ? static_cast<std::size_t>(window.prefix) : 0});
+                           static_cast<std::size_t>(window.needed), slot.at, given && exact ? static_cast<std::size_t>(window.prefix) : 0, ahead});
         }
         catch (...) {   // the batch gets a failed expert, like after a read error
             settle(index, -1, false);

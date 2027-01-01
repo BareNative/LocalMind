@@ -31,7 +31,7 @@ Toutes viennent de la Radeon AI PRO R9700, sauf mention contraire.
 | Jetons d'un prompt lus ensemble | 4 096, réduits si la mémoire manque | recherche automatique (`promptChunk`) | [0155](../adr/0155-lire-les-longs-prompts-par-blocs-de-4096-jetons.md) |
 | 32, 64 ou 128 jetons par groupe dans les produits | selon le nombre de jetons | au chargement | [0127](../adr/0127-prendre-jusqu-a-128-jetons-par-groupe-dans-les-produits-du-prompt.md) |
 | Copie des experts lus vers la mémoire du pilote sans passer par les caches du processeur | toujours, sur x86-64 ; `LOCALMIND_COPY_PAST_CACHE=0` la retire | au chargement | [0180](../adr/0180-remplir-l-arene-a-la-vitesse-de-la-memoire.md) |
-| Remplissage des caches : attente avant le prompt, taille des lots | 6 s, 64 experts | plan, selon le débit du disque | [0169](../adr/0169-remplir-les-caches-pendant-les-premieres-requetes.md) |
+| Remplissage des caches : attente avant le prompt, taille des lots | 6 s, 256 experts | plan, selon le débit du disque | [0169](../adr/0169-remplir-les-caches-pendant-les-premieres-requetes.md), [0184](../adr/0184-lire-d-abord-ce-que-les-passes-attendent.md) |
 
 ## D'après ce que le pilote déclare
 
