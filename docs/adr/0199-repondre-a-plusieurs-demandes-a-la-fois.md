@@ -1,0 +1,70 @@
+# 0199. Répondre à plusieurs demandes à la fois
+
+- **Statut** : proposée
+- **Date** : 2027-01-01
+- **Tickets et PR liés** : #599 ; suite des ADR [0197](0197-tenir-plusieurs-conversations-sans-rien-prendre-a-une-seule.md) et [0198](0198-calculer-plusieurs-conversations-dans-une-passe.md)
+
+## Contexte
+
+L'API faisait attendre chaque demande jusqu'à la fin de la précédente. Le moteur sait maintenant calculer les jetons de plusieurs conversations dans une passe. Il reste à décider qui
+entre, quand, et ce que devient une demande seule.
+
+## Décision
+
+**Un seul fil répond à toutes les demandes.** `Engine::serve` les prend une par une à un comptoir (`Desk`) et rend chaque réponse dès qu'elle est finie. Une demande qui arrive pendant
+ce temps rejoint les autres, jusqu'à quatre.
+
+**Une demande seule suit le chemin d'avant**, avec ses brouillons et les passages répétés. Dès qu'il y en a deux, chaque passe donne un jeton à chacune, sans brouillon (ADR 0198).
+
+**Un long prompt est lu par morceaux de 1 024 jetons.** Entre deux morceaux, les réponses en cours disposent de la moitié du temps que le morceau a pris.
+
+**Une demande attend son tour** quand :
+
+- elle a une graine et une température non nulle : son tirage ne doit pas dépendre des autres demandes ;
+- elle a une image, ou un réglage d'essai des brouillons ;
+- les positions de la carte ne suffisent pas à toutes les conversations, avec 1 024 jetons à écrire pour chacune ;
+- calculer ensemble s'est montré plus lent que calculer seul. Le moteur compare ce que coûte un jeton dans les deux cas, et réessaie de temps en temps.
+
+**Les autres moteurs** répondent aux demandes l'une après l'autre : c'est ce que fait `serve` par défaut.
+
+**Ce qui veut le moteur pour soi** (charger, décharger, mesurer) attend la fin des réponses en cours et passe avant les demandes qui attendent.
+
+## Mesures
+
+Radeon AI PRO R9700, Ryzen 9 3900X, Mistral 5 Nano, moteurs de copie actifs, par l'API en flux, température nulle, réponses de 200 jetons.
+
+Une demande seule, avant et après, trois courses de chaque texte, sur trois serveurs neufs :
+
+| Texte | Avant (jetons/s) | Après (jetons/s) |
+|---|---:|---:|
+| 1 | 74,6 | 75,9 |
+| 2 | 114,6 | 113,9 |
+| 3 | 112,9 | 111,6 |
+| Moyenne | 100,7 | 100,5 |
+
+Plusieurs demandes envoyées au même instant, une course par ligne ; le débit total compte la lecture des prompts :
+
+| Demandes | Jetons/s en tout | Jetons/s de chacune | Plus longue attente entre deux jetons |
+|---:|---:|---:|---:|
+| 2 | 127 | 72 à 73 | 39 ms |
+| 3 | 157 | 59 à 63 | 182 ms |
+| 4 | 175 | 50 à 54 | 173 ms |
+
+Avec un long texte de 700 phrases envoyé pendant que deux réponses s'écrivent, celles-ci continuent, avec 0,84 s au plus entre deux jetons. Le premier jeton du long texte vient après
+15,2 s, contre 7,5 s s'il est seul.
+
+Chaque réponse courte est celle que la demande reçoit seule.
+
+## Alternatives écartées
+
+- **Un fil par demande, qui se passent le moteur** : chaque jeton demanderait un relais entre fils, et l'ordre des passes dépendrait du système.
+- **Attendre la fin d'un groupe pour en former un autre** : une réponse courte attendrait la plus longue.
+- **Lire le long prompt d'un trait** : les réponses en cours s'arrêteraient pendant toute sa lecture.
+
+## Conséquences
+
+- Chaque réponse est moins rapide que si elle était seule : c'est le total qui augmente.
+- Une demande qui arrive pendant que la première lit son prompt attend la fin de cette lecture.
+- Un client qui lit trop lentement retarde les autres, puisqu'un seul fil leur écrit.
+- Le bouton d'arrêt de l'interface n'arrête que les demandes de l'interface. S'il n'y en a pas, il arrête celles des clients de l'API.
+- Le morceau de 1 024 jetons et la moitié du temps sont des constantes, à choisir plus tard par la recherche automatique.

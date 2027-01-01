@@ -272,7 +272,7 @@ for chunk in client.chat.completions.create(model="mistralai/NemoChonk-Nano-95B-
   Le modèle décide seul d'appeler une fonction : `tool_choice` vaut `auto` ou `none` (aucune fonction offerte), jamais une
   fonction imposée ; `strict: true` est refusé (400), les arguments n'étant pas contraints au schéma. Le format du prompt
   est comparé jeton à jeton à `mistral-common`.
-- Un seul choix (`n = 1`) ; les réponses sont du texte, et les images sont données en URL `data:` dans des parties `image_url`. Une génération à la fois : les requêtes suivantes attendent leur tour.
+- Un seul choix (`n = 1`) ; les réponses sont du texte, et les images sont données en URL `data:` dans des parties `image_url`. Avec Mistral 5 sur un GPU Vulkan, jusqu'à quatre demandes reçoivent leur réponse ensemble ; celles qui ont une image ou un `seed`, et tout autre modèle, passent chacune à leur tour.
 - Sur la machine locale (le défaut), l'API est ouverte à ses clients mais pas aux pages web d'autres sites (en-tête
   `Origin`) ni aux noms qui pointeraient ici (en-tête `Host`). Avec `--address 0.0.0.0` (ou toute autre adresse que la
   machine locale) un jeton d'accès est exigé : `--api-token <jeton>` ou `LOCALMIND_API_TOKEN`, sinon LocalMind en invente
