@@ -22,6 +22,7 @@
 #include <limits>
 #include <memory>
 #include <random>
+#include <span>
 #include <stdexcept>
 #include <string>
 #include <system_error>
@@ -46,6 +47,7 @@ using namespace webfront::bdd;
 
 #include "Adapters.hpp"
 #include "EngineOnAdapter.hpp"
+#include "ConversationChecks.hpp"
 
 namespace {
 
@@ -648,6 +650,17 @@ const Scenario tinyRollBack{"Tokens read together can be taken back", [] {
                 refused = true;
             }
             expect(refused, "there is nothing to take back after a token read alone");
+        });
+    });
+}};
+
+const Scenario heldConversations{"The engine holds several conversations, and each goes on as if it were alone", [] {
+    given("a synthetic checkpoint with its drafter and three texts", [&] {
+        then("reading them in turns changes nothing to what each one gives", [&] {
+            const tiny::Checkpoint  checkpoint;
+            lm::engine::LoadOptions options;
+            options.drafter = true;
+            conversationsInTurns(*loadAsAsked(checkpoint.info(), options));
         });
     });
 }};

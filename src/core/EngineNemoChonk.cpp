@@ -4,7 +4,7 @@
 //
 // LocalMind — core
 // Role: Mistral 5 (NemoChonk) engine: the reference forward pass on the CPU, with the GPU products, the expert cache and the drafter of multi-token prediction.
-// Thread: single (one generation at a time), with a helper thread for the experts started ahead of a mixer; the kernels use their own pool | Alloc: heap-init (state, caches and arenas at load)
+// Thread: single (one generation at a time, several conversations held), with a helper thread for the experts started ahead of a mixer; the kernels use their own pool | Alloc: heap-init (state, caches and arenas at load)
 // LLM: The CPU, token-by-token path is the reference (docs/adr/0004): change the arithmetic only with the bit-for-bit scenarios; the model is described in docs/spec
 
 // The model, as its checkpoint and Mistral's reference implementation define it (docs/spec):
@@ -258,6 +258,10 @@ namespace {
         std::vector<std::int32_t> draft(std::int32_t next) override;
         std::vector<std::vector<float>> forwardMany(std::span<const std::int32_t> tokens) override;
         void                            rollBack(std::size_t kept) override;
+        std::size_t                mostConversations() const override { return 4; }
+        std::optional<std::size_t> openConversation() override;
+        void                       useConversation(std::size_t number) override;
+        void                       closeConversation(std::size_t number) override;
         void                      setPromptChunk(std::size_t tokens) override { promptChunk = tokens; }
         /// Tokens of a prompt read together: as asked, or what suits the way its experts are computed.
         std::size_t               chunkOfPrompt(bool byGroups) const { return promptChunk != 0 ? promptChunk : byGroups ? groupedChunk : settings::usualPromptChunk; }
@@ -453,9 +457,14 @@ namespace {
             compute::CacheAt        device;
             std::uint32_t           codes, blocks;   // floats of codes and of scales a row takes
         };
+        /// Where the rows of the conversation in use start, in a column of the device.
+        compute::CacheAt      rowsOf(compute::CacheAt column, std::uint32_t codes, std::uint32_t blocks) const {
+            const auto first = static_cast<std::uint32_t>(rowsHere.first);
+            return {column.codes + first * codes, column.scales + first * blocks};
+        }
         std::array<Column, 3> columnsOf(Block& b) const {
             const auto d = static_cast<std::uint32_t>(g.headDim), indexDim = static_cast<std::uint32_t>(g.indexDim);
-            return {{{&b.keys, b.keysAt, d / 4, 2}, {&b.values, b.valuesAt, d / 4, 2}, {&b.indexKeys, b.indexAt, indexDim / 4, 1}}};
+            return {{{&b.keys, rowsOf(b.keysAt, d / 4, 2), d / 4, 2}, {&b.values, rowsOf(b.valuesAt, d / 4, 2), d / 4, 2}, {&b.indexKeys, rowsOf(b.indexAt, indexDim / 4, 1), indexDim / 4, 1}}};
         }
         /// Sends the rows of the host's cache that the device has not, or has no longer.
         void appendStaleRows(compute::Program& program, Block& b, Attending& run) const;
@@ -973,6 +982,11 @@ namespace {
             std::uint64_t bytes() const { return (recurrent.size() + hidden.size()) * sizeof(float); }
         };
         Checkpoint                              checkpoint;
+        /// The rows of the attention caches of the device that a conversation has: `room` of them from `first` on.
+        struct Rows {
+            std::size_t first = 0, room = 0;
+        };
+        Rows                                    rowsHere;   // of the conversation in use: all of them when it is alone
         /// Earlier states of the conversation, by rising position: a prompt that leaves it before its last checkpoint goes on from the last of
         /// them that it shares (docs/adr/0181). Never written once made, so that a conversation left and the live one may share them.
         std::vector<Mark>                       marks;
@@ -1015,6 +1029,38 @@ namespace {
                 return all;
             }
         };
+        /// What belongs to one conversation (docs/adr/0197). That of the one in use is in the members and the blocks, and its own entry holds
+        /// nothing; exchange() trades the two.
+        struct Conversation {
+            std::vector<std::int32_t>           fed;
+            bool                                midToken = false;
+            Checkpoint                          checkpoint;
+            std::vector<Mark>                   marks;
+            std::vector<float>                  logits;
+            Rows                                rows;
+            std::vector<kernels::QuantizedRows> caches;       // as in Snapshot
+            std::vector<std::size_t>            deviceRows;   // of each block of cachedBlocks()
+            std::vector<std::vector<float>>     recurrent;    // memory then convState of each GDP block of the host
+            std::vector<float>                  hidden, waiting;   // of the drafter
+            std::optional<std::int32_t>         cachedFor;
+            // The states of the mixers of the device: in a store taken from the journal, in the memory of the host when none is left, and
+            // nowhere before the first token.
+            std::optional<compute::StoreId>     store;
+            std::vector<float>                  onHost;
+        };
+        std::vector<std::unique_ptr<Conversation>> conversations;   // by number, null once closed; empty: number 0 is alone
+        std::size_t                             inUse = 0;
+        std::size_t                             openConversations() const { return std::max<std::size_t>(1, static_cast<std::size_t>(std::ranges::count_if(conversations, [](const auto& c) { return c != nullptr; }))); }
+        void                                    exchange(Conversation& with);
+        /// Shares the rows of the attention caches of the device: to each conversation those it fills and an equal part of the others.
+        void                                    shareRows();
+        /// Shares them again when the conversation in use is about to fill its part.
+        void                                    makeRowsFor(std::size_t tokens);
+        /// The programs recorded ahead are those of a conversation and of its rows.
+        void                                    forgetProgramsAhead() {
+            nextRecorded = false;
+            for (auto& ready : passesReady) ready.count = 0;
+        }
         std::vector<Snapshot>                   snapshots;
         /// The same at the last prompt of the conversations that another one replaced, the oldest first to go (docs/adr/0149).
         std::vector<Snapshot>                   left;
@@ -2024,6 +2070,132 @@ namespace {
         if (drafter) drafter->hidden.assign(g.dim, 0.0F);
     }
 
+    std::optional<std::size_t> NemoChonk::openConversation() {
+        if (openConversations() >= mostConversations()) return std::nullopt;
+        if (conversations.empty()) conversations.push_back(std::make_unique<Conversation>());   // number 0, in use until now without an entry
+        auto opened = std::make_unique<Conversation>();
+        for (const auto& b : blocks)
+            if (b.recurrent() && !b.onDevice) opened->recurrent.emplace_back(memorySize(), 0.0F), opened->recurrent.emplace_back(channels(b) * (g.convWidth - 1), 0.0F);
+        for (const Block* b : cachedBlocks()) {
+            for (const auto* rows : {&b->keys, &b->values, &b->indexKeys}) opened->caches.emplace_back(rows->width(), rows->block(), rows->fp8());
+            opened->deviceRows.push_back(0);
+        }
+        opened->logits.assign(logits.size(), 0.0F);
+        if (drafter) opened->hidden.assign(g.dim, 0.0F);
+        const auto closed = std::ranges::find_if(conversations, [](const auto& c) { return c == nullptr; });
+        const auto number = static_cast<std::size_t>(closed - conversations.begin());
+        if (closed == conversations.end()) conversations.push_back(std::move(opened));
+        else *closed = std::move(opened);
+        shareRows();
+        return number;
+    }
+
+    void NemoChonk::useConversation(std::size_t number) {
+        if (number == inUse) return;
+        if (number >= conversations.size() || !conversations[number]) throw std::runtime_error("there is no conversation " + std::to_string(number));
+        Conversation& left = *conversations[inUse];
+        Conversation& next = *conversations[number];
+        forgetProgramsAhead();
+        journal.tokens = 0;   // what it could take back was of the other
+        if (insight) insight->truncate(0);
+        if (mixersOnDevice > 0) {
+            const auto       size = static_cast<std::uint32_t>(deviceStateSize);
+            compute::Program program;
+            // The stores keep the state after each token of a pass but the last: one that a conversation takes is missed by the longest passes only.
+            const auto taken = journalStores.empty() ? std::nullopt : std::optional(journalStores.back());
+            if (taken) program.save(0, *taken, 0, size);
+            else {
+                left.onHost.resize(deviceStateSize);
+                program.download(0, left.onHost.data(), size);
+            }
+            if (next.store) program.restore(*next.store, 0, 0, size);
+            else if (!next.onHost.empty()) program.upload(next.onHost.data(), 0, size);
+            else program.zero(0, size);
+            // Nothing changes hands before the device has done it. Should it fail, the state in use may be half replaced: it is read again.
+            const bool before = std::exchange(midToken, true);
+            submit(program);
+            midToken = before;
+            if (taken) journalStores.pop_back();
+            left.store = taken;
+            if (next.store) journalStores.push_back(*std::exchange(next.store, std::nullopt));
+            next.onHost = {};
+        }
+        // The entry of the next one receives what was in use, and the empty one of the conversation left is now that of the next.
+        exchange(next);
+        std::swap(left.store, next.store);
+        std::swap(left.onHost, next.onHost);
+        std::swap(conversations[inUse], conversations[number]);
+        inUse = number;
+    }
+
+    void NemoChonk::closeConversation(std::size_t number) {
+        if (number == inUse) throw std::runtime_error("the conversation in use cannot be closed");
+        if (number >= conversations.size() || !conversations[number]) throw std::runtime_error("there is no conversation " + std::to_string(number));
+        if (conversations[number]->store) journalStores.push_back(*conversations[number]->store);
+        conversations[number].reset();
+        shareRows();
+    }
+
+    void NemoChonk::exchange(Conversation& with) {
+        std::swap(fed, with.fed);
+        std::swap(midToken, with.midToken);
+        std::swap(checkpoint, with.checkpoint);
+        std::swap(marks, with.marks);
+        std::swap(logits, with.logits);
+        std::swap(rowsHere, with.rows);
+        std::size_t memory = 0, cache = 0, block = 0;
+        for (auto& b : blocks) {
+            if (!b.recurrent() || b.onDevice) continue;
+            std::swap(b.memory, with.recurrent[memory++]);
+            std::swap(b.convState, with.recurrent[memory++]);
+        }
+        for (Block* b : cachedBlocks()) {
+            for (auto* rows : {&b->keys, &b->values, &b->indexKeys}) std::swap(*rows, with.caches[cache++]);
+            std::swap(b->deviceRows, with.deviceRows[block++]);
+        }
+        if (!drafter) return;
+        std::swap(drafter->hidden, with.hidden);
+        std::swap(drafter->waiting, with.waiting);
+        std::swap(drafter->cachedFor, with.cachedFor);
+    }
+
+    void NemoChonk::shareRows() {
+        if (deviceCapacity == 0) return;
+        forgetProgramsAhead();
+        const auto   filledBy = [&](std::size_t number) { return number == inUse ? fed.size() : conversations[number]->fed.size(); };
+        const auto   open     = [&](std::size_t number) { return number == inUse || (number < conversations.size() && conversations[number]); };
+        const auto   numbers  = std::max<std::size_t>(conversations.size(), 1);
+        std::size_t  filled = 0, holders = 0;
+        // One whose rows do not fit beside those before it has none: the host attends for it, as for one longer than the caches.
+        std::vector<bool> holds(numbers, false);
+        for (std::size_t n = 0; n < numbers; ++n)
+            if (open(n) && filled + filledBy(n) <= deviceCapacity) holds[n] = true, filled += filledBy(n), ++holders;
+        const std::size_t share = holders > 0 ? (deviceCapacity - filled) / holders : 0;
+        std::size_t       first = 0;
+        for (std::size_t n = 0; n < numbers; ++n) {
+            if (!open(n)) continue;
+            Rows&      rows = n == inUse ? rowsHere : conversations[n]->rows;
+            const Rows now{.first = first, .room = holds[n] ? filledBy(n) + share : 0};
+            if (now.first != rows.first || now.room == 0) {   // the host holds every row: they are sent again where they are looked for
+                if (n == inUse)
+                    for (Block* b : cachedBlocks()) b->deviceRows = 0;
+                else std::ranges::fill(conversations[n]->deviceRows, 0);
+            }
+            rows = now;
+            first += now.room;
+        }
+    }
+
+    void NemoChonk::makeRowsFor(std::size_t tokens) {
+        if (openConversations() == 1 || deviceCapacity == 0 || fed.size() + tokens + settings::mostRepeatTokens < rowsHere.room) return;
+        std::size_t filled = fed.size();
+        for (const auto& c : conversations)
+            if (c) filled += c->fed.size();   // nothing in the entry of the one in use
+        // The conversations behind this one are sent again: not for a few rows, which would have to be found again at the next token.
+        const std::size_t worthMoving = std::max<std::size_t>(deviceCapacity / 128, 4);
+        if (filled <= deviceCapacity && fed.size() + (deviceCapacity - filled) / openConversations() >= rowsHere.room + worthMoving) shareRows();
+    }
+
     void NemoChonk::copyRecurrent(std::vector<float>& into) const {
         std::size_t size = 0;
         for (const auto& b : blocks)
@@ -2631,6 +2803,7 @@ namespace {
             drafter->onDevice   = piece >= drafter->vocabulary;
         }
         deviceCapacity       = capacity;
+        rowsHere             = {.first = 0, .room = capacity};
         deviceStateSize      = 1 + recurrent;
         deviceToken          = at;
         deviceScratch        = at + static_cast<compute::Address>(resident);
@@ -2778,6 +2951,7 @@ namespace {
         // Room for the tiles of matmat to weave the inputs of a product, when the piece has tokens enough for them.
         const compute::Address woven = n >= compute::Program::tilesFrom || readingPrompt ? take(compute::Program::wovenFloats(n, std::max(dim, queryDim))) : 0;
 
+        const auto columns = columnsOf(b);
         run.base  = rows;
         run.count = count;
         run.first = base >= g.topK ? 0 : std::min<std::size_t>(count, g.topK - base);   // the first token that selects
@@ -2816,12 +2990,12 @@ namespace {
         const float headScale = 1.0F / std::sqrt(static_cast<float>(g.indexDim)) / std::sqrt(static_cast<float>(g.indexHeads));
         if (selecting > 0) {
             program.fakeQuantFp8(indexQueryAt + first * asked, indexQueryAt + first * asked, selecting * asked, indexDim);
-            eachSelecting([&](std::uint32_t t) { program.indexerScores(b.indexAt, positionsOf(t), indexQueryAt + t * asked, headAt + t * indexHeads, indexHeads, indexDim, headScale, scoresAt + t * capacity); });
+            eachSelecting([&](std::uint32_t t) { program.indexerScores(columns[2].device, positionsOf(t), indexQueryAt + t * asked, headAt + t * indexHeads, indexHeads, indexDim, headScale, scoresAt + t * capacity); });
             eachSelecting([&](std::uint32_t t) { program.topK(scoresAt + t * capacity, positionsOf(t), topK, topScratchAt + t * topRoom, pickedAt + t * topK); });
         }
         for (std::uint32_t t = 0; t < n; ++t) {
             const bool selects = t >= first;
-            program.sparseAttend(queryAt + t * queryDim, b.keysAt, b.valuesAt, selects ? pickedAt + t * topK : compute::Program::everyPosition, selects ? topK : positionsOf(t), positionsOf(t), heads, d,
+            program.sparseAttend(queryAt + t * queryDim, columns[0].device, columns[1].device, selects ? pickedAt + t * topK : compute::Program::everyPosition, selects ? topK : positionsOf(t), positionsOf(t), heads, d,
                                  attendAt + t * attendRoom, attendedAt + t * queryDim);
         }
         program.abreast(n);
@@ -3063,7 +3237,7 @@ namespace {
     }
 
     void NemoChonk::sparseAttention(Block& b, const float* x, float* out) {
-        if (b.cacheOnDevice && b.keys.rows() < deviceCapacity) return sparseAttentionOnDevice(b, 1, x, out);
+        if (b.cacheOnDevice && b.keys.rows() < rowsHere.room) return sparseAttentionOnDevice(b, 1, x, out);
         const std::size_t d = g.headDim, queryDim = g.queryHeads * d;
         // q, k and v share one quantisation of the input.
         scratch::Arena::Frame frame(temporaries);
@@ -3087,7 +3261,7 @@ namespace {
     /// The same for `count` tokens: the projections are made together, then each token in turn is stored, selects and attends
     /// (causal: it sees the tokens before it, and itself), then the output projection is made together.
     void NemoChonk::sparseAttentionChunk(Block& b, std::size_t count, const float* x, float* out) {
-        if (b.cacheOnDevice && b.keys.rows() + count <= deviceCapacity) {
+        if (b.cacheOnDevice && b.keys.rows() + count <= rowsHere.room) {
             for (std::size_t first = 0; first < count; first += devicePiece) sparseAttentionOnDevice(b, std::min(devicePiece, count - first), x + first * g.dim, out + first * g.dim);
             return;
         }
@@ -3400,7 +3574,7 @@ namespace {
             for (std::size_t layer = 0; layer < usage.size(); ++layer)
                 if (!device->imposesRoutes() || fixed->at(fed.size() + t, layer) == nullptr) return false;
         for (const auto& b : blocks) {
-            if (!b.recurrent() && b.keys.rows() + tokens > deviceCapacity) return false;
+            if (!b.recurrent() && b.keys.rows() + tokens > rowsHere.room) return false;
             // The programs compute float experts, and need their cache.
             if (b.mixture() && (!cache.enabled() || integerExperts)) return false;
         }
@@ -3581,7 +3755,7 @@ namespace {
         std::size_t       place = 0;
         const std::size_t rows  = fed.size();
         const auto        room  = [&](std::size_t kept, std::size_t n) {
-            return n <= 1 + journalStores.size() && std::ranges::all_of(blocks, [&](const Block& b) { return b.recurrent() || b.keys.rows() + kept + n <= deviceCapacity; });
+            return n <= 1 + journalStores.size() && std::ranges::all_of(blocks, [&](const Block& b) { return b.recurrent() || b.keys.rows() + kept + n <= rowsHere.room; });
         };
         // A recording that outlasts the pass delays the one that follows, which may not even use it. The first pass of its length takes at least what a shorter one did.
         const double lasts  = passSeconds[count - 1] > 0 ? passSeconds[count - 1] : *std::ranges::max_element(passSeconds.begin(), passSeconds.begin() + static_cast<std::ptrdiff_t>(count));
@@ -3744,7 +3918,7 @@ namespace {
         return true;
     }
     bool NemoChonk::roomForNext() const {
-        return std::ranges::all_of(blocks, [&](const Block& b) { return b.recurrent() || b.keys.rows() + 2 <= deviceCapacity; });
+        return std::ranges::all_of(blocks, [&](const Block& b) { return b.recurrent() || b.keys.rows() + 2 <= rowsHere.room; });
     }
     void NemoChonk::tokenOnDevice(std::optional<std::size_t> keep, std::size_t chunk, bool wantLogits) {
         const auto u   = [](std::size_t v) { return static_cast<std::uint32_t>(v); };
@@ -4554,6 +4728,7 @@ namespace {
         (void)embeddingOf(token);   // refused before anything changes
         if (fed.size() >= g.maxPositions) throw std::runtime_error("the context window of " + std::to_string(g.maxPositions) + " tokens is full");
         journal.tokens = 0;
+        makeRowsFor(1);
         return readToken(token, wantLogits, std::nullopt, 1);
     }
 
@@ -4881,6 +5056,7 @@ namespace {
         const std::size_t count = chunk.size();
         if (fed.size() + count > g.maxPositions) throw std::runtime_error("the context window of " + std::to_string(g.maxPositions) + " tokens is full");
         for (const auto token : chunk) (void)embeddingOf(token);
+        makeRowsFor(count);
         journal.tokens           = 0;
         if (logitsOut != nullptr && count > 1) {
             std::size_t size = 0;   // of the blocks on the host: those on the device keep theirs there
@@ -5263,7 +5439,7 @@ namespace {
         std::size_t        made   = 0;
         double             sure   = 1;   // that the trunk chooses every token so far
         for (std::size_t i = 0; i < count; ++i) {
-            const bool byProgram = drafter->onDevice && !drafter->slots.empty() && b.keys.rows() + drafterWaiting() < deviceCapacity;
+            const bool byProgram = drafter->onDevice && !drafter->slots.empty() && b.keys.rows() + drafterWaiting() < rowsHere.room;
             draftLogits.resize(byProgram ? drafter->vocabulary : g.vocabulary);
             if (byProgram) drafterOnDevice(token, hidden.data(), out.data(), draftLogits.data());
             else {

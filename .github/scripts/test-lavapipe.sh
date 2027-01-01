@@ -37,6 +37,7 @@ scenario "A GPU that computes the experts its cache lacks gives the same tokens 
 scenario "Experts that threads copy while a GPU computes give the tokens of those it reads itself" "llvmpipe.*LOCALMIND_COURIER=1, threads copy the experts"
 scenario "A GPU that computes every expert of a prompt gives the same bits whatever the chunks and the cache" "^GPU .* on llvmpipe"
 scenario "A GPU gives the tokens it judges together the logits each has alone" "^GPU .* on llvmpipe"
+scenario "A GPU holds several conversations, and each gets the bits it gets alone" "^GPU .* on llvmpipe" "llvmpipe.*: 200 positions"
 scenario "The mixers on the GPU read tokens as the CPU engine does" "^GPU programs on llvmpipe"
 scenario "The engine reading experts through the arena computes what the mapped one does"
 scenario "A GPU program recorded before its token is known gives the same tokens" "^GPU .* on llvmpipe"

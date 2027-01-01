@@ -269,6 +269,18 @@ public:
     /// without a drafter or before any token was fed.
     virtual std::vector<std::int32_t> draft(std::int32_t /*next*/) { return {}; }
 
+    /// How many conversations the engine holds at once. Everything else in this interface is about the one in use: number 0 until
+    /// useConversation() names another. One that is alone has all the room there is (docs/adr/0197).
+    virtual std::size_t mostConversations() const { return 1; }
+    /// Opens one more, empty, and returns its number; none when the engine holds as many as it can. The one in use stays in use.
+    virtual std::optional<std::size_t> openConversation() { return std::nullopt; }
+    /// The one in use waits as it is, and `number` goes on from where it was left. To call between two tokens.
+    virtual void useConversation(std::size_t number) {
+        if (number != 0) throw std::runtime_error("this engine holds one conversation");
+    }
+    /// Forgets a conversation that is not in use, and gives its room to the others.
+    virtual void closeConversation(std::size_t /*number*/) { throw std::runtime_error("this engine holds one conversation"); }
+
     /// Runs a conversation: tokenises `messages`, feeds the prompt, samples until end of sequence or `maxTokens`.
     /// `onToken` returns false to stop. What the prompt shares with the conversation so far is not fed again
     /// (see resumePoint); the result is the one a full reading gives.
