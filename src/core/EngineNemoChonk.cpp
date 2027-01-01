@@ -497,10 +497,22 @@ namespace {
         bool        headInPass(std::size_t count) const {
             return head.onDevice.valid() && drafter && drafter->onDevice && device->exactNorms() && count * (g.dim + g.vocabulary + 2 * ((g.dim + 63) / 64)) <= deviceScratchFloats;
         }
+        /// While an answer is generated: how far below its best score a token may still be drawn. A pass then reads from the device the scores
+        /// that near, and no others (docs/adr/0187); none: all of them.
+        std::optional<float> reach;
+        static constexpr std::uint32_t listedMost = 1024;
+        std::vector<std::vector<std::pair<std::int32_t, float>>> listed;   // after each token of the last pass; empty: all its scores are in `scores`
+        bool        listsInPass(std::size_t count) const {
+            return reach && device->shortlists() && count * (g.dim + g.vocabulary + 2 * ((g.dim + 63) / 64) + compute::Program::shortlistFloats(listedMost)) <= deviceScratchFloats;
+        }
+        struct PassRun;
+        void        readLists(std::size_t count, PassRun& run);
         bool        passOnDevicePossible(std::size_t count) const;
         /// What the program of a pass reads from the host and gives back to it, as a TokenRun.
         struct PassRun {
             std::vector<std::vector<float>> scores;   // of the head after each token, when the pass computes them (headInPass())
+            std::vector<std::vector<float>> lists;    // or the best of them only, as Program::shortlist() gives them
+            std::optional<float>            reach;    // with `lists`: how far those go
             std::vector<float>     table, chosen, kept, flag, state, firstPlaces;
             std::vector<Attending> attending;
         };
@@ -3500,11 +3512,44 @@ namespace {
         program.abreast(n);
         program.matmat(head.onDevice, deviceScratch, scoresAt, n);
         run.scores.resize(count);
+        run.reach.reset();
+        if (listsInPass(count)) {
+            constexpr std::uint32_t floats = compute::Program::shortlistFloats(listedMost);
+            const compute::Address  listsAt = partialsAt + n * 2 * partials;
+            run.reach = reach;
+            run.lists.resize(count);
+            for (std::uint32_t t = 0; t < n; ++t) {
+                run.lists[t].resize(floats);
+                program.shortlist(scoresAt + t * u(g.vocabulary), u(g.vocabulary), *reach, listedMost, listsAt + t * floats);
+                program.download(listsAt + t * floats, run.lists[t].data(), floats);
+            }
+            return program;
+        }
         for (std::uint32_t t = 0; t < n; ++t) {
             run.scores[t].resize(g.vocabulary);
             program.download(scoresAt + t * u(g.vocabulary), run.scores[t].data(), u(g.vocabulary));
         }
         return program;
+    }
+
+    void NemoChonk::readLists(std::size_t count, PassRun& run) {
+        listed.resize(std::max(listed.size(), count));
+        compute::Program whole;
+        for (std::size_t t = 0; t < count; ++t) {
+            auto& list = listed[t];
+            list.clear();
+            const float* const  from  = run.lists[t].data();
+            const std::uint32_t found = std::bit_cast<std::uint32_t>(from[1]);
+            if (found == 0 || found > listedMost) {   // too many tokens are as likely: their scores are still on the device
+                run.scores[t].resize(g.vocabulary);
+                whole.download(deviceScratch + static_cast<compute::Address>(count * g.dim + t * g.vocabulary), run.scores[t].data(), static_cast<std::uint32_t>(g.vocabulary));
+                continue;
+            }
+            for (std::uint32_t j = 0; j < found; ++j) list.emplace_back(std::bit_cast<std::int32_t>(from[2 + 2 * j]), from[3 + 2 * j]);
+            std::ranges::sort(list, {}, &std::pair<std::int32_t, float>::first);
+            ++counters.listedScores;
+        }
+        if (!whole.empty()) submit(whole);
     }
 
     void NemoChonk::preparePasses(std::size_t count, const execution::Ticket& running, double since) {
@@ -3541,7 +3586,7 @@ namespace {
         for (std::size_t p = 0; p < passesReady.size(); ++p) {
             const PassAhead& ready  = passesReady[p];
             const auto       stands = [&](std::size_t i) { return blocks[i].recurrent() || (blocks[i].keys.rows() == ready.run.attending[i].base && blocks[i].deviceRows == blocks[i].keys.rows()); };
-            if (ready.count == count && ready.rows == fed.size() && std::ranges::all_of(std::views::iota(std::size_t{0}, blocks.size()), stands)) return p;
+            if (ready.count == count && ready.rows == fed.size() && ready.run.reach == (listsInPass(count) ? reach : std::nullopt) && std::ranges::all_of(std::views::iota(std::size_t{0}, blocks.size()), stands)) return p;
         }
         return std::nullopt;
     }
@@ -3646,7 +3691,12 @@ namespace {
             const auto  span = probe.part(timeline::Segment::head);
             countProgram(waitFor(running));
         }
-        for (std::size_t t = 0; t < count && headInPass(count); ++t) std::swap(scores[t], run.scores[t]);
+        listed.clear();
+        if (headInPass(count)) {
+            if (run.reach) readLists(count, run);
+            for (std::size_t t = 0; t < count; ++t)
+                if (!run.reach || listed[t].empty()) std::swap(scores[t], run.scores[t]);
+        }
         counters.cacheSlots = static_cast<std::uint32_t>(cache.slots());
         counters.cacheUsed  = static_cast<std::uint32_t>(cache.used());
         countStorageReads();
@@ -5383,6 +5433,11 @@ namespace {
             const bool        likelyOnly = byProgram && !options.draftUnlikely;
             const std::size_t depth      = partial && !byProgram ? std::min<std::size_t>(draftDepth, 1) : draftDepth;
             passesAhead                  = byProgram && options.draftTokens > 0 ? 1 + std::min<std::size_t>(options.draftTokens, depth) : 0;
+            struct Reaching {   // forwardMany() wants every score
+                std::optional<float>& reach;
+                ~Reaching() { reach.reset(); }
+            } const reaching{reach};
+            if (!options.wholeScores) reach = reachOf(options);
             while (reply.emit(id) && fed.size() < g.maxPositions) {   // the window is full: a length stop
                 fillBeside(besideAnswer);
                 // The drafter proposes what follows `id`; the trunk reads `id` and the proposals in one pass, and judges them.
@@ -5433,15 +5488,16 @@ namespace {
                     id = draw(distribution(*next, options), random);
                     continue;
                 }
+                listed.clear();
                 forwardChunk(chunk, &judged);
-                const auto&  after  = judged;   // by the place in the chunk: it may hold more, of a longer one before
+                const auto   after  = [&](std::size_t t) { return t < listed.size() && !listed[t].empty() ? distribution(listed[t], options) : distribution(judged[t], options); };
                 std::size_t  kept   = 1;   // `id`, then the proposals the trunk agrees with
                 bool         refused = false, stopped = reply.cancelled();
                 std::int32_t following = 0;
                 for (std::size_t i = 0; i + 1 < chunk.size() && !stopped && !refused; ++i) {
                     ++counters.draftedTokens;
                     if (copied) ++counters.repeatedTokens;
-                    const auto verdict = speculate(chunk[i + 1], drafts[i], distribution(after[i], options), random);
+                    const auto verdict = speculate(chunk[i + 1], drafts[i], after(i), random);
                     if (!verdict.accepted) {
                         following = verdict.token;
                         refused   = true;
@@ -5452,7 +5508,7 @@ namespace {
                         else ++kept;
                     }
                 }
-                if (!stopped && !refused) following = draw(distribution(after[chunk.size() - 1], options), random);
+                if (!stopped && !refused) following = draw(after(chunk.size() - 1), random);
                 rollBack(kept);
                 if (stopped) break;
                 id = following;
@@ -5499,6 +5555,7 @@ Json toJson(const Stats& s) {
         .set("ssdReadSeconds", s.ssdReadSeconds)
         .set("tokenPrograms", s.tokenPrograms)
         .set("programsAhead", s.programsAhead)
+        .set("listedScores", s.listedScores)
         .set("distinctExperts", s.distinctExperts)
         .set("expertHits", s.expertHits)
         .set("expertMisses", s.expertMisses)

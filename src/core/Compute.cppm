@@ -73,7 +73,7 @@ struct GdpSizes {
 /// (Device::reserveWorkingMemory). The pointers given to upload() and download() must stay valid until run() returns.
 class Program {
 public:
-    enum class Kind { upload, download, zero, copy, save, restore, matvec, roundBf16, fakeQuantFp8, gdpConvolve, gdpRecur, gdpGate, mixStreams, writeStreams, rmsNorm, clampedRelu2, add, fp8Rows, layerNorm, indexerScores, topK, sparseAttend, route, routedProducts, mixExperts, mark, matmat, groupedProducts, milestone };
+    enum class Kind { upload, download, zero, copy, save, restore, matvec, roundBf16, fakeQuantFp8, gdpConvolve, gdpRecur, gdpGate, mixStreams, writeStreams, rmsNorm, clampedRelu2, add, fp8Rows, layerNorm, indexerScores, topK, shortlist, sparseAttend, route, routedProducts, mixExperts, mark, matmat, groupedProducts, milestone };
     struct Step {
         Kind          kind{};
         MatrixId      matrix{};   // of a product, or the constants of a step
@@ -206,6 +206,11 @@ public:
     /// The indices lm::kernels::indexerSelect keeps of `count` scores, k <= count, in increasing order. `scratch` is room for
     /// topKScratch(count) floats.
     void topK(Address scores, std::uint32_t count, std::uint32_t k, Address scratch, Address out) { add({.kind = Kind::topK, .at = {scores, scratch, out, k}, .count = count}); }
+    /// Lists in `out`, which has shortlistFloats(most) floats, those of `count` values that are at most `reach` below the largest, and maybe
+    /// a few just below them: a word of its own, how many there are, then pairs of an index and a value, in no order. When there are more than
+    /// `most`, or a value is not finite, that number is larger than `most` and the list is worth nothing. Only on a device with shortlists().
+    void shortlist(Address values, std::uint32_t count, float reach, std::uint32_t most, Address out) { add({.kind = Kind::shortlist, .at = {values, out, most}, .count = count, .epsilon = reach}); }
+    static constexpr std::uint32_t shortlistFloats(std::uint32_t most) { return 2 + 2 * most; }
     static std::uint32_t topKScratch(std::uint32_t count) { return 259 + 2 * ((count + 63) / 64); }
     /// lm::kernels::attendHead for every head over `count` of the `cached` rows: those listed in `selected`, or the first
     /// ones when `selected` is everyPosition (then `count` is `cached`). `width` is a multiple of 8; `scratch` is room for heads x (count + 1) floats.
@@ -363,6 +368,8 @@ public:
     virtual bool     takesWhole8() const { return false; }
     /// Whether Program::rmsNorm() may be `exact`.
     virtual bool     exactNorms() const { return false; }
+    /// Whether it has Program::shortlist().
+    virtual bool     shortlists() const { return false; }
     virtual MatrixId addMatrixWhole8(const std::int8_t*, const std::uint8_t*, std::size_t, std::size_t) { throw std::runtime_error("this device has no products of whole numbers"); }
     /// The same for a matrix of GGUF blocks, as the file holds them (rows one after the other, `columns` a whole number of blocks). Its
     /// products are those of lm::kernels::matvecQuant up to the order of the sums.

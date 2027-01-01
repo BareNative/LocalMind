@@ -16,6 +16,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <functional>
+#include <limits>
 #include <memory>
 #include <numeric>
 #include <random>
@@ -950,6 +951,53 @@ void roundingByBlocks(lm::compute::Device& device) {
     expect(got == rounded, "more blocks than a line of workgroups holds are all rounded");
 }
 
+/// The list of the values near the largest one, whatever their number, their signs and their places.
+void shortlists(lm::compute::Device& device) {
+    if (!device.shortlists()) return;
+    constexpr std::uint32_t         most = 32, largest = 70001, listAt = 64 + largest, room = listAt + 2 + 2 * most;
+    std::mt19937                    random(29);
+    std::normal_distribution<float> value(0.0F, 2.0F);
+    device.reserveWorkingMemory(room);
+    const auto listed = [&](const std::vector<float>& values, float reach) {
+        std::vector<float>   got(lm::compute::Program::shortlistFloats(most));
+        lm::compute::Program program;
+        program.upload(values.data(), 64, static_cast<std::uint32_t>(values.size()));
+        program.shortlist(64, static_cast<std::uint32_t>(values.size()), reach, most, listAt);
+        program.download(listAt, got.data(), static_cast<std::uint32_t>(got.size()));
+        device.run(program);
+        return got;
+    };
+    const auto numberIn = [](const std::vector<float>& list) { return std::bit_cast<std::uint32_t>(list[1]); };
+    for (const std::uint32_t count : {1U, 15U, 1024U, 1025U, largest})
+        for (const float shift : {0.0F, -400.0F}) {   // all negative too
+            std::vector<float> values(count);
+            for (auto& v : values) v = value(random) + shift;
+            const float peak = *std::ranges::max_element(values) + 0.25F;
+            values[count / 2] = values[count - 1] = peak;   // the largest twice
+            for (const float reach : {0.0F, 1.0F}) {
+                const auto                                    got   = listed(values, reach);
+                const auto                                    found = numberIn(got);
+                std::vector<std::pair<std::uint32_t, float>>  pairs;
+                for (std::uint32_t j = 0; j < std::min(found, most); ++j) pairs.emplace_back(std::bit_cast<std::uint32_t>(got[2 + 2 * j]), got[3 + 2 * j]);
+                std::ranges::sort(pairs);
+                bool        sound = true;
+                std::size_t near  = 0;
+                for (const auto& [place, v] : pairs) sound = sound && place < count && values[place] == v && v >= peak - reach - 0.02F;
+                for (const float v : values) near += v >= peak - reach ? 1 : 0;
+                const auto kept = static_cast<std::size_t>(std::ranges::count_if(pairs, [&](const auto& p) { return p.second >= peak - reach; }));
+                expect(sound && std::ranges::adjacent_find(pairs, {}, &std::pair<std::uint32_t, float>::first) == pairs.end(), "each value listed is one of the largest, once");
+                expect(found > most ? near + 16 > most : kept == near, "and none of them is missing, unless there are too many");
+            }
+        }
+    expect(numberIn(listed(std::vector<float>(2000, 1.5F), 0)) == 2000, "more than the room is told");
+    expect(numberIn(listed({-0.0F, 0.0F, -1.0F}, 0)) == 2, "the two zeros are equal");
+    for (const float odd : {std::numeric_limits<float>::quiet_NaN(), std::numeric_limits<float>::infinity(), -std::numeric_limits<float>::infinity()}) {
+        std::vector<float> values(3000, 1.0F);
+        values[1700] = odd;
+        expect(numberIn(listed(values, 0)) > most, "a value that is not finite leaves the choice to who reads them all");
+    }
+}
+
 /// Programs that are submitted and waited for apart: each ticket gives its own downloads, when waited for and not before.
 void tickets(lm::compute::Device& device) {
     device.reserveWorkingMemory(64);
@@ -1443,6 +1491,12 @@ const Scenario gpuChainedSteps{"The steps of a GPU program see what the steps be
 const Scenario gpuRoundingByBlocks{"A GPU program rounds to FP8 as the CPU does whatever the size of the blocks", [] {
     given("values of many magnitudes in blocks of 4 to 2,560", [] {
         then("the values, the codes and the scales are the same", [] { onEveryAdapter(roundingByBlocks); });
+    });
+}};
+
+const Scenario gpuShortlists{"A GPU lists the values near the largest one, or tells that they are too many", [] {
+    given("values of every sign, some of them equal", [] {
+        then("the list holds all those that are near enough", [] { onEveryAdapter(shortlists); });
     });
 }};
 

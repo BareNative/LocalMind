@@ -717,6 +717,35 @@ const Scenario likelihood{"The probability of the most likely token is that of t
     });
 }};
 
+const Scenario drawnFromTheBest{"A token is drawn from the best logits as from all of them", [] {
+    given("logits with equal ones among the best, and the options of several requests", [] {
+        then("the candidates, their weights and their order are the same", [] {
+            std::mt19937                    random(3);
+            std::normal_distribution<float> value(0.0F, 3.0F);
+            std::vector<float>              logits(5000);
+            for (auto& l : logits) l = std::round(value(random) * 8) / 8;
+            logits[4000] = logits[1200] = *std::ranges::max_element(logits) + 0.5F;
+            for (const float temperature : {0.0F, 0.3F, 1.0F})
+                for (const float minP : {0.005F, 0.2F, 1.0F})
+                    for (const float topP : {0.9F, 1.0F}) {
+                        lm::engine::SamplingOptions options;
+                        options.temperature = temperature, options.minP = minP, options.topP = topP;
+                        const auto reach = lm::engine::reachOf(options);
+                        if (!reach) return expect(false, "these options bound how far a token may be");
+                        std::vector<std::pair<std::int32_t, float>> some;
+                        for (std::size_t i = 0; i < logits.size(); ++i)
+                            if (logits[i] >= logits[1200] - *reach - 0.5F) some.emplace_back(static_cast<std::int32_t>(i), logits[i]);   // some too many
+                        const auto all = lm::engine::distribution(logits, options), best = lm::engine::distribution(some, options);
+                        expect(all.candidates == best.candidates && all.total == best.total && all.greedy == best.greedy, "the same distribution");
+                        expect(all.candidates.front().second == 1200 || temperature > 0, "the first of the largest when greedy");
+                    }
+            lm::engine::SamplingOptions open;
+            open.minP = 0;
+            expect(!lm::engine::reachOf(open), "without a smallest probability, every token may be drawn");
+        });
+    });
+}};
+
 const Scenario acceptanceRule{"The acceptance rule keeps the distribution of the trunk", [] {
     given("logits of the trunk and of a drafter that disagree, filtered as a request asks", [&] {
         then("a token drawn from the drafter and judged by the rule is distributed as one drawn from the trunk", [&] {

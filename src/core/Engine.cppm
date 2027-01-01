@@ -13,6 +13,7 @@ module;
 #include <cstdint>
 #include <functional>
 #include <memory>
+#include <optional>
 #include <random>
 #include <span>
 #include <stdexcept>
@@ -133,6 +134,8 @@ struct SamplingOptions {
     std::uint32_t repeatLength = 4;
     /// Judges every proposal of the drafter, even one that will probably be refused: for the tests, as it costs time.
     bool draftUnlikely = false;
+    /// Reads the scores of the whole vocabulary after each pass, even where the device can list the few that matter: for the tests.
+    bool wholeScores = false;
     /// Threads of the CPU kernels while the prompt is read; 0: those of the rest. What is computed does not change.
     unsigned      promptThreads = 0;
     /// For tests, with temperature 0: may replace what the drafter proposed before the trunk judges it. Repeats are then not proposed.
@@ -170,6 +173,7 @@ struct Stats {
     // Programs that computed whole tokens on the device: one per token when the router never asked for an expert it lacked.
     std::uint64_t tokenPrograms = 0;
     std::uint64_t programsAhead = 0;   // of them, those recorded while the device computed the token or the pass before
+    std::uint64_t listedScores  = 0;   // tokens of the passes whose best scores alone were read from the device
     // Sparse attention: bytes of the attention cache (FP8 keys, values and indexer keys), selections made by the indexer
     // (only when the context is longer than dsa.topk), and those that were not topK distinct cached positions.
     std::uint64_t attentionCacheBytes = 0, indexerRuns = 0, selectionFaults = 0;
@@ -203,6 +207,10 @@ struct Distribution {
 };
 
 Distribution distribution(const std::vector<float>& logits, const SamplingOptions& options);
+/// The same from some of the logits, each after its token, in increasing order of the tokens: at least all those within reachOf() of the largest.
+Distribution distribution(std::span<const std::pair<std::int32_t, float>> some, const SamplingOptions& options);
+/// How far below the largest logit a token may still be drawn; none: however far it is.
+std::optional<float> reachOf(const SamplingOptions& options);
 /// The place of the largest value, the first of them: what a search from first to last finds, where a NaN is larger than nothing, but many at a time.
 std::size_t  placeOfLargest(std::span<const float> values);
 /// The probability of the most likely token, to a few millionths: what the drafter goes on or stops by, once per proposal.
