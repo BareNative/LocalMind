@@ -146,6 +146,7 @@ void usage() {
               "  --bench                        run the throughput probes (memory, PCIe, SSD), print them and exit\n"
               "  --local                        print the local models and their placement and exit\n"
               "  --inspect <owner/name>         print the content and the placement of a hub repository and exit\n"
+              "  --suggest                      print the models proposed for this machine, the best suited first, and exit\n"
               "  --settings [owner/name]        print the settings of speed and memory as JSON and exit; with a model, what each is for it\n"
               "  --choose <owner/name> <id>=<value>   keep a setting chosen by hand for a model (<id>=auto: back to automatic; reset: all of them)");
     usageOfSettings();
@@ -315,6 +316,10 @@ int main(int argc, char** argv) {
                 std::fprintf(stderr, "localmind: --gpu: %s\n", problem.c_str());
                 return 2;
             }
+        }
+        else if (a == "--suggest") {
+            oneShot          = "suggest";
+            oneShotArguments = "{}";
         }
         else if (a == "--inspect") {
             oneShot          = "inspect";

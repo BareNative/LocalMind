@@ -97,6 +97,8 @@ ModelCloud modelCloud(double layer, double opened, double serial);
 ///   local                                      models on this machine, each with its placement plan
 ///   inspect   {repository, contextTokens, drafter, vision}
 ///                                              repository content and placement, here and on reference machines
+///   suggest   {contextTokens, drafter}         the models proposed for this machine, the best suited first (lm.suggest, docs/adr/0202):
+///                                              {models: [...], missing: how many the hub said nothing of}
 ///   download  {repository}   /   cancel {repository}
 ///   settings  {repository}                     every setting of speed and memory: {settings: [{id, label, type, results, default,
 ///                                              choices, reload, ..., unavailable, manual, value, source, why, effects,

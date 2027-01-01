@@ -156,6 +156,7 @@ build/localmind --headless           # serveur seul : ouvrir http://127.0.0.1:90
 build/localmind --probe              # inventaire matériel en JSON
 build/localmind --bench              # sondes de débit
 build/localmind --inspect mistralai/NemoChonk-Nano-95B-A7B-Preview    # contenu et placement d'un dépôt
+build/localmind --suggest                                             # les modèles proposés pour cette machine
 build/localmind --run mistralai/NemoChonk-Nano-95B-A7B-Preview --prompt "Bonjour" --effort low
 build/localmind --run mistralai/NemoChonk-Nano-95B-A7B-Preview --image photo.jpg --prompt "Que montre cette image ?"
 ```

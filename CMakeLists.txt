@@ -111,6 +111,7 @@ target_sources(localmind_core
         src/core/Quality.cppm
         src/core/Optimise.cppm
         src/core/Score.cppm
+        src/core/Suggest.cppm
         src/core/ReadBench.cppm
         src/core/ReadCaps.cppm
         src/core/ReadSchedule.cppm
@@ -282,6 +283,7 @@ if(LOCALMIND_BUILD_TESTS)
         tests/QualityTests.cpp
         tests/OptimiseTests.cpp
         tests/ScoreTests.cpp
+        tests/SuggestTests.cpp
         tests/TokenizerTests.cpp
         tests/ImageTests.cpp
         tests/VisionTests.cpp
