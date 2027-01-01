@@ -266,13 +266,13 @@ namespace {
     }
 
     /// What the engine may take of a unified memory: what the plan found available, less what stays on the host (the
-    /// embedding table and the expert arena). The result never exceeds a limit the caller gave the plan. 0, no cap, on the CPU alone and on an adapter with a memory of its own.
+    /// embedding table when the plan counts it, and the expert arena). The result never exceeds a limit the caller gave the plan. 0, no cap, on the CPU alone and on an adapter with a memory of its own.
     std::uint64_t deviceLimit(Services& s, const model::ModelInfo& info, const plan::Plan& placement, int gpu, std::uint64_t arenaBytes) {
         if (gpu < 0 || !s.machineOn(gpu).unified) return 0;
         // And what the plan charges to the pool that the engine does not count against its own budget.
         // The attention cache of a mixture read by the dense engine is on the host, and its experts would take the room of it.
         const bool          mixture = info.architecture.family == model::Family::mistralMixture;
-        const std::uint64_t host    = (mixture ? plan::reservedOnHost(placement, info) : info.weights.embeddingBytes + arenaBytes) + compute::transferBytes;
+        const std::uint64_t host    = (mixture ? plan::reservedOnHost(placement, info) : (placement.embeddingsHeld ? info.weights.embeddingBytes : 0) + arenaBytes) + compute::transferBytes;
         const std::uint64_t pool = placement.ramBudget > host ? placement.ramBudget - host : 1;   // 1: nothing fits, which 0 would not say
         return std::min(pool, std::max<std::uint64_t>(placement.vramBudget, 1));   // vramBudget holds the caller's limit
     }

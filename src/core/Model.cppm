@@ -76,6 +76,7 @@ struct WeightSummary {
     std::uint64_t trunkBytes = 0;          // as stored
     std::uint64_t trunkCompactBytes = 0;   // trunk with its fake-quantised BF16 matrices packed as FP8 (1 byte / weight)
     std::uint64_t headBytes = 0, embeddingBytes = 0, visionBytes = 0;
+    std::uint64_t trunkRoundableBytes = 0, headRoundableBytes = 0;   // of trunkCompactBytes and headBytes, the BF16 matrices a device may round (docs/adr/0120); 0 before the tensors are known
     std::uint64_t drafterTrunkBytes = 0, drafterExpertBytes = 0;
     std::uint64_t drafterTrunkCompactBytes = 0;   // as trunkCompactBytes, for the drafter's own matrices
     std::uint64_t expertBytes = 0;         // all routed experts

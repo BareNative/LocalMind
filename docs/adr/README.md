@@ -203,3 +203,4 @@ qui suit les choix existants n'en demande pas.
 | [0182](0182-mesurer-les-matrices-cooperatives.md) | Mesurer les matrices coopératives avant de les employer | proposée |
 | [0183](0183-donner-plus-de-place-aux-copies-des-prompts-courts.md) | Donner plus de place aux copies des prompts courts | proposée |
 | [0184](0184-lire-d-abord-ce-que-les-passes-attendent.md) | Lire d'abord ce que les passes attendent | proposée |
+| [0190](0190-compter-le-tronc-arrondi-en-memoire-unifiee.md) | En mémoire unifiée, compter le tronc à sa taille arrondie et lui donner la place | proposée |
