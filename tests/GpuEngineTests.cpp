@@ -607,7 +607,7 @@ void conversationsHeld(const lm::model::ModelInfo& info, const Adapter& gpu) {
     options.drafter              = true;
     options.missingExperts       = lm::engine::MissingExperts::inPlace;
     options.expertArenaBytes     = std::uint64_t{1} << 24;
-    options.deviceCachePositions = 200;   // the conversations fit in them, but each outgrows its first part
+    options.deviceCachePositions = 240;   // what the two longest texts take: no row to spare at the end, and each outgrows its first part
     const auto engine            = loadAsAsked(info, options);
     std::printf("%s: %d positions for the conversations\n", gpu.name.c_str(), static_cast<int>(engine->description()["cachePositions"].asNumber(0)));
     conversationsInTurns(*engine);

@@ -1160,7 +1160,7 @@ namespace {
         std::vector<Group>                      sharing;
         std::vector<std::size_t>                sharingOf;
         /// Shares the rows of the attention caches of the device: to each conversation those it fills and an equal part of the others.
-        void                                    shareRows();
+        void                                    shareRows(std::size_t needing = SIZE_MAX, std::size_t tokens = 0);
         /// Shares them again when the conversation in use is about to fill its part.
         void                                    makeRowsFor(std::size_t tokens) { makeRowsFor(inUse, tokens); }
         void                                    makeRowsFor(std::size_t number, std::size_t tokens);
@@ -2277,7 +2277,7 @@ namespace {
         std::swap(drafter->cachedFor, with.cachedFor);
     }
 
-    void NemoChonk::shareRows() {
+    void NemoChonk::shareRows(std::size_t needing, std::size_t tokens) {
         if (deviceCapacity == 0) return;
         forgetProgramsAhead();
         const auto   filledBy = [&](std::size_t number) { return number == inUse ? fed.size() : conversations[number]->fed.size(); };
@@ -2288,12 +2288,14 @@ namespace {
         std::vector<bool> holds(numbers, false);
         for (std::size_t n = 0; n < numbers; ++n)
             if (open(n) && filled + filledBy(n) <= deviceCapacity) holds[n] = true, filled += filledBy(n), ++holders;
-        const std::size_t share = holders > 0 ? (deviceCapacity - filled) / holders : 0;
+        // What the next pass writes comes first: an equal share of the last rows may be less.
+        const std::size_t asked = needing < numbers && holds[needing] && filled + tokens <= deviceCapacity ? tokens : 0;
+        const std::size_t share = holders > 0 ? (deviceCapacity - filled - asked) / holders : 0;
         std::size_t       first = 0;
         for (std::size_t n = 0; n < numbers; ++n) {
             if (!open(n)) continue;
             Rows&      rows = n == inUse ? rowsHere : conversations[n]->rows;
-            const Rows now{.first = first, .room = holds[n] ? filledBy(n) + share : 0};
+            const Rows now{.first = first, .room = holds[n] ? filledBy(n) + share + (n == needing ? asked : 0) : 0};
             if (now.first != rows.first || now.room == 0) {   // the host holds every row: they are sent again where they are looked for
                 if (n == inUse)
                     for (Block* b : cachedBlocks()) b->deviceRows = 0;
@@ -2311,9 +2313,11 @@ namespace {
         std::size_t filled = fed.size();
         for (const auto& c : conversations)
             if (c) filled += c->fed.size();   // nothing in the entry of the one in use
-        // The conversations behind this one are sent again: not for a few rows, which would have to be found again at the next token.
+        // The conversations behind this one are sent again: not for a few rows, which would have to be found again at the next token, unless this
+        // pass does not fit without them. The host would attend for it, with other roundings than those of a conversation alone.
         const std::size_t worthMoving = std::max<std::size_t>(deviceCapacity / 128, 4);
-        if (filled <= deviceCapacity && read + (deviceCapacity - filled) / openConversations() >= room + worthMoving) shareRows();
+        const bool        worth       = filled <= deviceCapacity && read + (deviceCapacity - filled) / openConversations() >= room + worthMoving;
+        if (worth || (read + tokens > room && filled + tokens <= deviceCapacity)) shareRows(number, tokens);
     }
 
     void NemoChonk::copyRecurrent(std::vector<float>& into) const {
