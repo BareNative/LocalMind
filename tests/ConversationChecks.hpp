@@ -5,7 +5,7 @@
 // LocalMind — tests
 // Role: Reads several conversations in turns on one engine, and expects of each what it gives alone.
 // Thread: main thread | Alloc: heap
-// LLM: Include it after the imports (lm.engine, lm.tokenizer) and the using directive of the BDD framework; the turns have to mix tokens read alone, together, taken back and drafted
+// LLM: Include it after the imports (lm.engine, lm.tokenizer) and the using directive of the BDD framework, and every standard header it uses before them (MSVC rejects them later); the turns have to mix tokens read alone, together, taken back and drafted
 
 #pragma once
 
