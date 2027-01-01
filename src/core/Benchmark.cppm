@@ -67,6 +67,9 @@ struct Hooks {
     std::function<void(double fraction, const std::string& stage)> progress;
     std::function<bool()>                                          cancelled;
     std::function<bool()>                                          evict;   // drops the model from the page cache; false: could not
+    /// What the prompt in progress shows, in tokens per second, for a display: a few times a second at most; 0: nothing new about that one.
+    /// No measurement is made of it.
+    std::function<void(double promptRate, double generationRate)>  speeds = {};
 };
 
 /// The speeds of the first measured run of a configuration: true drops it without the other runs, clearly beaten as it is.
@@ -261,7 +264,7 @@ namespace {
     /// Every prompt, each as a conversation of its own, from the same state of the caches. `around(p, false)` is called
     /// before prompt p and `around(p, true)` after it.
     bool readPrompts(engine::Engine& engine, const Level& level, const engine::SamplingOptions& sampling, const std::function<bool()>& cancelled, const std::function<void()>& step, Run& out,
-                     const std::function<void(std::size_t, bool)>& around = {}) {
+                     const std::function<void(std::size_t, bool)>& around = {}, const std::function<void(double, double)>& speeds = {}) {
         engine.restartCaches();
         for (std::size_t p = 0; p < level.prompts.size(); ++p) {
             const auto& prompt = level.prompts[p];
@@ -269,16 +272,17 @@ namespace {
             engine.reset();
             auto& ids = out.outputs.emplace_back();
             const double asked = util::seconds();
-            double       last  = asked;
+            double       last  = asked, began = asked, told = asked;   // `began`: the first token
             ChatMessage message{"user", prompt.text};
             if (prompt.picture) message.parts = {{prompt.text, {}}, {{}, prompt.picture}};
             if (around) around(p, false);
             const auto stats = engine.generate({message}, sampling, [&](const engine::TokenEvent& event) {
                 const double now = util::seconds();
-                if (ids.empty()) out.firstToken.push_back(now - asked);
+                if (ids.empty()) out.firstToken.push_back(now - asked), began = now;
                 else out.gaps.push_back(now - last);
                 last = now;
                 ids.push_back(event.id);
+                if (speeds && now > began && now - told > 0.25) told = now, speeds(0, static_cast<double>(ids.size() - 1) / (now - began));
                 return true;
             });
             if (around) around(p, true);
@@ -296,6 +300,9 @@ namespace {
             out.drafted += stats.draftedTokens;
             out.accepted += stats.acceptedTokens;
             out.draftSeconds += stats.draftSeconds;
+            if (speeds)
+                speeds(stats.promptSeconds > 0 ? static_cast<double>(stats.promptTokens - stats.reusedTokens) / stats.promptSeconds : 0,
+                       stats.generationSeconds > 0 ? static_cast<double>(stats.generatedTokens) / stats.generationSeconds : 0);
             step();
         }
         return true;
@@ -373,6 +380,7 @@ Json Session::read(const settings::Values& values, std::size_t tokens, double lo
                 break;
             }
             longLength = static_cast<double>(stats.promptTokens - stats.reusedTokens);
+            if (hooks.speeds && stats.promptSeconds > 0) hooks.speeds(longLength / stats.promptSeconds, 0);
             if (r < warmups) continue;
             waited = std::max(waited, first);
             if (stats.promptSeconds > 0) rates.push_back(longLength / stats.promptSeconds);
@@ -431,7 +439,7 @@ Json Session::measure(const settings::Values& values, const Hopeless& hopeless) 
             Run        run;
             const auto stage = warm ? "warm-up" : "run " + std::to_string(r - level.warmups + 1) + "/" + std::to_string(level.runs);
             tell(stage);
-            if (!readPrompts(engine, level, sampling, hooks.cancelled, [&] { ++done, tell(stage); }, run)) {
+            if (!readPrompts(engine, level, sampling, hooks.cancelled, [&] { ++done, tell(stage); }, run, {}, hooks.speeds)) {
                 stopped = true;
                 return {};
             }

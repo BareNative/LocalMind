@@ -12,6 +12,7 @@ module;
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
+#include <functional>
 #include <stdexcept>
 #include <string>
 #include <utility>
@@ -66,6 +67,8 @@ const char* nameOf(settings::Use use) {
     return use == settings::Use::prompt ? "Lecture du prompt" : use == settings::Use::generation ? "Génération" : "Échange type";
 }
 
+const char* nameOfUse(settings::Use use) { return use == settings::Use::prompt ? "prompt" : use == settings::Use::generation ? "generation" : "both"; }
+
 /// Why `candidate`, measured against `current` whose value is `over`, was not kept: what clearlyFaster() found missing.
 std::string whyNot(const Json& candidate, const Json& current, settings::Use use, const std::string& over) {
     const Time a = timeOf(candidate, use), b = timeOf(current, use);
@@ -119,20 +122,68 @@ settings::Values applied(const Json& measured, const settings::Values& asked, bo
     return out;
 }
 
+/// Told each step of a search as it is taken, as an object with its `step`:
+///   first       {prompt, generation (tokens per second), planned: [{id, values}]}: measured with nothing tried yet, and what may be tried
+///   planned     {planned}: the same once a value was kept, which opens some values and closes others
+///   again       {id, value}: the value in use is measured on a long prompt, which those of this setting are compared on
+///   trying      {id, value, over}
+///   tried       the same, `use`, `gain` and the members of `effects`, with `speeds: {prompt, generation}` of what is kept from now on, when it is this value
+///   unmeasured  {id, value, over, reason}
+using Observer = std::function<void(const Json& step)>;
+
+/// The steps told so far as one document, for who joins in the middle: {planned, first: {prompt, generation}, best: the same, current: the last
+/// `again` or `trying` while it is being measured, else null, steps: what came out of each value, in order}.
+class Followed {
+public:
+    void operator()(const Json& step) {
+        const auto kind = step["step"].asString();
+        if (kind == "first") {
+            const Json speeds = Json::object().set("prompt", step["prompt"]).set("generation", step["generation"]);
+            state.set("planned", step["planned"]).set("first", speeds).set("best", speeds);
+        }
+        else if (kind == "planned") state.set("planned", step["planned"]);
+        else if (kind == "trying" || kind == "again") state.set("current", step);
+        else {
+            Json steps = state["steps"];
+            steps.push(step);
+            state.set("current", Json()).set("steps", std::move(steps));
+            if (step["kept"].asBool(false)) state.set("best", step["speeds"]);
+        }
+    }
+    const Json& document() const { return state; }
+
+private:
+    Json state = Json::object().set("planned", Json::array()).set("first", Json()).set("best", Json()).set("current", Json()).set("steps", Json::array());
+};
+
 /// Measures what LocalMind does with the `fixed` settings, then the other values of each setting in the order of the list, keeping
 /// each one that is clearly faster than what was kept so far; a fixed setting is not tried. `configurations` receives every
 /// result. Returns the choice:
 /// {values: {id: value}, why: {id: {value, over, use, gain, reason}}, effects: {id: [{value, over, prompt, generation
 /// (speed ratios), ramBytes, vramBytes (differences), promptTokens, promptTokensPerSecond, diverged, kept, reason}]}, unmeasured: {id: [{value, reason}]} (what failed or
 /// could not run), under: {id: value, fixed: {id: value}}}, or null when nothing could be
-/// measured or the search was cancelled.
-Json search(bench::Session& session, const settings::Context& context, const settings::Values& fixed, Json& configurations) {
+/// measured or the search was cancelled. `observe` is told each step, and changes none.
+Json search(bench::Session& session, const settings::Context& context, const settings::Values& fixed, Json& configurations, const Observer& observe = {}) {
     settings::Values chosen = fixed, found;
     Json             why = Json::object(), effects = Json::object(), unmeasured = Json::object();
     Json             best = session.measure(chosen);
     if (best.isNull()) return {};
     configurations.push(best);
     if (best.contains("error")) return {};
+    const auto speedsOf = [](const Json& result) {
+        return Json::object().set("prompt", result["promptTokensPerSecond"]["median"]).set("generation", result["tokensPerSecond"]["median"]);
+    };
+    const auto planned = [&] {
+        Json planned = Json::array();
+        for (const auto& setting : settings::all()) {
+            if (fixed.has(setting.id) || !settings::unavailable(setting, context, chosen).empty()) continue;
+            Json values = Json::array();
+            for (auto& value : settings::candidates(setting, context, best["inUse"]["device"])) values.push(std::move(value));
+            if (!values.items().empty()) planned.push(Json::object().set("id", std::string(setting.id)).set("values", std::move(values)));
+        }
+        return planned;
+    };
+    if (observe) observe(speedsOf(best).set("step", "first").set("planned", planned()));
     for (const auto& setting : settings::all()) {
         const std::string id(setting.id);
         if (fixed.has(id)) continue;
@@ -155,7 +206,9 @@ Json search(bench::Session& session, const settings::Context& context, const set
             }
             settings::Values trial = chosen;
             trial.set(id, candidate);
+            const auto step = [&](const char* kind) { return Json::object().set("step", kind).set("id", id).set("value", candidate).set("over", current); };
             if (reading > 0 && longer.isNull()) {
+                if (observe) observe(Json::object().set("step", "again").set("id", id).set("value", current));
                 // A long prompt is read faster than the short ones, which set the first length: it is set again from the speed it shows.
                 for (int round = 0; round < 3 && reading < mostReading; ++round) {
                     const Json tried = session.read(chosen, reading, 0, true);
@@ -170,6 +223,7 @@ Json search(bench::Session& session, const settings::Context& context, const set
             }
             const Json& against = reading > 0 ? longer : best;
             const Time  before  = timeOf(against, setting.use);
+            if (observe) observe(step("trying"));
             Json        result  = reading > 0 ? session.read(trial, reading, longer["waitedSeconds"].asNumber() * 1.25)
                                               : session.measure(trial, [&](double promptRate, double generationRate) {
                                                     const double now = seconds(setting.use, promptRate, generationRate);
@@ -181,6 +235,7 @@ Json search(bench::Session& session, const settings::Context& context, const set
                 Json list = unmeasured.contains(id) ? unmeasured[id] : Json::array();
                 list.push(Json::object().set("value", candidate).set("reason", reason));
                 unmeasured.set(id, std::move(list));
+                if (observe) observe(step("unmeasured").set("reason", reason));
             };
             if (result.contains("error")) {
                 without("Échec : " + result["error"].asString());
@@ -216,32 +271,34 @@ Json search(bench::Session& session, const settings::Context& context, const set
                     const double now = result[figure]["median"].asNumber(), then = against[figure]["median"].asNumber();
                     return now > 0 && then > 0 ? Json(now / then) : Json();
                 };
+                const auto measured = [&](Json effect) {
+                    return effect.set("prompt", ratio("promptTokensPerSecond"))
+                        .set("generation", ratio("tokensPerSecond"))
+                        .set("ramBytes", result["peakRamBytes"].asNumber() - against["peakRamBytes"].asNumber())
+                        .set("vramBytes", result["vramBytes"].asNumber() - against["vramBytes"].asNumber())
+                        .set("promptTokens", result["promptTokens"])
+                        .set("promptTokensPerSecond", result["promptTokensPerSecond"]["median"])
+                        .set("diverged", result["divergences"].isArray() && !result["divergences"].items().empty())
+                        .set("kept", kept)
+                        .set("reason", reason);
+                };
+                if (observe) observe(measured(step("tried")).set("use", nameOfUse(setting.use)).set("gain", gain).set("speeds", kept ? speedsOf(reading > 0 ? again : result) : Json()));
                 Json list = effects.contains(id) ? effects[id] : Json::array();
-                list.push(Json::object()
-                              .set("value", candidate)
-                              .set("over", current)
-                              .set("prompt", ratio("promptTokensPerSecond"))
-                              .set("generation", ratio("tokensPerSecond"))
-                              .set("ramBytes", result["peakRamBytes"].asNumber() - against["peakRamBytes"].asNumber())
-                              .set("vramBytes", result["vramBytes"].asNumber() - against["vramBytes"].asNumber())
-                              .set("promptTokens", result["promptTokens"])
-                              .set("promptTokensPerSecond", result["promptTokensPerSecond"]["median"])
-                              .set("diverged", result["divergences"].isArray() && !result["divergences"].items().empty())
-                              .set("kept", kept)
-                              .set("reason", reason));
+                list.push(measured(Json::object().set("value", candidate).set("over", current)));
                 effects.set(id, std::move(list));
             }
             if (!kept) continue;
             why.set(id, Json::object()
                             .set("value", candidate)
                             .set("over", current)
-                            .set("use", setting.use == settings::Use::prompt ? "prompt" : setting.use == settings::Use::generation ? "generation" : "both")
+                            .set("use", nameOfUse(setting.use))
                             .set("gain", gain)
                             .set("reason", reason));
             chosen = std::move(trial);
             found.set(id, candidate);
             if (reading > 0) best = std::move(again), longer = std::move(result);
             else best = std::move(result);
+            if (observe) observe(Json::object().set("step", "planned").set("planned", planned()));
         }
     }
     Json under = Json::object();

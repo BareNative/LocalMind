@@ -128,7 +128,10 @@ ModelCloud modelCloud(double layer, double opened, double serial);
 ///   benchmark {repository, level: "quick"|"thorough", configurations: [{id: value}], assignments: ["id=value"], reference, optimise}
 ///                                              measures each configuration with a fixed set of prompts, after the reference one
 ///                                              (CPU, no multi-token prediction) unless reference is false; progress comes with
-///                                              the telemetry ({benchmark: {repository, fraction, stage, expectedSeconds}}). The
+///                                              the telemetry ({benchmark: {repository, level, optimise, fraction, stage,
+///                                              elapsedSeconds, expectedSeconds, live: {prompt, generation} (tokens per second of what
+///                                              is being measured, as far as it is known), search (lm.optimise, Followed: what is
+///                                              tried, what came out, the speeds of what is kept)}}). The
 ///                                              loaded model is put away meanwhile and requests are refused. With optimise, the
 ///                                              fastest settings are searched and kept as `choice`, which later loads apply under
 ///                                              what they ask; `settings` then says which values come from it (`measured`)

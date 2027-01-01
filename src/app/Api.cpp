@@ -1234,12 +1234,24 @@ namespace {
             }
         } running{s};
         s.stopBenchmark  = false;
-        const auto tell  = [&](double fraction, const std::string& stage) {
+        const double began = util::seconds();
+        {
+            const std::scoped_lock lock(s.mutex);
+            s.benchmarkState = Json::object().set("repository", repository).set("level", levelName).set("optimise", optimising).set("expectedSeconds", expected).set("live", Json::object());
+        }
+        const auto tell = [&](double fraction, const std::string& stage) {
             {
                 const std::scoped_lock lock(s.mutex);
-                s.benchmarkState = Json::object().set("repository", repository).set("fraction", fraction).set("stage", stage).set("expectedSeconds", expected);
+                s.benchmarkState.set("fraction", fraction).set("stage", stage).set("elapsedSeconds", util::seconds() - began);
             }
             if (told) told(fraction, stage);
+        };
+        const auto speeds = [&](double promptRate, double generationRate) {
+            const std::scoped_lock lock(s.mutex);
+            Json                   live = s.benchmarkState["live"];
+            if (promptRate > 0) live.set("prompt", promptRate);
+            if (generationRate > 0) live.set("generation", generationRate);
+            s.benchmarkState.set("live", std::move(live));
         };
         tell(0, "waiting for the model to be free");
         const Wanted           wanted(s);
@@ -1329,19 +1341,25 @@ namespace {
             return result;
         }
         if (optimising) {
-            bench::Session session(level, load, {tell, stop}, configurations.size() + searched);
+            bench::Session session(level, load, {tell, stop, {}, speeds}, configurations.size() + searched);
             Json           measured = Json::array();
             for (const auto& values : configurations) {   // the reference first, for the divergences
                 Json one = session.measure(values);
                 if (one.isNull()) break;
                 measured.push(std::move(one));
             }
-            Json choice = session.cancelled() ? Json() : optimise::search(session, context, asked.empty() ? settings::Values{} : asked.front(), measured);
+            optimise::Followed followed;
+            const auto         observe = [&](const Json& step) {
+                followed(step);
+                const std::scoped_lock lock(s.mutex);
+                s.benchmarkState.set("search", followed.document()).set("live", Json::object());   // the speeds that come next are those of another value
+            };
+            Json choice = session.cancelled() ? Json() : optimise::search(session, context, asked.empty() ? settings::Values{} : asked.front(), measured, observe);
             result      = session.report(std::move(measured));
             if (!choice.isNull()) result.set("choice", std::move(choice));
         }
         else
-            result = bench::measure(configurations, level, load, {tell, stop});
+            result = bench::measure(configurations, level, load, {tell, stop, {}, speeds});
         result.set("repository", repository).set("expectedSeconds", expected).set("reference", reference);
         // Kept when something was measured; the scripted model is not this machine's business.
         const auto& measured = result["configurations"].items();
