@@ -3697,6 +3697,8 @@ const std::uint32_t groupedCoopmatFoursCode[] = {
                 constexpr std::uint32_t asListed = UINT32_MAX;
                 // The cooperative matrices take their inputs in BF16, which holds what the FP8 rounding of the activations leaves and nothing finer.
                 Kernel* const by = step.reordered && quantize && groupedWideStep.pipeline != nullptr ? (pairsExperts() ? groupedFoursStep : groupedWideStep).pipeline : groupedStep.pipeline;
+                // Those of a whole block are in one workgroup, which rounds them before it writes them (docs/adr/0189).
+                const bool rounded = by != groupedStep.pipeline;
                 /// Jobs of one arena; `slot`: where all of them find their expert, if not where the table says.
                 const auto product = [&](bool second, std::uint32_t arena, std::uint32_t first, std::uint32_t some, std::uint32_t slot) {
                     const std::uint32_t rows = second ? latent : hidden, columns = second ? hidden : latent;
@@ -3704,7 +3706,7 @@ const std::uint32_t groupedCoopmatFoursCode[] = {
                         some = std::min(end - first, maxGroupsDown);
                         readsExperts(second ? 1 : 0, 1);
                         bind(recording, by, arena, {rows, columns / 32, at[0] + 3 * first, at[1] + (second ? n : 0), slotsPerArena, slotWords, second ? codeWords + scaleWords1 : 0,
-                                                                      second ? 2 * codeWords + scaleWords1 : codeWords, second ? at[3] : at[2], second ? at[4] : at[3], second, slot});
+                                                                      second ? 2 * codeWords + scaleWords1 : codeWords, second ? at[3] : at[2], second ? at[4] : at[3], second ? 1U : rounded ? 2U : 0U, slot});
                         ++done.steps;
                         launchGroups((rows + 63) / 64, some, 1);
                     }
@@ -3753,7 +3755,7 @@ const std::uint32_t groupedCoopmatFoursCode[] = {
                 if (here > 0) {
                     each(false, 0, here);
                     between();
-                    if (quantize) {
+                    if (quantize && !rounded) {
                         rounding(0, word(here - 1, 1) + word(here - 1, 2));
                         between();
                     }
@@ -3772,7 +3774,7 @@ const std::uint32_t groupedCoopmatFoursCode[] = {
                     };
                     all(false);
                     between();
-                    if (quantize) {
+                    if (quantize && !rounded) {
                         const std::uint32_t firstUse = word(batch.front().first, 1), last = batch.back().first + batch.back().some - 1;
                         rounding(firstUse, word(last, 1) + word(last, 2) - firstUse);
                         between();

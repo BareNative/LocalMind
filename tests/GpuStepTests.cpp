@@ -1608,6 +1608,7 @@ void groupedExperts(lm::compute::Device& device, bool pairs = true, std::vector<
         program.download(outputsAt, expected.data() + t * chosen * latent, chosen * latent);
         device.run(program);
     }
+    std::vector<float> activations;   // of the last products
     /// The first `some` tokens together.
     const auto together = [&](std::uint32_t some, bool backwards = false, Address elsewhere = 0, bool reordered = false) {
         const Address toAt = elsewhere != 0 ? elsewhere : outputsAt;
@@ -1632,6 +1633,8 @@ void groupedExperts(lm::compute::Device& device, bool pairs = true, std::vector<
         program.upload(useBits.data(), usesAt, static_cast<std::uint32_t>(useBits.size()));
         program.groupedProducts(jobBits.data(), static_cast<std::uint32_t>(jobs.size() / 3), jobsAt, usesAt, some * chosen, latentsAt, some, hiddenAt, toAt, some * chosen, reordered);
         program.download(toAt, got.data(), some * chosen * latent);
+        activations.resize(std::size_t{some} * chosen * hidden);
+        program.download(hiddenAt, activations.data(), some * chosen * hidden);
         device.run(program);
         return got;
     };
@@ -1643,6 +1646,11 @@ void groupedExperts(lm::compute::Device& device, bool pairs = true, std::vector<
     const auto reordered = together(tokens, false, 0, true);
     expect(difference(expected.data(), reordered.data(), reordered.size()) < 1e-4, "with sums in the order of the device, the same values within a tolerance");
     if (reorderedBits != nullptr) *reorderedBits = reordered;
+    if (rounded) {   // a product may round them itself, before it writes them (docs/adr/0189)
+        auto again = activations;
+        lm::kernels::fakeQuantFp8(again.data(), again.size(), 32);
+        expect(again == activations && std::ranges::any_of(activations, [](float x) { return x > 0; }), "their activations are rounded to FP8 by blocks of 32, which rounding them again leaves as they are");
+    }
     if (!device.reorderedProducts() || !rounded) expect(reordered == expected, "and the same bits on a device without such products, or for activations that BF16 does not hold");
     for (const std::uint32_t some : {1U, 3U, tokens - 1}) {
         const auto part = together(some, false, 0, true);
