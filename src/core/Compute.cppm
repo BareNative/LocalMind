@@ -482,6 +482,11 @@ public:
     virtual std::uint32_t fourHeadsFrom() const { return 0; }
     /// Sets it for the programs recorded from now on; UINT32_MAX: never.
     virtual void          weighFourHeadsFrom(std::uint32_t) {}
+    /// Whether its sparse attention can hold fewer registers, or load more at once: the same bits, and the device decides which is faster (docs/adr/0193).
+    virtual bool          canHoldFewer() const { return false; }
+    /// Sets it for the programs recorded from now on.
+    virtual void          holdFewer(bool) {}
+    virtual bool          holdsFewer() const { return false; }
     /// How many tokens side by side (Program::indexerScores) it takes for the device to score positions for 64 of them at once, their keys read once:
     /// the same bits, faster when enough tokens share a key (docs/adr/0177). 0: it has no such way.
     virtual std::uint32_t sharedKeysFrom() const { return 0; }

@@ -294,6 +294,7 @@ namespace {
                 .set("pairedExpertsMeasured", Json::object().set("pairsSeconds", decodedByPairs).set("oneByOneSeconds", decodedOneByOne))
                 .set("fourHeadsFrom", device && device->fourHeadsFrom() != UINT32_MAX ? device->fourHeadsFrom() : 0U)
                 .set("sharedKeysFrom", device && device->sharedKeysFrom() != UINT32_MAX ? device->sharedKeysFrom() : 0U)
+                .set("attentionHoldsFewer", device && device->holdsFewer())
                 .set("attentionMeasured", attentionTimes)
                 .set("cooperativeMatrices", device && device->reorderedProducts())
                 .set("matricesMeasured", Json::object().set("matrixSeconds", device ? device->matricesMeasured().first : 0.0).set("otherSeconds", device ? device->matricesMeasured().second : 0.0))
@@ -1292,22 +1293,43 @@ namespace {
         const auto fourHeads = [&](std::uint32_t tokens) { device->weighFourHeadsFrom(tokens); };
         const auto sharing   = [&](std::uint32_t tokens) { device->shareKeysFrom(tokens); };
         const bool weighs = device->fourHeadsFrom() != 0 && !forced("LOCALMIND_FOUR_HEADS_FROM", fourHeads), scores = device->sharedKeysFrom() != 0 && !forced("LOCALMIND_SHARED_KEYS_FROM", sharing);
+        const auto holding = util::env("LOCALMIND_FEW_REGISTERS");
+        if (!holding.empty()) device->holdFewer(holding != "0");
+        const bool holds = device->canHoldFewer() && holding.empty();
         if (!groups() || attentionsOnDevice == 0) return;
         const auto block = std::ranges::find_if(blocks, [](const Block& b) { return !b.recurrent(); });
         if (block == blocks.end()) return;
         const std::uint32_t counts = std::min(64U, u(groupedTokens));
-        if (weighs) {
+        if (weighs || holds) {
             const std::uint32_t      heads = u(g.queryHeads), width = u(g.headDim), positions = u(std::min(g.topK, deviceCapacity));
             const compute::Address   selectedAt = deviceScratch, queriesAt = selectedAt + positions, weighedAt = queriesAt + counts * heads * width, outAt = weighedAt + counts * heads * (positions + 1);
             const std::vector<float> queries(std::size_t{counts} * heads * width, 0.5F);
             std::vector<float>       selected(positions);
             for (std::uint32_t i = 0; i < positions; ++i) selected[i] = std::bit_cast<float>(i);
-            fewestTokens(counts, 8, "attend", [&](compute::Program& program, std::uint32_t tokens, bool begins) {
+            const auto record = [&](compute::Program& program, std::uint32_t tokens, bool begins) {
                 if (begins) program.upload(selected.data(), selectedAt, positions), program.upload(queries.data(), queriesAt, u(queries.size()));
                 for (std::uint32_t t = 0; t < tokens; ++t)
                     program.sparseAttend(queriesAt + t * heads * width, block->keysAt, block->valuesAt, selectedAt, positions, positions, heads, width, weighedAt + t * heads * (positions + 1), outAt + t * heads * width);
                 program.abreast(tokens);
-            }, fourHeads);
+            };
+            if (holds) {   // first: how many tokens it takes to weigh four heads together depends on it
+                constexpr int     repeats = 4;
+                compute::Program  program;
+                for (int again = 0; again < repeats; ++again) record(program, counts, again == 0);
+                const auto usual = device->fourHeadsFrom();
+                if (weighs) fourHeads(1);
+                const auto timed = [&](bool few) {
+                    device->holdFewer(few);
+                    const double began = util::seconds();
+                    device->run(program);
+                    return (util::seconds() - began) / repeats;
+                };
+                const auto times = trials::against([&] { return timed(true); }, [&] { return timed(false); });
+                attentionTimes.push(Json::object().set("step", "registers").set("tokens", counts).set("fewSeconds", times.first).set("manySeconds", times.second));
+                device->holdFewer(times.first <= times.second);   // the same bits either way
+                fourHeads(usual);
+            }
+            if (weighs) fewestTokens(counts, 8, "attend", record, fourHeads);
         }
         if (scores) {
             const std::uint32_t      heads = u(g.indexHeads), width = u(g.indexDim), row = heads * (width + 1);
