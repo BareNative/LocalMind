@@ -69,7 +69,7 @@ la répartition sur trois niveaux de stockage praticable. Il exécute aussi les 
 | Moteur GPU Vulkan : tronc et tête en VRAM, cache d'experts rempli à la demande, experts absents calculés par le CPU | fonctionne sur Radeon (RADV), sur une GeForce RTX 4060 Ti (Windows) et sur un Apple M2 de 16 Go (MoltenVK), sans cache d'experts sur ce dernier ; pas encore essayé sur Intel |
 | Moteur HIP pour les cartes AMD, choisi par `--device-api hip` ([mesures](inference/hip.md)) | facultatif, sous Linux seulement, construit avec `-DLOCALMIND_HIP=ON` ; essayé sur une seule carte, une Radeon AI PRO R9700 ; revient à Vulkan en disant pourquoi quand il ne peut pas servir |
 | Moteur CUDA pour les cartes NVIDIA, choisi par `--device-api cuda` ([mesures](inference/cuda.md)) | facultatif, sous Linux et Windows, construit avec `-DLOCALMIND_CUDA=ON` ; essayé sur une seule carte, une GeForce RTX 4060 Ti ; revient à Vulkan en disant pourquoi quand il ne peut pas servir |
-| Moteur Metal pour les puces Apple, choisi par `--device-api metal` ([mesures](inference/metal.md)) | construit par défaut, à partir de macOS 15 ; essayé sur une seule puce, un M2 ; revient à Vulkan en disant pourquoi quand il ne peut pas servir |
+| Moteur Metal pour les puces Apple, employé par défaut sur elles (`--device-api vulkan` pour l'autre) ([mesures](inference/metal.md)) | construit par défaut, à partir de macOS 15 ; essayé sur une seule puce, un M2 ; revient à Vulkan en disant pourquoi quand il ne peut pas servir |
 | Moteur Direct3D 12 pour Windows, choisi par `--device-api d3d12` ([mesures](inference/d3d12.md)) | construit par défaut sous Windows ; essayé sur une seule carte, une GeForce RTX 4060 Ti ; revient à Vulkan en disant pourquoi quand il ne peut pas servir |
 | Prédiction multi-tokens (MTP) : brouillon de trois tokens jugé par le tronc | fonctionne ; accélère sur CPU, et avec Vulkan sur une carte graphique qui lit tous les experts en RAM ; pas chargée ailleurs ([ADR 0122](adr/0122-charger-le-drafter-a-cote-d-une-carte-qui-lit-tous-les-experts.md), [ADR 0010](adr/0010-charger-le-drafter-la-ou-il-accelere.md), [ADR 0025](adr/0025-mtp-quand-la-carte-ne-garde-qu-une-partie-des-experts.md)) |
 | Niveau SSD : les experts qui ne tiennent pas en RAM sont lus par E/S directes dans une arène en RAM ([ADR 0013](adr/0013-lectures-directes-des-experts.md)) | fonctionne sous Linux, Windows et macOS |
@@ -109,7 +109,7 @@ Mistral 5 Nano, génération gloutonne. Les courses diffèrent par leur longueur
 | --- | --- | --- |
 | Ryzen 9 3900X, 96 Gio, Radeon AI PRO R9700 32 Go (Linux) | 84 à 89 | 256 tokens, environ 7 000 experts en cache sur le GPU, les autres lus en RAM |
 | Core i7-8700, 16 Go, GeForce RTX 4060 Ti 16 Go (Windows) | 3,6 | 100 tokens, environ 2 300 experts en cache sur le GPU, le reste depuis la RAM et le SSD |
-| MacBook Air M2, 16 Go (macOS, MoltenVK) | 0,86 | 200 tokens, 5,8 Go du tronc et de la tête sur le GPU, sans cache d'experts |
+| MacBook Air M2, 16 Go (macOS, Metal) | 2,3 | 200 tokens, tronc et tête sur le GPU (4,3 Go, arrondis sur 8 bits), sans cache d'experts |
 
 ## Pour commencer
 

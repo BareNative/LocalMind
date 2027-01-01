@@ -71,7 +71,7 @@ Die Oberfläche ist derzeit auf Französisch.
 | Vulkan-GPU-Engine: Rumpf und Kopf im VRAM, Experten-Cache bei Bedarf gefüllt, fehlende Experten rechnet die CPU | funktioniert auf Radeon (RADV), auf einer GeForce RTX 4060 Ti (Windows) und auf einem Apple M2 mit 16 GB (MoltenVK), dort ohne Experten-Cache; noch nicht auf Intel erprobt |
 | HIP-Engine für AMD-Karten, gewählt mit `--device-api hip` ([Messungen](inference/hip.md), auf Französisch) | optional, nur unter Linux, gebaut mit `-DLOCALMIND_HIP=ON`; nur auf einer Radeon AI PRO R9700 erprobt; kehrt mit Angabe des Grundes zu Vulkan zurück, wenn sie nicht laufen kann |
 | CUDA-Engine für NVIDIA-Karten, gewählt mit `--device-api cuda` ([Messungen](inference/cuda.md), auf Französisch) | optional, unter Linux und Windows, gebaut mit `-DLOCALMIND_CUDA=ON`; nur auf einer GeForce RTX 4060 Ti erprobt; kehrt mit Angabe des Grundes zu Vulkan zurück, wenn sie nicht laufen kann |
-| Metal-Engine für Apple-Chips, gewählt mit `--device-api metal` ([Messungen](inference/metal.md), auf Französisch) | standardmäßig gebaut, ab macOS 15; nur auf einem M2 erprobt; kehrt mit Angabe des Grundes zu Vulkan zurück, wenn sie nicht laufen kann |
+| Metal-Engine für Apple-Chips, dort der Standard (`--device-api vulkan` für die andere) ([Messungen](inference/metal.md), auf Französisch) | standardmäßig gebaut, ab macOS 15; nur auf einem M2 erprobt; kehrt mit Angabe des Grundes zu Vulkan zurück, wenn sie nicht laufen kann |
 | Direct3D-12-Engine für Windows, gewählt mit `--device-api d3d12` ([Messungen](inference/d3d12.md), auf Französisch) | unter Windows standardmäßig gebaut; nur auf einer GeForce RTX 4060 Ti erprobt; kehrt mit Angabe des Grundes zu Vulkan zurück, wenn sie nicht laufen kann |
 | Multi-Token-Vorhersage (MTP): drei Entwurfstoken, die der Rumpf prüft | funktioniert; schneller auf der CPU und mit Vulkan auf einer Grafikkarte, die alle Experten im RAM liest; sonst nicht geladen ([ADR 0122](adr/0122-charger-le-drafter-a-cote-d-une-carte-qui-lit-tous-les-experts.md), [ADR 0010](adr/0010-charger-le-drafter-la-ou-il-accelere.md), [ADR 0025](adr/0025-mtp-quand-la-carte-ne-garde-qu-une-partie-des-experts.md)) |
 | SSD-Ebene: Experten, die nicht in den RAM passen, werden per Direktzugriff in eine RAM-Arena gelesen ([ADR 0013](adr/0013-lectures-directes-des-experts.md)) | funktioniert unter Linux, Windows und macOS |
@@ -111,7 +111,7 @@ Mistral 5 Nano, Greedy-Erzeugung. Die Läufe unterscheiden sich in Länge und Pr
 | --- | --- | --- |
 | Ryzen 9 3900X, 96 GiB, Radeon AI PRO R9700 32 GB (Linux) | 84 bis 89 | 256 Token, etwa 7.000 Experten im Cache der GPU, die übrigen aus dem RAM gelesen |
 | Core i7-8700, 16 GB, GeForce RTX 4060 Ti 16 GB (Windows) | 3,6 | 100 Token, etwa 2.300 Experten im Cache der GPU, der Rest aus RAM und SSD |
-| MacBook Air M2, 16 GB (macOS, MoltenVK) | 0,86 | 200 Token, 5,8 GB von Rumpf und Kopf auf der GPU, ohne Experten-Cache |
+| MacBook Air M2, 16 GB (macOS, Metal) | 2,3 | 200 Token, Rumpf und Kopf auf der GPU (4,3 GB, auf 8 Bit gerundet), ohne Experten-Cache |
 
 ## Erste Schritte
 

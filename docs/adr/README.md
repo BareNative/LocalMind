@@ -205,3 +205,4 @@ qui suit les choix existants n'en demande pas.
 | [0184](0184-lire-d-abord-ce-que-les-passes-attendent.md) | Lire d'abord ce que les passes attendent | proposée |
 | [0190](0190-compter-le-tronc-arrondi-en-memoire-unifiee.md) | En mémoire unifiée, compter le tronc à sa taille arrondie et lui donner la place | proposée |
 | [0191](0191-calculer-les-matrices-arrondies-par-metal.md) | Calculer les matrices arrondies du tronc par Metal | proposée |
+| [0192](0192-piloter-les-puces-apple-par-metal-par-defaut.md) | Piloter les puces Apple par Metal par défaut | proposée |

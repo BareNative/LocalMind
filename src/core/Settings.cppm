@@ -35,6 +35,12 @@ inline constexpr std::uint32_t defaultDraftTokens   = 3;
 /// For the conversations left for another (docs/adr/0149): one of 100,000 tokens of Mistral 5 Nano takes about 600.
 inline constexpr std::uint32_t defaultKeptMiB = 1024;
 inline constexpr bool          defaultWholeTrunk = true;   // docs/adr/0152
+/// What drives the GPU when nobody chose: Metal on an Apple system, where its kernels support the chip (compute::preferredApi), Vulkan elsewhere (docs/adr/0192).
+#if defined(__APPLE__)
+inline constexpr const char* defaultDeviceApi = "metal";
+#else
+inline constexpr const char* defaultDeviceApi = "vulkan";
+#endif
 /// Tokens copied at once from an earlier passage: with the one they follow, a pass of eight, as many as share a read of the weights (docs/adr/0146).
 inline constexpr std::uint32_t mostRepeatTokens = 7;
 inline constexpr std::uint32_t maxRowsPerGroup      = 64;   // compute::maxRowsPerGroup
@@ -91,10 +97,10 @@ const std::vector<Setting>& all() {
         s.push_back({.id = "device", .label = "Périphérique de calcul", .description = "Le GPU qui garde le tronc et calcule ses produits, ou le processeur seul.",
                      .type = Type::device, .results = Results::tolerance, .part = Part::gpu, .fallback = {}, .needsGpu = true,
                      .flag = "device", .flagHelp = "cpu, or the Vulkan index of the adapter (default: the one the planner chose)"});
-        s.push_back({.id = "deviceApi", .label = "API du GPU", .description = "Ce qui pilote le GPU : Vulkan, CUDA pour une carte NVIDIA, HIP pour une carte AMD avec ROCm, Metal pour une puce Apple, ou Direct3D 12 sous Windows. Si l'API choisie ne peut pas, Vulkan calcule et la raison est affichée.",
-                     .type = Type::choice, .results = Results::tolerance, .part = Part::gpu, .fallback = "vulkan", .choices = {"vulkan", "cuda", "hip", "metal", "d3d12"}, .needsGpu = true,
+        s.push_back({.id = "deviceApi", .label = "API du GPU", .description = "Ce qui pilote le GPU : Vulkan, CUDA pour une carte NVIDIA, HIP pour une carte AMD avec ROCm, Metal pour une puce Apple, ou Direct3D 12 sous Windows. Sans choix : Metal sur une puce Apple qu'il sait employer, Vulkan ailleurs. Si l'API choisie ne peut pas, Vulkan calcule et la raison est affichée.",
+                     .type = Type::choice, .results = Results::tolerance, .part = Part::gpu, .fallback = defaultDeviceApi, .choices = {"vulkan", "cuda", "hip", "metal", "d3d12"}, .needsGpu = true,
                      .dependsOn = "device", .dependsOff = "cpu",
-                     .flag = "device-api", .flagHelp = "vulkan, cuda, hip, metal or d3d12: what drives the adapter (default: vulkan; the others fall back to it, and say why)"});
+                     .flag = "device-api", .flagHelp = "vulkan, cuda, hip, metal or d3d12: what drives the adapter (default: metal on an Apple chip, vulkan elsewhere; the others fall back to vulkan, and say why)"});
         s.push_back({.id = "rowsPerGroup", .label = "Lignes par groupe du GPU", .description = "Lignes d'une matrice que Vulkan confie à un groupe de travail du GPU. Peu de lignes occupent mieux une grande carte, beaucoup ménagent sa mémoire. 0 : le choix de LocalMind.",
                      .type = Type::integer, .results = Results::tolerance, .part = Part::gpu, .fallback = 0, .minimum = 0, .maximum = static_cast<double>(maxRowsPerGroup), .needsGpu = true,
                      .dependsOn = "device", .dependsOff = "cpu",

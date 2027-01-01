@@ -3,8 +3,9 @@
 [Architecture](README.md) · [Protocole de mesure](mesures.md) · [ADR 0072](../adr/0072-metal-par-le-peripherique-a-flux.md), [ADR 0073](../adr/0073-prompts-metal-par-tuiles.md),
 [ADR 0074](../adr/0074-experts-en-memoire-partagee.md), [ADR 0191](../adr/0191-calculer-les-matrices-arrondies-par-metal.md)
 
-`localmind --metal` dit ce que Metal montre de la machine. `--device-api metal` demande au moteur de s'en servir ; quand Metal ne peut
-pas, Vulkan calcule et la raison est donnée. Il faut une puce Apple (M1 ou plus récente) et macOS 15. Vulkan reste le défaut.
+`localmind --metal` dit ce que Metal montre de la machine. Il faut une puce Apple (M1 ou plus récente) et macOS 15 :
+le moteur s'en sert alors sans qu'on le demande ([ADR 0192](../adr/0192-piloter-les-puces-apple-par-metal-par-defaut.md)), et Vulkan calcule ailleurs. `--device-api vulkan`
+impose Vulkan ; si `--device-api metal` est demandé et que Metal ne peut pas, Vulkan calcule et la raison est donnée.
 
 ## Formes et précisions
 
