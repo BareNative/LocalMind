@@ -84,13 +84,13 @@ La interfaz está por ahora en francés.
 ## Rendimiento
 
 Medido en la máquina de desarrollo (Ryzen 9 3900X, 96 GiB de DDR4, Radeon AI PRO R9700 de 32 GB, Linux, RADV), Mistral 5
-Nano, 256 tokens a temperatura 0 por la API, con los ajustes por defecto del 31 de diciembre de 2026, posteriores a la versión 0.5, y los motores de copia de la tarjeta (tres ejecuciones cada uno, 20 segundos después de que el modelo esté listo):
+Nano, 256 tokens a temperatura 0 por la API, con los ajustes por defecto de la versión 0.6 y los motores de copia de la tarjeta (tres ejecuciones cada uno, 20 segundos después de que el modelo esté listo):
 
 | Prompt | Primer token | Generación (tokens/s) |
 | --- | --- | --- |
-| Prosa, 2.077 tokens | 1,4 s | de 89 a 92 |
-| Código, 2.077 tokens | de 1,2 a 1,3 s | de 97 a 99 |
-| Prosa, 11.439 tokens | de 5,6 a 5,7 s | 97 |
+| Prosa, 2.077 tokens | 1,2 s | de 92 a 93 |
+| Código, 2.077 tokens | de 1,2 a 1,3 s | de 97 a 100 |
+| Prosa, 11.439 tokens | de 5,4 a 6,0 s | de 97 a 100 |
 
 Por defecto, algunas matrices de la tarjeta se redondean a seis bits por peso, donde la tarjeta tiene matrices cooperativas para ellas, y a un byte en las demás. Esto cambia las respuestas;
 `--six-bit-trunk off` conserva un byte: entre un 3 % más rápido y un 14 % más lento según el texto, con respuestas algo más cercanas a las del modelo ([ADR 0175](adr/0175-arrondir-sur-six-bits-par-defaut.md)).
@@ -111,7 +111,7 @@ Mistral 5 Nano, generación voraz. Las ejecuciones difieren en longitud y en pro
 | --- | --- | --- |
 | Ryzen 9 3900X, 96 GiB, Radeon AI PRO R9700 de 32 GB (Linux) | de 84 a 89 | 256 tokens, unos 7.000 expertos en la caché de la GPU, los demás leídos de la RAM |
 | Core i7-8700, 16 GB, GeForce RTX 4060 Ti de 16 GB (Windows) | 3,6 | 100 tokens, unos 2300 expertos en la caché de la GPU, el resto desde la RAM y el SSD |
-| MacBook Air M2, 16 GB (macOS, Metal) | 2,3 | 200 tokens, tronco y cabeza en la GPU (4,3 GB, redondeados a 8 bits), sin caché de expertos |
+| MacBook Air M2, 16 GB (macOS, Metal) | 2,6 | 200 tokens, tronco y cabeza en la GPU (4,3 GB, redondeados a 8 bits), sin caché de expertos |
 
 ## Primeros pasos
 

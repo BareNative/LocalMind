@@ -82,13 +82,13 @@ la répartition sur trois niveaux de stockage praticable. Il exécute aussi les 
 ## Performances
 
 Mesuré sur la machine de développement (Ryzen 9 3900X, 96 Gio de DDR4, Radeon AI PRO R9700 32 Go, Linux, RADV), Mistral 5
-Nano, 256 tokens à température 0 par l'API, avec les réglages par défaut du 31 décembre 2026, après la version 0.5, et les moteurs de copie de la carte (trois courses chacun, 20 secondes après que le modèle est prêt) :
+Nano, 256 tokens à température 0 par l'API, avec les réglages par défaut de la version 0.6 et les moteurs de copie de la carte (trois courses chacun, 20 secondes après que le modèle est prêt) :
 
 | Prompt | Premier token | Génération (tokens/s) |
 | --- | --- | --- |
-| Prose, 2 077 tokens | 1,4 s | 89 à 92 |
-| Code, 2 077 tokens | 1,2 à 1,3 s | 97 à 99 |
-| Prose, 11 439 tokens | 5,6 à 5,7 s | 97 |
+| Prose, 2 077 tokens | 1,2 s | 92 à 93 |
+| Code, 2 077 tokens | 1,2 à 1,3 s | 97 à 100 |
+| Prose, 11 439 tokens | 5,4 à 6,0 s | 97 à 100 |
 
 Par défaut, certaines matrices de la carte sont arrondies à six bits par poids, là où la carte a des matrices coopératives pour elles, et à un octet ailleurs. Cela change les réponses ;
 `--six-bit-trunk off` garde un octet : de 3 % plus rapide à 14 % plus lent selon le texte, avec des réponses un peu plus proches de celles du modèle ([ADR 0175](adr/0175-arrondir-sur-six-bits-par-defaut.md)).
@@ -109,7 +109,7 @@ Mistral 5 Nano, génération gloutonne. Les courses diffèrent par leur longueur
 | --- | --- | --- |
 | Ryzen 9 3900X, 96 Gio, Radeon AI PRO R9700 32 Go (Linux) | 84 à 89 | 256 tokens, environ 7 000 experts en cache sur le GPU, les autres lus en RAM |
 | Core i7-8700, 16 Go, GeForce RTX 4060 Ti 16 Go (Windows) | 3,6 | 100 tokens, environ 2 300 experts en cache sur le GPU, le reste depuis la RAM et le SSD |
-| MacBook Air M2, 16 Go (macOS, Metal) | 2,3 | 200 tokens, tronc et tête sur le GPU (4,3 Go, arrondis sur 8 bits), sans cache d'experts |
+| MacBook Air M2, 16 Go (macOS, Metal) | 2,6 | 200 tokens, tronc et tête sur le GPU (4,3 Go, arrondis sur 8 bits), sans cache d'experts |
 
 ## Pour commencer
 

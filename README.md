@@ -84,13 +84,13 @@ The interface is currently in French.
 ## Performance
 
 Measured on the development machine (Ryzen 9 3900X, 96 GiB of DDR4, Radeon AI PRO R9700 32 GB, Linux, RADV), Mistral 5
-Nano, 256 tokens at temperature 0 through the API, with the default settings of 31 December 2026, after version 0.5, and the copy engines of the card (three runs each, 20 seconds after the model was ready):
+Nano, 256 tokens at temperature 0 through the API, with the default settings of version 0.6 and the copy engines of the card (three runs each, 20 seconds after the model was ready):
 
 | Prompt | First token | Generation (tokens/s) |
 | --- | --- | --- |
-| Prose, 2,077 tokens | 1.4 s | 89 to 92 |
-| Code, 2,077 tokens | 1.2 to 1.3 s | 97 to 99 |
-| Prose, 11,439 tokens | 5.6 to 5.7 s | 97 |
+| Prose, 2,077 tokens | 1.2 s | 92 to 93 |
+| Code, 2,077 tokens | 1.2 to 1.3 s | 97 to 100 |
+| Prose, 11,439 tokens | 5.4 to 6.0 s | 97 to 100 |
 
 The defaults round some matrices of the card to six bits per weight, where the card has cooperative matrices for them, and to one byte elsewhere. This changes the answers;
 `--six-bit-trunk off` keeps one byte: 3 % faster to 14 % slower depending on the text, with answers a little closer to those of the model ([ADR 0175](docs/adr/0175-arrondir-sur-six-bits-par-defaut.md)).
@@ -111,7 +111,7 @@ Mistral 5 Nano, greedy generation. The runs differ in length and prompt: read th
 | --- | --- | --- |
 | Ryzen 9 3900X, 96 GiB, Radeon AI PRO R9700 32 GB (Linux) | 84 to 89 | 256 tokens, about 7,000 experts cached on the GPU, the others read from RAM |
 | Core i7-8700, 16 GB, GeForce RTX 4060 Ti 16 GB (Windows) | 3.6 | 100 tokens, about 2,300 experts cached on the GPU, the rest from RAM and SSD |
-| MacBook Air M2, 16 GB (macOS, Metal) | 2.3 | 200 tokens, trunk and head on the GPU (4.3 GB, rounded to 8 bits), no expert cache |
+| MacBook Air M2, 16 GB (macOS, Metal) | 2.6 | 200 tokens, trunk and head on the GPU (4.3 GB, rounded to 8 bits), no expert cache |
 
 ## Getting started
 

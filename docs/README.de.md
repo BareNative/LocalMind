@@ -84,13 +84,13 @@ Die Oberfläche ist derzeit auf Französisch.
 ## Leistung
 
 Gemessen auf dem Entwicklungsrechner (Ryzen 9 3900X, 96 GiB DDR4, Radeon AI PRO R9700 32 GB, Linux, RADV), Mistral 5 Nano,
-256 Token bei Temperatur 0 über die API, mit den Standardeinstellungen vom 31. Dezember 2026, nach Version 0.5, und den Kopiereinheiten der Karte (je drei Läufe, 20 Sekunden nachdem das Modell bereit war):
+256 Token bei Temperatur 0 über die API, mit den Standardeinstellungen der Version 0.6 und den Kopiereinheiten der Karte (je drei Läufe, 20 Sekunden nachdem das Modell bereit war):
 
 | Prompt | Erstes Token | Erzeugung (Token/s) |
 | --- | --- | --- |
-| Prosa, 2.077 Token | 1,4 s | 89 bis 92 |
-| Code, 2.077 Token | 1,2 bis 1,3 s | 97 bis 99 |
-| Prosa, 11.439 Token | 5,6 bis 5,7 s | 97 |
+| Prosa, 2.077 Token | 1,2 s | 92 bis 93 |
+| Code, 2.077 Token | 1,2 bis 1,3 s | 97 bis 100 |
+| Prosa, 11.439 Token | 5,4 bis 6,0 s | 97 bis 100 |
 
 Standardmäßig werden einige Matrizen der Karte auf sechs Bit pro Gewicht gerundet, wo die Karte kooperative Matrizen dafür hat, und sonst auf ein Byte. Das ändert die Antworten;
 `--six-bit-trunk off` behält ein Byte: je nach Text 3 % schneller bis 14 % langsamer, mit Antworten, die etwas näher an denen des Modells liegen ([ADR 0175](adr/0175-arrondir-sur-six-bits-par-defaut.md)).
@@ -111,7 +111,7 @@ Mistral 5 Nano, Greedy-Erzeugung. Die Läufe unterscheiden sich in Länge und Pr
 | --- | --- | --- |
 | Ryzen 9 3900X, 96 GiB, Radeon AI PRO R9700 32 GB (Linux) | 84 bis 89 | 256 Token, etwa 7.000 Experten im Cache der GPU, die übrigen aus dem RAM gelesen |
 | Core i7-8700, 16 GB, GeForce RTX 4060 Ti 16 GB (Windows) | 3,6 | 100 Token, etwa 2.300 Experten im Cache der GPU, der Rest aus RAM und SSD |
-| MacBook Air M2, 16 GB (macOS, Metal) | 2,3 | 200 Token, Rumpf und Kopf auf der GPU (4,3 GB, auf 8 Bit gerundet), ohne Experten-Cache |
+| MacBook Air M2, 16 GB (macOS, Metal) | 2,6 | 200 Token, Rumpf und Kopf auf der GPU (4,3 GB, auf 8 Bit gerundet), ohne Experten-Cache |
 
 ## Erste Schritte
 
