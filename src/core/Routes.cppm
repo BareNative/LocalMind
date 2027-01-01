@@ -11,9 +11,11 @@ module;
 #include <algorithm>
 #include <cstddef>
 #include <cstdint>
+#include <deque>
 #include <functional>
 #include <map>
 #include <mutex>
+#include <set>
 #include <span>
 #include <stdexcept>
 #include <string>
@@ -84,7 +86,7 @@ public:
     /// The experts of `wanted` (keys) were offered to the cache together, `most` of them at most; `taken` came in.
     void together(std::span<const std::uint32_t> wanted, std::size_t most, std::span<const expertcache::Taken> taken);
     /// The experts of `order` are counted as used.
-    void use(std::size_t layer, std::span<const std::uint32_t> order, bool recent = false);
+    void use(std::size_t layer, std::span<const std::uint32_t> order, bool recent = false, bool generated = false);
     /// The recent uses were halved.
     void age();
     /// The arena was asked for `asked` (keys) and had to read `read`.
@@ -166,7 +168,15 @@ private:
 
 /// What a replay found. `mismatches`: {line, what}, the first 20 decisions the recording made differently; empty: the policy
 /// reproduces them all.
+///
+/// `optimal`: what is left of the misses to a cache of as many slots that knows the experts to come, and gives up or leaves out the one needed
+/// the furthest from now (Belady). It takes in an expert as soon as it was missed, or when the policy was given it: no choice of what to keep does
+/// better. `generated` tells apart the tokens of the answers, each of which starts from what the policy held (docs/inference/routes.md).
 struct Outcome {
+    struct Bound {
+        std::uint64_t lookups = 0, misses = 0, optimalMisses = 0;
+    };
+    Bound         all, generated;
     std::uint64_t events = 0, lookups = 0, hits = 0, misses = 0, uploads = 0, evictions = 0;
     std::uint64_t arenaRequests = 0, arenaReads = 0, arenaEvictions = 0, arenaBytes = 0;
     std::uint64_t differences = 0;
@@ -269,9 +279,10 @@ void Recorder::together(std::span<const std::uint32_t> wanted, std::size_t most,
     add(Json::object().set("e", "together").set("x", list(wanted)).set("b", most).set("k", std::move(out)));
 }
 
-void Recorder::use(std::size_t layer, std::span<const std::uint32_t> order, bool recent) {
+void Recorder::use(std::size_t layer, std::span<const std::uint32_t> order, bool recent, bool generated) {
     auto event = Json::object().set("e", "use").set("l", layer).set("x", list(order));
     if (recent) event.set("recent", true);
+    else if (generated) event.set("generated", true);
     add(std::move(event));
 }
 void Recorder::age() { add(Json::object().set("e", "age")); }
@@ -299,6 +310,8 @@ Json Outcome::toJson() const {
         .set("misses", misses)
         .set("uploads", uploads)
         .set("evictions", evictions)
+        .set("optimalMisses", all.optimalMisses)
+        .set("generated", Json::object().set("lookups", generated.lookups).set("misses", generated.misses).set("optimalMisses", generated.optimalMisses))
         .set("arenaRequests", arenaRequests)
         .set("arenaReads", arenaReads)
         .set("arenaEvictions", arenaEvictions)
@@ -308,6 +321,85 @@ Json Outcome::toJson() const {
 }
 
 namespace {
+
+    /// What happened to the device cache, for the one that knows it all.
+    struct Step {
+        std::vector<std::uint32_t> asked;            // a lookup, by keys
+        std::vector<std::uint32_t> given, gone;      // what the policy took in, and what left it
+        std::size_t                slots     = 0;
+        std::size_t                missed    = 0;   // of `asked`, by the policy
+        bool                       generated = false;
+        bool                       emptied   = false;
+    };
+
+    /// The misses of the best cache over `steps`, which holds `held` at first. An expert no longer needed there is worth no slot, nor is one that the
+    /// policy will be given before it is needed: this cache may take it then.
+    void playOptimal(std::span<const Step> steps, const std::vector<bool>& held, Outcome::Bound& out) {
+        constexpr std::size_t    never = SIZE_MAX;
+        std::vector<std::size_t> next(held.size(), never), kept(held.size(), never);   // [key]: when it is asked for next; the same, when it is held
+        std::vector<std::vector<std::size_t>> following(steps.size());                 // of the experts asked for or given, once the step is over
+        for (std::size_t s = steps.size(); s-- > 0;) {
+            for (const auto key : steps[s].asked) following[s].push_back(next[key]);   // a step is a lookup, or gives experts
+            for (const auto key : steps[s].given) following[s].push_back(next[key]);
+            for (const auto key : steps[s].asked) next[key] = s;
+            for (const auto key : steps[s].given) next[key] = never;
+        }
+        std::set<std::pair<std::size_t, std::uint32_t>> cache;   // by next use, the furthest last
+        const auto drop = [&](std::uint32_t key) {
+            cache.erase({kept[key], key});
+            kept[key] = never;
+        };
+        const auto offer = [&](std::uint32_t key, std::size_t slots) {
+            if (kept[key] != never || next[key] == never || slots == 0) return;
+            if (cache.size() >= slots) {
+                if (cache.rbegin()->first <= next[key]) return;
+                drop(cache.rbegin()->second);
+            }
+            cache.insert({kept[key] = next[key], key});
+        };
+        for (std::uint32_t key = 0; key < held.size(); ++key)
+            if (held[key]) offer(key, held.size());
+        for (std::size_t s = 0; s < steps.size(); ++s) {
+            const Step& step = steps[s];
+            if (step.emptied)
+                while (!cache.empty()) drop(cache.begin()->second);
+            while (cache.size() > step.slots) drop(cache.rbegin()->second);
+            if (!step.asked.empty()) ++out.lookups, out.misses += step.missed;
+            std::vector<bool> hit;
+            for (std::size_t i = 0; i < step.asked.size(); ++i) {
+                const auto key = step.asked[i];
+                next[key]      = following[s][i];
+                hit.push_back(kept[key] != never);
+                if (hit.back()) drop(key);
+            }
+            for (std::size_t i = 0; i < step.asked.size(); ++i)   // those held stay before the others come
+                if (hit[i]) offer(step.asked[i], step.slots);
+            for (std::size_t i = 0; i < step.asked.size(); ++i)
+                if (!hit[i]) ++out.optimalMisses, offer(step.asked[i], step.slots);
+            for (std::size_t i = 0; i < step.given.size(); ++i) {
+                next[step.given[i]] = following[s][step.asked.size() + i];
+                offer(step.given[i], step.slots);
+            }
+        }
+    }
+
+    /// The whole recording, then each answer: the lookups of generated tokens up to the next one that is of a prompt.
+    void boundMisses(std::span<const Step> steps, std::vector<bool> held, Outcome& out) {
+        playOptimal(steps, held, out.all);
+        bool fresh = true;   // no token of this answer has been met yet
+        for (std::size_t s = 0; s < steps.size(); ++s) {
+            const auto ofPrompt = [&](std::size_t i) { return !steps[i].asked.empty() && !steps[i].generated; };
+            if (steps[s].generated && std::exchange(fresh, false)) {
+                std::size_t end = s;
+                while (end < steps.size() && !ofPrompt(end)) ++end;
+                playOptimal(steps.subspan(s, end - s), held, out.generated);
+            }
+            if (ofPrompt(s)) fresh = true;
+            if (steps[s].emptied) held.assign(held.size(), false);   // what the policy holds next
+            for (const auto key : steps[s].gone) held[key] = false;
+            for (const auto key : steps[s].given) held[key] = true;
+        }
+    }
 
     /// The state a replay keeps: the device cache itself, and the arena as lm::experts::Store keeps it.
     class Player {
@@ -332,6 +424,10 @@ namespace {
                 device.configure(layers, experts, slots);
                 device.restore(numbers(recorded["owners"], keyCount, true), static_cast<std::size_t>(recorded["used"].asInt()), static_cast<std::uint64_t>(recorded["drawn"].asInt()));
             }
+            unmatched.resize(layers);
+            held.assign(keyCount, false);
+            for (const auto key : device.owners())
+                if (key != expertcache::noKey) held[key] = true;
             const auto& arena = header["arena"];
             residents         = numbers(arena["experts"], keyCount, true);
             if (residents.size() != static_cast<std::size_t>(arena["slots"].asInt())) throw std::runtime_error("the recorded arena has another size");
@@ -366,7 +462,13 @@ namespace {
                     if (device.slotOf(layer, order[k]) >= 0) held.push_back(k);
                 ++out.lookups;
                 out.hits += held.size();
-                if (device.enabled()) out.misses += order.size() - held.size();
+                if (device.enabled()) {
+                    out.misses += order.size() - held.size();
+                    unmatched[layer].push_back(steps.size());
+                    auto& step  = stepNow();
+                    step.missed = order.size() - held.size();
+                    for (const auto e : order) step.asked.push_back(static_cast<std::uint32_t>(layer * experts + e));
+                }
                 if (held != numbers(event["h"], perToken)) differ("the experts the device holds");
             }
             else if (kind == "admit") {
@@ -384,7 +486,10 @@ namespace {
             }
             else if (kind == "use") {
                 const auto layer = layerOf();
-                for (const auto e : orderOf()) {
+                const auto order = orderOf();
+                if (event["recent"].asBool(false) || event["generated"].asBool(false)) tellGenerated(layer, order);
+                else if (!unmatched[layer].empty()) unmatched[layer].pop_front();
+                for (const auto e : order) {
                     ++usage[layer * experts + e];
                     if (event["recent"].asBool(false)) {
                         if (recent.empty()) recent.resize(keyCount);
@@ -405,18 +510,28 @@ namespace {
                 if (const std::size_t other = std::exchange(slotOfResident[swapped[1]], slot); other != expertcache::noSlot && other != slot) residents[other] = expertcache::noKey;
             }
             else if (kind == "put") {
+                auto& step = stepNow();
                 for (const auto key : numbers(event["k"], keyCount))
-                    if (!device.holds(key)) device.put(key);
+                    if (!device.holds(key)) device.put(key), step.given.push_back(key);
             }
             else if (kind == "resize") {
                 const auto slots = event["n"].asInt(-1);
                 if (!device.enabled() || slots <= 0 || static_cast<std::size_t>(slots) > keyCount) throw std::runtime_error("a recorded size of the cache has no sense");
+                const std::vector<std::uint32_t> before = device.owners();
                 device.resize(static_cast<std::size_t>(slots));
+                auto& step = stepNow();
+                for (const auto key : before)
+                    if (key != expertcache::noKey && !device.holds(key)) step.gone.push_back(key);
             }
-            else if (kind == "forget")
+            else if (kind == "forget") {
                 device.forget();
+                stepNow().emptied = true;
+            }
             else if (kind == "restart") {
-                if (event["forget"].asBool()) device.forget();
+                if (event["forget"].asBool()) {
+                    device.forget();
+                    stepNow().emptied = true;
+                }
                 device.reseed();
                 std::fill(residents.begin(), residents.end(), expertcache::noKey);
                 std::fill(slotOfResident.begin(), slotOfResident.end(), expertcache::noSlot);
@@ -429,12 +544,38 @@ namespace {
                 throw std::runtime_error("unknown recorded event: " + kind);
         }
 
+        /// Once every event is applied.
+        void bound(Outcome& out) const {
+            if (device.enabled()) boundMisses(steps, held, out);
+        }
+
     private:
         std::uint64_t worth(std::uint32_t key) const { return (prior.empty() ? 0 : prior[key]) + std::uint64_t{usage[key]} + (recent.empty() ? 0 : recent[key]); }
 
+        Step& stepNow() {
+            steps.emplace_back().slots = device.slots();
+            return steps.back();
+        }
+
+        /// The use of a generated token follows its lookup, of the same layer and the same experts; those of the others of its pass may come between.
+        void tellGenerated(std::size_t layer, const std::vector<std::uint32_t>& order) {
+            auto& waiting = unmatched[layer];
+            for (auto at = waiting.begin(); at != waiting.end(); ++at)
+                if (std::ranges::equal(steps[*at].asked, order, {}, {}, [&](std::uint32_t e) { return static_cast<std::uint32_t>(layer * experts + e); })) {
+                    steps[*at].generated = true;
+                    waiting.erase(at);
+                    return;
+                }
+        }
+
         /// Counts what the cache took, and says whether the recording took the same.
-        static bool sameAs(const std::vector<expertcache::Taken>& taken, const Json& list, Outcome& out) {
+        bool sameAs(const std::vector<expertcache::Taken>& taken, const Json& list, Outcome& out) {
             out.uploads += taken.size();
+            auto& step = stepNow();
+            for (const auto& t : taken) {
+                step.given.push_back(t.key);
+                if (t.evicted != expertcache::noKey) step.gone.push_back(t.evicted);
+            }
             const auto& recorded = list.items();
             bool        same     = recorded.size() == taken.size();
             for (std::size_t i = 0; i < taken.size(); ++i) {
@@ -493,6 +634,10 @@ namespace {
         std::vector<std::size_t>   slotOfResident;
         expertcache::DeviceCache   device;
         expertcache::Draws         draws{97};
+
+        std::vector<bool>                    held;        // [key], by the device cache when the recording begins
+        std::vector<Step>                    steps;
+        std::vector<std::deque<std::size_t>> unmatched;   // [layer]: the lookups whose use has not come yet
     };
 
 }   // namespace
@@ -602,6 +747,7 @@ Outcome replay(std::string_view text) {
             ++out.events;
             player.front().apply(event, number, out);
         });
+    player.front().bound(out);
     return out;
 }
 

@@ -554,7 +554,7 @@ namespace {
         std::size_t                  cacheRowFloats() const { return 2 * (g.headDim / 4 + 2) + g.indexDim / 4 + 1; }
         std::size_t                  attentionPiece(std::size_t capacity, std::size_t tokens) const;
         static constexpr std::size_t aheadShare = 7, aheadShareByEngines = 13;   // sixteenths of the experts of a block that bringAhead() has room for: more where engines that only copy bring them (docs/adr/0134)
-        static constexpr std::size_t besideAnswer = 64;   // experts asked for at once beside an answer, twice: what the storage gives in about one pass (docs/adr/0169)
+        static constexpr std::size_t besideAnswer = 256;  // experts asked for at once beside an answer, twice: the reads a pass waits for go before them (docs/adr/0184)
         static constexpr std::size_t beforePrompt = 256;  // the same while a prompt waits for them
         static constexpr double      longestFilling = 6;  // seconds before the prompt is read all the same: a slow storage would keep it waiting for a minute
         static constexpr std::size_t groupedUses = 4096;  // uses of experts whose hidden values the working memory holds at once
@@ -778,7 +778,7 @@ namespace {
         /// The experts of a stopped program that the cache lacks are brought into the arena, where the device reads them.
         void fetchMissing(std::size_t block, const std::vector<std::uint32_t>& order);
         /// Store::request(), once the device has written back what left its cache: the host may read or replace any block from then on.
-        experts::Store::Batch requestExperts(const std::vector<std::uint32_t>& keys);
+        experts::Store::Batch requestExperts(const std::vector<std::uint32_t>& keys, bool ahead = false);
         /// The weighted sum of the outputs of the experts and its norm: the input of the projection back to the model width.
         void mixExperts(Block& b, const std::vector<std::uint32_t>& order, const std::vector<float>& weight, const std::vector<float>& outputs, float* normed);
         /// Floats of the working memory that a token of a chunk takes for its experts on the device.
@@ -1625,7 +1625,7 @@ namespace {
         const std::size_t some = std::min(experts, store->capacity() / 16);
         while (some > 0 && fillings.size() < batches && warmed < ranking.size()) {
             fillings.push_back(nextFilling(some));
-            requestExperts(fillings.back().keys);   // the places are given back at once, the reads go on
+            requestExperts(fillings.back().keys, true);   // the places are given back at once, the reads go on; those a pass waits for go first
         }
     }
 
@@ -3226,7 +3226,7 @@ namespace {
         const bool lately = keepsRead && !promptTokens;
         for (const auto e : order)
             if (lately) recent[layer * g.experts + e] += routes::recentUse;
-        if (recorder) recorder->use(layer, order, lately);
+        if (recorder) recorder->use(layer, order, lately, !promptTokens);
     }
 
     void NemoChonk::ageUses(std::size_t count) {
@@ -3319,9 +3319,9 @@ namespace {
         }
     }
 
-    experts::Store::Batch NemoChonk::requestExperts(const std::vector<std::uint32_t>& keys) {
+    experts::Store::Batch NemoChonk::requestExperts(const std::vector<std::uint32_t>& keys, bool ahead) {
         if (device) device->awaitKept();
-        return store->request(keys, heat());
+        return store->request(keys, heat(), ahead);
     }
 
     void NemoChonk::fetchMissing(std::size_t block, const std::vector<std::uint32_t>& order) {
@@ -3341,7 +3341,7 @@ namespace {
         const auto            mixed = frame.floats(g.latent);
         if (!b.drafter) {
             for (std::size_t k = 0; k < g.expertsPerToken; ++k) ++usage[static_cast<std::size_t>(b.moeIndex)][order[k]];
-            if (recorder) recorder->use(static_cast<std::size_t>(b.moeIndex), order);
+            if (recorder) recorder->use(static_cast<std::size_t>(b.moeIndex), order, false, !promptTokens);
         }
         kernels::mixOutputs(weight.data(), outputs.data(), g.expertsPerToken, g.latent, mixed.data());
         if (!b.drafter) {
@@ -4446,7 +4446,7 @@ namespace {
 
         for (std::size_t t = 0; t < count; ++t) {
             for (const auto e : orders[t]) ++usage[layer][e];
-            if (recorder) recorder->use(layer, orders[t]);
+            if (recorder) recorder->use(layer, orders[t], false, !promptTokens);
         }
         counters.expertReads += uses;
         counters.expertBytes += uses * bytesPerExpert();

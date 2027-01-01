@@ -27,11 +27,12 @@ Toutes viennent de la Radeon AI PRO R9700, sauf mention contraire.
 | Part de la place donnée aux experts devinés | 2/5 | recherche automatique | [0168](../adr/0168-copier-les-experts-choisis-des-que-le-routeur-a-repondu.md) |
 | Part d'un bloc copiée d'avance | 7/16, ou 13/16 avec les moteurs de copie | recherche automatique | [0125](../adr/0125-copier-d-avance-les-experts-probables-du-bloc-suivant.md), [0134](../adr/0134-copier-les-experts-par-les-moteurs-de-copie.md) |
 | Part de ces places prise par un prompt, et experts admis après lui | racine carrée de ses jetons, jusqu'à la moitié ; un pour huit jetons, 256 au plus | recherche automatique | [0183](../adr/0183-donner-plus-de-place-aux-copies-des-prompts-courts.md) |
+| Experts qu'un jeton peut faire entrer dans un cache plein | 24 ; 48 et 96 ne changent pas le débit | recherche automatique | aucune ; [mesures](routes.md#ce-que-le-meilleur-cache-aurait-manqué) |
 | Files de copie employées à la fois | 2 | recherche automatique | [0125](../adr/0125-copier-d-avance-les-experts-probables-du-bloc-suivant.md) |
 | Jetons d'un prompt lus ensemble | 4 096, réduits si la mémoire manque | recherche automatique (`promptChunk`) | [0155](../adr/0155-lire-les-longs-prompts-par-blocs-de-4096-jetons.md) |
 | 32, 64 ou 128 jetons par groupe dans les produits | selon le nombre de jetons | au chargement | [0127](../adr/0127-prendre-jusqu-a-128-jetons-par-groupe-dans-les-produits-du-prompt.md) |
 | Copie des experts lus vers la mémoire du pilote sans passer par les caches du processeur | toujours, sur x86-64 ; `LOCALMIND_COPY_PAST_CACHE=0` la retire | au chargement | [0180](../adr/0180-remplir-l-arene-a-la-vitesse-de-la-memoire.md) |
-| Remplissage des caches : attente avant le prompt, taille des lots | 6 s, 64 experts | plan, selon le débit du disque | [0169](../adr/0169-remplir-les-caches-pendant-les-premieres-requetes.md) |
+| Remplissage des caches : attente avant le prompt, taille des lots | 6 s, 256 experts | plan, selon le débit du disque | [0169](../adr/0169-remplir-les-caches-pendant-les-premieres-requetes.md), [0184](../adr/0184-lire-d-abord-ce-que-les-passes-attendent.md) |
 
 ## D'après ce que le pilote déclare
 
