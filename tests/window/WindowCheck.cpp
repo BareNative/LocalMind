@@ -5,7 +5,7 @@
 // LocalMind — tests
 // Role: Opens the native window on the real application, holds one streamed conversation in it, resizes it, captures it and closes it.
 // Thread: main thread runs the window, one driver thread talks to it | Alloc: heap
-// LLM: Not a CTest scenario: it needs a display and a web engine. A display asleep stops the page's rendering, and with it its resize events: macOS keeps it awake for the run. Exit codes: 0 passed, 1 a check failed, 2 bad use, 3 no window
+// LLM: Not a CTest scenario: it needs a display and a web engine. A display asleep stops the page's rendering, and with it its resize events: macOS keeps it awake for the run, and a locked session must not count the windows as covered. Exit codes: 0 passed, 1 a check failed, 2 bad use, 3 no window
 
 #include "Bindings.hpp"
 
@@ -33,6 +33,7 @@ int main() {
 
 #include <webfront/frontend/Capture.hpp>
 #if defined(__APPLE__)
+#include <objc/runtime.h>
 #include <unistd.h>
 #endif
 
@@ -93,6 +94,24 @@ void keepDisplayAwake() {
     // -u turns a display already asleep back on; -w ends caffeinate with this process, however it ends.
     const std::string command = "/usr/bin/caffeinate -d -i -u -w " + std::to_string(getpid()) + " >/dev/null 2>&1 &";
     if (std::system(command.c_str()) != 0) std::puts("window check: the display may sleep during the run");
+#endif
+}
+
+/// Has the windows of this process say that they can be seen, whatever covers them. In a locked session macOS says that no window
+/// can, and WebKit then slows the timers of their pages more and more and stops drawing them: the page no longer told anything,
+/// though nothing was wrong with it. WebKit asks each window for its `occlusionState`, and so gets this answer.
+void countWindowsAsVisible() {
+#if defined(__APPLE__)
+    static unsigned long (*original)(id, SEL) = nullptr;
+    const auto question = sel_registerName("occlusionState");
+    const auto method   = class_getInstanceMethod(objc_getClass("NSWindow"), question);
+    if (method == nullptr) {
+        std::puts("window check: this system does not say whether a window is covered, a locked session may slow the page");
+        return;
+    }
+    original = reinterpret_cast<unsigned long (*)(id, SEL)>(method_getImplementation(method));
+    const auto answer = +[](id window, SEL asked) -> unsigned long { return original(window, asked) | 2UL; };   // NSWindowOcclusionStateVisible
+    method_setImplementation(method, reinterpret_cast<IMP>(answer));
 #endif
 }
 
@@ -335,6 +354,7 @@ int main(int argc, char** argv) {
 
     std::setvbuf(stdout, nullptr, _IONBF, 0);   // what was done stays readable if the window brings the process down
     keepDisplayAwake();
+    countWindowsAsVisible();
     Reports reports;
     Check   check{reports, out};
     bool    started = false;
