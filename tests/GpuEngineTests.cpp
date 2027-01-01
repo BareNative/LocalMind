@@ -380,12 +380,15 @@ void missingOnTheDevice(const lm::model::ModelInfo& info, const Adapter& gpu) {
         options.missingExperts       = MissingExperts::inPlace;
         options.expertArenaForDevice = true;
         const auto less              = loadAsAsked(info, options);
-        expect(less->description()["expertArenaFromDriver"].asBool(false) && less->description()["expertArenaSlots"].asInt() < bounded->description()["expertArenaSlots"].asInt(), "with a little less room, a smaller arena");
-        expect(feed(*less, ids) == reference, "and the same logits again");
+        expect(feed(*less, ids) == reference, "with a little less room, the same logits again");
+        // The other programs may leave less than that, or nothing on a machine with one memory for all: the arena is then in that of the process.
+        const bool shared = less->description()["expertArenaFromDriver"].asBool(false);
+        if (!shared && lm::hw::sharedLeft(gpu.vulkanIndex) < options.deviceHostBytes) std::printf("the other programs leave too little memory to share with %s\n", gpu.name.c_str());
+        else expect(shared && less->description()["expertArenaSlots"].asInt() < bounded->description()["expertArenaSlots"].asInt(), "and a smaller arena");
         options.drafter = options.drafterIfInPlace = true;
         const auto drafting = [&] { return loadAsAsked(info, options)->description(); };
         // The arena takes what the other programs leave at that moment: with less than a moment ago, the drafter may rightly go.
-        if (const auto told = drafting(); told["expertArenaSlots"].asInt() >= less->description()["expertArenaSlots"].asInt())
+        if (const auto told = drafting(); shared && told["expertArenaFromDriver"].asBool(false) && told["expertArenaSlots"].asInt() >= less->description()["expertArenaSlots"].asInt())
             expect(told["drafter"].asBool(false), "a drafter nobody asked for stays while the cache holds many more experts than the arena lacks");
         else std::printf("the memory shared with %s shrank meanwhile\n", gpu.name.c_str());
         options.deviceHostBytes = 8 * 8192;
@@ -684,7 +687,13 @@ void promptsByGroups(const lm::model::ModelInfo& info, const Adapter& gpu) {
     options.drafter       = true;
     options.deviceExperts = 11;
     const auto drafting   = loadAsAsked(info, options);
-    expect(drafting->description()["groupedTokens"].asInt() > 0 && drafting->description()["drafter"].asBool(false), "a drafter beside the prompts by groups");
+    expect(drafting->description()["drafter"].asBool(false), "a drafter that was asked for");
+    if (drafting->description()["groupedTokens"].asInt() == 0) {   // the other programs may have taken that room since: nobody has it then
+        options.drafter = false;
+        expect(loadAsAsked(info, options)->description()["groupedTokens"].asInt() == 0, "beside the prompts by groups, unless the memory of the device has gone meanwhile");
+        std::printf("the memory of %s shrank meanwhile\n", gpu.name.c_str());
+        return;
+    }
     const auto proposed = [&](std::size_t chunk) {
         expect(after(*drafting, chunk) == reference, "the bits of the trunk do not depend on the drafter");
         std::vector<std::vector<std::int32_t>> all;
