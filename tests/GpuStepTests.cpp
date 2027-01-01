@@ -1935,6 +1935,16 @@ void reorderedProducts(lm::compute::Device& device) {
             device.tallProducts(true);
             const auto all = products(0, most, 5, false, true);
             expect(same(low, all), "sixteen rows or 32 together give the same bits");
+            expect(device.productTokens(k) == 32 || device.productTokens(k) == 64 || (device.productTokens(k) == 0 && measured == 0), "the device says how many tokens a workgroup takes");
+            const bool wide = device.productTokens(k) != 32;
+            for (const bool tall : {false, true}) {
+                device.tallProducts(tall);
+                for (const bool more : {false, true}) {
+                    device.wideProducts(more);
+                    expect(same(products(0, most, 5, false, true), all), "and so do 32 tokens or 64, with either");
+                }
+            }
+            device.wideProducts(wide);
             std::vector<float> expected(std::size_t{rows + 5} * most, 0.0F);
             for (std::uint32_t t = 0; t < most; ++t) {
                 if (k != 1) matvecBf16(weights.data(), rows, columns, x.data() + std::size_t{t} * inputStride, expected.data() + std::size_t{t} * (rows + 5));

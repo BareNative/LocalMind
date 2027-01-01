@@ -8,7 +8,8 @@ Ce que LocalMind choisit selon la machine, comment, et ce qui ne l'est pas encor
 |---|---|---|---|
 | Nombre de jetons à partir duquel une tuile est utile | Vulkan | `LOCALMIND_TILES_FROM` | [0076](../adr/0076-prompts-vulkan-par-tuiles-a-ordre-garde.md) |
 | Matrices coopératives, ou tuiles et produits jeton par jeton ; change les réponses, donc mesurées une fois par processus, et abandonnées seulement si elles sont une fois et demie plus lentes | Vulkan | `LOCALMIND_NO_COOPMAT` | [0128](../adr/0128-calculer-les-experts-d-un-prompt-par-les-matrices-cooperatives.md), [0182](../adr/0182-mesurer-les-matrices-cooperatives.md) |
-| 16 ou 32 lignes par groupe dans les produits d'un prompt, avec la lecture par lignes de cache | Vulkan | aucun moyen pour l'utilisateur | [0162](../adr/0162-croiser-plusieurs-lignes-de-tuiles-dans-les-produits-d-un-prompt.md), [0163](../adr/0163-lire-les-poids-et-les-entrees-par-lignes-de-cache-entieres.md) |
+| 16 ou 32 lignes par groupe dans les produits d'un prompt, avec la lecture par lignes de cache | Vulkan | `LOCALMIND_PRODUCT_ROWS` | [0162](../adr/0162-croiser-plusieurs-lignes-de-tuiles-dans-les-produits-d-un-prompt.md), [0163](../adr/0163-lire-les-poids-et-les-entrees-par-lignes-de-cache-entieres.md) |
+| 32 ou 64 jetons par groupe dans ces mêmes produits | Vulkan | `LOCALMIND_PRODUCT_TOKENS` | [0127](../adr/0127-prendre-jusqu-a-128-jetons-par-groupe-dans-les-produits-du-prompt.md), [0196](../adr/0196-mesurer-combien-de-jetons-un-groupe-prend-ensemble.md) |
 | Experts d'un prompt décodés ensemble ou un à la fois | Vulkan | `--paired-experts` | [0140](../adr/0140-decoder-les-poids-d-un-expert-deux-par-deux.md), [0164](../adr/0164-decoder-les-experts-d-un-prompt-par-quatre.md) |
 | Experts absents de la carte : calculés par le processeur, ou lus par la carte dans l'arène | Vulkan, HIP | `--missing-experts` | [0101](../adr/0101-calculer-les-experts-absents-sur-la-carte.md) |
 | Experts absents lus par la carte elle-même, ou copiés par des fils du processeur pendant qu'elle calcule | Vulkan | `LOCALMIND_COURIER` | [0174](../adr/0174-copier-les-experts-absents-pendant-que-la-carte-calcule.md) |
@@ -31,7 +32,6 @@ Toutes viennent de la Radeon AI PRO R9700, sauf mention contraire.
 | Experts qu'un jeton peut faire entrer dans un cache plein | 24 ; 48 et 96 ne changent pas le débit | recherche automatique | aucune ; [mesures](routes.md#ce-que-le-meilleur-cache-aurait-manqué) |
 | Files de copie employées à la fois | 2 | recherche automatique | [0125](../adr/0125-copier-d-avance-les-experts-probables-du-bloc-suivant.md) |
 | Jetons d'un prompt lus ensemble | 4 096, réduits si la mémoire manque | recherche automatique (`promptChunk`) | [0155](../adr/0155-lire-les-longs-prompts-par-blocs-de-4096-jetons.md) |
-| 32, 64 ou 128 jetons par groupe dans les produits | selon le nombre de jetons | au chargement | [0127](../adr/0127-prendre-jusqu-a-128-jetons-par-groupe-dans-les-produits-du-prompt.md) |
 | Copie des experts lus vers la mémoire du pilote sans passer par les caches du processeur | toujours, sur x86-64 ; `LOCALMIND_COPY_PAST_CACHE=0` la retire | au chargement | [0180](../adr/0180-remplir-l-arene-a-la-vitesse-de-la-memoire.md) |
 | Remplissage des caches : attente avant le prompt, taille des lots | 6 s, 256 experts | plan, selon le débit du disque | [0169](../adr/0169-remplir-les-caches-pendant-les-premieres-requetes.md), [0184](../adr/0184-lire-d-abord-ce-que-les-passes-attendent.md) |
 
