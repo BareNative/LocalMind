@@ -11,9 +11,11 @@
 #version 450
 layout(local_size_x = 64) in;
 layout(constant_id = 0) const uint HALTABLE = 0u;   // of a program that stops at its flag
+layout(constant_id = 5) const uint PASS = 0u;   // 0: logits, 1: weights, 2 and 3: values, for one head or four; 4 and 5: 0 and 3 with more loads in flight, and more registers. A pipeline each: one for all had the registers of the largest (docs/adr/0193)
+const uint W = PASS == 4u ? 32u : 16u;   // words of codes that logits() loads at a time
 layout(std430, set = 0, binding = 1) buffer Work { uint s[]; };   // floats as their bits
 layout(push_constant) uniform Parameters {
-    uint pass;
+    uint unused;
     uint heads;
     uint width;        // of a key and of a value, a multiple of 8: one scale per half
     uint count;        // of attended positions
@@ -65,7 +67,7 @@ vec4 valuesOf(uint codes) { return vec4(valueOf[codes & 0xFFu], valueOf[(codes >
 
 /// The logits of four heads for a position per invocation. Every head reads the same key: it is decoded once for the four.
 void logits() {
-    const uint me = gl_LocalInvocationID.x, index = gl_GlobalInvocationID.x, h = gl_WorkGroupID.y * H, W = 32u;   // words of codes at a time
+    const uint me = gl_LocalInvocationID.x, index = gl_GlobalInvocationID.x, h = gl_WorkGroupID.y * H;
     const uvec4 queryAt = (p.queryAt + TOKEN * p.queryStride) + headsFrom(h) * p.width;
     fillValues(me);
     const uint j = position(min(index, p.count - 1u)), codesAt = p.keyCodesAt + j * (p.width / 4u);
@@ -74,10 +76,10 @@ void logits() {
     for (uint base = 0u; base < p.width; base += 4u * W) {
         const uint words = p.width / 4u, first = base / 4u;
         uint codes[W];
-        vec4 query[2];
+        vec4 query[W / 16u];
         for (uint i = 0u; i < W; ++i) codes[i] = s[codesAt + min(first + i, words - 1u)];
-        for (uint i = 0u; i < 2u; ++i) query[i] = load4(queryAt + min(base + me + 64u * i, p.width - 1u));   // the same for all the positions: each invocation loads a part
-        for (uint i = 0u; i < 2u; ++i) terms[me + 64u * i] = base + me + 64u * i < p.width ? query[i] : vec4(0.0);
+        for (uint i = 0u; i < W / 16u; ++i) query[i] = load4(queryAt + min(base + me + 64u * i, p.width - 1u));   // the same for all the positions: each invocation loads a part
+        for (uint i = 0u; i < W / 16u; ++i) terms[me + 64u * i] = base + me + 64u * i < p.width ? query[i] : vec4(0.0);
         barrier();
         for (uint i = 0u; i < W; ++i) {
             const vec4 key = valuesOf(codes[i]) * scales[uint(first + i >= words / 2u)];
@@ -165,6 +167,17 @@ void average(const uint together) {
             uvec4 held[further];
             uint  code[further];
             vec4  value[further], w[further];
+            if (PASS == 3u) {   // with the weights of four heads, all these positions would not fit in the registers: a few at a time, but the codes, which are waited for
+                for (uint n = 0u; n < further; ++n) code[n] = s[ofPosition[first + n].x + min(word, words - 1u)];
+                for (uint part = 0u; part < further; part += 4u) {
+                    vec4 v[4], x[4];
+                    for (uint n = 0u; n < 4u; ++n) v[n] = valuesOf(code[part + n]) * uintBitsToFloat(ofPosition[first + part + n][1u + half_]);
+                    for (uint n = 0u; n < 4u; ++n) x[n] = terms[first + part + n];
+                    for (uint n = 0u; n < 4u; ++n)
+                        for (uint k = 0u; k < together; ++k) sum[k] += x[n][k] * v[n];
+                }
+                continue;
+            }
             for (uint n = 0u; n < further; ++n) held[n] = ofPosition[first + n];
             for (uint n = 0u; n < further; ++n) code[n] = s[held[n].x + min(word, words - 1u)];
             for (uint n = 0u; n < further; ++n) value[n] = valuesOf(code[n]);
@@ -183,8 +196,8 @@ void average(const uint together) {
 
 void main() {
     if (HALTABLE != 0u && s[0] != 0u) return;
-    if (p.pass == 0u) logits();
-    else if (p.pass == 1u) weigh();
-    else if (p.pass == 2u) average(1u);
+    if (PASS == 0u || PASS == 4u) logits();
+    else if (PASS == 1u) weigh();
+    else if (PASS == 2u) average(1u);
     else average(H);
 }

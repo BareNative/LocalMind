@@ -450,6 +450,20 @@ void sparseAttention(lm::compute::Device& device) {
             expect(same, "and has the same bits among others side by side");
             expect(usual == 0 || device.fourHeadsFrom() == from, "the device says from how many it weighs four heads together");
         }
+        // Whether it holds few registers or many, for one head at a time and for four (docs/adr/0193).
+        const bool held = device.holdsFewer();
+        for (const bool few : {false, true})
+            for (const std::uint32_t from : {1U, UINT32_MAX}) {
+                device.holdFewer(few);
+                device.weighFourHeadsFrom(from);
+                std::ranges::fill(gotBeside, 0.0F);
+                device.run(program);
+                bool same = true;
+                for (std::uint32_t t = 0; t < beside; ++t) same = same && std::equal(got.begin(), got.end(), gotBeside.begin() + static_cast<std::ptrdiff_t>(t * got.size()));
+                expect(same, "and the same bits with few registers or many");
+                expect(!device.canHoldFewer() || device.holdsFewer() == few, "the device says which it holds");
+            }
+        device.holdFewer(held);
         device.weighFourHeadsFrom(usual);
     }
 }

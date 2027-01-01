@@ -211,3 +211,4 @@ qui suit les choix existants n'en demande pas.
 | [0190](0190-compter-le-tronc-arrondi-en-memoire-unifiee.md) | En mémoire unifiée, compter le tronc à sa taille arrondie et lui donner la place | proposée |
 | [0191](0191-calculer-les-matrices-arrondies-par-metal.md) | Calculer les matrices arrondies du tronc par Metal | proposée |
 | [0192](0192-piloter-les-puces-apple-par-metal-par-defaut.md) | Piloter les puces Apple par Metal par défaut | proposée |
+| [0193](0193-donner-un-pipeline-a-chaque-sous-passe-de-l-attention-creuse.md) | Donner un pipeline à chaque sous-passe de l'attention creuse | proposée |

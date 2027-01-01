@@ -525,7 +525,7 @@ const std::uint32_t groupedCoopmatFoursCode[] = {
             stepPipeline(indexerScoresSharedCode, sizeof indexerScoresSharedCode, sharedScoreStep);
             stepPipeline(topKCode, sizeof topKCode, topStep);
             stepPipeline(shortlistCode, sizeof shortlistCode, listStep);
-            stepPipeline(sparseAttendCode, sizeof sparseAttendCode, attendStep);
+            for (std::uint32_t pass = 0; pass < 6; ++pass) stepPipeline(sparseAttendCode, sizeof sparseAttendCode, attendStep[pass], pass);
             stepPipeline(routeCode, sizeof routeCode, routeStep);
             stepPipeline(expertArgsCode, sizeof expertArgsCode, argsStep);
             stepPipeline(mixExpertsCode, sizeof mixExpertsCode, mixExpertsStep);
@@ -782,7 +782,7 @@ const std::uint32_t groupedCoopmatFoursCode[] = {
                 if (spare->event != VK_NULL_HANDLE) vkDestroyEvent(device, spare->event, nullptr);
             }
             for (auto& store : stores) destroy(store.buffer);
-            for (const StepShader& step : {weaveStep, tileStep[0], tileStep[1], tileStep[2], packStep, coopmatStep[0], coopmatStep[1], coopmatStep[2], coopmatStep[3], recurWideStep, widerStep[3][0], widerStep[3][1], widerStep[3][2], widerStep[0][0], widerStep[0][1], widerStep[0][2], widerStep[1][0], widerStep[1][1], widerStep[1][2], widerStep[2][0], widerStep[2][1], widerStep[2][2], roundStep, quantStep, convolveStep, recurStep, gateStep, mixStep, writeStep, normStep, exactNormStep, activationStep, addStep, rowsStep, layerStep, scoreStep, sharedScoreStep, topStep, listStep, attendStep, blockQuantStep, routeStep, mixExpertsStep, expertStep, groupedStep, groupedWideStep, groupedFoursStep, argsStep, matmulStep, encoderAttendStep}) {
+            for (const StepShader& step : {weaveStep, tileStep[0], tileStep[1], tileStep[2], packStep, coopmatStep[0], coopmatStep[1], coopmatStep[2], coopmatStep[3], recurWideStep, widerStep[3][0], widerStep[3][1], widerStep[3][2], widerStep[0][0], widerStep[0][1], widerStep[0][2], widerStep[1][0], widerStep[1][1], widerStep[1][2], widerStep[2][0], widerStep[2][1], widerStep[2][2], roundStep, quantStep, convolveStep, recurStep, gateStep, mixStep, writeStep, normStep, exactNormStep, activationStep, addStep, rowsStep, layerStep, scoreStep, sharedScoreStep, topStep, listStep, attendStep[0], attendStep[1], attendStep[2], attendStep[3], attendStep[4], attendStep[5], blockQuantStep, routeStep, mixExpertsStep, expertStep, groupedStep, groupedWideStep, groupedFoursStep, argsStep, matmulStep, encoderAttendStep}) {
                 if (step.module != VK_NULL_HANDLE) vkDestroyShaderModule(device, step.module, nullptr);
             }
             for (const Recurrence& other : otherRecurrences) vkDestroyShaderModule(device, other.step.module, nullptr);
@@ -1188,8 +1188,11 @@ const std::uint32_t groupedCoopmatFoursCode[] = {
         bool          canPairExperts() const override { return groupedFoursStep.pipeline != nullptr && quantize; }   // the others do not go through these products
         void          pairExperts(bool wanted) override { pairs = wanted; }
         void          tallProducts(bool wanted) override { std::ranges::fill(tallOf, wanted); }
-        std::uint32_t fourHeadsFrom() const override { return attendStep.pipeline == nullptr ? 0 : fillingTokens; }
+        std::uint32_t fourHeadsFrom() const override { return attendStep[0].pipeline == nullptr ? 0 : fillingTokens; }
         void          weighFourHeadsFrom(std::uint32_t attentions) override { fillingTokens = std::max(attentions, 1U); }
+        bool          canHoldFewer() const override { return attendStep[0].pipeline != nullptr; }
+        void          holdFewer(bool few) override { fewRegisters = few; }
+        bool          holdsFewer() const override { return canHoldFewer() && fewRegisters; }
         std::uint32_t sharedKeysFrom() const override { return sharedScoreStep.pipeline == nullptr ? 0 : sharingTokens; }
         void          shareKeysFrom(std::uint32_t tokens) override { sharingTokens = std::max(tokens, 1U); }
         std::pair<double, double> matricesMeasured() const override { return matricesTimed; }
@@ -3598,7 +3601,7 @@ const std::uint32_t groupedCoopmatFoursCode[] = {
                 for (std::uint32_t pass = 0; pass < 3; ++pass) {
                     if (!recording.makes(pass)) continue;
                     order(recording, {queries, scratch, keyCodes, keyScales, valueCodes, valueScales, chosen}, {pass < 2 ? scratch : out});
-                    dispatchGroups(recording, attendStep.pipeline, any, {pass == 2 && together == fours ? 3 : pass, heads, width, n, at[0], at[1], at[2], at[3], at[4], at[5], at[6], at[7], by[0], by[5], by[6], by[7]}, groups[pass], pass == 0 ? fours : 1, recording.run.tokens);
+                    dispatchGroups(recording, attendStep[pass == 0 ? (fewRegisters ? 0 : 4) : pass == 2 && together == fours ? (fewRegisters ? 3 : 5) : pass].pipeline, any, {0, heads, width, n, at[0], at[1], at[2], at[3], at[4], at[5], at[6], at[7], by[0], by[5], by[6], by[7]}, groups[pass], pass == 0 ? fours : 1, recording.run.tokens);
                 }
                 return;
             }
@@ -4223,6 +4226,7 @@ const std::uint32_t groupedCoopmatFoursCode[] = {
         StepShader                       widerStep[4][3];            // the products again, for more than 16 rows and 32 tokens per workgroup: 16 and 64, tallRows and 32, tallRows and 64
         bool                             tallOf[4] = {true, true, true, true};   // BF16, FP8, whole numbers on one byte, on six bits: whether a workgroup of those computes tallRows rows; measureTiles() found out
         static constexpr std::uint32_t   tallRows = 32;              // a multiple of 16; more hold too many registers for a gain (docs/adr/0162)
+        bool                             fewRegisters  = true;       // the sparse attention holds fewer of them, until an engine measures it (docs/adr/0193)
         std::uint32_t                    fillingTokens = 32;         // attentions side by side from which their values are weighed for four heads at a time, until an engine measures it (docs/adr/0171)
         std::uint32_t                    sharingTokens = 16;         // tokens side by side from which positions are scored for 64 of them at once, until an engine measures it (docs/adr/0177)
         static constexpr std::uint32_t   groupsAhead = 4;            // groups of 32 columns of an expert that a workgroup reads together, where its sizes are multiples of them; eight gain nothing more (docs/adr/0164)
@@ -4240,7 +4244,7 @@ const std::uint32_t groupedCoopmatFoursCode[] = {
         std::uint32_t                    subgroupLanes = 0;           // the invocations of a subgroup of the wide recurrence; 0: none
         bool                             spreads       = true;        // whether it is used where it can be
         std::uint32_t                    tilesFromOf[3] = {Program::tilesFrom, Program::tilesFrom, Program::tilesFrom};   // BF16, FP8, whole numbers: the fewest tokens of a tile; 0: never
-        StepShader                       roundStep, quantStep, convolveStep, recurStep, gateStep, mixStep, writeStep, normStep, exactNormStep, activationStep, addStep, rowsStep, layerStep, scoreStep, sharedScoreStep, topStep, listStep, attendStep, blockQuantStep, routeStep, mixExpertsStep, expertStep, groupedStep, groupedWideStep, groupedFoursStep, argsStep, matmulStep, encoderAttendStep;   // groupedWideStep: grouped_coopmat, if the driver has its types; groupedFoursStep: the same with PAIRS
+        StepShader                       roundStep, quantStep, convolveStep, recurStep, gateStep, mixStep, writeStep, normStep, exactNormStep, activationStep, addStep, rowsStep, layerStep, scoreStep, sharedScoreStep, topStep, listStep, attendStep[6], blockQuantStep, routeStep, mixExpertsStep, expertStep, groupedStep, groupedWideStep, groupedFoursStep, argsStep, matmulStep, encoderAttendStep;   // groupedWideStep: grouped_coopmat, if the driver has its types; groupedFoursStep: the same with PAIRS
         Buffer                           encoder, encoderUpload, encoderDownload;
         std::uint8_t *                   encoderSent = nullptr, *encoderReceived = nullptr;
         VkDescriptorSet                  encoderSet = VK_NULL_HANDLE;
