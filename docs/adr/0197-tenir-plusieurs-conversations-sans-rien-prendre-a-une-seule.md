@@ -36,7 +36,8 @@ Seule, une conversation garde toutes les copies et toutes les positions, et suit
 ## Conséquences
 
 - Chaque conversation reçoit les bits qu'elle reçoit seule, tant que toutes tiennent dans les positions de la carte. Au-delà, l'attention de celle qui dépasse se calcule sur le
-  processeur, comme pour une conversation trop longue : plus lentement, et avec d'autres arrondis.
+  processeur, comme pour une conversation trop longue : plus lentement, et avec d'autres arrondis. Ces arrondis peuvent changer
+  les positions que l'attention creuse choisit, et donc les scores. Quand il ne reste que quelques positions, elles vont d'abord à la conversation qui écrit.
 - Chaque conversation de plus retire une copie aux annulations : une passe plus longue que ce qui reste les fait passer par la mémoire vive.
 - Un programme enregistré d'avance ne vaut que pour une conversation et pour la place de ses lignes : changer l'une ou l'autre l'oublie.
 - L'API sert toujours les demandes l'une après l'autre : cette décision ne fait que le permettre.
