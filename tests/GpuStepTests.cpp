@@ -2144,22 +2144,23 @@ const Scenario gpuSeveralTokens{"The products of several tokens in one GPU step 
     });
 }};
 
-/// Takes back the threshold of the tiles that CTest gives (docs/adr/0129) while it lives: an empty value is as good as none.
-class TimedTiles {
+/// Gives a variable of the environment another value while it lives. An empty one is as good as none: it takes back what CTest gives
+/// (docs/adr/0129, docs/adr/0185).
+class Variable {
 public:
-    TimedTiles() {
-        if (const char* const value = std::getenv(name)) given = value;
-        set("");
+    Variable(const char* name, const char* value) : name(name) {
+        if (const char* const before = std::getenv(name)) given = before;
+        set(value);
     }
-    ~TimedTiles() { set(given.c_str()); }
-    TimedTiles(const TimedTiles&)            = delete;
-    TimedTiles& operator=(const TimedTiles&) = delete;
+    ~Variable() { set(given.c_str()); }
+    Variable(const Variable&)            = delete;
+    Variable& operator=(const Variable&) = delete;
 
 private:
-    static constexpr const char* name = "LOCALMIND_TILES_FROM";
-    std::string                  given;
+    const char* name;
+    std::string given;
 
-    static void set(const char* value) {
+    void set(const char* value) const {
 #if defined(_WIN32)
         ::_putenv_s(name, value);
 #else
@@ -2173,13 +2174,39 @@ private:
 const Scenario timedTiles{"An adapter that times its tiles starts them within a tile, with the products of the CPU", [] {
     given("every adapter, opened without a threshold for the tiles", [] {
         then("the tiles start between 2 and 32 tokens or never, and each token gets the product of the CPU kernel", [] {
-            const TimedTiles timed;
+            const Variable timed{"LOCALMIND_TILES_FROM", ""};
             onEveryAdapter([](lm::compute::Device& device) {
                 for (const bool fp8 : {false, true}) {
                     const std::uint32_t from = device.tilesFrom(fp8);
                     expect(from == 0 || (from >= 2 && from <= 32), "the tiles start at 2 to 32 tokens, or never");
                 }
                 productsOfSeveralTokens(device);
+            });
+        });
+    });
+}};
+
+const Scenario preparedPipelines{"An adapter has all its pipelines once open, unless asked to make each at its first use", [] {
+    given("every adapter, opened both ways", [] {
+        then("what runs on the first makes none, the second makes only what runs, and both give the products of the CPU", [] {
+            std::vector<std::size_t> prepared;
+            {
+                const Variable atOnce{"LOCALMIND_LATE_PIPELINES", ""};
+                onEveryAdapter([&](lm::compute::Device& device) {
+                    prepared.push_back(device.pipelinesMade());   // 0 for the APIs that do not say
+                    denseProducts(device);
+                    productsOfSeveralTokens(device);
+                    expect(device.pipelinesMade() == prepared.back(), "no product waits for a pipeline");
+                });
+            }
+            const Variable late{"LOCALMIND_LATE_PIPELINES", "1"};
+            std::size_t    adapter = 0;
+            onEveryAdapter([&](lm::compute::Device& device) {
+                const std::size_t opened = device.pipelinesMade();
+                denseProducts(device);
+                productsOfSeveralTokens(device);
+                const std::size_t ran = device.pipelinesMade(), all = prepared.at(adapter++);
+                expect(all == 0 || (opened < ran && ran < all), "the pipelines that ran are made, and not the others");
             });
         });
     });

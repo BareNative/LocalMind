@@ -451,67 +451,22 @@ const std::uint32_t groupedCoopmatFoursCode[] = {
             moduleInfo.codeSize = sizeof matvecBf16Code;
             moduleInfo.pCode    = matvecBf16Code;
             check(vkCreateShaderModule(device, &moduleInfo, nullptr, &shader), "vkCreateShaderModule");
-            VkComputePipelineCreateInfo pipelineInfo{};
-            pipelineInfo.sType        = VK_STRUCTURE_TYPE_COMPUTE_PIPELINE_CREATE_INFO;
-            pipelineInfo.stage.sType  = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO;
-            pipelineInfo.stage.stage  = VK_SHADER_STAGE_COMPUTE_BIT;
-            pipelineInfo.stage.module = shader;
-            pipelineInfo.stage.pName  = "main";
-            pipelineInfo.layout       = pipelineLayout;
-            // What the shaders are specialised with; one that lacks a constant ignores it. The variants stop at the flag of a program.
-            const Constants            running{0, 0, rowsOfGroup, columnsInTurn()}, stopping{1, 0, rowsOfGroup, columnsInTurn()};
-            const VkSpecializationInfo plainly = specialisation(running), halting = specialisation(stopping);
-            pipelineInfo.stage.pSpecializationInfo = &plainly;
-            check(vkCreateComputePipelines(device, VK_NULL_HANDLE, 1, &pipelineInfo, nullptr, &pipeline), "vkCreateComputePipelines");
+            // What the shaders are specialised with; one that lacks a constant ignores it.
+            const Constants usual{0, 0, rowsOfGroup, columnsInTurn()};
+            pipeline = kernel(shader, pipelineLayout, usual);
             moduleInfo.codeSize = sizeof matvecFp8Code;
             moduleInfo.pCode    = matvecFp8Code;
             check(vkCreateShaderModule(device, &moduleInfo, nullptr, &fp8Shader), "vkCreateShaderModule");
-            pipelineInfo.stage.module = fp8Shader;
-            check(vkCreateComputePipelines(device, VK_NULL_HANDLE, 1, &pipelineInfo, nullptr, &fp8Pipeline), "vkCreateComputePipelines");
-
-            const auto variant = [&](VkShaderModule module, VkPipeline plain) {
-                VkPipeline out                          = VK_NULL_HANDLE;
-                pipelineInfo.stage.module              = module;
-                pipelineInfo.stage.pSpecializationInfo = &halting;
-                check(vkCreateComputePipelines(device, VK_NULL_HANDLE, 1, &pipelineInfo, nullptr, &out), "vkCreateComputePipelines");
-                pipelineInfo.stage.pSpecializationInfo = &plainly;
-                haltingOf.emplace_back(plain, out);
-            };
-            variant(shader, pipeline);
-            variant(fp8Shader, fp8Pipeline);
-            {   // The shader of FP8 again, its codes read as whole numbers.
-                const Constants            going{0, 0, rowsOfGroup, columnsInTurn(), 1, 1}, stopped{1, 0, rowsOfGroup, columnsInTurn(), 1, 1};
-                const VkSpecializationInfo goes = specialisation(going), stops = specialisation(stopped);
-                VkPipeline                 halts = VK_NULL_HANDLE;
-                pipelineInfo.stage.module              = fp8Shader;
-                pipelineInfo.stage.pSpecializationInfo = &goes;
-                check(vkCreateComputePipelines(device, VK_NULL_HANDLE, 1, &pipelineInfo, nullptr, &wholePipeline), "vkCreateComputePipelines");
-                pipelineInfo.stage.pSpecializationInfo = &stops;
-                check(vkCreateComputePipelines(device, VK_NULL_HANDLE, 1, &pipelineInfo, nullptr, &halts), "vkCreateComputePipelines");
-                pipelineInfo.stage.pSpecializationInfo = &plainly;
-                haltingOf.emplace_back(wholePipeline, halts);
-            }
+            fp8Pipeline   = kernel(fp8Shader, pipelineLayout, usual);
+            wholePipeline = kernel(fp8Shader, pipelineLayout, {0, 0, rowsOfGroup, columnsInTurn(), 1, 1});   // the shader of FP8 again, its codes read as whole numbers
             moduleInfo.codeSize = sizeof matvecInt6Code;
             moduleInfo.pCode    = matvecInt6Code;
             check(vkCreateShaderModule(device, &moduleInfo, nullptr, &whole6Shader), "vkCreateShaderModule");
-            pipelineInfo.stage.module = whole6Shader;
-            check(vkCreateComputePipelines(device, VK_NULL_HANDLE, 1, &pipelineInfo, nullptr, &whole6Pipeline), "vkCreateComputePipelines");
-            variant(whole6Shader, whole6Pipeline);
+            whole6Pipeline = kernel(whole6Shader, pipelineLayout, usual);
             // The same for the few tokens of a pass of multi-token prediction: the weights are read once, the order of the sums is kept.
             for (std::uint32_t k = 0; k < 4; ++k)
-                for (std::uint32_t tokens = 2; tokens <= fewTokens; ++tokens) {
-                    const Constants            going{0, 0, rowsOfFew(tokens), columnsInTurn(), tokens, k == 2 ? 1U : 0U}, stopped{1, 0, rowsOfFew(tokens), columnsInTurn(), tokens, k == 2 ? 1U : 0U};
-                    const VkSpecializationInfo goes = specialisation(going), stops = specialisation(stopped);
-                    VkPipeline&                plain = fewPipeline[k][tokens - 2];
-                    VkPipeline                 halts = VK_NULL_HANDLE;
-                    pipelineInfo.stage.module              = k == 0 ? shader : k == 3 ? whole6Shader : fp8Shader;
-                    pipelineInfo.stage.pSpecializationInfo = &goes;
-                    check(vkCreateComputePipelines(device, VK_NULL_HANDLE, 1, &pipelineInfo, nullptr, &plain), "vkCreateComputePipelines");
-                    pipelineInfo.stage.pSpecializationInfo = &stops;
-                    check(vkCreateComputePipelines(device, VK_NULL_HANDLE, 1, &pipelineInfo, nullptr, &halts), "vkCreateComputePipelines");
-                    pipelineInfo.stage.pSpecializationInfo = &plainly;
-                    haltingOf.emplace_back(plain, halts);
-                }
+                for (std::uint32_t tokens = 2; tokens <= fewTokens; ++tokens)
+                    fewPipeline[k][tokens - 2] = kernel(k == 0 ? shader : k == 3 ? whole6Shader : fp8Shader, pipelineLayout, {0, 0, rowsOfFew(tokens), columnsInTurn(), tokens, k == 2 ? 1U : 0U});
             // The products with the blocks of a GGUF file: one pipeline per format, in the order of BlockFormat.
             const std::uint32_t* const blockCode[3]  = {matvecQ8Code, matvecQ6Code, matvecQ4Code};
             const std::size_t          blockBytes[3] = {sizeof matvecQ8Code, sizeof matvecQ6Code, sizeof matvecQ4Code};
@@ -519,9 +474,7 @@ const std::uint32_t groupedCoopmatFoursCode[] = {
                 moduleInfo.codeSize = blockBytes[f];
                 moduleInfo.pCode    = blockCode[f];
                 check(vkCreateShaderModule(device, &moduleInfo, nullptr, &blockShader[f]), "vkCreateShaderModule");
-                pipelineInfo.stage.module = blockShader[f];
-                check(vkCreateComputePipelines(device, VK_NULL_HANDLE, 1, &pipelineInfo, nullptr, &blockPipeline[f]), "vkCreateComputePipelines");
-                variant(blockShader[f], blockPipeline[f]);
+                blockPipeline[f] = kernel(blockShader[f], pipelineLayout, usual);
             }
 
             // The steps of a program share the layout of the products: constants, then the working memory twice.
@@ -529,17 +482,9 @@ const std::uint32_t groupedCoopmatFoursCode[] = {
                 moduleInfo.codeSize = bytes;
                 moduleInfo.pCode    = code;
                 check(vkCreateShaderModule(device, &moduleInfo, nullptr, &out.module), "vkCreateShaderModule");
-                pipelineInfo.stage.module = out.module;
-                Constants                  going = running, stopped = stopping;
-                going.whole = stopped.whole = whole;
-                const VkSpecializationInfo goes = specialisation(going), stops = specialisation(stopped);
-                VkPipeline                 halts = VK_NULL_HANDLE;
-                pipelineInfo.stage.pSpecializationInfo = &goes;
-                check(vkCreateComputePipelines(device, VK_NULL_HANDLE, 1, &pipelineInfo, nullptr, &out.pipeline), "vkCreateComputePipelines");
-                pipelineInfo.stage.pSpecializationInfo = &stops;
-                check(vkCreateComputePipelines(device, VK_NULL_HANDLE, 1, &pipelineInfo, nullptr, &halts), "vkCreateComputePipelines");
-                pipelineInfo.stage.pSpecializationInfo = &plainly;
-                haltingOf.emplace_back(out.pipeline, halts);
+                Constants constants = usual;
+                constants.whole     = whole;
+                out.pipeline        = kernel(out.module, pipelineLayout, constants);
             };
             stepPipeline(roundBf16Code, sizeof roundBf16Code, roundStep);
             stepPipeline(weaveTokensCode, sizeof weaveTokensCode, weaveStep);
@@ -590,13 +535,11 @@ const std::uint32_t groupedCoopmatFoursCode[] = {
             pipelineLayoutInfo.pSetLayouts         = &expertSetLayout;
             pipelineLayoutInfo.pPushConstantRanges = &expertRange;
             check(vkCreatePipelineLayout(device, &pipelineLayoutInfo, nullptr, &expertPipelineLayout), "vkCreatePipelineLayout");
-            const auto expertPipeline = [&](const std::uint32_t* code, std::size_t bytes, VkShaderModule& module, VkPipeline& out) {
+            const auto expertPipeline = [&](const std::uint32_t* code, std::size_t bytes, VkShaderModule& module, Kernel*& out) {
                 moduleInfo.codeSize = bytes;
                 moduleInfo.pCode    = code;
                 check(vkCreateShaderModule(device, &moduleInfo, nullptr, &module), "vkCreateShaderModule");
-                pipelineInfo.stage.module = module;
-                pipelineInfo.layout       = expertPipelineLayout;
-                check(vkCreateComputePipelines(device, VK_NULL_HANDLE, 1, &pipelineInfo, nullptr, &out), "vkCreateComputePipelines");
+                out = kernel(module, expertPipelineLayout, usual, false);
             };
             expertPipeline(matvecMxfp4Code, sizeof matvecMxfp4Code, expertShader, expertMatvec);
             expertPipeline(fakeQuantFp8Code, sizeof fakeQuantFp8Code, quantShader, expertQuant);
@@ -730,13 +673,14 @@ const std::uint32_t groupedCoopmatFoursCode[] = {
                     check(vkWaitForFences(device, 1, &over, VK_TRUE, UINT64_MAX), "vkWaitForFences");
                     return util::seconds() - began;
                 };
-                const auto launch = [&](VkPipeline wanted, std::initializer_list<std::uint32_t> values, std::uint32_t across) {
-                    vkCmdBindPipeline(trial, VK_PIPELINE_BIND_POINT_COMPUTE, wanted);
+                const auto launch = [&](Kernel* wanted, std::initializer_list<std::uint32_t> values, std::uint32_t across) {
+                    vkCmdBindPipeline(trial, VK_PIPELINE_BIND_POINT_COMPUTE, pipelineFor(*wanted));
                     StepPush push{};
                     std::copy(values.begin(), values.end(), push.values);
                     vkCmdPushConstants(trial, pipelineLayout, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof push, &push);
                     vkCmdDispatch(trial, across, 1, 1);
                 };
+                for (Kernel* const timedOne : {pipeline, fp8Pipeline, weaveStep.pipeline, tileStep[0].pipeline, tileStep[1].pipeline}) pipelineFor(*timedOne);   // no time below holds the making of one
                 timed([&] {   // weights and inputs of ordinary sizes: no time depends on their values
                     vkCmdFillBuffer(trial, weights.buffer, 0, VK_WHOLE_SIZE, 0x3C003C00U);
                     vkCmdFillBuffer(trial, scratch.buffer, 0, VK_WHOLE_SIZE, 0x3F800000U);
@@ -774,7 +718,7 @@ const std::uint32_t groupedCoopmatFoursCode[] = {
                 // The rows of a workgroup of the cooperative matrices (docs/adr/0162): more of them read the inputs fewer times and hold more
                 // registers. The bits are the same.
                 for (std::uint32_t k = 0; k < 4; ++k) {
-                    if (coopmatStep[k].pipeline == VK_NULL_HANDLE) continue;
+                    if (coopmatStep[k].pipeline == nullptr) continue;
                     const std::uint32_t rows    = rowsOf[k == 0 ? 0 : 1];
                     const auto          product = [&](bool tall) {
                         const std::uint32_t across = tall ? tallRows : 16;
@@ -830,24 +774,16 @@ const std::uint32_t groupedCoopmatFoursCode[] = {
             }
             for (auto& store : stores) destroy(store.buffer);
             for (const StepShader& step : {weaveStep, tileStep[0], tileStep[1], tileStep[2], packStep, coopmatStep[0], coopmatStep[1], coopmatStep[2], coopmatStep[3], recurWideStep, widerStep[3][0], widerStep[3][1], widerStep[3][2], widerStep[0][0], widerStep[0][1], widerStep[0][2], widerStep[1][0], widerStep[1][1], widerStep[1][2], widerStep[2][0], widerStep[2][1], widerStep[2][2], roundStep, quantStep, convolveStep, recurStep, gateStep, mixStep, writeStep, normStep, exactNormStep, activationStep, addStep, rowsStep, layerStep, scoreStep, sharedScoreStep, topStep, attendStep, blockQuantStep, routeStep, mixExpertsStep, expertStep, groupedStep, groupedWideStep, groupedFoursStep, argsStep, matmulStep, encoderAttendStep}) {
-                if (step.pipeline != VK_NULL_HANDLE) vkDestroyPipeline(device, step.pipeline, nullptr);
                 if (step.module != VK_NULL_HANDLE) vkDestroyShaderModule(device, step.module, nullptr);
             }
-            for (const Recurrence& other : otherRecurrences) {
-                vkDestroyPipeline(device, other.step.pipeline, nullptr);
-                vkDestroyShaderModule(device, other.step.module, nullptr);
-            }
+            for (const Recurrence& other : otherRecurrences) vkDestroyShaderModule(device, other.step.module, nullptr);
             for (auto& arena : expertArenas)
                 if (!arena.ofHost) destroy(arena.buffer);
             destroy(passing.buffer);
             for (auto& piece : hostRegions) destroy(piece.buffer);
-            for (const auto& [plain, halting] : haltingOf) vkDestroyPipeline(device, halting, nullptr);
-            for (const auto& ofFormat : fewPipeline)
-                for (const VkPipeline few : ofFormat) vkDestroyPipeline(device, few, nullptr);
+            for (Kernel& k : kernels) destroy(k);
             if (queryPool != VK_NULL_HANDLE) vkDestroyQueryPool(device, queryPool, nullptr);
             destroy(scratch);
-            for (const VkPipeline p : {expertMatvec, expertQuant, integerMatvec, integerQuant})
-                if (p != VK_NULL_HANDLE) vkDestroyPipeline(device, p, nullptr);
             for (const VkShaderModule m : {expertShader, quantShader, integerShader, integerQuantShader})
                 if (m != VK_NULL_HANDLE) vkDestroyShaderModule(device, m, nullptr);
             if (expertPipelineLayout != VK_NULL_HANDLE) vkDestroyPipelineLayout(device, expertPipelineLayout, nullptr);
@@ -860,15 +796,10 @@ const std::uint32_t groupedCoopmatFoursCode[] = {
             destroy(expertInputs);
             destroy(expertOutputs);
             if (descriptorPool != VK_NULL_HANDLE) vkDestroyDescriptorPool(device, descriptorPool, nullptr);
-            if (pipeline != VK_NULL_HANDLE) vkDestroyPipeline(device, pipeline, nullptr);
             if (shader != VK_NULL_HANDLE) vkDestroyShaderModule(device, shader, nullptr);
-            if (fp8Pipeline != VK_NULL_HANDLE) vkDestroyPipeline(device, fp8Pipeline, nullptr);
-            if (wholePipeline != VK_NULL_HANDLE) vkDestroyPipeline(device, wholePipeline, nullptr);
             if (fp8Shader != VK_NULL_HANDLE) vkDestroyShaderModule(device, fp8Shader, nullptr);
-            if (whole6Pipeline != VK_NULL_HANDLE) vkDestroyPipeline(device, whole6Pipeline, nullptr);
             if (whole6Shader != VK_NULL_HANDLE) vkDestroyShaderModule(device, whole6Shader, nullptr);
             for (std::size_t f = 0; f < 3; ++f) {
-                if (blockPipeline[f] != VK_NULL_HANDLE) vkDestroyPipeline(device, blockPipeline[f], nullptr);
                 if (blockShader[f] != VK_NULL_HANDLE) vkDestroyShaderModule(device, blockShader[f], nullptr);
             }
             if (pipelineLayout != VK_NULL_HANDLE) vkDestroyPipelineLayout(device, pipelineLayout, nullptr);
@@ -961,7 +892,7 @@ const std::uint32_t groupedCoopmatFoursCode[] = {
             for (std::size_t i = 0; i < operations.size(); ++i) {
                 std::uint32_t at = outputOffsets[i];
                 for (const Matrix& m : segmentsOf(operations[i].matrix)) {
-                    const VkPipeline wanted = pipelineOf(m);
+                    const VkPipeline wanted = pipelineFor(*pipelineOf(m));
                     if (wanted != running) {
                         vkCmdBindPipeline(command, VK_PIPELINE_BIND_POINT_COMPUTE, wanted);
                         running = wanted;
@@ -1174,7 +1105,7 @@ const std::uint32_t groupedCoopmatFoursCode[] = {
         bool productTiles() const override { return hasTiles && (tilesFromOf[0] != 0 || tilesFromOf[1] != 0); }
         std::uint32_t tilesFrom(bool fp8) const override { return hasTiles ? tilesFromOf[fp8 ? 1 : 0] : 0; }
 
-        bool reorderedProducts() const override { return coopmatStep[0].pipeline != VK_NULL_HANDLE; }
+        bool reorderedProducts() const override { return coopmatStep[0].pipeline != nullptr; }
 
         void configureExperts(std::size_t latentSize, std::size_t hiddenSize, float clamp, bool quantizeActivation, std::uint32_t slots, bool integer) override {
             if (!expertArenas.empty()) throw std::runtime_error("the expert cache is already configured");
@@ -1231,22 +1162,7 @@ const std::uint32_t groupedCoopmatFoursCode[] = {
                 moduleInfo.codeSize = bytes;
                 moduleInfo.pCode    = code;
                 check(vkCreateShaderModule(device, &moduleInfo, nullptr, &step.module), "vkCreateShaderModule");
-                for (std::uint32_t stops = 0; stops < 2; ++stops) {
-                    const Constants             constants{stops, activationAt, rowsPer, columnsInTurn()};
-                    const VkSpecializationInfo  specialised = specialisation(constants);
-                    VkComputePipelineCreateInfo info{};
-                    info.sType                     = VK_STRUCTURE_TYPE_COMPUTE_PIPELINE_CREATE_INFO;
-                    info.stage.sType               = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO;
-                    info.stage.stage               = VK_SHADER_STAGE_COMPUTE_BIT;
-                    info.stage.module              = step.module;
-                    info.stage.pName               = "main";
-                    info.stage.pSpecializationInfo = &specialised;
-                    info.layout                    = pipelineLayout;
-                    VkPipeline out                 = VK_NULL_HANDLE;
-                    check(vkCreateComputePipelines(device, VK_NULL_HANDLE, 1, &info, nullptr, &out), "vkCreateComputePipelines");
-                    if (stops == 0) step.pipeline = out;
-                    else haltingOf.emplace_back(step.pipeline, out);
-                }
+                step.pipeline = kernel(step.module, pipelineLayout, {0, activationAt, rowsPer, columnsInTurn()});
             };
             make(expertStep, routedExpertCode, sizeof routedExpertCode, rowsOfExpert());
             make(groupedStep, groupedExpertCode, sizeof groupedExpertCode, rowsOfGroup);
@@ -1259,15 +1175,15 @@ const std::uint32_t groupedCoopmatFoursCode[] = {
         }
 
         bool          groupedExperts(std::size_t latentSize, std::size_t hiddenSize) const override { return std::max(latentSize, hiddenSize) <= maxGroups; }   // a row each
-        bool          canPairExperts() const override { return groupedFoursStep.pipeline != VK_NULL_HANDLE && quantize; }   // the others do not go through these products
+        bool          canPairExperts() const override { return groupedFoursStep.pipeline != nullptr && quantize; }   // the others do not go through these products
         void          pairExperts(bool wanted) override { pairs = wanted; }
         void          tallProducts(bool wanted) override { std::ranges::fill(tallOf, wanted); }
-        std::uint32_t fourHeadsFrom() const override { return attendStep.pipeline == VK_NULL_HANDLE ? 0 : fillingTokens; }
+        std::uint32_t fourHeadsFrom() const override { return attendStep.pipeline == nullptr ? 0 : fillingTokens; }
         void          weighFourHeadsFrom(std::uint32_t attentions) override { fillingTokens = std::max(attentions, 1U); }
-        std::uint32_t sharedKeysFrom() const override { return sharedScoreStep.pipeline == VK_NULL_HANDLE ? 0 : sharingTokens; }
+        std::uint32_t sharedKeysFrom() const override { return sharedScoreStep.pipeline == nullptr ? 0 : sharingTokens; }
         void          shareKeysFrom(std::uint32_t tokens) override { sharingTokens = std::max(tokens, 1U); }
         std::pair<double, double> matricesMeasured() const override { return matricesTimed; }
-        std::uint32_t productRows(int format) const override { return coopmatStep[format].pipeline == VK_NULL_HANDLE ? 0 : tallOf[format] ? tallRows : 16; }
+        std::uint32_t productRows(int format) const override { return coopmatStep[format].pipeline == nullptr ? 0 : tallOf[format] ? tallRows : 16; }
         bool          pairsExperts() const override { return pairs && canPairExperts(); }
         bool          canSpreadRecurrence() const override { return subgroupLanes != 0; }
         void          spreadRecurrence(bool wanted) override { spreads = wanted; }
@@ -1275,6 +1191,11 @@ const std::uint32_t groupedCoopmatFoursCode[] = {
         bool          imposesRoutes() const override { return true; }
         std::uint32_t expertSlots() const override { return slotCount; }
         std::uint32_t rowsPerGroup() const override { return rowsOfGroup; }
+        std::size_t   pipelinesMade() const override {
+            std::size_t made = 0;
+            for (const Kernel& k : kernels) made += static_cast<std::size_t>(std::ranges::count_if(k.made, [](VkPipeline p) { return p != VK_NULL_HANDLE; }));
+            return made;
+        }
 
         std::vector<std::uint8_t*> hostBlocks(std::size_t bytes, std::size_t count) override {
             if (bytes == 0 || count == 0 || !hostRegions.empty() || std::getenv("LOCALMIND_NO_DRIVER_ARENA") != nullptr) return {};
@@ -2398,7 +2319,7 @@ const std::uint32_t groupedCoopmatFoursCode[] = {
         /// W1, the activation, its FP8 rounding and W2, in floats.
         template <class Barrier, class Bind>
         void recordFloatExperts(std::span<const std::uint32_t> slots, std::uint32_t rawBase, std::uint32_t quantBase, std::uint32_t outBase, const Barrier& barrier, const Bind& bind) {
-            vkCmdBindPipeline(expertCommand, VK_PIPELINE_BIND_POINT_COMPUTE, expertMatvec);
+            vkCmdBindPipeline(expertCommand, VK_PIPELINE_BIND_POINT_COMPUTE, pipelineFor(*expertMatvec));
             for (std::uint32_t k = 0; k < pendingExperts; ++k) {   // hidden = activation(W1 latent)
                 const std::uint32_t base = (slots[k] % slotsPerArena) * slotWords;
                 bind(slots[k]);
@@ -2408,14 +2329,14 @@ const std::uint32_t groupedCoopmatFoursCode[] = {
             }
             barrier();
             if (quantize) {
-                vkCmdBindPipeline(expertCommand, VK_PIPELINE_BIND_POINT_COMPUTE, expertQuant);
+                vkCmdBindPipeline(expertCommand, VK_PIPELINE_BIND_POINT_COMPUTE, pipelineFor(*expertQuant));
                 bind(slots[0]);
                 // The hidden activations of every expert are contiguous: one dispatch rounds them all.
                 const std::uint32_t quantPush[3] = {pendingExperts * hidden / 32, rawBase, quantBase};
                 vkCmdPushConstants(expertCommand, expertPipelineLayout, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof quantPush, quantPush);
                 vkCmdDispatch(expertCommand, (pendingExperts * hidden / 32 + 63) / 64, 1, 1);
                 barrier();
-                vkCmdBindPipeline(expertCommand, VK_PIPELINE_BIND_POINT_COMPUTE, expertMatvec);
+                vkCmdBindPipeline(expertCommand, VK_PIPELINE_BIND_POINT_COMPUTE, pipelineFor(*expertMatvec));
             }
             for (std::uint32_t k = 0; k < pendingExperts; ++k) {   // output = W2 hidden
                 const std::uint32_t base = (slots[k] % slotsPerArena) * slotWords + codeWords + scaleWords1;
@@ -2432,12 +2353,12 @@ const std::uint32_t groupedCoopmatFoursCode[] = {
             const std::uint32_t latentValues = outBase + maxBatch * latent, latentScales = latentValues + latent / 4;
             const std::uint32_t hiddenScales = quantBase + maxBatch * hidden / 4;
             const auto quantise = [&](std::uint32_t blocks, std::uint32_t from, std::uint32_t values, std::uint32_t scales) {
-                vkCmdBindPipeline(expertCommand, VK_PIPELINE_BIND_POINT_COMPUTE, integerQuant);
+                vkCmdBindPipeline(expertCommand, VK_PIPELINE_BIND_POINT_COMPUTE, pipelineFor(*integerQuant));
                 const std::uint32_t push[4] = {blocks, from, values, scales};
                 vkCmdPushConstants(expertCommand, expertPipelineLayout, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof push, push);
                 vkCmdDispatch(expertCommand, (blocks + 63) / 64, 1, 1);
                 barrier();
-                vkCmdBindPipeline(expertCommand, VK_PIPELINE_BIND_POINT_COMPUTE, integerMatvec);
+                vkCmdBindPipeline(expertCommand, VK_PIPELINE_BIND_POINT_COMPUTE, pipelineFor(*integerMatvec));
             };
             bind(slots[0]);
             quantise(latent / 32, 0, latentValues, latentScales);
@@ -2522,6 +2443,51 @@ const std::uint32_t groupedCoopmatFoursCode[] = {
         struct Constants {
             std::uint32_t stops, activationAt, rows, inTurn, tokens = 1, whole = 0;
         };
+        /// A shader with its constants, and its pipelines once made: the plain one, and the one that stops at the flag of a program.
+        struct Kernel {
+            VkShaderModule   module = VK_NULL_HANDLE;
+            VkPipelineLayout layout = VK_NULL_HANDLE;
+            Constants        constants{};
+            VkPipeline       made[2] = {VK_NULL_HANDLE, VK_NULL_HANDLE};
+        };
+        /// Makes the pipelines of a shader, unless LOCALMIND_LATE_PIPELINES leaves each to its first use (docs/adr/0185).
+        /// `halts`: a program that stops may run it.
+        Kernel* kernel(VkShaderModule module, VkPipelineLayout layout, const Constants& constants, bool halts = true) {
+            Kernel& k = kernels.emplace_back(module, layout, constants);
+            if (!late) {
+                pipelineFor(k);
+                if (halts) pipelineFor(k, true);
+            }
+            return &k;
+        }
+        static bool latePipelines() {
+            const char* const asked = std::getenv("LOCALMIND_LATE_PIPELINES");
+            return asked != nullptr && *asked != 0 && *asked != '0';
+        }
+        /// The pipeline of a kernel, made now if it was not.
+        VkPipeline pipelineFor(Kernel& k, bool stops = false) {
+            VkPipeline& made = k.made[stops ? 1 : 0];
+            if (made != VK_NULL_HANDLE) return made;
+            Constants constants = k.constants;
+            constants.stops     = stops ? 1 : 0;
+            const VkSpecializationInfo  specialised = specialisation(constants);
+            VkComputePipelineCreateInfo info{};
+            info.sType                     = VK_STRUCTURE_TYPE_COMPUTE_PIPELINE_CREATE_INFO;
+            info.stage.sType               = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO;
+            info.stage.stage               = VK_SHADER_STAGE_COMPUTE_BIT;
+            info.stage.module              = k.module;
+            info.stage.pName               = "main";
+            info.stage.pSpecializationInfo = &specialised;
+            info.layout                    = k.layout;
+            check(vkCreateComputePipelines(device, VK_NULL_HANDLE, 1, &info, nullptr, &made), "vkCreateComputePipelines");
+            return made;
+        }
+        void destroy(Kernel& k) {
+            for (VkPipeline& made : k.made) {
+                if (made != VK_NULL_HANDLE) vkDestroyPipeline(device, made, nullptr);
+                made = VK_NULL_HANDLE;
+            }
+        }
         /// How the invocations of a product share its columns: in turn, unless a workgroup computes the 64 rows that ranges were measured with
         /// (docs/inference/lignes.md). So every count of rows below 64 gives the same bits.
         std::uint32_t columnsInTurn() const { return rowsOfGroup < maxRowsPerGroup ? 1U : 0U; }
@@ -2558,13 +2524,13 @@ const std::uint32_t groupedCoopmatFoursCode[] = {
         /// the scales of 16 rows in shared memory.
         bool takesCoopmat(MatrixId id) const {
             const Matrix& head = matrices.at(id.value);
-            if (head.kind >= firstBlocks || coopmatStep[head.kind].pipeline == VK_NULL_HANDLE || head.columns % (head.kind == 0 ? 16 : 32) != 0 || (head.kind != 0 && head.columns > 16384)) return false;
+            if (head.kind >= firstBlocks || coopmatStep[head.kind].pipeline == nullptr || head.columns % (head.kind == 0 ? 16 : 32) != 0 || (head.kind != 0 && head.columns > 16384)) return false;
             return std::ranges::all_of(segmentsOf(id), [&](const Matrix& m) { return m.rows >= 16 && (std::uint64_t{m.rows} + 15) / 16 <= maxGroups; });
         }
-        VkPipeline pipelineOf(const Matrix& m) const { return m.kind == 0 ? pipeline : m.kind == 1 ? fp8Pipeline : m.kind == 2 ? wholePipeline : m.kind == 3 ? whole6Pipeline : blockPipeline[m.kind - firstBlocks]; }
+        Kernel* pipelineOf(const Matrix& m) const { return m.kind == 0 ? pipeline : m.kind == 1 ? fp8Pipeline : m.kind == 2 ? wholePipeline : m.kind == 3 ? whole6Pipeline : blockPipeline[m.kind - firstBlocks]; }
         struct StepShader {
             VkShaderModule module   = VK_NULL_HANDLE;
-            VkPipeline     pipeline = VK_NULL_HANDLE;
+            Kernel*        pipeline = nullptr;
         };
         /// The size of the subgroups that gdp_recur_wide.comp can run in, or 0 when the adapter lacks something it needs: a size asked for, whole
         /// subgroups, and their sums. It needs none of the cooperative matrices.
@@ -2592,12 +2558,7 @@ const std::uint32_t groupedCoopmatFoursCode[] = {
             return sums && asks ? range.maxSubgroupSize : 0;
         }
         void closeSubgroupStep(StepShader& step) {
-            std::erase_if(haltingOf, [&](const auto& pair) {
-                if (step.pipeline == VK_NULL_HANDLE || pair.first != step.pipeline) return false;
-                vkDestroyPipeline(device, pair.second, nullptr);
-                return true;
-            });
-            if (step.pipeline != VK_NULL_HANDLE) vkDestroyPipeline(device, step.pipeline, nullptr);
+            if (step.pipeline != nullptr) destroy(*step.pipeline);
             if (step.module != VK_NULL_HANDLE) vkDestroyShaderModule(device, step.module, nullptr);
             step = {};
         }
@@ -2614,6 +2575,7 @@ const std::uint32_t groupedCoopmatFoursCode[] = {
             moduleInfo.codeSize = bytes;
             moduleInfo.pCode    = code;
             if (vkCreateShaderModule(device, &moduleInfo, nullptr, &step.module) != VK_SUCCESS) return false;
+            Kernel& made = kernels.emplace_back();   // both at once, whatever `late` says: the driver may refuse them, and the answer decides what is used
             for (std::uint32_t stops = 0; stops < 2; ++stops) {
                 const std::uint32_t         constants[6] = {stops, lanes, together, activation, rows, ahead};
                 const VkSpecializationInfo  specialised{6, entries, sizeof constants, constants};
@@ -2627,10 +2589,8 @@ const std::uint32_t groupedCoopmatFoursCode[] = {
                 info.stage.pName               = "main";
                 info.stage.pSpecializationInfo = &specialised;
                 info.layout                    = pipelineLayout;
-                VkPipeline out                 = VK_NULL_HANDLE;
-                if (vkCreateComputePipelines(device, VK_NULL_HANDLE, 1, &info, nullptr, &out) != VK_SUCCESS) return false;
-                if (stops == 0) step.pipeline = out;
-                else haltingOf.emplace_back(step.pipeline, out);
+                if (vkCreateComputePipelines(device, VK_NULL_HANDLE, 1, &info, nullptr, &made.made[stops]) != VK_SUCCESS) return false;
+                step.pipeline = &made;   // from the first: closeSubgroupStep then destroys it if the second is refused
             }
             return true;
         }
@@ -2638,7 +2598,7 @@ const std::uint32_t groupedCoopmatFoursCode[] = {
         /// The recurrence over whole subgroups, for keys of `columns` times their size and `updates` of the memory per token: its loops are
         /// unrolled, so that a token waits once for all that it loads (docs/adr/0165). Other shapes than the usual one are opened when first met.
         /// None when the driver refuses it: gdp_recur.comp takes them all.
-        VkPipeline recurrenceOf(std::uint32_t columns, std::uint32_t updates) {
+        Kernel* recurrenceOf(std::uint32_t columns, std::uint32_t updates) {
             if (columns == usualColumns && updates == usualUpdates) return recurWideStep.pipeline;
             const auto known = std::ranges::find_if(otherRecurrences, [&](const Recurrence& r) { return r.columns == columns && r.updates == updates; });
             if (known != otherRecurrences.end()) return known->step.pipeline;
@@ -3119,8 +3079,8 @@ const std::uint32_t groupedCoopmatFoursCode[] = {
             vkCmdCopyBuffer(command, from, to, 1, &region);
         }
 
-        void dispatchEncoder(VkPipeline wanted, std::initializer_list<std::uint32_t> values, std::uint32_t across, std::uint32_t down) {
-            vkCmdBindPipeline(command, VK_PIPELINE_BIND_POINT_COMPUTE, wanted);
+        void dispatchEncoder(Kernel* wanted, std::initializer_list<std::uint32_t> values, std::uint32_t across, std::uint32_t down) {
+            vkCmdBindPipeline(command, VK_PIPELINE_BIND_POINT_COMPUTE, pipelineFor(*wanted));
             vkCmdBindDescriptorSets(command, VK_PIPELINE_BIND_POINT_COMPUTE, pipelineLayout, 0, 1, &encoderSet, 0, nullptr);
             StepPush push{};
             std::copy(values.begin(), values.end(), push.values);
@@ -3211,13 +3171,8 @@ const std::uint32_t groupedCoopmatFoursCode[] = {
             for (const auto& r : writes) keep_(recording.written, along(r));
         }
 
-        void bind(Recording& recording, VkPipeline wanted, std::uint32_t arena, std::initializer_list<std::uint32_t> values) {
-            if (recording.stops)
-                for (const auto& [plain, halting] : haltingOf)
-                    if (plain == wanted) {
-                        wanted = halting;
-                        break;
-                    }
+        void bind(Recording& recording, Kernel* kernel, std::uint32_t arena, std::initializer_list<std::uint32_t> values) {
+            const VkPipeline wanted = pipelineFor(*kernel, recording.stops);
             if (wanted != recording.pipeline) {
                 vkCmdBindPipeline(command, VK_PIPELINE_BIND_POINT_COMPUTE, wanted);
                 recording.pipeline = wanted;
@@ -3232,10 +3187,10 @@ const std::uint32_t groupedCoopmatFoursCode[] = {
             vkCmdPushConstants(command, pipelineLayout, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof push, &push);
         }
 
-        void dispatch(Recording& recording, VkPipeline wanted, std::uint32_t arena, std::initializer_list<std::uint32_t> values, std::uint32_t items) {
+        void dispatch(Recording& recording, Kernel* wanted, std::uint32_t arena, std::initializer_list<std::uint32_t> values, std::uint32_t items) {
             dispatchGroups(recording, wanted, arena, values, (std::uint64_t{items} + 63) / 64, recording.run.tokens);
         }
-        void dispatchGroups(Recording& recording, VkPipeline wanted, std::uint32_t arena, std::initializer_list<std::uint32_t> values, std::uint64_t groups, std::uint32_t down = 1, std::uint32_t deep = 1) {
+        void dispatchGroups(Recording& recording, Kernel* wanted, std::uint32_t arena, std::initializer_list<std::uint32_t> values, std::uint64_t groups, std::uint32_t down = 1, std::uint32_t deep = 1) {
             if (groups > maxGroups || down > maxGroupsDown || deep > maxGroupsDeep) throw std::runtime_error("a step of the program is larger than the device dispatches at once");
             bind(recording, wanted, arena, values);
             ++done.steps;
@@ -3631,7 +3586,7 @@ const std::uint32_t groupedCoopmatFoursCode[] = {
                         throw std::runtime_error("a job of grouped experts is out of range, or out of order");
                 constexpr std::uint32_t asListed = UINT32_MAX;
                 // The cooperative matrices take their inputs in BF16, which holds what the FP8 rounding of the activations leaves and nothing finer.
-                const VkPipeline by = step.reordered && quantize && groupedWideStep.pipeline != VK_NULL_HANDLE ? (pairsExperts() ? groupedFoursStep : groupedWideStep).pipeline : groupedStep.pipeline;
+                Kernel* const by = step.reordered && quantize && groupedWideStep.pipeline != nullptr ? (pairsExperts() ? groupedFoursStep : groupedWideStep).pipeline : groupedStep.pipeline;
                 /// Jobs of one arena; `slot`: where all of them find their expert, if not where the table says.
                 const auto product = [&](bool second, std::uint32_t arena, std::uint32_t first, std::uint32_t some, std::uint32_t slot) {
                     const std::uint32_t rows = second ? latent : hidden, columns = second ? hidden : latent;
@@ -3760,7 +3715,7 @@ const std::uint32_t groupedCoopmatFoursCode[] = {
                 order(recording, {memory, query, written, taken, logits}, {memory, read});
                 // The shapes alone decide, never the tokens: the two shaders do not give the same bits.
                 const bool wide = spreadsRecurrence() && z.keyDim % subgroupLanes == 0 && z.keyDim <= 8 * subgroupLanes && z.valueDim % 4 == 0 && z.updates > 0;
-                if (const VkPipeline by = wide ? recurrenceOf(z.keyDim / subgroupLanes, z.updates) : VK_NULL_HANDLE; by != VK_NULL_HANDLE) {
+                if (Kernel* const by = wide ? recurrenceOf(z.keyDim / subgroupLanes, z.updates) : nullptr; by != nullptr) {
                     dispatchGroups(recording, by, m.arena, {z.heads, z.keyDim, z.valueDim, z.updates, m.wordOffset, at[0], at[1], at[2], at[3], decay, beta, at[5], step.tokens, at[6], at[7]},
                                    z.heads * z.valueDim / 4);
                     return;
@@ -4057,23 +4012,23 @@ const std::uint32_t groupedCoopmatFoursCode[] = {
         VkDescriptorSetLayout            setLayout   = VK_NULL_HANDLE;
         VkPipelineLayout                 pipelineLayout = VK_NULL_HANDLE;
         VkShaderModule                   shader         = VK_NULL_HANDLE;
-        VkPipeline                       pipeline       = VK_NULL_HANDLE;
+        Kernel*                          pipeline       = nullptr;
         VkShaderModule                   fp8Shader      = VK_NULL_HANDLE;
-        VkPipeline                       fp8Pipeline    = VK_NULL_HANDLE;
+        Kernel*                          fp8Pipeline    = nullptr;
         VkShaderModule                   whole6Shader   = VK_NULL_HANDLE;
-        VkPipeline                       whole6Pipeline = VK_NULL_HANDLE;   // whole numbers on six bits
-        VkPipeline                       wholePipeline  = VK_NULL_HANDLE;   // of fp8Shader: the codes are whole numbers
+        Kernel*                          whole6Pipeline = nullptr;   // whole numbers on six bits
+        Kernel*                          wholePipeline  = nullptr;   // of fp8Shader: the codes are whole numbers
         static constexpr std::uint32_t   fewTokens = 8;
-        VkPipeline                       fewPipeline[4][fewTokens - 1]{};   // of the products for 2 to fewTokens tokens: BF16, FP8, whole numbers on one byte, on six bits
+        Kernel*                          fewPipeline[4][fewTokens - 1]{};   // of the products for 2 to fewTokens tokens: BF16, FP8, whole numbers on one byte, on six bits
         VkShaderModule                   blockShader[3]   = {VK_NULL_HANDLE, VK_NULL_HANDLE, VK_NULL_HANDLE};
-        VkPipeline                       blockPipeline[3] = {VK_NULL_HANDLE, VK_NULL_HANDLE, VK_NULL_HANDLE};
+        Kernel*                          blockPipeline[3]{};
         VkDescriptorPool                 descriptorPool = VK_NULL_HANDLE;
         VkCommandBuffer                  expertCommand = VK_NULL_HANDLE;
         VkFence                          expertFence   = VK_NULL_HANDLE;
         VkDescriptorSetLayout            expertSetLayout      = VK_NULL_HANDLE;
         VkPipelineLayout                 expertPipelineLayout = VK_NULL_HANDLE;
         VkShaderModule                   expertShader = VK_NULL_HANDLE, quantShader = VK_NULL_HANDLE;
-        VkPipeline                       expertMatvec = VK_NULL_HANDLE, expertQuant = VK_NULL_HANDLE;
+        Kernel *                         expertMatvec = nullptr, *expertQuant = nullptr;
         Buffer                           scratch;
         std::vector<Arena>               expertArenas;
         std::vector<HostRegion>          hostRegions;   // of hostBlocks()
@@ -4098,7 +4053,7 @@ const std::uint32_t groupedCoopmatFoursCode[] = {
         execution::Scheduler             tickets{*this, 0, 2, UINT64_MAX};
         bool                             hasIntegerDot = false, integerExperts = false;
         VkShaderModule                   integerShader = VK_NULL_HANDLE, integerQuantShader = VK_NULL_HANDLE;
-        VkPipeline                       integerMatvec = VK_NULL_HANDLE, integerQuant = VK_NULL_HANDLE;
+        Kernel *                         integerMatvec = nullptr, *integerQuant = nullptr;
         std::uint32_t                    activationAt = 0;   // of the experts, in the tables
         Buffer                           activations;
         std::vector<float>               activationScales;
@@ -4132,8 +4087,9 @@ const std::uint32_t groupedCoopmatFoursCode[] = {
         }
         std::array<std::optional<Prepared>, preparedPlaces> ready;   // in the spare frames
         VkDescriptorSet                  plainSet = VK_NULL_HANDLE;
-        /// Each pipeline a program runs, and its variant that stops at the flag.
-        std::vector<std::pair<VkPipeline, VkPipeline>> haltingOf;
+        /// Every shader of the device with its constants; the others point here, so nothing leaves it before the device closes.
+        std::deque<Kernel>               kernels;
+        const bool                       late = latePipelines();
         VkQueryPool                        queryPool   = VK_NULL_HANDLE;
         double                             tickSeconds = 0;
         std::uint64_t                      tickMask    = 0;   // the counter wraps at its valid bits
