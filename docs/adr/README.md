@@ -218,3 +218,4 @@ qui suit les choix existants n'en demande pas.
 | [0197](0197-tenir-plusieurs-conversations-sans-rien-prendre-a-une-seule.md) | Tenir plusieurs conversations sans rien prendre à une seule | proposée |
 | [0198](0198-calculer-plusieurs-conversations-dans-une-passe.md) | Calculer plusieurs conversations dans une même passe | proposée |
 | [0199](0199-repondre-a-plusieurs-demandes-a-la-fois.md) | Répondre à plusieurs demandes à la fois | proposée |
+| [0200](0200-proposer-les-reglages-qui-changent-les-reponses.md) | Proposer les réglages qui changent les réponses, avec leur coût | proposée |

@@ -128,6 +128,7 @@ void usage() {
               "      [--level quick|thorough] [the settings below]\n"
               "      [--no-reference]           do not measure the CPU reference the outputs are compared with\n"
               "      [--optimise]               search the fastest settings, keeping those given; later loads apply them\n"
+              "      [--altering <id>]          with --optimise: also measure a setting that changes the answers, never kept (repeatable)\n"
               "      [--against <id>=<value>]   compare those settings with the same so changed, in paired runs (repeatable)\n"
               "      [--trace-overhead]         compare them with themselves traced: what the instrumentation costs\n"
               "      [--pairs n] [--with-image] [--fixed-routes]   of a comparison (docs/inference/mesures.md)\n"
@@ -306,6 +307,7 @@ int main(int argc, char** argv) {
         else if (a == "--fixed-routes") measuring.fixedRoutes = true;
         else if (a == "--no-reference") measuring.reference = false;
         else if (a == "--optimise") measuring.optimise = true;
+        else if (a == "--altering") measuring.altering.push_back(next());
         else if (a == "--cpu") run.settings.push_back("device=cpu");
         else if (a == "--gpu") {
             run.settings.push_back("device=" + next());

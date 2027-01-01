@@ -89,6 +89,21 @@ std::string whyNot(const Json& candidate, const Json& current, settings::Use use
     return text;
 }
 
+/// What `result` changed of `against`, added to `effect`: the ratios of the speeds, the differences of the memory, whether the answers moved.
+Json withEffect(Json effect, const Json& result, const Json& against) {
+    const auto ratio = [&](const char* figure) {
+        const double now = result[figure]["median"].asNumber(), then = against[figure]["median"].asNumber();
+        return now > 0 && then > 0 ? Json(now / then) : Json();
+    };
+    return effect.set("prompt", ratio("promptTokensPerSecond"))
+        .set("generation", ratio("tokensPerSecond"))
+        .set("ramBytes", result["peakRamBytes"].asNumber() - against["peakRamBytes"].asNumber())
+        .set("vramBytes", result["vramBytes"].asNumber() - against["vramBytes"].asNumber())
+        .set("promptTokens", result["promptTokens"])
+        .set("promptTokensPerSecond", result["promptTokensPerSecond"]["median"])
+        .set("diverged", result["divergences"].isArray() && !result["divergences"].items().empty());
+}
+
 /// The settings a measured choice holds for: a load that asks for another of one of them is not what was measured.
 inline constexpr const char* conditions[] = {"device", "deviceApi", "contextTokens", "vramGiB", "expertRamGiB", "fp8Emulation", "integerExperts"};
 
@@ -128,6 +143,7 @@ settings::Values applied(const Json& measured, const settings::Values& asked, bo
 ///   again       {id, value}: the value in use is measured on a long prompt, which those of this setting are compared on
 ///   trying      {id, value, over}
 ///   tried       the same, `use`, `gain` and the members of `effects`, with `speeds: {prompt, generation}` of what is kept from now on, when it is this value
+///   offered     {id, value, over} and a member of `offers`, with `speeds`: a value that changes the answers, never kept
 ///   unmeasured  {id, value, over, reason}
 using Observer = std::function<void(const Json& step)>;
 
@@ -161,9 +177,13 @@ private:
 /// result. Returns the choice:
 /// {values: {id: value}, why: {id: {value, over, use, gain, reason}}, effects: {id: [{value, over, prompt, generation
 /// (speed ratios), ramBytes, vramBytes (differences), promptTokens, promptTokensPerSecond, diverged, kept, reason}]}, unmeasured: {id: [{value, reason}]} (what failed or
-/// could not run), under: {id: value, fixed: {id: value}}}, or null when nothing could be
+/// could not run), offers: [...], under: {id: value, fixed: {id: value}}}, or null when nothing could be
 /// measured or the search was cancelled. `observe` is told each step, and changes none.
-Json search(bench::Session& session, const settings::Context& context, const settings::Values& fixed, Json& configurations, const Observer& observe = {}) {
+/// `altering`: ids of settings that change the answers, which somebody asked to see measured too. Each of their other values is measured alone over what was
+/// kept, at the end, and goes to `offers`: {id, value, over, gain (of a typical exchange, negative for a loss), changed and source (settings::Cost; null for
+/// the arithmetic of the model), the members of `effects` but kept and reason}. None is ever kept (docs/adr/0028).
+Json search(bench::Session& session, const settings::Context& context, const settings::Values& fixed, Json& configurations, const Observer& observe = {},
+            const std::vector<std::string>& altering = {}) {
     settings::Values chosen = fixed, found;
     Json             why = Json::object(), effects = Json::object(), unmeasured = Json::object();
     Json             best = session.measure(chosen);
@@ -179,6 +199,8 @@ Json search(bench::Session& session, const settings::Context& context, const set
             if (fixed.has(setting.id) || !settings::unavailable(setting, context, chosen).empty()) continue;
             Json values = Json::array();
             for (auto& value : settings::candidates(setting, context, best["inUse"]["device"])) values.push(std::move(value));
+            if (std::ranges::find(altering, setting.id) != altering.end())
+                for (auto& value : settings::alternatives(setting, best["inUse"][std::string(setting.id)])) values.push(std::move(value));
             if (!values.items().empty()) planned.push(Json::object().set("id", std::string(setting.id)).set("values", std::move(values)));
         }
         return planned;
@@ -267,21 +289,7 @@ Json search(bench::Session& session, const settings::Context& context, const set
             }();
             // What this value alone changed, gains and losses both, against what was kept when it was tried.
             {
-                const auto ratio = [&](const char* figure) {
-                    const double now = result[figure]["median"].asNumber(), then = against[figure]["median"].asNumber();
-                    return now > 0 && then > 0 ? Json(now / then) : Json();
-                };
-                const auto measured = [&](Json effect) {
-                    return effect.set("prompt", ratio("promptTokensPerSecond"))
-                        .set("generation", ratio("tokensPerSecond"))
-                        .set("ramBytes", result["peakRamBytes"].asNumber() - against["peakRamBytes"].asNumber())
-                        .set("vramBytes", result["vramBytes"].asNumber() - against["vramBytes"].asNumber())
-                        .set("promptTokens", result["promptTokens"])
-                        .set("promptTokensPerSecond", result["promptTokensPerSecond"]["median"])
-                        .set("diverged", result["divergences"].isArray() && !result["divergences"].items().empty())
-                        .set("kept", kept)
-                        .set("reason", reason);
-                };
+                const auto measured = [&](Json effect) { return withEffect(std::move(effect), result, against).set("kept", kept).set("reason", reason); };
                 if (observe) observe(measured(step("tried")).set("use", nameOfUse(setting.use)).set("gain", gain).set("speeds", kept ? speedsOf(reading > 0 ? again : result) : Json()));
                 Json list = effects.contains(id) ? effects[id] : Json::array();
                 list.push(measured(Json::object().set("value", candidate).set("over", current)));
@@ -301,11 +309,46 @@ Json search(bench::Session& session, const settings::Context& context, const set
             if (observe) observe(Json::object().set("step", "planned").set("planned", planned()));
         }
     }
+    Json offers = Json::array();
+    for (const auto& setting : settings::all()) {
+        const std::string id(setting.id);
+        if (fixed.has(id) || std::ranges::find(altering, id) == altering.end() || !settings::unavailable(setting, context, chosen).empty()) continue;
+        if (setting.needsGpu && best["inUse"]["device"].asString() == "cpu") continue;
+        // What it depends on may be off without anybody having said so: a device without its kernels.
+        if (!setting.dependsOn.empty() && best["inUse"][std::string(setting.dependsOn)].dump() == setting.dependsOff.dump()) continue;
+        const Json current = best["inUse"].contains(id) ? best["inUse"][id] : setting.fallback;
+        for (const auto& value : settings::alternatives(setting, current)) {
+            settings::Values trial = chosen;
+            trial.set(id, value);
+            const auto step = [&](const char* kind) { return Json::object().set("step", kind).set("id", id).set("value", value).set("over", current); };
+            if (observe) observe(step("trying"));
+            Json result = session.measure(trial);
+            if (result.isNull()) return {};
+            configurations.push(result);
+            // A device without the kernels of a value computes as before: that is not a measurement of it.
+            const bool ignored = result["inUse"].contains(id) && result["inUse"][id].dump() != value.dump();
+            if (result.contains("error") || ignored) {
+                const std::string reason = ignored ? "Le moteur a gardé " + result["inUse"][id].dump() + "." : "Échec : " + result["error"].asString();
+                Json              list   = unmeasured.contains(id) ? unmeasured[id] : Json::array();
+                list.push(Json::object().set("value", value).set("reason", reason));
+                unmeasured.set(id, std::move(list));
+                if (observe) observe(step("unmeasured").set("reason", reason));
+                continue;
+            }
+            const Time now = timeOf(result, settings::Use::both), then = timeOf(best, settings::Use::both);
+            const auto* cost  = settings::costOf(setting, value, result["inUse"]);
+            Json        offer = withEffect(Json::object().set("id", id).set("value", value).set("over", current), result, best);
+            offer.set("gain", now.known() && then.known() ? Json(then.median / now.median - 1) : Json());
+            offer.set("changed", cost ? Json(cost->changed) : Json()).set("source", cost ? Json(std::string(cost->source)) : Json());
+            if (observe) observe(Json(offer).set("step", "offered").set("speeds", speedsOf(result)));
+            offers.push(std::move(offer));
+        }
+    }
     Json under = Json::object();
     for (const char* id : conditions) under.set(id, chosen.has(id) ? chosen.get(id) : best["inUse"].contains(id) ? best["inUse"][id] : settings::find(id)->fallback);
     // The planner decides the device memory and the arena: a load that names one is another condition.
     under.set("vramGiB", chosen.has("vramGiB") ? chosen.get("vramGiB") : Json(0)).set("expertRamGiB", chosen.get("expertRamGiB")).set("fixed", fixed.toJson());
-    return Json::object().set("values", found.toJson()).set("why", std::move(why)).set("effects", std::move(effects)).set("unmeasured", std::move(unmeasured)).set("under", std::move(under));
+    return Json::object().set("values", found.toJson()).set("why", std::move(why)).set("effects", std::move(effects)).set("unmeasured", std::move(unmeasured)).set("offers", std::move(offers)).set("under", std::move(under));
 }
 
 }   // namespace lm::optimise
