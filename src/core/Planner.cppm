@@ -52,6 +52,9 @@ struct Request {
     bool          trainedQuantization = true;
     /// As engine::LoadOptions::vramBudgetBytes: a limit on the device memory, 0: what the machine has free.
     std::uint64_t vramLimitBytes = 0;
+    /// Bits per weight the device rounds the BF16 matrices of the trunk and the head to (docs/adr/0120, 0173), 0: it holds them as they are.
+    /// Only counted on a unified memory (docs/adr/0190).
+    unsigned deviceTrunkBits = settings::defaultWholeTrunk ? 8 : 0;
     /// Share of the expert selections the n hottest experts received, n from 1 on, as measured on this model
     /// (profile::Profile::cumulativeShare); empty, or of another size than the model: a power law stands in.
     std::vector<float> expertShare;
@@ -79,6 +82,7 @@ struct Plan {
     double                   tokensPerSecond = 0;                                  // estimate, decode
     double                   bytesPerTokenVram = 0, bytesPerTokenRam = 0, bytesPerTokenSsd = 0, bytesPerTokenPcie = 0;
     bool                     drafter = false;
+    bool                     embeddingsHeld = false;   // the table of embeddings is counted in memory; otherwise its pages come and go
     bool                     deviceUnusable = false;   // the device cannot even hold the buffers any use of it allocates
     bool                     fits = true;
     Verdict                  verdict = Verdict::impractical;
