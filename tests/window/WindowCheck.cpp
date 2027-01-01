@@ -198,6 +198,12 @@ struct Check {
         expect(number(panel, "groups") >= 2 && laidOut(panel), "grouped by part of the machine, nothing overflowing");
         capture("settings");
 
+        const auto drawings = reports.next("drawings", 30s);
+        std::printf("  drawings: %s\n", drawings.c_str());
+        expect(number(drawings, "declared") >= 14 && drawings.find("\"missing\":null") != std::string::npos && drawings.find("\"gone\":null") != std::string::npos && isTrue(drawings, "distinct"),
+               "every setting has an emblem of its own, and no emblem is left without a setting");
+        expect(number(drawings, "drawn") == 12 && number(drawings, "broken") == 0 && number(drawings, "technologies") == 9, "every component, case and technology is drawn, whatever its name");
+
         const auto section = reports.next("benchmark", 30s);
         std::printf("  benchmark: %s\n", section.c_str());
         expect(number(section, "charts") >= 5 && number(section, "tables") == number(section, "charts") && number(section, "labelled") == number(section, "charts"),

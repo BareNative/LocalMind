@@ -1,0 +1,22 @@
+/*
+ * SPDX-License-Identifier: EUPL-1.2
+ * Author: Ambroise Leclerc
+ * Created: 2027-01-01
+ *
+ * LocalMind — ui
+ * Role: Engraving of the medals of emblems.js: a groove, its shaded and its lit edge, its enamel.
+ * Thread: browser | Alloc: none
+ * LLM: --cut, --light, --enamel and --glow come from the material of each medal
+ */
+
+.emblem { display: block; overflow: visible; }
+.emblem .groove { fill: #00000066; stroke: #0000008c; stroke-width: .9; }
+.emblem :is(.lit, .shade, .cut, .halo) { fill: none; stroke-linecap: round; stroke-linejoin: round; stroke-width: 2.7; }
+.emblem .lit, .emblem .lit .solid { stroke: var(--light); fill: none; stroke-opacity: .85; }
+.emblem .shade, .emblem .shade .solid { stroke: #000; fill: none; stroke-opacity: .55; }
+.emblem .cut { stroke: var(--cut); }
+.emblem .cut .solid { fill: var(--enamel); stroke: var(--cut); stroke-width: 2; }
+.emblem .halo, .emblem .halo .solid { stroke: var(--glow); stroke-width: 7; stroke-opacity: .28; }
+.medal-tube .lit { display: none; }
+.medal-tube .cut { stroke: #ffd3ea; stroke-width: 2; }
+.medal-tube .shade, .medal-tube .shade .solid { stroke: #ff3fa4; stroke-opacity: .9; stroke-width: 4; }
