@@ -3197,6 +3197,14 @@ const std::uint32_t groupedCoopmatFoursCode[] = {
             vkCmdDispatch(command, static_cast<std::uint32_t>(groups), down, deep);
         }
 
+        /// Blocks of `block` values that a workgroup rounds to FP8, four values per invocation.
+        static constexpr std::uint32_t blocksTogether(std::uint32_t block) { return block < 256 && 256 % block == 0 ? 256 / block : 1; }
+        /// Their workgroups, in lines when a device does not take as many across. The shaders leave those past the last block.
+        void dispatchBlocks(Recording& recording, Kernel* wanted, std::uint32_t arena, std::initializer_list<std::uint32_t> values, std::uint32_t blocks, std::uint32_t block) {
+            const std::uint64_t groups = (std::uint64_t{blocks} + blocksTogether(block) - 1) / blocksTogether(block), across = std::min<std::uint64_t>(groups, maxGroups);
+            dispatchGroups(recording, wanted, arena, values, across, across == 0 ? 1 : static_cast<std::uint32_t>((groups + across - 1) / across));
+        }
+
         /// The dispatches a step makes one after the other, for those that steps abreast interleave.
         std::uint32_t passesOf(const Program::Step& step) const {
             using Kind = Program::Kind;
@@ -3373,7 +3381,10 @@ const std::uint32_t groupedCoopmatFoursCode[] = {
                 order(recording, {in(at[0], n)}, {in(at[1], n)});
                 // Blocks of 32, those of the matrices, have a shader the experts share.
                 if (block == 32) dispatch(recording, quantStep.pipeline, any, {n / 32, at[0], at[1]}, n / 32);
-                else dispatch(recording, blockQuantStep.pipeline, any, {n / block, at[0], at[1], block}, n / block);
+                else {
+                    if (block % 4 != 0) throw std::runtime_error("FP8 rounding goes by blocks of a multiple of 4 values");
+                    dispatchBlocks(recording, blockQuantStep.pipeline, any, {n / block, at[0], at[1], block, blocksTogether(block)}, n / block, block);
+                }
                 return;
             }
             case Kind::mixStreams: {
@@ -3421,7 +3432,7 @@ const std::uint32_t groupedCoopmatFoursCode[] = {
                 apart(codes, {from});
                 apart(scales, {from, codes});
                 order(recording, {from}, {codes, scales});
-                dispatch(recording, rowsStep.pipeline, any, {n, block, at[0], at[1], at[2]}, n);
+                dispatchBlocks(recording, rowsStep.pipeline, any, {n, block, at[0], at[1], at[2], blocksTogether(block)}, n, block);
                 return;
             }
             case Kind::layerNorm: {

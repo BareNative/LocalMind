@@ -901,6 +901,55 @@ void activationOfEveryValue(lm::compute::Device& device) {
     }
 }
 
+/// The FP8 rounding of values and of cache rows for blocks smaller and larger than what a workgroup loads at once, against the CPU kernels.
+void roundingByBlocks(lm::compute::Device& device) {
+    constexpr std::uint32_t               room = 64 + 65600 * 260;
+    std::mt19937                          random(23);
+    std::uniform_real_distribution<float> value(-1.0F, 1.0F);
+    device.reserveWorkingMemory(room);
+    for (const std::uint32_t block : {4U, 16U, 96U, 128U, 256U, 260U, 512U, 1024U, 2560U}) {
+        const std::uint32_t blocks = 2U * std::max(1U, 256U / block) + 1U, count = blocks * block;   // the last workgroup has fewer
+        std::vector<float>  values(count);
+        for (std::uint32_t i = 0; i < count; ++i) values[i] = std::ldexp(value(random), static_cast<int>(random() % 24) - 16);   // subnormals once scaled too
+        std::fill_n(values.begin() + block, block, 0.0F);   // a block of zeros has no scale
+        values[count - 1] = -900.0F;                        // the largest is the last of its block
+        const std::uint32_t        roundedAt = 64 + count, codesAt = roundedAt + count, scalesAt = codesAt + count / 4, end = scalesAt + blocks;
+        std::vector<float>         rounded(values), gotRounded(count), gotCodes(count / 4), gotScales(blocks);
+        lm::kernels::QuantizedRows rows(count, block, true);
+        lm::kernels::fakeQuantFp8(rounded.data(), rounded.size(), block);
+        rows.push(values.data());
+        expect(end <= room, "the test has room for this block");
+        lm::compute::Program program;
+        program.upload(values.data(), 64, count);
+        program.fakeQuantFp8(64, roundedAt, count, block);
+        program.fp8Rows(64, {codesAt, scalesAt}, blocks, block);
+        program.fakeQuantFp8(64, 64, count, block);   // in place
+        program.fakeQuantFp8(64, 64, count, block);   // which changes nothing the second time
+        program.download(roundedAt, gotRounded.data(), count);
+        program.download(codesAt, gotCodes.data(), count / 4);
+        program.download(scalesAt, gotScales.data(), blocks);
+        std::vector<float> again(count);
+        program.download(64, again.data(), count);
+        device.run(program);
+        expect(gotRounded == rounded && again == rounded, "the rounded values are those of the CPU");
+        bool same = std::memcmp(gotCodes.data(), rows.codesOf(0), count) == 0;
+        for (std::uint32_t b = 0; b < blocks; ++b) same = same && gotScales[b] == std::bit_cast<float>(std::uint32_t{rows.scalesOf(0)[b]} << 23);
+        expect(same, "and so are the codes and the scales of the rows");
+    }
+    // More workgroups than some devices take across.
+    constexpr std::uint32_t many = 65600;
+    std::vector<float>      wide(std::size_t{many} * 260);
+    for (std::size_t i = 0; i < wide.size(); ++i) wide[i] = static_cast<float>(i % 1021) * 0.01F - 5.0F;
+    std::vector<float>   rounded(wide), got(wide.size());
+    lm::compute::Program program;
+    program.upload(wide.data(), 64, many * 260);
+    program.fakeQuantFp8(64, 64, many * 260, 260);
+    program.download(64, got.data(), many * 260);
+    device.run(program);
+    lm::kernels::fakeQuantFp8(rounded.data(), rounded.size(), 260);
+    expect(got == rounded, "more blocks than a line of workgroups holds are all rounded");
+}
+
 /// Programs that are submitted and waited for apart: each ticket gives its own downloads, when waited for and not before.
 void tickets(lm::compute::Device& device) {
     device.reserveWorkingMemory(64);
@@ -1324,6 +1373,10 @@ void stepSpeed(lm::compute::Device& device) {
     measure("gdpRecur, its memory", memoryAt, heads * valueDim * keyDim, [&](auto& p) { p.gdpRecur(parametersId, sizes, memoryAt, rawAt, rawAt + q, rawAt + q + k, logitsAt, readAt); });
     measure("gdpGate", otherAt, out, [&](auto& p) { p.gdpGate(gainId, sizes, 1e-5F, readAt, gateAt, otherAt); });
     measure("fp8Rows", keyRows.scales, positions * 2, [&](auto& p) { p.fp8Rows(rowsAt, keyRows, positions * 2, width / 2); });
+    measure("fp8Rows, 2 blocks", keyRows.scales, 2, [&](auto& p) { p.fp8Rows(rowsAt, keyRows, 2, width / 2); });
+    measure("fp8Rows, a block of 256", indexRows.scales, 1, [&](auto& p) { p.fp8Rows(rowsAt, indexRows, 1, 256); });
+    measure("fakeQuantFp8, 2 of 256", otherAt, 512, [&](auto& p) { p.fakeQuantFp8(valuesAt, otherAt, 512, 256); });
+    measure("fakeQuantFp8, 512 of 256", scoresAt, 1, [&](auto& p) { p.fakeQuantFp8(rowsAt, rowsAt, 512 * 256, 256); });
     measure("indexerScores", scoresAt, positions, [&](auto& p) { p.indexerScores(indexRows, positions, queriesAt, weightsAt, indexHeads, indexWidth, 0.125F, scoresAt); });
     measure("sparseAttend", attendedAt, queryHeads * width, [&](auto& p) { p.sparseAttend(queriesAt, keyRows, keyRows, lm::compute::Program::everyPosition, positions, positions, queryHeads, width, attendAt, attendedAt); });
     measure("topK", selectedAt, positions / 2, [&](auto& p) { p.topK(streamsAt, positions, positions / 2, topAt, selectedAt); });
@@ -1384,6 +1437,12 @@ const Scenario gpuChainedSteps{"The steps of a GPU program see what the steps be
             onEveryAdapter(roundingAlone);
             onEveryAdapter(chainedSteps);
         });
+    });
+}};
+
+const Scenario gpuRoundingByBlocks{"A GPU program rounds to FP8 as the CPU does whatever the size of the blocks", [] {
+    given("values of many magnitudes in blocks of 4 to 2,560", [] {
+        then("the values, the codes and the scales are the same", [] { onEveryAdapter(roundingByBlocks); });
     });
 }};
 
