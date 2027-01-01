@@ -109,7 +109,7 @@ Mistral 5 Nano, génération gloutonne. Les courses diffèrent par leur longueur
 | --- | --- | --- |
 | Ryzen 9 3900X, 96 Gio, Radeon AI PRO R9700 32 Go (Linux) | 84 à 89 | 256 tokens, environ 7 000 experts en cache sur le GPU, les autres lus en RAM |
 | Core i7-8700, 16 Go, GeForce RTX 4060 Ti 16 Go (Windows) | 3,6 | 100 tokens, environ 2 300 experts en cache sur le GPU, le reste depuis la RAM et le SSD |
-| MacBook Air M2, 16 Go (macOS, Metal) | 2,3 | 200 tokens, tronc et tête sur le GPU (4,3 Go, arrondis sur 8 bits), sans cache d'experts |
+| MacBook Air M2, 16 Go (macOS, Metal) | 2,6 | 200 tokens, tronc et tête sur le GPU (4,3 Go, arrondis sur 8 bits), sans cache d'experts |
 
 ## Pour commencer
 
