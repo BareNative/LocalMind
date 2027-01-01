@@ -275,6 +275,7 @@ namespace {
                 .set("cachePositions", attentionsOnDevice > 0 ? deviceCapacity : 0)
                 .set("sixBitTrunk", roundsToSixBits())
                 .set("promptProductRows", Json::object().set("bf16", device ? device->productRows(0) : 0U).set("fp8", device ? device->productRows(1) : 0U).set("whole", device ? device->productRows(2) : 0U).set("whole6", device && device->takesWhole6() ? device->productRows(3) : 0U))
+                .set("promptProductTokens", Json::object().set("bf16", device ? device->productTokens(0) : 0U).set("fp8", device ? device->productTokens(1) : 0U).set("whole", device ? device->productTokens(2) : 0U).set("whole6", device && device->takesWhole6() ? device->productTokens(3) : 0U))
                 .set("vramBytes", device ? device->allocatedBytes() : 0)
                 .set("matricesOnDevice", matricesOnDevice)
                 .set("mixersOnDevice", static_cast<std::uint64_t>(mixersOnDevice))

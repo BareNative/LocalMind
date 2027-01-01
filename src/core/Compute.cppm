@@ -477,6 +477,11 @@ public:
     virtual std::uint32_t productRows(int) const { return 0; }
     /// Has them take the most rows, or the fewest, in the programs recorded from now on, whatever was measured.
     virtual void          tallProducts(bool) {}
+    /// The most tokens that such a workgroup takes together, 32 or 64, for the formats of productRows(): measured and identical in the same way
+    /// (docs/adr/0196). 0: no such products.
+    virtual std::uint32_t productTokens(int) const { return 0; }
+    /// Has them take the most tokens, or the fewest, in the programs recorded from now on, whatever was measured.
+    virtual void          wideProducts(bool) {}
     /// How many attentions side by side (Program::sparseAttend) it takes for the device to weigh their values for four heads at a time: the same bits,
     /// faster when enough of them fill the device (docs/adr/0166). 0: it has no such way.
     virtual std::uint32_t fourHeadsFrom() const { return 0; }

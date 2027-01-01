@@ -601,6 +601,9 @@ const std::uint32_t groupedCoopmatFoursCode[] = {
             const bool        asked  = forced != nullptr && *forced != 0;
             if (!asked || matrixLanes != 0) timeProducts(software);           // which also decides on the cooperative matrices
             if (asked) tilesFromOf[0] = tilesFromOf[1] = tilesFromOf[2] = static_cast<std::uint32_t>(std::strtoul(forced, nullptr, 10));
+            // The shape of the workgroups of the cooperative matrices, whatever was measured: to compare speeds, the bits are the same.
+            if (const char* const rows = std::getenv("LOCALMIND_PRODUCT_ROWS"); rows != nullptr && *rows != 0) tallProducts(std::strtoul(rows, nullptr, 10) >= tallRows);
+            if (const char* const beside = std::getenv("LOCALMIND_PRODUCT_TOKENS"); beside != nullptr && *beside != 0) wideProducts(std::strtoul(beside, nullptr, 10) >= wideTokens);
         }
 
         void timeProducts(bool software) {
@@ -679,12 +682,12 @@ const std::uint32_t groupedCoopmatFoursCode[] = {
                     check(vkWaitForFences(device, 1, &over, VK_TRUE, UINT64_MAX), "vkWaitForFences");
                     return util::seconds() - began;
                 };
-                const auto launch = [&](Kernel* wanted, std::initializer_list<std::uint32_t> values, std::uint32_t across) {
+                const auto launch = [&](Kernel* wanted, std::initializer_list<std::uint32_t> values, std::uint32_t across, std::uint32_t down = 1) {
                     vkCmdBindPipeline(trial, VK_PIPELINE_BIND_POINT_COMPUTE, pipelineFor(*wanted));
                     StepPush push{};
                     std::copy(values.begin(), values.end(), push.values);
                     vkCmdPushConstants(trial, pipelineLayout, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof push, &push);
-                    vkCmdDispatch(trial, across, 1, 1);
+                    vkCmdDispatch(trial, across, down, 1);
                 };
                 for (Kernel* const timedOne : {pipeline, fp8Pipeline, weaveStep.pipeline, tileStep[0].pipeline, tileStep[1].pipeline}) pipelineFor(*timedOne);   // no time below holds the making of one
                 timed([&] {   // weights and inputs of ordinary sizes: no time depends on their values
@@ -722,16 +725,19 @@ const std::uint32_t groupedCoopmatFoursCode[] = {
                 }
                 tilesFromOf[2] = tilesFromOf[1];   // the same bytes, decoded in fewer instructions
                 // The rows of a workgroup of the cooperative matrices (docs/adr/0162): more of them read the inputs fewer times and hold more
-                // registers. The bits are the same.
+                // registers. Then its tokens, which read the weights fewer times and hold more sums (docs/adr/0196). The bits are the same.
                 for (std::uint32_t k = 0; k < 4; ++k) {
                     if (coopmatStep[k].pipeline == nullptr) continue;
                     const std::uint32_t rows    = rowsOf[k == 0 ? 0 : 1];
-                    const auto          product = [&](bool tall) {
+                    const auto          product = [&](bool tall, bool wide) {
                         const std::uint32_t across = tall ? tallRows : 16;
-                        for (int i = 0; i < passes; ++i) launch(widerStep[k][tall ? 2 : 0].pipeline, {rows, columns, 0, wovenAt, yAt, 2 * tokens, rows, 0}, (rows + across - 1) / across);
+                        Kernel* const       shape  = tall ? widerStep[k][wide ? 2 : 1].pipeline : wide ? widerStep[k][0].pipeline : coopmatStep[k].pipeline;
+                        for (int i = 0; i < passes; ++i) launch(shape, {rows, columns, 0, wovenAt, yAt, wideTokens, rows, 0}, (rows + across - 1) / across, wide ? 1 : 2);
                     };
-                    const auto times = trials::against([&] { return timed([&] { product(true); }); }, [&] { return timed([&] { product(false); }); });
-                    tallOf[k]        = times.first <= times.second;
+                    const auto rowsTimed = trials::against([&] { return timed([&] { product(true, true); }); }, [&] { return timed([&] { product(false, true); }); });
+                    tallOf[k]            = rowsTimed.first <= rowsTimed.second;
+                    const auto times     = trials::against([&] { return timed([&] { product(tallOf[k], true); }); }, [&] { return timed([&] { product(tallOf[k], false); }); });
+                    wideOf[k]            = times.first <= times.second;
                     if (k >= 2) continue;
                     matricesTimed.first += std::max(std::min(times.first, times.second) - empty, 1e-9) / passes / 2;   // of twice the tokens of a tile
                     matricesTimed.second += others[k];
@@ -1188,6 +1194,7 @@ const std::uint32_t groupedCoopmatFoursCode[] = {
         bool          canPairExperts() const override { return groupedFoursStep.pipeline != nullptr && quantize; }   // the others do not go through these products
         void          pairExperts(bool wanted) override { pairs = wanted; }
         void          tallProducts(bool wanted) override { std::ranges::fill(tallOf, wanted); }
+        void          wideProducts(bool wanted) override { std::ranges::fill(wideOf, wanted); }
         std::uint32_t fourHeadsFrom() const override { return attendStep[0].pipeline == nullptr ? 0 : fillingTokens; }
         void          weighFourHeadsFrom(std::uint32_t attentions) override { fillingTokens = std::max(attentions, 1U); }
         bool          canHoldFewer() const override { return attendStep[0].pipeline != nullptr; }
@@ -1197,6 +1204,7 @@ const std::uint32_t groupedCoopmatFoursCode[] = {
         void          shareKeysFrom(std::uint32_t tokens) override { sharingTokens = std::max(tokens, 1U); }
         std::pair<double, double> matricesMeasured() const override { return matricesTimed; }
         std::uint32_t productRows(int format) const override { return coopmatStep[format].pipeline == nullptr ? 0 : tallOf[format] ? tallRows : 16; }
+        std::uint32_t productTokens(int format) const override { return coopmatStep[format].pipeline == nullptr ? 0 : wideOf[format] ? wideTokens : 32; }
         bool          pairsExperts() const override { return pairs && canPairExperts(); }
         bool          canSpreadRecurrence() const override { return subgroupLanes != 0; }
         void          spreadRecurrence(bool wanted) override { spreads = wanted; }
@@ -3383,7 +3391,7 @@ const std::uint32_t groupedCoopmatFoursCode[] = {
                 // The cooperative matrices read the weights once for 32 tokens too, in an order of the driver. The matrix alone decides
                 // whether they serve, never the tokens: a token must have the same bits in any chunk.
                 if (at[6] != 0 && at[4] != 0 && takesCoopmat(step.matrix)) {
-                    // A workgroup takes 64 tokens, then 32 for those left: never more than were packed (docs/adr/0127). Where that was measured
+                    // A workgroup takes 64 tokens where that was measured to be faster, then 32 for those left: never more than were packed (docs/adr/0127, 0196). Where that was measured
                     // to be faster it computes 32 rows of a matrix that has them, which read the tokens once (docs/adr/0162), and loads the weights
                     // by whole lines of the cache, when the rows are made of such (docs/adr/0163).
                     const std::uint32_t groups = (n + 31) / 32;
@@ -3407,7 +3415,7 @@ const std::uint32_t groupedCoopmatFoursCode[] = {
                         const std::uint32_t rows = tall ? tallRows : 16;
                         reads(head, m);
                         for (std::uint32_t from = 0, left = groups; left > 0;) {   // in groups of 32 tokens
-                            const std::uint32_t wide = left >= 2 ? 2 : 1, down = left / wide, shape = (tall ? 2 : 0) + wide - 1, token = from * 32;
+                            const std::uint32_t wide = left >= 2 && wideOf[m.kind] ? 2 : 1, down = left / wide, shape = (tall ? 2 : 0) + wide - 1, token = from * 32;
                             bind(recording, shape == 0 ? coopmatStep[m.kind].pipeline : widerStep[m.kind][shape - 1].pipeline, m.arena,
                                  {m.rows, m.columns, m.wordOffset, packedAt + token * (m.columns / 2), out + token * stride, n - token, stride, at[5]});
                             ++done.steps;
@@ -4225,6 +4233,8 @@ const std::uint32_t groupedCoopmatFoursCode[] = {
         StepShader                       packStep, coopmatStep[4], recurWideStep;   // pack_tokens, then coopmat_bf16, coopmat_fp8, coopmat_int8 and coopmat_int6, and gdp_recur_wide: none where the driver lacks their types
         StepShader                       widerStep[4][3];            // the products again, for more than 16 rows and 32 tokens per workgroup: 16 and 64, tallRows and 32, tallRows and 64
         bool                             tallOf[4] = {true, true, true, true};   // BF16, FP8, whole numbers on one byte, on six bits: whether a workgroup of those computes tallRows rows; measureTiles() found out
+        bool                             wideOf[4] = {true, true, true, true};   // the same formats: whether it takes wideTokens tokens (docs/adr/0196)
+        static constexpr std::uint32_t   wideTokens = 64;            // the most tokens of such a workgroup
         static constexpr std::uint32_t   tallRows = 32;              // a multiple of 16; more hold too many registers for a gain (docs/adr/0162)
         bool                             fewRegisters  = true;       // the sparse attention holds fewer of them, until an engine measures it (docs/adr/0193)
         std::uint32_t                    fillingTokens = 32;         // attentions side by side from which their values are weighed for four heads at a time, until an engine measures it (docs/adr/0171)

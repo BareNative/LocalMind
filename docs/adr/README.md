@@ -214,3 +214,4 @@ qui suit les choix existants n'en demande pas.
 | [0193](0193-donner-un-pipeline-a-chaque-sous-passe-de-l-attention-creuse.md) | Donner un pipeline à chaque sous-passe de l'attention creuse | proposée |
 | [0194](0194-lire-huit-lignes-cote-a-cote-sur-metal.md) | Lire huit lignes côte à côte dans les produits Metal | proposée |
 | [0195](0195-lire-tous-les-scores-sur-metal.md) | Lire tous les scores sur Metal | proposée |
+| [0196](0196-mesurer-combien-de-jetons-un-groupe-prend-ensemble.md) | Mesurer combien de jetons un groupe prend ensemble | proposée |
