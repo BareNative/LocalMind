@@ -11,6 +11,7 @@ module;
 #include <algorithm>
 #include <cstddef>
 #include <cstdint>
+#include <exception>
 #include <functional>
 #include <memory>
 #include <optional>
@@ -296,6 +297,30 @@ public:
     /// `onToken` returns false to stop. What the prompt shares with the conversation so far is not fed again
     /// (see resumePoint); the result is the one a full reading gives.
     virtual Stats generate(const std::vector<ChatMessage>& messages, const SamplingOptions& options, const std::function<bool(const TokenEvent&)>& onToken) = 0;
+
+    /// What generate() is asked, for serve(). It lives until it is answered.
+    struct Request {
+        std::vector<ChatMessage>               messages;
+        SamplingOptions                        options;
+        std::function<bool(const TokenEvent&)> onToken;
+        bool                                   apart = false;   // answered alone, whatever the engine could do
+        std::vector<std::int32_t>              prompt;          // the engine's: its tokens, once it has looked at it
+    };
+    /// Where serve() finds the requests and tells what became of them, all from the thread that serves.
+    class Desk {
+    public:
+        virtual ~Desk() = default;
+        /// The next request, which stays there; null when none waits.
+        virtual Request* waiting() = 0;
+        /// The one waiting() gave is being answered.
+        virtual void taken() = 0;
+        /// A request is answered, or `failure` says why it could not be.
+        virtual void answered(Request& request, const Stats& stats, std::exception_ptr failure) = 0;
+    };
+    /// Answers the requests of the desk, those that come meanwhile included, until none is left. Each answer is the one generate() gives; where
+    /// the device gains by it, several are computed together, and the prompt of a newcomer is read in pieces between which the others go on
+    /// (docs/adr/0199).
+    virtual void serve(Desk& desk);
 
     /// Records the spans of what the engine does into `timeline` until it is given another or none; null: none, the default.
     /// What is computed does not change. To call while nothing is generated; the timeline outlives its use.

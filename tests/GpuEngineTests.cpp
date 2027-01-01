@@ -16,6 +16,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <exception>
 #include <filesystem>
 #include <functional>
 #include <fstream>
@@ -636,6 +637,103 @@ void conversationsShared(const lm::model::ModelInfo& info, const Adapter& gpu) {
     }
 }
 
+/// A desk where each request comes once `after` tokens have been given in all.
+class Counter final : public lm::engine::Engine::Desk {
+public:
+    struct Asked {
+        std::string                 question;
+        std::size_t                 after = 0;
+        lm::engine::SamplingOptions options;
+        std::size_t                 leavesAfter = SIZE_MAX;   // tokens, when its client goes
+        std::string                 role        = "user";
+        std::vector<std::int32_t>   ids;
+        lm::engine::Stats           stats;
+        bool                        answered = false;
+        lm::engine::Engine::Request request;
+    };
+    explicit Counter(std::vector<Asked>& all) : asked(all) {
+        for (auto& one : asked) {
+            one.request.messages = {{one.role, one.question}};
+            one.request.options  = one.options;
+            one.request.onToken  = [this, &one](const lm::engine::TokenEvent& event) {
+                one.ids.push_back(event.id);
+                order.push_back(static_cast<std::size_t>(&one - asked.data()));
+                return one.ids.size() < one.leavesAfter;
+            };
+        }
+    }
+    lm::engine::Engine::Request* waiting() override { return next < asked.size() && order.size() >= asked[next].after ? &asked[next].request : nullptr; }
+    void                         taken() override { ++next; }
+    void                         answered(lm::engine::Engine::Request& request, const lm::engine::Stats& stats, std::exception_ptr failure) override {
+        auto& one    = *std::ranges::find(asked, &request, [](Asked& a) { return &a.request; });
+        one.stats    = stats;
+        one.answered = failure == nullptr;
+    }
+    std::vector<std::size_t> order;   // whose each token was
+
+private:
+    std::vector<Asked>& asked;
+    std::size_t         next = 0;
+};
+
+/// Requests that come while others are answered get the answers they get alone.
+void requestsServed(const lm::model::ModelInfo& info, const Adapter& gpu) {
+    lm::engine::LoadOptions options;
+    options.gpu                  = gpu.vulkanIndex;
+    options.deviceApi            = gpu.api;
+    options.drafter              = true;
+    options.missingExperts       = lm::engine::MissingExperts::inPlace;
+    options.expertArenaBytes     = std::uint64_t{1} << 24;
+    options.deviceExperts        = 5;
+    options.deviceCachePositions = 16384;
+    const auto  engine           = loadAsAsked(info, options);
+    std::string text;
+    for (int i = 0; i < 24; ++i) text += "Shelf " + std::to_string(i * 7) + " holds the books on rivers, stones and the winter; a reader keeps one for three weeks. ";
+    lm::engine::SamplingOptions greedy;
+    greedy.temperature = 0;
+    greedy.maxTokens   = 60;
+    auto seeded        = greedy;
+    seeded.temperature = 1;
+    seeded.seed        = 7;
+    std::vector<Counter::Asked> asked;
+    asked.push_back({.question = "When is the library open?", .after = 0, .options = greedy});
+    asked.push_back({.question = text, .after = 10, .options = greedy});   // longer than a piece: the first goes on while it is read
+    asked.push_back({.question = "Who keeps the key?", .after = 20, .options = greedy, .leavesAfter = 9});
+    asked.push_back({.question = "Is it read?", .after = 25, .options = greedy, .role = "nobody"});   // refused, and it alone
+    asked.push_back({.question = "How many readers came in May?", .after = 30, .options = greedy});
+    asked.push_back({.question = "And in June?", .after = 40, .options = seeded});   // what is drawn from a seed waits for its turn
+    asked.push_back({.question = "When is the library open?", .after = 41, .options = greedy});
+    std::vector<std::vector<std::int32_t>> alone;
+    std::vector<lm::engine::Stats>         figures;
+    for (const auto& one : asked) {
+        std::vector<std::int32_t> ids;
+        engine->reset();
+        if (one.role != "user") {
+            figures.emplace_back(), alone.emplace_back();
+            continue;
+        }
+        figures.push_back(engine->generate({{"user", one.question}}, one.options, [&](const lm::engine::TokenEvent& event) {
+            ids.push_back(event.id);
+            return ids.size() < one.leavesAfter;
+        }));
+        alone.push_back(std::move(ids));
+    }
+    engine->reset();
+    Counter desk(asked);
+    engine->serve(desk);
+    std::size_t turns = 0;
+    for (std::size_t i = 1; i < desk.order.size(); ++i) turns += desk.order[i] != desk.order[i - 1] ? 1 : 0;
+    std::printf("%s: %zu requests served, %zu turns between them\n", gpu.name.c_str(), asked.size(), turns);
+    for (std::size_t i = 0; i < asked.size(); ++i) {
+        expect(asked[i].answered == (asked[i].role == "user") && asked[i].ids == alone[i], "each request gets the tokens it gets alone, and a malformed one an error");
+        expect(asked[i].stats.generatedTokens == figures[i].generatedTokens && asked[i].stats.promptTokens == figures[i].promptTokens && asked[i].stats.stopReason == figures[i].stopReason, "and its own figures");
+    }
+    expect(turns > 30 || gpu.api != lm::compute::Api::vulkan || !engine->description()["drafterOnDevice"].asBool(false), "the answers advance together");
+    const auto after = generate(*engine, "When is the library open?");
+    engine->reset();
+    expect(after == generate(*engine, "When is the library open?"), "and the engine goes on as before");
+}
+
 /// The device computes every expert of a prompt, each once for the tokens of a chunk that chose it: what follows depends neither on the
 /// chunks, nor on the size of the cache and what an earlier prompt left there, nor on a reading stopped half way.
 void promptsByGroups(const lm::model::ModelInfo& info, const Adapter& gpu) {
@@ -847,6 +945,12 @@ const Scenario conversationsOnGpu{"A GPU holds several conversations, and each g
 const Scenario sharedPassesOnGpu{"A GPU computes the tokens of several conversations in one pass, with the bits each has alone", [] {
     given("every Vulkan adapter, a NemoChonk checkpoint with its drafter and three texts", [&] {
         then("neither what shares a pass nor what is taken back changes what a conversation gives", [&] { onEveryAdapter(conversationsShared); });
+    });
+}};
+
+const Scenario servedOnGpu{"A GPU answers several requests together, and each gets the answer it gets alone", [] {
+    given("every Vulkan adapter, a NemoChonk checkpoint with its drafter and requests that come while others are answered", [&] {
+        then("a long prompt, a client that goes and a seed change nothing to the answers", [&] { onEveryAdapter(requestsServed); });
     });
 }};
 
