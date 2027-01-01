@@ -13,6 +13,7 @@ module;
 #include <chrono>
 #include <cmath>
 #include <cstdint>
+#include <exception>
 #include <functional>
 #include <optional>
 #include <random>
@@ -31,6 +32,21 @@ namespace lm::engine {
 
 void Engine::setThreads(unsigned count) {
     kernels::setThreads(count);
+}
+
+void Engine::serve(Desk& desk) {
+    while (Request* const request = desk.waiting()) {
+        desk.taken();
+        Stats              stats;
+        std::exception_ptr failure;
+        try {
+            stats = generate(request->messages, request->options, request->onToken);
+        }
+        catch (...) {
+            failure = std::current_exception();
+        }
+        desk.answered(*request, stats, failure);
+    }
 }
 
 PromptThreads::PromptThreads(unsigned count) {

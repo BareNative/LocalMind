@@ -652,7 +652,9 @@ namespace {
         void        truncateCaches(std::size_t length);
         /// The same and what else the host holds of the conversation, whose drafter had read `hidden`.
         void        takeBackTo(std::size_t length, const std::vector<float>& hidden);
-        void        feedPrompt(const std::vector<std::int32_t>& prompt, std::size_t from, const SamplingOptions& options, const std::vector<float>*& next, std::size_t& done);
+        /// `between`: called before each piece of the prompt but the first, which is then shorter; empty: nothing goes on beside.
+        void        feedPrompt(const std::vector<std::int32_t>& prompt, std::size_t from, const SamplingOptions& options, const std::vector<float>*& next, std::size_t& done,
+                               const std::function<void()>& between = {});
         void        takeSnapshot(const std::vector<std::int32_t>& prompt, std::size_t length);
         void        restoreRecurrent(const float* from);
         /// Puts back the state kept after token `token` of the last chunk read with its journal.
@@ -961,7 +963,6 @@ namespace {
         bool                                              groupsAsked   = false;    // at load: whether that room is worth taking
         bool                                              groupedPrompt = false;    // while such a prompt is read, but for its last token
         std::function<bool()>                             stopPrompt;               // asked between two layers of a chunk; empty: it is read to its end
-        experts::Traffic                                  storeBefore;   // what the store had read when the figures started
         std::uint32_t                                     matricesOnDevice = 0;
         // Expert cache: which slot of the device memory holds which (layer, expert); filled on demand.
         expertcache::DeviceCache                          cache;   // by (moe layer, expert); disabled without a device
@@ -1099,6 +1100,53 @@ namespace {
             } const lent(*this, of);
             return what();
         }
+        /// A request being answered, by generate() or serve().
+        struct Answer {
+            explicit Answer(Request& asked) : request(&asked) {}
+            Request*             request;
+            std::size_t          conversation = 0;
+            Stats                stats;   // while another answer, or none, has its own in `counters`
+            std::optional<Reply> reply;
+            std::mt19937_64      random;
+            std::int32_t         id = 0;         // the token to hand over and to read next
+            bool                 partial = false, byProgram = false;   // as the drafts are judged when it is alone
+            std::size_t          depth = 0;
+        };
+        std::vector<std::unique_ptr<Answer>>    answers;   // of serve()
+        /// Exchanges the figures of the engine and those of an answer, for as long as it lives.
+        struct Counting {
+            Stats &here, &own;
+            Counting(Stats& engine, Stats& answer) : here(engine), own(answer) { std::swap(here, own); }
+            ~Counting() { std::swap(here, own); }
+            Counting(const Counting&)            = delete;
+            Counting& operator=(const Counting&) = delete;
+        };
+        /// Runs `what` with the counters and the conversation of an answer in their places.
+        template <class What> decltype(auto)    with(Answer& answer, const What& what) {
+            const Counting counting(counters, answer.stats);
+            return as(parked(answer.conversation), what);
+        }
+        /// Reads the prompt of an answer and chooses its first token, in the conversation in use. False when it ends there.
+        bool                                    begin(Answer& answer, const std::function<void()>& between);
+        /// How the drafts of an answer that is alone are judged.
+        void                                    settle(Answer& answer);
+        /// Hands over a token of an answer that is alone, and what the pass that reads it accepts. False when it ends.
+        bool                                    advance(Answer& answer);
+        /// The figures of an answer that ends.
+        void                                    conclude(Answer& answer);
+        /// One token of each answer, in one pass where the device can.
+        void                                    advanceTogether(Desk& desk);
+        /// Tells the desk, and gives back the room of the conversation unless it is the last one.
+        void                                    end(Desk& desk, std::size_t at, std::exception_ptr failure);
+        void                                    admit(Desk& desk);
+        bool                                    mayShare(Request& request);
+        static bool                             sharable(const Request& request);
+        static constexpr std::size_t            pieceBeside = 1024;   // tokens of a prompt read at once while others are answered
+        static constexpr double                 shareBeside = 0.5;    // of the time of a piece, what the others then have
+        std::array<double, 5>                   secondsPerToken{};    // by how many answers are computed together
+        std::size_t                             sharingDeclined = 0;
+        void                                    serve(Desk& desk) override;
+        std::uint64_t                           roomForLeft(std::uint64_t asked) const;
         Conversation*                           parked(std::size_t number) { return number == inUse ? nullptr : conversations[number].get(); }
         /// The groups of the last forwardTogether() whose end may still be taken back, and the numbers of their conversations.
         std::vector<Group>                      sharing;
@@ -1563,15 +1611,16 @@ namespace {
 
     void NemoChonk::resetCounters() {
         counters = Stats{};
-        if (store) storeBefore = storeSpanned = store->traffic();
+        if (store) storeSpanned = store->traffic();
     }
 
     void NemoChonk::countStorageReads() {
         if (!store) return;
         const auto traffic      = store->traffic();
-        counters.expertBytesSsd = traffic.bytes - storeBefore.bytes;
-        counters.ssdReads       = traffic.reads - storeBefore.reads;
-        counters.ssdReadSeconds = traffic.seconds - storeBefore.seconds;
+        // What was read since they were last counted: the figures may be those of another answer then.
+        counters.expertBytesSsd += traffic.bytes - storeSpanned.bytes;
+        counters.ssdReads       += traffic.reads - storeSpanned.reads;
+        counters.ssdReadSeconds += traffic.seconds - storeSpanned.seconds;
         probe.read(traffic.bytes - storeSpanned.bytes, traffic.seconds - storeSpanned.seconds);
         storeSpanned = traffic;
     }
@@ -2443,12 +2492,17 @@ namespace {
         }
     }
 
+    std::uint64_t NemoChonk::roomForLeft(std::uint64_t asked) const {
+        if (asked == 0) return 0;
+        // No more than a quarter of what the system has to spare: the experts may be read from files that it keeps there.
+        std::uint64_t all = 0;
+        for (const auto& s : left) all += s.bytes();
+        const auto now = hw::memoryNow();
+        return now.available > 0 ? std::min(asked, (now.available + all) / 4) : asked;
+    }
+
     std::size_t NemoChonk::resume(const std::vector<std::int32_t>& prompt, std::uint64_t keptBytes) {
-        if (keptBytes > 0) {   // no more than a quarter of what the system has to spare: the experts may be read from files that it keeps there
-            std::uint64_t all = 0;
-            for (const auto& s : left) all += s.bytes();
-            if (const auto now = hw::memoryNow(); now.available > 0) keptBytes = std::min(keptBytes, (now.available + all) / 4);
-        }
+        keptBytes = roomForLeft(keptBytes);
         markBytes = keptBytes / 4;
         trimMarks();
         const auto last = [&](const std::vector<Mark>& some, const std::vector<std::int32_t>& of) -> Mark {   // the last mark the prompt shares; its last token is always fed
@@ -5743,7 +5797,8 @@ namespace {
     /// the tokens around the end of the prefix every conversation of a client starts with (the system prompt, the tools, the settings:
     /// everything before the first [INST]), where the state is kept. Stops early when the request is cancelled; `done` is how many
     /// tokens of the prompt the state holds.
-    void NemoChonk::feedPrompt(const std::vector<std::int32_t>& prompt, std::size_t from, const SamplingOptions& options, const std::vector<float>*& next, std::size_t& done) {
+    void NemoChonk::feedPrompt(const std::vector<std::int32_t>& prompt, std::size_t from, const SamplingOptions& options, const std::vector<float>*& next, std::size_t& done,
+                               const std::function<void()>& between) {
         const std::size_t n        = prompt.size();
         const auto        inst     = tokens->control("[INST]");
         std::size_t       boundary = 0;
@@ -5770,6 +5825,12 @@ namespace {
         if (byGroups) asked = usage;
         if (byGroups && promptRoom != 0 && from + 1 < n) lendAhead(std::min(chunkOfPrompt(byGroups), n - 1 - from));
         while (done < n) {
+            if (between && done > from) {   // what goes on beside is no prompt
+                readingPrompt = groupedPrompt = promptTokens = false;
+                stopPrompt                                   = {};
+                between();
+                promptTokens = true;
+            }
             readingPrompt = device && device->reorderedProducts() && done + 1 < n;
             groupedPrompt = byGroups && done + 1 < n;
             if (options.cancelled && options.cancelled()) return;
@@ -5787,6 +5848,7 @@ namespace {
             // A caller may ask more than the settings offer: the temporaries of a chunk grow with it.
             std::size_t end = std::min<std::size_t>(done + std::clamp<std::size_t>(chunkOfPrompt(byGroups), 1, settings::maxPromptChunk), n - 1);
             if (byGroups && promptChunk == 0 && n - 1 - done <= groupedTokens) end = n - 1;   // a few tokens alone cost as much as many
+            if (between) end = std::min(end, done + pieceBeside);
             if (boundary > done) end = std::min(end, boundary);
             const std::span<const std::int32_t> chunk(prompt.data() + done, end - done);
             if (markBytes > 0 && done >= leastKept + std::max(checkpoint.position, marks.empty() ? 0 : marks.back()->position)) {
@@ -5840,8 +5902,25 @@ namespace {
     // --- Generation -------------------------------------------------------------------------------------------------
 
     Stats NemoChonk::generate(const std::vector<ChatMessage>& messages, const SamplingOptions& options, const std::function<bool(const TokenEvent&)>& onToken) {
+        Request request{.messages = messages, .options = options, .onToken = onToken, .apart = true, .prompt = {}};
+        Answer  answer(request);
+        answer.conversation = inUse;
+        struct Reaching {   // forwardMany() wants every score
+            std::optional<float>& reach;
+            ~Reaching() { reach.reset(); }
+        } const reaching{reach};
+        if (begin(answer, {})) {
+            settle(answer);
+            while (advance(answer)) {}
+        }
+        conclude(answer);
+        return withMemory(counters);
+    }
+
+    bool NemoChonk::begin(Answer& answer, const std::function<void()>& between) {
+        const SamplingOptions& options = answer.request->options;
         std::vector<std::shared_ptr<const image::Picture>> pictures;
-        auto                      prompt = tokens->encodeChat(messages, options.reasoningEffort, options.tools, &pictures);
+        auto                      prompt = tokens->encodeChat(answer.request->messages, options.reasoningEffort, options.tools, &pictures);
         if (!pictures.empty() && !seesImages) throw std::runtime_error("the model does not accept images");
         if (prompt.size() > g.maxPositions) throw std::runtime_error("the prompt has " + std::to_string(prompt.size()) + " tokens, more than the context window of " + std::to_string(g.maxPositions));
         const double              start  = util::seconds();
@@ -5852,125 +5931,310 @@ namespace {
         if (!pictures.empty() && !encodeImages()) {
             resetCounters();
             counters.stopReason = "cancelled";
-            return withMemory(counters);
+            return false;
         }
-        fillDevice(options.cancelled);
+        if (!between) fillDevice(options.cancelled);
         const std::size_t         reused = resume(prompt, std::uint64_t{options.keptMiB} << 20);
         const std::vector<float>* next   = nullptr;
         std::size_t               done   = reused;
         {
             const PromptThreads threads(options.promptThreads);
-            feedPrompt(prompt, reused, options, next, done);
+            feedPrompt(prompt, reused, options, next, done, between);
         }
         counters.promptTokens  = static_cast<std::uint32_t>(done);
         counters.reusedTokens  = static_cast<std::uint32_t>(reused);
         counters.promptSeconds = util::seconds() - start;
         if (done < prompt.size()) {   // cancelled while the prompt was read
             counters.stopReason = "cancelled";
-            return withMemory(counters);
+            return false;
         }
 
-        std::mt19937_64 random(seedOf(options));
-        Reply           reply(*tokens, options, counters, onToken);
+        answer.random.seed(seedOf(options));
+        answer.reply.emplace(*tokens, options, counters, answer.request->onToken);
+        if (options.maxTokens == 0 || answer.reply->cancelled()) return false;
+        answer.id = draw(distribution(*next, options), answer.random);
+        return true;
+    }
 
-        std::int32_t id = 0;
-        if (options.maxTokens > 0 && !reply.cancelled()) {
+    void NemoChonk::settle(Answer& answer) {
+        const SamplingOptions& options = answer.request->options;
+        // Each proposal that the CPU has to judge costs the experts of a whole token, refused or not: beside a device that holds
+        // only part of them, one proposal at a time, the one most often right, is what pays (ADR 0025). A device that reads the
+        // others itself judges several in one program, but only those likely to be right pay for their experts (ADR 0111).
+        answer.partial   = device && !deviceHoldsEveryExpert();
+        answer.byProgram = answer.partial && passOnDevicePossible(2);
+        answer.depth     = answer.partial && !answer.byProgram ? std::min<std::size_t>(draftDepth, 1) : draftDepth;
+        passesAhead      = answer.byProgram && options.draftTokens > 0 ? 1 + std::min<std::size_t>(options.draftTokens, answer.depth) : 0;
+        reach            = options.wholeScores ? std::nullopt : reachOf(options);
+    }
+
+    bool NemoChonk::advance(Answer& answer) {
+        const SamplingOptions&    options    = answer.request->options;
+        Reply&                    reply      = *answer.reply;
+        std::mt19937_64&          random     = answer.random;
+        std::int32_t&             id         = answer.id;
+        const bool                byProgram  = answer.byProgram, likelyOnly = byProgram && !options.draftUnlikely;
+        const std::size_t         depth      = answer.depth;
+        const std::vector<float>* next       = nullptr;
+        if (!reply.emit(id) || fed.size() >= g.maxPositions) return false;   // the window is full: a length stop
+        fillBeside(besideAnswer);
+        // The drafter proposes what follows `id`; the trunk reads `id` and the proposals in one pass, and judges them.
+        const std::size_t wanted = std::min<std::size_t>({drafter ? options.draftTokens : 0U, depth, options.maxTokens - counters.generatedTokens,
+                                                          g.maxPositions - fed.size() - 1});
+        if (wanted == 0) {
+            next = forward(id, true);
+            if (reply.cancelled()) return false;
             id = draw(distribution(*next, options), random);
-            // Each proposal that the CPU has to judge costs the experts of a whole token, refused or not: beside a device that holds
-            // only part of them, one proposal at a time, the one most often right, is what pays (ADR 0025). A device that reads the
-            // others itself judges several in one program, but only those likely to be right pay for their experts (ADR 0111).
-            const bool        partial    = device && !deviceHoldsEveryExpert(), byProgram = partial && passOnDevicePossible(2);
-            const bool        likelyOnly = byProgram && !options.draftUnlikely;
-            const std::size_t depth      = partial && !byProgram ? std::min<std::size_t>(draftDepth, 1) : draftDepth;
-            passesAhead                  = byProgram && options.draftTokens > 0 ? 1 + std::min<std::size_t>(options.draftTokens, depth) : 0;
-            struct Reaching {   // forwardMany() wants every score
-                std::optional<float>& reach;
-                ~Reaching() { reach.reset(); }
-            } const reaching{reach};
-            if (!options.wholeScores) reach = reachOf(options);
-            while (reply.emit(id) && fed.size() < g.maxPositions) {   // the window is full: a length stop
-                fillBeside(besideAnswer);
-                // The drafter proposes what follows `id`; the trunk reads `id` and the proposals in one pass, and judges them.
-                const std::size_t wanted = std::min<std::size_t>({drafter ? options.draftTokens : 0U, depth, options.maxTokens - counters.generatedTokens,
-                                                                  g.maxPositions - fed.size() - 1});
-                if (wanted == 0) {
-                    next = forward(id, true);
-                    if (reply.cancelled()) break;
-                    id = draw(distribution(*next, options), random);
-                    continue;
+            return true;
+        }
+        std::vector<std::int32_t> chunk{id};
+        std::vector<Distribution> drafts;
+        bool                      copied = false;   // from an earlier passage
+        longAhead                        = 0;
+        {
+            const Timer timer(counters.draftSeconds);
+            if (options.draftRepeats && !options.reviseDraft) {
+                const std::size_t shorter = std::min<std::size_t>(wanted, options.repeatTokens);
+                const std::size_t longer  = std::min<std::size_t>({options.draftTokens > 0 ? repeatDepth : 0, options.repeatTokens, options.maxTokens - counters.generatedTokens, g.maxPositions - fed.size() - 1});
+                // Sixteen tokens that come again are seldom a coincidence: only then does a pass longer than the drafter's pay (docs/adr/0147).
+                const bool extended = longer > draftDepth && passOnDevicePossible(longer + 1) && !afterRepeat(fed, id, 1, g.vocabulary, 4 * options.repeatLength).empty() &&
+                                       (options.temperature > 0 || longPassPays(longer + 1, shorter + 1));   // what is drawn from a seed must not depend on the time
+                const auto repeated = afterRepeat(fed, id, extended ? longer : shorter, g.vocabulary, options.repeatLength);
+                if (repeated.size() > draftDepth) ++counters.longRepeats;
+                for (const auto token : repeated) {
+                    chunk.push_back(token);
+                    drafts.push_back({.candidates = {{1.0F, token}}, .total = 1});   // proposed for certain: the rule then keeps it as often as the trunk would draw it
                 }
-                std::vector<std::int32_t> chunk{id};
-                std::vector<Distribution> drafts;
-                bool                      copied = false;   // from an earlier passage
-                longAhead                        = 0;
-                {
-                    const Timer timer(counters.draftSeconds);
-                    if (options.draftRepeats && !options.reviseDraft) {
-                        const std::size_t shorter = std::min<std::size_t>(wanted, options.repeatTokens);
-                        const std::size_t longer  = std::min<std::size_t>({options.draftTokens > 0 ? repeatDepth : 0, options.repeatTokens, options.maxTokens - counters.generatedTokens, g.maxPositions - fed.size() - 1});
-                        // Sixteen tokens that come again are seldom a coincidence: only then does a pass longer than the drafter's pay (docs/adr/0147).
-                        const bool extended = longer > draftDepth && passOnDevicePossible(longer + 1) && !afterRepeat(fed, id, 1, g.vocabulary, 4 * options.repeatLength).empty() &&
-                                               (options.temperature > 0 || longPassPays(longer + 1, shorter + 1));   // what is drawn from a seed must not depend on the time
-                        const auto repeated = afterRepeat(fed, id, extended ? longer : shorter, g.vocabulary, options.repeatLength);
-                        if (repeated.size() > draftDepth) ++counters.longRepeats;
-                        for (const auto token : repeated) {
-                            chunk.push_back(token);
-                            drafts.push_back({.candidates = {{1.0F, token}}, .total = 1});   // proposed for certain: the rule then keeps it as often as the trunk would draw it
-                        }
-                        // If the trunk agrees with this copy and with the token after it, is the next one long? It is the test above, that far ahead.
-                        const std::size_t after = chunk.size();
-                        if (byProgram && !repeated.empty() && longer > draftDepth && passOnDevicePossible(longer + 1) && counters.generatedTokens + after + longer <= options.maxTokens) {
-                            const auto further = afterRepeat(fed, id, after, g.vocabulary, options.repeatLength);
-                            if (further.size() == after) {
-                                std::vector<std::int32_t> then = fed;
-                                then.insert(then.end(), chunk.begin(), chunk.end());
-                                if (!afterRepeat(then, further.back(), 1, g.vocabulary, 4 * options.repeatLength).empty() && afterRepeat(then, further.back(), longer, g.vocabulary, options.repeatLength).size() == longer)
-                                    longAhead = longer + 1;
-                            }
-                        }
-                    }
-                    copied = !drafts.empty();
-                    if (!copied) propose(id, wanted, likelyOnly, options, random, chunk, drafts);
-                }
-                if (chunk.size() == 1 && !byProgram) {   // nothing worth judging: a pass of one token otherwise, which may be recorded ahead
-                    next = forward(id, true);
-                    if (reply.cancelled()) break;
-                    id = draw(distribution(*next, options), random);
-                    continue;
-                }
-                listed.clear();
-                forwardChunk(chunk, &judged);
-                const auto   after  = [&](std::size_t t) { return t < listed.size() && !listed[t].empty() ? distribution(listed[t], options) : distribution(judged[t], options); };
-                std::size_t  kept   = 1;   // `id`, then the proposals the trunk agrees with
-                bool         refused = false, stopped = reply.cancelled();
-                std::int32_t following = 0;
-                for (std::size_t i = 0; i + 1 < chunk.size() && !stopped && !refused; ++i) {
-                    ++counters.draftedTokens;
-                    if (copied) ++counters.repeatedTokens;
-                    const auto verdict = speculate(chunk[i + 1], drafts[i], after(i), random);
-                    if (!verdict.accepted) {
-                        following = verdict.token;
-                        refused   = true;
-                    }
-                    else {
-                        ++counters.acceptedTokens;
-                        if (!reply.emit(chunk[i + 1]) || reply.cancelled()) stopped = true;
-                        else ++kept;
+                // If the trunk agrees with this copy and with the token after it, is the next one long? It is the test above, that far ahead.
+                const std::size_t after = chunk.size();
+                if (byProgram && !repeated.empty() && longer > draftDepth && passOnDevicePossible(longer + 1) && counters.generatedTokens + after + longer <= options.maxTokens) {
+                    const auto further = afterRepeat(fed, id, after, g.vocabulary, options.repeatLength);
+                    if (further.size() == after) {
+                        std::vector<std::int32_t> then = fed;
+                        then.insert(then.end(), chunk.begin(), chunk.end());
+                        if (!afterRepeat(then, further.back(), 1, g.vocabulary, 4 * options.repeatLength).empty() && afterRepeat(then, further.back(), longer, g.vocabulary, options.repeatLength).size() == longer)
+                            longAhead = longer + 1;
                     }
                 }
-                if (!stopped && !refused) following = draw(after(chunk.size() - 1), random);
-                rollBack(kept);
-                if (stopped) break;
-                id = following;
+            }
+            copied = !drafts.empty();
+            if (!copied) propose(id, wanted, likelyOnly, options, random, chunk, drafts);
+        }
+        if (chunk.size() == 1 && !byProgram) {   // nothing worth judging: a pass of one token otherwise, which may be recorded ahead
+            next = forward(id, true);
+            if (reply.cancelled()) return false;
+            id = draw(distribution(*next, options), random);
+            return true;
+        }
+        listed.clear();
+        forwardChunk(chunk, &judged);
+        const auto   after  = [&](std::size_t t) { return t < listed.size() && !listed[t].empty() ? distribution(listed[t], options) : distribution(judged[t], options); };
+        std::size_t  kept   = 1;   // `id`, then the proposals the trunk agrees with
+        bool         refused = false, stopped = reply.cancelled();
+        std::int32_t following = 0;
+        for (std::size_t i = 0; i + 1 < chunk.size() && !stopped && !refused; ++i) {
+            ++counters.draftedTokens;
+            if (copied) ++counters.repeatedTokens;
+            const auto verdict = speculate(chunk[i + 1], drafts[i], after(i), random);
+            if (!verdict.accepted) {
+                following = verdict.token;
+                refused   = true;
+            }
+            else {
+                ++counters.acceptedTokens;
+                if (!reply.emit(chunk[i + 1]) || reply.cancelled()) stopped = true;
+                else ++kept;
             }
         }
+        if (!stopped && !refused) following = draw(after(chunk.size() - 1), random);
+        rollBack(kept);
+        if (stopped) return false;
+        id = following;
+        return true;
+    }
+
+    void NemoChonk::conclude(Answer& answer) {
         longAhead = 0;
-        reply.close();
+        if (!answer.reply) return;
+        answer.reply->close();
         std::uint64_t distinct = 0;
         for (const auto& layer : usage)
             for (const auto count : layer) distinct += count > 0 ? 1 : 0;
         counters.distinctExperts = distinct;
-        return withMemory(counters);
+    }
+
+    // --- Several requests --------------------------------------------------------------------------------------------
+
+    void NemoChonk::serve(Desk& desk) {
+        struct Reaching {
+            std::optional<float>& reach;
+            ~Reaching() { reach.reset(); }
+        } const reaching{reach};
+        for (const Answer* alone = nullptr;;) {
+            const std::size_t before = answers.size();
+            admit(desk);
+            if (answers.empty()) return;
+            if (answers.size() > 1) {
+                alone = nullptr;
+                const std::size_t together = answers.size();
+                const double      start    = util::seconds();
+                fillBeside(besideAnswer);
+                advanceTogether(desk);
+                double& mean = secondsPerToken[together];
+                if (const double each = (util::seconds() - start) / static_cast<double>(together); before == together) mean = mean == 0 ? each : 0.9 * mean + 0.1 * each;
+                continue;
+            }
+            Answer& answer = *answers.front();
+            std::exception_ptr failure;
+            bool               goesOn = false;
+            try {
+                useConversation(answer.conversation);
+                if (std::exchange(alone, &answer) != &answer) settle(answer);
+                const double start = util::seconds();
+                with(answer, [&] {
+                    const std::uint32_t given = counters.generatedTokens;
+                    goesOn                    = advance(answer);
+                    if (counters.generatedTokens == given) return;
+                    double&      mean = secondsPerToken[1];
+                    const double each = (util::seconds() - start) / (counters.generatedTokens - given);
+                    mean              = mean == 0 ? each : 0.9 * mean + 0.1 * each;
+                });
+            }
+            catch (...) {
+                failure = std::current_exception();
+            }
+            if (!goesOn) end(desk, 0, failure), alone = nullptr;
+        }
+    }
+
+    bool NemoChonk::sharable(const Request& request) {
+        // What is drawn from a seed has to come out the same whoever else asks, and drafts draw from it too.
+        const SamplingOptions& options = request.options;
+        return !request.apart && !showsImages(request.messages) && (options.seed == 0 || options.temperature <= 0) && !options.reviseDraft && !options.wholeScores;
+    }
+
+    bool NemoChonk::mayShare(Request& request) {
+        const std::size_t together = answers.size() + 1;
+        if (together > mostConversations() || fixed || insight || recorder) return false;
+        if (!sharable(request) || !std::ranges::all_of(answers, [](const auto& answer) { return sharable(*answer->request); })) return false;
+        if (journalStores.empty() || !headInPass(together) || !passOnDevicePossible(together)) return false;
+        // Every conversation has to keep its rows on the device, with some to write.
+        constexpr std::size_t toWrite = 1024;
+        if (request.prompt.empty()) {
+            try {
+                request.prompt = tokens->encodeChat(request.messages, request.options.reasoningEffort, request.options.tools);
+            }
+            catch (const std::exception&) {   // told to whoever asked at its turn, and to nobody else
+                request.apart = true;
+                return false;
+            }
+        }
+        std::size_t filled = request.prompt.size() + toWrite * together;
+        for (const auto& answer : answers) filled += as(parked(answer->conversation), [&] { return fed.size(); });
+        if (filled > deviceCapacity) return false;
+        // Together they have to give more than one alone: as measured, and measured again now and then.
+        if (secondsPerToken[1] == 0 || secondsPerToken[together] == 0 || secondsPerToken[together] < secondsPerToken[1]) return true;
+        return ++sharingDeclined % 32 == 0;
+    }
+
+    void NemoChonk::admit(Desk& desk) {
+        for (Request* request = desk.waiting(); request != nullptr; request = desk.waiting()) {
+            const bool beside = !answers.empty();
+            if (beside && !mayShare(*request)) return;
+            const auto opened = beside ? openConversation() : std::optional(inUse);
+            if (!opened) return;
+            desk.taken();
+            auto answer          = std::make_unique<Answer>(*request);
+            answer->conversation = *opened;
+            std::exception_ptr failure;
+            bool               goesOn = false;
+            try {
+                useConversation(*opened);
+                double start = util::seconds();
+                // The others have a part of the time: their answers slow down, and do not stop.
+                const auto others = [&] {
+                    const double until = util::seconds() + shareBeside * (util::seconds() - start);
+                    const Counting counting(counters, answer->stats);
+                    do advanceTogether(desk);
+                    while (!answers.empty() && util::seconds() < until);
+                    start = util::seconds();
+                };
+                with(*answer, [&] { goesOn = begin(*answer, beside ? std::function<void()>(others) : std::function<void()>{}); });
+            }
+            catch (...) {
+                failure = std::current_exception();
+            }
+            answers.push_back(std::move(answer));
+            if (!goesOn) end(desk, answers.size() - 1, failure);
+        }
+    }
+
+    void NemoChonk::advanceTogether(Desk& desk) {
+        for (std::size_t i = 0; i < answers.size();) {
+            Answer&            answer = *answers[i];
+            std::exception_ptr failure;
+            bool               goesOn = false;
+            try {
+                goesOn = with(answer, [&] { return answer.reply->emit(answer.id) && fed.size() < g.maxPositions && !answer.reply->cancelled(); });
+            }
+            catch (...) {
+                failure = std::current_exception();
+            }
+            if (goesOn) ++i;
+            else end(desk, i, failure);
+        }
+        if (answers.empty()) return;
+        std::vector<Feeding> feedings;
+        reach = 0.0F;
+        for (const auto& answer : answers) {
+            feedings.push_back({answer->conversation, {&answer->id, 1}});
+            const auto its = reachOf(answer->request->options);
+            reach          = reach && its ? std::optional(std::max(*reach, *its)) : std::nullopt;
+        }
+        listed.clear();
+        try {
+            const Counting counting(counters, answers.front()->stats);   // what the pass costs is counted once, for the first
+            if (forwardTogether(feedings, judged)) {
+                for (std::size_t t = 0; t < answers.size(); ++t) {
+                    Answer&     answer  = *answers[t];
+                    const auto& options = answer.request->options;
+                    answer.id           = draw(t < listed.size() && !listed[t].empty() ? distribution(listed[t], options) : distribution(judged[t], options), answer.random);
+                }
+                return;
+            }
+            const std::size_t reading = inUse;
+            for (const auto& answer : answers) {
+                useConversation(answer->conversation);
+                answer->id = draw(distribution(*forward(answer->id, true), answer->request->options), answer->random);
+            }
+            useConversation(reading);
+        }
+        catch (...) {   // the device failed: none of them can go on
+            const auto failure = std::current_exception();
+            while (!answers.empty()) end(desk, answers.size() - 1, failure);
+        }
+    }
+
+    void NemoChonk::end(Desk& desk, std::size_t at, std::exception_ptr failure) {
+        const auto        answer = std::move(answers[at]);
+        const std::size_t number = answer->conversation;
+        answers.erase(answers.begin() + static_cast<std::ptrdiff_t>(at));
+        with(*answer, [&] { conclude(*answer); });
+        if (openConversations() > 1) {
+            // Its next turn goes on from what is kept of it, as that of a conversation another one replaced.
+            try {
+                if (!failure) as(parked(number), [&] { return keepConversation(roomForLeft(std::uint64_t{answer->request->options.keptMiB} << 20), nullptr); });
+            }
+            catch (const std::exception&) {   // its next turn is read whole: the answer stands, and the others go on
+            }
+            if (number == inUse) {
+                std::size_t other = 0;
+                while (other == number || other >= conversations.size() || !conversations[other]) ++other;
+                useConversation(other);
+            }
+            closeConversation(number);
+        }
+        desk.answered(*answer->request, withMemory(answer->stats), failure);
     }
 
 }   // namespace
