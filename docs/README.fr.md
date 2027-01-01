@@ -162,7 +162,8 @@ build/localmind --run mistralai/NemoChonk-Nano-95B-A7B-Preview --image photo.jpg
 
 En mode headless, l'interface n'écoute que sur la machine locale ; pour y accéder à distance, passez par un tunnel SSH ou
 donnez `--address 0.0.0.0 --allow-origin http://hôte:9002` (l'interface n'a aucune authentification ; l'API, elle, exige
-un jeton, voir plus bas).
+un jeton, voir plus bas). `--allow-origin` est l'adresse qu'écrivent les autres machines : le serveur ne répond sous aucun autre nom que
+celui-là et ceux de la machine locale.
 
 Les modèles sont cherchés dans le cache Hugging Face (`~/.cache/huggingface/hub`) et dans le dossier de LocalMind
 (`--models <dossier>` ou `LOCALMIND_MODELS`). Un jeton `HF_TOKEN` est transmis pour les dépôts à accès restreint.

@@ -164,7 +164,8 @@ build/localmind --run mistralai/NemoChonk-Nano-95B-A7B-Preview --image photo.jpg
 
 Im Headless-Modus lauscht die Oberfläche nur auf dem lokalen Rechner. Für den Fernzugriff nutzen Sie einen SSH-Tunnel oder
 übergeben `--address 0.0.0.0 --allow-origin http://host:9002` (die Oberfläche hat keine Authentifizierung; die API
-verlangt dagegen ein Token, siehe unten).
+verlangt dagegen ein Token, siehe unten). `--allow-origin` ist die Adresse, die die anderen Rechner verwenden: Der Server antwortet
+nur unter diesem und den lokalen Namen.
 
 Modelle werden im Hugging-Face-Cache (`~/.cache/huggingface/hub`) und im Ordner von LocalMind gesucht (`--models <Ordner>`
 oder `LOCALMIND_MODELS`). Ein `HF_TOKEN` wird für zugangsbeschränkte Repositorys weitergereicht.
