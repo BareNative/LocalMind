@@ -16,6 +16,7 @@
 #include <stdexcept>
 #include <string>
 #include <thread>
+#include <utility>
 #include <vector>
 
 #include <webfront/testing/bdd/Core.hpp>
@@ -155,6 +156,70 @@ const Scenario searching{"The automatic choice keeps the values that are clearly
     });
 }};
 
+const Scenario followingSearch{"A search tells each step as it takes it, and keeps the same values whether somebody listens", [] {
+    given("an engine that drafts faster, reads faster in chunks of 128 and refuses to run without its programs", [&] {
+        const bench::Loader load = [](const settings::Values& values) {
+            if (!values.get("devicePrograms").isNull()) throw std::runtime_error("no such program");
+            const auto speeds = [](const settings::Values& v, std::size_t chunk) { return Speeds{chunk == 128 ? 250.0 : 100.0, v.get("mtp").asString() == "on" ? 16.0 : 10.0}; };
+            return bench::Loaded{std::make_unique<TimedEngine>(speeds, values), Json::object().set("device", 0).set("promptChunk", 32).set("mtp", "off")};
+        };
+        settings::Context context;
+        context.gpu     = true;
+        context.adapter = 0;
+        context.cores   = 4;
+        const auto searched = [&](const optimise::Observer& observe, const bench::Hooks& hooks = {}) {
+            bench::Session session({"tiny", {{"one", "?"}}, 8, 0, 2}, load, hooks);
+            Json           measured = Json::array();
+            return optimise::search(session, context, {}, measured, observe);
+        };
+        then("each value is announced, then told with its verdict, and the document holds all of it", [&] {
+            std::vector<Json>  steps;
+            optimise::Followed followed;
+            bool               announced = true;
+            const Json         choice    = searched([&](const Json& step) {
+                const auto kind = step["step"].asString();
+                // What came out is that of the value announced just before.
+                if (kind == "tried" || kind == "unmeasured")
+                    announced = announced && steps.back()["step"].asString() == "trying" && steps.back()["id"].dump() == step["id"].dump() && steps.back()["value"].dump() == step["value"].dump();
+                followed(step);
+                announced = announced && followed.document()["current"].isNull() == (kind != "trying");
+                steps.push_back(step);
+            });
+            expect(steps.size() > 5 && steps.front()["step"].asString() == "first" && steps.front()["generation"].asNumber() == 10, "the first measurement comes first, with its speeds");
+            expect(announced, "a value is told after it was announced");
+            const Json alone = searched({});
+            expect(choice["values"].dump() == alone["values"].dump() && choice["why"].dump() == alone["why"].dump(), "nobody listening, the choice is the same");
+
+            const auto& document = followed.document();
+            const auto  kept     = [&](const char* id) {
+                return std::ranges::any_of(document["steps"].items(), [&](const Json& s) { return s["id"].asString() == id && s["kept"].asBool(false) && s["gain"].asNumber() > 0.5; });
+            };
+            expect(kept("mtp") && kept("promptChunk"), "the steps say what was kept, and its gain");
+            expect(document["best"]["prompt"].asNumber() == 250 && document["best"]["generation"].asNumber() == 16 && document["first"]["prompt"].asNumber() == 100, "the speeds before and after");
+            expect(std::ranges::any_of(document["steps"].items(), [](const Json& s) { return s["step"].asString() == "unmeasured" && s["reason"].asString().find("no such program") != std::string::npos; }),
+                   "a value that fails says why");
+            bool planned = true;
+            for (const auto& s : document["steps"].items())
+                planned = planned && std::ranges::any_of(document["planned"].items(), [&](const Json& p) {
+                    return p["id"].dump() == s["id"].dump() && std::ranges::any_of(p["values"].items(), [&](const Json& v) { return v.dump() == s["value"].dump(); });
+                });
+            expect(planned, "nothing is tried that was not planned");
+        });
+        then("a search stopped on its way leaves the value it was trying", [&] {
+            optimise::Followed followed;
+            bool               stop   = false;
+            const Json         choice = searched([&](const Json& step) { followed(step), stop = step["step"].asString() == "trying"; }, {.progress = {}, .cancelled = [&] { return stop; }, .evict = {}});
+            expect(choice.isNull() && !followed.document()["current"].isNull() && followed.document()["steps"].items().empty(), "no verdict was made up");
+        });
+        then("the speeds of each prompt are told as it ends", [&] {
+            std::vector<std::pair<double, double>> told;
+            (void)searched({}, {.progress = {}, .cancelled = {}, .evict = {}, .speeds = [&](double prompt, double generation) { told.emplace_back(prompt, generation); }});
+            expect(!told.empty() && told.front() == std::pair{100.0, 10.0}, "those of the first prompt first");
+            expect(std::ranges::find(told, std::pair{250.0, 16.0}) != told.end(), "then those of what is tried");
+        });
+    });
+}};
+
 /// One whose speed also depends on how long the prompt is.
 class LengthEngine : public TimedEngine {
 public:
@@ -200,8 +265,9 @@ private:
 
 /// What a search chose, and the longest prompt it read. Out of the scenario: MSVC does not find a type of a lambda in those inside it.
 struct Found {
-    Json        choice;
-    std::size_t longest = 0;
+    Json              choice;
+    std::size_t       longest = 0;
+    std::vector<Json> steps;
 };
 
 const Scenario searchingLong{"The automatic choice judges the settings of the prompt on a long one where the machine reads it quickly", [] {
@@ -214,13 +280,15 @@ const Scenario searchingLong{"The automatic choice judges the settings of the pr
                 return bench::Loaded{std::make_unique<LengthEngine>(rate, found.longest), Json::object().set("device", "cpu").set("promptChunk", 0)};
             });
             Json measured = Json::array();
-            found.choice  = optimise::search(session, context, {}, measured);
+            found.choice  = optimise::search(session, context, {}, measured, [&](const Json& step) { found.steps.push_back(step); });
             return found;
         };
         then("the chunk that reads it faster is kept, with the length it was judged on", [&] {
             const Found found = searched([](std::size_t chunk, bool isLong) { return isLong && chunk == 2048 ? 1500.0 : 1000.0; });
             expect(found.choice["values"]["promptChunk"].asInt() == 2048, "chosen from the long prompt");
             expect(found.longest > 3000 && found.longest < 5000, "of about four seconds of reading");
+            const auto again = std::ranges::find(found.steps, "again", [](const Json& s) { return s["step"].asString(); });
+            expect(again != found.steps.end() && (*again)["value"].asInt() == 0 && again + 1 != found.steps.end() && again[1]["step"].asString() == "trying", "the value in use is said to be measured again, before another is tried");
             const auto& effects = found.choice["effects"]["promptChunk"].items();
             expect(!effects.empty() && effects.back()["promptTokens"].asNumber() > 3000, "the effect says how long it was");
         });
@@ -291,6 +359,28 @@ const Scenario searchingApis{"The automatic choice tries the APIs that drive the
             vulkan.parse("deviceApi=vulkan");
             bool used = true;
             expect(optimise::applied(choice, vulkan, &used).get("deviceApi").asString() == "vulkan" && !used, "by hand wins");
+        });
+        then("a search that leaves the processor for the adapter says that its APIs will be tried", [&] {
+            settings::Context context;
+            context.gpu = context.hip = true;
+            context.adapter           = 0;
+            context.cores             = 4;
+            context.nativeApis        = [](int) { return std::vector<std::string>{"hip"}; };
+            bench::Session session({"tiny", {{"one", "?"}}, 8, 0, 2}, [&](const settings::Values& values) {
+                const bool onDevice = values.get("device").isNumber();
+                return bench::Loaded{std::make_unique<TimedEngine>([onDevice](const settings::Values&, std::size_t) { return Speeds{100, onDevice ? 20.0 : 10.0}; }, values),
+                                     Json::object().set("device", onDevice ? Json(0) : Json("cpu")).set("deviceApi", "vulkan")};
+            });
+            optimise::Followed followed;
+            const auto         plansApi = [&] { return std::ranges::any_of(followed.document()["planned"].items(), [](const Json& p) { return p["id"].asString() == "deviceApi"; }); };
+            bool               before = true, announced = true;
+            Json               tried = Json::array();
+            (void)optimise::search(session, context, {}, tried, [&](const Json& step) {
+                followed(step);
+                if (step["step"].asString() == "first") before = plansApi();
+                if (step["id"].asString() == "deviceApi") announced = announced && plansApi();
+            });
+            expect(!before && plansApi() && announced && asksHip(tried), "planned once the adapter was kept, before they are tried");
         });
         then("it is not chosen when Vulkan computed in its place, nor tried when its runtime shows another adapter", [&] {
             Json       tried  = Json::array();
