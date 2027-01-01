@@ -1820,6 +1820,19 @@ void reorderedProducts(lm::compute::Device& device) {
                 for (std::uint32_t t = 0; t < few; ++t) each = each && same(row(seven, t, rows + 5), row(products(t, 1, 5, false, false), 0, rows + 5));
                 expect(each, "a few tokens together have the bits of each alone");
             }
+            for (const std::uint32_t n : {2U, 3U, 4U, 5U, 33U}) {   // tokens without a gap between them, which the tiles of some devices ask for
+                std::vector<float> woven, given(std::size_t{rows} * n, 1.0F), alone(given.size());
+                for (std::uint32_t t = 0; t < n; ++t) woven.insert(woven.end(), x.begin() + std::ptrdiff_t{t} * inputStride, x.begin() + std::ptrdiff_t{t} * inputStride + columns);
+                Program together, one;
+                for (Program* program : {&together, &one}) program->upload(woven.data(), xAt, columns * n);
+                together.matmat(id, xAt, yAt, n);
+                for (std::uint32_t t = 0; t < n; ++t) one.matvec(id, xAt + t * columns, yAt + t * rows);
+                together.download(yAt, given.data(), rows * n);
+                one.download(yAt, alone.data(), rows * n);
+                device.run(together);
+                device.run(one);
+                expect(same(given, alone), "tokens that follow one another have the bits of each alone");
+            }
             {   // products of the same inputs one after the other, then of inputs written in between, at the same place
                 constexpr std::uint32_t few = 40;
                 const std::uint32_t     out = rows + 5, size = out * few;

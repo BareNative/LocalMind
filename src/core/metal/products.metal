@@ -5,7 +5,7 @@
 // LocalMind — Metal kernels
 // Role: y = W x for the matrices of the trunk: BF16, FP8 and the blocks of a GGUF file.
 // Thread: GPU invocations, 64 per threadgroup | Alloc: none
-// LLM: matvecBf16, matvecFp8, matmatBf16 and matmatFp8 must give the same bits on the same weights: change them together, with their order of sums (that of hip/products.hip)
+// LLM: matvecBf16, matvecFp8, matmatBf16 and matmatFp8 must give the same bits on the same weights: change them together, with their order of sums (that of hip/products.hip). matvecWhole8 and matmatWhole8 are those of FP8 with another reading of a code, and give the bits of BF16 too; on six bits, the product of one vector and that of several share an order of their own
 
 // A threadgroup computes ROWS rows one after the other; its invocations take the columns in turn, a pair each. The last step adds the
 // partial sums in the order of the invocations. ROWS is defined by MetalContext.cpp, before this text, from the traits it gives the device.
@@ -45,12 +45,17 @@ KERNEL(matvecBf16, Matvec) {
     if (me < mine) a.y[firstRow + me] = stored(gather(partial, me), a.rounded);
 }
 
-// The codes of the rows, then their scales, one byte each: the exponent field of the float, 0 for a block of zeros.
-KERNEL(matvecFp8, Matvec) {
-    threadgroup float partial[ROWS * GROUP];
+/// What a byte of a matrix stands for, without its scale: E4M3, or a whole number (lm::kernels::packWhole8).
+template <bool WHOLE>
+inline float weightOf(uint code) { return WHOLE ? float(as_type<char>(byte(code))) : e4m3(code); }
+
+// The codes of the rows, then their scales, one byte each: the exponent field of the float, 0 for a block of zeros. `held`: rows of the
+// matrix, of which the first `a.rows` are computed; it tells where the scales are.
+template <bool WHOLE, class Arguments>
+inline void matvecBytes(constant Arguments& a, uint held, uint3 group, uint me, threadgroup float* partial) {
     if (stopped(a.flag)) return;
     const uint               firstRow = group.x * ROWS, mine = min(ROWS, a.rows - firstRow), pairs = a.columns / 2u, blocks = a.columns / 32u;
-    device const byte* const scales   = reinterpret_cast<device const byte*>(a.w) + ulong(a.rows) * a.columns;
+    device const byte* const scales   = reinterpret_cast<device const byte*>(a.w) + ulong(held) * a.columns;
     for (uint r = 0u; r < mine; ++r) {
         device const uint* const row   = a.w + ulong(firstRow + r) * (a.columns / 4u);
         device const byte* const first = scales + ulong(firstRow + r) * blocks;
@@ -58,12 +63,29 @@ KERNEL(matvecFp8, Matvec) {
         for (uint i = me; i < pairs; i += GROUP) {
             const uint  codes = row[i / 2u] >> ((i & 1u) * 16u);
             const float scale = floatOf(uint(first[i / 16u]) << 23);
-            sum += (e4m3(codes & 0xFFu) * scale) * a.x[2u * i] + (e4m3((codes >> 8) & 0xFFu) * scale) * a.x[2u * i + 1u];
+            sum += (weightOf<WHOLE>(codes & 0xFFu) * scale) * a.x[2u * i] + (weightOf<WHOLE>((codes >> 8) & 0xFFu) * scale) * a.x[2u * i + 1u];
         }
         partial[r * GROUP + me] = sum;
     }
     threadgroup_barrier(mem_flags::mem_threadgroup);
     if (me < mine) a.y[firstRow + me] = stored(gather(partial, me), a.rounded);
+}
+KERNEL(matvecFp8, Matvec) {
+    threadgroup float partial[ROWS * GROUP];
+    matvecBytes<false>(a, a.rows, group, me, partial);
+}
+
+struct MatvecWhole {
+    device const uint*  flag;
+    device const uint*  w;
+    device const float* x;
+    device float*       y;
+    uint                rows, columns, rounded;
+    uint                held;   // rows of the matrix, of which the first `rows` are computed
+};
+KERNEL(matvecWhole8, MatvecWhole) {
+    threadgroup float partial[ROWS * GROUP];
+    matvecBytes<true>(a, a.held, group, me, partial);
 }
 
 // --- Several vectors by one matrix --------------------------------------------------------------------------------------
@@ -89,17 +111,18 @@ struct RowsBf16 {
         return float2(floatOf(both << 16), floatOf(both & 0xFFFF0000u));
     }
 };
-struct RowsFp8 {
+template <bool WHOLE>
+struct RowsBytes {
     device const uint* from;
     device const byte* scales;
     uint               words, blocks;
-    RowsFp8(constant Matmat& a, uint firstRow)
+    RowsBytes(constant Matmat& a, uint firstRow)
         : from(a.w + ulong(firstRow) * (a.columns / 4u)), scales(reinterpret_cast<device const byte*>(a.w) + ulong(a.rows) * a.columns + ulong(firstRow) * (a.columns / 32u)),
           words(a.columns / 4u), blocks(a.columns / 32u) {}
     float2 pair(uint row, uint i) const {
         const uint  codes = from[row * words + i / 2u] >> ((i & 1u) * 16u);
         const float scale = floatOf(uint(scales[row * blocks + i / 16u]) << 23);
-        return float2(e4m3(codes & 0xFFu) * scale, e4m3((codes >> 8) & 0xFFu) * scale);
+        return float2(weightOf<WHOLE>(codes & 0xFFu) * scale, weightOf<WHOLE>((codes >> 8) & 0xFFu) * scale);
     }
 };
 
@@ -135,7 +158,103 @@ KERNEL(matmatBf16, Matmat) {
 }
 KERNEL(matmatFp8, Matmat) {
     threadgroup float partial[TILE * GROUP];
-    matmat<RowsFp8>(a, group, me, partial);
+    matmat<RowsBytes<false>>(a, group, me, partial);
+}
+KERNEL(matmatWhole8, Matmat) {
+    threadgroup float partial[TILE * GROUP];
+    matmat<RowsBytes<true>>(a, group, me, partial);
+}
+
+// --- Matrices of whole numbers on six bits ------------------------------------------------------------------------------
+// lm::kernels::packWhole6: a scale for 32 weights of a row, the codes read sixteen at a time. A row sums the sixteen in four lanes,
+// then the lanes in their order, then multiplies by the scale: the same for one vector and for several, so that they give the same bits.
+
+/// Sixteen weights of a row, without their scale.
+struct Sixteen {
+    float4 of[4];
+};
+struct RowsWhole6 {
+    device const uint* low;    // four bits of each code of all the rows
+    device const uint* high;   // then the two above
+    device const byte* scales;
+    uint               sixteens, blocks;
+    RowsWhole6(device const uint* w, uint rows, uint columns, uint firstRow)
+        : low(w + ulong(firstRow) * (columns / 8u)), high(w + ulong(rows) * (columns / 8u) + ulong(firstRow) * (columns / 16u)),
+          scales(reinterpret_cast<device const byte*>(w + ulong(rows) * (columns / 8u + columns / 16u)) + ulong(firstRow) * (columns / 32u)),
+          sixteens(columns / 16u), blocks(columns / 32u) {}
+    Sixteen codes(uint row, uint i) const {
+        const uint at = row * sixteens + i, above = high[at];
+        Sixteen    s;
+        for (uint g = 0u; g < 4u; ++g) {
+            const uint  fours = low[2u * at + g / 2u] >> (16u * (g & 1u)), twos = above >> (8u * g);
+            const uint4 code  = ((uint4(fours) >> uint4(0u, 4u, 8u, 12u)) & 15u) | (((uint4(twos) >> uint4(0u, 2u, 4u, 6u)) & 3u) << 4u);
+            s.of[g]           = float4(as_type<int4>(code << 26u) >> 26);
+        }
+        return s;
+    }
+    float scale(uint row, uint i) const {   // lm::kernels::scaleOfWhole6
+        const uint code = scales[row * blocks + i / 2u];
+        return code == 0u ? 0.0f : floatOf((code << 21) + (65u << 23));
+    }
+};
+inline float sumOf(thread const Sixteen& w, thread const Sixteen& x, float scale) {
+    float4 lanes = w.of[0] * x.of[0];
+    for (uint g = 1u; g < 4u; ++g) lanes = fma(w.of[g], x.of[g], lanes);
+    return (((lanes.x + lanes.y) + lanes.z) + lanes.w) * scale;
+}
+inline Sixteen sixteenAt(device const float* x) {
+    Sixteen s;
+    for (uint g = 0u; g < 4u; ++g) s.of[g] = float4(x[4u * g], x[4u * g + 1u], x[4u * g + 2u], x[4u * g + 3u]);
+    return s;
+}
+
+inline void matvecSix(constant MatvecWhole& a, uint3 group, uint me, threadgroup float* partial) {
+    if (stopped(a.flag)) return;
+    const uint firstRow = group.x * ROWS, mine = min(ROWS, a.rows - firstRow);
+    const RowsWhole6 weights(a.w, a.held, a.columns, firstRow);
+    for (uint r = 0u; r < mine; ++r) partial[r * GROUP + me] = 0.0f;
+    for (uint i = me; i < a.columns / 16u; i += GROUP) {
+        const Sixteen x = sixteenAt(a.x + 16u * i);
+        for (uint r = 0u; r < mine; ++r) {
+            const Sixteen w = weights.codes(r, i);
+            partial[r * GROUP + me] += sumOf(w, x, weights.scale(r, i));
+        }
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (me < mine) a.y[firstRow + me] = stored(gather(partial, me), a.rounded);
+}
+KERNEL(matvecWhole6, MatvecWhole) {
+    threadgroup float partial[ROWS * GROUP];
+    matvecSix(a, group, me, partial);
+}
+
+inline void matmatSix(constant Matmat& a, uint3 group, uint me, threadgroup float* partial) {
+    const uint firstRow = group.x * TILE_ROWS, firstVector = group.y * TILE_VECTORS;
+    const uint rows = min(TILE_ROWS, a.rows - firstRow), vectors = min(TILE_VECTORS, a.vectors - firstVector);
+    const RowsWhole6          weights(a.w, a.rows, a.columns, firstRow);
+    device const float* const in = a.x + ulong(firstVector) * a.columns;
+    float                     sums[TILE_ROWS][TILE_VECTORS];
+    for (uint r = 0u; r < TILE_ROWS; ++r)
+        for (uint v = 0u; v < TILE_VECTORS; ++v) sums[r][v] = 0.0f;
+    for (uint i = me; i < a.columns / 16u; i += GROUP) {
+        Sixteen x[TILE_VECTORS];
+        for (uint v = 0u; v < TILE_VECTORS; ++v) x[v] = sixteenAt(in + min(v, vectors - 1u) * a.columns + 16u * i);
+        for (uint r = 0u; r < TILE_ROWS; ++r) {
+            const uint    row   = min(r, rows - 1u);
+            const Sixteen w     = weights.codes(row, i);
+            const float   scale = weights.scale(row, i);
+            for (uint v = 0u; v < TILE_VECTORS; ++v) sums[r][v] += sumOf(w, x[v], scale);
+        }
+    }
+    for (uint r = 0u; r < TILE_ROWS; ++r)
+        for (uint v = 0u; v < TILE_VECTORS; ++v) partial[(r * TILE_VECTORS + v) * GROUP + me] = sums[r][v];
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    const uint r = me / TILE_VECTORS, v = me % TILE_VECTORS;
+    if (me < TILE && r < rows && v < vectors) a.y[ulong(firstVector + v) * a.rows + firstRow + r] = gather(partial, me);
+}
+KERNEL(matmatWhole6, Matmat) {
+    threadgroup float partial[TILE * GROUP];
+    matmatSix(a, group, me, partial);
 }
 
 // --- Blocks of a GGUF file: one invocation per row, the sums of a block in the order of its shader --------------------

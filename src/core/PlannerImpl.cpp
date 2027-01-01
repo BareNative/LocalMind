@@ -204,8 +204,8 @@ void apply(const settings::Values& values, Request& request) {
     request.deviceDrafts = (!api.isString() || api.str() == "auto" || api.str() == "vulkan") && !(missing.isString() && missing.str() == "processor") && values.get("devicePrograms").asBool(true) &&
                            !values.get("integerExperts").asBool(false);
     if (const auto v = values.get("expertRamGiB"); v.isNumber()) request.arenaLimitBytes = static_cast<std::uint64_t>(std::clamp(v.asNumber(), 0.0, 1.0e6) * static_cast<double>(std::uint64_t{1} << 30));
-    // Only Vulkan has these products. What the device chooses by itself is counted at the larger of the two sizes.
-    const bool rounds       = (!api.isString() || api.str() == "auto" || api.str() == "vulkan") && values.get("wholeTrunk").asBool(settings::defaultWholeTrunk);
+    // Vulkan and Metal have these products. What the device chooses by itself is counted at the larger of the two sizes.
+    const bool rounds       = (!api.isString() || api.str() == "auto" || api.str() == "vulkan" || api.str() == "metal") && values.get("wholeTrunk").asBool(settings::defaultWholeTrunk);
     const auto six          = values.get("sixBitTrunk");
     request.deviceTrunkBits = !rounds ? 0 : six.isString() && six.str() == "on" ? 6 : 8;
     request.trainedQuantization = values.get("fp8Emulation").asBool(request.trainedQuantization);
