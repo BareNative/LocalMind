@@ -219,3 +219,4 @@ qui suit les choix existants n'en demande pas.
 | [0198](0198-calculer-plusieurs-conversations-dans-une-passe.md) | Calculer plusieurs conversations dans une même passe | proposée |
 | [0199](0199-repondre-a-plusieurs-demandes-a-la-fois.md) | Répondre à plusieurs demandes à la fois | proposée |
 | [0200](0200-proposer-les-reglages-qui-changent-les-reponses.md) | Proposer les réglages qui changent les réponses, avec leur coût | proposée |
+| [0201](0201-noter-une-machine-par-un-echange-type.md) | Noter une machine par la vitesse d'un échange type | proposée |

@@ -27,6 +27,7 @@ import lm.bench;
 import lm.engine;
 import lm.json;
 import lm.optimise;
+import lm.score;
 import lm.settings;
 import lm.tokenizer;
 
@@ -204,6 +205,16 @@ const Scenario followingSearch{"A search tells each step as it takes it, and kee
                     return p["id"].dump() == s["id"].dump() && std::ranges::any_of(p["values"].items(), [&](const Json& v) { return v.dump() == s["value"].dump(); });
                 });
             expect(planned, "nothing is tried that was not planned");
+        });
+        then("the configuration it ended with has the first place, with its speeds and its memory", [&] {
+            bench::Session session({"tiny", {{"one", "?"}}, 8, 0, 2}, load);
+            Json           measured = Json::array();
+            const Json     choice   = optimise::search(session, context, {}, measured);
+            const Json     summary  = lm::score::summary(Json::object().set("configurations", measured).set("choice", choice));
+            const Json&    winner   = summary["podium"].items().at(0);
+            expect(winner["kept"].asBool(false) && winner["prompt"].asNumber() == 250 && winner["generation"].asNumber() == 16, "what the search kept");
+            expect(winner["ramBytes"].asNumber() > 0 && !winner["vramBytes"].isNull(), "the figures are those the bench writes");
+            expect(std::abs(summary["best"]["seconds"].asNumber() - (1000.0 / 250 + 500.0 / 16)) < 1e-9, "the score is that of these speeds");
         });
         then("a search stopped on its way leaves the value it was trying", [&] {
             optimise::Followed followed;

@@ -53,6 +53,7 @@ import lm.readcaps;
 import lm.readsched;
 import lm.io;
 import lm.records;
+import lm.score;
 import lm.settings;
 import lm.tokenizer;
 import lm.tools;
@@ -1364,7 +1365,10 @@ namespace {
             const auto         observe = [&](const Json& step) {
                 followed(step);
                 const std::scoped_lock lock(s.mutex);
-                s.benchmarkState.set("search", followed.document()).set("live", Json::object());   // the speeds that come next are those of another value
+                const auto  score = [&](const char* which) { return score::of(followed.document()[which]["prompt"].asNumber(), followed.document()[which]["generation"].asNumber()); };
+                Json        search = followed.document();
+                search.set("scores", Json::object().set("first", score("first")).set("best", score("best")));
+                s.benchmarkState.set("search", std::move(search)).set("live", Json::object());   // the speeds that come next are those of another value
             };
             Json choice = session.cancelled() ? Json() : optimise::search(session, context, asked.empty() ? settings::Values{} : asked.front(), measured, observe, altering);
             result      = session.report(std::move(measured));
@@ -1381,6 +1385,7 @@ namespace {
                                               Json::object().set("date", date).set("context", measuredIn()).set("result", result));
             result.set("date", date).set("saved", kept);
         }
+        result.set("summary", score::summary(result));
 
         restore.now();
         if (!restoreError.empty()) result.set("restoreError", restoreError);
@@ -1489,7 +1494,9 @@ namespace {
             auto       all    = kept;
             all.insert(all.end(), paired.begin(), paired.end());
             now.set("runtimes", records::runtimesOf(all, runtimeVersion));
-            return Json::object().set("repository", repository).set("records", records::withStaleness(kept, now)).set("paired", records::withStaleness(paired, now));
+            Json told = Json::array();
+            for (const auto& record : records::withStaleness(kept, now).items()) told.push(Json(record).set("summary", score::summary(record["result"])));
+            return Json::object().set("repository", repository).set("records", std::move(told)).set("paired", records::withStaleness(paired, now));
         }
         if (method == "cancelBenchmark") {
             s.stopBenchmark = true;
