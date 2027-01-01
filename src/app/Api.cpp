@@ -136,6 +136,7 @@ namespace {
         std::atomic<bool>               stopBenchmark{false};
         Json                            benchmarkState;      // {repository, fraction, stage, expectedSeconds} while one runs, guarded by `mutex`
         std::string                     mockTokenizer;       // set once at start
+        bool                            opensOnBenchmark = false;   // the same
         std::atomic<int>                engineWanted{0};   // requests waiting for engineMutex: the warm-up gives way to them
         std::uint64_t                   engineEpoch = 0;   // which engine is loaded, guarded by engineMutex
         engine::Stats                   liveStats;           // guarded by `mutex`
@@ -1449,7 +1450,8 @@ namespace {
                 .set("inventory", hw::toJson(s.inventory))
                 .set("benchmarks", benchmarksJson(s))
                 .set("machine", plan::toJson(s.machine()))
-                .set("modelsDirectory", s.hub->modelsDirectory());
+                .set("modelsDirectory", s.hub->modelsDirectory())
+                .set("opensOn", s.opensOnBenchmark ? "benchmark" : "full");
         }
         if (method == "hip") return hip::report(hip::runtime(), s.inventory);
         if (method == "cuda") return cuda::report(cuda::runtime(), s.inventory);
@@ -2166,6 +2168,7 @@ void start(const Options& options) {
     s.apiToken = options.apiToken;
     s.remote   = options.remote;
     s.hub = std::make_unique<hub::Hub>(models);
+    s.opensOnBenchmark = options.opensOnBenchmark;
     if (!options.mockTokenizer.empty()) {   // a scripted model, loaded from the start
         s.mockTokenizer     = options.mockTokenizer;
         s.engine            = engine::loadMock(options.mockTokenizer);

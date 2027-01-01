@@ -86,6 +86,8 @@ src/app/
 ui/                  interface (HTML, CSS, JavaScript sans dépendance), embarquée dans l'exécutable
   benchmark.js         lancement du benchmark, avancement, graphiques de comparaison et effet de chaque réglage seul (ADR 0034)
   settings.js          panneau des réglages : chacun sur la partie de la machine qu'il touche, automatique ou à la main (ADR 0033)
+  lab.js, lab.css      mode banc d'essai, sur lequel l'application s'ouvre sans option : machine dessinée, essais en direct, score, podium, modèles conseillés (ADR 0203)
+  parts.js, emblems.js (et .css)  dessins des composants et des boîtiers ; médailles des technologies et des réglages
   machine.js, icons.svg  vue illustrée de la machine : composants, bus, chiffres en direct (les illustrations servent aussi aux panneaux)
   panels.js              panneaux de suivi d'une requête (raisonnement, moteur, outils), détachables dans leur fenêtre
   model.js               panneau « Modèle » : experts employés par chaque token, couche par couche, et norme de chaque flux du résiduel (ADR 0094)

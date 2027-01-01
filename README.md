@@ -40,6 +40,10 @@ Written in C++23 (modules), with [WebFront](https://github.com/ambroise-leclerc/
 
 The interface is currently in French.
 
+**The benchmark mode**: opened without options, LocalMind shows what the machine is worth. It tries its optimisations one by one, gives a score, and ranks the best configurations to choose from. What makes answers less faithful is measured apart, says how many tokens it changes, and is never switched on by itself. It then proposes the models and quantisations that suit the machine.
+
+![Benchmark mode: the drawn machine, the optimisation being tried against the one in place, and the ranking so far (sample figures)](docs/images/benchmark.png)
+
 **The machine**: components, buses and measured throughput, updated live.
 
 ![Machine view: SSD, processor, memory and GPU linked by their buses, with measured throughput](docs/images/machine.png)
@@ -153,7 +157,7 @@ the CUDA 12 or 13 toolkit to build, and only the driver of the card to run.
 ### Run
 
 ```sh
-build/localmind                      # interface in a native window
+build/localmind                      # interface in a native window, on the benchmark mode
 build/localmind --headless           # server only: open http://127.0.0.1:9002/ in a browser
 build/localmind --probe              # hardware inventory as JSON
 build/localmind --bench              # throughput probes

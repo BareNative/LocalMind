@@ -40,6 +40,10 @@ Geschrieben in C++23 (Module), mit [WebFront](https://github.com/ambroise-lecler
 
 Die Oberfläche ist derzeit auf Französisch.
 
+**Der Benchmark-Modus**: Ohne Optionen geöffnet, zeigt LocalMind, was die Maschine leistet. Es probiert seine Optimierungen nacheinander aus, vergibt eine Punktzahl und ordnet die besten Konfigurationen zur Auswahl. Was die Antworten weniger originalgetreu macht, wird getrennt gemessen, nennt den Anteil der geänderten Tokens und schaltet sich nie von selbst ein. Danach schlägt es die Modelle und Quantisierungen vor, die zur Maschine passen.
+
+![Benchmark-Modus: die gezeichnete Maschine, die geprüfte Optimierung gegen die aktuelle und die vorläufige Rangliste (Beispielwerte)](images/benchmark.png)
+
 **Die Maschine**: Komponenten, Busse und gemessener Durchsatz, live aktualisiert.
 
 ![Maschinenansicht: SSD, Prozessor, Speicher und GPU mit ihren Bussen und gemessenem Durchsatz](images/machine.png)
@@ -153,7 +157,7 @@ wird das Toolkit CUDA 12 oder 13 benötigt, zum Ausführen nur der Treiber der K
 ### Ausführen
 
 ```sh
-build/localmind                      # Oberfläche in einem nativen Fenster
+build/localmind                      # Oberfläche in einem nativen Fenster, im Benchmark-Modus
 build/localmind --headless           # nur Server: http://127.0.0.1:9002/ im Browser öffnen
 build/localmind --probe              # Hardware-Inventar als JSON
 build/localmind --bench              # Durchsatzmessungen

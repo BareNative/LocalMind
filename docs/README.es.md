@@ -40,6 +40,10 @@ Escrito en C++23 (módulos), con [WebFront](https://github.com/ambroise-leclerc/
 
 La interfaz está por ahora en francés.
 
+**El modo de prueba**: abierto sin opciones, LocalMind muestra lo que vale la máquina. Prueba sus optimizaciones una a una, da una puntuación y ordena las mejores configuraciones para elegir. Lo que hace las respuestas menos fieles se mide aparte, dice cuántos tokens cambia y nunca se activa solo. Después propone los modelos y las cuantizaciones adecuados para la máquina.
+
+![Modo de prueba: la máquina dibujada, la optimización a prueba frente a la actual y la clasificación provisional (cifras de ejemplo)](images/benchmark.png)
+
 **La máquina**: componentes, buses y caudales medidos, en vivo.
 
 ![Vista de la máquina: SSD, procesador, memoria y GPU unidos por sus buses, con los caudales medidos](images/machine.png)
@@ -153,7 +157,7 @@ necesita el kit CUDA 12 o 13, y para ejecutarse solo el controlador de la tarjet
 ### Ejecutar
 
 ```sh
-build/localmind                      # interfaz en una ventana nativa
+build/localmind                      # interfaz en una ventana nativa, en el modo de prueba
 build/localmind --headless           # solo servidor: abrir http://127.0.0.1:9002/ en un navegador
 build/localmind --probe              # inventario de hardware en JSON
 build/localmind --bench              # sondas de caudal

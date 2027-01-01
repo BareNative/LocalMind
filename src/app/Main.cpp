@@ -354,6 +354,7 @@ int main(int argc, char** argv) {
 
     // Anything that is not the local machine reaches the API with the access token: the one given, else one made up and shown.
     if (options.apiToken.empty()) options.apiToken = (std::getenv("LOCALMIND_API_TOKEN") ? std::getenv("LOCALMIND_API_TOKEN") : "");
+    options.opensOnBenchmark = argc == 1;   // whoever asks for something gets it; whoever just opens LocalMind sees what the machine is worth
     options.remote = serving && headless && !address.empty() && !isLocalAddress(address);
     if (options.remote && origin.empty() && isEveryAddress(address)) {
         std::fprintf(stderr, "localmind: --address %s needs --allow-origin: the address other machines write to reach this one, such as http://host:9002\n", address.c_str());

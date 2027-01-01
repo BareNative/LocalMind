@@ -24,6 +24,7 @@ struct Options {
     std::string apiToken;          // the bearer token the HTTP API requires; empty: none (only for a server that listens on this machine alone)
     bool        remote = false;    // the server listens beyond this machine: the Host header is not checked, the token is required
     std::string toolsDirectory;    // the folder the built-in file tools see; empty: only the date is offered (docs/adr/0012)
+    bool        opensOnBenchmark = false;   // the interface opens on its benchmark mode (docs/adr/0203)
 };
 
 /// Starts the services: hardware inventory, telemetry sampling, worker threads. Throws when the options cannot be served.
@@ -91,7 +92,7 @@ ModelCloud modelCloud(double layer, double opened, double serial);
 /// Runs `method` with its JSON `arguments` on a worker thread and hands the JSON result to `done`
 /// ({"error": "..."} on failure). Never blocks the caller: network and disk work happen on the worker.
 ///
-///   hardware                                   inventory, benchmark results, planner view of the machine
+///   hardware                                   inventory, benchmark results, planner view of the machine; opensOn: "benchmark" or "full", the view to start with
 ///   bench                                      runs the throughput probes (memory, PCIe, SSD) and stores them
 ///   search    {query, author}                  repositories of the hub
 ///   local                                      models on this machine, each with its placement plan

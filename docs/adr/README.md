@@ -221,3 +221,4 @@ qui suit les choix existants n'en demande pas.
 | [0200](0200-proposer-les-reglages-qui-changent-les-reponses.md) | Proposer les réglages qui changent les réponses, avec leur coût | proposée |
 | [0201](0201-noter-une-machine-par-un-echange-type.md) | Noter une machine par la vitesse d'un échange type | proposée |
 | [0202](0202-proposer-des-modeles-verifies.md) | Proposer des modèles d'une liste vérifiée, classés pour la machine | proposée |
+| [0203](0203-ouvrir-sur-le-banc-d-essai.md) | Ouvrir LocalMind sur un mode banc d'essai | proposée |
