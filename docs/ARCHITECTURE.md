@@ -252,7 +252,7 @@ y sont calculés, les poids passant par un tampon fixe (ADR 0026), soit environ 
 AI PRO R9700 ; sans GPU, le CPU la calcule, en deux minutes et demie environ sur un Ryzen 9 3900X.
 
 **Plusieurs conversations.** Le moteur de Mistral 5 peut en tenir quatre, dont une en service (`openConversation`, `useConversation`, `closeConversation`, ADR 0197).
-Leurs états prennent des places déjà réservées : une conversation seule les garde toutes.
+Leurs états prennent des places déjà réservées : une conversation seule les garde toutes. Une passe peut porter des jetons de chacune (`forwardTogether`, ADR 0198).
 
 Limites actuelles : images pour Mistral 5 seulement ; l'API sert les demandes l'une après l'autre, et n'utilise donc qu'une conversation du moteur.
 
