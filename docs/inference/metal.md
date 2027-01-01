@@ -1,7 +1,7 @@
 # Puces Apple par Metal
 
 [Architecture](README.md) · [Protocole de mesure](mesures.md) · [ADR 0072](../adr/0072-metal-par-le-peripherique-a-flux.md), [ADR 0073](../adr/0073-prompts-metal-par-tuiles.md),
-[ADR 0074](../adr/0074-experts-en-memoire-partagee.md)
+[ADR 0074](../adr/0074-experts-en-memoire-partagee.md), [ADR 0191](../adr/0191-calculer-les-matrices-arrondies-par-metal.md)
 
 `localmind --metal` dit ce que Metal montre de la machine. `--device-api metal` demande au moteur de s'en servir ; quand Metal ne peut
 pas, Vulkan calcule et la raison est donnée. Il faut une puce Apple (M1 ou plus récente) et macOS 15. Vulkan reste le défaut.
@@ -14,6 +14,7 @@ Chaque ligne est comparée au processeur par les scénarios, sur un Apple M2. Au
 |---|---|---|
 | Produit d'une matrice | BF16, FP8 (échelle par 32 poids), GGUF Q8_0, Q6_K, Q4_K | « Metal products against the CPU » |
 | La même matrice par plusieurs vecteurs | BF16 et FP8 par tuiles ; GGUF un vecteur à la fois | le même |
+| Matrices arrondies sur huit ou six bits | un vecteur, ou plusieurs par tuiles, avec les mêmes bits | « The products of a prompt on a GPU give a token the same bits in any chunk » |
 | Experts routés, choix fixé par l'hôte | MXFP4, activations en flottants ou en int8 | « Metal experts against the CPU » |
 | Routage et experts dans un programme | MXFP4, activations en flottants | « Routed experts in one GPU program compute what the CPU computes » |
 | Mélangeur GDP, normes, activation | flottants, constantes en BF16 | « A GDP mixer in one GPU program computes what the CPU computes » |

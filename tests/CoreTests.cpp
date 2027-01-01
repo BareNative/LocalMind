@@ -449,7 +449,7 @@ const Scenario unifiedRoundedTrunk{"On a unified memory the plan counts the trun
                 return request.deviceTrunkBits;
             };
             expect(bits("{}") == 8 && bits(R"({"sixBitTrunk":"on"})") == 6, "eight bits unless six are asked for");
-            expect(bits(R"({"wholeTrunk":false,"sixBitTrunk":"on"})") == 0 && bits(R"({"deviceApi":"metal"})") == 0, "none without the setting, nor through an API without these products");
+            expect(bits(R"({"wholeTrunk":false,"sixBitTrunk":"on"})") == 0 && bits(R"({"deviceApi":"metal"})") == 8 && bits(R"({"deviceApi":"cuda"})") == 0, "none without the setting, nor through an API without these products");
         });
     });
 }};
