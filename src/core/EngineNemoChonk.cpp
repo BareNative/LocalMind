@@ -6070,6 +6070,19 @@ namespace {
             std::optional<float>& reach;
             ~Reaching() { reach.reset(); }
         } const reaching{reach};
+        struct Leaving {   // an exception that leaves here leaves no answer behind
+            NemoChonk& engine;
+            ~Leaving() {
+                engine.answers.clear();
+                for (std::size_t number = 0; number < engine.conversations.size(); ++number) {
+                    try {
+                        if (number != engine.inUse && engine.conversations[number]) engine.closeConversation(number);
+                    }
+                    catch (const std::exception&) {   // its room is lost until the model is loaded again
+                    }
+                }
+            }
+        } const leaving{*this};
         for (const Answer* alone = nullptr;;) {
             const std::size_t before = answers.size();
             admit(desk);

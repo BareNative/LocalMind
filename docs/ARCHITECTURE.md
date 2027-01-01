@@ -253,8 +253,10 @@ AI PRO R9700 ; sans GPU, le CPU la calcule, en deux minutes et demie environ sur
 
 **Plusieurs conversations.** Le moteur de Mistral 5 peut en tenir quatre, dont une en service (`openConversation`, `useConversation`, `closeConversation`, ADR 0197).
 Leurs états prennent des places déjà réservées : une conversation seule les garde toutes. Une passe peut porter des jetons de chacune (`forwardTogether`, ADR 0198).
+Un seul fil, `serveLoop` dans `Api.cpp`, tient le moteur et répond aux demandes : `Engine::serve` les prend à un comptoir (`Desk`), plusieurs à la fois quand la carte le permet,
+et lit un long prompt par morceaux entre lesquels les autres réponses continuent (ADR 0199). Ce qui veut le moteur pour soi, comme un chargement, passe par `EngineAlone`.
 
-Limites actuelles : images pour Mistral 5 seulement ; l'API sert les demandes l'une après l'autre, et n'utilise donc qu'une conversation du moteur.
+Limites actuelles : images pour Mistral 5 seulement.
 
 Où part le temps avec le GPU (Radeon AI PRO R9700, par token) : experts routés 28 ms, mixers GDP 20 ms, experts
 partagés et FFN 15 ms, tête 8 ms, attention sparse 4 ms. Les produits du tronc lisent environ 160 Go/s de poids.

@@ -274,7 +274,7 @@ for chunk in client.chat.completions.create(model="mistralai/NemoChonk-Nano-95B-
   Modell entscheidet allein über einen Aufruf: `tool_choice` ist `auto` oder `none`, nie eine erzwungene Funktion;
   `strict: true` wird abgelehnt (400), da die Argumente nicht an das Schema gebunden sind. Das Prompt-Format wird Token für
   Token mit `mistral-common` verglichen.
-- Eine einzige Antwortvariante (`n = 1`); Antworten sind Text, Bilder werden als `data:`-URLs in `image_url`-Teilen übergeben. Eine Erzeugung zur Zeit: weitere Anfragen warten.
+- Eine einzige Antwortvariante (`n = 1`); Antworten sind Text, Bilder werden als `data:`-URLs in `image_url`-Teilen übergeben. Mit Mistral 5 auf einer Vulkan-GPU werden bis zu vier Anfragen gemeinsam beantwortet; solche mit einem Bild oder einem `seed` sowie jedes andere Modell kommen nacheinander an die Reihe.
 - Auf dem lokalen Rechner (Vorgabe) steht die API ihren Clients offen, nicht aber Webseiten anderer Sites
   (`Origin`-Header) oder hierher zeigenden Namen (`Host`-Header). Mit `--address 0.0.0.0` (oder einer anderen nicht lokalen
   Adresse) ist ein Zugriffstoken Pflicht: `--api-token <Token>` oder `LOCALMIND_API_TOKEN`, sonst erzeugt LocalMind eines

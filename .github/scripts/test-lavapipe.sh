@@ -39,6 +39,7 @@ scenario "A GPU that computes every expert of a prompt gives the same bits whate
 scenario "A GPU gives the tokens it judges together the logits each has alone" "^GPU .* on llvmpipe"
 scenario "A GPU holds several conversations, and each gets the bits it gets alone" "^GPU .* on llvmpipe" "llvmpipe.*: 200 positions"
 scenario "A GPU computes the tokens of several conversations in one pass, with the bits each has alone" "llvmpipe.*: [1-9][0-9]* passes of several conversations, [1-9]"
+scenario "A GPU answers several requests together, and each gets the answer it gets alone" "llvmpipe.*: 6 requests served, [1-9]"
 scenario "The mixers on the GPU read tokens as the CPU engine does" "^GPU programs on llvmpipe"
 scenario "The engine reading experts through the arena computes what the mapped one does"
 scenario "A GPU program recorded before its token is known gives the same tokens" "^GPU .* on llvmpipe"

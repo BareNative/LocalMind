@@ -5,7 +5,7 @@
 #
 # LocalMind — tools
 # Role: Holds conversations with a running LocalMind through the official OpenAI Python client.
-# Thread: single process, sequential | Alloc: heap
+# Thread: single process, a few clients at once at the end | Alloc: heap
 # LLM: Run by the CI against --mock-model servers; its expectations follow EngineMock.cpp
 """Holds conversations with a running LocalMind through the official OpenAI Python client.
 
@@ -17,6 +17,7 @@ With the scripted model of --mock-model every answer is known ("You said: <quest
 script checks the content; with a real model, pass --real to check the shape only. The CI runs it on Linux.
 """
 import argparse
+import concurrent.futures
 import sys
 
 import openai
@@ -181,6 +182,16 @@ def main():
         check(False, "an image address is refused")
     except openai.BadRequestError as error:
         check(error.status_code == 400, "an image address is refused with 400")
+
+    # Several clients at once: each gets its own answer, whether the engine computes them together or not.
+    def one_of_many(number):
+        stream = client.chat.completions.create(model=model, messages=[{"role": "user", "content": f"Question {number}"}], max_tokens=60, stream=True)
+        return "".join(chunk.choices[0].delta.content or "" for chunk in stream if chunk.choices)
+
+    with concurrent.futures.ThreadPoolExecutor(6) as clients:
+        answers = list(clients.map(one_of_many, range(6)))
+    if not args.real:
+        check(all(f"Question {number}" in answer for number, answer in enumerate(answers)), "clients that ask at once each get their own answer")
     print("all checks passed" if not failures else f"{len(failures)} checks failed")
     return 1 if failures else 0
 
