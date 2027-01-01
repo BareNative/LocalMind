@@ -2579,7 +2579,7 @@ namespace {
 
     // --- Building blocks --------------------------------------------------------------------------------------------
 
-    bool NemoChonk::roundsToSixBits() const { return wholeTrunk && device && device->takesWhole6() && sixBitTrunk.value_or(device->productRows(3) != 0); }
+    bool NemoChonk::roundsToSixBits() const { return wholeTrunk && device && device->takesWhole6() && sixBitTrunk.value_or(device->prefersWhole6()); }
 
     void NemoChonk::upload(Matrix& m, std::uint64_t& budget) {
         if ((m.data == nullptr && !m.packed()) || m.columns % 8 != 0) return;

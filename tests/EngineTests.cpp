@@ -1158,7 +1158,7 @@ const Scenario sixBitTrunk{"The trunk on six bits on a GPU", [] {
                     options.sixBitTrunk.reset();
                     const auto chosen = loadAsAsked(info, options);
                     const auto told   = chosen->description();
-                    const bool reads  = told["promptProductRows"]["whole6"].asInt() > 0;
+                    const bool reads  = told["promptProductRows"]["whole6"].asInt() > 0 || gpu.api == lm::compute::Api::cuda;
                     std::printf("%s: six bits when nobody chose: %s\n", gpu.name.c_str(), reads ? "yes" : "no");
                     expect(told["sixBitTrunk"].asBool(!reads) == reads && told["matrixBytes"].asInt() == (reads ? after : before)["matrixBytes"].asInt(), "when nobody chose, only where a prompt is read that way too");
                     expect(lm::engine::inUse(options, *chosen)["sixBitTrunk"].asString() == (reads ? "on" : "off"), "and the settings in use say so");

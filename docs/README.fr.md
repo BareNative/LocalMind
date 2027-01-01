@@ -94,7 +94,7 @@ Nano, 256 tokens à température 0 par l'API, avec les réglages par défaut de 
 | Code, 2 077 tokens | 1,2 à 1,3 s | 97 à 100 |
 | Prose, 11 439 tokens | 5,4 à 6,0 s | 97 à 100 |
 
-Par défaut, certaines matrices de la carte sont arrondies à six bits par poids, là où la carte a des matrices coopératives pour elles, et à un octet ailleurs. Cela change les réponses ;
+Par défaut, certaines matrices de la carte sont arrondies à six bits par poids, là où la carte a des matrices coopératives pour elles ou est pilotée par CUDA, et à un octet ailleurs. Cela change les réponses ;
 `--six-bit-trunk off` garde un octet : de 3 % plus rapide à 14 % plus lent selon le texte, avec des réponses un peu plus proches de celles du modèle ([ADR 0175](adr/0175-arrondir-sur-six-bits-par-defaut.md)).
 `--whole-trunk off` rend les valeurs du modèle, à 59 à 68 tokens/s avec la version 0.4 ([ADR 0152](adr/0152-arrondir-par-defaut-les-matrices-bf16-de-la-carte.md)).
 Le CPU seul (12 cœurs) donne 3,0 à 3,2 tokens/s, et 3,3 à 3,8 avec la prédiction multi-tokens.

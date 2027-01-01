@@ -149,6 +149,7 @@ namespace {
             return place(parts, rows, columns, MatrixKind::whole8);
         }
         bool     takesWhole6() const override { return context->traits().wholeNumbers; }
+        bool     prefersWhole6() const override { return takesWhole6() && context->traits().sixBitsFirst; }
         MatrixId addMatrixWhole6(const std::uint8_t* low, const std::uint8_t* high, const std::uint8_t* scales, std::size_t rows, std::size_t columns) override {
             if (!takesWhole6()) return Device::addMatrixWhole6(low, high, scales, rows, columns);
             if (columns % 32 != 0) throw std::runtime_error("the width of a matrix of whole numbers must be a multiple of 32");
@@ -214,7 +215,7 @@ namespace {
             reserveEncoder();
             // A submission takes what fits the two regions, and no more work than a slow adapter does well within a second.
             const bool        tiles = context->traits().manyVectors;   // the kernel of a prompt serves here too
-            const std::size_t deep  = std::size_t{context->traits().mostDown} * (tiles ? context->traits().tileVectors : 32);
+            const std::size_t deep  = std::size_t{context->traits().mostDown} * (context->traits().sharedEncoder ? context->traits().sharedVectors : tiles ? context->traits().tileVectors : 32);
             const std::size_t fit   = std::min({encoderIoBytes / (std::max(rows, columns) * sizeof(float)), std::max<std::size_t>(32, encoderWork / (rows * columns)), deep});
             for (std::size_t at = 0; at < count; at += fit) {
                 const std::size_t part = std::min(fit, count - at);

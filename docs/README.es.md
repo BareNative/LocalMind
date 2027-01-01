@@ -96,7 +96,7 @@ Nano, 256 tokens a temperatura 0 por la API, con los ajustes por defecto de la v
 | Código, 2.077 tokens | de 1,2 a 1,3 s | de 97 a 100 |
 | Prosa, 11.439 tokens | de 5,4 a 6,0 s | de 97 a 100 |
 
-Por defecto, algunas matrices de la tarjeta se redondean a seis bits por peso, donde la tarjeta tiene matrices cooperativas para ellas, y a un byte en las demás. Esto cambia las respuestas;
+Por defecto, algunas matrices de la tarjeta se redondean a seis bits por peso, donde la tarjeta tiene matrices cooperativas para ellas o funciona con CUDA, y a un byte en las demás. Esto cambia las respuestas;
 `--six-bit-trunk off` conserva un byte: entre un 3 % más rápido y un 14 % más lento según el texto, con respuestas algo más cercanas a las del modelo ([ADR 0175](adr/0175-arrondir-sur-six-bits-par-defaut.md)).
 `--whole-trunk off` devuelve los valores del modelo, a entre 59 y 68 tokens/s con la versión 0.4 ([ADR 0152](adr/0152-arrondir-par-defaut-les-matrices-bf16-de-la-carte.md)).
 La CPU sola (12 núcleos) da de 3,0 a 3,2 tokens/s, y de 3,3 a 3,8 con la predicción multitoken.
