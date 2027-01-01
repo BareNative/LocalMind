@@ -309,6 +309,7 @@ namespace {
                 .set("recurrenceMeasured", Json::object().set("wideSeconds", recurredWide).set("rowByRowSeconds", recurredByRow))
                 .set("missingExpertsMeasured", Json::object().set("processorSeconds", missedByProcessor).set("linkSeconds", missedOverLink))
                 .set("promptChunk", static_cast<std::uint64_t>(chunkOfPrompt(groups())))
+                .set("pieceBeside", static_cast<std::uint64_t>(pieceBeside))
                 .set("groupedTokens", static_cast<std::uint64_t>(groups() ? groupedTokens : 0))
                 .set("threads", kernels::threads())
                 .set("integerExperts", integerExperts)
@@ -1141,8 +1142,14 @@ namespace {
         void                                    admit(Desk& desk);
         bool                                    mayShare(Request& request);
         static bool                             sharable(const Request& request);
-        static constexpr std::size_t            pieceBeside = 1024;   // tokens of a prompt read at once while others are answered
+        /// Learns from a piece of a prompt, read while others are answered, how long the next one may be.
+        void                                    timePiece(std::size_t tokens, double seconds);
+        static constexpr std::size_t            leastBeside = 512;    // tokens: below, a piece fetches nearly as many experts, and takes nearly as long
+        static constexpr double                 pauseBeside = 1.25;   // seconds that a piece may hold the other answers
+        static constexpr int                    passesBeside = 4;     // at least, between two pieces: the first token of an answer often shows no text
         static constexpr double                 shareBeside = 0.5;    // of the time of a piece, what the others then have
+        std::size_t                             pieceBeside = 2048;   // tokens of a prompt read at once while others are answered: to start with, then as timed
+        bool                                    pieceAsked  = false;  // by LOCALMIND_PIECE_BESIDE: nothing is learnt
         std::array<double, 5>                   secondsPerToken{};    // by how many answers are computed together
         std::size_t                             sharingDeclined = 0;
         void                                    serve(Desk& desk) override;
@@ -2127,6 +2134,7 @@ namespace {
         settleMissingExperts(options.missingExperts);
         settlePairedExperts(options.pairedExperts);
         settleAttention();
+        if (const auto piece = std::strtoul(util::env("LOCALMIND_PIECE_BESIDE").c_str(), nullptr, 10); piece != 0) pieceBeside = piece, pieceAsked = true;
         settleRecurrence(options.gpu);
         if (options.expertArenaForDevice && store && missingExperts != MissingExperts::inPlace) {   // the device does not read there: that memory is better used elsewhere
             store.reset();
@@ -5825,7 +5833,7 @@ namespace {
         if (byGroups) asked = usage;
         if (byGroups && promptRoom != 0 && from + 1 < n) lendAhead(std::min(chunkOfPrompt(byGroups), n - 1 - from));
         while (done < n) {
-            if (between && done > from) {   // what goes on beside is no prompt
+            if (between) {   // what goes on beside is no prompt; before the first piece too, for a token chosen just now to leave
                 readingPrompt = groupedPrompt = promptTokens = false;
                 stopPrompt                                   = {};
                 between();
@@ -5848,9 +5856,11 @@ namespace {
             // A caller may ask more than the settings offer: the temporaries of a chunk grow with it.
             std::size_t end = std::min<std::size_t>(done + std::clamp<std::size_t>(chunkOfPrompt(byGroups), 1, settings::maxPromptChunk), n - 1);
             if (byGroups && promptChunk == 0 && n - 1 - done <= groupedTokens) end = n - 1;   // a few tokens alone cost as much as many
-            if (between) end = std::min(end, done + pieceBeside);
+            // What would remain after a piece goes with it when it is short: it would fetch nearly as many experts as a whole one.
+            if (between && end - done > pieceBeside + pieceBeside / 4) end = done + pieceBeside;
             if (boundary > done) end = std::min(end, boundary);
             const std::span<const std::int32_t> chunk(prompt.data() + done, end - done);
+            const double                        began = util::seconds();
             if (markBytes > 0 && done >= leastKept + std::max(checkpoint.position, marks.empty() ? 0 : marks.back()->position)) {
                 auto mark = std::make_shared<Checkpoint>();
                 copyRecurrent(mark->recurrent);
@@ -5873,8 +5883,17 @@ namespace {
                 stopPrompt = {};
             }
             else forwardChunk(chunk);
+            if (between) timePiece(chunk.size(), util::seconds() - began);
             done = end;
         }
+    }
+
+    void NemoChonk::timePiece(std::size_t tokens, double seconds) {
+        // A short piece, at the end of a prompt, tells little of a whole one: part of its time does not depend on its tokens.
+        if (pieceAsked || tokens * 2 < std::min(pieceBeside, chunkOfPrompt(groups())) || seconds <= 0) return;
+        // One step at a time, and up only with room to spare: much of the time of a piece goes to the experts it fetches, whatever its tokens.
+        if (seconds > pauseBeside) pieceBeside = std::max(leastBeside, pieceBeside / 2);
+        else if (seconds * 2.5 < pauseBeside) pieceBeside = std::min<std::size_t>(pieceBeside * 2, settings::maxPromptChunk);
     }
 
     // --- Images -----------------------------------------------------------------------------------------------------
@@ -6168,8 +6187,7 @@ namespace {
                 const auto others = [&] {
                     const double until = util::seconds() + shareBeside * (util::seconds() - start);
                     const Counting counting(counters, answer->stats);
-                    do advanceTogether(desk);
-                    while (!answers.empty() && util::seconds() < until);
+                    for (int passes = 0; !answers.empty() && (passes < passesBeside || util::seconds() < until); ++passes) advanceTogether(desk);
                     start = util::seconds();
                 };
                 with(*answer, [&] { goesOn = begin(*answer, beside ? std::function<void()>(others) : std::function<void()>{}); });

@@ -16,7 +16,10 @@ ce temps rejoint les autres, jusqu'à quatre.
 
 **Une demande seule suit le chemin d'avant**, avec ses brouillons et les passages répétés. Dès qu'il y en a deux, chaque passe donne un jeton à chacune, sans brouillon (ADR 0198).
 
-**Un long prompt est lu par morceaux de 1 024 jetons.** Entre deux morceaux, les réponses en cours disposent de la moitié du temps que le morceau a pris.
+**Un long prompt est lu par morceaux**, de 2 048 jetons pour commencer. Un morceau qui prend plus de 1,25 s divise le suivant par deux, jusqu'à 512 jetons ; un morceau qui prend moins
+de 0,5 s le double, jusqu'à 4 096. La durée qu'une réponse peut attendre est ainsi fixée, et la taille suit la machine. Entre deux morceaux, et avant le premier, les réponses en cours
+disposent de la moitié du temps que le morceau a pris, et d'au moins quatre passes. `LOCALMIND_PIECE_BESIDE` impose une taille, et la description du moteur donne celle qui sert
+(`pieceBeside`).
 
 **Une demande attend son tour** quand :
 
@@ -50,8 +53,25 @@ Plusieurs demandes envoyées au même instant, une course par ligne ; le débit 
 | 3 | 157 | 59 à 63 | 182 ms |
 | 4 | 175 | 50 à 54 | 173 ms |
 
-Avec un long texte de 700 phrases envoyé pendant que deux réponses s'écrivent, celles-ci continuent, avec 0,84 s au plus entre deux jetons. Le premier jeton du long texte vient après
-15,2 s, contre 7,5 s s'il est seul.
+La taille des morceaux a été choisie ensuite, sur des prompts de 2 086 jetons que le moteur n'avait pas lus, envoyés ensemble (le quatrième n'a que 34 jetons), deux courses par taille :
+
+| Morceau | Deux demandes, jusqu'à la fin | Quatre demandes |
+|---|---:|---:|
+| 1 024 jetons | 5,8 ; 5,9 s | 9,8 ; 10,6 s |
+| 2 048 jetons | 5,3 ; 5,4 s | 8,7 ; 9,0 s |
+| 4 096 jetons | 5,4 ; 5,4 s | 8,6 ; 9,0 s |
+| Selon le temps mesuré, règle retenue | 5,4 ; 5,5 s | 8,7 ; 9,0 s |
+
+Une première règle visait 0,75 s et réglait la taille en proportion du temps : elle descendait à de petits morceaux et prenait 13,7 à 13,9 s pour quatre demandes. Un petit morceau lit
+presque autant d'experts qu'un grand, et dure donc presque autant.
+
+Avec un long texte de 700 phrases envoyé pendant que deux réponses s'écrivent, celles-ci continuent. Une course de chaque :
+
+| | Morceaux de 1 024 jetons | Selon le temps mesuré |
+|---|---:|---:|
+| Premier jeton du long texte (7,5 s s'il est seul) | 14,2 s | 11,2 s |
+| Plus longue attente entre deux jetons des autres | 0,76 s | 1,12 s |
+| Jetons/s de chacune des deux autres | 25 | 24 à 25 |
 
 Chaque réponse courte est celle que la demande reçoit seule.
 
@@ -67,4 +87,4 @@ Chaque réponse courte est celle que la demande reçoit seule.
 - Une demande qui arrive pendant que la première lit son prompt attend la fin de cette lecture.
 - Un client qui lit trop lentement retarde les autres, puisqu'un seul fil leur écrit.
 - Le bouton d'arrêt de l'interface n'arrête que les demandes de l'interface. S'il n'y en a pas, il arrête celles des clients de l'API.
-- Le morceau de 1 024 jetons et la moitié du temps sont des constantes, à choisir plus tard par la recherche automatique.
+- L'attente de 1,25 s et la moitié du temps laissée aux autres sont des choix de confort : ils ne dépendent pas de la machine. Seule la Radeon AI PRO R9700 a été mesurée.

@@ -732,6 +732,9 @@ void requestsServed(const lm::model::ModelInfo& info, const Adapter& gpu) {
     const auto told = engine->description();
     const bool able = gpu.api == lm::compute::Api::vulkan && told["missingExperts"].asString() == "link" && told["drafterOnDevice"].asBool(false);
     expect(turns >= asked.size() || !able, "the answers advance together");
+    const auto piece = told["pieceBeside"].asInt();
+    std::printf("%s: %lld tokens of a prompt read at once beside other answers\n", gpu.name.c_str(), static_cast<long long>(piece));
+    expect((piece >= 512 && piece <= 4096) || std::getenv("LOCALMIND_PIECE_BESIDE") != nullptr, "a long prompt is cut in pieces that suit the speed of the device");
     const auto after = generate(*engine, "When is the library open?");
     engine->reset();
     expect(after == generate(*engine, "When is the library open?"), "and the engine goes on as before");
