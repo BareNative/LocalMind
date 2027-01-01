@@ -38,6 +38,9 @@ namespace {
 
     /// What the expert arena keeps of a unified memory that cannot hold every expert: 320 experts of Mistral 5 Nano.
     constexpr std::uint64_t unifiedArena = GiB;
+    /// On a unified memory too small for the trunk beside that arena and the reserve of the system: what both shrink to, so that the device
+    /// holds more of the trunk. What it does not hold, the processor reads at every token, in up to two and a half times the bytes (docs/adr/0190).
+    constexpr std::uint64_t tightArena = GiB / 4, tightReserve = GiB / 2;
 
     /// Share of the expert reads that the hottest `fraction` of the experts serves. Routers of 512-expert, top-10
     /// models concentrate their choices: Strata measures 86 to 95 % of hits with 42 % of the experts cached and an
@@ -201,6 +204,10 @@ void apply(const settings::Values& values, Request& request) {
     request.deviceDrafts = (!api.isString() || api.str() == "auto" || api.str() == "vulkan") && !(missing.isString() && missing.str() == "processor") && values.get("devicePrograms").asBool(true) &&
                            !values.get("integerExperts").asBool(false);
     if (const auto v = values.get("expertRamGiB"); v.isNumber()) request.arenaLimitBytes = static_cast<std::uint64_t>(std::clamp(v.asNumber(), 0.0, 1.0e6) * static_cast<double>(std::uint64_t{1} << 30));
+    // Vulkan and Metal have these products. What the device chooses by itself is counted at the larger of the two sizes.
+    const bool rounds       = (!api.isString() || api.str() == "auto" || api.str() == "vulkan" || api.str() == "metal") && values.get("wholeTrunk").asBool(settings::defaultWholeTrunk);
+    const auto six          = values.get("sixBitTrunk");
+    request.deviceTrunkBits = !rounds ? 0 : six.isString() && six.str() == "on" ? 6 : 8;
     request.trainedQuantization = values.get("fp8Emulation").asBool(request.trainedQuantization);
     if (const auto v = values.get("vramGiB"); v.isNumber()) request.vramLimitBytes = static_cast<std::uint64_t>(v.asNumber() * static_cast<double>(std::uint64_t{1} << 30));
 }
@@ -304,12 +311,30 @@ Plan place(const model::ModelInfo& model, const Machine& machine, const Request&
         const std::uint64_t trunk         = w.trunkCompactBytes > 0 ? w.trunkCompactBytes : w.trunkBytes;
         const std::uint64_t head          = w.headBytes;
         const std::uint64_t essential     = trunk + head + stateBytes;
-        bool                trunkOnGpu    = machine.hasGpu && take(vram, essential);
+        // What the device holds of them: NemoChonk::upload() rounds the BF16 matrices, with one byte of scale for 32 weights.
+        const std::uint64_t roundable     = machine.unified && request.deviceTrunkBits > 0 ? w.trunkRoundableBytes + w.headRoundableBytes : 0;
+        const std::uint64_t rounded       = roundable / 2 * request.deviceTrunkBits / 8 + roundable / 64;
+        const std::uint64_t onCard        = essential - roundable + rounded;
+        const std::uint64_t headOnCard    = w.headRoundableBytes > 0 && roundable > 0 ? w.headRoundableBytes / 2 * request.deviceTrunkBits / 8 + w.headRoundableBytes / 64 + (head - w.headRoundableBytes) : head;
+        std::uint64_t       arenaFloor    = unifiedArena;
+        if (const std::uint64_t wanted = onCard + recurrentBytes(model) + unifiedArena; roundable > 0 && machine.hasGpu && !plan.deviceUnusable && ram < wanted) {
+            arenaFloor                = tightArena;
+            const std::uint64_t needs = wanted - unifiedArena + tightArena;
+            const std::uint64_t spare = std::min(machine.ramBytes, ramReserve) - std::min({machine.ramBytes, ramReserve, tightReserve});
+            const std::uint64_t taken = std::min(spare, needs - std::min(needs, ram));
+            ram += taken;
+            plan.ramBudget += taken;
+            plan.vramBudget = std::min(plan.ramBudget, request.vramLimitBytes > 0 ? request.vramLimitBytes : UINT64_MAX);
+            vram            = std::min(ram, vramLeft);
+            plan.notes.push_back("Mémoire juste : LocalMind en laisse moins aux autres programmes et aux experts, pour que le GPU garde le plus possible du tronc.");
+        }
+        bool                trunkOnGpu    = machine.hasGpu && take(vram, onCard);
         bool                trunkPaged    = false;   // on one pool, too large for it: the device takes what fits of it
         std::uint64_t       onDevice      = 0;
         if (trunkOnGpu) {
-            add("Tronc (mixers, experts partagés, routeurs)", Tier::vram, trunk, "lu à chaque token ; FP8 là où le modèle fournit ses échelles");
-            add("Tête de sortie", Tier::vram, head, "BF16, lue à chaque token");
+            const std::string held = roundable > 0 ? "arrondi sur " + std::to_string(request.deviceTrunkBits) + " bits là où le modèle est en BF16" : "FP8 là où le modèle fournit ses échelles";
+            add("Tronc (mixers, experts partagés, routeurs)", Tier::vram, onCard - headOnCard - stateBytes, "lu à chaque token ; " + held);
+            add("Tête de sortie", Tier::vram, headOnCard, (headOnCard < head ? std::to_string(request.deviceTrunkBits) + " bits" : std::string("BF16")) + ", lue à chaque token");
             add("État d'attention (" + std::to_string(request.contextTokens) + " tokens)", Tier::vram, stateBytes, "clés/valeurs FP8 + état GDP");
         }
         else {
@@ -332,9 +357,10 @@ Plan place(const model::ModelInfo& model, const Machine& machine, const Request&
                 plan.notes.push_back("L'instantané de l'état récurrent (" + std::to_string(mixerState / MiB) + " Mio) ne tient pas en mémoire.");
             }
         }
-        // One embedding row per token: never worth VRAM.
-        if (take(ram, w.embeddingBytes)) add("Table d'embeddings", Tier::ram, w.embeddingBytes, "une ligne par token");
-        else add("Table d'embeddings", Tier::ssd, w.embeddingBytes, "une ligne par token, lecture directe");
+        // One embedding row per token: never worth VRAM. Its pages come from the mapped file and go back to it: where the trunk lacks room, they are not worth a part of it (docs/adr/0190).
+        plan.embeddingsHeld = !trunkPaged && arenaFloor == unifiedArena && take(ram, w.embeddingBytes);
+        if (plan.embeddingsHeld) add("Table d'embeddings", Tier::ram, w.embeddingBytes, "une ligne par token");
+        else add("Table d'embeddings", Tier::ssd, w.embeddingBytes, "une ligne par token, lue dans le fichier");
         // The BF16 weights of the tower are never kept in device memory: with a GPU they pass through it layer by layer (ADR 0026),
         // and without one the CPU computes it. Kept in memory, it is read once; otherwise each new image may read it again
         // from the storage.
@@ -351,10 +377,11 @@ Plan place(const model::ModelInfo& model, const Machine& machine, const Request&
         // Before the experts take what is left: the engine places the layers one by one, and what of the trunk the device
         // holds is read at every token, which no expert of the arena is (ADR 0027).
         if (trunkPaged) {
-            onDevice = std::min({essential, vramLeft, ram - std::min(ram, unifiedArena)});
+            onDevice = std::min({onCard, vramLeft, ram - std::min(ram, arenaFloor)});
             take(vram, onDevice);
             add("Tronc + tête (part sur le GPU)", Tier::vram, onDevice, "couches placées une à une, tant qu'elles tiennent");
-            add("Tronc + tête + état d'attention (reste)", Tier::ram, essential - onDevice, "calculé par le CPU");
+            // The processor computes the rest from the weights as they are stored.
+            add("Tronc + tête + état d'attention (reste)", Tier::ram, static_cast<std::uint64_t>(static_cast<double>(essential) * (1.0 - static_cast<double>(onDevice) / static_cast<double>(onCard))), "calculé par le CPU");
             plan.notes.push_back("Le tronc (" + gib(essential) + ") ne tient qu'en partie dans la mémoire du GPU : " + gib(onDevice) + " y sont, le reste est calculé par le CPU.");
         }
 
@@ -396,7 +423,7 @@ Plan place(const model::ModelInfo& model, const Machine& machine, const Request&
         // the arena comes first (ADR 0027). It is reserved in the pool, not in what a caller lets the device have.
         const bool          someOnSsd   = machine.unified && ram / per < w.expertCount;
         const std::uint64_t fastLeft    = trunkOnGpu ? vram : 0;   // the drafter took its part
-        const std::uint64_t cacheBudget = someOnSsd ? std::min(fastLeft, ram - std::min(ram, unifiedArena)) : fastLeft;
+        const std::uint64_t cacheBudget = someOnSsd ? std::min(fastLeft, ram - std::min(ram, arenaFloor)) : fastLeft;
         plan.expertsVram = static_cast<std::uint32_t>(std::min<std::uint64_t>(w.expertCount, cacheBudget / per));
         take(vram, std::uint64_t{plan.expertsVram} * per);
         plan.expertsRam = static_cast<std::uint32_t>(std::min<std::uint64_t>(w.expertCount - plan.expertsVram, ram / per));
@@ -427,8 +454,9 @@ Plan place(const model::ModelInfo& model, const Machine& machine, const Request&
         // Bytes read per token.
         const double expertReads = static_cast<double>(a.moeLayers) * a.expertsPerToken * static_cast<double>(per);
         const double trunkReads  = static_cast<double>(trunk + head);
+        const double share       = static_cast<double>(onCard) / static_cast<double>(essential);   // of those bytes, what the device reads
         if (trunkOnGpu) {
-            plan.bytesPerTokenVram = trunkReads + expertReads * plan.hitVram;
+            plan.bytesPerTokenVram = trunkReads * share + expertReads * plan.hitVram;
             seconds += plan.bytesPerTokenVram / gpuRate;
             // A miss is computed by the card through its link, or by the processor; what the card then takes in serves later tokens.
             plan.bytesPerTokenRam = expertReads * (plan.hitRam + plan.hitSsd);
@@ -437,11 +465,11 @@ Plan place(const model::ModelInfo& model, const Machine& machine, const Request&
         else {
             const double routed   = expertReads * (plan.hitVram + plan.hitRam + plan.hitSsd);
             plan.bytesPerTokenRam = trunkReads + routed;
-            const double deviceReads = trunkReads * static_cast<double>(onDevice) / static_cast<double>(essential);
+            const double deviceReads = trunkReads * static_cast<double>(onDevice) / static_cast<double>(onCard);   // as the processor would read them
             if (deviceReads > 0) {
-                plan.bytesPerTokenVram = deviceReads;
+                plan.bytesPerTokenVram = deviceReads * share;
                 plan.bytesPerTokenRam -= deviceReads;
-                seconds += deviceReads / gpuRate;
+                seconds += plan.bytesPerTokenVram / gpuRate;
             }
             seconds += (trunkReads - deviceReads) / ramRate + routed / expertRate;
         }
@@ -539,7 +567,8 @@ Plan place(const model::ModelInfo& model, const Machine& machine, const Request&
         add("Couches sur le GPU", Tier::vram, gpuBytes, std::to_string(gpuLayers) + " couches");
         add("Couches sur le CPU", Tier::ram, cpuBytes, std::to_string(cpuLayers) + " couches");
         add("Couches paginées depuis le SSD", Tier::ssd, ssdBytes, "chaque token relit ces couches");
-        if (take(ram, w.embeddingBytes)) add("Table d'embeddings", Tier::ram, w.embeddingBytes);
+        plan.embeddingsHeld = take(ram, w.embeddingBytes);
+        if (plan.embeddingsHeld) add("Table d'embeddings", Tier::ram, w.embeddingBytes);
         plan.bytesPerTokenVram = static_cast<double>(gpuBytes + (gpu ? w.headBytes : 0));
         plan.bytesPerTokenRam  = static_cast<double>(cpuBytes + (gpu || headPaged ? 0 : w.headBytes));
         plan.bytesPerTokenSsd  = static_cast<double>(ssdBytes + (headPaged ? w.headBytes : 0));

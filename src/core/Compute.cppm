@@ -73,7 +73,14 @@ struct GdpSizes {
 /// (Device::reserveWorkingMemory). The pointers given to upload() and download() must stay valid until run() returns.
 class Program {
 public:
-    enum class Kind { upload, download, zero, copy, save, restore, matvec, roundBf16, fakeQuantFp8, gdpConvolve, gdpRecur, gdpGate, mixStreams, writeStreams, rmsNorm, clampedRelu2, add, fp8Rows, layerNorm, indexerScores, topK, sparseAttend, route, routedProducts, mixExperts, mark, matmat, groupedProducts, milestone };
+    enum class Kind { upload, download, zero, copy, save, restore, matvec, roundBf16, fakeQuantFp8, gdpConvolve, gdpRecur, gdpGate, mixStreams, writeStreams, rmsNorm, clampedRelu2, add, fp8Rows, layerNorm, indexerScores, topK, shortlist, sparseAttend, route, routedProducts, mixExperts, mark, matmat, groupedProducts, milestone };
+    /// For the reports.
+    static constexpr const char* name(Kind kind) {
+        constexpr const char* names[] = {"upload", "download", "zero", "copy", "save", "restore", "matvec", "roundBf16", "fakeQuantFp8", "gdpConvolve", "gdpRecur", "gdpGate", "mixStreams", "writeStreams", "rmsNorm", "clampedRelu2",
+                                         "add", "fp8Rows", "layerNorm", "indexerScores", "topK", "shortlist", "sparseAttend", "route", "routedProducts", "mixExperts", "mark", "matmat", "groupedProducts", "milestone"};
+        static_assert(std::size(names) == static_cast<std::size_t>(Kind::milestone) + 1);
+        return names[static_cast<std::size_t>(kind)];
+    }
     struct Step {
         Kind          kind{};
         MatrixId      matrix{};   // of a product, or the constants of a step
@@ -206,6 +213,11 @@ public:
     /// The indices lm::kernels::indexerSelect keeps of `count` scores, k <= count, in increasing order. `scratch` is room for
     /// topKScratch(count) floats.
     void topK(Address scores, std::uint32_t count, std::uint32_t k, Address scratch, Address out) { add({.kind = Kind::topK, .at = {scores, scratch, out, k}, .count = count}); }
+    /// Lists in `out`, which has shortlistFloats(most) floats, those of `count` values that are at most `reach` below the largest, and maybe
+    /// a few just below them: a word of its own, how many there are, then pairs of an index and a value, in no order. When there are more than
+    /// `most`, or a value is not finite, that number is larger than `most` and the list is worth nothing. Only on a device with shortlists().
+    void shortlist(Address values, std::uint32_t count, float reach, std::uint32_t most, Address out) { add({.kind = Kind::shortlist, .at = {values, out, most}, .count = count, .epsilon = reach}); }
+    static constexpr std::uint32_t shortlistFloats(std::uint32_t most) { return 2 + 2 * most; }
     static std::uint32_t topKScratch(std::uint32_t count) { return 259 + 2 * ((count + 63) / 64); }
     /// lm::kernels::attendHead for every head over `count` of the `cached` rows: those listed in `selected`, or the first
     /// ones when `selected` is everyPosition (then `count` is `cached`). `width` is a multiple of 8; `scratch` is room for heads x (count + 1) floats.
@@ -363,9 +375,14 @@ public:
     virtual bool     takesWhole8() const { return false; }
     /// Whether Program::rmsNorm() may be `exact`.
     virtual bool     exactNorms() const { return false; }
+    /// Whether it has Program::shortlist().
+    virtual bool     shortlists() const { return false; }
     virtual MatrixId addMatrixWhole8(const std::int8_t*, const std::uint8_t*, std::size_t, std::size_t) { throw std::runtime_error("this device has no products of whole numbers"); }
     /// The same for a matrix of GGUF blocks, as the file holds them (rows one after the other, `columns` a whole number of blocks). Its
     /// products are those of lm::kernels::matvecQuant up to the order of the sums.
+    /// The same with six bits per weight (lm::kernels::packWhole6): a quarter less to read, for other weights than the published ones.
+    virtual bool     takesWhole6() const { return false; }
+    virtual MatrixId addMatrixWhole6(const std::uint8_t* /*low*/, const std::uint8_t* /*high*/, const std::uint8_t* /*scales*/, std::size_t, std::size_t) { throw std::runtime_error("this device has no products of whole numbers on six bits"); }
     virtual MatrixId addMatrixBlocks(BlockFormat format, const std::uint8_t* blocks, std::size_t rows, std::size_t columns) = 0;
     /// Runs the products in one submission and waits for their results.
     virtual void run(std::span<const Operation> operations) = 0;
@@ -377,6 +394,8 @@ public:
     /// Allocates the working memory of the programs, `floats` floats; once, before the first run(Program). Its content is
     /// whatever the programs write, and stays from one to the next.
     virtual void reserveWorkingMemory(std::size_t floats) = 0;
+    /// The most floats that takes.
+    virtual std::size_t mostWorkingFloats() const { return UINT32_MAX; }
     /// Allocates a buffer of `floats` floats that save() and restore() use.
     virtual StoreId addStore(std::size_t floats) = 0;
     /// Runs the steps in one submission and waits; the downloads are then in the host: wait(submit(program)).
@@ -436,6 +455,9 @@ public:
     /// True when the products of a matmat step that asks for `reordered` have an arithmetic of their own on this device, so that every
     /// token of a prompt has to go through them for its answer not to depend on how it was cut.
     virtual bool          reorderedProducts() const { return false; }
+    /// What decided of them where they are cooperative matrices: the seconds of the same products by them and by the faster of the other ways
+    /// (docs/adr/0182). 0: not timed.
+    virtual std::pair<double, double> matricesMeasured() const { return {}; }
     /// Whether a program can compute a float expert of these sizes for several tokens at once (Program::groupedProducts).
     virtual bool          groupedExperts(std::size_t, std::size_t) const { return false; }
     /// Whether the reordered groupedProducts() can also decode the weights several at a time: the same bits, faster or slower with the device
@@ -444,11 +466,32 @@ public:
     /// Has them do so, where they can, in the programs recorded from now on. They do until told not to.
     virtual void          pairExperts(bool) {}
     virtual bool          pairsExperts() const { return false; }
-    /// The rows that a workgroup of the reordered matmat() computes together, for a matrix of BF16 (0), of FP8 (1) or of whole numbers (2) that
-    /// has as many: what the device was measured to do faster, the same bits either way (docs/adr/0162). 0: no such products.
+    /// Whether the recurrence of a GDP mixer (Program::gdpRecur) can be spread over whole subgroups: other bits, much faster where a card is large
+    /// (docs/adr/0108). It is, where the shapes allow it, until told not to.
+    virtual bool          canSpreadRecurrence() const { return false; }
+    /// Has the programs recorded from now on do so or not. The choice holds for the states it computes: never between two tokens of a text.
+    virtual void          spreadRecurrence(bool) {}
+    virtual bool          spreadsRecurrence() const { return false; }
+    /// The rows that a workgroup of the reordered matmat() computes together, for a matrix of BF16 (0), of FP8 (1) of whole numbers on a byte (2)
+    /// or on six bits (3) that has as many: what the device was measured to do faster, the same bits either way (docs/adr/0162). 0: no such products.
     virtual std::uint32_t productRows(int) const { return 0; }
     /// Has them take the most rows, or the fewest, in the programs recorded from now on, whatever was measured.
     virtual void          tallProducts(bool) {}
+    /// How many attentions side by side (Program::sparseAttend) it takes for the device to weigh their values for four heads at a time: the same bits,
+    /// faster when enough of them fill the device (docs/adr/0166). 0: it has no such way.
+    virtual std::uint32_t fourHeadsFrom() const { return 0; }
+    /// Sets it for the programs recorded from now on; UINT32_MAX: never.
+    virtual void          weighFourHeadsFrom(std::uint32_t) {}
+    /// Whether its sparse attention can hold fewer registers, or load more at once: the same bits, and the device decides which is faster (docs/adr/0193).
+    virtual bool          canHoldFewer() const { return false; }
+    /// Sets it for the programs recorded from now on.
+    virtual void          holdFewer(bool) {}
+    virtual bool          holdsFewer() const { return false; }
+    /// How many tokens side by side (Program::indexerScores) it takes for the device to score positions for 64 of them at once, their keys read once:
+    /// the same bits, faster when enough tokens share a key (docs/adr/0177). 0: it has no such way.
+    virtual std::uint32_t sharedKeysFrom() const { return 0; }
+    /// Sets it for the programs recorded from now on; UINT32_MAX: never.
+    virtual void          shareKeysFrom(std::uint32_t) {}
     /// Whether a program can compute experts its router did not choose (Program::route, `imposed`).
     virtual bool          imposesRoutes() const { return false; }
     virtual std::uint32_t expertSlots() const = 0;
@@ -502,6 +545,8 @@ public:
     virtual void awaitExperts() {}
     /// How many experts of the host a token may keep on its way (Program::routedProducts); 0: the device cannot.
     virtual std::uint32_t keptExperts() const { return 0; }
+    /// Whether threads of the processor copy those there while the device computes something else, rather than the device reading them.
+    virtual bool carriesExperts() const { return false; }
     /// Where the four tensors of a slot can be written by the processor, or read from a file, one after the other as ExpertUpload gives
     /// them; empty when only storeExperts() reaches the slot. Nothing submitted may use the slot until they are.
     /// Slots follow one another without padding: they start on a page when their size is a whole number of pages, as that of Mistral 5 is. A
@@ -528,6 +573,9 @@ public:
     virtual std::uint32_t expertPieces() const { return 0; }
     /// Rows of a BF16, FP8 or MXFP4 matrix that one workgroup computes, one after the other.
     virtual std::uint32_t rowsPerGroup() const = 0;
+    /// Pipelines it has made so far: all that it may run from its opening, or those that ran when LOCALMIND_LATE_PIPELINES is set
+    /// (docs/adr/0185). 0: it does not say.
+    virtual std::size_t pipelinesMade() const { return 0; }
     virtual std::string   name() const           = 0;
 };
 
@@ -565,6 +613,8 @@ Api apiNamed(std::string_view name);
 /// The APIs beside Vulkan whose runtime, on this machine, shows the adapter of that Vulkan index to kernels LocalMind has. It opens the
 /// runtimes LocalMind was built with, which takes up to a second the first time.
 std::vector<Api> nativeApis(int vulkanIndex);
+/// What drives this adapter when nobody chose: Metal where its kernels support the chip, otherwise Vulkan (docs/adr/0192).
+Api preferredApi(int vulkanIndex);
 /// Products of a matrix on this adapter, one submission after the other, to measure its links beside (hw::benchGpuTransfer). It has its own
 /// logical device and its own matrix of 32 MiB. Without a device to open, it gives up and nothing is measured beside it.
 hw::BackgroundLoad deviceLoad(int vulkanIndex);

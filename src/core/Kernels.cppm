@@ -9,6 +9,7 @@
 
 module;
 #include <algorithm>
+#include <array>
 #include <atomic>
 #include <bit>
 #include <cmath>
@@ -16,6 +17,7 @@ module;
 #include <cstdint>
 #include <cstring>
 #include <functional>
+#include <limits>
 #include <mutex>
 #include <numeric>
 #include <thread>
@@ -119,6 +121,12 @@ bool packFp8(const std::uint16_t* latent, const float* scales, std::size_t rows,
 /// kept as packFp8 keeps it. BF16 holds every value these stand for. Returns false, leaving the output unusable, when a weight is not
 /// finite or a scale does not fit.
 bool packWhole8(const std::uint16_t* weights, std::size_t rows, std::size_t columns, std::int8_t* codes, std::uint8_t* exponents);
+/// Rounds BF16 weights to whole numbers from -31 to 31, their low four bits in `low`, two weights per byte, and their high two in `high`, four per
+/// byte, from the low bits on, with one scale per 32 weights of a row: the one of the scales tried that loses least. False when a weight is no
+/// finite number or too large for the scales.
+bool packWhole6(const std::uint16_t* weights, std::size_t rows, std::size_t columns, std::uint8_t* low, std::uint8_t* high, std::uint8_t* scales);
+/// What a scale byte of packWhole6 stands for: 0, or 4 to 7 times a power of two, so that BF16 holds every weight.
+float scaleOfWhole6(std::uint8_t code);
 /// y = W x. The same bits as matvecBf16 gives on the same weights held in BF16: the arithmetic and its order are its own.
 void matvecFp8(const std::uint8_t* codes, const std::uint8_t* exponents, std::size_t rows, std::size_t columns, const float* x, float* y);
 /// The same for `count` vectors, as matmulBf16.
@@ -742,6 +750,67 @@ bool packWhole8(const std::uint16_t* weights, std::size_t rows, std::size_t colu
     return fits.load(std::memory_order_relaxed);
 }
 
+float scaleOfWhole6(std::uint8_t code) { return code == 0 ? 0.0F : std::bit_cast<float>((std::uint32_t{code} << 21) + (65U << 23)); }
+
+bool packWhole6(const std::uint16_t* weights, std::size_t rows, std::size_t columns, std::uint8_t* low, std::uint8_t* high, std::uint8_t* scales) {
+    // The scales tried go from one that holds the largest weight, however it is rounded, down to about half of it: clipping a few weights may round
+    // the others better. A scale has two bits of mantissa: no more than seven stand in that range. They go side by side, one a lane, and the
+    // losses of each add up in the order of the weights: the scale kept does not depend on how many lanes the processor has.
+    constexpr std::size_t   tried = 8;
+    constexpr std::uint32_t bias  = 65U << 2;   // of the exponents, that start at 2^-62
+    // 1.5 x 2^23: a number added to it is rounded to the nearest whole one, whose last bits are those of the sum. std::nearbyint is a call, a number at a
+    // time, on the targets without an instruction for it.
+    constexpr float         whole = 12582912.0F;
+    const std::size_t blocks = columns / 32;
+    std::atomic<bool> fits{true};
+    parallelFor(rows, 8, [&](std::size_t begin, std::size_t end) {
+        for (std::size_t r = begin; r < end; ++r)
+            for (std::size_t block = 0; block < blocks; ++block) {
+                std::array<float, 32>         x;
+                std::array<std::uint32_t, 32> q{};
+                std::uint32_t                 magnitude = 0;   // the bits of floats without their sign are in their order, an infinity and a NaN above all
+                for (std::size_t i = 0; i < 32; ++i) {
+                    const std::uint32_t weight = weights[r * columns + block * 32 + i];
+                    x[i]                       = std::bit_cast<float>(weight << 16);
+                    magnitude                  = std::max(magnitude, weight & 0x7FFFU);
+                }
+                const float most = std::bit_cast<float>(magnitude << 16);
+                if (!(most < 16.0F)) fits.store(false, std::memory_order_relaxed);
+                std::uint8_t* const four = low + (r * columns + block * 32) / 2;
+                std::uint8_t* const two  = high + (r * columns + block * 32) / 4;
+                float               best = std::numeric_limits<float>::max();
+                std::uint8_t        kept = 0;
+                if (most < 16.0F) {
+                    const auto nearest = [&](float part) { return (std::bit_cast<std::uint32_t>(most / 31.0F * part) + (1U << 20)) >> 21; };
+                    const auto largest = std::min(nearest(1.125F), bias + 255U), smallest = std::max(nearest(1.125F - 0.05F * 13.0F), bias + 1U);
+                    if (largest >= smallest) {
+                        std::array<float, tried> scale, inverse, lost{};
+                        for (std::uint32_t k = 0; k < tried; ++k) {   // past the smallest, that one again
+                            scale[k]   = scaleOfWhole6(static_cast<std::uint8_t>(std::max(largest - k, smallest) - bias));
+                            inverse[k] = 1.0F / scale[k];
+                        }
+                        for (const float v : x)
+                            for (std::size_t k = 0; k < tried; ++k) {
+                                // Bounded before the sum, not after: a compiler may not then make one operation, rounded once, of the product and the sum.
+                                const float near = std::min(std::max(v * inverse[k], -31.0F), 31.0F) + whole - whole, d = v - near * scale[k];
+                                lost[k] += d * d;
+                            }
+                        for (std::uint32_t k = 0; k < tried; ++k)
+                            if (lost[k] < best) best = lost[k], kept = static_cast<std::uint8_t>(std::max(largest - k, smallest) - bias);
+                    }
+                }
+                scales[r * blocks + block] = kept;
+                if (kept != 0) {
+                    const float inverse = 1.0F / scaleOfWhole6(kept);
+                    for (std::size_t i = 0; i < 32; ++i) q[i] = std::bit_cast<std::uint32_t>(std::min(std::max(x[i] * inverse, -31.0F), 31.0F) + whole) & 0x3FU;
+                }
+                for (std::size_t i = 0; i < 16; ++i) four[i] = static_cast<std::uint8_t>((q[2 * i] & 0xFU) | ((q[2 * i + 1] & 0xFU) << 4));
+                for (std::size_t i = 0; i < 8; ++i) two[i] = static_cast<std::uint8_t>((q[4 * i] >> 4) | ((q[4 * i + 1] >> 4) << 2) | ((q[4 * i + 2] >> 4) << 4) | ((q[4 * i + 3] >> 4) << 6));
+            }
+    });
+    return fits.load(std::memory_order_relaxed);
+}
+
 bool packFp8(const std::uint16_t* latent, const float* scales, std::size_t rows, std::size_t columns, std::uint8_t* codes, std::uint8_t* exponents) {
     const std::size_t blocks = columns / 32;
     std::atomic<bool> exact{true};
@@ -1016,16 +1085,14 @@ void ActivationTable::apply(float* x, std::size_t count) const {
     }
 }
 
+// On the bits of the number, with neither a branch nor a call: a trunk has billions of weights to convert at load. The code is that of roundE4M3().
 std::uint8_t encodeE4M3(float value) {
-    const float         rounded = roundE4M3(value);
-    const std::uint8_t  sign    = std::signbit(rounded) ? 0x80 : 0;
-    const float         m       = std::fabs(rounded);
-    if (m == 0.0F) return sign;
-    if (m < 0.015625F) return static_cast<std::uint8_t>(sign | static_cast<int>(std::lrint(m * 512.0F)));   // subnormal: m = mantissa / 512 (8 is 2^-6, the first normal)
-    int         exponent = 0;
-    const float fraction = std::frexp(m, &exponent);   // m = fraction * 2^exponent, fraction in [0.5, 1)
-    const int   mantissa = static_cast<int>(std::lrint((fraction * 2.0F - 1.0F) * 8.0F));
-    return static_cast<std::uint8_t>(sign | ((exponent + 6) << 3) | mantissa);
+    const std::uint32_t bits = std::bit_cast<std::uint32_t>(value), magnitude = bits & 0x7FFFFFFFU;
+    // To three bits of mantissa, ties to even; an infinity, a NaN and what is above 448 give 448. The exponent of a code starts at 2^-7.
+    const std::uint32_t normal = ((std::min(magnitude, 0x43E00000U) + 0x7FFFFU + ((magnitude >> 20) & 1U)) >> 20) - (120U << 3);
+    // Below 2^-6, a multiple of 2^-9: added to 1.5 x 2^23, its nearest whole number is in the last bits. The eighth is the first normal code.
+    const std::uint32_t subnormal = std::bit_cast<std::uint32_t>(std::min(std::bit_cast<float>(magnitude), 0.015625F) * 512.0F + 12582912.0F) & 0xFU;
+    return static_cast<std::uint8_t>(((bits >> 24) & 0x80U) | (magnitude < 0x3C800000U ? subnormal : normal));
 }
 
 namespace detail {

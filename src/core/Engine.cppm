@@ -13,6 +13,7 @@ module;
 #include <cstdint>
 #include <functional>
 #include <memory>
+#include <optional>
 #include <random>
 #include <span>
 #include <stdexcept>
@@ -84,6 +85,9 @@ struct LoadOptions {
     /// outputs differ. The host keeps them in BF16. Off: BF16 everywhere, the reference, and what an engine does
     /// unless it is asked; LocalMind asks for it when nobody chose (docs/adr/0152).
     bool wholeTrunk = false;
+    /// With wholeTrunk, hold these matrices on six bits per weight instead of a byte (docs/adr/0173): faster again, and rounded more. The CPU ignores it, and so does a device without such products.
+    /// Without a value, where the device also reads a prompt with them by matrix units: the products of a few tokens would take longer than those of a byte. LocalMind leaves it so when nobody chose (docs/adr/0175).
+    std::optional<bool> sixBitTrunk = false;
     /// Decode the weights of the experts of a prompt several at a time where the device can (compute::Device::pairExperts()): the same bits.
     /// Without a value, the faster way, measured on the device at load.
     std::optional<bool> pairedExperts;
@@ -98,8 +102,9 @@ struct LoadOptions {
     std::size_t deviceExperts = static_cast<std::size_t>(-1);
     MissingExperts missingExperts = MissingExperts::automatic;
     /// Positions the attention cache of a sparse layer keeps on the device with devicePrograms; a longer conversation is
-    /// attended on the host.
-    std::size_t deviceCachePositions = 32768;
+    /// attended on the host, many times slower. Without a value: usualCachePositions, or as many more as take little of the device (docs/adr/0176).
+    std::optional<std::size_t> deviceCachePositions;
+    static constexpr std::size_t usualCachePositions = 32768;
     /// Tokens of a prompt processed together (Engine::setPromptChunk).
     std::size_t promptChunk = settings::defaultPromptChunk;
 };
@@ -129,6 +134,8 @@ struct SamplingOptions {
     std::uint32_t repeatLength = 4;
     /// Judges every proposal of the drafter, even one that will probably be refused: for the tests, as it costs time.
     bool draftUnlikely = false;
+    /// Reads the scores of the whole vocabulary after each pass, even where the device can list the few that matter: for the tests.
+    bool wholeScores = false;
     /// Threads of the CPU kernels while the prompt is read; 0: those of the rest. What is computed does not change.
     unsigned      promptThreads = 0;
     /// For tests, with temperature 0: may replace what the drafter proposed before the trunk judges it. Repeats are then not proposed.
@@ -166,6 +173,7 @@ struct Stats {
     // Programs that computed whole tokens on the device: one per token when the router never asked for an expert it lacked.
     std::uint64_t tokenPrograms = 0;
     std::uint64_t programsAhead = 0;   // of them, those recorded while the device computed the token or the pass before
+    std::uint64_t listedScores  = 0;   // tokens of the passes whose best scores alone were read from the device
     // Sparse attention: bytes of the attention cache (FP8 keys, values and indexer keys), selections made by the indexer
     // (only when the context is longer than dsa.topk), and those that were not topK distinct cached positions.
     std::uint64_t attentionCacheBytes = 0, indexerRuns = 0, selectionFaults = 0;
@@ -199,6 +207,10 @@ struct Distribution {
 };
 
 Distribution distribution(const std::vector<float>& logits, const SamplingOptions& options);
+/// The same from some of the logits, each after its token, in increasing order of the tokens: at least all those within reachOf() of the largest.
+Distribution distribution(std::span<const std::pair<std::int32_t, float>> some, const SamplingOptions& options);
+/// How far below the largest logit a token may still be drawn; none: however far it is.
+std::optional<float> reachOf(const SamplingOptions& options);
 /// The place of the largest value, the first of them: what a search from first to last finds, where a NaN is larger than nothing, but many at a time.
 std::size_t  placeOfLargest(std::span<const float> values);
 /// The probability of the most likely token, to a few millionths: what the drafter goes on or stops by, once per proposal.

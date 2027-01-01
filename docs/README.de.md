@@ -71,7 +71,7 @@ Die Oberfläche ist derzeit auf Französisch.
 | Vulkan-GPU-Engine: Rumpf und Kopf im VRAM, Experten-Cache bei Bedarf gefüllt, fehlende Experten rechnet die CPU | funktioniert auf Radeon (RADV), auf einer GeForce RTX 4060 Ti (Windows) und auf einem Apple M2 mit 16 GB (MoltenVK), dort ohne Experten-Cache; noch nicht auf Intel erprobt |
 | HIP-Engine für AMD-Karten, gewählt mit `--device-api hip` ([Messungen](inference/hip.md), auf Französisch) | optional, nur unter Linux, gebaut mit `-DLOCALMIND_HIP=ON`; nur auf einer Radeon AI PRO R9700 erprobt; kehrt mit Angabe des Grundes zu Vulkan zurück, wenn sie nicht laufen kann |
 | CUDA-Engine für NVIDIA-Karten, gewählt mit `--device-api cuda` ([Messungen](inference/cuda.md), auf Französisch) | optional, unter Linux und Windows, gebaut mit `-DLOCALMIND_CUDA=ON`; nur auf einer GeForce RTX 4060 Ti erprobt; kehrt mit Angabe des Grundes zu Vulkan zurück, wenn sie nicht laufen kann |
-| Metal-Engine für Apple-Chips, gewählt mit `--device-api metal` ([Messungen](inference/metal.md), auf Französisch) | standardmäßig gebaut, ab macOS 15; nur auf einem M2 erprobt; kehrt mit Angabe des Grundes zu Vulkan zurück, wenn sie nicht laufen kann |
+| Metal-Engine für Apple-Chips, dort der Standard (`--device-api vulkan` für die andere) ([Messungen](inference/metal.md), auf Französisch) | standardmäßig gebaut, ab macOS 15; nur auf einem M2 erprobt; kehrt mit Angabe des Grundes zu Vulkan zurück, wenn sie nicht laufen kann |
 | Direct3D-12-Engine für Windows, gewählt mit `--device-api d3d12` ([Messungen](inference/d3d12.md), auf Französisch) | unter Windows standardmäßig gebaut; nur auf einer GeForce RTX 4060 Ti erprobt; kehrt mit Angabe des Grundes zu Vulkan zurück, wenn sie nicht laufen kann |
 | Multi-Token-Vorhersage (MTP): drei Entwurfstoken, die der Rumpf prüft | funktioniert; schneller auf der CPU und mit Vulkan auf einer Grafikkarte, die alle Experten im RAM liest; sonst nicht geladen ([ADR 0122](adr/0122-charger-le-drafter-a-cote-d-une-carte-qui-lit-tous-les-experts.md), [ADR 0010](adr/0010-charger-le-drafter-la-ou-il-accelere.md), [ADR 0025](adr/0025-mtp-quand-la-carte-ne-garde-qu-une-partie-des-experts.md)) |
 | SSD-Ebene: Experten, die nicht in den RAM passen, werden per Direktzugriff in eine RAM-Arena gelesen ([ADR 0013](adr/0013-lectures-directes-des-experts.md)) | funktioniert unter Linux, Windows und macOS |
@@ -84,15 +84,16 @@ Die Oberfläche ist derzeit auf Französisch.
 ## Leistung
 
 Gemessen auf dem Entwicklungsrechner (Ryzen 9 3900X, 96 GiB DDR4, Radeon AI PRO R9700 32 GB, Linux, RADV), Mistral 5 Nano,
-256 Token bei Temperatur 0 über die API, mit den Standardeinstellungen der Version 0.5 und den Kopiereinheiten der Karte (je drei Läufe, 20 Sekunden nachdem das Modell bereit war):
+256 Token bei Temperatur 0 über die API, mit den Standardeinstellungen der Version 0.6 und den Kopiereinheiten der Karte (je drei Läufe, 20 Sekunden nachdem das Modell bereit war):
 
 | Prompt | Erstes Token | Erzeugung (Token/s) |
 | --- | --- | --- |
-| Prosa, 2.077 Token | 1,1 bis 1,2 s | 87 bis 89 |
-| Code, 2.077 Token | 1,1 bis 1,2 s | 84 bis 86 |
-| Prosa, 11.439 Token | 5,5 bis 5,6 s | 84 bis 85 |
+| Prosa, 2.077 Token | 1,2 s | 92 bis 93 |
+| Code, 2.077 Token | 1,2 bis 1,3 s | 97 bis 100 |
+| Prosa, 11.439 Token | 5,4 bis 6,0 s | 97 bis 100 |
 
-Standardmäßig werden einige Matrizen der Karte auf ein Byte pro Gewicht gerundet, was die Antworten ändert;
+Standardmäßig werden einige Matrizen der Karte auf sechs Bit pro Gewicht gerundet, wo die Karte kooperative Matrizen dafür hat, und sonst auf ein Byte. Das ändert die Antworten;
+`--six-bit-trunk off` behält ein Byte: je nach Text 3 % schneller bis 14 % langsamer, mit Antworten, die etwas näher an denen des Modells liegen ([ADR 0175](adr/0175-arrondir-sur-six-bits-par-defaut.md)).
 `--whole-trunk off` stellt die Werte des Modells wieder her, bei 59 bis 68 Token/s mit Version 0.4 ([ADR 0152](adr/0152-arrondir-par-defaut-les-matrices-bf16-de-la-carte.md)).
 Die CPU allein (12 Kerne) erreicht 3,0 bis 3,2 Token/s, mit Multi-Token-Vorhersage 3,3 bis 3,8.
 
@@ -110,7 +111,7 @@ Mistral 5 Nano, Greedy-Erzeugung. Die Läufe unterscheiden sich in Länge und Pr
 | --- | --- | --- |
 | Ryzen 9 3900X, 96 GiB, Radeon AI PRO R9700 32 GB (Linux) | 84 bis 89 | 256 Token, etwa 7.000 Experten im Cache der GPU, die übrigen aus dem RAM gelesen |
 | Core i7-8700, 16 GB, GeForce RTX 4060 Ti 16 GB (Windows) | 3,6 | 100 Token, etwa 2.300 Experten im Cache der GPU, der Rest aus RAM und SSD |
-| MacBook Air M2, 16 GB (macOS, MoltenVK) | 0,86 | 200 Token, 5,8 GB von Rumpf und Kopf auf der GPU, ohne Experten-Cache |
+| MacBook Air M2, 16 GB (macOS, Metal) | 2,6 | 200 Token, Rumpf und Kopf auf der GPU (4,3 GB, auf 8 Bit gerundet), ohne Experten-Cache |
 
 ## Erste Schritte
 
@@ -163,7 +164,8 @@ build/localmind --run mistralai/NemoChonk-Nano-95B-A7B-Preview --image photo.jpg
 
 Im Headless-Modus lauscht die Oberfläche nur auf dem lokalen Rechner. Für den Fernzugriff nutzen Sie einen SSH-Tunnel oder
 übergeben `--address 0.0.0.0 --allow-origin http://host:9002` (die Oberfläche hat keine Authentifizierung; die API
-verlangt dagegen ein Token, siehe unten).
+verlangt dagegen ein Token, siehe unten). `--allow-origin` ist die Adresse, die die anderen Rechner verwenden: Der Server antwortet
+nur unter diesem und den lokalen Namen.
 
 Modelle werden im Hugging-Face-Cache (`~/.cache/huggingface/hub`) und im Ordner von LocalMind gesucht (`--models <Ordner>`
 oder `LOCALMIND_MODELS`). Ein `HF_TOKEN` wird für zugangsbeschränkte Repositorys weitergereicht.

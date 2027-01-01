@@ -3,9 +3,9 @@
 // Created: 2026-12-28
 //
 // LocalMind — shaders
-// Role: One matrix of an expert for up to 16 tokens that chose it, by the cooperative matrices of the driver: 64 rows of one job per workgroup.
+// Role: One matrix of an expert for up to 16 tokens that chose it, by the cooperative matrices of the driver, and the FP8 rounding of its activations: 64 rows of one job per workgroup.
 // Thread: GPU invocations (one subgroup per workgroup) | Alloc: none
-// LLM: The parameters are those of grouped_expert.comp, not its bits: the order of the sums belongs to the driver. Those of a token must depend neither on its place in a job nor on the tokens beside it (tests/GpuStepTests.cpp, docs/adr/0128)
+// LLM: The rounding of `second` == 2 must stay that of fake_quant_fp8.comp (docs/adr/0189). The parameters are those of grouped_expert.comp, not its bits: the order of the sums belongs to the driver. Those of a token must depend neither on its place in a job nor on the tokens beside it (tests/GpuStepTests.cpp, docs/adr/0128)
 //
 // The E2M1 codes are converted to BF16, which holds each of them, and multiplied by the inputs in BF16, which the FP8 rounding of the
 // engine leaves unchanged. Each sum of 32 columns then takes the scale of its row. The buffers are read AHEAD groups of columns at a time,
@@ -38,7 +38,7 @@ layout(push_constant) uniform Parameters {   // those of grouped_expert.comp
     uint scaleBase;
     uint inputAt;
     uint outputAt;
-    uint second;
+    uint second;   // 0: the first matrix; 1: the second; 2: the first, whose activations are rounded to FP8 by blocks of 32 as fake_quant_fp8.comp does
     uint slotAt;
 } p;
 
@@ -57,7 +57,8 @@ shared bfloat16_t weights[32u * R * N];   // [row][column], of 32 columns
 #endif
 shared bfloat16_t inputs[32u * USES];     // [use][column], of the same
 shared float      scale[R * N];
-shared float      result[USES * R];       // [use][row], of one matrix
+shared float      result[USES * 2u * R];  // [use][row], of two matrices: a block that is rounded together
+shared uint       largest[USES];          // the bits of the largest activation of that block: none is negative, so that they are in the order of the values
 shared uint       at[USES];               // the inputs of a use, in vectors
 
 float roundBf16(float value) {
@@ -69,6 +70,19 @@ float roundBf16(float value) {
 float activation(float x) {
     const uint bits = floatBitsToUint(x);
     return (bits >> 31) != 0u ? 0.0 : uintBitsToFloat(a[activationAt + (bits >> 16)]);
+}
+
+float roundE4M3(float value) {
+    const float magnitude = abs(value);
+    float rounded;
+    if (!(magnitude < 448.0)) rounded = 448.0;
+    else if (magnitude < 0.015625) rounded = roundEven(magnitude * 512.0) * (1.0 / 512.0);
+    else {
+        // Eight steps per binade: a power of two and its inverse, from the exponent alone.
+        const uint step = (floatBitsToUint(magnitude) & 0x7F800000u) - (3u << 23u);
+        rounded = min(448.0, roundEven(magnitude * uintBitsToFloat((254u << 23u) - step)) * uintBitsToFloat(step));
+    }
+    return value < 0.0 ? -rounded : rounded;
 }
 
 bfloat16_t packed(uint bits) { return uintBitsToBFloat16EXT(uint16_t((bits + 0x7FFFu + ((bits >> 16) & 1u)) >> 16)); }
@@ -94,7 +108,7 @@ void main() {
     const uint base = (slot % p.perArena) * p.slotWords, codes = base + p.codeBase, scales = base + p.scaleBase;
     for (uint u = me; u < USES; u += lanes) {   // the places without a use read the inputs of the first one, and their sums are left
         const uint use = u < uses ? firstUse + u : firstUse;
-        at[u] = (p.inputAt + (p.second != 0u ? use : floatBitsToUint(s[p.usesAt + use])) * p.groups * 32u) / 4u;
+        at[u] = (p.inputAt + (p.second == 1u ? use : floatBitsToUint(s[p.usesAt + use])) * p.groups * 32u) / 4u;
     }
     barrier();
     SUMS sums[N];
@@ -150,14 +164,30 @@ void main() {
             barrier();   // the columns are read before the next ones take their place
         }
     }
-    for (uint n = 0u; n < N; ++n) {
-        coopMatStore(sums[n], result, 0u, R, gl_CooperativeMatrixLayoutColumnMajor);
+    for (uint n = 0u; n < N; n += 2u) {
+        for (uint h = 0u; h < 2u; ++h) coopMatStore(sums[n + h], result, R * h, 2u * R, gl_CooperativeMatrixLayoutColumnMajor);
+        for (uint u = me; u < USES; u += lanes) largest[u] = 0u;
         barrier();
-        for (uint i = me; i < USES * R; i += lanes) {
-            const uint u = i / R, row = first + R * n + i % R;
+        if (p.second == 2u) {
+            for (uint i = me; i < USES * 2u * R; i += lanes) {
+                const float x = activation(roundBf16(result[i]));
+                result[i]     = x;
+                atomicMax(largest[i / (2u * R)], floatBitsToUint(x));
+            }
+            barrier();
+        }
+        for (uint i = me; i < USES * 2u * R; i += lanes) {
+            const uint u = i / (2u * R), row = first + R * n + i % (2u * R);
             if (u >= uses || row > last) continue;
-            const uint into = p.second != 0u ? floatBitsToUint(s[p.usesAt + firstUse + u]) : firstUse + u;
-            s[p.outputAt + into * p.rows + row] = p.second == 0u ? activation(roundBf16(result[i])) : result[i];
+            const uint into = p.second == 1u ? floatBitsToUint(s[p.usesAt + firstUse + u]) : firstUse + u;
+            float      y    = result[i];
+            if (p.second == 0u) y = activation(roundBf16(y));
+            if (p.second == 2u) {
+                const float by      = uintBitsToFloat((floatBitsToUint(uintBitsToFloat(largest[u]) * (1.0 / 448.0)) + 0x007FFFFFu) & 0x7F800000u);
+                const float inverse = by == 0.0 ? 0.0 : 1.0 / by;
+                y                   = roundE4M3(y * inverse) * by;
+            }
+            s[p.outputAt + into * p.rows + row] = y;
         }
         barrier();   // read before those of the next matrix take their place
     }

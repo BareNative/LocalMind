@@ -8,7 +8,7 @@ if(NOT CMAKE_BUILD_TYPE AND NOT CMAKE_CONFIGURATION_TYPES)
     set(CMAKE_BUILD_TYPE Release CACHE STRING "Build type" FORCE)
 endif()
 
-project(LocalMind VERSION 0.5.0 LANGUAGES CXX)
+project(LocalMind VERSION 0.6.0 LANGUAGES CXX)
 
 list(APPEND CMAKE_MODULE_PATH "${CMAKE_CURRENT_SOURCE_DIR}/cmake")
 include(Cppmcache)
@@ -69,8 +69,10 @@ target_sources(localmind_core
     PUBLIC FILE_SET CXX_MODULES BASE_DIRS src/core FILES
         src/core/Json.cppm
         src/core/Settings.cppm
+        src/core/Trials.cppm
         src/core/Util.cppm
         src/core/Timeline.cppm
+        src/core/StepTimes.cppm
         src/core/ExpertCache.cppm
         src/core/Routes.cppm
         src/core/Insight.cppm
@@ -149,15 +151,15 @@ target_link_libraries(localmind_core PUBLIC Threads::Threads)
 if(LOCALMIND_VULKAN)
     target_link_libraries(localmind_core PRIVATE Vulkan::Vulkan)
     target_compile_definitions(localmind_core PRIVATE LOCALMIND_VULKAN=1)
-    localmind_add_shaders(localmind_core src/core/shaders/matvec_bf16.comp src/core/shaders/matvec_fp8.comp src/core/shaders/matmat_bf16.comp src/core/shaders/matmat_fp8.comp src/core/shaders/weave_tokens.comp src/core/shaders/matvec_q8_0.comp src/core/shaders/matvec_q6_k.comp src/core/shaders/matvec_q4_k.comp src/core/shaders/matvec_mxfp4.comp src/core/shaders/fake_quant_fp8.comp
-        src/core/shaders/matvec_w4a8.comp src/core/shaders/quantize_int8.comp src/core/shaders/round_bf16.comp src/core/shaders/gdp_convolve.comp src/core/shaders/gdp_recur.comp
+    localmind_add_shaders(localmind_core src/core/shaders/matvec_bf16.comp src/core/shaders/matvec_fp8.comp src/core/shaders/matvec_int6.comp src/core/shaders/matmat_bf16.comp src/core/shaders/matmat_fp8.comp src/core/shaders/weave_tokens.comp src/core/shaders/matvec_q8_0.comp src/core/shaders/matvec_q6_k.comp src/core/shaders/matvec_q4_k.comp src/core/shaders/matvec_mxfp4.comp src/core/shaders/fake_quant_fp8.comp
+        src/core/shaders/matvec_w4a8.comp src/core/shaders/quantize_int8.comp src/core/shaders/round_bf16.comp src/core/shaders/gdp_convolve.comp src/core/shaders/gdp_recur.comp src/core/shaders/gdp_recur_wide.comp
         src/core/shaders/gdp_gate.comp src/core/shaders/mix_streams.comp src/core/shaders/write_streams.comp
         src/core/shaders/rms_norm.comp src/core/shaders/rms_norm_exact.comp src/core/shaders/clamped_relu2.comp src/core/shaders/add.comp
-        src/core/shaders/fp8_rows.comp src/core/shaders/layer_norm.comp src/core/shaders/indexer_scores.comp src/core/shaders/top_k.comp
+        src/core/shaders/fp8_rows.comp src/core/shaders/layer_norm.comp src/core/shaders/indexer_scores.comp src/core/shaders/indexer_scores_shared.comp src/core/shaders/top_k.comp src/core/shaders/shortlist.comp
         src/core/shaders/sparse_attend.comp src/core/shaders/fake_quant_blocks.comp
         src/core/shaders/route.comp src/core/shaders/routed_expert.comp src/core/shaders/grouped_expert.comp src/core/shaders/mix_experts.comp src/core/shaders/expert_args.comp
         src/core/shaders/encoder_matmul.comp src/core/shaders/encoder_attend.comp)
-    localmind_add_matrix_shaders(localmind_core src/core/shaders/pack_tokens.comp src/core/shaders/coopmat_bf16.comp src/core/shaders/coopmat_fp8.comp src/core/shaders/coopmat_int8.comp src/core/shaders/gdp_recur_wide.comp src/core/shaders/grouped_coopmat.comp src/core/shaders/grouped_coopmat.comp@FOURS)
+    localmind_add_matrix_shaders(localmind_core src/core/shaders/pack_tokens.comp src/core/shaders/coopmat_bf16.comp src/core/shaders/coopmat_fp8.comp src/core/shaders/coopmat_int8.comp src/core/shaders/coopmat_int6.comp src/core/shaders/grouped_coopmat.comp src/core/shaders/grouped_coopmat.comp@FOURS)
 endif()
 if(LOCALMIND_HIP)
     # The units that see the SDK, and they alone.
@@ -312,7 +314,10 @@ if(LOCALMIND_BUILD_TESTS)
     # The run with the real model (LOCALMIND_TEST_MODEL) reads thousands of tokens on the CPU by default: the timeout lets it finish.
     # A Vulkan device times its tiles when it opens (docs/adr/0076), and most GPU scenarios open several: they are given the default
     # threshold (Program::tilesFrom), which changes no result, and one scenario takes it back to test the timing (docs/adr/0129).
-    webfront_bdd_discover_tests(localmind_tests TEST_PREFIX "LocalMind." PROPERTIES TIMEOUT 7200 ENVIRONMENT LOCALMIND_TILES_FROM=8)
+    # Opening it also makes some 130 pipelines, of which a scenario runs a few: each is made at its first use instead, which changes
+    # no result either, and one scenario opens its adapters as the application does (docs/adr/0185).
+    webfront_bdd_discover_tests(localmind_tests TEST_PREFIX "LocalMind." PROPERTIES TIMEOUT 7200
+        ENVIRONMENT "LOCALMIND_TILES_FROM=8;LOCALMIND_LATE_PIPELINES=1")
     # That scenario runs alone: its times mean nothing beside others, and macOS aborts a submission that keeps a busy card too long
     # (kIOGPUCommandBufferCallbackErrorImpactingInteractivity), which loses the device. CTest reads this after the discovered cases,
     # and ignores a name it does not know: keep it the title in tests/GpuStepTests.cpp.

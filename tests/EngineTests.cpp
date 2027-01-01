@@ -181,6 +181,88 @@ const Scenario keptConversations{"A conversation left for another is taken up ag
     });
 }};
 
+const Scenario marksInsideAPrompt{"A prompt that leaves a conversation midway goes on from the last state kept before", [] {
+    given("a synthetic checkpoint and a long text followed by one question or another", [&] {
+        then("only what follows that state is read, with the tokens of a full reading", [&] {
+            const tiny::Checkpoint checkpoint;
+            std::string            shelves;
+            for (int i = 0; i < 24; ++i) shelves += "Shelf " + std::to_string(i * 7) + " holds the books on rivers and stones. ";
+            const auto check = [&](lm::engine::LoadOptions load) {
+                load.promptChunk  = 64;   // a state is kept at the start of a chunk
+                const auto engine = loadAsAsked(checkpoint.info(), load);
+                const auto ask = [&](const std::vector<lm::ChatMessage>& messages, std::uint32_t keptMiB, std::uint64_t stopAt = 0) {
+                    lm::engine::SamplingOptions options;
+                    options.temperature = 0;
+                    options.maxTokens   = 10;
+                    options.keptMiB     = keptMiB;
+                    if (stopAt != 0) options.cancelled = [&engine, stopAt] { return engine->position() >= stopAt; };
+                    Generation g;
+                    g.stats = engine->generate(messages, options, [&](const lm::engine::TokenEvent& event) {
+                        g.ids.push_back(event.id);
+                        return true;
+                    });
+                    return g;
+                };
+                const auto full = [&](const std::vector<lm::ChatMessage>& messages) {
+                    engine->reset();
+                    return ask(messages, 0).ids;
+                };
+                const std::vector<lm::ChatMessage> all{{"user", shelves + "Is that all?"}}, first{{"user", shelves + "Which is the first?"}}, other{{"user", "Hello. " + shelves + "Which is the last?"}};
+                auto                               next = all, reworded = all;
+                next.push_back({"assistant", "Yes."}), next.push_back({"user", "And the others?"});
+                reworded.push_back({"assistant", "Yes."}), reworded.push_back({"user", "Where are the maps?"});
+                const auto ofAll = full(all), ofFirst = full(first), ofNext = full(next), ofReworded = full(reworded);
+
+                engine->reset();
+                const auto read = ask(all, 64);
+                const auto asked = ask(first, 64);
+                expect(asked.stats.reusedTokens >= 256 && asked.stats.reusedTokens < read.stats.promptTokens, "another question on the same text goes on from inside of it");
+                expect(asked.ids == ofFirst, "and gives the tokens of a full reading");
+                const auto again = ask(all, 64);
+                expect(again.stats.reusedTokens >= 256 && again.ids == ofAll, "so does the first question, asked again");
+                expect(ask(next, 64).ids == ofNext, "the conversation goes on");
+                const auto changed = ask(reworded, 64);
+                expect(changed.stats.reusedTokens + 1 >= read.stats.promptTokens && changed.ids == ofReworded, "its last question in other words goes on from the end of the prompt before");
+                ask(other, 64);
+                const auto back = ask(first, 64);
+                expect(back.stats.reusedTokens >= 256 && back.ids == ofFirst, "a conversation left for another keeps these states");
+
+                std::string readers;
+                for (int i = 0; i < 24; ++i) readers += "Reader " + std::to_string(i * 5) + " came back late with a map of the coast. ";
+                const auto goingOn = [&](const std::string& text) {
+                    auto messages = all;
+                    messages.push_back({"assistant", "Yes."}), messages.push_back({"user", text});
+                    return messages;
+                };
+                const auto ofLate = full(goingOn(readers + "Who was the last?"));
+                engine->reset();
+                ask(all, 64);
+                const auto stopped = ask(goingOn(shelves + "Once more."), 64, read.stats.promptTokens + 400);
+                expect(stopped.ids.empty() && stopped.stats.promptTokens > read.stats.promptTokens, "a longer prompt is stopped while it is read");
+                ask(goingOn(readers + "Who was the first?"), 64);
+                const auto late = ask(goingOn(readers + "Who was the last?"), 64);
+                expect(late.stats.reusedTokens > read.stats.promptTokens && late.ids == ofLate, "what was kept of it does not pass for a state of the prompt read in its place");
+
+                engine->reset();
+                ask(all, 64);
+                const auto without = ask(first, 0);
+                expect(without.stats.reusedTokens == 0 && without.ids == ofFirst, "without memory for them, the prompt is read from its start");
+            };
+            check({});
+            const bool softwareGpu = std::getenv("LOCALMIND_TEST_SOFTWARE_GPU") != nullptr;
+            if (lm::compute::available())
+                for (const auto& gpu : adapters()) {
+                    if (gpu.kind == lm::hw::GpuKind::software && !softwareGpu) continue;
+                    lm::engine::LoadOptions load;
+                    load.gpu       = gpu.vulkanIndex;
+                    load.deviceApi = gpu.api;
+                    load.drafter   = true;
+                    check(load);
+                }
+        });
+    });
+}};
+
 const Scenario misalignedCheckpoint{"A checkpoint whose tensors are at odd addresses computes the same", [] {
     given("the same synthetic checkpoint written on a multiple of 8 and one byte off it", [] {
         then("both load and generate the same tokens with the same experts", [] {
@@ -635,6 +717,35 @@ const Scenario likelihood{"The probability of the most likely token is that of t
     });
 }};
 
+const Scenario drawnFromTheBest{"A token is drawn from the best logits as from all of them", [] {
+    given("logits with equal ones among the best, and the options of several requests", [] {
+        then("the candidates, their weights and their order are the same", [] {
+            std::mt19937                    random(3);
+            std::normal_distribution<float> value(0.0F, 3.0F);
+            std::vector<float>              logits(5000);
+            for (auto& l : logits) l = std::round(value(random) * 8) / 8;
+            logits[4000] = logits[1200] = *std::ranges::max_element(logits) + 0.5F;
+            for (const float temperature : {0.0F, 0.3F, 1.0F})
+                for (const float minP : {0.005F, 0.2F, 1.0F})
+                    for (const float topP : {0.9F, 1.0F}) {
+                        lm::engine::SamplingOptions options;
+                        options.temperature = temperature, options.minP = minP, options.topP = topP;
+                        const auto reach = lm::engine::reachOf(options);
+                        if (!reach) return expect(false, "these options bound how far a token may be");
+                        std::vector<std::pair<std::int32_t, float>> some;
+                        for (std::size_t i = 0; i < logits.size(); ++i)
+                            if (logits[i] >= logits[1200] - *reach - 0.5F) some.emplace_back(static_cast<std::int32_t>(i), logits[i]);   // some too many
+                        const auto all = lm::engine::distribution(logits, options), best = lm::engine::distribution(some, options);
+                        expect(all.candidates == best.candidates && all.total == best.total && all.greedy == best.greedy, "the same distribution");
+                        expect(all.candidates.front().second == 1200 || temperature > 0, "the first of the largest when greedy");
+                    }
+            lm::engine::SamplingOptions open;
+            open.minP = 0;
+            expect(!lm::engine::reachOf(open), "without a smallest probability, every token may be drawn");
+        });
+    });
+}};
+
 const Scenario acceptanceRule{"The acceptance rule keeps the distribution of the trunk", [] {
     given("logits of the trunk and of a drafter that disagree, filtered as a request asks", [&] {
         then("a token drawn from the drafter and judged by the rule is distributed as one drawn from the trunk", [&] {
@@ -993,6 +1104,49 @@ const Scenario tinyWholeTrunk{"The matrices of the trunk rounded to whole number
                     // A device without these products keeps BF16. A chunk has its own scenario, "The products of a prompt on a GPU…": the
                     // cooperative matrices add these numbers in another order than those of BF16.
                     some = some || after["matrixBytes"].asInt() < before["matrixBytes"].asInt();
+                }
+            if (!some) skip("no device with these products");
+        });
+    });
+}};
+
+const Scenario sixBitTrunk{"The trunk on six bits on a GPU", [] {
+    given("the small model with weights that whole numbers on six bits hold", [] {
+        then("each GPU answers as with a byte per weight, with fewer bytes", [] {
+            const tiny::Checkpoint    checkpoint{tiny::Shape{.fewLevels = true}};
+            const auto                info = checkpoint.info();
+            std::vector<std::int32_t> ids;
+            for (std::int32_t i = 0; i < 24; ++i) ids.push_back(16 + (i * 37) % 250);
+            const bool softwareGpu = std::getenv("LOCALMIND_TEST_SOFTWARE_GPU") != nullptr;
+            bool       some        = false;
+            if (lm::compute::available())
+                for (const auto& gpu : adapters()) {
+                    if (gpu.kind == lm::hw::GpuKind::software && !softwareGpu) continue;
+                    lm::engine::LoadOptions options;
+                    options.gpu          = gpu.vulkanIndex;
+                    options.deviceApi    = gpu.api;
+                    options.wholeTrunk   = true;
+                    const auto byte      = loadAsAsked(info, options);
+                    options.sixBitTrunk = true;
+                    const auto six       = loadAsAsked(info, options);
+                    const auto before = byte->description(), after = six->description();
+                    expect(after["matricesOnDevice"].asInt() == before["matricesOnDevice"].asInt(), "the same matrices are on the device");
+                    if (after["matrixBytes"].asInt() >= before["matrixBytes"].asInt()) continue;   // a device without these products
+                    some = true;
+                    expect(difference(feed(*byte, ids, false).first, feed(*six, ids, false).first) < 2e-3, "the same logits, but for the order of the sums");
+                    byte->reset();
+                    six->reset();
+                    expect(difference(byte->forwardMany(ids), six->forwardMany(ids)) < 2e-3, "and with every token in one pass");
+                    expect(after["sixBitTrunk"].asBool(false) && !before["sixBitTrunk"].asBool(true), "the engine says which");
+                    options.sixBitTrunk.reset();
+                    const auto chosen = loadAsAsked(info, options);
+                    const auto told   = chosen->description();
+                    const bool reads  = told["promptProductRows"]["whole6"].asInt() > 0;
+                    std::printf("%s: six bits when nobody chose: %s\n", gpu.name.c_str(), reads ? "yes" : "no");
+                    expect(told["sixBitTrunk"].asBool(!reads) == reads && told["matrixBytes"].asInt() == (reads ? after : before)["matrixBytes"].asInt(), "when nobody chose, only where a prompt is read that way too");
+                    expect(lm::engine::inUse(options, *chosen)["sixBitTrunk"].asString() == (reads ? "on" : "off"), "and the settings in use say so");
+                    options.wholeTrunk = false;
+                    expect(loadAsAsked(info, options)->description()["matrixBytes"].asInt() > before["matrixBytes"].asInt(), "nothing is rounded without wholeTrunk");
                 }
             if (!some) skip("no device with these products");
         });

@@ -88,6 +88,7 @@ namespace {
         /// `share`: experts in memory the processor writes in place, where the device has some.
         explicit StreamDevice(std::unique_ptr<streams::Context> opened, bool share = false) : context(std::move(opened)), shareExperts(share && context->traits().sharedMemory) {
             rowsOfGroup  = context->traits().rowsPerGroup;
+            rowsAlone    = context->traits().aloneRows != 0 ? context->traits().aloneRows : rowsOfGroup;
             main         = context->openStream();
             mainOver     = context->makeEvent();
             staging      = hostMemory(stagingBytes);
@@ -138,6 +139,22 @@ namespace {
             matrixBytes(layout::Format::fp8, rows, columns);
             const Part parts[] = {{codes, rows * columns}, {exponents, rows * (columns / 32)}};
             return place(parts, rows, columns, MatrixKind::fp8);
+        }
+        bool     takesWhole8() const override { return context->traits().wholeNumbers; }
+        MatrixId addMatrixWhole8(const std::int8_t* codes, const std::uint8_t* exponents, std::size_t rows, std::size_t columns) override {
+            if (!takesWhole8()) return Device::addMatrixWhole8(codes, exponents, rows, columns);
+            if (columns % 32 != 0) throw std::runtime_error("the width of a matrix of whole numbers must be a multiple of 32");
+            matrixBytes(layout::Format::fp8, rows, columns);   // the same bytes
+            const Part parts[] = {{codes, rows * columns}, {exponents, rows * (columns / 32)}};
+            return place(parts, rows, columns, MatrixKind::whole8);
+        }
+        bool     takesWhole6() const override { return context->traits().wholeNumbers; }
+        MatrixId addMatrixWhole6(const std::uint8_t* low, const std::uint8_t* high, const std::uint8_t* scales, std::size_t rows, std::size_t columns) override {
+            if (!takesWhole6()) return Device::addMatrixWhole6(low, high, scales, rows, columns);
+            if (columns % 32 != 0) throw std::runtime_error("the width of a matrix of whole numbers must be a multiple of 32");
+            matrixBytes(layout::Format::fp8, rows, columns);   // more bytes than it takes
+            const Part parts[] = {{low, rows * (columns / 2)}, {high, rows * (columns / 4)}, {scales, rows * (columns / 32)}};
+            return place(parts, rows, columns, MatrixKind::whole6);
         }
         MatrixId addMatrixBlocks(BlockFormat format, const std::uint8_t* blocks, std::size_t rows, std::size_t columns) override {
             const layout::Format layoutFormat = format == BlockFormat::q8_0 ? layout::Format::q8_0 : format == BlockFormat::q6_k ? layout::Format::q6_k : layout::Format::q4_k;
@@ -208,8 +225,11 @@ namespace {
                 }
                 std::memcpy(encoderUpload.as(encoderWeightBytes), x + at * columns, part * columns * sizeof(float));
                 context->copy(main, encoder.as(encoderWeightBytes), encoderUpload.as(encoderWeightBytes), part * columns * sizeof(float));
-                launch(main, tiles ? "matmatBf16" : "encoderMatmul", groups(rows, tiles ? context->traits().tileRows : 32), groups(part, tiles ? context->traits().tileVectors : 32), encoder.as<const void>(),
-                       encoder.as<const void>(encoderWeightBytes), encoder.as<void>(encoderWeightBytes + encoderIoBytes), narrow(rows), narrow(columns), narrow(part));
+                if (context->traits().sharedEncoder)
+                    shareProducts({encoder.as<const void>(), narrow(rows), narrow(columns)}, nullptr, encoder.as<const float>(encoderWeightBytes), narrow(columns), encoder.as<float>(encoderWeightBytes + encoderIoBytes), narrow(rows), narrow(part), 0);
+                else
+                    launch(main, tiles ? "matmatBf16" : "encoderMatmul", groups(rows, tiles ? context->traits().tileRows : 32), groups(part, tiles ? context->traits().tileVectors : 32), encoder.as<const void>(),
+                           encoder.as<const void>(encoderWeightBytes), encoder.as<void>(encoderWeightBytes + encoderIoBytes), narrow(rows), narrow(columns), narrow(part));
                 context->copy(main, encoderDownload.as(), encoder.as(encoderWeightBytes + encoderIoBytes), part * rows * sizeof(float));
                 finishImmediate();
                 std::memcpy(y + at * rows, encoderDownload.as(), part * rows * sizeof(float));
@@ -482,11 +502,12 @@ namespace {
         std::string   name() const override { return context->name(); }
 
     private:
-        enum class MatrixKind : std::uint8_t { bf16, fp8, q8, q6, q4, data };
+        enum class MatrixKind : std::uint8_t { bf16, fp8, whole8, whole6, q8, q6, q4, data };
         struct Matrix {
             const void*   at = nullptr;
             std::uint32_t rows = 0, columns = 0;
             MatrixKind    kind = MatrixKind::bf16;
+            std::uint32_t held = 0;   // rows in memory, when only the first `rows` are computed
         };
         struct Arena {
             Memory        memory;
@@ -733,8 +754,10 @@ namespace {
         /// y = W x, each result to BF16 if `rounded`. `flag`: null, or float 0 of the working memory, which stops a program (Program::stopAtFlag).
         void product(streams::Stream stream, const Matrix& m, const void* flag, const float* x, float* y, std::uint32_t rounded = 0) {
             switch (m.kind) {
-            case MatrixKind::bf16: launch(stream, "matvecBf16", groups(m.rows, rowsOfGroup), 1, flag, m.at, x, y, m.rows, m.columns, rounded); return;
-            case MatrixKind::fp8: launch(stream, "matvecFp8", groups(m.rows, rowsOfGroup), 1, flag, m.at, x, y, m.rows, m.columns, rounded); return;
+            case MatrixKind::bf16: launch(stream, "matvecBf16", groups(m.rows, rowsAlone), 1, flag, m.at, x, y, m.rows, m.columns, rounded); return;
+            case MatrixKind::fp8: launch(stream, "matvecFp8", groups(m.rows, rowsAlone), 1, flag, m.at, x, y, m.rows, m.columns, rounded); return;
+            case MatrixKind::whole8: launch(stream, "matvecWhole8", groups(m.rows, rowsAlone), 1, flag, m.at, x, y, m.rows, m.columns, rounded, m.held != 0 ? m.held : m.rows); return;
+            case MatrixKind::whole6: launch(stream, "matvecWhole6", groups(m.rows, rowsAlone), 1, flag, m.at, x, y, m.rows, m.columns, rounded, m.held != 0 ? m.held : m.rows); return;
             case MatrixKind::q8: launch(stream, "matvecQ8", groups(m.rows, 64), 1, flag, m.at, x, y, m.rows, m.columns, rounded); return;
             case MatrixKind::q6: launch(stream, "matvecQ6", groups(m.rows, 64), 1, flag, m.at, x, y, m.rows, m.columns, rounded); return;
             case MatrixKind::q4: launch(stream, "matvecQ4", groups(m.rows, 64), 1, flag, m.at, x, y, m.rows, m.columns, rounded); return;
@@ -743,11 +766,18 @@ namespace {
         }
         /// Whether shareProducts() takes this product: several vectors, by kernels that read a row of the weights once for them.
         bool shares(const Matrix& m, std::uint32_t vectors) const {
-            return vectors > 1 && context->traits().sharedVectors > 1 && (m.kind == MatrixKind::bf16 || m.kind == MatrixKind::fp8);
+            const streams::Traits traits = context->traits();
+            return vectors > 1 && traits.sharedVectors > 1 &&
+                   (m.kind == MatrixKind::bf16 || m.kind == MatrixKind::fp8 || (traits.wholeNumbers && (m.kind == MatrixKind::whole8 || m.kind == MatrixKind::whole6)));
         }
         void shareProducts(const Matrix& m, const void* flag, const float* x, std::uint32_t inputStride, float* y, std::uint32_t stride, std::uint32_t vectors, std::uint32_t rounded) {
             const streams::Traits traits = context->traits();
-            launch(main, m.kind == MatrixKind::bf16 ? "sharedBf16" : "sharedFp8", groups(m.rows, traits.sharedRows), groups(vectors, traits.sharedVectors), flag, m.at, x, inputStride, y, stride, m.rows,
+            const bool            wide   = traits.wideVectors > 1 && vectors > traits.sharedVectors && m.kind != MatrixKind::bf16;
+            const char* const     name   = m.kind == MatrixKind::bf16    ? "sharedBf16"
+                                           : m.kind == MatrixKind::fp8    ? (wide ? "wideFp8" : "sharedFp8")
+                                           : m.kind == MatrixKind::whole8 ? (wide ? "wideWhole8" : "sharedWhole8")
+                                                                          : (wide ? "wideWhole6" : "sharedWhole6");
+            launch(main, name, groups(m.rows, wide ? traits.wideRows : traits.sharedRows), groups(vectors, wide ? traits.wideVectors : traits.sharedVectors), flag, m.at, x, inputStride, y, stride, m.rows,
                    m.columns, vectors, rounded);
         }
         /// The same matrix by vectors that follow one another, whose results do too.
@@ -1125,7 +1155,8 @@ namespace {
             case Kind::matvec: {
                 Matrix m = matrices.at(step.matrix.value);
                 if (n != 0) {
-                    if (m.kind != MatrixKind::bf16 || n > m.rows) throw std::runtime_error("only a BF16 matrix gives its first rows");
+                    if ((m.kind != MatrixKind::bf16 && m.kind != MatrixKind::whole8 && m.kind != MatrixKind::whole6) || n > m.rows) throw std::runtime_error("this matrix does not give its first rows");
+                    m.held = m.rows;
                     m.rows = n;
                 }
                 product(main, m, flag, in(at[0]), in(at[1]), at[2]);
@@ -1210,6 +1241,7 @@ namespace {
                 context->stamp(main, slot.marks[slot.run.marked.size()]);
                 slot.run.marked.push_back(n);
                 return;
+            case Kind::shortlist: throw std::runtime_error("this device does not list the largest values");
             case Kind::milestone: return;   // waitMilestone() waits for the whole program
             }
         }
@@ -1291,7 +1323,7 @@ namespace {
         streams::Stream                                      main     = nullptr;
         streams::Event                                       mainOver = nullptr;
         bool                                             mainBusy = false, mainOpen = false;   // sent and not seen over; being given work
-        std::uint32_t                                    rowsOfGroup = 64;
+        std::uint32_t                                    rowsOfGroup = 64, rowsAlone = 64;
         Memory                                           staging, inputs, results;
         Memory                                           encoder, encoderUpload, encoderDownload;
         std::vector<Arena>                               arenas;
@@ -1408,6 +1440,17 @@ namespace {
         return indexIn(hip::runtime(), [&](const auto& runtime) { return known ? hip::at(runtime, asked->pciAddress) : nullptr; }, "HIP ne montre pas cette carte");
     }
 }   // namespace
+
+Api preferredApi(int vulkanIndex) {
+    if (!metal::built() || vulkanIndex < 0) return Api::vulkan;
+    try {
+        (void)nativeIndex(Api::metal, vulkanIndex);
+        return Api::metal;
+    }
+    catch (const std::exception&) {   // a virtual GPU, or a chip without kernels
+        return Api::vulkan;
+    }
+}
 
 std::vector<Api> nativeApis(int vulkanIndex) {
     std::vector<Api> out;

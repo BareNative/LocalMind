@@ -1,10 +1,11 @@
 # Puces Apple par Metal
 
 [Architecture](README.md) · [Protocole de mesure](mesures.md) · [ADR 0072](../adr/0072-metal-par-le-peripherique-a-flux.md), [ADR 0073](../adr/0073-prompts-metal-par-tuiles.md),
-[ADR 0074](../adr/0074-experts-en-memoire-partagee.md)
+[ADR 0074](../adr/0074-experts-en-memoire-partagee.md), [ADR 0191](../adr/0191-calculer-les-matrices-arrondies-par-metal.md)
 
-`localmind --metal` dit ce que Metal montre de la machine. `--device-api metal` demande au moteur de s'en servir ; quand Metal ne peut
-pas, Vulkan calcule et la raison est donnée. Il faut une puce Apple (M1 ou plus récente) et macOS 15. Vulkan reste le défaut.
+`localmind --metal` dit ce que Metal montre de la machine. Il faut une puce Apple (M1 ou plus récente) et macOS 15 :
+le moteur s'en sert alors sans qu'on le demande ([ADR 0192](../adr/0192-piloter-les-puces-apple-par-metal-par-defaut.md)), et Vulkan calcule ailleurs. `--device-api vulkan`
+impose Vulkan ; si `--device-api metal` est demandé et que Metal ne peut pas, Vulkan calcule et la raison est donnée.
 
 ## Formes et précisions
 
@@ -14,6 +15,7 @@ Chaque ligne est comparée au processeur par les scénarios, sur un Apple M2. Au
 |---|---|---|
 | Produit d'une matrice | BF16, FP8 (échelle par 32 poids), GGUF Q8_0, Q6_K, Q4_K | « Metal products against the CPU » |
 | La même matrice par plusieurs vecteurs | BF16 et FP8 par tuiles ; GGUF un vecteur à la fois | le même |
+| Matrices arrondies sur huit ou six bits | un vecteur, ou plusieurs par tuiles, avec les mêmes bits | « The products of a prompt on a GPU give a token the same bits in any chunk » |
 | Experts routés, choix fixé par l'hôte | MXFP4, activations en flottants ou en int8 | « Metal experts against the CPU » |
 | Routage et experts dans un programme | MXFP4, activations en flottants | « Routed experts in one GPU program compute what the CPU computes » |
 | Mélangeur GDP, normes, activation | flottants, constantes en BF16 | « A GDP mixer in one GPU program computes what the CPU computes » |
@@ -28,7 +30,7 @@ que lorsque le job tourne sur un vrai Mac.
 
 ## Vulkan et Metal, opération par opération
 
-Temps médians sur un Apple M2, par les mêmes appels. La machine servait aussi à autre chose : les écarts de moins de 30 % ne prouvent
+Temps médians sur un Apple M2, par les mêmes appels, avant l'[ADR 0194](../adr/0194-lire-huit-lignes-cote-a-cote-sur-metal.md), qui accélère les produits Metal en FP8 et ceux d'un seul vecteur. La machine servait aussi à autre chose : les écarts de moins de 30 % ne prouvent
 rien.
 
 | Opération | Vulkan (MoltenVK) | Metal |

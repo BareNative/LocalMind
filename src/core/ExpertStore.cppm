@@ -165,6 +165,12 @@ public:
         std::ranges::copy(std::span(readable).subspan(first, out.size()), out.begin());
     }
 
+    /// Whether one of these experts is being read, for a batch still held or not.
+    bool reading(std::span<const std::uint32_t> experts) const {
+        const std::scoped_lock lock(mutex);
+        return std::ranges::any_of(experts, [this](std::uint32_t expert) { return resident.at(expert) != none && slots[resident[expert]].state == State::reading; });
+    }
+
     /// The slot of `held`, which nobody waits for, now holds `instead`: its owner has written it over. An expert the arena already holds
     /// elsewhere leaves that other place. lm::expertcache::noKey: the slot holds nothing any more.
     void exchange(std::uint32_t held, std::uint32_t instead) {
@@ -218,6 +224,13 @@ public:
         /// threads that wait here are those of the kernels, which an exception would end.
         const std::uint8_t* wait(std::size_t i) const { return store->wait(held.at(i)); }
 
+        /// Waits for the reads of all of them; whether none failed.
+        bool drained() const {
+            bool whole = true;
+            for (std::size_t i = 0; i < held.size(); ++i) whole = wait(i) != nullptr && whole;
+            return whole;
+        }
+
     private:
         friend class Store;
         void release() {
@@ -241,8 +254,9 @@ public:
         random.restart();
     }
 
-    /// Asks for distinct experts, at most capacity() of them together with those of the batches still held.
-    Batch request(std::span<const std::uint32_t> experts, const Heat& heat) {
+    /// Asks for distinct experts, at most capacity() of them together with those of the batches still held. `ahead`: nobody waits for them yet, so
+    /// that the reads of the other requests go first, those of the same experts included.
+    Batch request(std::span<const std::uint32_t> experts, const Heat& heat, bool ahead = false) {
         Batch batch;
         batch.store = this;
         std::unique_lock lock(mutex);
@@ -257,7 +271,10 @@ public:
             else {
                 ++slots[slot].pins;
                 batch.held[i] = slot;
-                if (slots[slot].state == State::reading) ++totals.joined;
+                if (slots[slot].state == State::reading) {
+                    ++totals.joined;
+                    if (!ahead && std::exchange(slots[slot].ahead, false)) route->hasten(slots[slot].ticket);
+                }
                 else if (slots[slot].state == State::failed) again.push_back(slot);   // held by another batch: read anew
             }
         }
@@ -281,10 +298,10 @@ public:
             // Pinned before the read is asked: one that is refused at once must stay with this batch.
             ++slots[chosen].pins;
             batch.held[i] = chosen;
-            if (taken) start(chosen);
+            if (taken) start(chosen, ahead);
         }
         for (const auto index : again)
-            if (slots[index].state == State::failed) start(index);
+            if (slots[index].state == State::failed) start(index, ahead);
         if (observer) observer(experts, read);
         return batch;
     }
@@ -298,6 +315,7 @@ private:
         State             state  = State::empty;
         unsigned          pins   = 0;
         std::uint64_t     ticket = 0;   // of the read in flight
+        bool              ahead  = false;   // whether nobody waits for that read yet
     };
     static constexpr std::size_t   none     = SIZE_MAX;
     static constexpr std::uint32_t noExpert = UINT32_MAX;
@@ -306,22 +324,23 @@ private:
     static std::optional<layout::Window> windowOf(const Extent& e) { return layout::window(e.offset, e.bytes, io::directAlignment); }
     static double elapsed(std::chrono::steady_clock::time_point since) { return std::chrono::duration<double>(std::chrono::steady_clock::now() - since).count(); }
 
-    /// The whole arena is allocated and written once before the first read: the page faults of a buffer met for the first
-    /// time by a direct read would halve its throughput.
+    /// The whole arena is allocated, and written once before the first read when it is memory of the process: the page faults of a buffer met for the
+    /// first time by a direct read would halve its throughput. Given memory is filled by copies of the readers, which meet its pages as they go:
+    /// writing 43 GB of it from every thread took five seconds, waiting for one another in the kernel.
     void prepare(const Memory& give) {
         const auto blocks = give ? give(exact ? expertBytes : slotBytes, slots.size()) : std::vector<std::uint8_t*>{};
         given             = !blocks.empty() && blocks.size() == slots.size();
-        const std::size_t room = given && exact ? expertBytes : slotBytes;
         for (std::size_t s = 0; s < slots.size(); ++s) {
             if (!given) slots[s].memory = io::allocateAligned(slotBytes);
             slots[s].at = given ? blocks[s] : slots[s].memory.get();
             if (slots[s].at == nullptr) throw std::runtime_error("not enough memory for the expert arena");
         }
+        if (given && exact) return;   // another route may read straight into it
         const std::size_t        parts = std::min<std::size_t>(slots.size(), std::max(1U, std::thread::hardware_concurrency()));
         std::vector<std::thread> touching;
         for (std::size_t part = 0; part < parts; ++part)
-            touching.emplace_back([this, part, parts, room] {
-                for (std::size_t s = part; s < slots.size(); s += parts) std::memset(slots[s].at, 0, room);
+            touching.emplace_back([this, part, parts] {
+                for (std::size_t s = part; s < slots.size(); s += parts) std::memset(slots[s].at, 0, slotBytes);
             });
         for (auto& t : touching) t.join();
     }
@@ -362,17 +381,18 @@ private:
     }
 
     /// Asks the route for the expert of a slot. `mutex` held.
-    void start(std::size_t index) {
+    void start(std::size_t index, bool ahead) {
         Slot&         slot   = slots[index];
         const Extent& extent = extents[slot.expert];
         slot.state           = State::reading;
+        slot.ahead           = ahead;
         readable[slot.expert] = expertcache::noKey;
         slot.ticket          = (++submitted << 32) | index;
         if (inFlight++ == 0) busySince = std::chrono::steady_clock::now();
         try {
             const auto window = *windowOf(extent);
             route->submit({slot.ticket, extent.shard, window.offset, static_cast<std::size_t>(window.length),
-                           static_cast<std::size_t>(window.needed), slot.at, given && exact ? static_cast<std::size_t>(window.prefix) : 0});
+                           static_cast<std::size_t>(window.needed), slot.at, given && exact ? static_cast<std::size_t>(window.prefix) : 0, ahead});
         }
         catch (...) {   // the batch gets a failed expert, like after a read error
             settle(index, -1, false);

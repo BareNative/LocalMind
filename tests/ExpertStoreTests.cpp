@@ -8,12 +8,14 @@
 // LLM: The offsets of the files written here are deliberately unaligned
 
 #include <algorithm>
+#include <condition_variable>
 #include <chrono>
 #include <cstddef>
 #include <cstdint>
 #include <filesystem>
 #include <fstream>
 #include <memory>
+#include <mutex>
 #include <random>
 #include <stdexcept>
 #include <string>
@@ -157,6 +159,26 @@ const Scenario arenaInGivenMemory{"An expert arena in the memory it is given hol
     });
 }};
 
+const Scenario copiesPastTheCache{"A copy that goes past the caches gives the bytes of an ordinary one", [] {
+    given("two hundred bytes copied from and to every place of a line of cache", [] {
+        std::vector<std::uint8_t> from(600), to(600);
+        for (std::size_t i = 0; i < from.size(); ++i) from[i] = static_cast<std::uint8_t>(i * 7 + 1);
+        then("they arrive whole, and nothing is written around them", [&] {
+            bool same = true, around = true;
+            for (std::size_t source = 0; source < 64; source += 5)
+                for (std::size_t place = 0; place < 64; ++place)
+                    for (const std::size_t bytes : {0, 1, 63, 64, 65, 200}) {
+                        std::ranges::fill(to, std::uint8_t{0xEE});
+                        lm::reads::copyPastCache(to.data() + 64 + place, from.data() + source, bytes);
+                        same   = same && std::equal(to.begin() + static_cast<std::ptrdiff_t>(64 + place), to.begin() + static_cast<std::ptrdiff_t>(64 + place + bytes), from.begin() + static_cast<std::ptrdiff_t>(source));
+                        around = around && to[63 + place] == 0xEE && to[64 + place + bytes] == 0xEE;
+                    }
+            expect(same, "the bytes are those of the source");
+            expect(around, "those before and after are untouched");
+        });
+    });
+}};
+
 const Scenario arenaRoom{"An arena that cannot be paged out leaves the machine an eighth of its memory, and 4 GiB at least", [] {
     given("machines of 16 and of 96 GiB", [] {});
     then("the arena is refused when less would stay", [] {
@@ -221,6 +243,7 @@ const Scenario arenaFailedRead{"The expert arena reports a read that fails and r
 struct Device {
     std::vector<std::uint8_t>      file;
     std::vector<lm::reads::Request> requests;   // as submitted
+    std::vector<std::uint64_t>      hastened;   // the tickets somebody has come to wait for
     lm::reads::Done                done;
     bool                           refuses = false;   // submit() throws
 
@@ -231,6 +254,7 @@ struct Device {
                 if (device.refuses) throw std::runtime_error("the device refuses the request");
                 device.requests.push_back(request);
             }
+            void hasten(std::uint64_t ticket) override { device.hastened.push_back(ticket); }
             Device& device;
         };
         return [this](const std::vector<std::string>&, lm::reads::Done told) -> std::unique_ptr<lm::reads::Backend> {
@@ -279,6 +303,50 @@ const Scenario arenaJoinsReads{"Two consumers of an expert share one read, and o
         gone.reset();
         sim.device.complete(0);
         expect(sim.matches(kept.wait(0), 0), "the other consumer has the bytes");
+    });
+}};
+
+const Scenario readsGoFirst{"The reads that somebody waits for go before those asked ahead", [] {
+    given("one reader, held at the end of a first read while others are asked", [] {
+        const PatternFile                                 file(8 * 4096);
+        const auto                                        memory = lm::io::allocateAligned(8 * 4096);
+        std::mutex                                        access;
+        std::condition_variable                           told;
+        bool                                              asked = false;
+        std::vector<std::uint64_t>                        order;
+        lm::reads::Pool                                   route({file.path.string()}, [&](const lm::reads::Completion& completion) {
+            std::unique_lock lock(access);
+            told.wait(lock, [&] { return asked; });
+            order.push_back(completion.ticket);
+            told.notify_all();
+        }, 1, true);
+        const auto submit = [&](std::uint64_t ticket, bool ahead) { route.submit({ticket, 0, ticket * 4096, 4096, 4096, memory.get() + ticket * 4096, 0, ahead}); };
+        submit(0, false);
+        while (route.waiting() != 0) std::this_thread::yield();   // begun
+        submit(1, true), submit(2, true), submit(3, true), submit(4, false);
+        route.hasten(2);
+        route.hasten(0);   // begun already
+        std::unique_lock lock(access);
+        asked = true;
+        told.notify_all();
+        told.wait(lock, [&] { return order.size() == 5; });
+        then("those of the others follow, but for the one hastened", [&] { expect(order == std::vector<std::uint64_t>{0, 4, 2, 1, 3}, "the order of the ends"); });
+    });
+    given("an arena asked ahead for two experts", [] {
+        Simulated  sim;
+        auto       store = sim.store(3);
+        const auto ahead = store.request(std::vector<std::uint32_t>{0, 1}, {}, true);
+        then("the route knows it, and is told once when a batch comes to wait for one of them", [&] {
+            expect(sim.device.requests.size() == 2 && sim.device.requests[0].ahead && sim.device.requests[1].ahead, "both reads are asked ahead");
+            const auto again = store.request(zero, {}, true);
+            expect(sim.device.hastened.empty(), "asking ahead once more hastens nothing");
+            const auto now = store.request(one, {}), too = store.request(one, {});
+            expect(sim.device.hastened == std::vector<std::uint64_t>{sim.device.requests[1].ticket}, "the expert a batch waits for is hastened once");
+            const auto other = store.request(std::vector<std::uint32_t>{2}, {});
+            expect(sim.device.requests.size() == 3 && !sim.device.requests[2].ahead, "an expert asked for at once is no read ahead");
+            for (std::size_t i = 0; i < 3; ++i) sim.device.complete(i);
+            expect(sim.matches(now.wait(0), 1) && sim.matches(ahead.wait(0), 0), "and all of them get their bytes");
+        });
     });
 }};
 

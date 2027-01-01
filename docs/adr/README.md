@@ -187,3 +187,30 @@ qui suit les choix existants n'en demande pas.
 | [0166](0166-calculer-l-attention-eparse-par-quatre-tetes.md) | Calculer l'attention éparse par quatre têtes | proposée |
 | [0167](0167-lancer-ensemble-les-pas-des-jetons-d-un-prompt.md) | Lancer ensemble les pas des jetons d'un prompt | proposée |
 | [0168](0168-copier-les-experts-choisis-des-que-le-routeur-a-repondu.md) | Copier les experts choisis dès que le routeur a répondu | proposée |
+| [0169](0169-remplir-les-caches-pendant-les-premieres-requetes.md) | Remplir les caches pendant les premières requêtes | proposée |
+| [0170](0170-choisir-chaque-optimisation-selon-le-materiel.md) | Choisir chaque optimisation selon le matériel | proposée |
+| [0171](0171-mesurer-a-partir-de-combien-de-jetons-peser-quatre-tetes.md) | Mesurer à partir de combien de jetons peser quatre têtes | proposée |
+| [0172](0172-juger-les-reglages-de-lecture-sur-un-long-prompt.md) | Juger les réglages de lecture sur un long prompt | proposée |
+| [0173](0173-proposer-d-arrondir-sur-six-bits-les-matrices-bf16-de-la-carte.md) | Proposer d'arrondir sur six bits les matrices BF16 de la carte | proposée |
+| [0174](0174-copier-les-experts-absents-pendant-que-la-carte-calcule.md) | Copier les experts absents pendant que la carte calcule | proposée |
+| [0175](0175-arrondir-sur-six-bits-par-defaut.md) | Arrondir sur six bits par défaut | proposée |
+| [0176](0176-garder-plus-de-positions-sur-la-carte.md) | Garder plus de positions sur la carte quand elle a de la place | proposée |
+| [0177](0177-noter-les-positions-pour-64-jetons-a-la-fois.md) | Noter les positions pour 64 jetons à la fois | proposée |
+| [0178](0178-enregistrer-d-avance-la-longue-passe-d-un-passage-recopie.md) | Enregistrer d'avance la longue passe d'un passage recopié | proposée |
+| [0179](0179-choisir-la-recurrence-etalee-sans-les-matrices-cooperatives.md) | Choisir la récurrence étalée sans les matrices coopératives | proposée |
+| [0180](0180-remplir-l-arene-a-la-vitesse-de-la-memoire.md) | Remplir l'arène à la vitesse de la mémoire | proposée |
+| [0181](0181-reprendre-un-prompt-en-son-milieu.md) | Reprendre un prompt en son milieu | proposée |
+| [0182](0182-mesurer-les-matrices-cooperatives.md) | Mesurer les matrices coopératives avant de les employer | proposée |
+| [0183](0183-donner-plus-de-place-aux-copies-des-prompts-courts.md) | Donner plus de place aux copies des prompts courts | proposée |
+| [0184](0184-lire-d-abord-ce-que-les-passes-attendent.md) | Lire d'abord ce que les passes attendent | proposée |
+| [0185](0185-creer-les-pipelines-des-tests-au-premier-usage.md) | Créer les pipelines des tests à leur premier usage | proposée |
+| [0186](0186-partager-un-bloc-entre-les-invocations-d-un-groupe.md) | Partager un bloc entre les invocations d'un groupe | proposée |
+| [0187](0187-ne-lire-que-les-scores-des-jetons-possibles.md) | Ne lire que les scores des jetons possibles | proposée |
+| [0188](0188-chronometrer-chaque-etape-sur-demande.md) | Chronométrer chaque étape sur demande | proposée |
+| [0189](0189-arrondir-les-activations-dans-le-produit.md) | Arrondir les activations des experts dans le produit qui les calcule | proposée |
+| [0190](0190-compter-le-tronc-arrondi-en-memoire-unifiee.md) | En mémoire unifiée, compter le tronc à sa taille arrondie et lui donner la place | proposée |
+| [0191](0191-calculer-les-matrices-arrondies-par-metal.md) | Calculer les matrices arrondies du tronc par Metal | proposée |
+| [0192](0192-piloter-les-puces-apple-par-metal-par-defaut.md) | Piloter les puces Apple par Metal par défaut | proposée |
+| [0193](0193-donner-un-pipeline-a-chaque-sous-passe-de-l-attention-creuse.md) | Donner un pipeline à chaque sous-passe de l'attention creuse | proposée |
+| [0194](0194-lire-huit-lignes-cote-a-cote-sur-metal.md) | Lire huit lignes côte à côte dans les produits Metal | proposée |
+| [0195](0195-lire-tous-les-scores-sur-metal.md) | Lire tous les scores sur Metal | proposée |

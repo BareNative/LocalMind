@@ -262,7 +262,7 @@ jobs:
           client="$RUNNER_TEMP/client/bin/python"
           build/localmind --headless --port 9111 --mock-model "$LOCALMIND_TEST_TEKKEN" > server-local.log 2>&1 &
           build/localmind --headless --port 9112 --mock-model "$LOCALMIND_TEST_TEKKEN" --api-token sesame-0123456789 > server-token.log 2>&1 &
-          build/localmind --headless --port 9113 --address 0.0.0.0 --mock-model "$LOCALMIND_TEST_TEKKEN" > server-remote.log 2>&1 &
+          build/localmind --headless --port 9113 --address 0.0.0.0 --allow-origin http://127.0.0.1:9113 --mock-model "$LOCALMIND_TEST_TEKKEN" > server-remote.log 2>&1 &
           # A scripted model that takes its time, to check that a client that goes stops the generation.
           LOCALMIND_MOCK_DELAY_MS=300 LOCALMIND_MOCK_CONTEXT=500 build/localmind --headless --port 9114 --mock-model "$LOCALMIND_TEST_TEKKEN" > server-slow.log 2>&1 &
           for port in 9111 9112 9113 9114; do
@@ -270,6 +270,9 @@ jobs:
           done
           status=0
           if build/localmind --headless --port 9115 --model nobody/nothing; then echo "a server started without its model"; status=1; fi
+          refused=0
+          timeout 20 build/localmind --headless --port 9115 --address 0.0.0.0 --mock-model "$LOCALMIND_TEST_TEKKEN" || refused=$?
+          [ "$refused" = 2 ] || { echo "a server open to other machines did not ask under which address they reach it"; status=1; }
           "$client" tools/check_openai_client.py http://127.0.0.1:9111/v1 || status=1
           "$client" tools/check_openai_client.py http://127.0.0.1:9112/v1 --api-key sesame-0123456789 --expect-token || status=1
           token="$(grep -o 'API token is [0-9a-f]*' server-remote.log | cut -d' ' -f4)"

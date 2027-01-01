@@ -28,6 +28,17 @@ inline constexpr double typicalPrompt = 1000, typicalAnswer = 500;
 /// A gain below this is not kept, however narrow the spread of a few runs came out.
 inline constexpr double leastGain = 0.02;
 
+/// A setting of the prompt is judged on one that takes about this long to read, of so many tokens at most; on the prompts of the benchmark when
+/// the machine reads fewer than the least in that time (docs/adr/0172).
+inline constexpr double      readingSeconds = 4;
+inline constexpr std::size_t leastReading = 1000, mostReading = 8000;
+
+/// Tokens of the prompt to judge such a setting on, from the speed of the short ones; 0: theirs will do.
+std::size_t readingLength(double promptRate) {
+    const auto tokens = static_cast<std::size_t>(std::max(0.0, promptRate) * readingSeconds);
+    return tokens < leastReading ? 0 : std::min(tokens, mostReading);
+}
+
 /// Seconds one unit of the use takes at these speeds: a token for one use, a typical exchange for both. 0 when unknown.
 double seconds(settings::Use use, double promptRate, double generationRate) {
     if (use == settings::Use::prompt) return promptRate > 0 ? 1 / promptRate : 0;
@@ -62,6 +73,10 @@ std::string whyNot(const Json& candidate, const Json& current, settings::Use use
     char         text[200];
     const double gain = b.median / a.median - 1;   // of speed
     const char*  what = nameOf(use);
+    if (candidate["atMost"].asBool(false)) {   // stopped on its way
+        std::snprintf(text, sizeof text, "%s au moins %.0f %% plus %s qu'avec %s : course arrêtée.", what, -100 * gain, use == settings::Use::both ? "lent" : "lente", over.c_str());
+        return text;
+    }
     if (a.median > b.median * (1 + leastGain))
         std::snprintf(text, sizeof text, "%s %.0f %% plus %s qu'avec %s%s.", what, -100 * gain, use == settings::Use::both ? "lent" : "lente", over.c_str(), candidate["dropped"].asBool(false) ? ", à en juger par une seule course" : "");
     else if (a.median >= b.median * (1 - leastGain))
@@ -108,7 +123,7 @@ settings::Values applied(const Json& measured, const settings::Values& asked, bo
 /// each one that is clearly faster than what was kept so far; a fixed setting is not tried. `configurations` receives every
 /// result. Returns the choice:
 /// {values: {id: value}, why: {id: {value, over, use, gain, reason}}, effects: {id: [{value, over, prompt, generation
-/// (speed ratios), ramBytes, vramBytes (differences), diverged, kept, reason}]}, unmeasured: {id: [{value, reason}]} (what failed or
+/// (speed ratios), ramBytes, vramBytes (differences), promptTokens, promptTokensPerSecond, diverged, kept, reason}]}, unmeasured: {id: [{value, reason}]} (what failed or
 /// could not run), under: {id: value, fixed: {id: value}}}, or null when nothing could be
 /// measured or the search was cancelled.
 Json search(bench::Session& session, const settings::Context& context, const settings::Values& fixed, Json& configurations) {
@@ -121,6 +136,8 @@ Json search(bench::Session& session, const settings::Context& context, const set
     for (const auto& setting : settings::all()) {
         const std::string id(setting.id);
         if (fixed.has(id)) continue;
+        std::size_t reading = setting.use == settings::Use::prompt ? readingLength(best["promptTokensPerSecond"]["median"].asNumber()) : 0;
+        Json              longer;   // the long prompt with what was kept, once there is something to compare with it
         for (const auto& candidate : settings::candidates(setting, context, best["inUse"]["device"])) {
             // What the engine runs with now, or what the list says when the load does not tell.
             const Json current = chosen.has(id) ? chosen.get(id) : best["inUse"].contains(id) ? best["inUse"][id] : setting.fallback;
@@ -138,13 +155,28 @@ Json search(bench::Session& session, const settings::Context& context, const set
             }
             settings::Values trial = chosen;
             trial.set(id, candidate);
-            const Time before = timeOf(best, setting.use);
-            Json       result = session.measure(trial, [&](double promptRate, double generationRate) {
-                const double now = seconds(setting.use, promptRate, generationRate);
-                return before.known() && now > before.worst * 1.25;
-            });
+            if (reading > 0 && longer.isNull()) {
+                // A long prompt is read faster than the short ones, which set the first length: it is set again from the speed it shows.
+                for (int round = 0; round < 3 && reading < mostReading; ++round) {
+                    const Json tried = session.read(chosen, reading, 0, true);
+                    if (tried.isNull()) return {};
+                    const std::size_t next = readingLength(tried["promptTokensPerSecond"]["median"].asNumber());
+                    if (next <= reading + reading / 4) break;
+                    reading = next;
+                }
+                longer = session.read(chosen, reading);
+                if (longer.isNull()) return {};
+                if (!timeOf(longer, setting.use).known()) reading = 0;   // nothing to compare with: the prompts of the benchmark will do
+            }
+            const Json& against = reading > 0 ? longer : best;
+            const Time  before  = timeOf(against, setting.use);
+            Json        result  = reading > 0 ? session.read(trial, reading, longer["waitedSeconds"].asNumber() * 1.25)
+                                              : session.measure(trial, [&](double promptRate, double generationRate) {
+                                                    const double now = seconds(setting.use, promptRate, generationRate);
+                                                    return before.known() && now > before.worst * 1.25;
+                                                });
             if (result.isNull()) return {};
-            configurations.push(result);
+            if (reading == 0) configurations.push(result);   // of the same prompts as the others
             const auto without = [&](const std::string& reason) {
                 Json list = unmeasured.contains(id) ? unmeasured[id] : Json::array();
                 list.push(Json::object().set("value", candidate).set("reason", reason));
@@ -160,10 +192,20 @@ Json search(bench::Session& session, const settings::Context& context, const set
                 without("Vulkan a calculé à sa place" + (said.empty() ? std::string(".") : " : " + said));
                 continue;
             }
-            const bool        kept   = !result["dropped"].asBool(false) && clearlyFaster(result, best, setting.use);
+            bool kept   = !result["dropped"].asBool(false) && clearlyFaster(result, against, setting.use);
+            bool shorts = true;   // whether the short prompts lose nothing by it
+            Json again;
+            if (kept && reading > 0) {
+                again = session.measure(trial);
+                if (again.isNull()) return {};
+                configurations.push(again);
+                shorts = !again.contains("error") && !clearlyFaster(best, again, setting.use);
+                kept   = shorts;
+            }
             const double      gain   = kept ? before.median / timeOf(result, setting.use).median - 1 : 0;
             const std::string reason = [&] {
-                if (!kept) return whyNot(result, best, setting.use, current.dump());
+                if (!shorts) return std::string("Plus rapide sur un long prompt, mais plus lent sur les courts.");
+                if (!kept) return whyNot(result, against, setting.use, current.dump());
                 char text[160];
                 std::snprintf(text, sizeof text, "%s %.0f %% plus rapide qu'avec %s.", nameOf(setting.use), 100 * gain, current.dump().c_str());
                 return std::string(text);
@@ -171,7 +213,7 @@ Json search(bench::Session& session, const settings::Context& context, const set
             // What this value alone changed, gains and losses both, against what was kept when it was tried.
             {
                 const auto ratio = [&](const char* figure) {
-                    const double now = result[figure]["median"].asNumber(), then = best[figure]["median"].asNumber();
+                    const double now = result[figure]["median"].asNumber(), then = against[figure]["median"].asNumber();
                     return now > 0 && then > 0 ? Json(now / then) : Json();
                 };
                 Json list = effects.contains(id) ? effects[id] : Json::array();
@@ -180,8 +222,10 @@ Json search(bench::Session& session, const settings::Context& context, const set
                               .set("over", current)
                               .set("prompt", ratio("promptTokensPerSecond"))
                               .set("generation", ratio("tokensPerSecond"))
-                              .set("ramBytes", result["peakRamBytes"].asNumber() - best["peakRamBytes"].asNumber())
-                              .set("vramBytes", result["vramBytes"].asNumber() - best["vramBytes"].asNumber())
+                              .set("ramBytes", result["peakRamBytes"].asNumber() - against["peakRamBytes"].asNumber())
+                              .set("vramBytes", result["vramBytes"].asNumber() - against["vramBytes"].asNumber())
+                              .set("promptTokens", result["promptTokens"])
+                              .set("promptTokensPerSecond", result["promptTokensPerSecond"]["median"])
                               .set("diverged", result["divergences"].isArray() && !result["divergences"].items().empty())
                               .set("kept", kept)
                               .set("reason", reason));
@@ -196,7 +240,8 @@ Json search(bench::Session& session, const settings::Context& context, const set
                             .set("reason", reason));
             chosen = std::move(trial);
             found.set(id, candidate);
-            best   = std::move(result);
+            if (reading > 0) best = std::move(again), longer = std::move(result);
+            else best = std::move(result);
         }
     }
     Json under = Json::object();

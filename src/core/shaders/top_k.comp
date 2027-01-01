@@ -48,11 +48,20 @@ void main() {
         return;
     }
     if (p.pass == 0u) {
-        if (i >= count) return;
-        const uint value = key(i);
-        const uint shift = p.byteIndex * 8u;
-        if (p.byteIndex != 3u && (value >> (shift + 8u)) != (s[prefix] >> (shift + 8u))) return;
-        atomicAdd(s[scratchAt + ((value >> shift) & 0xFFu)], 1u);
+        const uint value = i < count ? key(i) : 0u, shift = p.byteIndex * 8u, bin = (value >> shift) & 0xFFu;
+        const bool counts = i < count && (p.byteIndex == 3u || (value >> (shift + 8u)) == (s[prefix] >> (shift + 8u)));
+        if (p.byteIndex < 3u) {
+            if (counts) atomicAdd(s[scratchAt + bin], 1u);
+            return;
+        }
+        // Scores of one conversation have few exponents: their additions would all wait for the same two or three words, so the workgroup adds its own up first.
+        const uint lane = gl_LocalInvocationID.x;
+        for (uint b = 0u; b < 4u; ++b) bins[4u * lane + b] = 0u;
+        barrier();
+        if (counts) atomicAdd(bins[bin], 1u);
+        barrier();
+        for (uint b = 0u; b < 4u; ++b)
+            if (bins[4u * lane + b] != 0u) atomicAdd(s[scratchAt + 4u * lane + b], bins[4u * lane + b]);
         return;
     }
     if (p.pass == 1u) {

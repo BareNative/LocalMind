@@ -5,18 +5,7 @@
 // LocalMind — Metal kernels
 // Role: y = W x for the matrices of the trunk: BF16, FP8 and the blocks of a GGUF file.
 // Thread: GPU invocations, 64 per threadgroup | Alloc: none
-// LLM: matvecBf16, matvecFp8, matmatBf16 and matmatFp8 must give the same bits on the same weights: change them together, with their order of sums (that of hip/products.hip)
-
-// A threadgroup computes ROWS rows one after the other; its invocations take the columns in turn, a pair each. The last step adds the
-// partial sums in the order of the invocations. ROWS is defined by MetalContext.cpp, before this text, from the traits it gives the device.
-
-struct Matvec {
-    device const uint*  flag;
-    device const uint*  w;
-    device const float* x;
-    device float*       y;
-    uint                rows, columns, rounded;   // the last: 1, the results to BF16
-};
+// LLM: Every format goes through tile(): a matrix gives the bits of the BF16 one that holds its weights, and a vector the same alone and among others (docs/adr/0194). Its order of sums is that of hip/products.hip: change them together
 
 // The sum of the partial sums of row `me`.
 inline float gather(threadgroup const float* partial, uint me) {
@@ -28,115 +17,148 @@ inline float gather(threadgroup const float* partial, uint me) {
 // What a product writes: `rounded`, to BF16, as roundValues would after it.
 inline float stored(float value, uint rounded) { return rounded != 0u ? roundBf16(value) : value; }
 
-KERNEL(matvecBf16, Matvec) {
-    threadgroup float partial[ROWS * GROUP];
-    if (stopped(a.flag)) return;
-    const uint firstRow = group.x * ROWS, mine = min(ROWS, a.rows - firstRow), words = a.columns / 2u;
-    for (uint r = 0u; r < mine; ++r) {
-        device const uint* const row = a.w + ulong(firstRow + r) * words;
-        float                    sum = 0.0f;
-        for (uint i = me; i < words; i += GROUP) {
-            const uint pair = row[i];
-            sum += floatOf(pair << 16) * a.x[2u * i] + floatOf(pair & 0xFFFF0000u) * a.x[2u * i + 1u];
-        }
-        partial[r * GROUP + me] = sum;
-    }
-    threadgroup_barrier(mem_flags::mem_threadgroup);
-    if (me < mine) a.y[firstRow + me] = stored(gather(partial, me), a.rounded);
-}
+// --- The formats: two weights of a row at a time. `held`: rows of the matrix in memory, which tells where the scales are -------
 
-// The codes of the rows, then their scales, one byte each: the exponent field of the float, 0 for a block of zeros.
-KERNEL(matvecFp8, Matvec) {
-    threadgroup float partial[ROWS * GROUP];
-    if (stopped(a.flag)) return;
-    const uint               firstRow = group.x * ROWS, mine = min(ROWS, a.rows - firstRow), pairs = a.columns / 2u, blocks = a.columns / 32u;
-    device const byte* const scales   = reinterpret_cast<device const byte*>(a.w) + ulong(a.rows) * a.columns;
-    for (uint r = 0u; r < mine; ++r) {
-        device const uint* const row   = a.w + ulong(firstRow + r) * (a.columns / 4u);
-        device const byte* const first = scales + ulong(firstRow + r) * blocks;
-        float                    sum   = 0.0f;
-        for (uint i = me; i < pairs; i += GROUP) {
-            const uint  codes = row[i / 2u] >> ((i & 1u) * 16u);
-            const float scale = floatOf(uint(first[i / 16u]) << 23);
-            sum += (e4m3(codes & 0xFFu) * scale) * a.x[2u * i] + (e4m3((codes >> 8) & 0xFFu) * scale) * a.x[2u * i + 1u];
-        }
-        partial[r * GROUP + me] = sum;
-    }
-    threadgroup_barrier(mem_flags::mem_threadgroup);
-    if (me < mine) a.y[firstRow + me] = stored(gather(partial, me), a.rounded);
-}
-
-// --- Several vectors by one matrix --------------------------------------------------------------------------------------
-// A threadgroup reads TILE_ROWS rows once for TILE_VECTORS vectors: alone, each vector reads the whole matrix again. Each sum is that of
-// matvecBf16 or of matvecFp8, term by term, so that a prompt read by chunks gives the bits of the same prompt read token by token.
-
-constant uint TILE_ROWS = 8u, TILE_VECTORS = 4u, TILE = TILE_ROWS * TILE_VECTORS;   // 8 KiB of partial sums
-
-struct Matmat {
-    device const uint*  w;
-    device const float* x;   // one vector after the other
-    device float*       y;
-    uint                rows, columns, vectors;
-};
-
-/// The two weights of pair `i` of the rows of a tile: what a format has of its own.
 struct RowsBf16 {
     device const uint* from;
-    uint               words;
-    RowsBf16(constant Matmat& a, uint firstRow) : from(a.w + ulong(firstRow) * (a.columns / 2u)), words(a.columns / 2u) {}
+    uint               pairs;
+    RowsBf16(device const uint* w, uint, uint columns, uint firstRow) : from(w + ulong(firstRow) * (columns / 2u)), pairs(columns / 2u) {}
     float2 pair(uint row, uint i) const {
-        const uint both = from[row * words + i];
-        return float2(floatOf(both << 16), floatOf(both & 0xFFFF0000u));
-    }
-};
-struct RowsFp8 {
-    device const uint* from;
-    device const byte* scales;
-    uint               words, blocks;
-    RowsFp8(constant Matmat& a, uint firstRow)
-        : from(a.w + ulong(firstRow) * (a.columns / 4u)), scales(reinterpret_cast<device const byte*>(a.w) + ulong(a.rows) * a.columns + ulong(firstRow) * (a.columns / 32u)),
-          words(a.columns / 4u), blocks(a.columns / 32u) {}
-    float2 pair(uint row, uint i) const {
-        const uint  codes = from[row * words + i / 2u] >> ((i & 1u) * 16u);
-        const float scale = floatOf(uint(scales[row * blocks + i / 16u]) << 23);
-        return float2(e4m3(codes & 0xFFu) * scale, e4m3((codes >> 8) & 0xFFu) * scale);
+        const uint both = from[row * pairs + i];
+        return as_type<float2>(uint2(both << 16, both & 0xFFFF0000u));
     }
 };
 
-template <class Rows>
-inline void matmat(constant Matmat& a, uint3 group, uint me, threadgroup float* partial) {
-    const uint firstRow = group.x * TILE_ROWS, firstVector = group.y * TILE_VECTORS, pairs = a.columns / 2u;
-    const uint rows = min(TILE_ROWS, a.rows - firstRow), vectors = min(TILE_VECTORS, a.vectors - firstVector);
-    const Rows                weights(a, firstRow);
-    device const float* const in = a.x + ulong(firstVector) * a.columns;
-    float                     sums[TILE_ROWS][TILE_VECTORS];
+/// One byte a weight, E4M3 or a whole number (lm::kernels::packWhole8), then a scale for 32 weights: the exponent field of the float, 0 for a
+/// block of zeros.
+template <bool WHOLE>
+struct RowsBytes {
+    device const ushort* from;
+    device const byte*   scales;
+    uint                 pairs, blocks;
+    RowsBytes(device const uint* w, uint held, uint columns, uint firstRow)
+        : from(reinterpret_cast<device const ushort*>(w) + ulong(firstRow) * (columns / 2u)),
+          scales(reinterpret_cast<device const byte*>(w) + ulong(held) * columns + ulong(firstRow) * (columns / 32u)), pairs(columns / 2u), blocks(columns / 32u) {}
+    float2 pair(uint row, uint i) const {
+        const ushort both  = from[row * pairs + i];
+        const float  scale = floatOf(uint(scales[row * blocks + i / 16u]) << 23);
+        if (WHOLE) return float2(as_type<char2>(both)) * scale;
+        // e4m3() without a branch: these are the bits of a half whose exponent starts eight higher, its subnormals included.
+        const ushort2 codes = ushort2(as_type<uchar2>(both));
+        return float2(as_type<half2>(ushort2(((codes & ushort(0x80u)) << 8) | ((codes & ushort(0x7Fu)) << 7)))) * (256.0f * scale);
+    }
+};
+typedef RowsBytes<false> RowsFp8;
+typedef RowsBytes<true>  RowsWhole8;
+
+/// lm::kernels::packWhole6: the low four bits of the codes of all the rows, the two above, then the scales.
+struct RowsWhole6 {
+    device const byte* low;
+    device const byte* high;
+    device const byte* scales;
+    uint               pairs, blocks;
+    RowsWhole6(device const uint* w, uint held, uint columns, uint firstRow)
+        : low(reinterpret_cast<device const byte*>(w) + ulong(firstRow) * (columns / 2u)),
+          high(reinterpret_cast<device const byte*>(w) + ulong(held) * (columns / 2u) + ulong(firstRow) * (columns / 4u)),
+          scales(reinterpret_cast<device const byte*>(w) + ulong(held) * (columns / 2u + columns / 4u) + ulong(firstRow) * (columns / 32u)), pairs(columns / 2u), blocks(columns / 32u) {}
+    float2 pair(uint row, uint i) const {
+        const uint at = row * pairs + i, fours = low[at], twos = uint(high[at / 2u]) >> (4u * (i & 1u)), scale = scales[row * blocks + i / 16u];
+        const int2 codes = as_type<int2>(uint2((fours & 15u) | ((twos & 3u) << 4), (fours >> 4) | ((twos & 12u) << 2)) << 26u) >> 26;
+        return float2(codes) * (scale == 0u ? 0.0f : floatOf((scale << 21) + (65u << 23)));   // lm::kernels::scaleOfWhole6
+    }
+};
+
+// --- The product of TILE_ROWS rows by VECTORS vectors -----------------------------------------------------------------------
+// The invocations of a threadgroup take the columns in turn, a pair each, of all its rows and vectors; the last step adds the partial sums in
+// the order of the invocations. The weights of a pair are read side by side and serve every vector: one row after the other, a vector alone
+// takes two to four times as long.
+
+struct Product {
+    device const uint*  w;
+    device const float* x;
+    uint                inputStride;   // floats between two vectors
+    device float*       y;
+    uint                stride;        // and between their results
+    uint                rows, held, columns, vectors, rounded;   // the last: 1, the results to BF16
+};
+
+template <class Rows, uint TILE_ROWS, uint VECTORS>
+inline void tile(Product a, uint3 group, uint me, threadgroup float* partial) {
+    const uint firstRow = group.x * TILE_ROWS, firstVector = group.y * VECTORS, pairs = a.columns / 2u;
+    const uint rows = min(TILE_ROWS, a.rows - firstRow), vectors = min(VECTORS, a.vectors - firstVector);
+    const Rows                weights(a.w, a.held, a.columns, firstRow);
+    device const float* const in = a.x + ulong(firstVector) * a.inputStride;
+    float                     sums[TILE_ROWS][VECTORS];
     for (uint r = 0u; r < TILE_ROWS; ++r)
-        for (uint v = 0u; v < TILE_VECTORS; ++v) sums[r][v] = 0.0f;
+        for (uint v = 0u; v < VECTORS; ++v) sums[r][v] = 0.0f;
     for (uint i = me; i < pairs; i += GROUP) {
-        float2 x[TILE_VECTORS];
-        for (uint v = 0u; v < TILE_VECTORS; ++v) {   // a tile at the edge computes its last vector and its last row again
-            device const float* const from = in + min(v, vectors - 1u) * a.columns + 2u * i;
+        float2 x[VECTORS];
+        for (uint v = 0u; v < VECTORS; ++v) {   // a tile at the edge computes its last vector and its last row again
+            device const float* const from = in + ulong(min(v, vectors - 1u)) * a.inputStride + 2u * i;
             x[v]                           = float2(from[0], from[1]);
         }
         for (uint r = 0u; r < TILE_ROWS; ++r) {
             const float2 w = weights.pair(min(r, rows - 1u), i);
-            for (uint v = 0u; v < TILE_VECTORS; ++v) sums[r][v] += w.x * x[v].x + w.y * x[v].y;
+            for (uint v = 0u; v < VECTORS; ++v) sums[r][v] += w.x * x[v].x + w.y * x[v].y;
         }
     }
     for (uint r = 0u; r < TILE_ROWS; ++r)
-        for (uint v = 0u; v < TILE_VECTORS; ++v) partial[(r * TILE_VECTORS + v) * GROUP + me] = sums[r][v];
+        for (uint v = 0u; v < VECTORS; ++v) partial[(r * VECTORS + v) * GROUP + me] = sums[r][v];
     threadgroup_barrier(mem_flags::mem_threadgroup);
-    const uint r = me / TILE_VECTORS, v = me % TILE_VECTORS;
-    if (me < TILE && r < rows && v < vectors) a.y[ulong(firstVector + v) * a.rows + firstRow + r] = gather(partial, me);
+    const uint r = me / VECTORS, v = me % VECTORS;
+    if (me < TILE_ROWS * VECTORS && r < rows && v < vectors) a.y[ulong(firstVector + v) * a.stride + firstRow + r] = stored(gather(partial, me), a.rounded);
 }
-KERNEL(matmatBf16, Matmat) {
-    threadgroup float partial[TILE * GROUP];
-    matmat<RowsBf16>(a, group, me, partial);
-}
-KERNEL(matmatFp8, Matmat) {
-    threadgroup float partial[TILE * GROUP];
-    matmat<RowsFp8>(a, group, me, partial);
-}
+
+struct Matvec {
+    device const uint*  flag;
+    device const uint*  w;
+    device const float* x;
+    device float*       y;
+    uint                rows, columns, rounded;
+};
+struct MatvecWhole {
+    device const uint*  flag;
+    device const uint*  w;
+    device const float* x;
+    device float*       y;
+    uint                rows, columns, rounded;
+    uint                held;   // rows of the matrix, of which the first `rows` are computed
+};
+// Several vectors. The shapes are those MetalContext.cpp declares: eight rows by four vectors, or four by eight where a weight takes time to decode.
+struct Shared {
+    device const uint*  flag;
+    device const uint*  w;
+    device const float* x;
+    uint                inputStride;
+    device float*       y;
+    uint                stride;
+    uint                rows, columns, vectors, rounded;
+};
+
+#define ALONE(name, Arguments, Rows, HELD)                                                                                \
+    KERNEL(name, Arguments) {                                                                                             \
+        threadgroup float partial[8u * GROUP];                                                                            \
+        if (stopped(a.flag)) return;                                                                                      \
+        tile<Rows, 8u, 1u>({a.w, a.x, a.columns, a.y, a.rows, a.rows, HELD, a.columns, 1u, a.rounded}, group, me, partial); \
+    }
+ALONE(matvecBf16, Matvec, RowsBf16, a.rows)
+ALONE(matvecFp8, Matvec, RowsFp8, a.rows)
+ALONE(matvecWhole8, MatvecWhole, RowsWhole8, a.held)
+ALONE(matvecWhole6, MatvecWhole, RowsWhole6, a.held)
+
+#define SHARED(name, Rows, TILE_ROWS, VECTORS)                                                                            \
+    KERNEL(name, Shared) {                                                                                                \
+        threadgroup float partial[TILE_ROWS * VECTORS * GROUP];                                                           \
+        if (stopped(a.flag)) return;                                                                                      \
+        tile<Rows, TILE_ROWS, VECTORS>({a.w, a.x, a.inputStride, a.y, a.stride, a.rows, a.rows, a.columns, a.vectors, a.rounded}, group, me, partial); \
+    }
+SHARED(sharedBf16, RowsBf16, 8u, 4u)
+SHARED(sharedFp8, RowsFp8, 8u, 4u)
+SHARED(sharedWhole8, RowsWhole8, 8u, 4u)
+SHARED(sharedWhole6, RowsWhole6, 8u, 4u)
+SHARED(wideFp8, RowsFp8, 4u, 8u)
+SHARED(wideWhole8, RowsWhole8, 4u, 8u)
+SHARED(wideWhole6, RowsWhole6, 4u, 8u)
 
 // --- Blocks of a GGUF file: one invocation per row, the sums of a block in the order of its shader --------------------
 

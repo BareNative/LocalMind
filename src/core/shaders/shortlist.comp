@@ -1,0 +1,66 @@
+// SPDX-License-Identifier: EUPL-1.2
+// Author: Ambroise Leclerc
+// Created: 2027-01-01
+//
+// LocalMind — shaders
+// Role: Lists the values that are near enough to the largest one: the tokens an answer may go on with, out of a whole vocabulary (docs/adr/0187).
+// Thread: GPU invocations (64 per workgroup) | Alloc: none
+// LLM: The list is in no order, and may hold a few values too many: the host sorts it and decides. A count above the room, or bit 31 of it (a value that is not finite), tells the host to read all the values. The loads of a loop come before what uses them (docs/adr/0115)
+
+#version 450
+layout(local_size_x = 64) in;
+layout(constant_id = 0) const uint HALTABLE = 0u;   // of a program that stops at its flag
+layout(std430, set = 0, binding = 1) buffer Work { uint s[]; };   // floats as their bits
+layout(push_constant) uniform Parameters {
+    uint pass;    // 0: clear; 1: the largest; 2: the list
+    uint count;
+    uint from;
+    uint to;      // the key of the largest, how many are listed, then `most` pairs of an index and a value
+    uint most;
+    float reach;  // how far below the largest a value may be
+} p;
+
+shared uint largest;
+const uint ahead = 16u;   // loads made together, so that the invocation waits once for them all
+
+// A value's bits in an order of unsigned integers, and back.
+uint key(uint bits) {
+    return (bits & 0x80000000u) != 0u ? ~bits : bits | 0x80000000u;
+}
+float valueOf(uint k) {
+    return uintBitsToFloat((k & 0x80000000u) != 0u ? k & 0x7FFFFFFFu : ~k);
+}
+
+void main() {
+    if (HALTABLE != 0u && s[0] != 0u) return;
+    if (p.pass == 0u) {
+        if (gl_GlobalInvocationID.x < 2u) s[p.to + gl_GlobalInvocationID.x] = 0u;
+        return;
+    }
+    const uint first = gl_GlobalInvocationID.x * ahead;
+    uint bits[ahead];
+    for (uint j = 0u; j < ahead; ++j) bits[j] = s[p.from + min(first + j, p.count - 1u)];
+    if (p.pass == 1u) {
+        if (gl_LocalInvocationID.x == 0u) largest = 0u;
+        barrier();
+        uint mine = 0u;
+        bool finite = true;
+        for (uint j = 0u; j < ahead; ++j) {   // the last value again past the end: it changes nothing
+            mine   = max(mine, key(bits[j]));
+            finite = finite && (bits[j] & 0x7F800000u) != 0x7F800000u;
+        }
+        atomicMax(largest, mine);
+        if (!finite) atomicOr(s[p.to + 1u], 0x80000000u);
+        barrier();
+        if (gl_LocalInvocationID.x == 0u) atomicMax(s[p.to], largest);
+        return;
+    }
+    const float best = valueOf(s[p.to]), least = best - p.reach - abs(best) * 1e-5;
+    for (uint j = 0u; j < ahead && first + j < p.count; ++j) {
+        if (!(uintBitsToFloat(bits[j]) >= least)) continue;
+        const uint place = atomicAdd(s[p.to + 1u], 1u) & 0x7FFFFFFFu;
+        if (place >= p.most) continue;
+        s[p.to + 2u + 2u * place] = first + j;
+        s[p.to + 3u + 2u * place] = bits[j];
+    }
+}

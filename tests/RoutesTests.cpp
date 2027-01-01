@@ -196,6 +196,9 @@ const Scenario fixture{"A recording made with a device cache replays without a G
             const auto outcome = routes::replay(text);
             std::printf("recorded routes: %s\n", outcome.toJson().dump().c_str());
             expect(outcome.differences == 0, "the policy decides what it decided then");
+            expect(outcome.all.lookups == outcome.lookups && outcome.all.misses == outcome.misses, "the bound is on the same lookups");
+            expect(outcome.all.optimalMisses == 98, "what an exhaustive search over every content of the five slots finds");
+            expect(outcome.generated.misses <= outcome.misses && outcome.generated.optimalMisses <= outcome.generated.misses, "in the answers too");
             expect(outcome.hits > 0 && outcome.misses > 0 && outcome.uploads > 0 && outcome.evictions > 0, "the device cache was hit, missed and replaced");
             expect(outcome.arenaRequests > 0 && outcome.arenaReads > 0 && outcome.arenaEvictions > 0 && outcome.arenaBytes > 0, "and so was the arena");
 
@@ -230,6 +233,43 @@ const Scenario fixture{"A recording made with a device cache replays without a G
                 }
                 expect(refused, "no recording, or one that does not fit its model");
             }
+        });
+    });
+}};
+
+const Scenario optimalBound{"A replay says how few experts the best cache would have missed", [] {
+    given("two slots and one expert per token, asked for in the order 0 1 2 0 1 2 0 as an answer, on a cache that keeps the first two", [] {
+        const auto recording = [](const std::string& kindOfUse, const std::string& between, const std::vector<int>& experts) {
+            std::string text = R"({"format":"localmind.routes","version":1,"model":{"layers":1,"experts":4,"expertsPerToken":1,"expertBytes":8},)"
+                               R"("cache":{"slots":2,"used":2,"drawn":0,"owners":[0,1]},"arena":{"slots":0,"used":0,"drawn":0,"experts":[]},"usage":[9,9,0,0],"prior":[],"recent":[],"aged":0,"extents":[]})" "\n";
+            for (std::size_t p = 0; p < experts.size(); ++p) {
+                const auto x = std::to_string(experts[p]);
+                if (p == 3) text += between;
+                text += "{\"e\":\"lookup\",\"p\":" + std::to_string(p) + ",\"l\":0,\"x\":[" + x + "],\"h\":[" + (experts[p] < 2 ? "0" : "") + "]}\n";
+                text += "{\"e\":\"use\",\"l\":0,\"x\":[" + x + "]" + kindOfUse + "}\n";
+            }
+            return text;
+        };
+        const std::vector<int> order{0, 1, 2, 0, 1, 2, 0};
+        then("the optimum found by hand is reported, for the whole recording and for the answer", [&] {
+            // 2 is missed twice whatever is kept: taking it for 1 at first would miss 1 instead.
+            const auto kept = routes::replay(recording(",\"recent\":true", "", {0, 1, 2, 2, 2, 0, 1}));
+            expect(kept.misses == 3 && kept.all.optimalMisses == 2, "three misses of the expert 2 become one, and one of the expert it replaced");
+            const auto outcome = routes::replay(recording(",\"recent\":true", "", order));
+            expect(outcome.misses == 2 && outcome.all.optimalMisses == 2, "the policy could not do better here");
+            expect(outcome.generated.lookups == 7 && outcome.generated.misses == 2 && outcome.generated.optimalMisses == 2, "every lookup belongs to the answer");
+        });
+        then("a prompt is no part of the answers", [&] {
+            const auto prompt = routes::replay(recording("", "", order));
+            expect(prompt.all.lookups == 7 && prompt.generated.lookups == 0, "nothing was generated");
+        });
+        then("the best cache keeps no expert that the policy will be given before it is needed", [&] {
+            const auto given = routes::replay(recording(",\"recent\":true", "{\"e\":\"resize\",\"n\":3}\n{\"e\":\"put\",\"k\":[2]}\n", {1, 0, 2, 2, 0, 1}));
+            expect(given.all.optimalMisses == 1, "2 is missed once: 0 and 1 stay until it is given");
+        });
+        then("the best cache loses its experts too when the cache is emptied", [&] {
+            const auto emptied = routes::replay(recording(",\"recent\":true", "{\"e\":\"forget\"}\n", order));
+            expect(emptied.all.optimalMisses == 4, "2, then each of the three once more, and the last 0 is still there");
         });
     });
 }};
@@ -293,6 +333,7 @@ const Scenario deviceRecording{"What the engine records on a device replays iden
                         const auto outcome       = routes::replay(text);
                         std::printf("routes on %s: %s\n", gpu.name.c_str(), outcome.toJson().dump().c_str());
                         expect(outcome.differences == 0 && outcome.hits > 0 && outcome.uploads > 0 && outcome.arenaReads > 0, "both caches, decision for decision");
+                        expect(outcome.generated.lookups > 0 && outcome.generated.lookups < outcome.lookups, "the tokens of the answer are told from those of the prompt");
                         expect(drafter == (text.find("\"e\":\"put\"") != std::string::npos), "experts put before they are asked for, with a profile only");
                         if (write != nullptr && !drafter && tested == 0) std::ofstream(write, std::ios::binary) << text;
                     }

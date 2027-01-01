@@ -71,7 +71,7 @@ The interface is currently in French.
 | Vulkan GPU engine: trunk and head in VRAM, expert cache filled on demand, missing experts computed by the CPU | works on Radeon (RADV), on a GeForce RTX 4060 Ti (Windows) and on an Apple M2 with 16 GB (MoltenVK), without expert cache on the last; not yet tried on Intel |
 | HIP engine for AMD cards, chosen with `--device-api hip` ([measurements](docs/inference/hip.md), in French) | optional, Linux only, built with `-DLOCALMIND_HIP=ON`; tried on a Radeon AI PRO R9700 alone; goes back to Vulkan, and says why, when it cannot run |
 | CUDA engine for NVIDIA cards, chosen with `--device-api cuda` ([measurements](docs/inference/cuda.md), in French) | optional, Linux and Windows, built with `-DLOCALMIND_CUDA=ON`; tried on a GeForce RTX 4060 Ti alone; goes back to Vulkan, and says why, when it cannot run |
-| Metal engine for Apple silicon, chosen with `--device-api metal` ([measurements](docs/inference/metal.md), in French) | built by default on macOS 15 and later; tried on an M2 alone; goes back to Vulkan, and says why, when it cannot run |
+| Metal engine for Apple silicon, the default there (`--device-api vulkan` for the other) ([measurements](docs/inference/metal.md), in French) | built by default on macOS 15 and later; tried on an M2 alone; goes back to Vulkan, and says why, when it cannot run |
 | Direct3D 12 engine for Windows, chosen with `--device-api d3d12` ([measurements](docs/inference/d3d12.md), in French) | built by default on Windows; tried on a GeForce RTX 4060 Ti alone; goes back to Vulkan, and says why, when it cannot run |
 | Multi-token prediction (MTP): three drafted tokens judged by the trunk | works; faster on the CPU, and with Vulkan on a graphics card that reads every expert in RAM; not loaded elsewhere ([ADR 0122](docs/adr/0122-charger-le-drafter-a-cote-d-une-carte-qui-lit-tous-les-experts.md), [ADR 0010](docs/adr/0010-charger-le-drafter-la-ou-il-accelere.md), [ADR 0025](docs/adr/0025-mtp-quand-la-carte-ne-garde-qu-une-partie-des-experts.md)) |
 | SSD tier: experts that do not fit in RAM read with direct I/O into a RAM arena ([ADR 0013](docs/adr/0013-lectures-directes-des-experts.md)) | works on Linux, Windows and macOS |
@@ -84,16 +84,17 @@ The interface is currently in French.
 ## Performance
 
 Measured on the development machine (Ryzen 9 3900X, 96 GiB of DDR4, Radeon AI PRO R9700 32 GB, Linux, RADV), Mistral 5
-Nano, 256 tokens at temperature 0 through the API, with the default settings of version 0.5 and the copy engines of the card (three runs each, 20 seconds after the model was ready):
+Nano, 256 tokens at temperature 0 through the API, with the default settings of version 0.6 and the copy engines of the card (three runs each, 20 seconds after the model was ready):
 
 | Prompt | First token | Generation (tokens/s) |
 | --- | --- | --- |
-| Prose, 2,077 tokens | 1.1 to 1.2 s | 87 to 89 |
-| Code, 2,077 tokens | 1.1 to 1.2 s | 84 to 86 |
-| Prose, 11,439 tokens | 5.5 to 5.6 s | 84 to 85 |
+| Prose, 2,077 tokens | 1.2 s | 92 to 93 |
+| Code, 2,077 tokens | 1.2 to 1.3 s | 97 to 100 |
+| Prose, 11,439 tokens | 5.4 to 6.0 s | 97 to 100 |
 
-The defaults round some matrices of the card to one byte per weight, which changes the answers; `--whole-trunk off` gives the
-values of the model back, at 59 to 68 tokens/s with version 0.4 ([ADR 0152](docs/adr/0152-arrondir-par-defaut-les-matrices-bf16-de-la-carte.md)).
+The defaults round some matrices of the card to six bits per weight, where the card has cooperative matrices for them, and to one byte elsewhere. This changes the answers;
+`--six-bit-trunk off` keeps one byte: 3 % faster to 14 % slower depending on the text, with answers a little closer to those of the model ([ADR 0175](docs/adr/0175-arrondir-sur-six-bits-par-defaut.md)).
+`--whole-trunk off` gives the values of the model back, at 59 to 68 tokens/s with version 0.4 ([ADR 0152](docs/adr/0152-arrondir-par-defaut-les-matrices-bf16-de-la-carte.md)).
 The CPU alone (12 cores) gives 3.0 to 3.2 tokens/s, and 3.3 to 3.8 with multi-token prediction.
 
 On a GeForce RTX 4060 Ti 16 GB, whose memory holds a sixth of the experts, a pass goes layer by layer with a single
@@ -110,7 +111,7 @@ Mistral 5 Nano, greedy generation. The runs differ in length and prompt: read th
 | --- | --- | --- |
 | Ryzen 9 3900X, 96 GiB, Radeon AI PRO R9700 32 GB (Linux) | 84 to 89 | 256 tokens, about 7,000 experts cached on the GPU, the others read from RAM |
 | Core i7-8700, 16 GB, GeForce RTX 4060 Ti 16 GB (Windows) | 3.6 | 100 tokens, about 2,300 experts cached on the GPU, the rest from RAM and SSD |
-| MacBook Air M2, 16 GB (macOS, MoltenVK) | 0.86 | 200 tokens, 5.8 GB of the trunk and head on the GPU, no expert cache |
+| MacBook Air M2, 16 GB (macOS, Metal) | 2.6 | 200 tokens, trunk and head on the GPU (4.3 GB, rounded to 8 bits), no expert cache |
 
 ## Getting started
 
@@ -163,7 +164,7 @@ build/localmind --run mistralai/NemoChonk-Nano-95B-A7B-Preview --image photo.jpg
 
 In headless mode the interface listens on the local machine only. For remote access, use an SSH tunnel or pass
 `--address 0.0.0.0 --allow-origin http://host:9002` (the interface has no authentication; the API does require a token,
-see below).
+see below). `--allow-origin` is the address the other machines write: the server answers under no other name but the local ones.
 
 Models are looked up in the Hugging Face cache (`~/.cache/huggingface/hub`) and in LocalMind's folder (`--models <dir>`
 or `LOCALMIND_MODELS`). An `HF_TOKEN` is passed on for gated repositories.

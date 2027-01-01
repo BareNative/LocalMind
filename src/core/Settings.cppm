@@ -35,6 +35,12 @@ inline constexpr std::uint32_t defaultDraftTokens   = 3;
 /// For the conversations left for another (docs/adr/0149): one of 100,000 tokens of Mistral 5 Nano takes about 600.
 inline constexpr std::uint32_t defaultKeptMiB = 1024;
 inline constexpr bool          defaultWholeTrunk = true;   // docs/adr/0152
+/// What drives the GPU when nobody chose: Metal on an Apple system, where its kernels support the chip (compute::preferredApi), Vulkan elsewhere (docs/adr/0192).
+#if defined(__APPLE__)
+inline constexpr const char* defaultDeviceApi = "metal";
+#else
+inline constexpr const char* defaultDeviceApi = "vulkan";
+#endif
 /// Tokens copied at once from an earlier passage: with the one they follow, a pass of eight, as many as share a read of the weights (docs/adr/0146).
 inline constexpr std::uint32_t mostRepeatTokens = 7;
 inline constexpr std::uint32_t maxRowsPerGroup      = 64;   // compute::maxRowsPerGroup
@@ -91,10 +97,10 @@ const std::vector<Setting>& all() {
         s.push_back({.id = "device", .label = "Périphérique de calcul", .description = "Le GPU qui garde le tronc et calcule ses produits, ou le processeur seul.",
                      .type = Type::device, .results = Results::tolerance, .part = Part::gpu, .fallback = {}, .needsGpu = true,
                      .flag = "device", .flagHelp = "cpu, or the Vulkan index of the adapter (default: the one the planner chose)"});
-        s.push_back({.id = "deviceApi", .label = "API du GPU", .description = "Ce qui pilote le GPU : Vulkan, CUDA pour une carte NVIDIA, HIP pour une carte AMD avec ROCm, Metal pour une puce Apple, ou Direct3D 12 sous Windows. Si l'API choisie ne peut pas, Vulkan calcule et la raison est affichée.",
-                     .type = Type::choice, .results = Results::tolerance, .part = Part::gpu, .fallback = "vulkan", .choices = {"vulkan", "cuda", "hip", "metal", "d3d12"}, .needsGpu = true,
+        s.push_back({.id = "deviceApi", .label = "API du GPU", .description = "Ce qui pilote le GPU : Vulkan, CUDA pour une carte NVIDIA, HIP pour une carte AMD avec ROCm, Metal pour une puce Apple, ou Direct3D 12 sous Windows. Sans choix : Metal sur une puce Apple qu'il sait employer, Vulkan ailleurs. Si l'API choisie ne peut pas, Vulkan calcule et la raison est affichée.",
+                     .type = Type::choice, .results = Results::tolerance, .part = Part::gpu, .fallback = defaultDeviceApi, .choices = {"vulkan", "cuda", "hip", "metal", "d3d12"}, .needsGpu = true,
                      .dependsOn = "device", .dependsOff = "cpu",
-                     .flag = "device-api", .flagHelp = "vulkan, cuda, hip, metal or d3d12: what drives the adapter (default: vulkan; the others fall back to it, and say why)"});
+                     .flag = "device-api", .flagHelp = "vulkan, cuda, hip, metal or d3d12: what drives the adapter (default: metal on an Apple chip, vulkan elsewhere; the others fall back to vulkan, and say why)"});
         s.push_back({.id = "rowsPerGroup", .label = "Lignes par groupe du GPU", .description = "Lignes d'une matrice que Vulkan confie à un groupe de travail du GPU. Peu de lignes occupent mieux une grande carte, beaucoup ménagent sa mémoire. 0 : le choix de LocalMind.",
                      .type = Type::integer, .results = Results::tolerance, .part = Part::gpu, .fallback = 0, .minimum = 0, .maximum = static_cast<double>(maxRowsPerGroup), .needsGpu = true,
                      .dependsOn = "device", .dependsOff = "cpu",
@@ -117,7 +123,7 @@ const std::vector<Setting>& all() {
                      .type = Type::choice, .results = Results::tolerance, .part = Part::gpu, .fallback = "auto", .choices = {"auto", "processor", "link"}, .needsGpu = true, .needsExperts = true,
                      .dependsOn = "device", .dependsOff = "cpu",
                      .flag = "missing-experts", .flagHelp = "auto, processor or link: what computes the experts the adapter lacks during a\n generation (link: the adapter, from the expert arena; default: measured at load)"});
-        s.push_back({.id = "contextTokens", .label = "Taille du contexte", .description = "Tokens que le placement prévoit pour le cache d'attention : un plus grand contexte laisse moins de place aux poids.",
+        s.push_back({.id = "contextTokens", .label = "Taille du contexte", .description = "Tokens que le placement prévoit pour le cache d'attention : un plus grand contexte laisse moins de place aux poids. Au-delà, une conversation continue bien plus lentement. Sans choix, Mistral 5 Nano en garde plus si la carte a de la place.",
                      .type = Type::integer, .results = Results::tolerance, .part = Part::ram, .fallback = static_cast<double>(defaultContextTokens), .minimum = 1024, .maximum = 1048576, .unit = "tokens",
                      .flag = "context", .flagHelp = "tokens of context the placement plans for"});
         s.push_back({.id = "keptMiB", .label = "Conversations gardées", .description = "Mémoire vive où garder l'état des conversations quittées pour une autre, afin de les reprendre sans les relire. 0 : aucune. Jamais plus du quart de la mémoire libre.",
@@ -127,7 +133,7 @@ const std::vector<Setting>& all() {
         s.push_back({.id = "promptChunk", .label = "Lot de lecture du prompt", .description = "Tokens du prompt traités ensemble, couche par couche. 1 : un par un. 0 : le choix de LocalMind.",
                      .type = Type::integer, .part = Part::cpu, .fallback = static_cast<double>(defaultPromptChunk), .minimum = 0, .maximum = static_cast<double>(maxPromptChunk), .unit = "tokens", .reload = false,
                      .flag = "prompt-chunk", .flagHelp = "tokens of the prompt processed together (1: one by one; 0: what LocalMind chooses)",
-                     .use = Use::prompt, .tries = {8, 128}});
+                     .use = Use::prompt, .tries = {8, 128, 1024, 2048}});
         s.push_back({.id = "mtp", .label = "Prédiction multi-tokens", .description = "Une petite tête propose les tokens suivants, que le modèle vérifie en une passe. auto : selon le placement.",
                      .type = Type::choice, .results = Results::tolerance, .part = Part::cpu, .fallback = "auto", .choices = {"auto", "on", "off"}, .needsDrafter = true,
                      .flag = "mtp", .flagHelp = "multi-token prediction: auto, on or off (default: as the placement plan says)",
@@ -158,6 +164,10 @@ const std::vector<Setting>& all() {
         s.push_back({.id = "wholeTrunk", .label = "Attention et tête sur un octet", .description = "Arrondir sur la carte les matrices que le modèle garde en BF16 : la moitié de la place, une génération plus rapide, des réponses un peu différentes. Désactivé : les valeurs du modèle.",
                      .type = Type::boolean, .results = Results::different, .part = Part::vram, .fallback = defaultWholeTrunk, .needsGpu = true, .needsExperts = true,
                      .flag = "whole-trunk", .flagHelp = "on or off: round the BF16 matrices of the trunk to one byte per weight on the device (Vulkan; faster, the outputs differ; default: on)"});
+        s.push_back({.id = "sixBitTrunk", .label = "Attention et tête sur six bits", .description = "Arrondir ces mêmes matrices sur six bits au lieu de huit : une génération plus rapide encore, des réponses un peu plus éloignées de celles du modèle. Demande le réglage précédent. auto : si la carte lit aussi les prompts de cette façon.",
+                     .type = Type::choice, .results = Results::different, .part = Part::vram, .fallback = "auto", .choices = {"auto", "on", "off"}, .needsGpu = true, .needsExperts = true,
+                     .dependsOn = "wholeTrunk", .dependsOff = false,
+                     .flag = "six-bit-trunk", .flagHelp = "auto, on or off: with --whole-trunk, round these matrices to six bits per weight instead of eight\n (Vulkan; faster again, the outputs differ more; default: where the adapter has cooperative matrices for them)"});
         s.push_back({.id = "pairedExperts", .label = "Experts décodés ensemble", .description = "Pendant la lecture d'un prompt, décoder les poids des experts plusieurs à la fois sur le GPU : plus rapide sur certaines cartes, plus lent ou impossible sur d'autres. auto : mesuré au chargement.",
                      .type = Type::choice, .part = Part::gpu, .fallback = "auto", .choices = {"auto", "on", "off"}, .needsGpu = true, .needsExperts = true,
                      .dependsOn = "device", .dependsOff = "cpu",

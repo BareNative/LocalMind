@@ -420,13 +420,19 @@ WeightSummary summarize(const std::vector<Tensor>& tensors, const Architecture& 
         // What it takes once loaded: a scaled matrix holds one byte per weight and one per 32 inputs; its scales are in them.
         const bool          packs   = t.dtype == DType::bf16 && endsWith(t.name, ".weight") && scaled.contains(std::string_view(t.name).substr(0, t.name.size() - 7));
         const std::uint64_t compact = packs ? n + n / 32 : (endsWith(t.name, "qscale_weight") ? 0 : t.size);
+        // As NemoChonk::upload(): blocks of 32 weights of a row share a scale.
+        const bool          rounds  = architecture.family == Family::nemochonk && !packs && t.dtype == DType::bf16 && endsWith(t.name, ".weight") && t.shape.size() == 2 && t.shape[1] % 32 == 0;
         switch (classify(t, architecture.family)) {
         case WeightClass::trunk: {
             s.trunkBytes += t.size;
+            if (rounds) s.trunkRoundableBytes += t.size;
             s.trunkCompactBytes += compact;
             break;
         }
-        case WeightClass::head: s.headBytes += t.size; break;
+        case WeightClass::head:
+            s.headBytes += t.size;
+            if (rounds) s.headRoundableBytes += t.size;
+            break;
         case WeightClass::embedding: s.embeddingBytes += t.size; break;
         case WeightClass::vision: s.visionBytes += t.size; break;
         case WeightClass::drafterTrunk: s.drafterTrunkBytes += t.size, s.drafterTrunkCompactBytes += compact; break;

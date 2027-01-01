@@ -46,6 +46,7 @@ import lm.metal;
 import lm.hw;
 import lm.insight;
 import lm.routes;
+import lm.settings;
 import lm.tokenizer;
 
 using namespace webfront::bdd;
@@ -238,6 +239,62 @@ void everyReading(const lm::model::ModelInfo& info, const Adapter& gpu) {
     expect(generate(*drafting, "When is the library open?") == generate(*cpu, "When is the library open?"), "with multi-token prediction, the same generation");
 }
 
+/// LOCALMIND_COURIER as asked, until the end of the scope.
+class Courier {
+public:
+    explicit Courier(const char* wanted) {
+        if (const char* const value = std::getenv(name)) given = value;
+        set(wanted);
+    }
+    ~Courier() { set(given.c_str()); }
+    Courier(const Courier&)            = delete;
+    Courier& operator=(const Courier&) = delete;
+
+private:
+    static constexpr const char* name = "LOCALMIND_COURIER";
+    std::string                  given;
+
+    static void set(const char* value) {
+#if defined(_WIN32)
+        ::_putenv_s(name, value);
+#else
+        ::setenv(name, value, 1);
+#endif
+    }
+};
+
+/// Threads of the processor copy the experts the cache lacks into the memory of the device while it computes (docs/adr/0174). The places they
+/// are copied to serve again and again: a program that read one too early would compute the expert that was there before.
+void expertsCarried(const lm::model::ModelInfo& info, const Adapter& gpu) {
+    lm::engine::LoadOptions options;
+    options.gpu            = gpu.vulkanIndex;
+    options.deviceApi      = gpu.api;
+    const auto   whole     = loadAsAsked(info, options);
+    const auto   ids       = whole->tokenizer().encode("A library opens at nine and closes at five; a book is lent for three weeks and renewed once.");
+    const Logits reference = feed(*whole, ids);
+    whole->reset();
+    const auto together    = whole->forwardMany(std::span(ids).first(4));
+    options.deviceExperts    = 5;
+    options.missingExperts   = lm::engine::MissingExperts::inPlace;
+    options.expertArenaBytes = std::uint64_t{1} << 24;
+    for (const char* const wanted : {"0", "1"}) {
+        const Courier courier(wanted);
+        const auto    engine = loadAsAsked(info, options);
+        const auto    told   = engine->description();
+        if (!told["expertArenaFromDriver"].asBool(false)) return;   // the processor computes them
+        const bool carries = told["carriesExperts"].asBool(false);
+        expect(!carries || *wanted == '1', "no thread copies them when told not to");
+        std::printf("%s: LOCALMIND_COURIER=%s, %s\n", gpu.name.c_str(), wanted, carries ? "threads copy the experts" : "the device reads them");
+        for (int again = 0; again < 4; ++again) {
+            engine->reset();
+            expect(feed(*engine, ids) == reference, "one token at a time, the logits of a cache that holds every expert");
+            engine->reset();
+            expect(engine->forwardMany(std::span(ids).first(4)) == together, "and four tokens together");
+        }
+        expect(engine->stats().expertMisses > 0, "experts were missing");
+    }
+}
+
 /// The device computes the experts its cache lacks, read in the expert arena: the logits are then those of a cache
 /// that holds them all, bit for bit, whatever its size and that of the arena.
 void missingOnTheDevice(const lm::model::ModelInfo& info, const Adapter& gpu) {
@@ -301,6 +358,14 @@ void missingOnTheDevice(const lm::model::ModelInfo& info, const Adapter& gpu) {
         }
         fresh->reset();   // the figures start over: what warm() read is not counted
         expect(feed(*fresh, ids) == reference && fresh->stats().expertReads > 0 && fresh->stats().ssdReads == 0, "a first use reads no expert from the storage");
+        // A request that does not wait for that brings them in itself, before its prompt and beside its answer (docs/adr/0169).
+        const auto hurried = loadAsAsked(info, options);
+        expect(generate(*hurried, "When is the library open?") == generate(*fresh, "When is the library open?"), "asked before the memories are full, the same answer");
+        expect(hurried->stats().cacheUsed == hurried->stats().cacheSlots, "and the cache of the device is full after it");
+        while (hurried->warm(5)) {
+        }
+        hurried->reset();
+        expect(feed(*hurried, ids) == reference && hurried->stats().ssdReads == 0, "what was left comes in afterwards");
         options.expertArenaBytes = 1;
         expect(!loadAsAsked(info, options)->warm(5), "unless the two memories cannot hold them all");
         options.expertArenaBytes = every;
@@ -315,12 +380,15 @@ void missingOnTheDevice(const lm::model::ModelInfo& info, const Adapter& gpu) {
         options.missingExperts       = MissingExperts::inPlace;
         options.expertArenaForDevice = true;
         const auto less              = loadAsAsked(info, options);
-        expect(less->description()["expertArenaFromDriver"].asBool(false) && less->description()["expertArenaSlots"].asInt() < bounded->description()["expertArenaSlots"].asInt(), "with a little less room, a smaller arena");
-        expect(feed(*less, ids) == reference, "and the same logits again");
+        expect(feed(*less, ids) == reference, "with a little less room, the same logits again");
+        // The other programs may leave less than that, or nothing on a machine with one memory for all: the arena is then in that of the process.
+        const bool shared = less->description()["expertArenaFromDriver"].asBool(false);
+        if (!shared && lm::hw::sharedLeft(gpu.vulkanIndex) < options.deviceHostBytes) std::printf("the other programs leave too little memory to share with %s\n", gpu.name.c_str());
+        else expect(shared && less->description()["expertArenaSlots"].asInt() < bounded->description()["expertArenaSlots"].asInt(), "and a smaller arena");
         options.drafter = options.drafterIfInPlace = true;
         const auto drafting = [&] { return loadAsAsked(info, options)->description(); };
         // The arena takes what the other programs leave at that moment: with less than a moment ago, the drafter may rightly go.
-        if (const auto told = drafting(); told["expertArenaSlots"].asInt() >= less->description()["expertArenaSlots"].asInt())
+        if (const auto told = drafting(); shared && told["expertArenaFromDriver"].asBool(false) && told["expertArenaSlots"].asInt() >= less->description()["expertArenaSlots"].asInt())
             expect(told["drafter"].asBool(false), "a drafter nobody asked for stays while the cache holds many more experts than the arena lacks");
         else std::printf("the memory shared with %s shrank meanwhile\n", gpu.name.c_str());
         options.deviceHostBytes = 8 * 8192;
@@ -453,6 +521,28 @@ void passesOfSeveralTokens(const lm::model::ModelInfo& info, const Adapter& gpu)
         const auto all = greedy(*engine, 3, true);
         expect(all.first == plain && all.second > 0, "the generation is the same when every proposal is judged");
         expect(greedy(*engine, 3, false).first == plain, "and when only those likely to be right are");
+        // The best scores alone, or all of them: the same tokens, whether few are near the best one or too many for the list.
+        std::uint64_t listed = 0;
+        for (const float temperature : {0.0F, 0.02F, 1.0F}) {
+            const auto drawn = [&](bool wholeScores) {
+                lm::engine::SamplingOptions sampling;
+                sampling.temperature   = temperature;
+                sampling.seed          = 5;
+                sampling.maxTokens     = 16;
+                sampling.draftTokens   = 3;
+                sampling.draftUnlikely = true;
+                sampling.wholeScores   = wholeScores;
+                std::vector<std::int32_t> ids;
+                sampling.chosen = [&](std::int32_t id) { ids.push_back(id); };
+                engine->reset();
+                const auto stats = engine->generate({{"user", "When is the library open?"}}, sampling, [](const lm::engine::TokenEvent&) { return true; });
+                return std::make_pair(ids, stats.listedScores);
+            };
+            const auto whole = drawn(true), best = drawn(false);
+            expect(whole.first == best.first && whole.second == 0, "what is drawn from the best scores is what all of them give");
+            listed += best.second;
+        }
+        expect(listed > 0 || !told["drafterOnDevice"].asBool(false) || engine->description()["backend"].asString() != "vulkan", "and some were drawn that way");
         const auto copying = [&](std::uint32_t most) {
             lm::engine::SamplingOptions sampling;
             sampling.temperature  = 0;
@@ -585,6 +675,8 @@ void promptsByGroups(const lm::model::ModelInfo& info, const Adapter& gpu) {
         // Stopped between two layers of its only chunk: the conversation before it is still there.
         engine->reset();
         engine->setPromptChunk(0);
+        while (engine->warm(64)) {   // a request that has caches to fill asks more often whether to stop
+        }
         (void)ask(*engine, text);
         int        left    = 3;   // the first is asked before the chunk
         const auto stopped = ask(*engine, text + "And then? " + text, [&left] { return --left <= 0; });
@@ -594,7 +686,9 @@ void promptsByGroups(const lm::model::ModelInfo& info, const Adapter& gpu) {
     }
     // The few tokens that would be left after a whole chunk are read with it: the engine asks whether to stop as often as for any prompt of one chunk.
     {
-        const auto        engine = loadAsAsked(info, options);
+        const auto engine = loadAsAsked(info, options);
+        while (engine->warm(64)) {   // likewise
+        }
         const std::size_t room   = static_cast<std::size_t>(engine->description()["groupedTokens"].asInt());
         const std::size_t around = ask(*engine, "a").promptTokens - 1, few = 100;   // a token for each letter, and those of the format
         const auto        asked  = [&](std::size_t tokens, std::size_t chunk) {   // `tokens` before the last, which is read alone
@@ -615,7 +709,13 @@ void promptsByGroups(const lm::model::ModelInfo& info, const Adapter& gpu) {
     options.drafter       = true;
     options.deviceExperts = 11;
     const auto drafting   = loadAsAsked(info, options);
-    expect(drafting->description()["groupedTokens"].asInt() > 0 && drafting->description()["drafter"].asBool(false), "a drafter beside the prompts by groups");
+    expect(drafting->description()["drafter"].asBool(false), "a drafter that was asked for");
+    if (drafting->description()["groupedTokens"].asInt() == 0) {   // the other programs may have taken that room since: nobody has it then
+        options.drafter = false;
+        expect(loadAsAsked(info, options)->description()["groupedTokens"].asInt() == 0, "beside the prompts by groups, unless the memory of the device has gone meanwhile");
+        std::printf("the memory of %s shrank meanwhile\n", gpu.name.c_str());
+        return;
+    }
     const auto proposed = [&](std::size_t chunk) {
         expect(after(*drafting, chunk) == reference, "the bits of the trunk do not depend on the drafter");
         std::vector<std::vector<std::int32_t>> all;
@@ -681,6 +781,12 @@ const Scenario missingExpertsOnGpu{"A GPU that computes the experts its cache la
     });
 }};
 
+const Scenario carriedExpertsOnGpu{"Experts that threads copy while a GPU computes give the tokens of those it reads itself", [] {
+    given("every Vulkan adapter and a NemoChonk checkpoint of random weights", [&] {
+        then("the logits are the same bits, one token at a time and several together", [&] { onEveryAdapter(expertsCarried); });
+    });
+}};
+
 const Scenario programsAheadOnGpu{"A GPU program recorded before its token is known gives the same tokens", [] {
     given("every Vulkan adapter and a NemoChonk checkpoint of random weights", [&] {
         then("it follows the token it was made for, and is left aside when the conversation changes", [&] { onEveryAdapter(programsRecordedAhead); });
@@ -696,6 +802,42 @@ const Scenario passesOnGpu{"A GPU gives the tokens it judges together the logits
 const Scenario groupedPromptsOnGpu{"A GPU that computes every expert of a prompt gives the same bits whatever the chunks and the cache", [] {
     given("every Vulkan adapter and a NemoChonk checkpoint of random weights", [&] {
         then("the chunks, the size of the cache and a cancelled reading change nothing to what follows", [&] { onEveryAdapter(promptsByGroups); });
+    });
+}};
+
+const Scenario positionsOnGpu{"A GPU keeps as many positions of the attention as its memory affords", [] {
+    given("a model that reads 131,072 positions, on each GPU", [] {
+        then("a device with room keeps more than the usual number, unless told otherwise", [] {
+            const tiny::Checkpoint checkpoint{tiny::Shape{.maxPositions = 131072}};
+            const auto             info = checkpoint.info();
+            bool                   some = false;
+            for (const auto& gpu : adapters()) {
+                if (gpu.kind == lm::hw::GpuKind::software && std::getenv("LOCALMIND_TEST_SOFTWARE_GPU") == nullptr) continue;
+                lm::engine::LoadOptions options;
+                options.gpu            = gpu.vulkanIndex;
+                options.deviceApi      = gpu.api;
+                options.devicePrograms = true;
+                const auto kept         = [&](const lm::engine::LoadOptions& with) { return loadAsAsked(info, with)->description()["cachePositions"].asInt(); };
+                options.vramBudgetBytes = std::uint64_t{1} << 30;   // the same on every machine: what the model takes of it is small
+                const auto roomy        = loadAsAsked(info, options)->description();
+                if (roomy["attentionsOnDevice"].asInt() == 0) continue;   // a device without these programs
+                some = true;
+                std::printf("GPU positions on %s: %lld when nobody chose\n", gpu.name.c_str(), static_cast<long long>(roomy["cachePositions"].asInt()));
+                expect(roomy["cachePositions"].asInt() == 131072, "with room for all of them, all of them");
+                auto tight            = options;
+                tight.vramBudgetBytes = static_cast<std::uint64_t>(roomy["matrixBytes"].asNumber()) + (std::uint64_t{48} << 20);
+                expect(kept(tight) == 32768, "with little room, no more than usual");
+                lm::settings::Values asked;
+                asked.set("contextTokens", 65536);
+                auto told = options;
+                lm::engine::apply(asked, told);
+                expect(kept(told) == 65536, "the context that was asked for wins");
+                asked.set("contextTokens", 2048);
+                lm::engine::apply(asked, told);
+                expect(kept(told) == 32768, "but a short one never makes the device forget what it keeps by default");
+            }
+            if (!some) skip("no device with the programs of the attention");
+        });
     });
 }};
 
@@ -720,6 +862,9 @@ const Scenario apiFallback{"An engine asked for an API that cannot run computes 
             options.gpu       = gpu.vulkanIndex;
             const auto vulkan = lm::engine::load(info, options);
             expect(vulkan->description()["deviceFallback"].asString().empty(), "nothing to say of an engine asked for Vulkan");
+            const auto preferred = lm::compute::preferredApi(gpu.vulkanIndex), native = lm::compute::Api::metal;
+            const auto shown     = lm::compute::nativeApis(gpu.vulkanIndex);
+            expect(preferred == (std::ranges::find(shown, native) != shown.end() ? native : lm::compute::Api::vulkan), "without a choice, Metal where it drives the chip and Vulkan elsewhere");
             const auto ids = vulkan->tokenizer().encode("A library opens at nine.");
             const auto one = feed(*vulkan, ids);
             for (const auto api : {lm::compute::Api::hip, lm::compute::Api::metal, lm::compute::Api::cuda, lm::compute::Api::d3d12}) {

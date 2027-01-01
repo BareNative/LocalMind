@@ -39,12 +39,39 @@ import lm.openai;
 import lm.plan;
 import lm.settings;
 import lm.tokenizer;
+import lm.trials;
 import lm.util;
 
 using namespace webfront::bdd;
 using lm::Json;
 
 namespace {
+const Scenario twoWaysTimed{"Two ways of doing the same thing are timed against each other", [] {
+    given("durations made up for each call", [&] {
+        then("the best of each counts once the rounds agree, and the first round does not", [&] {
+            int        calls  = 0;
+            const auto steady = lm::trials::against([&] { return ++calls == 1 ? 0.1 : 2.0; }, [] { return 3.0; });
+            expect(steady.first == 2.0 && steady.second == 3.0, "what the first round took is forgotten, even when it is less");
+            expect(steady.settled && steady.rounds == 4, "a round gives the times, three more confirm them");
+        });
+        then("a machine whose clocks rise is waited for", [&] {
+            double     slow   = 16;
+            const auto rising = lm::trials::against([&] { return slow = std::max(1.0, slow / 2); }, [&] { return 2 * slow; });
+            expect(rising.settled && rising.first == 1.0 && rising.second == 2.0, "the times are those of the clocks it reached");
+        });
+        then("a machine that never agrees with itself is left after sixteen rounds", [&] {
+            int        calls  = 0;
+            const auto uneven = lm::trials::against([&] { return ++calls % 2 == 0 ? 1.0 : 2.0; }, [] { return 1.0; });
+            expect(!uneven.settled && uneven.rounds == 16 && uneven.first == 1.0, "with the best of them, and it is said");
+        });
+        then("neither way always goes first", [&] {
+            std::string order;
+            (void)lm::trials::against([&] { return order += 'a', 1.0; }, [&] { return order += 'b', 1.0; });
+            expect(order == "ababbaabba", "the order is reversed from one round to the next");
+        });
+    });
+}};
+
 const Scenario jsonDocuments{"JSON documents", [] {
     given("a JSON text with arrays, nested objects and escaped characters", [&] {
         then("it reads back the values it holds, writes the same text again and refuses malformed input", [&] {
@@ -372,6 +399,61 @@ const Scenario expertComputeRate{"The planner counts the time the processor take
     });
 }};
 
+const Scenario unifiedRoundedTrunk{"On a unified memory the plan counts the trunk as the device rounds it", [] {
+    given("an Apple-like machine, and a trunk and a head of which most is in BF16", [&] {
+        constexpr std::uint64_t GiB = std::uint64_t{1} << 30;
+        auto                    info = nano();
+        info.weights.trunkRoundableBytes = info.weights.trunkCompactBytes / 2;
+        info.weights.headRoundableBytes  = info.weights.headBytes;
+        const std::uint64_t whole = info.weights.trunkCompactBytes + info.weights.headBytes, roundable = info.weights.trunkRoundableBytes + info.weights.headRoundableBytes;
+        lm::plan::Machine   machine;
+        machine.hasGpu = true, machine.unified = true, machine.vramBytes = machine.ramBytes = 64 * GiB;
+        machine.ramGBps = 75, machine.gpuGBps = 110, machine.ssdGBps = 3, machine.expertGBps = 5;
+        const auto matrices = [](const lm::plan::Plan& plan) {
+            std::uint64_t bytes = 0;
+            for (const auto& a : plan.allocations)
+                if (a.tier == lm::plan::Tier::vram && (a.what.starts_with("Tronc") || a.what.starts_with("Tête de sortie"))) bytes += a.bytes;
+            return bytes;
+        };
+        then("each matrix takes its codes and a byte of scale for 32 weights, or what the model stores when nothing rounds it", [&] {
+            const auto held = [&](unsigned bits) { return matrices(lm::plan::place(info, machine, {.deviceTrunkBits = bits})); };
+            expect(held(0) == whole, "as stored");
+            expect(held(8) == whole - roundable + roundable / 2 + roundable / 64, "on eight bits");
+            expect(held(6) == whole - roundable + roundable / 2 * 6 / 8 + roundable / 64, "on six");
+            auto discrete = machine;
+            discrete.unified = false;
+            expect(matrices(lm::plan::place(info, discrete, {.deviceTrunkBits = 8})) == whole, "a card with its own memory is counted as before");
+        });
+        then("where the trunk lacks room, the reserve of the system and the arena shrink for it, and the budget is kept", [&] {
+            machine.vramBytes = machine.ramBytes = 6 * GiB;
+            const auto stored = lm::plan::place(info, machine, {.deviceTrunkBits = 0}), tight = lm::plan::place(info, machine, {.deviceTrunkBits = 6});
+            expect(!stored.fits && tight.fits, "only the rounded trunk fits");
+            expect(!tight.embeddingsHeld && tight.expertsRam > 0, "beside a small arena, the table of embeddings in its file");
+            expect(tight.vramBytes + tight.ramBytes <= tight.ramBudget, "within what the plan may use");
+            expect(tight.ramBudget <= machine.ramBytes - GiB / 2, "half a GiB at least is left to the system");
+            expect(tight.tokensPerSecond > stored.tokensPerSecond, "and it is said to be faster");
+            const auto limited = lm::plan::place(info, machine, {.vramLimitBytes = GiB, .deviceTrunkBits = 6});
+            expect(limited.vramBytes <= GiB && limited.vramBudget <= GiB, "a limit of the caller is kept");
+            machine.vramBytes = machine.ramBytes = GiB;
+            const auto none = lm::plan::place(info, machine, {.deviceTrunkBits = 6});
+            expect(!none.fits && none.vramBytes + none.ramBytes <= std::max(none.ramBudget, none.ramBytes), "a machine with nothing left is said not to fit");
+        });
+        then("the settings say what the device will round", [&] {
+            const auto bits = [](const char* values) {
+                lm::plan::Request request;
+                lm::settings::Values chosen;
+                const auto json = lm::Json::parse(values);
+                for (const char* id : {"deviceApi", "wholeTrunk", "sixBitTrunk"})
+                    if (!json[id].isNull()) chosen.set(id, json[id]);
+                lm::plan::apply(chosen, request);
+                return request.deviceTrunkBits;
+            };
+            expect(bits("{}") == 8 && bits(R"({"sixBitTrunk":"on"})") == 6, "eight bits unless six are asked for");
+            expect(bits(R"({"wholeTrunk":false,"sixBitTrunk":"on"})") == 0 && bits(R"({"deviceApi":"metal"})") == 8 && bits(R"({"deviceApi":"cuda"})") == 0, "none without the setting, nor through an API without these products");
+        });
+    });
+}};
+
 const Scenario unifiedPartialTrunk{"On a unified memory a trunk too large for it still goes to the device as far as it fits", [] {
     given("an Apple-like machine whose available memory is smaller than the trunk and head of Mistral 5 Nano", [&] {
         then("the device takes what fits beside a small expert arena, within the budget the engine is given", [&] {
@@ -389,7 +471,7 @@ const Scenario unifiedPartialTrunk{"On a unified memory a trunk too large for it
             expect(device > 2 * GiB, "most of what is left goes to the device");
             expect(arena <= GiB && plan.expertsRam > 0, "the arena is kept small");
             // What the application gives the engine is the budget less the host's share (deviceLimit in Api.cpp).
-            expect(device + info.weights.embeddingBytes + arena <= plan.ramBudget, "the engine's cap holds the planned part");
+            expect(!plan.embeddingsHeld && device + arena <= plan.ramBudget, "the engine's cap holds the planned part, and the table of embeddings stays in its file");
             expect(plan.bytesPerTokenVram > 0, "and it is read from the device");
 
             // With room for the whole trunk, the arena still comes before the device's cache of experts.
