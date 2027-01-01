@@ -628,7 +628,8 @@ void conversationsShared(const lm::model::ModelInfo& info, const Adapter& gpu) {
         const auto stats  = engine->stats();
         std::printf("%s: %zu passes of several conversations, %llu recorded ahead, %llu experts missed\n", gpu.name.c_str(), shared, static_cast<unsigned long long>(stats.programsAhead), static_cast<unsigned long long>(stats.expertMisses));
         expect(stats.programsAhead > 5 || shared == 0 || slots == 0, "where experts are missing, the next pass is recorded while one is computed");
-        expect(shared > 20 || !engine->description()["drafterOnDevice"].asBool(false), "the device takes them together");
+        // Metal rounds the norms in its own way: the scores are not computed in the pass, and the conversations go one after the other.
+        expect(shared > 20 || gpu.api != lm::compute::Api::vulkan || !engine->description()["drafterOnDevice"].asBool(false), "the device takes them together");
     }
 }
 

@@ -20,7 +20,7 @@ vont à l'état de sa conversation :
 
 **La passe suivante est enregistrée pendant le calcul** quand chaque conversation lit un jeton : elle est alors connue d'avance.
 
-Quand la carte ne peut pas les prendre ensemble (mémoire de calcul trop petite, drafter sur le processeur, conversation plus longue que ses positions), `forwardTogether` ne lit rien et
+Quand la carte ne peut pas les prendre ensemble (mémoire de calcul trop petite, drafter sur le processeur, conversation plus longue que ses positions, normes arrondies autrement comme sous Metal), `forwardTogether` ne lit rien et
 le dit : l'appelant les fait passer l'une après l'autre.
 
 ## Mesures
