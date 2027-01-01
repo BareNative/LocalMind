@@ -123,6 +123,30 @@ processeur n'a pas les bits de la carte, et ce qui décide du partage bouge entr
 Avec les deux, deux binaires qui ne changent aucun bit rendent le même texte et manquent les mêmes experts. C'est le contrôle à faire pour une reprise du
 moteur qui prétend ne rien changer.
 
+## Chronométrer chaque étape d'un programme Vulkan
+
+`LOCALMIND_STEP_TIMES=1` lit l'horloge de la carte avant et après chaque lancement, et écrit un tableau sur la sortie d'erreur quand le modèle se ferme ([ADR 0188](../adr/0188-chronometrer-chaque-etape-sur-demande.md)) :
+
+```
+LOCALMIND_STEP_TIMES=1 localmind --run <owner/name> --prompt "…" --temperature 0 --max-tokens 200 --mtp on
+```
+
+Deux tableaux, par programme : les passes d'une réponse, puis le reste (prompt, brouillon). Chaque ligne est une sorte de lancement :
+
+| Colonne | Ce qu'elle dit |
+|---|---|
+| `launches` | combien par programme |
+| `busy us` | pendant combien de temps au moins un d'eux tournait |
+| `alone us` | la part de ce temps où rien d'autre ne tournait |
+| `empty us` | pendant combien de temps la carte ne faisait rien avant qu'un d'eux commence |
+| `GB/s` | les poids lus par seconde de `busy` |
+
+Des lancements se recouvrent : les `busy` ne s'additionnent pas. Seuls les `alone`, le temps à plusieurs et le temps vide font la durée du programme. Un petit produit lancé avec un grand a donc un débit très bas qui ne veut rien dire : c'est le groupe qu'il faut regarder. Les experts d'une passe n'ont pas de débit : la carte seule sait combien elle en a calculé.
+
+Vulkan ne promet pas que l'horloge de début attende la barrière qui précède : RADV le fait. Le rapport compte les lancements qui semblent partir trop tôt ; s'il en signale, `busy` contient une part d'attente sur ce pilote.
+
+**Ces horloges ralentissent la génération** d'environ 11 % sur la Radeon AI PRO R9700 : aucune vitesse ne se publie depuis une telle course.
+
 ## Mesurer un noyau : poids dans le cache, et hors du cache
 
 Un modèle lit chaque matrice une fois par jeton, bien après que les caches l'ont oubliée. Une sonde qui répète le même produit lit au

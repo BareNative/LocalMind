@@ -72,6 +72,7 @@ target_sources(localmind_core
         src/core/Trials.cppm
         src/core/Util.cppm
         src/core/Timeline.cppm
+        src/core/StepTimes.cppm
         src/core/ExpertCache.cppm
         src/core/Routes.cppm
         src/core/Insight.cppm

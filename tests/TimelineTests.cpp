@@ -36,6 +36,7 @@
 #include "TinyModel.hpp"
 
 import lm.compute;
+import lm.steptimes;
 import lm.engine;
 import lm.cuda;
 import lm.d3d12;
@@ -248,6 +249,40 @@ const Scenario historySpans{"The record of a traced request says where its time 
             expect(!recorder.record({}, false).contains("criticalPath"), "no spans, no summary");
             recorder.attach(timeline::summarise(spans));
             expect(recorder.record({}, false)["criticalPath"]["exposedSeconds"]["storage"].asNumber() == 3, "the exposed wait for the storage");
+        });
+    });
+}};
+
+const Scenario stepTimes{"The times of the launches of a program tell which overlap and when the device had nothing to do", [] {
+    given("a program of four launches of two kinds, on a clock of 36 bits that starts again from zero", [] {
+        lm::steptimes::Times          times;
+        const auto                    product = times.kernel("product"), copy = times.kernel("copy");
+        constexpr std::uint64_t       mask = (std::uint64_t{1} << 36) - 1, t = mask - 14;
+        const std::vector<lm::steptimes::Launch> launches{{product, 3000}, {product, 1000}, {copy, 0}, {product, 0, true}};
+        // 0 to 10 and 5 to 20 of a kind, 15 to 30 of the other, then nothing until 40.
+        std::vector<std::uint64_t> ticks{t, t + 10, t + 5, t + 20, t + 15, t + 30, t + 40, t + 45};
+        for (auto& tick : ticks) tick &= mask;
+        times.add(lm::steptimes::Times::passes, launches, ticks, mask, 1.0);
+        then("only the times alone, shared and empty add up to that of the program", [&] {
+            expect(times.kernel("product") == product && product != copy, "a name has one number");
+            const auto& total = times.of(lm::steptimes::Times::passes);
+            expect(total.programs == 1 && total.seconds == 45 && total.empty == 10 && total.shared == 5 && total.early == 0, "45 ticks, of which 10 of nothing and 5 of both kinds");
+            const auto &p = total.kernels[product], &c = total.kernels[copy];
+            expect(p.launches == 3 && p.bytes == 4000 && p.busy == 25 && p.alone == 20 && p.empty == 10, "two products at once count once, and the last waited");
+            expect(c.launches == 1 && c.busy == 15 && c.alone == 10 && c.empty == 0, "the copy ran beside a product for a third of its time");
+            expect(total.empty + total.shared + p.alone + c.alone == total.seconds, "the whole time is told once");
+        });
+        then("a launch that starts before what it waits for is counted, since it may be the clock of the driver", [&] {
+            lm::steptimes::Times early;
+            (void)early.kernel("product");
+            early.add(lm::steptimes::Times::others, std::vector<lm::steptimes::Launch>{{0, 0}, {0, 0, true}}, std::vector<std::uint64_t>{0, 10, 5, 20}, mask, 1.0);
+            expect(early.of(lm::steptimes::Times::others).early == 1 && early.report().contains("1 launches seem to start before"), "and the report says so");
+        });
+        then("a report names them, and the programs of the other sort are left out", [&] {
+            const auto report = times.report();
+            expect(report.contains("passes of an answer: 1,") && !report.contains("other programs") && report.find("  product") < report.find("  copy"), "the kind that took the most comes first");
+            times.add(lm::steptimes::Times::others, launches, std::vector<std::uint64_t>(3), mask, 1.0);
+            expect(times.of(lm::steptimes::Times::others).programs == 0, "clocks that are not those of the launches are refused");
         });
     });
 }};
