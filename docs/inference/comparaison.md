@@ -132,8 +132,24 @@ Hors protocole, le soir du 31 décembre, avec la version de la pull request #569
 - **Sur une question très courte, les deux sont à égalité.** Ailleurs dans ces tableaux, LocalMind est devant.
 - LocalMind repart de la fin du prompt précédent, ou d'un point intermédiaire ([ADR 0181](../adr/0181-reprendre-un-prompt-en-son-milieu.md)). Strata dit avoir repris 8 192 jetons quand il en reprend.
 - Pour la question suivante, Strata relit aussi sa réponse d'avant, environ 200 jetons. Celle de LocalMind n'était que du raisonnement, que le format du dialogue retire : il en avait donc moins à lire.
-- Aucun des deux ne calcule plusieurs demandes ensemble dans ces essais : elles passent l'une après l'autre.
+- Aucun des deux ne calculait plusieurs demandes ensemble dans ces essais. LocalMind le fait depuis ([ADR 0199](../adr/0199-repondre-a-plusieurs-demandes-a-la-fois.md)) : voir ci-dessous.
 - Les pauses les plus longues (p99, 400 jetons) sont proches : 35 à 47 ms pour LocalMind, 37 à 52 pour Strata. Strata reste devant sur `french-long`, 37 et 38 ms contre 45 et 47.
+
+### Plusieurs demandes à la fois, 1er janvier 2027
+
+Hors protocole. Des réponses de 200 jetons à température 0. Chaque prompt commence par un nombre neuf, pour qu'aucun moteur ne reprenne une lecture passée. Les trois premiers ont
+2 086 jetons, le quatrième 34. Quatre courses pour Strata sur deux serveurs, deux pour LocalMind sur un seul, lancé plus tard dans la soirée et non en alternance.
+
+| Jusqu'à la fin de toutes les réponses | Strata | LocalMind |
+|---|---:|---:|
+| Une demande | 4,2 à 4,7 s | 3,0 ; 3,1 s |
+| Deux demandes simultanées | 8,9 à 9,1 s | 5,4 ; 5,5 s |
+| Quatre demandes simultanées | 15,9 à 16,7 s | 8,7 ; 9,0 s |
+
+- La plus longue attente du premier texte, à quatre demandes, est de 13,7 à 14,5 s pour Strata et de 4,8 à 5,2 s pour LocalMind.
+- Ces durées ne se comparent pas à celles du 31 décembre : les prompts avaient alors déjà été lus, et LocalMind en reprenait une partie.
+- Ici, LocalMind passe une bonne part du temps à lire les prompts, l'un après l'autre. Sur des prompts courts, l'écart entre une demande et plusieurs est plus grand
+  ([mesures](../adr/0199-repondre-a-plusieurs-demandes-a-la-fois.md#mesures)).
 
 ## Résultats du 30 décembre 2026
 
