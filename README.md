@@ -71,7 +71,7 @@ The interface is currently in French.
 | Vulkan GPU engine: trunk and head in VRAM, expert cache filled on demand, missing experts computed by the CPU | works on Radeon (RADV), on a GeForce RTX 4060 Ti (Windows) and on an Apple M2 with 16 GB (MoltenVK), without expert cache on the last; not yet tried on Intel |
 | HIP engine for AMD cards, chosen with `--device-api hip` ([measurements](docs/inference/hip.md), in French) | optional, Linux only, built with `-DLOCALMIND_HIP=ON`; tried on a Radeon AI PRO R9700 alone; goes back to Vulkan, and says why, when it cannot run |
 | CUDA engine for NVIDIA cards, chosen with `--device-api cuda` ([measurements](docs/inference/cuda.md), in French) | optional, Linux and Windows, built with `-DLOCALMIND_CUDA=ON`; tried on a GeForce RTX 4060 Ti alone; goes back to Vulkan, and says why, when it cannot run |
-| Metal engine for Apple silicon, chosen with `--device-api metal` ([measurements](docs/inference/metal.md), in French) | built by default on macOS 15 and later; tried on an M2 alone; goes back to Vulkan, and says why, when it cannot run |
+| Metal engine for Apple silicon, the default there (`--device-api vulkan` for the other) ([measurements](docs/inference/metal.md), in French) | built by default on macOS 15 and later; tried on an M2 alone; goes back to Vulkan, and says why, when it cannot run |
 | Direct3D 12 engine for Windows, chosen with `--device-api d3d12` ([measurements](docs/inference/d3d12.md), in French) | built by default on Windows; tried on a GeForce RTX 4060 Ti alone; goes back to Vulkan, and says why, when it cannot run |
 | Multi-token prediction (MTP): three drafted tokens judged by the trunk | works; faster on the CPU, and with Vulkan on a graphics card that reads every expert in RAM; not loaded elsewhere ([ADR 0122](docs/adr/0122-charger-le-drafter-a-cote-d-une-carte-qui-lit-tous-les-experts.md), [ADR 0010](docs/adr/0010-charger-le-drafter-la-ou-il-accelere.md), [ADR 0025](docs/adr/0025-mtp-quand-la-carte-ne-garde-qu-une-partie-des-experts.md)) |
 | SSD tier: experts that do not fit in RAM read with direct I/O into a RAM arena ([ADR 0013](docs/adr/0013-lectures-directes-des-experts.md)) | works on Linux, Windows and macOS |
@@ -111,7 +111,7 @@ Mistral 5 Nano, greedy generation. The runs differ in length and prompt: read th
 | --- | --- | --- |
 | Ryzen 9 3900X, 96 GiB, Radeon AI PRO R9700 32 GB (Linux) | 84 to 89 | 256 tokens, about 7,000 experts cached on the GPU, the others read from RAM |
 | Core i7-8700, 16 GB, GeForce RTX 4060 Ti 16 GB (Windows) | 3.6 | 100 tokens, about 2,300 experts cached on the GPU, the rest from RAM and SSD |
-| MacBook Air M2, 16 GB (macOS, MoltenVK) | 0.86 | 200 tokens, 5.8 GB of the trunk and head on the GPU, no expert cache |
+| MacBook Air M2, 16 GB (macOS, Metal) | 2.3 | 200 tokens, trunk and head on the GPU (4.3 GB, rounded to 8 bits), no expert cache |
 
 ## Getting started
 

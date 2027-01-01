@@ -1430,6 +1430,17 @@ namespace {
     }
 }   // namespace
 
+Api preferredApi(int vulkanIndex) {
+    if (!metal::built() || vulkanIndex < 0) return Api::vulkan;
+    try {
+        (void)nativeIndex(Api::metal, vulkanIndex);
+        return Api::metal;
+    }
+    catch (const std::exception&) {   // a virtual GPU, or a chip without kernels
+        return Api::vulkan;
+    }
+}
+
 std::vector<Api> nativeApis(int vulkanIndex) {
     std::vector<Api> out;
     for (const auto& [api, built] : {std::pair{Api::cuda, cuda::built()}, std::pair{Api::hip, hip::built()}, std::pair{Api::metal, metal::built()}, std::pair{Api::d3d12, d3d12::hasKernels()}}) {
