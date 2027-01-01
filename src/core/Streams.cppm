@@ -31,10 +31,11 @@ struct Failure : std::runtime_error {
 /// What the kernels of a device were compiled for.
 struct Traits {
     std::uint32_t rowsPerGroup = 64;      // of a matrix, that one workgroup computes: its partial sums must fit the shared memory
+    std::uint32_t aloneRows    = 0;       // the same for the product of one vector by a matrix of floats; 0: rowsPerGroup
     bool          integerDot   = false;   // products of int8 (W4A8 experts)
     bool          sharedMemory = false;   // allocateShared() gives some
     bool          manyVectors  = false;   // matmatBf16, which the encoder then uses too, and matmatFp8, by tiles of tileRows x tileVectors, those of its kernels
-    bool          wholeNumbers = false;   // matvecWhole8, matvecWhole6 and, with manyVectors, matmatWhole8 and matmatWhole6
+    bool          wholeNumbers = false;   // matvecWhole8, matvecWhole6 and, with sharedVectors, sharedWhole8 and sharedWhole6
     std::uint32_t mostDown     = UINT32_MAX;   // workgroups of a launch along its second axis
 
     std::uint32_t tileRows = 8, tileVectors = 4;
@@ -42,6 +43,10 @@ struct Traits {
     /// The most vectors that sharedBf16 and sharedFp8 read a row of the weights once for; 0: a context without these kernels. Unlike the
     /// tiles they read the flag of a program, take strides and round, so that every product of several tokens goes through them.
     std::uint32_t sharedVectors = 0, sharedRows = 1;   // and the rows of one of their workgroups
+    bool          sharedEncoder = false;               // the vision encoder uses sharedBf16 too, instead of encoderMatmul
+    /// wideFp8, wideWhole8 and wideWhole6, the same for more vectors than sharedVectors: a weight that takes time to decode then serves
+    /// more of them. 0: a context without them.
+    std::uint32_t wideVectors = 0, wideRows = 1;
 
     /// groupedShort and groupedLong, and copies from allocateHost() on a stream beside the products: experts computed once for the tokens
     /// that chose them, those of the host too.
