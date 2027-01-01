@@ -1151,6 +1151,10 @@ const Scenario sixBitTrunk{"The trunk on six bits on a GPU", [] {
                     six->reset();
                     expect(difference(byte->forwardMany(ids), six->forwardMany(ids)) < 2e-3, "and with every token in one pass");
                     expect(after["sixBitTrunk"].asBool(false) && !before["sixBitTrunk"].asBool(true), "the engine says which");
+                    expect(before["wholeTrunk"].asBool(false), "and that it rounds them at all");
+                    lm::engine::LoadOptions alone = options;
+                    alone.gpu = -1;   // the processor has no such product
+                    expect(!lm::engine::inUse(alone, *loadAsAsked(info, alone))["wholeTrunk"].asBool(true), "what was asked for and did not happen is not said to be in use");
                     options.sixBitTrunk.reset();
                     const auto chosen = loadAsAsked(info, options);
                     const auto told   = chosen->description();

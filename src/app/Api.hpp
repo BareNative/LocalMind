@@ -102,7 +102,8 @@ ModelCloud modelCloud(double layer, double opened, double serial);
 ///                                              choices, reload, ..., unavailable, manual, value, source, why, effects,
 ///                                              unmeasured, pendingReload}], inUse: {id: value}, loaded, devices, memory, warnings}
 ///   setSetting {repository, id, value | assignment: "id=value"}   chooses a setting by hand for a model, kept in the data directory; "auto" or
-///                                              null goes back to automatic, {repository, reset: true} does for all. Those that
+///                                              null goes back to automatic, {repository, reset: true} does for all, {repository,
+///                                              values: {id: value}} makes those the only ones chosen by hand. Those that
 ///                                              need no load apply at once. Returns what `settings` does
 ///   load      {repository, contextTokens, drafter, settings: {id: value}}
 ///                                              loads a local model in the engine (one at a time) with the settings chosen; the
@@ -125,7 +126,7 @@ ModelCloud modelCloud(double layer, double opened, double serial);
 ///   history   {includeText}                   the last requests (timeline, prompt tokens reused, cache samples, result), oldest first;
 ///                                              the conversations are left out unless includeText is true
 ///   exportHistory {includeText}                the same as JSON lines: {jsonl, count}. Memory only, never written to disk by LocalMind
-///   benchmark {repository, level: "quick"|"thorough", configurations: [{id: value}], assignments: ["id=value"], reference, optimise}
+///   benchmark {repository, level: "quick"|"thorough", configurations: [{id: value}], assignments: ["id=value"], reference, optimise, altering: [id]}
 ///                                              measures each configuration with a fixed set of prompts, after the reference one
 ///                                              (CPU, no multi-token prediction) unless reference is false; progress comes with
 ///                                              the telemetry ({benchmark: {repository, level, optimise, fraction, stage,
@@ -134,7 +135,9 @@ ModelCloud modelCloud(double layer, double opened, double serial);
 ///                                              tried, what came out, the speeds of what is kept)}}). The
 ///                                              loaded model is put away meanwhile and requests are refused. With optimise, the
 ///                                              fastest settings are searched and kept as `choice`, which later loads apply under
-///                                              what they ask; `settings` then says which values come from it (`measured`)
+///                                              what they ask; `settings` then says which values come from it (`measured`).
+///                                              `altering` names settings that change the answers, to measure them too: they come
+///                                              back as `choice.offers` with their cost, and are never kept
 ///   benchmarkEstimate {same as benchmark}      {expectedSeconds, configurations}: what it would take, an estimate, nothing runs
 ///   cancelBenchmark
 ///   benchmarkResults {repository}              the kept results of a model, the oldest first, each with `stale`: why it no longer
@@ -233,6 +236,7 @@ struct BenchmarkOptions {
     std::vector<std::string> settings;    // "id=value"; none: what LocalMind would do
     bool                     reference = true;
     bool                     optimise  = false;   // search the fastest settings (lm.optimise); `settings` are then held fixed
+    std::vector<std::string> altering;            // ids of settings that change the answers, measured at the end of the search and never kept
     // The paired protocol (docs/inference/mesures.md), when `against` is not empty or `traceOverhead`: `settings` are the
     // first arm, the same changed by `against` the second.
     std::vector<std::string> against;

@@ -124,6 +124,7 @@ Json inUse(const LoadOptions& options, const Engine& engine) {
     if (const auto api = engine.description()["backend"].asString(); compute::nameOf(compute::apiNamed(api)) == api) actual.deviceApi = compute::apiNamed(api);
     actual.rowsPerGroup = static_cast<std::uint32_t>(engine.description()["rowsPerGroup"].asInt(actual.rowsPerGroup));
     if (const auto paired = engine.description()["pairedExperts"]; paired.isBool()) actual.pairedExperts = paired.asBool();
+    if (const auto whole = engine.description()["wholeTrunk"]; whole.isBool()) actual.wholeTrunk = whole.asBool();
     if (const auto six = engine.description()["sixBitTrunk"]; six.isBool()) actual.sixBitTrunk = six.asBool();
     for (std::size_t m = 0; m < std::size(missingExpertsNames); ++m)
         if (engine.description()["missingExperts"].asString() == missingExpertsNames[m]) actual.missingExperts = static_cast<MissingExperts>(m);

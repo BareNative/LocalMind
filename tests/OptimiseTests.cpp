@@ -220,6 +220,65 @@ const Scenario followingSearch{"A search tells each step as it takes it, and kee
     });
 }};
 
+const Scenario offering{"A search measures the settings that change the answers only when asked, and offers them without keeping any", [] {
+    given("an engine that drafts faster, computes twice as fast with integer experts and ignores six bits", [&] {
+        const bench::Loader load = [](const settings::Values& values) {
+            const auto speeds = [](const settings::Values& v, std::size_t) {
+                const double factor = v.get("integerExperts").asBool(false) ? 2 : !v.get("fp8Emulation").asBool(true) ? 0.5 : 1;
+                return Speeds{100 * factor, (v.get("mtp").asString() == "on" ? 16 : 10) * factor};
+            };
+            return bench::Loaded{std::make_unique<TimedEngine>(speeds, values), Json::object().set("device", 0).set("promptChunk", 32).set("mtp", "off").set("sixBitTrunk", "off").set("fp8Emulation", values.get("fp8Emulation").asBool(true)).set("integerExperts", values.get("integerExperts").asBool(false))};
+        };
+        settings::Context context;
+        context.gpu     = true;
+        context.adapter = 0;
+        context.cores   = 4;
+        const auto searched = [&](const std::vector<std::string>& altering, const settings::Values& fixed, optimise::Followed& followed) {
+            bench::Session session({"tiny", {{"one", "?"}}, 8, 0, 2}, load);
+            Json           measured = Json::array();
+            return optimise::search(session, context, fixed, measured, [&](const Json& step) { followed(step); }, altering);
+        };
+        const auto offer = [](const Json& choice, const char* id) {
+            for (const auto& o : choice["offers"].items())
+                if (o["id"].asString() == id) return o;
+            return Json();
+        };
+        then("each is measured over what was kept, with its gain and its cost", [&] {
+            optimise::Followed followed;
+            const Json         choice = searched({"integerExperts", "fp8Emulation", "sixBitTrunk"}, {}, followed);
+            expect(choice["values"]["mtp"].asString() == "on", "the search comes first");
+            const Json integer = offer(choice, "integerExperts"), full = offer(choice, "fp8Emulation");
+            expect(integer["gain"].asNumber() > 0.99 && integer["generation"].asNumber() == 2, "what it gains over the values kept");
+            expect(integer["changed"].asNumber() > 0 && !integer["source"].asString().empty(), "what it costs, and who says so");
+            expect(full["gain"].asNumber() < -0.49, "a loss is one");
+            expect(!choice["values"].contains("integerExperts") && !choice["under"]["integerExperts"].asBool(true), "none is kept");
+            expect(!optimise::applied(choice, {}).has("integerExperts"), "nor applied by a later load");
+            expect(offer(choice, "sixBitTrunk").isNull() && choice["unmeasured"]["sixBitTrunk"].items().size() == 1, "a value the engine ignores was not measured");
+            const auto& steps = followed.document()["steps"].items();
+            expect(std::ranges::any_of(steps, [](const Json& s) { return s["step"].asString() == "offered" && s["id"].asString() == "integerExperts"; }), "who follows is told");
+            expect(followed.document()["best"]["generation"].asNumber() == 16, "the speeds shown stay those of what is kept");
+        });
+        then("a setting whose condition the device does not fulfil is not tried", [&] {
+            bool           tried = false;
+            bench::Session session({"tiny", {{"one", "?"}}, 8, 0, 2}, [&](const settings::Values& values) {
+                tried       = tried || values.has("sixBitTrunk");
+                auto loaded = load(values);
+                loaded.inUse.set("wholeTrunk", false);   // this device has no kernel for it, whatever the default
+                return loaded;
+            });
+            Json measured = Json::array();
+            expect(optimise::search(session, context, {}, measured, {}, {"sixBitTrunk"})["offers"].items().empty() && !tried, "six bits need the trunk to be rounded");
+        });
+        then("nothing of it without asking, nor for a setting given to the search", [&] {
+            optimise::Followed followed;
+            expect(searched({}, {}, followed)["offers"].items().empty(), "none asked");
+            settings::Values held;
+            held.parse("integerExperts=on");
+            expect(offer(searched({"integerExperts"}, held, followed), "integerExperts").isNull(), "held");
+        });
+    });
+}};
+
 /// One whose speed also depends on how long the prompt is.
 class LengthEngine : public TimedEngine {
 public:

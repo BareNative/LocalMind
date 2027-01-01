@@ -638,6 +638,12 @@ namespace {
         refuseWhileBenchmarking(s);
         auto manual = records::loadManual(manualPath(repository));
         if (arguments["reset"].asBool(false)) manual = {};
+        else if (!arguments["values"].isNull()) {
+            if (!arguments["values"].isObject()) throw std::invalid_argument("values takes an object, {id: value}");
+            manual = {};
+            manual.merge(arguments["values"]);
+            if (const auto why = settings::refusal(manual, contextOf(s, &info)); !why.empty()) throw std::runtime_error(why);
+        }
         else {
             std::string id = arguments["id"].asString();
             if (const auto assignment = arguments["assignment"].asString(); !assignment.empty()) {
@@ -1173,7 +1179,11 @@ namespace {
     /// Measures configurations of a local model (lm.bench). The model in memory is put away meanwhile and loaded again
     /// afterwards. `told` and `cancelled` are for a caller of its own, besides the telemetry and cancelBenchmark.
     Json runBenchmark(Services& s, const std::string& repository, const std::string& levelName, const std::vector<settings::Values>& asked, bool reference, bool optimising, bool estimateOnly,
-                      const std::function<void(double, const std::string&)>& told, const std::function<bool()>& cancelled, const Comparison* comparison = nullptr) {
+                      const std::function<void(double, const std::string&)>& told, const std::function<bool()>& cancelled, const Comparison* comparison = nullptr,
+                      const std::vector<std::string>& altering = {}) {
+        for (const auto& id : altering)
+            if (const auto* setting = settings::find(id); !setting || setting->results != settings::Results::different) throw std::invalid_argument(id + " is no setting that changes the answers");
+        if (!altering.empty() && !optimising) throw std::invalid_argument("the settings that change the answers are measured at the end of a search");
         const bool       mock = repository == mockRepository && !s.mockTokenizer.empty();
         model::ModelInfo info;
         if (!mock && !s.hub->findLocal(repository, info)) throw std::runtime_error(repository + " is not on this machine");
@@ -1209,6 +1219,8 @@ namespace {
         std::size_t searched = 1;
         for (const auto& setting : settings::all())
             if (settings::unavailable(setting, context).empty()) searched += settings::candidates(setting, context, asked.empty() ? Json() : asked.front().get("device")).size();
+        for (const auto& id : altering)
+            if (const auto& setting = *settings::find(id); settings::unavailable(setting, context).empty()) searched += settings::alternatives(setting, setting.fallback).size();
 
         // Announced before anything is loaded, from what the placement plan expects of each: an estimate, and said to be one.
         double expected = 0;
@@ -1354,7 +1366,7 @@ namespace {
                 const std::scoped_lock lock(s.mutex);
                 s.benchmarkState.set("search", followed.document()).set("live", Json::object());   // the speeds that come next are those of another value
             };
-            Json choice = session.cancelled() ? Json() : optimise::search(session, context, asked.empty() ? settings::Values{} : asked.front(), measured, observe);
+            Json choice = session.cancelled() ? Json() : optimise::search(session, context, asked.empty() ? settings::Values{} : asked.front(), measured, observe, altering);
             result      = session.report(std::move(measured));
             if (!choice.isNull()) result.set("choice", std::move(choice));
         }
@@ -1461,8 +1473,10 @@ namespace {
                 auto& values = configurations.emplace_back();
                 for (const auto& assignment : assignments) values.parse(assignment);
             }
+            std::vector<std::string> altering;
+            for (const auto& id : arguments["altering"].items()) altering.push_back(id.asString());
             return runBenchmark(s, arguments["repository"].asString(), arguments["level"].asString("quick"), configurations, arguments["reference"].asBool(true),
-                                arguments["optimise"].asBool(false), method == "benchmarkEstimate", {}, {});
+                                arguments["optimise"].asBool(false), method == "benchmarkEstimate", {}, {}, nullptr, altering);
         }
         if (method == "benchmarkResults") {
             const auto       repository = arguments["repository"].asString();
@@ -2049,7 +2063,7 @@ std::string benchmark(const BenchmarkOptions& options, const std::function<void(
                                         {.pairs = options.pairs, .traceSecond = options.traceOverhead, .withImage = options.withImage, .fixedRoutes = options.fixedRoutes}};
             return runBenchmark(*services, options.repository, options.level, configurations, false, false, false, progress, cancelled, &comparison).dump();
         }
-        return runBenchmark(*services, options.repository, options.level, configurations, options.reference, options.optimise, false, progress, cancelled).dump();
+        return runBenchmark(*services, options.repository, options.level, configurations, options.reference, options.optimise, false, progress, cancelled, nullptr, options.altering).dump();
     }
     catch (const std::exception& e) {
         return Json::object().set("error", e.what()).dump();

@@ -66,6 +66,14 @@ enum class Use { both, prompt, generation };
 /// The part of the machine a setting acts on, for the interface.
 enum class Part { cpu, gpu, ram, vram, ssd };
 
+/// What a value of a setting that changes the results costs in fidelity: the share of the positions of a fixed text where the token the model
+/// prefers is no longer that of its own arithmetic, as measured once. It says how far the value goes, not that the answers are worse.
+struct Cost {
+    Json             value;
+    double           changed = 0;   // 0 to 1
+    std::string_view source;        // where it was measured, in French
+};
+
 struct Setting {
     std::string_view id;
     std::string_view label;         // shown to the user, in French like the interface
@@ -88,6 +96,7 @@ struct Setting {
     std::string_view flagHelp;      // in English, like the rest of the usage
     Use              use = Use::both;
     std::vector<Json> tries;        // what the automatic search compares with the value in use (see candidates())
+    std::vector<Cost> costs;        // of a setting of `different` results: each value that leaves the arithmetic of the model (see alternatives())
 };
 
 /// The settings, in the order they build on each other: a setting comes after those it depends on.
@@ -163,11 +172,13 @@ const std::vector<Setting>& all() {
                      .tries = {false}});
         s.push_back({.id = "wholeTrunk", .label = "Attention et tête sur un octet", .description = "Arrondir sur la carte les matrices que le modèle garde en BF16 : la moitié de la place, une génération plus rapide, des réponses un peu différentes. Désactivé : les valeurs du modèle.",
                      .type = Type::boolean, .results = Results::different, .part = Part::vram, .fallback = defaultWholeTrunk, .needsGpu = true, .needsExperts = true,
-                     .flag = "whole-trunk", .flagHelp = "on or off: round the BF16 matrices of the trunk to one byte per weight on the device (Vulkan; faster, the outputs differ; default: on)"});
+                     .flag = "whole-trunk", .flagHelp = "on or off: round the BF16 matrices of the trunk to one byte per weight on the device (Vulkan; faster, the outputs differ; default: on)",
+                     .costs = {{true, 0.044, "ADR 0173 : Mistral 5 Nano, Radeon AI PRO R9700, Vulkan"}}});
         s.push_back({.id = "sixBitTrunk", .label = "Attention et tête sur six bits", .description = "Arrondir ces mêmes matrices sur six bits au lieu de huit : une génération plus rapide encore, des réponses un peu plus éloignées de celles du modèle. Demande le réglage précédent. auto : si la carte lit aussi les prompts de cette façon.",
                      .type = Type::choice, .results = Results::different, .part = Part::vram, .fallback = "auto", .choices = {"auto", "on", "off"}, .needsGpu = true, .needsExperts = true,
                      .dependsOn = "wholeTrunk", .dependsOff = false,
-                     .flag = "six-bit-trunk", .flagHelp = "auto, on or off: with --whole-trunk, round these matrices to six bits per weight instead of eight\n (Vulkan; faster again, the outputs differ more; default: where the adapter has cooperative matrices for them)"});
+                     .flag = "six-bit-trunk", .flagHelp = "auto, on or off: with --whole-trunk, round these matrices to six bits per weight instead of eight\n (Vulkan; faster again, the outputs differ more; default: where the adapter has cooperative matrices for them)",
+                     .costs = {{"on", 0.057, "ADR 0173 : Mistral 5 Nano, Radeon AI PRO R9700, Vulkan"}, {"off", 0.044, "ADR 0173 : Mistral 5 Nano, Radeon AI PRO R9700, Vulkan"}}});
         s.push_back({.id = "pairedExperts", .label = "Experts décodés ensemble", .description = "Pendant la lecture d'un prompt, décoder les poids des experts plusieurs à la fois sur le GPU : plus rapide sur certaines cartes, plus lent ou impossible sur d'autres. auto : mesuré au chargement.",
                      .type = Type::choice, .part = Part::gpu, .fallback = "auto", .choices = {"auto", "on", "off"}, .needsGpu = true, .needsExperts = true,
                      .dependsOn = "device", .dependsOff = "cpu",
@@ -179,10 +190,12 @@ const std::vector<Setting>& all() {
                      .tries = {false}});
         s.push_back({.id = "fp8Emulation", .label = "Émulation FP8 de l'entraînement", .description = "Reproduire la quantification FP8 des activations, du cache d'attention et de l'indexeur avec laquelle le modèle a été entraîné.",
                      .type = Type::boolean, .results = Results::different, .part = Part::cpu, .fallback = true,
-                     .flag = "full-precision", .flagValue = false, .flagHelp = "full-precision intermediates instead of the FP8 of training (the outputs differ)"});
+                     .flag = "full-precision", .flagValue = false, .flagHelp = "full-precision intermediates instead of the FP8 of training (the outputs differ)",
+                     .costs = {{false, 0.042, "ADR 0016 : Mistral 5 Nano, Ryzen 9 3900X"}}});
         s.push_back({.id = "integerExperts", .label = "Experts entiers (W4A8)", .description = "Calculer les experts routés en entiers : plus rapide sur le processeur, mais ce n'est pas l'arithmétique de l'entraînement.",
                      .type = Type::boolean, .results = Results::different, .part = Part::cpu, .fallback = false, .needsExperts = true,
-                     .flag = "int8-experts", .flagValue = true, .flagHelp = "integer W4A8 products for the routed experts (the outputs differ; default: the float reference)"});
+                     .flag = "int8-experts", .flagValue = true, .flagHelp = "integer W4A8 products for the routed experts (the outputs differ; default: the float reference)",
+                     .costs = {{true, 0.053, "ADR 0016 : Mistral 5 Nano, Ryzen 9 3900X"}}});
         return s;
     }();
     return list;
@@ -338,6 +351,36 @@ std::vector<Json> candidates(const Setting& setting, const Context& context, con
     return setting.tries;
 }
 
+/// The values of a setting that changes the results other than the one in use, for a measurement somebody asked for: those with a cost, and the
+/// one that gives the arithmetic of the model back. None for the other settings, whose values are candidates().
+std::vector<Json> alternatives(const Setting& setting, const Json& inUse) {
+    std::vector<Json> out;
+    if (setting.results != Results::different) return out;
+    const auto add = [&](const Json& value) {
+        if (value.dump() != inUse.dump()) out.push_back(value);
+    };
+    if (setting.type == Type::boolean) add(true), add(false);
+    else
+        for (const auto choice : setting.choices)
+            if (choice != "auto") add(std::string(choice));
+    return out;
+}
+
+/// What `value` costs in fidelity; null when it is the arithmetic of the model. `inUse`: what the engine then ran with, when it is known. A setting that
+/// builds on this one may go further by itself (six bits where eight were asked for): the cost is then that of what ran.
+const Cost* costOf(const Setting& setting, const Json& value, const Json& inUse = {}) {
+    const auto among = [](const Setting& s, const Json& v) -> const Cost* {
+        const auto at = std::ranges::find_if(s.costs, [&](const Cost& cost) { return cost.value.dump() == v.dump(); });
+        return at == s.costs.end() ? nullptr : &*at;
+    };
+    const Cost* cost = among(setting, value);
+    for (const auto& other : all()) {
+        if (other.dependsOn != setting.id || other.dependsOff.dump() == value.dump()) continue;
+        if (const Cost* further = among(other, inUse[std::string(other.id)]); further && (!cost || further->changed > cost->changed)) cost = further;
+    }
+    return cost;
+}
+
 /// Why `setting` cannot act here, in French; empty when it can.
 std::string unavailable(const Setting& setting, const Context& context, const Values& values = {}) {
     if (setting.needsGpu && !context.gpu) return "Aucun GPU utilisable par Vulkan sur cette machine.";
@@ -347,6 +390,16 @@ std::string unavailable(const Setting& setting, const Context& context, const Va
     if (setting.needsDrafter && !context.drafter) return "Ce modèle n'a pas de tête de prédiction multi-tokens.";
     if (!setting.dependsOn.empty() && values.get(setting.dependsOn).dump() == setting.dependsOff.dump())
         if (const auto* other = find(setting.dependsOn)) return "Sans effet tant que « " + std::string(other->label) + " » est désactivé.";
+    return {};
+}
+
+/// Why these values cannot all act here together, for a configuration chosen at once: the first setting that cannot, and its reason. Empty when they can.
+std::string refusal(const Values& values, const Context& context) {
+    for (const auto& setting : all()) {
+        if (!values.has(setting.id)) continue;
+        if (setting.needsGpu && setting.type != Type::device && values.get("device").asString() == "cpu") return std::string(setting.label) + " : Sans effet sur le processeur seul.";
+        if (const auto why = unavailable(setting, context, values); !why.empty()) return std::string(setting.label) + " : " + why;
+    }
     return {};
 }
 
@@ -383,6 +436,9 @@ Json toJson(const Setting& setting) {
     out.set("choices", std::move(choices)).set("minimum", setting.minimum).set("maximum", setting.maximum).set("unit", std::string(setting.unit));
     out.set("reload", setting.reload).set("needsGpu", setting.needsGpu).set("needsExperts", setting.needsExperts).set("needsDrafter", setting.needsDrafter);
     out.set("dependsOn", std::string(setting.dependsOn)).set("flag", std::string(setting.flag));
+    Json costs = Json::array();
+    for (const auto& cost : setting.costs) costs.push(Json::object().set("value", cost.value).set("changed", cost.changed).set("source", std::string(cost.source)));
+    out.set("costs", std::move(costs));
     return out;
 }
 
