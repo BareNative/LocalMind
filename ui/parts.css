@@ -1,0 +1,70 @@
+/*
+ * SPDX-License-Identifier: EUPL-1.2
+ * Author: Ambroise Leclerc
+ * Created: 2027-01-01
+ *
+ * LocalMind — ui
+ * Role: Materials of the components and cases of parts.js, in three styles: a technical drawing (class plan on an ancestor), a workshop (none), a hologram (holo).
+ * Thread: browser | Alloc: none
+ * LLM: --part is the colour of what a component is part of, --busy its load from 0 to 1, --spin the time of a turn of its fans. Nothing moves for who asked for less motion
+ */
+
+.render { display: block; width: 100%; height: 100%; overflow: visible; --part: #4da3ff; }
+.render .edge { fill: none; stroke: #fff; stroke-opacity: .3; stroke-width: 1; stroke-linejoin: round; }
+.render .shadow { fill: #000; opacity: .32; }
+.render .print { fill: #0c0f15; font-family: system-ui, sans-serif; font-weight: 650; letter-spacing: .02em; }
+.render-card .print, .render-memory .print, .render-drive .box .print, .render-case .print { fill: #e9eef6; }
+.render .print.light { fill: #e9eef6; }
+.render .box .print.dark { fill: #0c0f15; }
+.render .contact { fill: #e3b64f; }
+.render .line, .render .trace { fill: none; stroke: #ffffff40; stroke-width: 1.2; }
+.render .plate { fill: #ffffff26; stroke: #00000030; }
+.render .die { fill: #0e131d; }
+.render-soc .die ~ .print { fill: #e9eef6; }
+.render .core { fill: color-mix(in srgb, var(--part) calc(18% + 82% * var(--busy, .5)), #101622); transition: fill .4s; }
+.render .strip, .render .glow { fill: var(--part); filter: drop-shadow(0 0 5px var(--part)); }
+.render .shroud { fill: #11151e; stroke: #ffffff1c; }
+.render .rib { stroke: #ffffff26; stroke-width: 3; fill: none; }
+.render .back { fill: #0000002e; }
+.render .well { fill: #05070b; }
+.render .rim { fill: none; stroke: #ffffff30; stroke-width: 1.5; }
+.render .blade { fill: #39435a; }
+.render .hub { fill: #1a202c; stroke: #ffffff2e; }
+.render .vent { fill: #05070b; opacity: .65; }
+.render .ram-chip { fill: color-mix(in srgb, var(--part) calc(12% + 60% * var(--busy, .3)), #0a0d14); stroke: #ffffff24; }
+.render .screen { fill: #0c111b; }
+.render .bezel { fill: #07090e; }
+.render .wave { fill: none; stroke: var(--part); stroke-width: 3; stroke-linejoin: round; }
+.render .deck { fill: #00000038; }
+.render .key { fill: #10141d; }
+.render .pad { fill: #ffffff24; }
+.render .port { fill: #07090e; }
+.render .window { fill: #0a0e16; stroke: #ffffff30; }
+.render .board-in { fill: #122a2a; }
+.render .stick { fill: var(--ram, #4da3ff); }
+.render .shine { fill: #fff; opacity: .05; }
+.render .front { fill: #0a0e16; stroke: #ffffff1c; }
+.render .bay { fill: #0a0e16; stroke: #ffffff2a; }
+.render .fan { transform-box: view-box; animation: spin var(--spin, 2.4s) linear infinite; }
+@keyframes spin { to { transform: rotate(1turn); } }
+
+/* Hologram: the same geometry, drawn as light */
+.holo .render :is(.face, .well, .shroud, .plate, .die, .back, .window, .board-in, .front, .bay, .screen, .bezel, .deck, .pad, .key, .port, .hub, .vent, .ram-chip, .contact, .blade, .stick) { fill: color-mix(in srgb, var(--part) 7%, transparent); stroke: var(--part); stroke-width: .9; stroke-opacity: .75; }
+.holo .render .face { fill: color-mix(in srgb, #06090f 55%, transparent); stroke-width: 1.2; }
+.holo .render .edge { stroke: #fff; stroke-opacity: .85; }
+.holo .render .shadow { fill: none; stroke: var(--part); stroke-dasharray: 2 5; opacity: .5; }
+.holo .render .box .print { fill: var(--part); }
+.holo .render .core { stroke: var(--part); stroke-width: .7; }
+.holo .render { filter: drop-shadow(0 0 6px color-mix(in srgb, var(--part) 55%, transparent)); }
+@media (prefers-reduced-motion: reduce) { .render .fan { animation: none; } }
+
+/* Plan: a technical drawing */
+.plan .render :is(.face, .well, .shroud, .plate, .die, .back, .window, .board-in, .front, .bay, .screen, .bezel, .deck, .pad, .key, .port, .hub, .vent, .ram-chip, .contact, .blade, .stick, .core) { fill: #1b3f8f; stroke: #dbe7ff; stroke-width: .8; }
+.plan .render .face { stroke-width: 1.3; }
+.plan .render .face.left { fill: #17377f; }
+.plan .render .face.right { fill: #13306f; }
+.plan .render .shadow { display: none; }
+.plan .render .box .print { fill: #fff; }
+.plan .render .core { fill: color-mix(in srgb, #fff calc(70% * var(--busy, .2)), #1b3f8f); }
+.plan .render :is(.strip, .glow) { fill: #fff; filter: none; }
+.plan .render .shine { display: none; }

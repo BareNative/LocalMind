@@ -11,6 +11,18 @@ const element = id => document.getElementById(id);
 const report = (name, data) => webFront.cppFunction("check.report")(name, JSON.stringify(data));
 const sleep = ms => new Promise(resolve => setTimeout(resolve, ms));
 
+/** What the services answer to a call, through the page's own bridge. */
+let asked = 0;
+const ask = (method, args) => new Promise(resolve => {
+    const id = `check-${++asked}`, before = lmui.onResult;
+    lmui.onResult = (answered, json) => {
+        if (answered !== id) return before.call(lmui, answered, json);
+        lmui.onResult = before;
+        resolve(JSON.parse(json));
+    };
+    webFront.cppFunction("lm.call")(id, method, JSON.stringify(args));
+});
+
 async function until(condition) {
     while (!condition()) await sleep(20);
 }
@@ -119,6 +131,19 @@ else try {
     const panel = element("settings-panel");
     await report("settings", { fieldsets: panel.querySelectorAll("fieldset.setting").length, modes: panel.querySelectorAll("input[type=radio][value=auto]").length, off: panel.querySelectorAll("fieldset.setting.off").length,
         groups: panel.querySelectorAll(".setting-group").length, ...layout() });
+
+    // The drawings of the benchmark: every setting the services declare has its own emblem, and every component is drawn.
+    {
+        const parts = await import("/parts.js"), emblems = await import("/emblems.js");
+        const declared = (await ask("settings", { repository: "localmind/mock" })).settings.map(s => s.id), known = emblems.ids.settings;
+        const arts = new Set(emblems.ids.settings.map(id => emblems.emblem(id).querySelector(".cut").innerHTML));
+        const long = "A name of a processor that no face could ever hold <b>with a tag</b>";
+        const drawn = [parts.processor({ name: long, cores: 192 }), parts.processor({ name: long, cores: 8, soc: true }), parts.card({ name: long, fans: 3 }), parts.card({ name: long, workstation: true }),
+            parts.memory({ modules: 12, label: long }), ...["nvme", "sata", "disk"].map(kind => parts.drive({ name: long, kind })), ...["laptop", "small", "tower", "server"].map(kind => parts.enclosure({ kind, cards: 9, label: long }))];
+        await report("drawings", { declared: declared.length, missing: declared.filter(id => !known.includes(id)).join(" ") || null, gone: known.filter(id => !declared.includes(id)).join(" ") || null,
+            distinct: arts.size === known.length, drawn: drawn.length, broken: drawn.filter(d => /NaN|undefined/.test(d.outerHTML) || d.querySelector("b")).length,
+            technologies: emblems.ids.technologies.filter(id => emblems.technology(id).querySelector(".cut")).length });
+    }
 
     // The benchmark section: the run controls with the duration it expects, and the charts of the kept results, each with its table.
     element("benchmark").scrollIntoView();
