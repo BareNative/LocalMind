@@ -74,6 +74,13 @@ struct GdpSizes {
 class Program {
 public:
     enum class Kind { upload, download, zero, copy, save, restore, matvec, roundBf16, fakeQuantFp8, gdpConvolve, gdpRecur, gdpGate, mixStreams, writeStreams, rmsNorm, clampedRelu2, add, fp8Rows, layerNorm, indexerScores, topK, shortlist, sparseAttend, route, routedProducts, mixExperts, mark, matmat, groupedProducts, milestone };
+    /// For the reports.
+    static constexpr const char* name(Kind kind) {
+        constexpr const char* names[] = {"upload", "download", "zero", "copy", "save", "restore", "matvec", "roundBf16", "fakeQuantFp8", "gdpConvolve", "gdpRecur", "gdpGate", "mixStreams", "writeStreams", "rmsNorm", "clampedRelu2",
+                                         "add", "fp8Rows", "layerNorm", "indexerScores", "topK", "shortlist", "sparseAttend", "route", "routedProducts", "mixExperts", "mark", "matmat", "groupedProducts", "milestone"};
+        static_assert(std::size(names) == static_cast<std::size_t>(Kind::milestone) + 1);
+        return names[static_cast<std::size_t>(kind)];
+    }
     struct Step {
         Kind          kind{};
         MatrixId      matrix{};   // of a product, or the constants of a step

@@ -42,6 +42,7 @@ module;
 module lm.compute;
 import lm.execution;
 import lm.segment;
+import lm.steptimes;
 import lm.timeline;
 import lm.trials;
 import lm.util;
@@ -256,6 +257,7 @@ const std::uint32_t groupedCoopmatFoursCode[] = {
             if (const char* forced = std::getenv("LOCALMIND_EXPERT_ARENA_MIB"); forced != nullptr && *forced != 0)   // to compare speeds
                 largestArena = std::clamp(VkDeviceSize{std::strtoul(forced, nullptr, 10)} << 20, VkDeviceSize{1} << 20, largestArena);
             if (const char* anew = std::getenv("LOCALMIND_RECORD_ANEW"); anew != nullptr && *anew != 0 && *anew != '0') recordAnew = true;
+            if (const char* times = std::getenv("LOCALMIND_STEP_TIMES"); times != nullptr && *times != 0 && *times != '0') timesSteps = true;
             offsetAlignment = std::max<VkDeviceSize>(properties.limits.minStorageBufferOffsetAlignment, 1);
             maxGroups  = properties.limits.maxComputeWorkGroupCount[0];
             maxGroupsDown = properties.limits.maxComputeWorkGroupCount[1];
@@ -763,6 +765,8 @@ const std::uint32_t groupedCoopmatFoursCode[] = {
             if (device == VK_NULL_HANDLE) return;
             tickets.drain();   // what nobody waited for is never delivered
             vkDeviceWaitIdle(device);
+            if (timesSteps) std::fputs(("\n" + stepTimes.report()).c_str(), stderr);   // after the line of progress, if there is one
+            if (stepPool != VK_NULL_HANDLE) vkDestroyQueryPool(device, stepPool, nullptr);
             closeCourier();
             for (auto& arena : arenas) destroy(arena.buffer);
             releaseEncoder();
@@ -773,6 +777,7 @@ const std::uint32_t groupedCoopmatFoursCode[] = {
                 destroy(spare->hostUpload);
                 destroy(spare->hostDownload);
                 if (spare->queryPool != VK_NULL_HANDLE) vkDestroyQueryPool(device, spare->queryPool, nullptr);
+                if (spare->stepPool != VK_NULL_HANDLE) vkDestroyQueryPool(device, spare->stepPool, nullptr);
                 if (spare->fence != VK_NULL_HANDLE) vkDestroyFence(device, spare->fence, nullptr);
                 if (spare->event != VK_NULL_HANDLE) vkDestroyEvent(device, spare->event, nullptr);
             }
@@ -1772,6 +1777,8 @@ const std::uint32_t groupedCoopmatFoursCode[] = {
             // not yet visible to the steps of this one.
             barrier();
             marked.clear();
+            launched.clear();
+            clocksSteps();
             if (queryPool != VK_NULL_HANDLE) vkCmdResetQueryPool(command, queryPool, 0, maxMarks);
             Recording recording;
             recording.stops = program.stops();
@@ -1869,7 +1876,7 @@ const std::uint32_t groupedCoopmatFoursCode[] = {
                 const auto           tell = [&] {   // after all that the section holds, and outside its commands
                     if (steps[end - 1].kind == Kind::milestone) record(steps[end - 1], recording, sent, received);
                 };
-                const bool           again = !recordAnew && section.epoch == epoch && section.before == before && std::ranges::equal(section.steps, std::span(steps).subspan(first, end - first), alike);
+                const bool           again = !recordAnew && !timesSteps && section.epoch == epoch && section.before == before && std::ranges::equal(section.steps, std::span(steps).subspan(first, end - first), alike);
                 if (again && section.held) {
                     replay(section, recording);
                     marked.insert(marked.end(), section.marked.begin(), section.marked.end());
@@ -2030,7 +2037,7 @@ const std::uint32_t groupedCoopmatFoursCode[] = {
                     sent += step.count;
                 }
                 if (step.kind == Program::Kind::download && step.count != 0) run.to.emplace_back(step.to, step.count);
-                if (step.kind == Program::Kind::milestone) run.early = run.to.size();
+                if (step.kind == Program::Kind::milestone) run.early = run.to.size(), run.passes = true;
             }
             run.tells = commands.tells && hostDownload.coherent;   // else what is invalidated for the first results may reach what the device still writes
             if (run.tells) check(vkResetEvent(device, event), "vkResetEvent");
@@ -2056,6 +2063,8 @@ const std::uint32_t groupedCoopmatFoursCode[] = {
             std::swap(fence, spare.fence);
             std::swap(event, spare.event);
             std::swap(queryPool, spare.queryPool);
+            std::swap(stepPool, spare.stepPool);
+            std::swap(launched, spare.launched);
             std::swap(hostUpload, spare.hostUpload);
             std::swap(hostDownload, spare.hostDownload);
             std::swap(uploadData, spare.uploadData);
@@ -2091,6 +2100,7 @@ const std::uint32_t groupedCoopmatFoursCode[] = {
             ended(programOut);
             try {
                 courierBack();
+                tellsSteps();
                 toRead(hostDownload, 0, current->received * sizeof(float));
                 const auto& marks = current->marked;
                 if (marks.size() > 1) {
@@ -2845,6 +2855,8 @@ const std::uint32_t groupedCoopmatFoursCode[] = {
             VkFence         fence     = VK_NULL_HANDLE;
             VkEvent         event     = VK_NULL_HANDLE;   // set at the milestone of its program; none on a device without events
             VkQueryPool     queryPool = VK_NULL_HANDLE;
+            VkQueryPool     stepPool  = VK_NULL_HANDLE;   // the clocks around each launch of its program, with LOCALMIND_STEP_TIMES
+            std::vector<steptimes::Launch> launched;
             Buffer          hostUpload, hostDownload;
             float *         uploadData = nullptr, *downloadData = nullptr;
             std::size_t     uploadFloats = 0, downloadFloats = 0;
@@ -2872,6 +2884,7 @@ const std::uint32_t groupedCoopmatFoursCode[] = {
             std::vector<std::pair<float*, std::uint32_t>> to;
             std::vector<std::uint32_t>                   marked;
             std::vector<float>                           kept;
+            bool                                         passes = false;      // it has a milestone, as a pass of the trunk does
             std::size_t                                  received = 0;
             bool                                         over     = false;
             bool                                         tells    = false;       // that it passed its milestone, by the event of its frame
@@ -3105,6 +3118,7 @@ const std::uint32_t groupedCoopmatFoursCode[] = {
 
         /// What compute shaders and transfers wrote before it is seen by those after it.
         void barrier() {
+            afterBarrier = true;
             VkMemoryBarrier b{};
             b.sType         = VK_STRUCTURE_TYPE_MEMORY_BARRIER;
             b.srcAccessMask = VK_ACCESS_SHADER_WRITE_BIT | VK_ACCESS_TRANSFER_WRITE_BIT;
@@ -3199,7 +3213,65 @@ const std::uint32_t groupedCoopmatFoursCode[] = {
             if (groups > maxGroups || down > maxGroupsDown || deep > maxGroupsDeep) throw std::runtime_error("a step of the program is larger than the device dispatches at once");
             bind(recording, wanted, arena, values);
             ++done.steps;
-            vkCmdDispatch(command, static_cast<std::uint32_t>(groups), down, deep);
+            launchGroups(static_cast<std::uint32_t>(groups), down, deep);
+        }
+
+        /// On request (LOCALMIND_STEP_TIMES), the clock of the device is read before and after each launch. Before: when the front of the queue
+        /// gets there, which is after the wait of a barrier where the queue itself waits. Vulkan does not promise it, so the report counts the
+        /// launches that seem to start too soon. Those past the room are not timed.
+        static constexpr std::uint32_t maxTimed = 16384;
+        void clocksSteps() {
+            if (!timesSteps || queryPool == VK_NULL_HANDLE) return;
+            if (stepPool == VK_NULL_HANDLE) {
+                VkQueryPoolCreateInfo info{};
+                info.sType      = VK_STRUCTURE_TYPE_QUERY_POOL_CREATE_INFO;
+                info.queryType  = VK_QUERY_TYPE_TIMESTAMP;
+                info.queryCount = 2 * maxTimed;
+                check(vkCreateQueryPool(device, &info, nullptr, &stepPool), "vkCreateQueryPool");
+            }
+            vkCmdResetQueryPool(command, stepPool, 0, 2 * maxTimed);
+        }
+        void timed(VkPipelineStageFlagBits stage, std::uint64_t reading, const auto& launches) {
+            const auto at      = static_cast<std::uint32_t>(2 * launched.size());
+            const bool clocked = timesSteps && stepPool != VK_NULL_HANDLE && launched.size() < maxTimed;
+            if (clocked) {
+                vkCmdWriteTimestamp(command, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, stepPool, at);
+                launched.push_back({launching.kernel, reading, std::exchange(afterBarrier, false)});
+            }
+            launches();
+            if (clocked) vkCmdWriteTimestamp(command, stage, stepPool, at + 1);
+        }
+        /// A workgroup column reads the weights once for its tokens: `down` of them read them as many times.
+        void launchGroups(std::uint32_t across, std::uint32_t down, std::uint32_t deep) {
+            timed(VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, launching.bytes * down, [&] { vkCmdDispatch(command, across, down, deep); });
+        }
+        void launchIndirect(VkDeviceSize at) {
+            timed(VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, launching.bytes, [&] { vkCmdDispatchIndirect(command, work.buffer, at); });
+        }
+        void moving(const auto& copies) { timed(VK_PIPELINE_STAGE_TRANSFER_BIT, 0, copies); }
+        /// The next launches are products by this segment of a matrix, or by the experts a step chose: the first or the second of each.
+        void reads(const Matrix& whole, const Matrix& m) {
+            if (!timesSteps) return;
+            static constexpr const char* formats[] = {"BF16", "FP8", "8 bits", "6 bits"};
+            static constexpr std::uint32_t bits[]  = {16, 8, 8, 6};
+            const bool known = m.kind < firstBlocks;
+            launching        = {stepTimes.kernel("product " + std::to_string(whole.wholeRows) + "x" + std::to_string(m.columns) + " " + (known ? formats[m.kind] : "blocks")),
+                                known ? std::uint64_t{m.rows} * m.columns * bits[m.kind] / 8 : 0};
+        }
+        void names(const char* kind) {
+            if (timesSteps) launching = {stepTimes.kernel(kind)};
+        }
+        void readsExperts(std::uint32_t matrix, std::uint32_t experts) {
+            if (timesSteps) launching = {stepTimes.kernel(matrix == 0 ? "experts, first matrix" : "experts, second matrix"), std::uint64_t{experts} * latent * hidden};
+        }
+        /// The program in the frame of the submissions is over.
+        void tellsSteps() {
+            if (!timesSteps || launched.empty()) return;
+            std::vector<std::uint64_t> ticks(2 * launched.size());
+            check(vkGetQueryPoolResults(device, stepPool, 0, static_cast<std::uint32_t>(ticks.size()), ticks.size() * sizeof(std::uint64_t), ticks.data(), sizeof(std::uint64_t),
+                                        VK_QUERY_RESULT_64_BIT | VK_QUERY_RESULT_WAIT_BIT),
+                  "vkGetQueryPoolResults");
+            stepTimes.add(current->passes ? steptimes::Times::passes : steptimes::Times::others, launched, ticks, tickMask, tickSeconds);
         }
 
         /// Blocks of `block` values that a workgroup rounds to FP8, four values per invocation.
@@ -3229,12 +3301,13 @@ const std::uint32_t groupedCoopmatFoursCode[] = {
             const auto         in = [](std::uint64_t begin, std::uint64_t count) { return Range{0, begin, begin + count}; };
             const std::uint32_t any = recording.arena < expertArenaBase ? recording.arena : noConstants;   // any set of the trunk does for them
             const auto          packedBefore = std::exchange(recording.packed, {});
+            if (timesSteps) launching = {stepTimes.kernel(Program::name(step.kind))};
             switch (step.kind) {
             case Kind::upload: {
                 if (n == 0) return;
                 order(recording, {}, {in(at[0], n)});   // the values themselves are written by start()
                 const VkBufferCopy region{sent * sizeof(float), VkDeviceSize{at[0]} * sizeof(float), VkDeviceSize{n} * sizeof(float)};
-                vkCmdCopyBuffer(command, hostUpload.buffer, work.buffer, 1, &region);
+                moving([&] { vkCmdCopyBuffer(command, hostUpload.buffer, work.buffer, 1, &region); });
                 sent += n;
                 return;
             }
@@ -3242,14 +3315,14 @@ const std::uint32_t groupedCoopmatFoursCode[] = {
                 if (n == 0) return;
                 order(recording, {in(at[0], n)}, {});
                 const VkBufferCopy region{VkDeviceSize{at[0]} * sizeof(float), received * sizeof(float), VkDeviceSize{n} * sizeof(float)};
-                vkCmdCopyBuffer(command, work.buffer, hostDownload.buffer, 1, &region);
+                moving([&] { vkCmdCopyBuffer(command, work.buffer, hostDownload.buffer, 1, &region); });
                 received += n;
                 return;
             }
             case Kind::zero: {
                 if (n == 0) return;
                 order(recording, {}, {in(at[0], n)});
-                vkCmdFillBuffer(command, work.buffer, VkDeviceSize{at[0]} * sizeof(float), VkDeviceSize{n} * sizeof(float), 0);
+                moving([&] { vkCmdFillBuffer(command, work.buffer, VkDeviceSize{at[0]} * sizeof(float), VkDeviceSize{n} * sizeof(float), 0); });
                 return;
             }
             case Kind::copy: {
@@ -3261,7 +3334,7 @@ const std::uint32_t groupedCoopmatFoursCode[] = {
                 std::vector<VkBufferCopy> regions(step.tokens);
                 for (std::uint32_t t = 0; t < step.tokens; ++t)
                     regions[t] = {(from.begin + std::uint64_t{at[2]} * t) * sizeof(float), (to.begin + std::uint64_t{at[3]} * t) * sizeof(float), VkDeviceSize{n} * sizeof(float)};
-                vkCmdCopyBuffer(command, work.buffer, work.buffer, step.tokens, regions.data());
+                moving([&] { vkCmdCopyBuffer(command, work.buffer, work.buffer, step.tokens, regions.data()); });
                 return;
             }
             case Kind::save:
@@ -3275,7 +3348,7 @@ const std::uint32_t groupedCoopmatFoursCode[] = {
                 else order(recording, {there}, {in(inWork, n)});
                 const VkBuffer     store = stores.at(step.store.value).buffer.buffer;
                 const VkBufferCopy region{VkDeviceSize{at[0]} * sizeof(float), VkDeviceSize{at[1]} * sizeof(float), VkDeviceSize{n} * sizeof(float)};
-                vkCmdCopyBuffer(command, saving ? work.buffer : store, saving ? store : work.buffer, 1, &region);
+                moving([&] { vkCmdCopyBuffer(command, saving ? work.buffer : store, saving ? store : work.buffer, 1, &region); });
                 return;
             }
             case Kind::matvec: {
@@ -3291,6 +3364,7 @@ const std::uint32_t groupedCoopmatFoursCode[] = {
                     m.rows = std::min(m.rows, left);
                     // The scales on one byte lie after all the rows of the segment: the shader is given these, and the ones to leave.
                     const bool scaled = m.kind >= 1 && m.kind < firstBlocks;
+                    reads(head, m);
                     dispatchGroups(recording, pipelineOf(m), m.arena, {scaled ? whole : m.rows, m.columns, m.wordOffset, at[0], out, at[2], 0, 0, scaled ? whole - m.rows : 0}, groupsOf(m));
                     out += m.rows;
                     left -= m.rows;
@@ -3319,6 +3393,7 @@ const std::uint32_t groupedCoopmatFoursCode[] = {
                     recording.packed = {at[0], n, head.columns, inputStride, packedAt};
                     if (recording.packed != packedBefore) {
                         order(recording, {in(at[0], read)}, {in(packedAt, packed)});
+                        names("tokens, packed for the products");
                         dispatch(recording, packStep.pipeline, any, {static_cast<std::uint32_t>(packed), at[0], packedAt, n, head.columns, inputStride}, static_cast<std::uint32_t>(packed));
                     }
                     order(recording, {in(packedAt, packed)}, {in(at[1], written)});
@@ -3327,12 +3402,13 @@ const std::uint32_t groupedCoopmatFoursCode[] = {
                     for (const Matrix& m : segmentsOf(step.matrix)) {
                         const bool          tall = tallOf[m.kind] && m.rows >= tallRows && m.columns % (tallAhead * (m.kind == 0 ? 16 : 32)) == 0;
                         const std::uint32_t rows = tall ? tallRows : 16;
+                        reads(head, m);
                         for (std::uint32_t from = 0, left = groups; left > 0;) {   // in groups of 32 tokens
                             const std::uint32_t wide = left >= 2 ? 2 : 1, down = left / wide, shape = (tall ? 2 : 0) + wide - 1, token = from * 32;
                             bind(recording, shape == 0 ? coopmatStep[m.kind].pipeline : widerStep[m.kind][shape - 1].pipeline, m.arena,
                                  {m.rows, m.columns, m.wordOffset, packedAt + token * (m.columns / 2), out + token * stride, n - token, stride, at[5]});
                             ++done.steps;
-                            vkCmdDispatch(command, (m.rows + rows - 1) / rows, down, 1);
+                            launchGroups((m.rows + rows - 1) / rows, down, 1);
                             from += down * wide;
                             left -= down * wide;
                         }
@@ -3350,13 +3426,15 @@ const std::uint32_t groupedCoopmatFoursCode[] = {
                     apart(in(at[4], woven), {in(at[0], read)});
                     apart(in(at[1], written), {in(at[4], woven)});
                     order(recording, {in(at[0], read)}, {in(at[4], woven)});
+                    names("tokens, packed for the products");
                     dispatch(recording, weaveStep.pipeline, any, {static_cast<std::uint32_t>(woven), at[0], at[4], n, head.columns, inputStride}, static_cast<std::uint32_t>(woven));
                     order(recording, {in(at[4], woven)}, {in(at[1], written)});
                     Address out = at[1];
                     for (const Matrix& m : segmentsOf(step.matrix)) {
                         if ((std::uint64_t{m.rows} + 1) / 2 > maxGroups) throw std::runtime_error("a step of the program is larger than the device dispatches at once");
+                        reads(head, m);
                         bind(recording, tileStep[m.kind].pipeline, m.arena, {m.rows, m.columns, m.wordOffset, at[4], out, n, stride, at[5]});
-                        vkCmdDispatch(command, (m.rows + 1) / 2, groups, 1);
+                        launchGroups((m.rows + 1) / 2, groups, 1);
                         out += m.rows;
                     }
                     return;
@@ -3364,6 +3442,7 @@ const std::uint32_t groupedCoopmatFoursCode[] = {
                 order(recording, {in(at[0], read)}, {in(at[1], written)});
                 Address out = at[1];
                 for (const Matrix& m : segmentsOf(step.matrix)) {   // a few tokens at a time, which share the weights; those of a GGUF file one by one
+                    reads(head, m);
                     const auto groupsFor = [&](std::uint32_t tokens) { return tokens == 1 ? groupsOf(m) : (m.rows + rowsOfFew(tokens) - 1) / rowsOfFew(tokens); };
                     for (std::uint32_t t = 0, few = 1; t < n; t += few) {
                         few = m.kind < firstBlocks ? std::min(n - t, fewTokens) : 1;
@@ -3566,16 +3645,18 @@ const std::uint32_t groupedCoopmatFoursCode[] = {
                 const auto products = [&](std::uint32_t matrix, std::uint32_t rows, std::uint32_t columns, std::uint32_t codeBase, std::uint32_t scaleBase, Address from, std::uint32_t stride, Address to,
                                           std::uint32_t mode) {
                     for (std::uint32_t a = 0; a < arenaCount; ++a) {
+                        readsExperts(matrix, 0);   // the device alone knows how many
                         bind(recording, expertStep.pipeline, expertArenaBase + a, {rows, columns / 32, listAt + a * n, slotsPerArena, slotWords, codeBase, scaleBase, from, stride, to, at[0] + n, mode, !fetched && hostArenas && a >= *hostArenas ? at[5] : 0});
                         ++done.steps;
-                        vkCmdDispatchIndirect(command, work.buffer, VkDeviceSize{at[4] + 6 * a + 3 * matrix} * sizeof(float));
+                        launchIndirect(VkDeviceSize{at[4] + 6 * a + 3 * matrix} * sizeof(float));
                     }
                 };
                 const auto fetchedProducts = [&](std::uint32_t matrix, std::uint32_t rows, std::uint32_t columns, std::uint32_t codeBase, std::uint32_t scaleBase, Address from, std::uint32_t stride, Address to,
                                                  std::uint32_t mode) {
+                    readsExperts(matrix, 0);
                     bind(recording, expertStep.pipeline, passingArena, {rows, columns / 32, listAt + arenaCount * n, slotsPerArena, slotWords, codeBase, scaleBase, from, stride, to, at[5], mode, 0});
                     ++done.steps;
-                    vkCmdDispatchIndirect(command, work.buffer, VkDeviceSize{at[4] + 6 * arenaCount + 3 * matrix} * sizeof(float));
+                    launchIndirect(VkDeviceSize{at[4] + 6 * arenaCount + 3 * matrix} * sizeof(float));
                 };
                 if (recording.makes(1 + late)) {
                     order(recording, {chosen, input, scratch_, kept}, {activations});
@@ -3590,6 +3671,7 @@ const std::uint32_t groupedCoopmatFoursCode[] = {
                 }
                 if (quantize && (recording.makes(2 + late) || (fetched && recording.makes(fetchedPass + 1)))) {
                     order(recording, {activations}, {activations});
+                    names("experts, rounding");
                     dispatch(recording, quantStep.pipeline, noConstants, {n * hidden / 32, at[2], at[2]}, n * hidden / 32);
                 }
                 const bool last = fetched && recording.makes(fetchedPass + 2);
@@ -3620,13 +3702,15 @@ const std::uint32_t groupedCoopmatFoursCode[] = {
                     const std::uint32_t rows = second ? latent : hidden, columns = second ? hidden : latent;
                     for (const std::uint32_t end = first + some; first < end; first += some) {
                         some = std::min(end - first, maxGroupsDown);
+                        readsExperts(second ? 1 : 0, 1);
                         bind(recording, by, arena, {rows, columns / 32, at[0] + 3 * first, at[1] + (second ? n : 0), slotsPerArena, slotWords, second ? codeWords + scaleWords1 : 0,
                                                                       second ? 2 * codeWords + scaleWords1 : codeWords, second ? at[3] : at[2], second ? at[4] : at[3], second, slot});
                         ++done.steps;
-                        vkCmdDispatch(command, (rows + 63) / 64, some, 1);
+                        launchGroups((rows + 63) / 64, some, 1);
                     }
                 };
                 const auto rounding = [&](std::uint32_t firstUse, std::uint32_t some) {
+                    names("experts, rounding");
                     dispatch(recording, quantStep.pipeline, noConstants, {some * hidden / 32, at[3] + firstUse * hidden, at[3] + firstUse * hidden}, some * hidden / 32);
                 };
                 // The products read the weights of their rows here and there: over the link that is many small reads, so the experts of the
@@ -3643,8 +3727,9 @@ const std::uint32_t groupedCoopmatFoursCode[] = {
                 const std::uint32_t half = std::max(passingSlots / 2, 1u);
                 const auto          fill = [&](std::size_t from) {
                     const VkDeviceSize bytes = VkDeviceSize{slotWords} * 4;
+                    names("experts, copies from the host");
                     for (std::size_t i = from; i < std::min(moved.size(), from + half); ++i)
-                        copyRegion(expertArenas.at(moved[i].slot / slotsPerArena).buffer.buffer, moved[i].slot % slotsPerArena * bytes, passing.buffer.buffer, i % passingSlots * bytes, bytes);
+                        moving([&] { copyRegion(expertArenas.at(moved[i].slot / slotsPerArena).buffer.buffer, moved[i].slot % slotsPerArena * bytes, passing.buffer.buffer, i % passingSlots * bytes, bytes); });
                 };
                 const auto between = [&] {
                     barrier();
@@ -4104,6 +4189,12 @@ const std::uint32_t groupedCoopmatFoursCode[] = {
         Asks                                                asks;      // too
         std::uint64_t                                       shape = 0, lastRecorded = 0;
         std::uint64_t                                       recordings = 0;
+        bool                                                timesSteps = false;   // with LOCALMIND_STEP_TIMES (docs/adr/0188)
+        steptimes::Times                                    stepTimes;
+        bool                                                afterBarrier = false;   // since the last launch
+        steptimes::Launch                                   launching;            // what the next launches are
+        VkQueryPool                                         stepPool = VK_NULL_HANDLE;   // those of the frame of `command`
+        std::vector<steptimes::Launch>                      launched;
         bool                                                recordAnew = false;   // with LOCALMIND_RECORD_ANEW, to compare speeds
         std::uint64_t                                       epoch = 1;   // changes with whatever recorded commands name beside the steps: buffers, descriptor sets, experts
         /// Every frame but that of the submissions.
