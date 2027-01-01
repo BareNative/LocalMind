@@ -139,6 +139,22 @@ namespace {
             const Part parts[] = {{codes, rows * columns}, {exponents, rows * (columns / 32)}};
             return place(parts, rows, columns, MatrixKind::fp8);
         }
+        bool     takesWhole8() const override { return context->traits().wholeNumbers; }
+        MatrixId addMatrixWhole8(const std::int8_t* codes, const std::uint8_t* exponents, std::size_t rows, std::size_t columns) override {
+            if (!takesWhole8()) return Device::addMatrixWhole8(codes, exponents, rows, columns);
+            if (columns % 32 != 0) throw std::runtime_error("the width of a matrix of whole numbers must be a multiple of 32");
+            matrixBytes(layout::Format::fp8, rows, columns);   // the same bytes
+            const Part parts[] = {{codes, rows * columns}, {exponents, rows * (columns / 32)}};
+            return place(parts, rows, columns, MatrixKind::whole8);
+        }
+        bool     takesWhole6() const override { return context->traits().wholeNumbers; }
+        MatrixId addMatrixWhole6(const std::uint8_t* low, const std::uint8_t* high, const std::uint8_t* scales, std::size_t rows, std::size_t columns) override {
+            if (!takesWhole6()) return Device::addMatrixWhole6(low, high, scales, rows, columns);
+            if (columns % 32 != 0) throw std::runtime_error("the width of a matrix of whole numbers must be a multiple of 32");
+            matrixBytes(layout::Format::fp8, rows, columns);   // more bytes than it takes
+            const Part parts[] = {{low, rows * (columns / 2)}, {high, rows * (columns / 4)}, {scales, rows * (columns / 32)}};
+            return place(parts, rows, columns, MatrixKind::whole6);
+        }
         MatrixId addMatrixBlocks(BlockFormat format, const std::uint8_t* blocks, std::size_t rows, std::size_t columns) override {
             const layout::Format layoutFormat = format == BlockFormat::q8_0 ? layout::Format::q8_0 : format == BlockFormat::q6_k ? layout::Format::q6_k : layout::Format::q4_k;
             if (rows == 0 || columns == 0 || columns % layout::blockOf(layoutFormat).weights != 0) throw std::runtime_error("the width of a matrix of blocks must be a whole number of blocks");
@@ -482,11 +498,12 @@ namespace {
         std::string   name() const override { return context->name(); }
 
     private:
-        enum class MatrixKind : std::uint8_t { bf16, fp8, q8, q6, q4, data };
+        enum class MatrixKind : std::uint8_t { bf16, fp8, whole8, whole6, q8, q6, q4, data };
         struct Matrix {
             const void*   at = nullptr;
             std::uint32_t rows = 0, columns = 0;
             MatrixKind    kind = MatrixKind::bf16;
+            std::uint32_t held = 0;   // rows in memory, when only the first `rows` are computed
         };
         struct Arena {
             Memory        memory;
@@ -735,6 +752,8 @@ namespace {
             switch (m.kind) {
             case MatrixKind::bf16: launch(stream, "matvecBf16", groups(m.rows, rowsOfGroup), 1, flag, m.at, x, y, m.rows, m.columns, rounded); return;
             case MatrixKind::fp8: launch(stream, "matvecFp8", groups(m.rows, rowsOfGroup), 1, flag, m.at, x, y, m.rows, m.columns, rounded); return;
+            case MatrixKind::whole8: launch(stream, "matvecWhole8", groups(m.rows, rowsOfGroup), 1, flag, m.at, x, y, m.rows, m.columns, rounded, m.held != 0 ? m.held : m.rows); return;
+            case MatrixKind::whole6: launch(stream, "matvecWhole6", groups(m.rows, rowsOfGroup), 1, flag, m.at, x, y, m.rows, m.columns, rounded, m.held != 0 ? m.held : m.rows); return;
             case MatrixKind::q8: launch(stream, "matvecQ8", groups(m.rows, 64), 1, flag, m.at, x, y, m.rows, m.columns, rounded); return;
             case MatrixKind::q6: launch(stream, "matvecQ6", groups(m.rows, 64), 1, flag, m.at, x, y, m.rows, m.columns, rounded); return;
             case MatrixKind::q4: launch(stream, "matvecQ4", groups(m.rows, 64), 1, flag, m.at, x, y, m.rows, m.columns, rounded); return;
@@ -753,8 +772,9 @@ namespace {
         /// The same matrix by vectors that follow one another, whose results do too.
         void products(const Matrix& m, const float* x, float* y, std::uint32_t vectors) {
             if (shares(m, vectors)) shareProducts(m, nullptr, x, m.columns, y, m.rows, vectors, 0);
-            else if (vectors > 1 && context->traits().manyVectors && (m.kind == MatrixKind::bf16 || m.kind == MatrixKind::fp8))
-                launch(main, m.kind == MatrixKind::bf16 ? "matmatBf16" : "matmatFp8", groups(m.rows, context->traits().tileRows), groups(vectors, context->traits().tileVectors), m.at, x, y, m.rows, m.columns, vectors);
+            else if (const char* const tiles = m.kind == MatrixKind::bf16 ? "matmatBf16" : m.kind == MatrixKind::fp8 ? "matmatFp8" : m.kind == MatrixKind::whole8 ? "matmatWhole8" : m.kind == MatrixKind::whole6 ? "matmatWhole6" : nullptr;
+                     vectors > 1 && context->traits().manyVectors && tiles != nullptr)
+                launch(main, tiles, groups(m.rows, context->traits().tileRows), groups(vectors, context->traits().tileVectors), m.at, x, y, m.rows, m.columns, vectors);
             else
                 for (std::size_t v = 0; v < vectors; ++v) product(main, m, nullptr, x + v * m.columns, y + v * m.rows);
         }
@@ -1125,7 +1145,8 @@ namespace {
             case Kind::matvec: {
                 Matrix m = matrices.at(step.matrix.value);
                 if (n != 0) {
-                    if (m.kind != MatrixKind::bf16 || n > m.rows) throw std::runtime_error("only a BF16 matrix gives its first rows");
+                    if ((m.kind != MatrixKind::bf16 && m.kind != MatrixKind::whole8 && m.kind != MatrixKind::whole6) || n > m.rows) throw std::runtime_error("this matrix does not give its first rows");
+                    m.held = m.rows;
                     m.rows = n;
                 }
                 product(main, m, flag, in(at[0]), in(at[1]), at[2]);
@@ -1408,6 +1429,17 @@ namespace {
         return indexIn(hip::runtime(), [&](const auto& runtime) { return known ? hip::at(runtime, asked->pciAddress) : nullptr; }, "HIP ne montre pas cette carte");
     }
 }   // namespace
+
+Api preferredApi(int vulkanIndex) {
+    if (!metal::built() || vulkanIndex < 0) return Api::vulkan;
+    try {
+        (void)nativeIndex(Api::metal, vulkanIndex);
+        return Api::metal;
+    }
+    catch (const std::exception&) {   // a virtual GPU, or a chip without kernels
+        return Api::vulkan;
+    }
+}
 
 std::vector<Api> nativeApis(int vulkanIndex) {
     std::vector<Api> out;

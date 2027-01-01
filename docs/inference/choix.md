@@ -40,6 +40,7 @@ Toutes viennent de la Radeon AI PRO R9700, sauf mention contraire.
 |---|---|---|---|---|
 | Positions de l'attention creuse gardées sur la carte | mémoire laissée aux experts | `--context` | aucun : la place prise se calcule | [0176](../adr/0176-garder-plus-de-positions-sur-la-carte.md) |
 | Matrices BF16 du tronc arrondies sur six bits au lieu de huit | la carte a des matrices coopératives pour elles | `--six-bit-trunk` ; change les réponses | aucun : une mesure ferait dépendre les réponses de la charge | [0175](../adr/0175-arrondir-sur-six-bits-par-defaut.md) |
+| API qui pilote le GPU : Metal ou Vulkan | Metal connaît la puce et ses noyaux la prennent en charge | `--device-api` ; la recherche peut le changer | recherche automatique | [0192](../adr/0192-piloter-les-puces-apple-par-metal-par-defaut.md) |
 | Lignes d'une matrice par groupe | fabricant et type de carte | `--rows-per-group` ; la recherche peut le changer | au chargement | [0075](../adr/0075-une-ligne-par-groupe-sur-les-cartes-amd-dediees.md) |
 
 Le lancement groupé des pas des jetons ([ADR 0167](../adr/0167-lancer-ensemble-les-pas-des-jetons-d-un-prompt.md)) n'est pas un choix : il allège l'enregistrement par le processeur et ne change pas le calcul de la carte.

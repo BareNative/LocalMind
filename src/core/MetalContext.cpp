@@ -209,7 +209,7 @@ namespace {
         MetalContext& operator=(const MetalContext&) = delete;
 
         std::string     name() const override { return about.name + " (Metal)"; }
-        streams::Traits traits() const override { return {.rowsPerGroup = rowsPerGroup, .integerDot = true, .sharedMemory = about.unified, .manyVectors = true}; }
+        streams::Traits traits() const override { return {.rowsPerGroup = rowsPerGroup, .integerDot = true, .sharedMemory = about.unified, .manyVectors = true, .wholeNumbers = true}; }
 
         void* allocate(std::uint64_t bytes) override { return allocateAs(storagePrivate, bytes); }
         void* allocateShared(std::uint64_t bytes) override { return about.unified ? allocateAs(storageShared, bytes) : nullptr; }
