@@ -281,6 +281,17 @@ public:
     /// Forgets a conversation that is not in use, and gives its room to the others.
     virtual void closeConversation(std::size_t /*number*/) { throw std::runtime_error("this engine holds one conversation"); }
 
+    /// Tokens that a conversation reads next.
+    struct Feeding {
+        std::size_t                   conversation = 0;
+        std::span<const std::int32_t> tokens;
+    };
+    /// Feeds several conversations in one pass, which reads the weights once for all of them: `after` receives the logits after each token, in
+    /// the order of `feedings`, those its conversation gives alone. False, and nothing was read, when they have to go one after the other.
+    virtual bool forwardTogether(std::span<const Feeding> /*feedings*/, std::vector<std::vector<float>>& /*after*/) { return false; }
+    /// rollBack() of one of these conversations. Allowed once for each, before anything else changes a state.
+    virtual void rollBackOf(std::size_t /*conversation*/, std::size_t /*kept*/) { throw std::runtime_error("there is nothing to take back"); }
+
     /// Runs a conversation: tokenises `messages`, feeds the prompt, samples until end of sequence or `maxTokens`.
     /// `onToken` returns false to stop. What the prompt shares with the conversation so far is not fed again
     /// (see resumePoint); the result is the one a full reading gives.

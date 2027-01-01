@@ -3,7 +3,7 @@
 // Created: 2027-01-01
 //
 // LocalMind — tests
-// Role: Reads several conversations in turns on one engine, and expects of each what it gives alone.
+// Role: Reads several conversations in turns, then together, on one engine, and expects of each what it gives alone.
 // Thread: main thread | Alloc: heap
 // LLM: Include it after the imports (lm.engine, lm.tokenizer) and the using directive of the BDD framework, and every standard header it uses before them (MSVC rejects them later); the turns have to mix tokens read alone, together, taken back and drafted
 
@@ -11,6 +11,7 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <random>
 #include <span>
 #include <stdexcept>
 #include <string>
@@ -39,7 +40,8 @@ inline Turn takeTurn(lm::engine::Engine& engine, std::span<const std::int32_t> i
     return found;
 }
 
-inline void conversationsInTurns(lm::engine::Engine& engine) {
+/// Three texts of a whole number of turns.
+inline std::vector<std::vector<std::int32_t>> textsFor(const lm::engine::Engine& engine) {
     std::vector<std::vector<std::int32_t>> texts;
     for (const char* const text : {"The library opens at nine and closes at five; a book is lent for three weeks and renewed once, unless a reader waits for it.",
                                    "Rain fell on the harbour all night, and by the morning the boats lay low in the grey water, tied two by two along the wall.",
@@ -47,6 +49,11 @@ inline void conversationsInTurns(lm::engine::Engine& engine) {
         texts.push_back(engine.tokenizer().encode(text));
         texts.back().resize(texts.back().size() / turnTokens * turnTokens);
     }
+    return texts;
+}
+
+inline void conversationsInTurns(lm::engine::Engine& engine) {
+    const auto texts   = textsFor(engine);
     const auto turnsOf = [&](std::size_t text) { return texts[text].size() / turnTokens; };
     std::vector<std::vector<Turn>> alone(texts.size());
     for (std::size_t i = 0; i < texts.size(); ++i) {
@@ -99,4 +106,63 @@ inline void conversationsInTurns(lm::engine::Engine& engine) {
     engine.reset();
     Turn again = takeTurn(engine, texts[0], 0);
     expect(again == alone[0][0], "and one that starts over there reads as in a new engine");
+}
+
+/// Passes that carry a few tokens of each conversation, of which some are taken back. Returns how many passes were shared.
+inline std::size_t conversationsTogether(lm::engine::Engine& engine, std::size_t most) {
+    const auto                                   texts = textsFor(engine);
+    std::vector<std::vector<std::vector<float>>> scores(texts.size());
+    std::vector<std::vector<std::vector<std::int32_t>>> drafts(texts.size());   // before each token
+    for (std::size_t i = 0; i < texts.size(); ++i) {
+        engine.reset();
+        for (const auto id : texts[i]) {
+            drafts[i].push_back(engine.draft(id));
+            scores[i].push_back(*engine.forward(id, true));
+        }
+    }
+    engine.reset();
+    std::vector<std::size_t> numbers{0}, read(texts.size(), 0);
+    while (numbers.size() < texts.size()) numbers.push_back(engine.openConversation().value_or(0));
+    bool same = true, drafted = true;
+    // Each starts with a few tokens of its own; the one in use changes now and then.
+    for (std::size_t i = 0; i < texts.size(); ++i) {
+        engine.useConversation(numbers[i]);
+        for (std::size_t t = 0; t <= i; ++t) same = same && *engine.forward(texts[i][read[i]], true) == scores[i][read[i]], ++read[i];
+    }
+    std::mt19937                    random(11);
+    std::size_t                     shared = 0;
+    std::vector<std::vector<float>> after;
+    for (int round = 0; round < 60; ++round) {
+        std::vector<lm::engine::Engine::Feeding> feedings;
+        std::vector<std::size_t>                 who;
+        std::size_t                              room = most;
+        const bool                               steady = round < 12;   // a token each, as answers go: the next pass is then known
+        const std::size_t                        from   = steady ? 0 : random() % texts.size();
+        for (std::size_t k = 0; k < texts.size(); ++k) {
+            const std::size_t i = (from + k) % texts.size(), left = texts[i].size() - read[i], count = std::min({left, room, steady ? std::size_t{1} : std::size_t{1} + random() % 3});
+            if (count == 0 || (!steady && random() % 6 == 0)) continue;
+            room -= count;
+            feedings.push_back({numbers[i], std::span(texts[i]).subspan(read[i], count)});
+            who.push_back(i);
+        }
+        if (feedings.empty()) continue;
+        if (!engine.forwardTogether(feedings, after)) break;
+        ++shared;
+        std::size_t at = 0;
+        for (std::size_t q = 0; q < feedings.size(); ++q) {
+            const std::size_t count = feedings[q].tokens.size(), kept = 1 + random() % count;
+            for (std::size_t t = 0; t < count; ++t) same = same && after[at + t] == scores[who[q]][read[who[q]] + t];
+            at += count;
+            engine.rollBackOf(feedings[q].conversation, kept);
+            read[who[q]] += kept;
+        }
+        if (steady || random() % 4 != 0) continue;
+        const std::size_t i = random() % texts.size();
+        engine.useConversation(numbers[i]);
+        expect(engine.position() == read[i], "a conversation is where its passes left it");
+        if (read[i] < texts[i].size()) drafted = drafted && engine.draft(texts[i][read[i]]) == drafts[i][read[i]];
+    }
+    expect(same, "each conversation gets from a shared pass the scores it gets alone");
+    expect(drafted, "and its drafter proposes the same tokens");
+    return shared;
 }

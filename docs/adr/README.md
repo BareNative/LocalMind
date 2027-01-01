@@ -216,3 +216,4 @@ qui suit les choix existants n'en demande pas.
 | [0195](0195-lire-tous-les-scores-sur-metal.md) | Lire tous les scores sur Metal | proposée |
 | [0196](0196-mesurer-combien-de-jetons-un-groupe-prend-ensemble.md) | Mesurer combien de jetons un groupe prend ensemble | proposée |
 | [0197](0197-tenir-plusieurs-conversations-sans-rien-prendre-a-une-seule.md) | Tenir plusieurs conversations sans rien prendre à une seule | proposée |
+| [0198](0198-calculer-plusieurs-conversations-dans-une-passe.md) | Calculer plusieurs conversations dans une même passe | proposée |

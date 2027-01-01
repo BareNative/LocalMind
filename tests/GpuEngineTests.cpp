@@ -612,6 +612,30 @@ void conversationsHeld(const lm::model::ModelInfo& info, const Adapter& gpu) {
     conversationsInTurns(*engine);
 }
 
+/// Passes of several conversations, with a cache of every expert, of few, and with an arena so small that some passes stop half way.
+void conversationsShared(const lm::model::ModelInfo& info, const Adapter& gpu) {
+    lm::engine::LoadOptions options;
+    options.gpu                  = gpu.vulkanIndex;
+    options.deviceApi            = gpu.api;
+    options.drafter              = true;
+    options.missingExperts       = lm::engine::MissingExperts::inPlace;
+    options.expertArenaBytes     = std::uint64_t{1} << 24;
+    options.deviceCachePositions = 512;
+    for (const std::size_t slots : {std::size_t{0}, std::size_t{5}}) {
+        if (slots > 0) options.deviceExperts = slots;
+        const auto engine = loadAsAsked(info, options);
+        const auto shared = conversationsTogether(*engine, 8);
+        const auto stats  = engine->stats();
+        std::printf("%s: %zu passes of several conversations, %llu recorded ahead, %llu experts missed\n", gpu.name.c_str(), shared, static_cast<unsigned long long>(stats.programsAhead), static_cast<unsigned long long>(stats.expertMisses));
+        expect(stats.programsAhead > 5 || shared == 0 || slots == 0, "where experts are missing, the next pass is recorded while one is computed");
+        // Metal rounds the norms in its own way: the scores are not computed in the pass, and the conversations go one after the other.
+        // Nor does a pass wait for the processor: it has to find on the device, or in an arena the device reads, every expert it may ask for.
+        const auto told    = engine->description();
+        const bool reaches = slots == 0 || told["missingExperts"].asString() == "link";
+        expect(shared > 20 || gpu.api != lm::compute::Api::vulkan || !reaches || !told["drafterOnDevice"].asBool(false), "the device takes them together");
+    }
+}
+
 /// The device computes every expert of a prompt, each once for the tokens of a chunk that chose it: what follows depends neither on the
 /// chunks, nor on the size of the cache and what an earlier prompt left there, nor on a reading stopped half way.
 void promptsByGroups(const lm::model::ModelInfo& info, const Adapter& gpu) {
@@ -817,6 +841,12 @@ const Scenario passesOnGpu{"A GPU gives the tokens it judges together the logits
 const Scenario conversationsOnGpu{"A GPU holds several conversations, and each gets the bits it gets alone", [] {
     given("every Vulkan adapter, a NemoChonk checkpoint with its drafter and three texts", [&] {
         then("reading them in turns changes nothing to what each one gives", [&] { onEveryAdapter(conversationsHeld); });
+    });
+}};
+
+const Scenario sharedPassesOnGpu{"A GPU computes the tokens of several conversations in one pass, with the bits each has alone", [] {
+    given("every Vulkan adapter, a NemoChonk checkpoint with its drafter and three texts", [&] {
+        then("neither what shares a pass nor what is taken back changes what a conversation gives", [&] { onEveryAdapter(conversationsShared); });
     });
 }};
 
