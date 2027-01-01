@@ -48,7 +48,7 @@ struct Totals {
 
 class Times {
 public:
-    enum Sort : std::uint32_t { passes, others };   // those of an answer, which give their scores at a milestone; the rest: prompts, drafter
+    enum Sort : std::uint32_t { passes, others };   // those with a milestone, which hold the trunk: passes of an answer, blocks of a prompt; the rest
 
     /// The number of the kind of launch of that name.
     std::uint32_t kernel(std::string_view name) {
@@ -114,7 +114,7 @@ public:
             const Totals& total = sorts[sort];
             if (total.programs == 0) continue;
             const double each = 1e6 / static_cast<double>(total.programs);
-            line("%s: %llu, %.0f us each, %.0f with nothing running, %.0f with several kinds at once\n", sort == passes ? "passes of an answer" : "other programs",
+            line("%s: %llu, %.0f us each, %.0f with nothing running, %.0f with several kinds at once\n", sort == passes ? "programs with a milestone" : "other programs",
                  static_cast<unsigned long long>(total.programs), total.seconds * each, total.empty * each, total.shared * each);
             if (total.early != 0)
                 line("  %llu launches seem to start before what they wait for is over: on this driver, busy holds some of the waits\n", static_cast<unsigned long long>(total.early));

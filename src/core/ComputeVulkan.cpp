@@ -2884,7 +2884,7 @@ const std::uint32_t groupedCoopmatFoursCode[] = {
             std::vector<std::pair<float*, std::uint32_t>> to;
             std::vector<std::uint32_t>                   marked;
             std::vector<float>                           kept;
-            bool                                         passes = false;      // it has a milestone: a pass of an answer
+            bool                                         passes = false;      // it has a milestone, as a pass of the trunk does
             std::size_t                                  received = 0;
             bool                                         over     = false;
             bool                                         tells    = false;       // that it passed its milestone, by the event of its frame

@@ -131,7 +131,7 @@ moteur qui prétend ne rien changer.
 LOCALMIND_STEP_TIMES=1 localmind --run <owner/name> --prompt "…" --temperature 0 --max-tokens 200 --mtp on
 ```
 
-Deux tableaux, par programme : les passes d'une réponse, puis le reste (prompt, brouillon). Chaque ligne est une sorte de lancement :
+Deux tableaux, par programme : ceux qui ont un jalon, donc les passes d'une réponse et les blocs d'un prompt dans le tronc, puis le reste (experts d'un prompt, brouillon). Pour un prompt seul, demandez `--max-tokens 1`. Chaque ligne est une sorte de lancement :
 
 | Colonne | Ce qu'elle dit |
 |---|---|

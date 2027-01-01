@@ -29,6 +29,8 @@ Radeon AI PRO R9700 (RADV, Mesa 26.2.4), Mistral 5 Nano, un prompt de 2 077 jeto
 
 Aucune barrière ne coûte cher à elle seule : hors experts absents, le vide fait 0,8 ms, réparti sur une trentaine d'étapes. La tête lit ses poids à 607 Go/s, pour 546 mesurés sur un grand produit seul (#409). Les produits FP8 de 3 072 par 4 096, 428 à 493 Go/s, sont les seuls gros à rester en dessous ; 31 de chaque par passe, 30 à 35 µs chacun.
 
+Un prompt de 11 439 jetons, lu en 5,6 s, avec d'autres travaux sur le processeur : 3,1 s de programmes du tronc et 2,0 s de programmes d'experts. Les plus longs, seuls sur la carte, sont l'attention creuse (0,48 s), la récurrence des mixeurs (0,40 s) et l'arrondi des activations des experts (0,25 s).
+
 La Radeon 8060S reste à mesurer.
 
 ## Alternatives écartées

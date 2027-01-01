@@ -280,7 +280,7 @@ const Scenario stepTimes{"The times of the launches of a program tell which over
         });
         then("a report names them, and the programs of the other sort are left out", [&] {
             const auto report = times.report();
-            expect(report.contains("passes of an answer: 1,") && !report.contains("other programs") && report.find("  product") < report.find("  copy"), "the kind that took the most comes first");
+            expect(report.contains("programs with a milestone: 1,") && !report.contains("other programs") && report.find("  product") < report.find("  copy"), "the kind that took the most comes first");
             times.add(lm::steptimes::Times::others, launches, std::vector<std::uint64_t>(3), mask, 1.0);
             expect(times.of(lm::steptimes::Times::others).programs == 0, "clocks that are not those of the launches are refused");
         });
