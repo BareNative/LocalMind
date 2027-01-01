@@ -51,6 +51,9 @@ if (alone) {
 else try {
     await webFront.ready;
     report("ready", layout());
+    await until(() => document.body.dataset.view);
+    await report("opened", { benchmark: document.body.dataset.view === "lab" && element("lab").getClientRects().length > 0 && element("chat").getClientRects().length === 0 });
+    element("view-full").click();
     await until(() => !element("send").disabled);
 
     element("model-on").click();   // what the model computes is only recorded once asked for, from the next request on
@@ -158,6 +161,47 @@ else try {
     charts.at(-1).scrollIntoView();
     await report("effects", { rows: charts.at(-1).querySelectorAll(".crow").length, gains: charts.at(-1).querySelectorAll(".dfill.gain").length, losses: charts.at(-1).querySelectorAll(".dfill.loss").length,
         verdicts: [...charts.at(-1).querySelectorAll("tbody tr td:last-child")].filter(c => /plus (lente|rapide)/.test(c.textContent)).length, unmeasured: charts.at(-1).querySelectorAll(".unmeasured").length, ...layout() });
+
+    // The benchmark mode: the score and the podium of the kept results, then a search followed live, which another part of the program started.
+    element("view-lab").click();
+    const lab = element("lab"), wide = () => document.documentElement.scrollWidth - document.documentElement.clientWidth;
+    await until(() => lab.dataset.view === "results" && Number(lab.querySelector(".lab-points").textContent.replace(/\D/g, "")) > 0);
+    await sleep(900);   // the figure stops running
+    await report("lab", { points: Number(lab.querySelector(".lab-points").textContent.replace(/\D/g, "")), places: lab.querySelectorAll(".lab-podium li").length, used: lab.querySelectorAll(".lab-podium li.on").length,
+        kept: lab.querySelectorAll(".lab-kept li").length, parts: lab.querySelectorAll(".lab-part svg").length, enclosure: !!lab.querySelector(".lab-case svg"), technologies: lab.querySelectorAll(".lab-tech svg").length,
+        plan: !!lab.querySelector(".lab-machine.plan"), stale: !!lab.querySelector(".warnings"), stray: /\bnull\b|undefined|NaN/.test(lab.textContent), overflow: wide() });
+    await sleep(700);   // the capture
+    // Another place is chosen whole: what the search kept and this place does without goes back to what ran before.
+    // The services keep no choice for the scripted model: what the page asks them is read here, and answered in their place.
+    const wire = webFront.cppFunction, state = await ask("settings", { repository: "localmind/mock" }), choices = [];
+    webFront.cppFunction = function (name, ...rest) {
+        return name !== "lm.call" ? wire.call(this, name, ...rest) : async (id, method, json) => {
+            if (method !== "setSetting") return wire.call(webFront, name, ...rest)(id, method, json);
+            choices.push(JSON.parse(json));
+            setTimeout(() => lmui.onResult(id, JSON.stringify(state)));
+        };
+    };
+    for (const place of [1, 0]) {
+        lab.querySelectorAll(".lab-podium button")[place].click();
+        await until(() => lab.querySelectorAll(".lab-podium li")[place].classList.contains("on") && /Choix enregistré/.test(lab.textContent));
+    }
+    webFront.cppFunction = wire;
+    await report("lab-choice", { second: JSON.stringify(choices[0]?.values).replaceAll('"', ""), first: choices[1]?.reset === true });
+    const ran = ask("benchmark", { repository: "localmind/mock", level: "quick", optimise: true, reference: false });
+    await until(() => lab.dataset.view === "live" && lab.querySelectorAll(".lab-queue li").length > 0 && lab.querySelector(".lab-duel b"));
+    await report("lab-live", { queue: lab.querySelectorAll(".lab-queue li svg").length, current: lab.querySelectorAll(".lab-queue li[aria-current]").length, gauges: lab.querySelectorAll(".lab-gauge").length,
+        stray: /\bnull\b|undefined|NaN/.test(lab.textContent), overflow: wide() });
+    await sleep(500);
+    lab.querySelector(".lab-live header button").click();
+    const ended = await ran;
+    await until(() => lab.dataset.view !== "live");
+    await report("lab-end", { cancelled: ended.cancelled === true, error: ended.error ?? null, view: lab.dataset.view });
+    element("view-full").click();
+    // The model was loaded again, and what it had computed went with it: another answer gives the panels something to show.
+    await until(() => !element("send").disabled);
+    element("prompt").value = "Encore une phrase, avec des accents (é, à, ç).";
+    element("chat-form").requestSubmit();
+    await until(() => (messages.textContent.match(/tokens\/s/g) ?? []).length >= 2);
 
     // A panel goes to its own window, then comes back; the driver asks for it last, since it takes seconds: without a window manager
     // (Xvfb), GTK 4.22 takes the first window for hidden after two or three, and its page hears of no resize any more. A refusal is

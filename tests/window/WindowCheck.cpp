@@ -167,6 +167,7 @@ struct Check {
         const auto ready = reports.next("ready", engineStart + 60s);   // the engine, then the page
         expect(!ready.empty(), "the page loaded and connected");
         if (ready.empty()) return;
+        expect(isTrue(reports.next("opened", 30s), "benchmark"), "on the benchmark mode, as a launch without options");
         const auto chat = reports.next("chat", answerTimeout);
         expect(!chat.empty(), "a message sent from the page was answered");
         if (chat.empty()) return;
@@ -220,6 +221,24 @@ struct Check {
         expect(number(effectsSection, "verdicts") == 2 && number(effectsSection, "unmeasured") == 1, "and says why each value was kept or not, or could not be measured");
         capture("effects");
 
+        const auto lab = reports.next("lab", 30s);
+        std::printf("  benchmark mode: %s\n", lab.c_str());
+        expect(number(lab, "points") > 100 && number(lab, "places") == 3 && number(lab, "used") == 1 && number(lab, "kept") == 1, "the benchmark mode shows the score, the best configurations and what was kept");
+        expect(number(lab, "parts") >= 3 && isTrue(lab, "enclosure") && number(lab, "technologies") >= 1 && isTrue(lab, "plan"), "the machine is drawn, as a technical drawing at first");
+        expect(isTrue(lab, "stale") && !isTrue(lab, "stray") && number(lab, "overflow") == 0, "a stale result says so, and nothing overflows");
+        capture("lab");
+        const auto chosen = reports.next("lab-choice", 30s);
+        std::printf("  benchmark mode, choice: %s\n", chosen.c_str());
+        expect(chosen.find("\"second\":\"{promptChunk:32}\"") != std::string::npos && isTrue(chosen, "first"),
+               "another place of the podium undoes what the search kept, and the first gives it back");
+        const auto live = reports.next("lab-live", 60s);
+        std::printf("  benchmark mode, live: %s\n", live.c_str());
+        expect(number(live, "queue") >= 1 && number(live, "gauges") == 2 && !isTrue(live, "stray") && number(live, "overflow") == 0, "a search that runs is followed there, whoever started it");
+        capture("lab-live");
+        const auto ended = reports.next("lab-end", 60s);
+        std::printf("  benchmark mode, end: %s\n", ended.c_str());
+        expect(isTrue(ended, "cancelled"), "and it can be stopped from there");
+
         if (reports.next("listening", 10s).empty()) {
             expect(false, "the page listens for resizes");
             return;
@@ -245,7 +264,7 @@ struct Check {
         expect(isTrue(detached, "knowsPast"), "and shows what it knew of the request that ended before");
         const auto figures = reports.next("detached", 30s);
         std::printf("  detached: %s\n", figures.c_str());
-        expect(figures.find("\"panel\":\"model\"") != std::string::npos && number(figures, "drawn") >= 1, "the model panel draws its figures in a window of its own");
+        expect(figures.find("\"panel\":\"model\"") != std::string::npos && isTrue(figures, "alone") && number(figures, "drawn") >= 1, "the model panel draws its figures in a window of its own");
         const auto docked = reports.next("docked", 30s);
         std::printf("  docked: %s\n", docked.c_str());
         expect(isTrue(docked, "saidAway") && isTrue(docked, "back"), "its place says where it went, and it comes back when its window is closed from the page");
@@ -331,6 +350,7 @@ int main(int argc, char** argv) {
 #endif
         }
         const auto root = overlay(LOCALMIND_UI_DIR, LOCALMIND_WINDOW_CHECK_SCRIPT, out);
+        options.opensOnBenchmark = true;   // as a launch without options
         lm::api::start(options);
         started = true;
         if (!model.empty()) {

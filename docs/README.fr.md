@@ -38,6 +38,10 @@ la répartition sur trois niveaux de stockage praticable. Il exécute aussi les 
 
 ## Visite
 
+**Le banc d'essai** : ouvert sans option, LocalMind montre ce que vaut la machine. Il essaie ses optimisations une à une, donne un score et classe les meilleures configurations, au choix. Ce qui rend les réponses moins fidèles est mesuré à part, dit combien de tokens il change et ne s'active jamais seul. Il propose ensuite les modèles et les quantifications qui conviennent à la machine.
+
+![Banc d'essai : la machine dessinée, l'optimisation à l'essai contre celle en place, et le classement provisoire (chiffres d'exemple)](images/benchmark.png)
+
 **La machine** : composants, bus et débits mesurés, en direct.
 
 ![Vue de la machine : SSD, processeur, mémoire et GPU reliés par leurs bus, avec les débits mesurés](images/machine.png)
@@ -151,7 +155,7 @@ le kit CUDA 12 ou 13 pour construire, et le seul pilote de la carte pour s'exéc
 ### Utiliser
 
 ```sh
-build/localmind                      # interface dans une fenêtre native
+build/localmind                      # interface dans une fenêtre native, sur le banc d'essai
 build/localmind --headless           # serveur seul : ouvrir http://127.0.0.1:9002/ dans un navigateur
 build/localmind --probe              # inventaire matériel en JSON
 build/localmind --bench              # sondes de débit

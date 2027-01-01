@@ -14,6 +14,7 @@ import { attachedImages, clearImages, mountAttachments, offerImages, preparingIm
 import { createMachineView, loadIcons } from "/machine.js";
 import { createSettingsPanel } from "/settings.js";
 import { createBenchmarkPanel } from "/benchmark.js";
+import { createLab } from "/lab.js";
 import { findWindows } from "/windows.js";
 import "/model.js";   // defines its panel
 
@@ -68,12 +69,14 @@ function renderHardware() {
     $("version").textContent = `v${hardware.version}`;
     $("host").textContent = `${inventory.hostName} · ${inventory.os}${inventory.kernel ? " · " + inventory.kernel : ""}`;
     machineView.setHardware(hardware);
+    lab.hardware(hardware);
 }
 
 function onTelemetry(document_) {
     const sample = document_.sample;
     $("link").textContent = "en direct"; $("link").className = "pill ok";
     machineView.setSample(sample);
+    lab.sample(sample);
 
     const progress = $("bench-progress");
     if (document_.bench) {
@@ -82,6 +85,8 @@ function onTelemetry(document_) {
         progress.children[1].textContent = benchStages[document_.bench.stage] ?? document_.bench.stage;
     } else progress.hidden = true;
     benchmarkPanel.progress(document_.benchmark ?? null);
+    lab.progress(document_.benchmark ?? null, document_.bench ?? null);
+    lab.downloads(document_.downloads ?? []);
     renderDownloads(document_.downloads ?? []);
     renderEngine(document_.engine ?? {});
 }
@@ -112,7 +117,24 @@ const settingsPanel = createSettingsPanel($("settings-panel"), call, {
     reload: async name => { try { await call("load", { repository: name }); forget(); } catch (error) { alert(`Chargement impossible : ${error.message}`); } },
 });
 
-const benchmarkPanel = createBenchmarkPanel($("benchmark-panel"), call, { models: () => localNames, loaded: () => loadedName, changed: () => settingsPanel.update() });
+const benchmarkPanel = createBenchmarkPanel($("benchmark-panel"), call, { models: () => localNames, loaded: () => loadedName, changed: () => { settingsPanel.update(); lab.refresh(); } });
+
+// --- The two views: the benchmark mode, which a launch without options opens on, and everything else ---------------
+
+const lab = createLab($("lab"), call, {
+    models: () => loadedName && !localNames.includes(loadedName) ? [loadedName, ...localNames] : localNames, loaded: () => loadedName,
+    changed: () => { settingsPanel.update(); benchmarkPanel.update(); },
+    converse: (id, reload) => { show("full"); if (loadedName === id && !reload) $("chat").scrollIntoView(); else loadModel(id); },
+    details: () => { show("full"); $("benchmark").scrollIntoView(); },
+});
+let searched = false;
+function show(view) {
+    document.body.dataset.view = view;
+    for (const name of ["lab", "full"]) $(`view-${name}`).setAttribute("aria-pressed", String(name === view));
+    if (view === "full" && !searched) { searched = true; search(); }   // the hub is asked once its list is on the screen
+}
+$("view-lab").addEventListener("click", () => { show("lab"); lab.refresh(); scrollTo(0, 0); });
+$("view-full").addEventListener("click", () => { show("full"); scrollTo(0, 0); });
 
 // --- Models --------------------------------------------------------------------------------------------------------
 
@@ -132,6 +154,7 @@ async function refreshLocal() {
         localNames = models.filter(m => m.info.complete && m.info.architecture.engineSupported).map(m => m.info.repository);
         settingsPanel.update();
         benchmarkPanel.update();
+        lab.update();
         $("local-list").replaceChildren(...(models.length ? models.map(m => modelItem(m.info.repository,
             [h("span", {}, m.info.architecture.family), h("span", {}, m.info.complete ? gio(m.info.weights.totalBytes) : "copie incomplète"),
              m.info.complete ? h("span", {}, `≈ ${fr.format(m.plan.tokensPerSecond)} tokens/s`) : null], m.info.complete ? m.plan.verdict : null)) : [h("li", { class: "dim" }, "Aucun modèle Mistral sur cette machine.")]));
@@ -289,7 +312,7 @@ function renderEngine(state) {
         $("load-progress").children[1].textContent = "Chargement du modèle…";
     }
     $("engine-model").textContent = state.repository ? state.repository : "aucun modèle chargé";
-    if ((state.repository ?? null) !== loadedName) { loadedName = state.repository ?? null; settingsPanel.update(); benchmarkPanel.update(); }
+    if ((state.repository ?? null) !== loadedName) { loadedName = state.repository ?? null; settingsPanel.update(); benchmarkPanel.update(); lab.update(); }
     $("unload").hidden = !state.repository;
     offerImages(!!state.description?.images && !!state.repository);
     $("send").disabled = !state.repository || state.generating || awaiting() || preparingImages();
@@ -501,10 +524,11 @@ try {
     askState();
     await loadIcons();
     hardware = await call("hardware");
+    show(hardware.opensOn === "benchmark" && !new URLSearchParams(location.search).has("panel") ? "lab" : "full");
     renderHardware();
     refreshLocal();
-    search();
 } catch (error) {
+    show("full");
     $("link").textContent = "erreur"; $("link").className = "pill bad";
     console.error(error);
 }
