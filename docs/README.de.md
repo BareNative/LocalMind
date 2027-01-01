@@ -96,7 +96,7 @@ Gemessen auf dem Entwicklungsrechner (Ryzen 9 3900X, 96 GiB DDR4, Radeon AI PRO 
 | Code, 2.077 Token | 1,2 bis 1,3 s | 97 bis 100 |
 | Prosa, 11.439 Token | 5,4 bis 6,0 s | 97 bis 100 |
 
-Standardmäßig werden einige Matrizen der Karte auf sechs Bit pro Gewicht gerundet, wo die Karte kooperative Matrizen dafür hat, und sonst auf ein Byte. Das ändert die Antworten;
+Standardmäßig werden einige Matrizen der Karte auf sechs Bit pro Gewicht gerundet, wo die Karte kooperative Matrizen dafür hat oder über CUDA angesteuert wird, und sonst auf ein Byte. Das ändert die Antworten;
 `--six-bit-trunk off` behält ein Byte: je nach Text 3 % schneller bis 14 % langsamer, mit Antworten, die etwas näher an denen des Modells liegen ([ADR 0175](adr/0175-arrondir-sur-six-bits-par-defaut.md)).
 `--whole-trunk off` stellt die Werte des Modells wieder her, bei 59 bis 68 Token/s mit Version 0.4 ([ADR 0152](adr/0152-arrondir-par-defaut-les-matrices-bf16-de-la-carte.md)).
 Die CPU allein (12 Kerne) erreicht 3,0 bis 3,2 Token/s, mit Multi-Token-Vorhersage 3,3 bis 3,8.

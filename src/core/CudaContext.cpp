@@ -112,7 +112,7 @@ namespace {
         CudaContext& operator=(const CudaContext&) = delete;
 
         std::string     name() const override { return about.name + " (CUDA sm_" + std::to_string(about.architecture) + ")"; }
-        streams::Traits traits() const override { return {.rowsPerGroup = LOCALMIND_CUDA_ROWS, .integerDot = true, .sharedMemory = false, .manyVectors = true, .mostDown = 65535, .tileRows = 8, .tileVectors = 8}; }
+        streams::Traits traits() const override { return {.rowsPerGroup = LOCALMIND_CUDA_ROWS, .integerDot = true, .wholeNumbers = true, .sixBitsFirst = true, .mostDown = 65535, .sharedVectors = 8, .sharedRows = 8, .sharedEncoder = true}; }
 
         void* allocate(std::uint64_t bytes) override {
             use();

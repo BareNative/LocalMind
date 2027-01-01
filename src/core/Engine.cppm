@@ -87,7 +87,7 @@ struct LoadOptions {
     /// unless it is asked; LocalMind asks for it when nobody chose (docs/adr/0152).
     bool wholeTrunk = false;
     /// With wholeTrunk, hold these matrices on six bits per weight instead of a byte (docs/adr/0173): faster again, and rounded more. The CPU ignores it, and so does a device without such products.
-    /// Without a value, where the device also reads a prompt with them by matrix units: the products of a few tokens would take longer than those of a byte. LocalMind leaves it so when nobody chose (docs/adr/0175).
+    /// Without a value, where the device prefers them (compute::Device::prefersWhole6()). LocalMind leaves it so when nobody chose (docs/adr/0175, 0204).
     std::optional<bool> sixBitTrunk = false;
     /// Decode the weights of the experts of a prompt several at a time where the device can (compute::Device::pairExperts()): the same bits.
     /// Without a value, the faster way, measured on the device at load.
