@@ -30,7 +30,7 @@ que lorsque le job tourne sur un vrai Mac.
 
 ## Vulkan et Metal, opération par opération
 
-Temps médians sur un Apple M2, par les mêmes appels. La machine servait aussi à autre chose : les écarts de moins de 30 % ne prouvent
+Temps médians sur un Apple M2, par les mêmes appels, avant l'[ADR 0194](../adr/0194-lire-huit-lignes-cote-a-cote-sur-metal.md), qui accélère les produits Metal en FP8 et ceux d'un seul vecteur. La machine servait aussi à autre chose : les écarts de moins de 30 % ne prouvent
 rien.
 
 | Opération | Vulkan (MoltenVK) | Metal |

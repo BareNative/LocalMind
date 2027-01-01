@@ -55,10 +55,10 @@ Ces quatre API passent par le même périphérique à flux. À part les experts 
 |---|---|---|---|---|---|---|
 | Lignes d'une matrice par groupe | CUDA | 1, fixée à la construction | RTX 4060 Ti ([mesures](cuda.md)) | aucun moyen | au chargement | [0077](../adr/0077-embarquer-les-noyaux-cuda-compiles.md) |
 | | HIP | 1 pour RDNA 2, 3 et 4 | RDNA 4 seule ([mesures](hip.md)) ; supposée pour les autres | aucun moyen | au chargement | [0060](../adr/0060-ouvrir-le-runtime-hip-a-l-execution.md) |
-| | Metal | 32 | non relevé | aucun moyen | au chargement | [0072](../adr/0072-metal-par-le-peripherique-a-flux.md) |
+| | Metal | 8 pour les matrices du tronc ; 32 pour les experts | Apple M2 pour le tronc ; non relevé pour les experts | aucun moyen | au chargement | [0072](../adr/0072-metal-par-le-peripherique-a-flux.md), [0194](../adr/0194-lire-huit-lignes-cote-a-cote-sur-metal.md) |
 | | Direct3D 12 | 1, fixée à la construction | RTX 4060 Ti ([mesures](d3d12.md)) | aucun moyen | au chargement | [0098](../adr/0098-calculer-par-direct3d-12-avec-le-peripherique-a-flux.md) |
 | Lecture commune des poids pour plusieurs jetons, dès deux jetons | CUDA, Direct3D 12 | tuiles de 8 lignes × 8 jetons | RTX 4060 Ti | aucun moyen | au chargement | [0077](../adr/0077-embarquer-les-noyaux-cuda-compiles.md), [0098](../adr/0098-calculer-par-direct3d-12-avec-le-peripherique-a-flux.md) |
-| | Metal | tuiles de 8 lignes × 4 jetons | Apple M2 | aucun moyen | au chargement | [0073](../adr/0073-prompts-metal-par-tuiles.md) |
+| | Metal | tuiles de 8 lignes × 4 jetons ; au-delà de quatre jetons, 4 × 8 pour FP8, huit et six bits | Apple M2 | aucun moyen | au chargement | [0073](../adr/0073-prompts-metal-par-tuiles.md), [0194](../adr/0194-lire-huit-lignes-cote-a-cote-sur-metal.md) |
 | | HIP | 1 ligne pour 8 jetons au plus | Radeon AI PRO R9700 | aucun moyen | au chargement | [0104](../adr/0104-lire-les-poids-une-fois-pour-plusieurs-vecteurs-sur-hip.md) |
 | Experts d'un prompt calculés par groupes, ceux de l'hôte copiés dans un flux à part | HIP | dès que la mémoire le permet | Radeon AI PRO R9700 | `LOCALMIND_NO_DRIVER_ARENA` ; `LOCALMIND_EXPERT_COPIES=serial` met les copies dans le flux des produits | au chargement | [0105](../adr/0105-calculer-les-experts-de-l-hote-par-groupes-sur-hip.md) |
 | Suites de lancements rejouées par graphes | CUDA | à partir de 8 lancements | RTX 4060 Ti | `LOCALMIND_CUDA_GRAPHS=0` | au chargement | [0078](../adr/0078-rejouer-les-lancements-par-graphes-cuda.md) |
