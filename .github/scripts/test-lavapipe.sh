@@ -9,6 +9,7 @@ logs="$(mktemp -d)"
 trap 'rm -rf "$logs"' EXIT
 export VK_DRIVER_FILES="${VK_DRIVER_FILES:-/usr/share/vulkan/icd.d/lvp_icd.json}"
 export LOCALMIND_TEST_SOFTWARE_GPU=1
+export LOCALMIND_LATE_PIPELINES=1   # as under CTest (docs/adr/0185)
 count=0
 
 check() {   # check <log> <title> [<pattern its output must have>...]
@@ -63,6 +64,7 @@ scenario "A GPU program prepared while another one runs gives what it gives when
 scenario "The products of several tokens are the same when a matrix larger than a binding is held in runs of rows" "^GPU steps on llvmpipe"
 # lavapipe must have taken the tiles, not a product per token.
 scenario "The products of several tokens in one GPU step are those of the CPU for each token" "^GPU steps on llvmpipe" "^GPU tiles on llvmpipe"
+scenario "An adapter has all its pipelines once open, unless asked to make each at its first use" "^GPU steps on llvmpipe"
 scenario "A device copies what the host wrote in the memory it imports or allocates for it" "^host import on llvmpipe"
 scenario "A prompt that leaves a conversation midway goes on from the last state kept before"
 wait

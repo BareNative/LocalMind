@@ -202,3 +202,4 @@ qui suit les choix existants n'en demande pas.
 | [0181](0181-reprendre-un-prompt-en-son-milieu.md) | Reprendre un prompt en son milieu | proposée |
 | [0182](0182-mesurer-les-matrices-cooperatives.md) | Mesurer les matrices coopératives avant de les employer | proposée |
 | [0183](0183-donner-plus-de-place-aux-copies-des-prompts-courts.md) | Donner plus de place aux copies des prompts courts | proposée |
+| [0185](0185-creer-les-pipelines-des-tests-au-premier-usage.md) | Créer les pipelines des tests à leur premier usage | proposée |

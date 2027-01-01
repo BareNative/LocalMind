@@ -554,6 +554,9 @@ public:
     virtual std::uint32_t expertPieces() const { return 0; }
     /// Rows of a BF16, FP8 or MXFP4 matrix that one workgroup computes, one after the other.
     virtual std::uint32_t rowsPerGroup() const = 0;
+    /// Pipelines it has made so far: all that it may run from its opening, or those that ran when LOCALMIND_LATE_PIPELINES is set
+    /// (docs/adr/0185). 0: it does not say.
+    virtual std::size_t pipelinesMade() const { return 0; }
     virtual std::string   name() const           = 0;
 };
 
