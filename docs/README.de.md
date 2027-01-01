@@ -158,6 +158,7 @@ build/localmind --headless           # nur Server: http://127.0.0.1:9002/ im Bro
 build/localmind --probe              # Hardware-Inventar als JSON
 build/localmind --bench              # Durchsatzmessungen
 build/localmind --inspect mistralai/NemoChonk-Nano-95B-A7B-Preview    # Inhalt und Platzierung eines Repositorys
+build/localmind --suggest                                             # die für diesen Rechner vorgeschlagenen Modelle
 build/localmind --run mistralai/NemoChonk-Nano-95B-A7B-Preview --prompt "Hallo" --effort low
 build/localmind --run mistralai/NemoChonk-Nano-95B-A7B-Preview --image photo.jpg --prompt "Was zeigt dieses Bild?"
 ```

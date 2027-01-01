@@ -24,6 +24,7 @@
 #include <optional>
 #include <string>
 #include <string_view>
+#include <system_error>
 #include <thread>
 #include <utility>
 #include <vector>
@@ -55,6 +56,7 @@ import lm.io;
 import lm.records;
 import lm.score;
 import lm.settings;
+import lm.suggest;
 import lm.tokenizer;
 import lm.tools;
 import lm.trace;
@@ -168,9 +170,9 @@ namespace {
         int defaultGpu() { return machine().vulkanIndex; }
 
         /// The ways to compute on this machine (lm.plan), the default one first.
-        std::vector<plan::Machine> machines() {
+        std::vector<plan::Machine> machines(bool atRest = false) {
             const std::scoped_lock lock(mutex);
-            auto                   found = plan::candidates(inventory, lastSample, memoryBench, gpuBench, diskBench, expertBench);
+            auto                   found = plan::candidates(inventory, atRest ? suggest::atRest(inventory, lastSample) : lastSample, memoryBench, gpuBench, diskBench, expertBench);
             // A card whose free memory nothing tells counts for what a reservation obtained at start.
             for (auto& m : found)
                 if (const auto known = reserved.find(m.vulkanIndex); !m.vramKnown && known != reserved.end()) m.vramBytes = std::min(m.vramBytes, known->second);
@@ -447,6 +449,53 @@ namespace {
             out.set("presets", std::move(presets));
         }
         return out;
+    }
+
+    /// The models proposed for this machine (lm.suggest). The hub is asked for what each weighs, several at a time; what it does not answer is counted.
+    Json suggestModels(Services& s, const plan::Request& request) {
+        std::vector<suggest::Option> wanted;
+        for (std::size_t title = 0; title < suggest::shelf().size(); ++title) {
+            const auto& quantisations = suggest::shelf()[title].quantisations;
+            if (quantisations.empty()) wanted.push_back({.title = title});
+            for (const auto& q : quantisations) wanted.push_back({.title = title, .quantisation = std::string(q)});
+        }
+        const auto               machines = s.machines(true);
+        const auto               here     = s.hub->localModels();   // read once: each look reads every model of the disk
+        std::vector<char>        known(wanted.size(), 0);   // not vector<bool>: each worker writes its own
+        std::atomic<std::size_t> next{0};
+        const auto               work = [&] {
+            for (std::size_t i = next++; i < wanted.size(); i = next++) {
+                auto& option = wanted[i];
+                try {
+                    const auto       repository = suggest::nameOf(suggest::shelf()[option.title], option.quantisation);
+                    const auto       copy       = std::ranges::find_if(here, [&](const model::ModelInfo& m) { return m.complete && hub::sameModel(m.repository, repository); });
+                    option.local                = copy != here.end();
+                    const auto info             = option.local ? *copy : s.hub->remoteInfo(repository);
+                    if (!info.architecture.engineSupported) continue;
+                    option.downloadBytes = info.downloadBytes;
+                    const auto choice    = plan::choose(info, machines, profiled(info, request));
+                    option.plan          = choice.plans[choice.selected];
+                    known[i]             = 1;
+                }
+                catch (const std::exception&) {   // not found, gated, or no network
+                }
+            }
+        };
+        {
+            std::vector<std::thread> others;
+            try {
+                for (int i = 0; i < 7; ++i) others.emplace_back(work);
+            }
+            catch (const std::system_error&) {   // those that started do
+            }
+            work();
+            for (auto& o : others) o.join();
+        }
+        std::vector<suggest::Option> options;
+        for (std::size_t i = 0; i < wanted.size(); ++i)
+            if (known[i]) options.push_back(std::move(wanted[i]));
+        const auto missing = wanted.size() - options.size();
+        return Json::object().set("models", suggest::rank(options)).set("missing", missing);
     }
 
     /// The memory domain of an accelerator of the catalogue.
@@ -1440,6 +1489,7 @@ namespace {
             out.set("local", present).set("localComplete", present && local.complete).set("localDirectory", present ? local.directory : std::string{});
             return out;
         }
+        if (method == "suggest") return suggestModels(s, requestFrom(arguments));
         if (method == "download") {
             s.hub->startDownload(arguments["repository"].asString());
             return Json::object().set("started", true);

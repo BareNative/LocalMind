@@ -23,6 +23,7 @@ module;
 #include <optional>
 #include <string>
 #include <string_view>
+#include <system_error>
 #include <thread>
 #include <vector>
 module lm.hub;
@@ -95,6 +96,14 @@ namespace {
         return "curl -sS -L --fail --connect-timeout 15" + authorization() + options + " " + util::shellQuote(url) + quiet;
     }
 
+    /// Bytes [first, end) of a file. A connection that stops giving anything is opened again once rather than waited for. Not with curl's own --retry, which
+    /// would write the beginning twice to a pipe.
+    auto ranged(const std::string& url, std::uint64_t first, std::uint64_t end) {
+        const auto command = curl(url, " --speed-limit 1000 --speed-time 8 --max-time 120 -r " + std::to_string(first) + "-" + std::to_string(end - 1));
+        auto       read    = util::run(command);
+        return read.exitCode == 0 ? read : util::run(command);
+    }
+
     std::string directoryName(const std::string& repository) {
         const auto  ref  = model::splitRepository(repository);
         const auto  slash = ref.repository.find('/');
@@ -112,8 +121,6 @@ namespace {
         for (auto& c : text) c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
         return text;
     }
-    /// The names of repositories and of quantisations do not depend on the case: ":q4_k_m" and ":Q4_K_M" are one model.
-    bool sameModel(const std::string& a, const std::string& b) { return lowered(a) == lowered(b); }
     bool isConfiguration(std::string_view name) { return name == "params.json" || name == "config.json"; }
     bool isTokenizer(std::string_view name) { return name == "tekken.json" || name == "tokenizer.model.v3"; }
 }   // namespace
@@ -269,20 +276,23 @@ model::ModelInfo Hub::remoteInfo(const std::string& id) {
         else {
             // The header is a few hundred kilobytes for a 7B model, several megabytes for a large vocabulary: read more until it is whole.
             std::optional<gguf::Header> header;
-            for (std::uint64_t want = std::uint64_t{1} << 20; want <= (std::uint64_t{64} << 20) && !header; want *= 4) {
-                const auto head = fetch(repository, weights.front().name, " --max-time 120 -r 0-" + std::to_string(want - 1));
-                if (head.exitCode != 0 || head.output.size() < 24) {
+            std::string                 read;
+            for (std::uint64_t want = std::uint64_t{1} << 20; want <= (std::uint64_t{64} << 20) && !header; want = std::max(want * 2, std::uint64_t{8} << 20)) {
+                const auto more = ranged(std::string(endpoint) + "/" + repository + "/resolve/main/" + weights.front().name, read.size(), want);
+                // A server that ignores the range sends the file from its start: that is no continuation.
+                if (more.exitCode != 0 || more.output.size() > want - read.size() || read.size() + more.output.size() < 24) {
                     transient = true;
                     break;
                 }
+                read += more.output;
                 try {
-                    header = gguf::parseHeader(head.output);
+                    header = gguf::parseHeader(read);
                 }
                 catch (const std::exception& error) {
                     reason = std::string("l'en-tête du fichier GGUF est invalide : ") + error.what();
                     break;
                 }
-                if (head.output.size() < want) break;   // the whole file was read
+                if (read.size() < want) break;   // the whole file was read
             }
             if (header) reason = model::applyGguf(info, *header, weights.front().name, weights.front().size);
             else if (reason.empty()) reason = "l'en-tête du fichier GGUF est illisible ou trop grand";
@@ -314,31 +324,53 @@ model::ModelInfo Hub::remoteInfo(const std::string& id) {
     info.architecture = model::detectArchitecture(info.parameters, info.files);
     const auto needed = model::neededFiles(info.files);
     bool       exact  = info.architecture.family != model::Family::unknown && info.architecture.family != model::Family::gguf;
-    for (const auto& f : needed) {
-        info.downloadBytes += f.size;
-        if (!exact || !f.name.ends_with(".safetensors") || !validFileName(f.name)) continue;
-        // The header of a shard is a few megabytes at most: one ranged request, a second one when it is larger.
-        const auto    shard = static_cast<std::uint32_t>(info.shards.size());
-        std::uint64_t want  = std::uint64_t{4} << 20;
+    // The header of a shard is some kilobytes, several megabytes for some models: a short read says how long it is. A model of hundreds of gigabytes has dozens
+    // of shards, whose headers are read a few at a time.
+    const auto headerOf = [&](const std::string& file) -> std::string {
+        std::uint64_t want = std::uint64_t{128} << 10;
         for (int attempt = 0; attempt < 2; ++attempt) {
-            const auto head = util::run(curl(resolve(f.name), " --max-time 120 -r 0-" + std::to_string(want - 1)));
-            if (head.exitCode != 0 || head.output.size() < 8) {
-                exact = false;
-                break;
-            }
-            try {
-                if (model::parseSafetensorsHeader(head.output, shard, info.tensors) != 0) break;
-            }
-            catch (const std::exception&) {
-                exact = false;
-                break;
-            }
+            const auto head = ranged(resolve(file), 0, want);
+            if (head.exitCode != 0 || head.output.size() < 8) break;
             std::uint64_t length = 0;
             std::memcpy(&length, head.output.data(), 8);
+            if (length <= head.output.size() - 8) return head.output;
+            if (length > (std::uint64_t{1} << 30)) break;   // no header is that long
             want = 8 + length;
-            if (attempt == 1) exact = false;
         }
-        info.shards.push_back(f.name);
+        return {};
+    };
+    std::vector<std::string> shards;
+    for (const auto& f : needed) {
+        info.downloadBytes += f.size;
+        if (exact && f.name.ends_with(".safetensors") && validFileName(f.name)) shards.push_back(f.name);
+    }
+    std::vector<std::string> heads(shards.size());
+    std::atomic<std::size_t> next{0};
+    const auto               work = [&] {
+        for (std::size_t i = next++; i < shards.size(); i = next++) try {
+                heads[i] = headerOf(shards[i]);
+            }
+            catch (const std::exception&) {   // as one that could not be read
+            }
+    };
+    {
+        std::vector<std::thread> others;
+        try {
+            for (std::size_t i = 1; i < std::min<std::size_t>(shards.size(), 6); ++i) others.emplace_back(work);
+        }
+        catch (const std::system_error&) {   // those that started do
+        }
+        work();
+        for (auto& o : others) o.join();
+    }
+    for (std::size_t i = 0; i < shards.size(); ++i) {
+        try {
+            if (heads[i].empty() || model::parseSafetensorsHeader(heads[i], static_cast<std::uint32_t>(i), info.tensors) == 0) exact = false;
+        }
+        catch (const std::exception&) {
+            exact = false;
+        }
+        info.shards.push_back(shards[i]);
     }
     if (!exact) info.tensors.clear();
     info.weights = info.tensors.empty() ? model::estimate(info.architecture, info.parameters, info.files) : model::summarize(info.tensors, info.architecture);
@@ -395,6 +427,8 @@ std::vector<model::ModelInfo> Hub::localModels() {
     }
     return models;
 }
+
+bool sameModel(const std::string& a, const std::string& b) { return lowered(a) == lowered(b); }
 
 bool Hub::findLocal(const std::string& repository, model::ModelInfo& info) {
     for (auto& candidate : localModels())

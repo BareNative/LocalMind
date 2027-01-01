@@ -28,6 +28,9 @@ struct Download {
     double        bytesPerSecond = 0;
 };
 
+/// Whether two names are one model: those of repositories and of quantisations do not depend on the case.
+bool sameModel(const std::string& a, const std::string& b);
+
 class Hub {
 public:
     /// `modelsDirectory`: where LocalMind stores what it downloads (one sub-directory per repository).

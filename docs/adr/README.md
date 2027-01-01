@@ -220,3 +220,4 @@ qui suit les choix existants n'en demande pas.
 | [0199](0199-repondre-a-plusieurs-demandes-a-la-fois.md) | Répondre à plusieurs demandes à la fois | proposée |
 | [0200](0200-proposer-les-reglages-qui-changent-les-reponses.md) | Proposer les réglages qui changent les réponses, avec leur coût | proposée |
 | [0201](0201-noter-une-machine-par-un-echange-type.md) | Noter une machine par la vitesse d'un échange type | proposée |
+| [0202](0202-proposer-des-modeles-verifies.md) | Proposer des modèles d'une liste vérifiée, classés pour la machine | proposée |

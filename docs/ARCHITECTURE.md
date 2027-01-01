@@ -60,6 +60,7 @@ src/core/            le cœur, en modules C++23 (aucun en-tête propre ; les en-
   Quality.cppm         lm.quality    ce que deux configurations calculent sur les mêmes jetons d'un travail figé, contre des marges (docs/inference/qualite.md, ADR 0103)
   Optimise.cppm        lm.optimise  recherche des réglages les plus rapides, un à la fois ; quand un choix mesuré s'applique (ADR 0032)
   Score.cppm           lm.score     score d'une machine avec un modèle, et meilleures configurations d'une recherche (ADR 0201)
+  Suggest.cppm         lm.suggest   modèles proposés au téléchargement, classés pour la machine (ADR 0202)
   BenchmarkRecords.cppm lm.records   résultats gardés par modèle, avec ce sur quoi ils ont été mesurés ; ce qui est périmé
   Model.cppm           lm.model      dépôts : fichiers, en-têtes safetensors, architecture, classes de poids
   Hub.cppm             lm.hub        Hugging Face : recherche, inspection distante, téléchargements

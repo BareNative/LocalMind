@@ -616,13 +616,14 @@ Json toJson(const Machine& m) {
         .set("assumptions", m.assumptions);
 }
 
+const char* nameOf(Verdict verdict) { return verdict == Verdict::fluent ? "fluent" : verdict == Verdict::usable ? "usable" : verdict == Verdict::slow ? "slow" : "impractical"; }
+
 Json toJson(const Plan& plan) {
     Json allocations = Json::array();
     for (const auto& a : plan.allocations)
         allocations.push(Json::object().set("what", a.what).set("tier", a.tier == Tier::vram ? "vram" : a.tier == Tier::ram ? "ram" : "ssd").set("bytes", a.bytes).set("note", a.note));
     Json notes = Json::array();
     for (const auto& n : plan.notes) notes.push(n);
-    const char* verdict = plan.verdict == Verdict::fluent ? "fluent" : plan.verdict == Verdict::usable ? "usable" : plan.verdict == Verdict::slow ? "slow" : "impractical";
     return Json::object()
         .set("allocations", std::move(allocations))
         .set("vramBytes", plan.vramBytes)
@@ -646,7 +647,7 @@ Json toJson(const Plan& plan) {
         .set("drafter", plan.drafter)
         .set("deviceUnusable", plan.deviceUnusable)
         .set("fits", plan.fits)
-        .set("verdict", verdict)
+        .set("verdict", nameOf(plan.verdict))
         .set("notes", std::move(notes));
 }
 
