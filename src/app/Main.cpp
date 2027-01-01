@@ -21,8 +21,10 @@
 #include <exception>
 #include <memory>
 #include <mutex>
+#include <optional>
 #include <random>
 #include <span>
+#include <stdexcept>
 #include <string>
 #include <string_view>
 #include <thread>
@@ -57,6 +59,23 @@ bool isLocalAddress(const std::string& address) {
     return address == "127.0.0.1" || address == "localhost" || address == "::1";
 }
 
+/// Whether an address stands for all those of the machine: it says nothing of the one a browser shows.
+bool isEveryAddress(const std::string& address) {
+    return address == "0.0.0.0" || address == "::" || address == "*";
+}
+
+/// Says to WebFront how other machines reach this server. A template: a WebFront older than this declaration has no such member, and asks for nothing.
+template <typename Config>
+void declareExposure(Config& config, const std::string& origin) {
+    if constexpr (requires { config.exposure; }) {
+        auto& exposure         = config.exposure.emplace();
+        exposure.publicOrigins = {origin};
+        exposure.clients       = decltype(exposure.clients)::anyone;   // the interface checks nobody; the API has its token
+        exposure.transport     = origin.starts_with("https://") ? decltype(exposure.transport)::httpsByDeployment : decltype(exposure.transport)::plaintextAccepted;
+    }
+    else config.contentPolicy.bridgeAllowedOrigins = {origin};
+}
+
 /// The settings of speed and memory, from the list that declares them.
 void usageOfSettings() {
     std::puts("\nSettings of speed and memory, for --run and --model (what is not given is left to LocalMind):");
@@ -78,7 +97,7 @@ void usage() {
               "\n"
               "  --port <n>                     port of the interface (default 9002, then a free one)\n"
               "  --address <a>                  listening address in headless mode (default 127.0.0.1)\n"
-              "  --allow-origin <url>           origin allowed to reach the interface remotely, e.g. http://host:9002\n"
+              "  --allow-origin <url>           what other machines write to reach it, e.g. http://host:9002; needed with 0.0.0.0\n"
               "  --models <dir>                 where downloaded models are stored\n"
               "  --api-token <token>            bearer token the OpenAI-compatible API (/v1) requires (or LOCALMIND_API_TOKEN);\n"
               "                                 beyond the local machine one is required, and made up when none is given\n"
@@ -329,6 +348,10 @@ int main(int argc, char** argv) {
     // Anything that is not the local machine reaches the API with the access token: the one given, else one made up and shown.
     if (options.apiToken.empty()) options.apiToken = (std::getenv("LOCALMIND_API_TOKEN") ? std::getenv("LOCALMIND_API_TOKEN") : "");
     options.remote = serving && headless && !address.empty() && !isLocalAddress(address);
+    if (options.remote && origin.empty() && isEveryAddress(address)) {
+        std::fprintf(stderr, "localmind: --address %s needs --allow-origin: the address other machines write to reach this one, such as http://host:9002\n", address.c_str());
+        return 2;
+    }
     if (options.remote && options.apiToken.empty()) {
         std::random_device random;
         char               token[33];
@@ -448,7 +471,9 @@ int main(int argc, char** argv) {
     }
     else {
         if (!address.empty()) config.address = address;
-        if (!origin.empty()) config.contentPolicy.bridgeAllowedOrigins = {origin};
+        if (options.remote && port.empty()) config.port = "9002";   // one that is known: the address the others write names it
+        if (options.remote) declareExposure(config, !origin.empty() ? origin : "http://" + (address.contains(':') ? "[" + address + "]" : address) + ":" + config.port);
+        else if (!origin.empty()) config.contentPolicy.bridgeAllowedOrigins = {origin};
     }
     if (!serve.empty()) {   // before the port opens: whoever gets an answer gets it from the model
         if (const auto problem = lm::api::load(serve, run.settings); !problem.empty()) {
@@ -457,7 +482,16 @@ int main(int argc, char** argv) {
             return 1;
         }
     }
-    App<HeadlessFrontend> app{config};
+    std::optional<App<HeadlessFrontend>> server;
+    try {
+        server.emplace(config);
+    }
+    catch (const std::invalid_argument& e) {   // an origin that is none
+        std::fprintf(stderr, "localmind: %s\n", e.what());
+        lm::api::stop();
+        return 2;
+    }
+    App<HeadlessFrontend>& app = *server;
     bind(app);
     const auto api = bindApi(app);
     app.start();
