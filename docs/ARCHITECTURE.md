@@ -251,8 +251,10 @@ n'est lue qu'au premier prompt qui montre une image. Ses poids restent en mémoi
 y sont calculés, les poids passant par un tampon fixe (ADR 0026), soit environ 12 s pour une image de 1024 × 768 sur une Radeon
 AI PRO R9700 ; sans GPU, le CPU la calcule, en deux minutes et demie environ sur un Ryzen 9 3900X.
 
-Limites actuelles : images pour Mistral 5 seulement ; une seule conversation est gardée « vivante »
-(les autres ne reprennent que de leur préfixe).
+**Plusieurs conversations.** Le moteur de Mistral 5 peut en tenir quatre, dont une en service (`openConversation`, `useConversation`, `closeConversation`, ADR 0197).
+Leurs états prennent des places déjà réservées : une conversation seule les garde toutes.
+
+Limites actuelles : images pour Mistral 5 seulement ; l'API sert les demandes l'une après l'autre, et n'utilise donc qu'une conversation du moteur.
 
 Où part le temps avec le GPU (Radeon AI PRO R9700, par token) : experts routés 28 ms, mixers GDP 20 ms, experts
 partagés et FFN 15 ms, tête 8 ms, attention sparse 4 ms. Les produits du tronc lisent environ 160 Go/s de poids.

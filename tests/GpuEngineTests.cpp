@@ -53,6 +53,7 @@ using namespace webfront::bdd;
 
 #include "Adapters.hpp"
 #include "EngineOnAdapter.hpp"
+#include "ConversationChecks.hpp"
 
 namespace {
 
@@ -597,6 +598,20 @@ void passesOfSeveralTokens(const lm::model::ModelInfo& info, const Adapter& gpu)
     expect(onDevice > 0 || !whole->description()["wholeTokenOnDevice"].asBool(false), "the drafter proposes on the device where there is room for its experts");
 }
 
+/// Conversations held together, each read a little in its turn: every one gets the bits it gets alone.
+void conversationsHeld(const lm::model::ModelInfo& info, const Adapter& gpu) {
+    lm::engine::LoadOptions options;
+    options.gpu                  = gpu.vulkanIndex;
+    options.deviceApi            = gpu.api;
+    options.drafter              = true;
+    options.missingExperts       = lm::engine::MissingExperts::inPlace;
+    options.expertArenaBytes     = std::uint64_t{1} << 24;
+    options.deviceCachePositions = 200;   // the conversations fit in them, but each outgrows its first part
+    const auto engine            = loadAsAsked(info, options);
+    std::printf("%s: %d positions for the conversations\n", gpu.name.c_str(), static_cast<int>(engine->description()["cachePositions"].asNumber(0)));
+    conversationsInTurns(*engine);
+}
+
 /// The device computes every expert of a prompt, each once for the tokens of a chunk that chose it: what follows depends neither on the
 /// chunks, nor on the size of the cache and what an earlier prompt left there, nor on a reading stopped half way.
 void promptsByGroups(const lm::model::ModelInfo& info, const Adapter& gpu) {
@@ -796,6 +811,12 @@ const Scenario programsAheadOnGpu{"A GPU program recorded before its token is kn
 const Scenario passesOnGpu{"A GPU gives the tokens it judges together the logits each has alone", [] {
     given("every Vulkan adapter and a NemoChonk checkpoint with its drafter", [&] {
         then("two to eight tokens, all kept or partly taken back, leave the same bits", [&] { onEveryAdapter(passesOfSeveralTokens); });
+    });
+}};
+
+const Scenario conversationsOnGpu{"A GPU holds several conversations, and each gets the bits it gets alone", [] {
+    given("every Vulkan adapter, a NemoChonk checkpoint with its drafter and three texts", [&] {
+        then("reading them in turns changes nothing to what each one gives", [&] { onEveryAdapter(conversationsHeld); });
     });
 }};
 
