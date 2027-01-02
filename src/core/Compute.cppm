@@ -548,6 +548,12 @@ public:
     virtual bool bringsExperts() const { return false; }
     /// Those queues are engines that only copy: they fill the link while the programs compute (docs/adr/0134).
     virtual bool copyEngines() const { return false; }
+    /// Whether threads of the processor may write experts into the slots beside those queues, as shareCopies() will tell (docs/adr/0220).
+    virtual bool mayShareCopies() const { return false; }
+    /// The slots bringExperts() is going to take, once hostBlocks() gave the blocks and while no program runs: whether threads take half of its copies
+    /// from now on, which they do where that is faster while the device computes.
+    virtual bool shareCopies(std::uint32_t /*first*/, std::uint32_t /*count*/) { return false; }
+    virtual bool sharesCopies() const { return false; }
     /// `more`: beside those of the call before, which the host does not wait for; a third call does (docs/adr/0168).
     virtual void bringExperts(std::span<const ExpertBrought> /*experts*/, bool /*more*/ = false) { throw std::runtime_error("this device copies no expert beside its programs"); }
     virtual void awaitExperts() {}

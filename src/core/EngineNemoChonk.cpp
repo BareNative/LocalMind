@@ -279,6 +279,7 @@ namespace {
                 .set("rowsPerGroup", device ? device->rowsPerGroup() : 0)
                 .set("pairedExperts", device && device->pairsExperts())
                 .set("copyEngines", device && device->copyEngines())
+                .set("sharesCopies", device && device->sharesCopies())
                 .set("cachePositions", attentionsOnDevice > 0 ? deviceCapacity : 0)
                 .set("wholeTrunk", wholeTrunk && device && device->takesWhole8())
                 .set("sixBitTrunk", roundsToSixBits())
@@ -2116,7 +2117,7 @@ namespace {
             const std::uint64_t drafting    = drafter && drafter->onDevice && roomy ? g.experts : 0;
             // Among them, room for the experts of the next block of a prompt, on their way beside the programs: none when the cache may hold them all.
             const std::uint64_t most        = std::min<std::uint64_t>(affordable - drafting, options.deviceExperts);
-            const std::uint64_t coming      = groupsAsked && promptRoom != 0 && device->bringsExperts() && most < trunk ? std::min<std::uint64_t>(g.experts * (device->copyEngines() ? aheadShareByEngines : aheadShare) / 16, most / 8) : 0;
+            const std::uint64_t coming      = groupsAsked && promptRoom != 0 && device->bringsExperts() && most < trunk ? std::min<std::uint64_t>(g.experts * (device->copyEngines() || device->mayShareCopies() ? aheadShareByEngines : aheadShare) / 16, most / 8) : 0;
             const auto          wanted      = static_cast<std::uint32_t>(drafting + coming + std::min<std::uint64_t>(most - coming, trunk));
             if (wanted > 0 && g.expertsPerToken <= 16) {
                 // A device without integer dot products runs the float shader: the CPU then computes in floats too, so that
@@ -2196,6 +2197,13 @@ namespace {
         if (aheadSlots > 0 && (missingExperts != MissingExperts::inPlace || !store || arenaBlocks.empty() || !expertcache::coverAll(store->capacity(), cache.slots(), usage.size() * g.experts))) {
             cache.configure(usage.size(), g.experts, aheadFrom + aheadSlots);
             aheadSlots = 0;
+        }
+        // Threads that bring experts too leave as much room useful as engines do; without them, what is over the usual share goes to the cache.
+        if (aheadSlots > 0 && !device->copyEngines() && device->mayShareCopies() && !device->shareCopies(aheadFrom, aheadSlots)) {
+            const std::uint32_t usual = std::min(aheadSlots, static_cast<std::uint32_t>(g.experts * aheadShare / 16));
+            aheadFrom += aheadSlots - usual;
+            aheadSlots = usual;
+            cache.configure(usage.size(), g.experts, aheadFrom);
         }
         // Its room on the device is not given back: the slots of the cache are laid out before that is known.
         const bool judgesAtOnce = missingExperts == MissingExperts::inPlace && store && expertcache::coverAll(store->capacity(), cache.slots(), usage.size() * g.experts);
