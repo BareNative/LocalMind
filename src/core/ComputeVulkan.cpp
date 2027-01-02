@@ -776,6 +776,7 @@ const std::uint32_t groupedCoopmatFoursCode[] = {
             if (timesSteps) std::fputs(("\n" + stepTimes.report()).c_str(), stderr);   // after the line of progress, if there is one
             if (stepPool != VK_NULL_HANDLE) vkDestroyQueryPool(device, stepPool, nullptr);
             closeCourier();
+            closePorters();
             for (auto& arena : arenas) destroy(arena.buffer);
             releaseEncoder();
             destroy(work);
@@ -1157,14 +1158,17 @@ const std::uint32_t groupedCoopmatFoursCode[] = {
                 Arena               arena;
                 std::uint32_t       given = wanted;
                 for (; given > 0; given -= std::min(given, step)) {   // where so much is not free, what is: no arena may follow one that is not whole
-                    try {
-                        arena.size   = VkDeviceSize{given} * slotBytes;
-                        arena.buffer = makeBuffer(arena.size, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_SRC_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT,
-                                                  VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT, 0, true);
-                        break;
+                    arena.size = VkDeviceSize{given} * slotBytes;
+                    // Where the processor reaches it if threads may write there; what it reaches may be scarcer, and the cache is worth more than their help.
+                    for (const VkMemoryPropertyFlags wanted : {mayShareCopies() ? shown : local, local}) {
+                        try {
+                            arena.buffer = makeBuffer(arena.size, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_SRC_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT, wanted, local, 0, true);
+                            break;
+                        }
+                        catch (const std::exception&) {   // the other kind, then less
+                        }
                     }
-                    catch (const std::exception&) {   // less, then
-                    }
+                    if (arena.buffer.buffer != VK_NULL_HANDLE) break;
                 }
                 if (given == 0) break;   // the device memory is full: the cache is as large as it could get
                 bindSets(arena);
@@ -1263,6 +1267,7 @@ const std::uint32_t groupedCoopmatFoursCode[] = {
             keep();
             vkDeviceWaitIdle(device);
             closeCourier();
+            closePorters();
             if (hostArenas) {
                 expertArenas.resize(*hostArenas);
                 total -= VkDeviceSize{passingSlots} * slotWords * 4;
@@ -1283,7 +1288,6 @@ const std::uint32_t groupedCoopmatFoursCode[] = {
             // Two halves, or a single slot where a binding or the memory takes no more.
             for (passingSlots = slotsPerArena == 1 ? 1 : std::min(slotsPerArena, passingBeside(slotCount)) / 2 * 2; passing.buffer.buffer == VK_NULL_HANDLE; passingSlots = passingSlots == 2 ? 1 : passingSlots / 4 * 2) {
                 if (passingSlots == 0) return;
-                constexpr VkMemoryPropertyFlags local = VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT, shown = local | VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT;
                 for (const VkMemoryPropertyFlags wanted : {mayCarry() ? shown : local, local}) {   // the card may show the processor less than that
                     try {
                         passing.buffer = makeBuffer(VkDeviceSize{passingSlots} * slotWords * 4, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_SRC_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT, wanted, local);
@@ -1476,6 +1480,153 @@ const std::uint32_t groupedCoopmatFoursCode[] = {
             if (const auto failed = std::exchange(courier.failed, nullptr)) std::rethrow_exception(failed);
         }
 
+        /// Memory of the device that the processor reaches.
+        static constexpr VkMemoryPropertyFlags local = VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT, shown = local | VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT;
+
+        /// LOCALMIND_SHARE_COPIES=0 or 1 decides for the measure, to compare speeds.
+        bool mayShareCopies() const override {
+            if (beside.queues == 0 || beside.engines || flushAlways || integerExperts || !showsWholeMemory()) return false;
+            return copiesShared().value_or(discrete && std::thread::hardware_concurrency() >= 8);
+        }
+        static std::optional<bool> copiesShared() {
+            const char* const asked = std::getenv("LOCALMIND_SHARE_COPIES");
+            return asked != nullptr && (*asked == '0' || *asked == '1') ? std::optional(*asked == '1') : std::nullopt;
+        }
+        /// A card may show the processor no more than a window of its memory, in a heap of its own: too small for the cache.
+        bool showsWholeMemory() const {
+            VkDeviceSize whole = 0, reached = 0;
+            for (std::uint32_t i = 0; i < memory.memoryTypeCount; ++i) {
+                const auto&        type = memory.memoryTypes[i];
+                const VkDeviceSize size = memory.memoryHeaps[type.heapIndex].size;
+                if ((type.propertyFlags & VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT) != 0) whole = std::max(whole, size);
+                if ((type.propertyFlags & shown) == shown) reached = std::max(reached, size);
+            }
+            return whole > 0 && reached == whole;
+        }
+        bool sharesCopies() const override { return porters.on; }
+
+        bool shareCopies(std::uint32_t first, std::uint32_t count) override {
+            closePorters();
+            if (!hostArenas || !mayShareCopies() || count == 0 || first + count > slotCount) return false;
+            try {
+                porters.at.assign(*hostArenas, nullptr);
+                for (std::uint32_t a = first / slotsPerArena; a <= (first + count - 1) / slotsPerArena; ++a) {
+                    const Buffer& buffer = expertArenas[a].buffer;
+                    void*         at     = nullptr;
+                    if (!buffer.reached || !buffer.coherent || vkMapMemory(device, buffer.memory, 0, VK_WHOLE_SIZE, 0, &at) != VK_SUCCESS) return closePorters(), false;
+                    porters.at[a] = static_cast<std::uint8_t*>(at);
+                }
+                porters.leaves = false;
+                for (std::size_t t = 0; t < Porters::together; ++t) porters.threads.emplace_back([this] { carryBeside(); });
+                porters.on = copiesShared() ? *copiesShared() : sharesFaster(first, count);
+            }
+            catch (const std::system_error&) {   // no thread to be had
+                porters.on = false;
+            }
+            if (!porters.on) return closePorters(), false;
+            mapPlaces(first, count);
+            return true;
+        }
+        std::uint8_t* placeOf(std::uint32_t slot) const { return porters.at.at(slot / slotsPerArena) + slot % slotsPerArena * (std::size_t{slotWords} * 4); }
+        /// The system maps that memory at its first use, page by page, which takes longer than the copy.
+        void map(const std::uint8_t* place) const {
+            for (std::size_t at = 0; at < std::size_t{slotWords} * 4; at += 4096) [[maybe_unused]] const std::uint8_t mapped = *const_cast<const volatile std::uint8_t*>(place + at);
+        }
+
+        /// All of them now: later, a read could meet a write of the device. Four threads take a quarter of the time of one.
+        void mapPlaces(std::uint32_t first, std::uint32_t count) const {
+            std::atomic<std::uint32_t> next{first};
+            const auto                 some = [&] { for (std::uint32_t slot = next++; slot < first + count; slot = next++) map(placeOf(slot)); };
+            std::vector<std::thread>   helpers;
+            try {
+                while (helpers.size() < 3) helpers.emplace_back(some);
+            }
+            catch (const std::system_error&) {   // fewer do it too
+            }
+            some();
+            for (auto& helper : helpers) helper.join();
+        }
+
+        /// Whether the queues and the threads together bring experts sooner than the queues alone, while the device moves its own memory: at rest, the
+        /// queues fill the link by themselves.
+        bool sharesFaster(std::uint32_t first, std::uint32_t count) {
+            const std::size_t    bytes = std::size_t{slotWords} * 4;
+            const std::uint32_t  some  = std::min({16U, count / 3, static_cast<std::uint32_t>(hostRegions.front().bytes / bytes)});
+            if (some < 2 || first / slotsPerArena != (first + 3 * some - 1) / slotsPerArena) return false;
+            std::vector<ExpertBrought> experts;
+            for (std::uint32_t i = 0; i < some; ++i) experts.push_back({first + i, hostRegions.front().at + i * bytes}), map(placeOf(first + i));
+            const auto timed = [&](bool shared) {
+                porters.on         = shared;
+                const VkBuffer own = expertArenas[first / slotsPerArena].buffer.buffer;
+                const auto     at  = [&](std::uint32_t slot) { return VkDeviceSize{(first + slot) % slotsPerArena} * bytes; };
+                begin();
+                for (int again = 0; again < 48; ++again) {   // some 20 ms where the memory gives 300 GB/s, more than the copies take
+                    copyRegion(own, at(some), own, at(2 * some), VkDeviceSize{some} * bytes);
+                    barrier();
+                }
+                send(command, fence);
+                const double from = util::seconds();
+                bringExperts(experts, false);
+                awaitExperts();
+                const double spent = util::seconds() - from;
+                waitFor(fence, done.immediateWait);
+                ended(programOut);
+                return spent;
+            };
+            const auto times = trials::against([&] { return timed(true); }, [&] { return timed(false); });
+            return times.first <= 0.9 * times.second;   // threads are not taken for less
+        }
+
+        void carryBeside() {
+            std::unique_lock held(porters.lock);
+            while (true) {
+                porters.changed.wait(held, [&] { return porters.leaves || !porters.waiting.empty(); });
+                if (porters.waiting.empty()) return;
+                const Porters::Piece piece = porters.waiting.front();
+                porters.waiting.pop_front();
+                held.unlock();
+                std::memcpy(piece.to, piece.from, piece.bytes);
+                // Read back: the writes may still be on the bus, and a read comes back after them, as in arrived().
+                [[maybe_unused]] const std::uint8_t last = *const_cast<const volatile std::uint8_t*>(piece.to + piece.bytes - 1);
+                held.lock();
+                if (--porters.out == 0) porters.over.notify_all();
+            }
+        }
+        /// The first half of `experts`, for the threads; how many that is.
+        std::size_t giveToPorters(std::span<const ExpertBrought> experts) {
+            if (!porters.on) return 0;
+            const std::size_t taken = (experts.size() + 1) / 2, bytes = std::size_t{slotWords} * 4;
+            if (std::ranges::any_of(experts.first(taken), [&](const ExpertBrought& e) { return porters.at.at(e.slot / slotsPerArena) == nullptr; })) return 0;
+            {
+                const std::lock_guard held(porters.lock);
+                for (const auto& e : experts.first(taken))
+                    for (std::size_t from = 0; from < bytes; from += Porters::pieceBytes, ++porters.out)
+                        porters.waiting.push_back({placeOf(e.slot) + from, e.block + from, std::min(Porters::pieceBytes, bytes - from)});
+            }
+            porters.changed.notify_all();
+            return taken;
+        }
+        void awaitPorters() {
+            if (!porters.on) return;
+            const double     from = util::seconds();
+            std::unique_lock held(porters.lock);
+            porters.over.wait(held, [&] { return porters.out == 0; });
+            done.expertWait += util::seconds() - from;
+        }
+        void closePorters() {
+            {
+                const std::lock_guard held(porters.lock);
+                porters.leaves = true;
+            }
+            porters.changed.notify_all();
+            for (auto& thread : porters.threads) thread.join();
+            porters.threads.clear();
+            for (std::size_t arena = 0; arena < porters.at.size(); ++arena)
+                if (porters.at[arena] != nullptr) vkUnmapMemory(device, expertArenas[arena].buffer.memory);
+            porters.at.clear();
+            porters.on = false;
+        }
+
         void runCourier() {
             std::unique_lock held(courier.lock);
             while (true) {
@@ -1583,6 +1734,8 @@ const std::uint32_t groupedCoopmatFoursCode[] = {
             const VkDeviceSize bytes = VkDeviceSize{slotWords} * 4;
             for (const auto& e : experts)
                 if (e.slot >= slotCount || hostSlot(e.block) == noSlot) throw std::runtime_error("an expert is brought from a block of the host to a slot of the cache");
+            const std::size_t all = experts.size();
+            experts = experts.subspan(giveToPorters(experts));
             for (std::uint32_t q = 0; q < beside.queues; ++q) {   // a queue alone does not fill the link
                 const std::size_t first = experts.size() * q / beside.queues, end = experts.size() * (q + 1) / beside.queues;
                 if (first == end) continue;
@@ -1615,13 +1768,14 @@ const std::uint32_t groupedCoopmatFoursCode[] = {
                 beside.made[q] = next;
                 batch.out[q]   = true;
             }
-            done.straight += experts.size();
+            done.straight += all;
         }
 
         void awaitExperts() override {   // for the host; the next submission waits for them on the device, which makes what they wrote visible to it
             for (auto& batch : beside.batches)
                 for (std::uint32_t q = 0; q < beside.queues; ++q)
                     if (std::exchange(batch.out[q], false)) waitFor(batch.fence[q], done.expertWait);
+            awaitPorters();
             std::ranges::copy(beside.made, beside.over);
             beside.batch = 0;
         }
@@ -2805,6 +2959,25 @@ const std::uint32_t groupedCoopmatFoursCode[] = {
             std::atomic<std::size_t>                given{0}, taken{0};
             std::atomic<bool>                       running{false};
             std::size_t                             helping = 0;
+        };
+        /// Threads that write half of the experts of bringExperts() into their slots, while the queues copy the others: two queues of computing do not
+        /// fill the link beside a program, nor do the threads (docs/adr/0220). The host waits for them in awaitExperts(), before the submission that
+        /// reads the slots, which makes what they wrote visible to it.
+        struct Porters {
+            struct Piece {
+                std::uint8_t*       to;
+                const std::uint8_t* from;
+                std::size_t         bytes;
+            };
+            static constexpr std::size_t    together = 2, pieceBytes = std::size_t{256} << 10;
+            bool                            on = false;
+            std::vector<std::uint8_t*>      at;   // where the processor sees each arena of the cache; null: not one of those slots
+            std::vector<std::thread>        threads;
+            std::mutex                      lock;
+            std::condition_variable         changed, over;
+            std::deque<Piece>               waiting;
+            std::size_t                     out    = 0;       // pieces given and not copied yet
+            bool                            leaves = false;
         };
         /// Copies a piece that nobody has taken; false when there is none.
         static bool carryPiece(Courier& courier) {
@@ -4165,6 +4338,7 @@ const std::uint32_t groupedCoopmatFoursCode[] = {
         std::uint32_t                    passingSlots = 0;
         Beside                           beside;
         Courier                          courier;
+        Porters                          porters;
         bool                             carrying = false;   // for the program being recorded
         std::uint32_t                    programFamily = 0;
         Arena                            passing;       // experts on their way between the two memories: in two halves, one computed while the other fills

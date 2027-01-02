@@ -659,6 +659,10 @@ void routedSublayer(lm::compute::Device& device) {
 
     // Copied beside a program that reads them in the host: it is not disturbed, and the next one finds them in the cache.
     if (device.bringsExperts()) {
+        if (const char* const asked = std::getenv("LOCALMIND_SHARE_COPIES"); asked != nullptr && *asked == '1') {
+            expect(device.shareCopies(0, experts) == device.mayShareCopies() && device.sharesCopies() == device.mayShareCopies(), "threads take part in the copies wherever the processor reaches the slots");
+            std::printf("routed sublayer: %s\n", device.sharesCopies() ? "threads bring half of the experts" : "the queues bring the experts alone");
+        }
         std::vector<lm::compute::Device::ExpertBrought> coming;
         for (std::uint32_t e = 0; e < experts; ++e) coming.push_back({e, blocks[e]});
         const auto inHost = table;
@@ -2313,6 +2317,15 @@ private:
 #endif
     }
 };
+
+const Scenario sharedCopies{"Experts that threads of the processor bring beside the queues give the bits of the others", [] {
+    given("every adapter, told to share the copies of the experts", [] {
+        then("the programs compute the same from the slots, whoever wrote them", [] {
+            const Variable shared{"LOCALMIND_SHARE_COPIES", "1"};
+            onEveryAdapter(routedSublayer);
+        });
+    });
+}};
 
 // Not one of .github/scripts/test-lavapipe.sh: a software adapter keeps the default threshold and times nothing (measureTiles).
 // CTest runs it alone, by its title (CMakeLists.txt).

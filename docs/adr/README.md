@@ -227,3 +227,4 @@ qui suit les choix existants n'en demande pas.
 | [0206](0206-piloter-les-cartes-nvidia-par-cuda-par-defaut.md) | Piloter les cartes NVIDIA par CUDA par défaut | proposée |
 | [0207](0207-lire-d-avance-sur-le-disque-les-experts-du-bloc-suivant.md) | Lire d'avance sur le disque les experts probables du bloc suivant d'un prompt | proposée |
 | [0208](0208-garder-l-arene-au-processeur-quand-peu-d-experts-sont-en-memoire.md) | Garder l'arène au processeur quand la plupart des experts ne sont dans aucune des deux mémoires | proposée |
+| [0220](0220-partager-les-copies-d-un-prompt-avec-le-processeur.md) | Partager les copies d'experts d'un prompt avec le processeur | proposée |
