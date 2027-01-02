@@ -74,6 +74,15 @@ const Scenario piecesBeside{"A piece of a prompt is only cut when that shortens 
             piece.took(600, 5);
             expect(piece.tokens() == 2048, "nothing was learnt");
         });
+        then("pieces of other lengths than asked for are compared by their tokens", [] {
+            lm::engine::PieceBeside fetching, slow;
+            fetching.took(2500, 1.44);   // 0.69 s, and 0.3 ms for each token
+            fetching.took(600, 0.87);
+            expect(fetching.tokens() == 2048, "a much shorter end of a prompt does not make the cut look good");
+            slow.took(2048, 2.1);        // 0.05 s, and 1 ms for each token
+            slow.took(1280, 1.33);
+            expect(slow.tokens() < 2048, "nor does a longer piece make it look bad");
+        });
     });
 }};
 

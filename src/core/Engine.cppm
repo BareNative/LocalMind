@@ -264,23 +264,34 @@ public:
         // A short piece, at the end of a prompt, tells little of a whole one: part of its time does not depend on its tokens.
         if (imposed || read * 2 < std::min(size, longest) || seconds <= 0) return;
         // Much of the time of a piece goes to the experts it fetches, whatever its tokens: a cut that hardly shortens the wait lengthens the
-        // reading for nothing, and is taken back.
-        if (const double whole = std::exchange(beforeCut, 0.0); whole > 0 && seconds > worthCutting * whole) {
-            size *= 2;
-            patience = triesAgainAfter;
+        // reading for nothing, and is taken back. Pieces are longer or shorter than asked for: what was saved is held against the tokens left out.
+        if (beforeCut.seconds > 0) {
+            const double left = 1 - static_cast<double>(read) / static_cast<double>(beforeCut.tokens);
+            if (left < 0.25) return;   // too alike to tell
+            const bool pays = 1 - seconds / beforeCut.seconds >= worthCutting * left;
+            beforeCut       = {};
+            if (!pays) {
+                size *= 2;
+                patience = triesAgainAfter;
+                return;
+            }
         }
-        else if (seconds > pause) {
+        if (seconds > pause) {
             if (patience > 0) --patience;
-            else if (size / 2 >= least) size /= 2, beforeCut = seconds;
+            else if (size / 2 >= least) size /= 2, beforeCut = {read, seconds};
         }
         else if (seconds * 2.5 < pause) size = std::min(size * 2, most);   // up only with room to spare
     }
 
 private:
-    static constexpr double worthCutting    = 2.0 / 3;   // of the time of the piece before the cut: half its tokens take at least half of it
+    struct Timed {
+        std::size_t tokens  = 0;
+        double      seconds = 0;
+    };
+    static constexpr double worthCutting    = 2.0 / 3;   // of the time the tokens left out would save, if only they counted
     static constexpr int    triesAgainAfter = 32;        // pieces that were too long, before another cut is tried: the caches change
     std::size_t             size            = 2048;
-    double                  beforeCut       = 0;   // seconds of the piece that had the last cut made, until the next one is timed
+    Timed                   beforeCut;             // the piece that had the last cut made, until another tells what it saved
     int                     patience        = 0;
     bool                    imposed         = false;
 };

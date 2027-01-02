@@ -17,7 +17,7 @@ ce temps rejoint les autres, jusqu'à quatre.
 **Une demande seule suit le chemin d'avant**, avec ses brouillons et les passages répétés. Dès qu'il y en a deux, chaque passe donne un jeton à chacune, sans brouillon (ADR 0198).
 
 **Un long prompt est lu par morceaux**, de 2 048 jetons pour commencer. Un morceau qui prend plus de 1,25 s divise le suivant par deux, jusqu'à 512 jetons ; un morceau qui prend moins
-de 0,5 s le double, jusqu'à 4 096. Une coupe n'est gardée que si elle raccourcit l'attente d'au moins un tiers : sinon le morceau reprend sa taille, et une autre coupe n'est essayée
+de 0,5 s le double, jusqu'à 4 096. Une coupe n'est gardée que si elle raccourcit l'attente d'au moins deux tiers de ce que les jetons retirés feraient gagner s'ils comptaient seuls (un tiers de l'attente pour une moitié de morceau) : sinon le morceau reprend sa taille, et une autre coupe n'est essayée
 qu'après 32 morceaux trop longs. La durée qu'une réponse peut attendre est ainsi fixée, et la taille suit la machine. Entre deux morceaux, et avant le premier, les réponses en cours
 disposent de la moitié du temps que le morceau a pris, et d'au moins quatre passes. `LOCALMIND_PIECE_BESIDE` impose une taille, et la description du moteur donne celle qui sert
 (`pieceBeside`).
