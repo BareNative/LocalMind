@@ -586,6 +586,7 @@ namespace {
         context.cuda    = cuda::built();
         context.d3d12   = d3d12::hasKernels();
         context.adapter = s.defaultGpu();
+        context.hiddenEngines = hw::hidesCopyEngines(context.adapter);
         context.cores   = s.inventory.cpu.physicalCores;
         context.threads = s.inventory.cpu.logicalCores;
         if (info) {
@@ -1233,8 +1234,8 @@ namespace {
                       const std::function<void(double, const std::string&)>& told, const std::function<bool()>& cancelled, const Comparison* comparison = nullptr,
                       const std::vector<std::string>& altering = {}) {
         for (const auto& id : altering)
-            if (const auto* setting = settings::find(id); !setting || setting->results != settings::Results::different) throw std::invalid_argument(id + " is no setting that changes the answers");
-        if (!altering.empty() && !optimising) throw std::invalid_argument("the settings that change the answers are measured at the end of a search");
+            if (const auto* setting = settings::find(id); !setting || !settings::offered(*setting)) throw std::invalid_argument(id + " is no setting that is only offered");
+        if (!altering.empty() && !optimising) throw std::invalid_argument("the settings that are only offered are measured at the end of a search");
         const bool       mock = repository == mockRepository && !s.mockTokenizer.empty();
         model::ModelInfo info;
         if (!mock && !s.hub->findLocal(repository, info)) throw std::runtime_error(repository + " is not on this machine");

@@ -296,6 +296,7 @@ export function createLab(root, call, { models, loaded, changed, converse, detai
     function startView() {
         const names = models(), last = latest();
         const altering = (settings?.settings ?? []).filter(s => s.results === "different" && !s.unavailable && s.costs?.length);
+        const experiments = (settings?.settings ?? []).filter(s => s.experimental && !s.unavailable);
         const cost = s => { const worst = s.costs.filter(c => JSON.stringify(c.value) !== JSON.stringify(s.value)).sort((a, b) => b.changed - a.changed)[0]; return worst ? `jusqu'à ${share(worst.changed)} des tokens changent` : "déjà en service ici : l'essai mesure ce que coûte l'arithmétique exacte"; };
         if (!names.length) return h("div", { class: "lab-console" },
             h("h2", {}, "Que vaut cette machine ?"),
@@ -312,6 +313,10 @@ export function createLab(root, call, { models, loaded, changed, converse, detai
                 h("p", { class: "dim small" }, "Ces optimisations sont mesurées à part et ne sont jamais activées sans vous."),
                 ...altering.map(s => h("label", { class: "lab-toggle" }, h("input", { type: "checkbox", checked: allowed.has(s.id), onchange: event => { event.target.checked ? allowed.add(s.id) : allowed.delete(s.id); refreshEstimate(); } }),
                     emblem(s.id), h("span", {}, h("b", {}, s.label), h("small", {}, cost(s)))))) : null,
+            experiments.length ? h("fieldset", { class: "lab-allow lab-experiment" }, h("legend", {}, "Mesurer aussi ce que gagnerait une fonction expérimentale"),
+                h("p", { class: "dim small" }, "Le pilote de la carte la cache et la dit expérimentale : pendant l'essai, la carte peut se bloquer. Les réponses ne changent pas, et elle n'est jamais activée sans vous."),
+                ...experiments.map(s => h("label", { class: "lab-toggle" }, h("input", { type: "checkbox", checked: allowed.has(s.id), onchange: event => { event.target.checked ? allowed.add(s.id) : allowed.delete(s.id); refreshEstimate(); } }),
+                    emblem(s.id), h("span", {}, h("b", {}, s.label), h("small", {}, "pour lire les prompts plus vite"))))) : null,
             failure ? h("p", { class: "error", role: "alert" }, failure) : null,
             h("div", { class: "lab-actions" }, h("button", { class: "primary lab-go", disabled: !estimate || !!estimate.error, onclick: launch }, "Lancer le banc d'essai"),
                 last ? h("button", { onclick: () => { wantsStart = false; render(); } }, "Revenir aux résultats") : null),
@@ -466,17 +471,29 @@ export function createLab(root, call, { models, loaded, changed, converse, detai
                 h("p", { class: "dim small" }, `${perSecond(place.prompt)} tokens/s lus, ${perSecond(place.generation)} écrits${place.vramBytes ? `, ${fr.format(place.vramBytes / GiB)} Gio sur la carte` : ""}${place.close ? ". À égalité avec la précédente, à 2 % près" : ""}${place.kept ? ". Choix de LocalMind" : ""}.`),
                 h("button", { class: on ? "" : "primary", "aria-pressed": on ? "true" : "false", disabled: on || saving, onclick: () => apply({ place: i, offers: picked.offers }) }, on ? "Utilisée" : "Utiliser"));
         });
-        const offered = offers.map(o => {
-            const on = picked.offers.has(o.id) && JSON.stringify(picked.offers.get(o.id).value) === JSON.stringify(o.value);
-            return h("label", { class: `lab-toggle${on ? " on" : ""}` }, h("input", { type: "checkbox", role: "switch", checked: on, disabled: picked.place < 0 || saving, onchange: event => {
-                const next = new Map(picked.offers);
-                event.target.checked ? next.set(o.id, o) : next.delete(o.id);
-                apply({ place: picked.place, offers: next });
-            } }), emblem(o.id), h("span", {}, h("b", {}, `${labelOf(o.id)} : ${valueText(o.id, o.value)}`),
+        const isOn = o => picked.offers.has(o.id) && JSON.stringify(picked.offers.get(o.id).value) === JSON.stringify(o.value);
+        const switchOf = o => h("input", { type: "checkbox", role: "switch", checked: isOn(o), disabled: picked.place < 0 || saving, onchange: event => {
+            const next = new Map(picked.offers);
+            event.target.checked ? next.set(o.id, o) : next.delete(o.id);
+            apply({ place: picked.place, offers: next });
+        } });
+        const offered = offers.filter(o => !o.experimental).map(o => {
+            return h("label", { class: `lab-toggle${isOn(o) ? " on" : ""}` }, switchOf(o), emblem(o.id), h("span", {}, h("b", {}, `${labelOf(o.id)} : ${valueText(o.id, o.value)}`),
                 h("small", { class: "cost" }, o.changed == null ? "Change les réponses dans une mesure inconnue" : `Perte de fidélité : ${share(o.changed)} des tokens changent`),
                 o.source ? h("small", { class: "dim" }, o.source) : null),
                 h("span", { class: "figure num" }, o.gain == null ? "–" : percent(o.gain), h("small", {}, "vitesse")));
         });
+        // What an experiment of the driver brings on this machine: in full, since switching it on takes a risk.
+        const experiments = offers.filter(o => o.experimental).map(o => {
+            const long = o.reading, seconds = value => `${fr.format(value)} s`;
+            const told = [long ? `Long prompt (${fr0.format(long.tokens)} tokens) : lu en ${seconds(long.seconds)} au lieu de ${seconds(long.over)}, ${percent(long.gain)}.` : null,
+                o.gain == null ? null : `Échange type (1 000 tokens lus, 500 écrits) : ${percent(o.gain)}.`].filter(Boolean);
+            return h("label", { class: `lab-toggle${isOn(o) ? " on" : ""}` }, switchOf(o), emblem(o.id), h("span", {}, h("b", {}, labelOf(o.id)),
+                h("small", { class: "cost" }, o.clear ? "Gain mesuré sur cette machine" : "Pas de gain net sur cette machine : l'écart est dans la variation des mesures"), ...told.map(text => h("small", {}, text)),
+                h("small", { class: "dim" }, "Mêmes réponses. Expérimental : si la carte se bloque, désactivez-la.")),
+                h("span", { class: "figure num" }, o.clear ? percent(Math.max(long?.gain ?? -1, o.gain ?? -1)) : "–", h("small", {}, o.clear && (long?.gain ?? -1) >= (o.gain ?? -1) ? "lecture" : "vitesse")));
+        });
+        const unmeasured = (settings?.settings ?? []).filter(s => s.experimental && !s.unavailable && !offers.some(o => o.id === s.id));
         const lost = Object.entries(choice?.effects ?? {}).filter(([id]) => !(id in (choice?.why ?? {})));
 
         return h("div", { class: "lab-results" },
@@ -494,6 +511,9 @@ export function createLab(root, call, { models, loaded, changed, converse, detai
                 lost.length ? h("details", {}, h("summary", {}, `${lost.length} essais sans gain ici`), h("p", { class: "dim small" }, lost.map(([id]) => labelOf(id)).join(", ") + ".")) : null) : null,
             h("section", {}, h("h3", {}, "Encore plus vite, moins fidèle"), offered.length ? h("div", { class: "lab-offers" }, ...offered)
                 : h("p", { class: "dim" }, "Les optimisations qui changent les réponses n'ont pas été mesurées. ", h("button", { class: "link", onclick: () => { wantsStart = true; render(); } }, "Choisir lesquelles essayer"))),
+            experiments.length || unmeasured.length ? h("section", {}, h("h3", {}, "Fonction expérimentale du pilote"), experiments.length ? h("div", { class: "lab-offers" }, ...experiments) : null,
+                ...unmeasured.map(s => h("p", { class: "dim" }, choice?.unmeasured?.[s.id] ? `${s.label} : la mesure a échoué. ` : `${s.label} : son gain sur cette machine n'a pas été mesuré. `,
+                    h("button", { class: "link", onclick: () => { allowed.add(s.id); wantsStart = true; render(); refreshEstimate(); } }, "Le mesurer")))) : null,
             modelsSection(),
             h("div", { class: "lab-actions" }, h("button", { class: "primary", disabled: saving, onclick: () => converse(repository, waitsForReload()) }, loaded() === repository && !waitsForReload() ? "Converser" : "Charger et converser"),
                 h("button", { onclick: () => { wantsStart = true; failure = ""; render(); } }, "Refaire la mesure"), h("button", { onclick: details }, "Toutes les mesures")));

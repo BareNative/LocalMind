@@ -600,7 +600,8 @@ inline constexpr std::uint32_t maxRowsPerGroup = 64;
 /// adapter reports, for the tests of adapters that bind little. `rowsPerGroup`, from 1 to maxRowsPerGroup, is the rows of a matrix one
 /// workgroup computes (0: what LocalMind chooses): few keep more of a large card busy, many read less memory at a time. Every
 /// count below 64 gives the same bits; at 64 the invocations share the columns another way, and the last bits differ (docs/adr/0083).
-std::unique_ptr<Device> open(int vulkanIndex, std::uint64_t bindingRange = 0, HostMemory hostMemory = HostMemory::asFound, std::uint32_t rowsPerGroup = 0);
+/// `showCopyEngines` asks the driver for the engines that only copy where it hides them (hw::hidesCopyEngines()).
+std::unique_ptr<Device> open(int vulkanIndex, std::uint64_t bindingRange = 0, HostMemory hostMemory = HostMemory::asFound, std::uint32_t rowsPerGroup = 0, bool showCopyEngines = false);
 /// Opens the device of that index of lm::hip::runtime(); throws std::runtime_error with the reason when it cannot. The host memory it
 /// shares is always coherent, and an address has 64 bits there: neither HostMemory nor a binding range applies.
 std::unique_ptr<Device> openHip(int hipIndex);
@@ -635,8 +636,8 @@ struct Opened {
 };
 /// Opens the adapter of that Vulkan index through the API asked for. HIP and CUDA drive the card at the same place of the machine, Metal the
 /// device of the same name, Direct3D 12 the adapter of the same LUID and node; when they cannot (LocalMind built without them, no runtime, a card they do not take, kernels that do not
-/// compile), Vulkan does, and `instead` says why. `rowsPerGroup` is that of open(): the others have their own (lm::streams::Traits).
-Opened openWith(Api wanted, int vulkanIndex, HostMemory hostMemory = HostMemory::asFound, std::uint32_t rowsPerGroup = 0);
+/// compile), Vulkan does, and `instead` says why. `rowsPerGroup` and `showCopyEngines` are those of open(): the others have their own (lm::streams::Traits).
+Opened openWith(Api wanted, int vulkanIndex, HostMemory hostMemory = HostMemory::asFound, std::uint32_t rowsPerGroup = 0, bool showCopyEngines = false);
 
 /// True when LocalMind was built with the GPU engine.
 bool available();

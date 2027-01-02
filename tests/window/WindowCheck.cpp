@@ -246,6 +246,10 @@ struct Check {
         expect(number(lab, "parts") >= 3 && isTrue(lab, "enclosure") && number(lab, "technologies") >= 1 && isTrue(lab, "plan"), "the machine is drawn, as a technical drawing at first");
         expect(isTrue(lab, "stale") && !isTrue(lab, "stray") && number(lab, "overflow") == 0, "a stale result says so, and nothing overflows");
         capture("lab");
+        const auto experiment = reports.next("lab-experiment", 30s);
+        std::printf("  benchmark mode, experiment: %s\n", experiment.c_str());
+        expect(isTrue(experiment, "gain") && isTrue(experiment, "risk") && isTrue(experiment, "off") && number(experiment, "overflow") == 0, "what an experimental function of the driver brings is told, with its risk, and it stays off");
+        capture("lab-experiment");
         const auto chosen = reports.next("lab-choice", 30s);
         std::printf("  benchmark mode, choice: %s\n", chosen.c_str());
         expect(chosen.find("\"second\":\"{promptChunk:32}\"") != std::string::npos && isTrue(chosen, "first"),
@@ -320,7 +324,8 @@ void writeBenchmarkFixture(const fs::path& home) {
     const std::string search = R"({"level":"quick","promptSet":1,"reference":true,"cancelled":false,"configurations":[)" + config(R"({"device":"cpu","mtp":"off"})", 4, 2, 6LL << 30, 0) + "," +
                                config("{}", 14, 11, 7LL << 30, 14LL << 30) + "," + config(R"({"promptChunk":8})", 16.8, 11, 7LL << 30, 14LL << 30) + "," + config(R"({"promptChunk":128})", 11.2, 10.9, 8LL << 30, 14LL << 30) +
                                R"(],"choice":{"values":{"promptChunk":8},"why":{"promptChunk":{"value":8,"over":32,"use":"prompt","gain":0.2,"reason":"Lecture du prompt 20 % plus rapide qu'avec 32."}},"effects":)" + effects +
-                               R"(,"unmeasured":{"deviceApi":[{"value":"hip","reason":"Vulkan a calculé à sa place."}]},"under":{"device":0,"fixed":{}}}})";
+                               R"(,"unmeasured":{"deviceApi":[{"value":"hip","reason":"Vulkan a calculé à sa place."}]},"offers":[)"
+                               R"({"id":"copyEngines","value":true,"over":false,"prompt":1.06,"generation":1.0,"gain":0.021,"experimental":true,"clear":true,"reading":{"tokens":8000,"over":4.4,"seconds":4.1,"gain":0.073},"changed":null,"source":null}],"under":{"device":0,"fixed":{}}}})";
     const std::string plain  = R"({"level":"quick","promptSet":1,"reference":false,"cancelled":false,"configurations":[)" + config("{}", 13.5, 10.8, 7LL << 30, 14LL << 30) + "]}";
     const auto        record = [&](const std::string& date, const std::string& result) { return "{\"date\":\"" + date + "\",\"context\":" + context + ",\"result\":" + result + "}"; };
     fs::create_directories(home / "results");

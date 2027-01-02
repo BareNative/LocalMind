@@ -179,9 +179,11 @@ private:
 /// (speed ratios), ramBytes, vramBytes (differences), promptTokens, promptTokensPerSecond, diverged, kept, reason}]}, unmeasured: {id: [{value, reason}]} (what failed or
 /// could not run), offers: [...], under: {id: value, fixed: {id: value}}}, or null when nothing could be
 /// measured or the search was cancelled. `observe` is told each step, and changes none.
-/// `altering`: ids of settings that change the answers, which somebody asked to see measured too. Each of their other values is measured alone over what was
+/// `altering`: ids of settings that change the answers or are experiments of the driver (settings::offered()), which somebody asked to see measured too. Each of their other values is measured alone over what was
 /// kept, at the end, and goes to `offers`: {id, value, over, gain (of a typical exchange, negative for a loss), changed and source (settings::Cost; null for
-/// the arithmetic of the model), the members of `effects` but kept and reason}. None is ever kept (docs/adr/0028).
+/// the arithmetic of the model), the members of `effects` but kept and reason}. None is ever kept (docs/adr/0028). An experimental one also has
+/// `experimental`, `clear` (its gain goes beyond the spread of the runs) and, on a machine that reads fast, `reading`: {tokens, over, seconds (to read a long prompt
+/// without and with it), gain}. That is what it is for, and the prompts of the benchmark are short.
 Json search(bench::Session& session, const settings::Context& context, const settings::Values& fixed, Json& configurations, const Observer& observe = {},
             const std::vector<std::string>& altering = {}) {
     settings::Values chosen = fixed, found;
@@ -204,6 +206,17 @@ Json search(bench::Session& session, const settings::Context& context, const set
             if (!values.items().empty()) planned.push(Json::object().set("id", std::string(setting.id)).set("values", std::move(values)));
         }
         return planned;
+    };
+    // A long prompt is read faster than the short ones, which set the first length: it is set again from the speed it shows. False: cancelled.
+    const auto lengthen = [&](const settings::Values& values, std::size_t& reading) {
+        for (int round = 0; round < 3 && reading < mostReading; ++round) {
+            const Json tried = session.read(values, reading, 0, true);
+            if (tried.isNull()) return false;
+            const std::size_t next = readingLength(tried["promptTokensPerSecond"]["median"].asNumber());
+            if (next <= reading + reading / 4) break;
+            reading = next;
+        }
+        return true;
     };
     if (observe) observe(speedsOf(best).set("step", "first").set("planned", planned()));
     for (const auto& setting : settings::all()) {
@@ -231,14 +244,7 @@ Json search(bench::Session& session, const settings::Context& context, const set
             const auto step = [&](const char* kind) { return Json::object().set("step", kind).set("id", id).set("value", candidate).set("over", current); };
             if (reading > 0 && longer.isNull()) {
                 if (observe) observe(Json::object().set("step", "again").set("id", id).set("value", current));
-                // A long prompt is read faster than the short ones, which set the first length: it is set again from the speed it shows.
-                for (int round = 0; round < 3 && reading < mostReading; ++round) {
-                    const Json tried = session.read(chosen, reading, 0, true);
-                    if (tried.isNull()) return {};
-                    const std::size_t next = readingLength(tried["promptTokensPerSecond"]["median"].asNumber());
-                    if (next <= reading + reading / 4) break;
-                    reading = next;
-                }
+                if (!lengthen(chosen, reading)) return {};
                 longer = session.read(chosen, reading);
                 if (longer.isNull()) return {};
                 if (!timeOf(longer, setting.use).known()) reading = 0;   // nothing to compare with: the prompts of the benchmark will do
@@ -339,6 +345,21 @@ Json search(bench::Session& session, const settings::Context& context, const set
             const auto* cost  = settings::costOf(setting, value, result["inUse"]);
             Json        offer = withEffect(Json::object().set("id", id).set("value", value).set("over", current), result, best);
             offer.set("gain", now.known() && then.known() ? Json(then.median / now.median - 1) : Json());
+            if (setting.experimental) {
+                bool clear = clearlyFaster(result, best, settings::Use::both);
+                if (std::size_t tokens = readingLength(best["promptTokensPerSecond"]["median"].asNumber()); tokens > 0) {
+                    if (!lengthen(trial, tokens)) return {};
+                    const Json with = session.read(trial, tokens), without = with.isNull() ? Json() : session.read(chosen, tokens);   // the one in memory first
+                    if (without.isNull()) return {};
+                    const Time slow = timeOf(without, settings::Use::prompt), fast = timeOf(with, settings::Use::prompt);
+                    if (slow.known() && fast.known()) {
+                        const double read = with["promptTokens"].asNumber(static_cast<double>(tokens));
+                        offer.set("reading", Json::object().set("tokens", read).set("over", slow.median * read).set("seconds", fast.median * read).set("gain", slow.median / fast.median - 1));
+                        clear = clear || clearlyFaster(with, without, settings::Use::prompt);
+                    }
+                }
+                offer.set("experimental", true).set("clear", clear);
+            }
             offer.set("changed", cost ? Json(cost->changed) : Json()).set("source", cost ? Json(std::string(cost->source)) : Json());
             if (observe) observe(Json(offer).set("step", "offered").set("speeds", speedsOf(result)));
             offers.push(std::move(offer));

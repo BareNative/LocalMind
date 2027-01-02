@@ -126,8 +126,8 @@ Windows. Le modèle n'est pas inclus : LocalMind le télécharge depuis Hugging 
 
 - **Linux** : construit sur Ubuntu 26.04, il demande une glibc au moins aussi récente, le chargeur Vulkan (`libvulkan1`)
   et, pour la fenêtre native, WebKitGTK 6.0.
-  Avec une carte AMD, lancer LocalMind avec `RADV_EXPERIMENTAL=transfer_queue`, une option expérimentale du pilote Mesa, lui
-  donne les moteurs de copie de la carte et accélère la lecture des prompts de 5 à 10 % ([ADR 0134](adr/0134-copier-les-experts-par-les-moteurs-de-copie.md)).
+  Avec une carte AMD dédiée, `--copy-engines` fait montrer par le pilote Mesa les moteurs de copie de la carte, ce qu'il dit expérimental : les prompts
+  étaient lus 5 à 10 % plus vite sur la nôtre. L'option est éteinte par défaut ; le mode banc d'essai mesure ce qu'elle apporte sur votre machine, et l'active si vous le voulez ([ADR 0134](adr/0134-copier-les-experts-par-les-moteurs-de-copie.md)).
 - **macOS** : les bibliothèques de LLVM, le chargeur Vulkan et MoltenVK sont dans l'archive. Les binaires ne sont pas
   notarisés ; après extraction, lancez `xattr -dr com.apple.quarantine .` dans ce dossier.
 - **Windows** : le pilote Vulkan est celui de la carte graphique.

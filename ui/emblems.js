@@ -96,6 +96,7 @@ const settings = {
     wholeTrunk: ["Tronc sur 8 bits", "precision", '<rect x="9" y="14" width="30" height="20" rx="4"/><path class="solid" d="M13 18h10v12H13z"/><path d="M28 18v12M33 18v12"/>'],
     sixBitTrunk: ["Tronc sur 6 bits", "precision", '<path d="M24 9l13 7.500v15L24 39l-13-7.500v-15z"/><path class="solid" d="M24 17l6 3.500v7L24 31l-6-3.500v-7z"/>'],
     pairedExperts: ["Experts par paires", "compute", '<circle class="solid" cx="18" cy="24" r="7"/><circle cx="30" cy="24" r="7"/><path d="M18 11v4M30 11v4M18 33v4M30 33v4"/>'],
+    copyEngines: ["Moteurs de copie", "memory", '<rect x="9" y="13" width="10" height="22" rx="2"/><rect x="29" y="13" width="10" height="22" rx="2"/><path class="solid" d="M19 17h5v-3l6 5-6 5v-3h-5z"/><path d="M19 29h8M24 26l3 3-3 3"/>'],
     devicePrograms: ["Programmes enchaînés", "compute", '<path d="M10 12h10v8H10zM28 28h10v8H28z"/><path class="solid" d="M19 20h10v8H19z"/><path d="M15 20v4h4M29 24h4v4"/>'],
     fp8Emulation: ["Arrondi d'entraînement", "precision", '<path d="M9 34h7v-7h7v-7h7v-7h9"/><path class="solid" d="M9 37h30v2.500H9z"/>'],
     integerExperts: ["Experts entiers", "precision", '<path d="M16 15l4-3v23M14 35h12"/><path class="solid" d="M30 14h5v5h-5zM30 22h5v5h-5zM30 30h5v5h-5z"/>'],
