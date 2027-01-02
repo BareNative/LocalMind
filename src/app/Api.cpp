@@ -342,8 +342,8 @@ namespace {
         options.wholeTrunk = settings::defaultWholeTrunk;
         options.sixBitTrunk.reset();   // as the device allows (docs/adr/0175)
         engine::apply(values, options);
-        if (!values.get("deviceApi").isString()) options.deviceApi = compute::preferredApi(options.gpu);
         const auto placement = planFor(s, info, request, options.gpu);
+        if (!values.get("deviceApi").isString()) options.deviceApi = compute::preferredApi(options.gpu, placement.drafter);
         if (options.gpu >= 0) options.deviceHostBytes = s.machineOn(options.gpu).sharedBytes;
         // An adapter nobody named and that has no room at all is not opened.
         if (placement.deviceUnusable && !values.has("device")) options.gpu = -1;

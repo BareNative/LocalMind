@@ -1,6 +1,6 @@
 # 0079. CUDA reste au choix de l'utilisateur, tant que le protocole ne l'a pas départagé de Vulkan
 
-- **Statut** : proposée
+- **Statut** : remplacée par [0206](0206-piloter-les-cartes-nvidia-par-cuda-par-defaut.md)
 - **Date** : 2026-12-23
 - **Tickets et PR liés** : #201, #194, #208
 

@@ -1,10 +1,11 @@
 # Cartes NVIDIA par CUDA
 
 [Architecture](README.md) · [Protocole de mesure](mesures.md) · [ADR 0077](../adr/0077-embarquer-les-noyaux-cuda-compiles.md),
-[ADR 0078](../adr/0078-rejouer-les-lancements-par-graphes-cuda.md), [ADR 0079](../adr/0079-cuda-reste-au-choix-de-l-utilisateur.md)
+[ADR 0078](../adr/0078-rejouer-les-lancements-par-graphes-cuda.md), [ADR 0206](../adr/0206-piloter-les-cartes-nvidia-par-cuda-par-defaut.md)
 
-`localmind --cuda` dit ce que montre le pilote de la machine. `--device-api cuda` demande au moteur de s'en servir ; quand CUDA
-ne peut pas, Vulkan calcule et la raison est donnée.
+`localmind --cuda` dit ce que montre le pilote de la machine. Dans une construction qui l'inclut, le moteur s'en sert sans
+qu'on le demande dès que le pilote montre la carte, sauf si le plan y fait vérifier les jetons de la tête MTP, ce que seul Vulkan sait faire.
+`--device-api vulkan` impose Vulkan. Quand CUDA ne peut pas ouvrir la carte, Vulkan calcule et la raison est donnée.
 
 ## Files et événements
 
@@ -135,7 +136,8 @@ NVIDIA, et « A CUDA kernel that fails is told by the wait that follows, and Vul
 ## Vitesse et mémoire
 
 **Verdict du [protocole](mesures.md) : `inconclusive`.** CUDA est plus rapide, mais les deux bras n'écrivent pas le même texte jusqu'au
-bout, et `adopt` n'est alors jamais donné. Vulkan reste donc le défaut ([ADR 0079](../adr/0079-cuda-reste-au-choix-de-l-utilisateur.md)).
+bout, et `adopt` n'est alors jamais donné. Vulkan était donc resté le défaut. Il ne l'est plus :
+l'[ADR 0206](../adr/0206-piloter-les-cartes-nvidia-par-cuda-par-defaut.md) donne les mesures faites depuis.
 
 Dix paires, le 25 décembre 2026, sur Mistral 5 Nano : Core i7-8700, 16 Go de RAM, RTX 4060 Ti 16 Go, Windows 11, pilote NVIDIA 617.42,
 kit CUDA 13.5, niveau `quick` (deux prompts, 32 jetons écrits), arène d'experts de 2 Gio, graphes actifs. Médianes de chaque bras, puis

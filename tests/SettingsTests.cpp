@@ -81,6 +81,7 @@ const Scenario declarations{"Every setting is declared once, with what the comma
                 expect(!setting.id.empty() && !setting.label.empty() && !setting.description.empty() && !setting.flag.empty() && !setting.flagHelp.empty(), "a setting has its texts");
                 expect(ids.insert(setting.id).second && flags.insert(setting.flag).second, "ids and flags are unique");
                 expect(setting.fallback.isNull() || settings::checked(setting, setting.fallback).dump() == setting.fallback.dump(), "the default is one of the values");
+                if (setting.id == "deviceApi") expect(settings::toJson(setting)["default"].isNull(), "no API is announced before the machine has been looked at");
                 expect(setting.dependsOn.empty() || ids.contains(setting.dependsOn), "a setting comes after the one it depends on");
             }
             expect(others.size() == settings::all().size(), "these scenarios give a value to every setting: add the new one");

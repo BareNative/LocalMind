@@ -1442,15 +1442,18 @@ namespace {
     }
 }   // namespace
 
-Api preferredApi(int vulkanIndex) {
-    if (!metal::built() || vulkanIndex < 0) return Api::vulkan;
-    try {
-        (void)nativeIndex(Api::metal, vulkanIndex);
-        return Api::metal;
+Api preferredApi(int vulkanIndex, bool drafts) {
+    if (vulkanIndex < 0 || drafts) return Api::vulkan;
+    for (const auto& [api, built] : {std::pair{Api::metal, metal::built()}, std::pair{Api::cuda, cuda::built()}}) {
+        if (!built) continue;
+        try {
+            (void)nativeIndex(api, vulkanIndex);
+            return api;
+        }
+        catch (const std::exception&) {   // a virtual GPU, a chip without kernels, the card of another vendor, no driver
+        }
     }
-    catch (const std::exception&) {   // a virtual GPU, or a chip without kernels
-        return Api::vulkan;
-    }
+    return Api::vulkan;
 }
 
 std::vector<Api> nativeApis(int vulkanIndex) {
