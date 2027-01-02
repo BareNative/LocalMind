@@ -473,6 +473,24 @@ const Scenario searchingApis{"The automatic choice tries the APIs that drive the
             bool used = true;
             expect(optimise::applied(choice, vulkan, &used).get("deviceApi").asString() == "vulkan" && !used, "by hand wins");
         });
+        then("Vulkan is tried where another API drives the adapter by default", [&] {
+            settings::Context context;
+            context.gpu = context.cuda = true;
+            context.adapter            = 1;
+            context.cores              = 4;
+            context.nativeApis         = [](int) { return std::vector<std::string>{"cuda"}; };
+            bench::Session session({"tiny", {{"one", "?"}}, 8, 0, 2}, [&](const settings::Values& values) {
+                const auto api = values.get("deviceApi").asString("cuda");
+                return bench::Loaded{std::make_unique<TimedEngine>([api](const settings::Values&, std::size_t) { return Speeds{100, api == "vulkan" ? 20.0 : 10.0}; }, values),
+                                     Json::object().set("device", 1).set("deviceApi", api).set("sixBitTrunk", values.get("sixBitTrunk").asString(api == "cuda" ? "on" : "off"))};
+            });
+            Json       tried  = Json::array();
+            const Json choice = optimise::search(session, context, {}, tried);
+            expect(choice["values"]["deviceApi"].asString() == "vulkan" && choice["why"]["deviceApi"]["over"].asString() == "cuda", "and kept when it is faster");
+            const auto rounded = std::ranges::find_if(tried.items(), [](const Json& c) { return c["settings"]["deviceApi"].asString() == "vulkan"; });
+            expect(rounded != tried.items().end() && (*rounded)["inUse"]["sixBitTrunk"].asString() == "on" && choice["values"]["sixBitTrunk"].asString() == "on",
+                   "with the rounding that CUDA had: an API does not change the answers that way");
+        });
         then("a search that leaves the processor for the adapter says that its APIs will be tried", [&] {
             settings::Context context;
             context.gpu = context.hip = true;

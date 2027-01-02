@@ -241,6 +241,10 @@ Json search(bench::Session& session, const settings::Context& context, const set
             }
             settings::Values trial = chosen;
             trial.set(id, candidate);
+            // Each API rounds the trunk as suits it when nobody says, which changes the answers: another is tried, and then used, with the rounding in use.
+            // One without those products computes closer to the model, never further. An explicit "auto" asks for the choice of each API, and keeps it.
+            const bool sameRounding = id == "deviceApi" && !chosen.has("sixBitTrunk") && best["inUse"]["sixBitTrunk"].isString();
+            if (sameRounding) trial.set("sixBitTrunk", best["inUse"]["sixBitTrunk"]);
             const auto step = [&](const char* kind) { return Json::object().set("step", kind).set("id", id).set("value", candidate).set("over", current); };
             if (reading > 0 && longer.isNull()) {
                 if (observe) observe(Json::object().set("step", "again").set("id", id).set("value", current));
@@ -310,6 +314,7 @@ Json search(bench::Session& session, const settings::Context& context, const set
                             .set("reason", reason));
             chosen = std::move(trial);
             found.set(id, candidate);
+            if (sameRounding) found.set("sixBitTrunk", chosen.get("sixBitTrunk"));
             if (reading > 0) best = std::move(again), longer = std::move(result);
             else best = std::move(result);
             if (observe) observe(Json::object().set("step", "planned").set("planned", planned()));

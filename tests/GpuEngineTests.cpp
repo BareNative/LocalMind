@@ -1062,9 +1062,11 @@ const Scenario apiFallback{"An engine asked for an API that cannot run computes 
             options.gpu       = gpu.vulkanIndex;
             const auto vulkan = lm::engine::load(info, options);
             expect(vulkan->description()["deviceFallback"].asString().empty(), "nothing to say of an engine asked for Vulkan");
-            const auto preferred = lm::compute::preferredApi(gpu.vulkanIndex), native = lm::compute::Api::metal;
-            const auto shown     = lm::compute::nativeApis(gpu.vulkanIndex);
-            expect(preferred == (std::ranges::find(shown, native) != shown.end() ? native : lm::compute::Api::vulkan), "without a choice, Metal where it drives the chip and Vulkan elsewhere");
+            const auto shown    = lm::compute::nativeApis(gpu.vulkanIndex);
+            const auto drivenBy = [&](lm::compute::Api api) { return std::ranges::find(shown, api) != shown.end(); };
+            const auto expected = drivenBy(lm::compute::Api::metal) ? lm::compute::Api::metal : drivenBy(lm::compute::Api::cuda) ? lm::compute::Api::cuda : lm::compute::Api::vulkan;
+            expect(lm::compute::preferredApi(gpu.vulkanIndex) == expected, "without a choice, Metal where it drives the chip, CUDA where it shows the card and Vulkan elsewhere");
+            expect(lm::compute::preferredApi(gpu.vulkanIndex, true) == lm::compute::Api::vulkan, "Vulkan where the card is to judge the drafter's tokens");
             const auto ids = vulkan->tokenizer().encode("A library opens at nine.");
             const auto one = feed(*vulkan, ids);
             for (const auto api : {lm::compute::Api::hip, lm::compute::Api::metal, lm::compute::Api::cuda, lm::compute::Api::d3d12}) {
