@@ -17,7 +17,8 @@ ce temps rejoint les autres, jusqu'à quatre.
 **Une demande seule suit le chemin d'avant**, avec ses brouillons et les passages répétés. Dès qu'il y en a deux, chaque passe donne un jeton à chacune, sans brouillon (ADR 0198).
 
 **Un long prompt est lu par morceaux**, de 2 048 jetons pour commencer. Un morceau qui prend plus de 1,25 s divise le suivant par deux, jusqu'à 512 jetons ; un morceau qui prend moins
-de 0,5 s le double, jusqu'à 4 096. La durée qu'une réponse peut attendre est ainsi fixée, et la taille suit la machine. Entre deux morceaux, et avant le premier, les réponses en cours
+de 0,5 s le double, jusqu'à 4 096. Une coupe n'est gardée que si elle raccourcit l'attente d'au moins deux tiers de ce que les jetons retirés feraient gagner s'ils comptaient seuls (un tiers de l'attente pour une moitié de morceau) : sinon le morceau reprend sa taille, et une autre coupe n'est essayée
+qu'après 32 morceaux trop longs. La durée qu'une réponse peut attendre est ainsi fixée, et la taille suit la machine. Entre deux morceaux, et avant le premier, les réponses en cours
 disposent de la moitié du temps que le morceau a pris, et d'au moins quatre passes. `LOCALMIND_PIECE_BESIDE` impose une taille, et la description du moteur donne celle qui sert
 (`pieceBeside`).
 
@@ -64,6 +65,16 @@ La taille des morceaux a été choisie ensuite, sur des prompts de 2 086 jetons 
 
 Une première règle visait 0,75 s et réglait la taille en proportion du temps : elle descendait à de petits morceaux et prenait 13,7 à 13,9 s pour quatre demandes. Un petit morceau lit
 presque autant d'experts qu'un grand, et dure donc presque autant.
+
+Sans les moteurs de copie, un morceau de 2 048 jetons prend 1,31 s, juste au-dessus de la limite, et sa moitié encore 1,0 s. La règle coupait donc, et ne revenait jamais en arrière.
+Mesuré le 2027-01-02 sans ces moteurs, mêmes demandes, second passage de chaque démarrage (six avant, trois après) :
+
+| | Deux demandes | Quatre demandes |
+|---|---:|---:|
+| Toute coupe gardée | 6,8 à 7,3 s | 12,9 à 13,3 s |
+| Une coupe doit raccourcir l'attente | 6,2 à 6,3 s | 10,2 à 10,3 s |
+
+Avec les moteurs de copie, rien ne change : 9,1 à 9,4 s pour quatre demandes.
 
 Avec un long texte de 700 phrases envoyé pendant que deux réponses s'écrivent, celles-ci continuent. Une course de chaque :
 

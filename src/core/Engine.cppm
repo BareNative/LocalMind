@@ -250,6 +250,49 @@ inline bool showsImages(const std::vector<ChatMessage>& messages) {
     return std::ranges::any_of(messages, [](const ChatMessage& message) { return std::ranges::any_of(message.parts, [](const ContentPart& part) { return part.picture != nullptr; }); });
 }
 
+/// How many tokens of a prompt are read at once while other answers wait, learnt from how long each piece takes (docs/adr/0199).
+class PieceBeside {
+public:
+    static constexpr std::size_t least = 512, most = settings::maxPromptChunk;
+    static constexpr double      pause = 1.25;   // seconds that a piece may hold the other answers
+
+    std::size_t tokens() const { return size; }
+    /// Always that many: nothing is learnt.
+    void        impose(std::size_t asked) { size = asked, imposed = true; }
+    /// A piece of `read` tokens took `seconds`; `longest`: the most a prompt is read by, whoever waits.
+    void        took(std::size_t read, double seconds, std::size_t longest = most) {
+        // A short piece, at the end of a prompt, tells little of a whole one: part of its time does not depend on its tokens.
+        if (imposed || read * 2 < std::min(size, longest) || seconds <= 0) return;
+        // Much of the time of a piece goes to the experts it fetches, whatever its tokens: a cut that hardly shortens the wait lengthens the
+        // reading for nothing, and is taken back. Pieces are longer or shorter than asked for: what was saved is held against the tokens left out.
+        if (const Timed before = std::exchange(beforeCut, {}); before.tokens > read) {   // else the cut left the pieces as they were: nothing to judge
+            const double left = 1 - static_cast<double>(read) / static_cast<double>(before.tokens);
+            if (1 - seconds / before.seconds < worthCutting * left) {
+                size *= 2;
+                patience = triesAgainAfter;
+                return;
+            }
+        }
+        if (seconds > pause) {
+            if (patience > 0) --patience;
+            else if (size / 2 >= least && read * 4 >= std::min(size, longest) * 3) size /= 2, beforeCut = {read, seconds};
+        }
+        else if (seconds * 2.5 < pause) size = std::min(size * 2, most);   // up only with room to spare
+    }
+
+private:
+    struct Timed {
+        std::size_t tokens  = 0;
+        double      seconds = 0;
+    };
+    static constexpr double worthCutting    = 2.0 / 3;   // of the time the tokens left out would save, if only they counted
+    static constexpr int    triesAgainAfter = 32;        // pieces that were too long, before another cut is tried: the caches change
+    std::size_t             size            = 2048;
+    Timed                   beforeCut;             // the piece that had the last cut made, until another tells what it saved
+    int                     patience        = 0;
+    bool                    imposed         = false;
+};
+
 class Engine {
 public:
     virtual ~Engine() = default;
