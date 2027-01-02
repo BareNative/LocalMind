@@ -82,6 +82,11 @@ const Scenario piecesBeside{"A piece of a prompt is only cut when that shortens 
             slow.took(2048, 2.1);        // 0.05 s, and 1 ms for each token
             slow.took(1280, 1.33);
             expect(slow.tokens() < 2048, "nor does a longer piece make it look bad");
+            lm::engine::PieceBeside ended, bounded;
+            ended.took(1024, 1.3);
+            expect(ended.tokens() == 2048, "the end of a prompt cuts nothing");
+            for (int i = 0; i < 4; ++i) bounded.took(std::min<std::size_t>(bounded.tokens(), 1024), 2 * static_cast<double>(std::min<std::size_t>(bounded.tokens(), 1024)) / 1024, 1024);
+            expect(bounded.tokens() == 512, "where prompts are read by less, the cuts go on until they shorten a piece");
         });
     });
 }};

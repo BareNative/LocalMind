@@ -265,12 +265,9 @@ public:
         if (imposed || read * 2 < std::min(size, longest) || seconds <= 0) return;
         // Much of the time of a piece goes to the experts it fetches, whatever its tokens: a cut that hardly shortens the wait lengthens the
         // reading for nothing, and is taken back. Pieces are longer or shorter than asked for: what was saved is held against the tokens left out.
-        if (beforeCut.seconds > 0) {
-            const double left = 1 - static_cast<double>(read) / static_cast<double>(beforeCut.tokens);
-            if (left < 0.25) return;   // too alike to tell
-            const bool pays = 1 - seconds / beforeCut.seconds >= worthCutting * left;
-            beforeCut       = {};
-            if (!pays) {
+        if (const Timed before = std::exchange(beforeCut, {}); before.tokens > read) {   // else the cut left the pieces as they were: nothing to judge
+            const double left = 1 - static_cast<double>(read) / static_cast<double>(before.tokens);
+            if (1 - seconds / before.seconds < worthCutting * left) {
                 size *= 2;
                 patience = triesAgainAfter;
                 return;
@@ -278,7 +275,7 @@ public:
         }
         if (seconds > pause) {
             if (patience > 0) --patience;
-            else if (size / 2 >= least) size /= 2, beforeCut = {read, seconds};
+            else if (size / 2 >= least && read * 4 >= std::min(size, longest) * 3) size /= 2, beforeCut = {read, seconds};
         }
         else if (seconds * 2.5 < pause) size = std::min(size * 2, most);   // up only with room to spare
     }
