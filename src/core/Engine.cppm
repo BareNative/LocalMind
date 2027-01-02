@@ -73,7 +73,8 @@ struct LoadOptions {
     /// The usage profile saved by earlier sessions, [moeLayer * experts + expert] (profile::Profile::weight): what it
     /// ranks high is kept in the expert caches in preference. Empty, or of another size: every expert starts equal.
     std::vector<float> expertProfile;
-    /// Route and start the experts of a block before its mixer, so that both run at once. What is computed does not change.
+    /// Route and start the experts of a block before its mixer, so that both run at once. And while a prompt is read by groups, have the storage read the
+    /// experts that the next block will probably ask for (docs/adr/0207). What is computed does not change.
     bool prefetch = true;
     /// Compute the routed experts with integer W4A8 products: int8 activations in place of the FP8 ones of training, so
     /// the outputs differ (docs/adr/0016). Off: the float products, which are the reference.
@@ -173,6 +174,7 @@ struct Stats {
     std::uint64_t expertUploads = 0, expertUploadBytes = 0;   // experts copied to the device
     std::uint64_t expertWriteBacks = 0;   // those that left it for an arena that had no copy of them
     std::uint64_t expertsAhead = 0;                           // copied for a block of a prompt before its router spoke, and then asked for
+    std::uint64_t readsAhead = 0;                             // read from the storage for a block of a prompt before its router spoke, and then asked for
     std::uint32_t cacheSlots = 0, cacheUsed = 0;
     // Programs that computed whole tokens on the device: one per token when the router never asked for an expert it lacked.
     std::uint64_t tokenPrograms = 0;

@@ -254,7 +254,8 @@ public:
         random.restart();
     }
 
-    /// Asks for distinct experts, at most capacity() of them together with those of the batches still held. `ahead`: nobody waits for them yet, so
+    /// Asks for distinct experts, at most capacity() of them together with those of the batches still held. It waits for a slot while reads that
+    /// nobody holds any more fill the arena. `ahead`: nobody waits for them yet, so
     /// that the reads of the other requests go first, those of the same experts included.
     Batch request(std::span<const std::uint32_t> experts, const Heat& heat, bool ahead = false) {
         Batch batch;
@@ -281,14 +282,21 @@ public:
         std::vector<Read> read;
         for (const auto i : missing) {
             const std::uint32_t expert = experts[i];
-            std::size_t         chosen = resident[expert];   // the same expert asked twice
-            const bool          taken  = chosen == none;
-            if (taken) {
+            std::size_t         chosen = none;
+            bool                taken  = false;
+            while ((chosen = resident[expert]) == none) {   // else the same expert asked twice, or by another thread during the wait below
                 chosen = freeSlot(heat);
-                if (chosen == none) {
+                taken  = chosen != none;
+                if (taken) break;
+                // Reads whose batch has gone, such as wrong guesses, still hold their slots until they end.
+                if (std::ranges::none_of(slots, [](const Slot& slot) { return slot.pins == 0 && slot.state == State::reading; })) {
                     lock.unlock();
                     throw std::runtime_error("the expert arena is too small for this batch");   // the batch releases what it holds
                 }
+                done.wait(lock);
+            }
+            if (!taken && slots[chosen].state == State::failed) again.push_back(chosen);
+            if (taken) {
                 Slot& slot = slots[chosen];
                 read.push_back({expert, static_cast<std::uint32_t>(chosen), slot.expert});
                 if (slot.expert != noExpert) resident[slot.expert] = none, readable[slot.expert] = expertcache::noKey;

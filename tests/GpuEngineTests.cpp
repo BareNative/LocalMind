@@ -865,6 +865,21 @@ void promptsByGroups(const lm::model::ModelInfo& info, const Adapter& gpu) {
             engine->setRouteRecorder(nullptr);
             expect(lm::routes::replay(recorder.text()).differences == 0, "what the cache and the arena did replays");
             expect(taken > 0, "the cache took in experts of the prompt");
+            // Without a recording, the storage reads the probable experts of a block while the device computes the one before (docs/adr/0207).
+            expect(engine->stats().readsAhead == 0, "a recording holds what the prompt asked for and nothing else");
+            for (const bool prefetch : {true, false}) {
+                landing.prefetch = prefetch;
+                const auto fresh = loadAsAsked(info, landing);
+                (void)ask(*fresh, text);
+                expect(difference(reference, Logits{*fresh->forward(42, true)}) < 1e-3, "the same scores, whatever is read ahead");
+                if (!prefetch || arena == std::uint64_t{1} << 24) expect((fresh->stats().readsAhead > 0) == prefetch, "some guesses are right where the arena has room for them, and there are none without prefetch");
+                int        left    = 3;
+                const auto stopped = ask(*fresh, text + "And then? " + text, [&left] { return --left <= 0; });
+                expect(stopped.stopReason == "cancelled", "a prompt stopped while the storage reads ahead");
+                fresh->reset();
+                (void)ask(*fresh, text);
+                expect(difference(reference, Logits{*fresh->forward(42, true)}) < 1e-3, "leaves the arena as good as new");
+            }
         }
     // The few tokens that would be left after a whole chunk are read with it: the engine asks whether to stop as often as for any prompt of one chunk.
     {
