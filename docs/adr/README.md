@@ -214,3 +214,12 @@ qui suit les choix existants n'en demande pas.
 | [0193](0193-donner-un-pipeline-a-chaque-sous-passe-de-l-attention-creuse.md) | Donner un pipeline à chaque sous-passe de l'attention creuse | proposée |
 | [0194](0194-lire-huit-lignes-cote-a-cote-sur-metal.md) | Lire huit lignes côte à côte dans les produits Metal | proposée |
 | [0195](0195-lire-tous-les-scores-sur-metal.md) | Lire tous les scores sur Metal | proposée |
+| [0196](0196-mesurer-combien-de-jetons-un-groupe-prend-ensemble.md) | Mesurer combien de jetons un groupe prend ensemble | proposée |
+| [0197](0197-tenir-plusieurs-conversations-sans-rien-prendre-a-une-seule.md) | Tenir plusieurs conversations sans rien prendre à une seule | proposée |
+| [0198](0198-calculer-plusieurs-conversations-dans-une-passe.md) | Calculer plusieurs conversations dans une même passe | proposée |
+| [0199](0199-repondre-a-plusieurs-demandes-a-la-fois.md) | Répondre à plusieurs demandes à la fois | proposée |
+| [0200](0200-proposer-les-reglages-qui-changent-les-reponses.md) | Proposer les réglages qui changent les réponses, avec leur coût | proposée |
+| [0201](0201-noter-une-machine-par-un-echange-type.md) | Noter une machine par la vitesse d'un échange type | proposée |
+| [0202](0202-proposer-des-modeles-verifies.md) | Proposer des modèles d'une liste vérifiée, classés pour la machine | proposée |
+| [0203](0203-ouvrir-sur-le-banc-d-essai.md) | Ouvrir LocalMind sur un mode banc d'essai | proposée |
+| [0204](0204-calculer-les-matrices-arrondies-par-cuda.md) | Calculer par CUDA les matrices arrondies du tronc, sur six bits par défaut | proposée |

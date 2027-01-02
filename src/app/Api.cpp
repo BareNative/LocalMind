@@ -4,7 +4,7 @@
 //
 // LocalMind — app
 // Role: Application services: the one unit that joins the modules of the core to header-based callers.
-// Thread: worker pool and telemetry thread; engineMutex serialises loading and generation | Alloc: heap
+// Thread: worker pool, telemetry thread and a thread that serves the engine; engineMutex keeps loading and generation apart | Alloc: heap
 // LLM: Keep the JSON contract in sync with ui/app.js and Main.cpp; the OpenAI rules live in lm.openai, this file only carries them over HTTP
 
 #include "Api.hpp"
@@ -24,6 +24,7 @@
 #include <optional>
 #include <string>
 #include <string_view>
+#include <system_error>
 #include <thread>
 #include <utility>
 #include <vector>
@@ -53,7 +54,9 @@ import lm.readcaps;
 import lm.readsched;
 import lm.io;
 import lm.records;
+import lm.score;
 import lm.settings;
+import lm.suggest;
 import lm.tokenizer;
 import lm.tools;
 import lm.trace;
@@ -68,6 +71,22 @@ namespace {
         std::uint64_t opened = 0, position = 0;
         bool          done   = false;   // guarded by the mutex of the services, as the answer
         Json          answer;
+    };
+
+    /// A request on its way to the engine. The thread that asked owns it and waits; the one that serves does the rest.
+    struct Order {
+        engine::Engine::Request     request;
+        std::function<void()>       check;    // what may refuse it, before it is answered: throws
+        std::function<void(bool)>   seat;     // it is being answered, alone or beside others
+        std::function<void()>       leave;    // it no longer is
+        std::function<void()>       start;    // the client may be told that the answer begins
+        std::mutex                  mutex;    // start() and the client are for one thread at a time
+        bool                        held = false, done = false;   // guarded by the mutex of the services. While held, it is the serving thread's and stays in the queue
+        std::optional<std::uint64_t> checkedFor;   // the engine check() was asked for, the serving thread's
+        std::atomic<bool>           seated = false;
+        std::atomic<std::uint64_t>  stops  = 0;   // the count when it was let in
+        engine::Stats               stats;
+        std::exception_ptr          failure;   // may be set while it is answered, which stops it
     };
 
     struct Services {
@@ -85,8 +104,14 @@ namespace {
         std::optional<tools::Builtins> builtins;   // set once at start; none beyond the local machine (docs/adr/0012)
         tools::Approvals               approvals;  // the calls of the interface that wait for the user
 
-        // Engine: one model, one generation at a time.
+        // Engine: one model. A thread of its own holds it while it answers requests, several together where the engine can (docs/adr/0199).
         std::mutex                      engineMutex;        // held while loading or generating
+        std::deque<Order*>              orders;             // that wait, guarded by `mutex`
+        std::condition_variable         ordered, orderDone;
+        int                             engineReserved = 0;   // threads that want the engine for themselves, guarded by `mutex`: the requests that wait let them pass
+        int                             answering = 0;          // requests being answered, guarded by `mutex`
+        int                             interfaceRequests = 0;  // those of the interface, waiting or being answered, guarded by `mutex`
+        std::thread                     server;
         // What the engine computes, while a view of the interface asks for it. Declared before the engine, which writes in it.
         insight::Probe                  probe;
         std::atomic<double>             probeUntil{0};      // the view counts as gone after that, in util::seconds()
@@ -104,14 +129,14 @@ namespace {
         std::uint64_t                    promptWindow = 0;
         std::string                     engineStage;        // loading stage, guarded by `mutex`
         double                          engineFraction = -1;
-        bool                            generating     = false;
-        std::atomic<bool>               stopGeneration{false};
+        std::atomic<std::uint64_t>      stops{0}, stopsOfInterface{0};   // a request stops when the count is no longer the one it began with
         std::atomic<bool>               tracing{false};   // the next generations record the spans of the engine
         // A benchmark owns the engine slot while it runs: the model in memory is put away, and requests are refused.
         std::atomic<bool>               benchmarking{false};
         std::atomic<bool>               stopBenchmark{false};
         Json                            benchmarkState;      // {repository, fraction, stage, expectedSeconds} while one runs, guarded by `mutex`
         std::string                     mockTokenizer;       // set once at start
+        bool                            opensOnBenchmark = false;   // the same
         std::atomic<int>                engineWanted{0};   // requests waiting for engineMutex: the warm-up gives way to them
         std::uint64_t                   engineEpoch = 0;   // which engine is loaded, guarded by engineMutex
         engine::Stats                   liveStats;           // guarded by `mutex`
@@ -146,9 +171,9 @@ namespace {
         int defaultGpu() { return machine().vulkanIndex; }
 
         /// The ways to compute on this machine (lm.plan), the default one first.
-        std::vector<plan::Machine> machines() {
+        std::vector<plan::Machine> machines(bool atRest = false) {
             const std::scoped_lock lock(mutex);
-            auto                   found = plan::candidates(inventory, lastSample, memoryBench, gpuBench, diskBench, expertBench);
+            auto                   found = plan::candidates(inventory, atRest ? suggest::atRest(inventory, lastSample) : lastSample, memoryBench, gpuBench, diskBench, expertBench);
             // A card whose free memory nothing tells counts for what a reservation obtained at start.
             for (auto& m : found)
                 if (const auto known = reserved.find(m.vulkanIndex); !m.vramKnown && known != reserved.end()) m.vramBytes = std::min(m.vramBytes, known->second);
@@ -182,6 +207,32 @@ namespace {
         Wanted(const Wanted&)            = delete;
         Wanted& operator=(const Wanted&) = delete;
         std::atomic<int>& count;
+    };
+
+    /// Holds the engine for something else than an answer: the requests being answered end first, or stop when `stopping`; those that wait come after.
+    class EngineAlone {
+    public:
+        explicit EngineAlone(Services& s, bool stopping = false) : services(s) {
+            {
+                const std::scoped_lock lock(s.mutex);   // at once: no request is let in between that would not stop
+                ++s.engineReserved;
+                if (stopping) ++s.stops;
+            }
+            s.engineMutex.lock();
+        }
+        ~EngineAlone() {
+            services.engineMutex.unlock();
+            {
+                const std::scoped_lock lock(services.mutex);
+                --services.engineReserved;
+            }
+            services.ordered.notify_all();
+        }
+        EngineAlone(const EngineAlone&)            = delete;
+        EngineAlone& operator=(const EngineAlone&) = delete;
+
+    private:
+        Services& services;
     };
 
     /// Fills the expert caches of the engine of that epoch from its profile, a few experts at a time while no request wants
@@ -401,6 +452,53 @@ namespace {
         return out;
     }
 
+    /// The models proposed for this machine (lm.suggest). The hub is asked for what each weighs, several at a time; what it does not answer is counted.
+    Json suggestModels(Services& s, const plan::Request& request) {
+        std::vector<suggest::Option> wanted;
+        for (std::size_t title = 0; title < suggest::shelf().size(); ++title) {
+            const auto& quantisations = suggest::shelf()[title].quantisations;
+            if (quantisations.empty()) wanted.push_back({.title = title});
+            for (const auto& q : quantisations) wanted.push_back({.title = title, .quantisation = std::string(q)});
+        }
+        const auto               machines = s.machines(true);
+        const auto               here     = s.hub->localModels();   // read once: each look reads every model of the disk
+        std::vector<char>        known(wanted.size(), 0);   // not vector<bool>: each worker writes its own
+        std::atomic<std::size_t> next{0};
+        const auto               work = [&] {
+            for (std::size_t i = next++; i < wanted.size(); i = next++) {
+                auto& option = wanted[i];
+                try {
+                    const auto       repository = suggest::nameOf(suggest::shelf()[option.title], option.quantisation);
+                    const auto       copy       = std::ranges::find_if(here, [&](const model::ModelInfo& m) { return m.complete && hub::sameModel(m.repository, repository); });
+                    option.local                = copy != here.end();
+                    const auto info             = option.local ? *copy : s.hub->remoteInfo(repository);
+                    if (!info.architecture.engineSupported) continue;
+                    option.downloadBytes = info.downloadBytes;
+                    const auto choice    = plan::choose(info, machines, profiled(info, request));
+                    option.plan          = choice.plans[choice.selected];
+                    known[i]             = 1;
+                }
+                catch (const std::exception&) {   // not found, gated, or no network
+                }
+            }
+        };
+        {
+            std::vector<std::thread> others;
+            try {
+                for (int i = 0; i < 7; ++i) others.emplace_back(work);
+            }
+            catch (const std::system_error&) {   // those that started do
+            }
+            work();
+            for (auto& o : others) o.join();
+        }
+        std::vector<suggest::Option> options;
+        for (std::size_t i = 0; i < wanted.size(); ++i)
+            if (known[i]) options.push_back(std::move(wanted[i]));
+        const auto missing = wanted.size() - options.size();
+        return Json::object().set("models", suggest::rank(options)).set("missing", missing);
+    }
+
     /// The memory domain of an accelerator of the catalogue.
     std::string domainOf(const Services& s, const std::string& accelerator) {
         const auto        catalogue = hw::catalogue(s.inventory);
@@ -587,10 +685,16 @@ namespace {
         const auto       repository = arguments["repository"].asString();
         model::ModelInfo info;
         if (!s.hub->findLocal(repository, info)) throw std::runtime_error(repository + " is not on this machine");
-        const std::scoped_lock engineLock(s.engineMutex);
+        const EngineAlone engineLock(s);
         refuseWhileBenchmarking(s);
         auto manual = records::loadManual(manualPath(repository));
         if (arguments["reset"].asBool(false)) manual = {};
+        else if (!arguments["values"].isNull()) {
+            if (!arguments["values"].isObject()) throw std::invalid_argument("values takes an object, {id: value}");
+            manual = {};
+            manual.merge(arguments["values"]);
+            if (const auto why = settings::refusal(manual, contextOf(s, &info)); !why.empty()) throw std::runtime_error(why);
+        }
         else {
             std::string id = arguments["id"].asString();
             if (const auto assignment = arguments["assignment"].asString(); !assignment.empty()) {
@@ -700,136 +804,280 @@ namespace {
         s.readingDone.notify_all();
     }
 
-    /// Runs one generation on the loaded model, one at a time, and hands `sink` the events with whole characters only
+    /// Where the engine finds the requests that wait. One thread serves.
+    class Counter final : public engine::Engine::Desk {
+    public:
+        explicit Counter(Services& s) : services(s) {}
+        ~Counter() override {
+            const std::scoped_lock lock(services.mutex);
+            release();
+        }
+        Counter(const Counter&)            = delete;
+        Counter& operator=(const Counter&) = delete;
+
+        engine::Engine::Request* waiting() override {
+            while (true) {
+                {
+                    const std::scoped_lock lock(services.mutex);
+                    release();   // the engine did not take it: its client may go
+                    if (services.orders.empty() || services.engineReserved > 0) return nullptr;
+                    next        = services.orders.front();
+                    next->held  = true;
+                    next->stops = services.stops.load();
+                }
+                engine::Stats      stats;
+                std::exception_ptr refused;
+                try {
+                    const std::scoped_lock lock(next->mutex);
+                    if (!services.engine || next->checkedFor != services.engineEpoch) {   // another model may have been loaded since
+                        next->request.prompt.clear();
+                        next->check();
+                        if (next->start) next->start();
+                        next->checkedFor = services.engineEpoch;
+                    }
+                    if (!next->request.options.cancelled()) return &next->request;
+                    stats.stopReason = "cancelled";   // its client went while it waited
+                }
+                catch (...) {
+                    refused = std::current_exception();
+                }
+                Order& order = *next;
+                taken(false);
+                done(order, stats, refused);
+            }
+        }
+        void taken() override {
+            Order& order = *next;
+            taken(true);
+            order.seated = true;
+            try {
+                order.seat(inHand.size() == 1);
+            }
+            catch (...) {
+                order.failure = std::current_exception();
+            }
+        }
+        void answered(engine::Engine::Request& request, const engine::Stats& stats, std::exception_ptr failure) override {
+            Order& order = **std::ranges::find(inHand, &request, [](Order* o) { return &o->request; });
+            std::erase(inHand, &order);
+            order.leave();
+            done(order, stats, order.failure ? order.failure : failure);
+        }
+        /// The engine gave up: none of those it was answering will be.
+        void abandon(const std::exception_ptr& failure) {
+            while (!inHand.empty()) answered(inHand.back()->request, {}, failure);
+        }
+
+    private:
+        void taken(bool answers) {
+            const std::scoped_lock lock(services.mutex);
+            services.orders.pop_front();
+            if (answers) inHand.push_back(next);
+            next = nullptr;
+        }
+        void release() {
+            if (next != nullptr) next->held = false;
+            next = nullptr;
+        }
+        void done(Order& order, const engine::Stats& stats, const std::exception_ptr& failure) {
+            order.stats   = stats;
+            order.failure = failure;
+            {
+                const std::scoped_lock lock(services.mutex);
+                order.done = true;   // the thread that waits may let go of it from now on
+            }
+            services.orderDone.notify_all();
+        }
+
+        Services&           services;
+        Order*              next = nullptr;   // held, and not taken yet
+        std::vector<Order*> inHand;
+    };
+
+    /// Answers the requests as they come, until the end.
+    void serveLoop(Services& s) {
+        while (true) {
+            {
+                std::unique_lock lock(s.mutex);
+                s.ordered.wait(lock, [&] { return s.orders.empty() ? s.stopping : s.engineReserved == 0; });
+                if (s.orders.empty()) return;
+            }
+            const std::scoped_lock engineLock(s.engineMutex);
+            Counter                desk(s);
+            if (s.engine) {
+                try {
+                    s.engine->serve(desk);
+                }
+                catch (...) {
+                    desk.abandon(std::current_exception());
+                }
+            }
+            else
+                while (desk.waiting() != nullptr) {}   // refused one by one: no model is loaded
+        }
+    }
+
+    /// Has the loaded model answer, beside other requests where the engine can, and hands `sink` the events with whole characters only
     /// (a token may end in the middle of a UTF-8 character; control tokens arrive with an empty text). `sink` returns
     /// false to stop. Throws when no model is loaded.
     engine::Stats generate(Services& s, const std::vector<ChatMessage>& messages, const engine::SamplingOptions& request, const std::function<bool(const engine::TokenEvent&, const Tokenizer&)>& sink, const std::string& expectedModel = {}, const std::function<void()>& start = {}, const std::string& traceId = {}, const std::string& source = {}, std::vector<ToolCall>* calls = nullptr) {
-        // The stop of the interface and the departure of a client of the API both interrupt a generation, even while it reads its prompt.
-        engine::SamplingOptions sampling = request;
-        sampling.cancelled               = [&s, outer = request.cancelled] { return s.stopGeneration.load() || s.shuttingDown.load() || (outer && outer()); };
         const auto busy = [&] {
             if (s.benchmarking) throw openai::Error(503, "server_error", "a benchmark is running: the model is back when it ends");
         };
         busy();
-        // A request queued behind another leaves the queue when its client goes.
-        const Wanted     wanted(s);
-        std::unique_lock engineLock(s.engineMutex, std::defer_lock);
-        while (!engineLock.try_lock()) {
-            if (start) start();   // it waits for its turn: the answer starts, to notice that its client goes
-            if (s.shuttingDown || (request.cancelled && request.cancelled())) {
-                engine::Stats stats;
-                stats.stopReason = "cancelled";
-                return stats;
+        const bool                 interface = source == "interface";
+        const Wanted               wanted(s);
+        Order                      order;
+        engine::SamplingOptions&   sampling = order.request.options;
+        const std::uint64_t        stopsOfInterface = s.stopsOfInterface;
+        struct Asking {
+            Services& s;
+            int       one;
+            Asking(Services& services, bool interface) : s(services), one(interface ? 1 : 0) {
+                const std::scoped_lock lock(s.mutex);
+                s.interfaceRequests += one;
             }
-            std::this_thread::sleep_for(std::chrono::milliseconds(50));
-        }
-        busy();
-        if (!s.engine) throw openai::Error(503, "server_error", "no model is loaded: load one in the LocalMind interface");
-        // A request that waited for its turn may find another model loaded: it is not answered by it.
-        if (!expectedModel.empty()) {
-            const std::scoped_lock lock(s.mutex);
-            if (s.engineRepository != expectedModel) throw openai::Error(409, "invalid_request_error", "the model '" + expectedModel + "' was unloaded while the request waited", "model");
-        }
-        // The request is whole: what can be known before the model starts is checked while the status is still free to say it.
-        if (engine::showsImages(messages) && !s.engine->acceptsImages()) throw openai::Error(400, "invalid_request_error", "the loaded model does not accept images", "messages");
-        if (const auto window = s.engine->contextWindow(); window > 0) {
-            const auto prompt = s.engine->tokenizer().encodeChat(messages, sampling.reasoningEffort, sampling.tools);
-            if (prompt.size() > window)
-                throw openai::Error(400, "invalid_request_error", "the prompt has " + std::to_string(prompt.size()) + " tokens, more than the context window of " + std::to_string(window), "messages");
-        }
-        if (start) start();
-        {
-            const std::scoped_lock lock(s.mutex);
-            s.generating          = true;
-            s.liveStats           = {};
-            s.liveTokensPerSecond = 0;
-        }
-        s.stopGeneration = false;
-        {
-            const std::scoped_lock lock(s.mutex);
-            engine::apply(s.engineValues, sampling);
-        }
-        followModel(s);
-        // The phases and figures of the request go to the panels of the interface, whoever asked (the interface or a client of the API).
+            ~Asking() {
+                const std::scoped_lock lock(s.mutex);
+                s.interfaceRequests -= one;
+            }
+            Asking(const Asking&)            = delete;
+            Asking& operator=(const Asking&) = delete;
+        } const asking{s, interface};
+        sampling = request;
+        // The stop of the interface and the departure of a client of the API both interrupt a generation, even while it reads its prompt.
+        const auto stopped      = [&] { return (order.seated && s.stops != order.stops) || (interface && s.stopsOfInterface != stopsOfInterface) || s.shuttingDown; };
+        sampling.cancelled      = [&, outer = request.cancelled] { return stopped() || order.failure || (outer && outer()); };
+        order.request.messages  = messages;
+        order.start             = start;
         std::function<void(const std::string&)> events;
-        {
-            const std::scoped_lock lock(s.mutex);
-            events = s.generationSink;
-        }
-        // The page chooses the id of its requests and may choose one again: its calls are named after a fresh one.
-        trace::Recorder recorder(traceId, sampling.maxTokens, {}, source == "interface" ? openai::newCompletionId() : std::string{});
-        recorder.describe(source, repositoryName(s), messages, sampling);
-        const auto      publish = [&](const std::vector<Json>& list) {
+        std::optional<trace::Recorder>          recorder;
+        const auto                              publish = [&](const std::vector<Json>& list) {
             if (events && !traceId.empty())
                 for (const auto& e : list) events(e.dump());
         };
-        publish(recorder.begin());
-        publish(trace::Recorder::results(traceId, messages));
-        std::string pending;   // bytes of an unfinished UTF-8 character
-        engine::Stats stats;
-        // The spans of this generation, when they are asked for: the engine records into them until the end of this function.
-        // Declared after engineLock, so destroyed before it: the engine is detached while its slot is still held.
-        struct Tracing {
-            engine::Engine*                   engine = nullptr;
-            std::optional<timeline::Timeline> spans;
-            ~Tracing() {
-                if (engine != nullptr) engine->setTimeline(nullptr);
+        // The spans of this generation, when they are asked for: the engine records into them for as long as it answers, this request alone.
+        std::optional<timeline::Timeline> spans;
+        order.request.apart = s.tracing;
+
+        order.check = [&] {
+            busy();
+            if (!s.engine) throw openai::Error(503, "server_error", "no model is loaded: load one in the LocalMind interface");
+            // A request that waited for its turn may find another model loaded: it is not answered by it.
+            if (!expectedModel.empty()) {
+                const std::scoped_lock lock(s.mutex);
+                if (s.engineRepository != expectedModel) throw openai::Error(409, "invalid_request_error", "the model '" + expectedModel + "' was unloaded while the request waited", "model");
             }
-            void into(trace::Recorder& recorder) const {
-                if (spans) recorder.attach(timeline::summarise(*spans));
+            // The request is whole: what can be known before the model starts is checked while the status is still free to say it.
+            if (engine::showsImages(messages) && !s.engine->acceptsImages()) throw openai::Error(400, "invalid_request_error", "the loaded model does not accept images", "messages");
+            if (const auto window = s.engine->contextWindow(); window > 0) {
+                const auto prompt = s.engine->tokenizer().encodeChat(messages, sampling.reasoningEffort, sampling.tools);
+                if (prompt.size() > window)
+                    throw openai::Error(400, "invalid_request_error", "the prompt has " + std::to_string(prompt.size()) + " tokens, more than the context window of " + std::to_string(window), "messages");
             }
-        } traced;
-        if (s.tracing) {
-            traced.engine = s.engine.get();
-            traced.engine->setTimeline(&traced.spans.emplace());
-        }
-        try {
-            stats = s.engine->generate(messages, sampling, [&](const engine::TokenEvent& event) {
-                answerReadings(s);
-                recorder.observe(s.engine->stats());
-                publish(recorder.feed(event, s.engine->tokenizer()));
-                pending += event.text;
-                std::size_t whole = pending.size();
-                for (std::size_t back = 1; back <= 3 && back <= pending.size(); ++back) {
-                    const auto byte = static_cast<unsigned char>(pending[pending.size() - back]);
-                    if ((byte & 0xC0) == 0x80) continue;
-                    const std::size_t need = byte >= 0xF0 ? 4 : byte >= 0xE0 ? 3 : byte >= 0xC0 ? 2 : 1;
-                    if (need > back) whole = pending.size() - back;
-                    break;
-                }
-                engine::TokenEvent out = event;
-                out.text               = pending.substr(0, whole);
-                pending.erase(0, whole);
-                {
-                    const std::scoped_lock lock(s.mutex);
-                    s.liveStats = s.engine->stats();
-                }
-                // The text goes to the panels for every request, the interface's own or a client's of the API.
-                if (!out.text.empty()) publish({Json::object().set("type", "token").set("requestId", traceId).set("text", out.text).set("reasoning", out.reasoning).set("call", recorder.writingCall())});
-                const bool keepGoing = sink(out, s.engine->tokenizer());
-                return keepGoing && !s.stopGeneration.load();
-            });
-        }
-        catch (...) {
-            engine::Stats failed;
-            failed.stopReason  = "error";
-            const auto closing = recorder.finish(failed);
-            traced.into(recorder);
-            remember(s, recorder, failed);
-            publish(closing);   // after the record is kept: a panel that refreshes at the end finds it
             const std::scoped_lock lock(s.mutex);
-            s.generating = false;
-            throw;
+            engine::apply(s.engineValues, sampling);
+        };
+        order.seat = [&](bool alone) {
+            {
+                const std::scoped_lock lock(s.mutex);
+                ++s.answering;
+                s.liveStats           = {};
+                s.liveTokensPerSecond = 0;
+                events                = s.generationSink;   // the phases and figures go to the panels of the interface, whoever asked
+            }
+            if (alone) followModel(s);   // not while another answer is computed
+            if (alone && order.request.apart) s.engine->setTimeline(&spans.emplace());
+            // The page chooses the id of its requests and may choose one again: its calls are named after a fresh one.
+            recorder.emplace(traceId, sampling.maxTokens, trace::Recorder::Clock{}, interface ? openai::newCompletionId() : std::string{});
+            recorder->describe(source, repositoryName(s), messages, sampling);
+            publish(recorder->begin());
+            publish(trace::Recorder::results(traceId, messages));
+        };
+        order.leave = [&] {
+            if (spans) s.engine->setTimeline(nullptr);
+            const std::scoped_lock lock(s.mutex);
+            --s.answering;
+        };
+        std::string pending;   // bytes of an unfinished UTF-8 character
+        order.request.onToken = [&](const engine::TokenEvent& event) {
+            answerReadings(s);
+            recorder->observe(s.engine->stats());
+            publish(recorder->feed(event, s.engine->tokenizer()));
+            pending += event.text;
+            std::size_t whole = pending.size();
+            for (std::size_t back = 1; back <= 3 && back <= pending.size(); ++back) {
+                const auto byte = static_cast<unsigned char>(pending[pending.size() - back]);
+                if ((byte & 0xC0) == 0x80) continue;
+                const std::size_t need = byte >= 0xF0 ? 4 : byte >= 0xE0 ? 3 : byte >= 0xC0 ? 2 : 1;
+                if (need > back) whole = pending.size() - back;
+                break;
+            }
+            engine::TokenEvent out = event;
+            out.text               = pending.substr(0, whole);
+            pending.erase(0, whole);
+            {
+                const std::scoped_lock lock(s.mutex);
+                s.liveStats = s.engine->stats();
+            }
+            // The text goes to the panels for every request, the interface's own or a client's of the API.
+            if (!out.text.empty()) publish({Json::object().set("type", "token").set("requestId", traceId).set("text", out.text).set("reasoning", out.reasoning).set("call", recorder->writingCall())});
+            const bool keepGoing = sink(out, s.engine->tokenizer());
+            return keepGoing && !stopped();
+        };
+
+        {
+            const std::scoped_lock lock(s.mutex);
+            s.orders.push_back(&order);
         }
-        const auto closing = recorder.finish(stats);
-        traced.into(recorder);
-        remember(s, recorder, stats);
-        publish(closing);
+        s.ordered.notify_all();
+        for (std::unique_lock lock(s.mutex); !s.orderDone.wait_for(lock, std::chrono::milliseconds(50), [&] { return order.done; });) {
+            if (order.held || order.seated) continue;   // the thread that serves sees that its client goes
+            lock.unlock();
+            bool               gone = false;
+            std::exception_ptr failure;
+            {
+                // A request queued behind others tells its client that the answer starts, to notice that it goes, and then leaves the queue.
+                const std::scoped_lock client(order.mutex);
+                lock.lock();
+                const bool held = order.held || order.seated;
+                lock.unlock();
+                if (!held) {
+                    try {
+                        if (start) start();
+                        gone = sampling.cancelled();
+                    }
+                    catch (...) {   // it has to leave the queue before it goes
+                        gone    = true;
+                        failure = std::current_exception();
+                    }
+                }
+            }
+            lock.lock();
+            if (!gone || order.held || order.seated) continue;
+            std::erase(s.orders, &order);
+            lock.unlock();
+            s.ordered.notify_all();
+            if (failure) std::rethrow_exception(failure);
+            engine::Stats left;
+            left.stopReason = "cancelled";
+            return left;
+        }
+        engine::Stats stats = order.stats;
+        if (!recorder) {   // refused, or gone before its turn
+            if (order.failure) std::rethrow_exception(order.failure);
+            return stats;
+        }
+        if (order.failure) stats = {}, stats.stopReason = "error";
+        const auto closing = recorder->finish(stats);
+        if (spans) recorder->attach(timeline::summarise(*spans));
+        remember(s, *recorder, stats);
+        publish(closing);   // after the record is kept: a panel that refreshes at the end finds it
+        if (order.failure) std::rethrow_exception(order.failure);
         // A generation the user stopped asks for nothing.
-        if (calls && stats.stopReason != "cancelled") *calls = recorder.readyCalls();
+        if (calls && stats.stopReason != "cancelled") *calls = recorder->readyCalls();
         const std::scoped_lock lock(s.mutex);
-        s.generating = false;
-        s.liveStats  = stats;
+        s.liveStats = stats;
         return stats;
     }
 
@@ -982,7 +1230,11 @@ namespace {
     /// Measures configurations of a local model (lm.bench). The model in memory is put away meanwhile and loaded again
     /// afterwards. `told` and `cancelled` are for a caller of its own, besides the telemetry and cancelBenchmark.
     Json runBenchmark(Services& s, const std::string& repository, const std::string& levelName, const std::vector<settings::Values>& asked, bool reference, bool optimising, bool estimateOnly,
-                      const std::function<void(double, const std::string&)>& told, const std::function<bool()>& cancelled, const Comparison* comparison = nullptr) {
+                      const std::function<void(double, const std::string&)>& told, const std::function<bool()>& cancelled, const Comparison* comparison = nullptr,
+                      const std::vector<std::string>& altering = {}) {
+        for (const auto& id : altering)
+            if (const auto* setting = settings::find(id); !setting || setting->results != settings::Results::different) throw std::invalid_argument(id + " is no setting that changes the answers");
+        if (!altering.empty() && !optimising) throw std::invalid_argument("the settings that change the answers are measured at the end of a search");
         const bool       mock = repository == mockRepository && !s.mockTokenizer.empty();
         model::ModelInfo info;
         if (!mock && !s.hub->findLocal(repository, info)) throw std::runtime_error(repository + " is not on this machine");
@@ -1018,6 +1270,8 @@ namespace {
         std::size_t searched = 1;
         for (const auto& setting : settings::all())
             if (settings::unavailable(setting, context).empty()) searched += settings::candidates(setting, context, asked.empty() ? Json() : asked.front().get("device")).size();
+        for (const auto& id : altering)
+            if (const auto& setting = *settings::find(id); settings::unavailable(setting, context).empty()) searched += settings::alternatives(setting, setting.fallback).size();
 
         // Announced before anything is loaded, from what the placement plan expects of each: an estimate, and said to be one.
         double expected = 0;
@@ -1043,17 +1297,28 @@ namespace {
             }
         } running{s};
         s.stopBenchmark  = false;
-        s.stopGeneration = true;
-        const auto tell  = [&](double fraction, const std::string& stage) {
+        const double began = util::seconds();
+        {
+            const std::scoped_lock lock(s.mutex);
+            s.benchmarkState = Json::object().set("repository", repository).set("level", levelName).set("optimise", optimising).set("expectedSeconds", expected).set("live", Json::object());
+        }
+        const auto tell = [&](double fraction, const std::string& stage) {
             {
                 const std::scoped_lock lock(s.mutex);
-                s.benchmarkState = Json::object().set("repository", repository).set("fraction", fraction).set("stage", stage).set("expectedSeconds", expected);
+                s.benchmarkState.set("fraction", fraction).set("stage", stage).set("elapsedSeconds", util::seconds() - began);
             }
             if (told) told(fraction, stage);
         };
+        const auto speeds = [&](double promptRate, double generationRate) {
+            const std::scoped_lock lock(s.mutex);
+            Json                   live = s.benchmarkState["live"];
+            if (promptRate > 0) live.set("prompt", promptRate);
+            if (generationRate > 0) live.set("generation", generationRate);
+            s.benchmarkState.set("live", std::move(live));
+        };
         tell(0, "waiting for the model to be free");
         const Wanted           wanted(s);
-        const std::scoped_lock engineLock(s.engineMutex);
+        const EngineAlone engineLock(s, true);
         std::string      previous;
         settings::Values previousValues;
         plan::Request    previousRequest;
@@ -1139,19 +1404,28 @@ namespace {
             return result;
         }
         if (optimising) {
-            bench::Session session(level, load, {tell, stop}, configurations.size() + searched);
+            bench::Session session(level, load, {tell, stop, {}, speeds}, configurations.size() + searched);
             Json           measured = Json::array();
             for (const auto& values : configurations) {   // the reference first, for the divergences
                 Json one = session.measure(values);
                 if (one.isNull()) break;
                 measured.push(std::move(one));
             }
-            Json choice = session.cancelled() ? Json() : optimise::search(session, context, asked.empty() ? settings::Values{} : asked.front(), measured);
+            optimise::Followed followed;
+            const auto         observe = [&](const Json& step) {
+                followed(step);
+                const std::scoped_lock lock(s.mutex);
+                const auto  score = [&](const char* which) { return score::of(followed.document()[which]["prompt"].asNumber(), followed.document()[which]["generation"].asNumber()); };
+                Json        search = followed.document();
+                search.set("scores", Json::object().set("first", score("first")).set("best", score("best")));
+                s.benchmarkState.set("search", std::move(search)).set("live", Json::object());   // the speeds that come next are those of another value
+            };
+            Json choice = session.cancelled() ? Json() : optimise::search(session, context, asked.empty() ? settings::Values{} : asked.front(), measured, observe, altering);
             result      = session.report(std::move(measured));
             if (!choice.isNull()) result.set("choice", std::move(choice));
         }
         else
-            result = bench::measure(configurations, level, load, {tell, stop});
+            result = bench::measure(configurations, level, load, {tell, stop, {}, speeds});
         result.set("repository", repository).set("expectedSeconds", expected).set("reference", reference);
         // Kept when something was measured; the scripted model is not this machine's business.
         const auto& measured = result["configurations"].items();
@@ -1161,6 +1435,7 @@ namespace {
                                               Json::object().set("date", date).set("context", measuredIn()).set("result", result));
             result.set("date", date).set("saved", kept);
         }
+        result.set("summary", score::summary(result));
 
         restore.now();
         if (!restoreError.empty()) result.set("restoreError", restoreError);
@@ -1175,7 +1450,8 @@ namespace {
                 .set("inventory", hw::toJson(s.inventory))
                 .set("benchmarks", benchmarksJson(s))
                 .set("machine", plan::toJson(s.machine()))
-                .set("modelsDirectory", s.hub->modelsDirectory());
+                .set("modelsDirectory", s.hub->modelsDirectory())
+                .set("opensOn", s.opensOnBenchmark ? "benchmark" : "full");
         }
         if (method == "hip") return hip::report(hip::runtime(), s.inventory);
         if (method == "cuda") return cuda::report(cuda::runtime(), s.inventory);
@@ -1215,6 +1491,7 @@ namespace {
             out.set("local", present).set("localComplete", present && local.complete).set("localDirectory", present ? local.directory : std::string{});
             return out;
         }
+        if (method == "suggest") return suggestModels(s, requestFrom(arguments));
         if (method == "download") {
             s.hub->startDownload(arguments["repository"].asString());
             return Json::object().set("started", true);
@@ -1230,7 +1507,7 @@ namespace {
             const auto             values  = valuesFrom(arguments);
             const auto             request = requestFrom(arguments);
             const Wanted           wanted(s);
-            const std::scoped_lock engineLock(s.engineMutex);
+            const EngineAlone engineLock(s);
             refuseWhileBenchmarking(s);   // one may have started while this request waited
             putAway(s);
             loadEngine(s, info, values, request);
@@ -1238,9 +1515,8 @@ namespace {
             return Json::object().set("loaded", repository).set("engine", s.engineDescription);
         }
         if (method == "unload") {
-            s.stopGeneration = true;
             const Wanted           wanted(s);
-            const std::scoped_lock engineLock(s.engineMutex);
+            const EngineAlone engineLock(s, true);
             refuseWhileBenchmarking(s);
             putAway(s);
             return Json::object().set("unloaded", true);
@@ -1254,8 +1530,10 @@ namespace {
                 auto& values = configurations.emplace_back();
                 for (const auto& assignment : assignments) values.parse(assignment);
             }
+            std::vector<std::string> altering;
+            for (const auto& id : arguments["altering"].items()) altering.push_back(id.asString());
             return runBenchmark(s, arguments["repository"].asString(), arguments["level"].asString("quick"), configurations, arguments["reference"].asBool(true),
-                                arguments["optimise"].asBool(false), method == "benchmarkEstimate", {}, {});
+                                arguments["optimise"].asBool(false), method == "benchmarkEstimate", {}, {}, nullptr, altering);
         }
         if (method == "benchmarkResults") {
             const auto       repository = arguments["repository"].asString();
@@ -1268,7 +1546,9 @@ namespace {
             auto       all    = kept;
             all.insert(all.end(), paired.begin(), paired.end());
             now.set("runtimes", records::runtimesOf(all, runtimeVersion));
-            return Json::object().set("repository", repository).set("records", records::withStaleness(kept, now)).set("paired", records::withStaleness(paired, now));
+            Json told = Json::array();
+            for (const auto& record : records::withStaleness(kept, now).items()) told.push(Json(record).set("summary", score::summary(record["result"])));
+            return Json::object().set("repository", repository).set("records", std::move(told)).set("paired", records::withStaleness(paired, now));
         }
         if (method == "cancelBenchmark") {
             s.stopBenchmark = true;
@@ -1312,8 +1592,9 @@ namespace {
             s.history.clear();
             return Json::object().set("cleared", true);
         }
-        if (method == "stop") {
-            s.stopGeneration = true;
+        if (method == "stop") {   // the requests of the interface; those of the clients of the API only when there is no other
+            const std::scoped_lock lock(s.mutex);
+            ++(s.interfaceRequests > 0 ? s.stopsOfInterface : s.stops);
             return Json::object().set("stopping", true);
         }
         if (method == "builtinTools") {
@@ -1427,7 +1708,7 @@ namespace {
                 if (!s.benchmarkState.isNull()) document.set("benchmark", s.benchmarkState);
                 if (s.benchFraction >= 0) document.set("bench", Json::object().set("fraction", s.benchFraction).set("stage", s.benchStage));
                 Json engineState = Json::object();
-                engineState.set("repository", s.engineRepository).set("generating", s.generating);
+                engineState.set("repository", s.engineRepository).set("generating", s.answering > 0);
                 if (s.engineFraction >= 0) engineState.set("loading", Json::object().set("fraction", s.engineFraction).set("stage", s.engineStage));
                 if (!s.engineRepository.empty()) engineState.set("stats", engine::toJson(s.liveStats)).set("description", s.engineDescription);
                 document.set("engine", std::move(engineState));
@@ -1779,7 +2060,7 @@ void quiesce() {
         services->sink           = nullptr;
         services->generationSink = nullptr;
     }
-    services->stopGeneration = true;
+    ++services->stops;
     services->wake.notify_all();
     services->queued.notify_all();
 }
@@ -1841,7 +2122,7 @@ std::string benchmark(const BenchmarkOptions& options, const std::function<void(
                                         {.pairs = options.pairs, .traceSecond = options.traceOverhead, .withImage = options.withImage, .fixedRoutes = options.fixedRoutes}};
             return runBenchmark(*services, options.repository, options.level, configurations, false, false, false, progress, cancelled, &comparison).dump();
         }
-        return runBenchmark(*services, options.repository, options.level, configurations, options.reference, options.optimise, false, progress, cancelled).dump();
+        return runBenchmark(*services, options.repository, options.level, configurations, options.reference, options.optimise, false, progress, cancelled, nullptr, options.altering).dump();
     }
     catch (const std::exception& e) {
         return Json::object().set("error", e.what()).dump();
@@ -1887,6 +2168,7 @@ void start(const Options& options) {
     s.apiToken = options.apiToken;
     s.remote   = options.remote;
     s.hub = std::make_unique<hub::Hub>(models);
+    s.opensOnBenchmark = options.opensOnBenchmark;
     if (!options.mockTokenizer.empty()) {   // a scripted model, loaded from the start
         s.mockTokenizer     = options.mockTokenizer;
         s.engine            = engine::loadMock(options.mockTokenizer);
@@ -1922,6 +2204,7 @@ void start(const Options& options) {
                 job();
             }
         });
+    s.server    = std::thread([&s] { serveLoop(s); });
     s.telemetry = std::thread([&s] { telemetryLoop(s); });
     s.warmer    = std::thread([&s] { warmLoop(s); });
 }
@@ -1935,20 +2218,22 @@ void stop() {
         services->generationSink = nullptr;
     }
     services->shuttingDown   = true;
-    services->stopGeneration = true;
+    ++services->stops;
     {   // the requests of the API in flight leave (their generations stop at the next token) before anything is destroyed
         std::unique_lock lock(services->mutex);
         services->httpIdle.wait(lock, [&] { return services->httpActive == 0; });
     }
     {
         const Wanted           wanted(*services);
-        const std::scoped_lock engineLock(services->engineMutex);   // waits for a generation in progress
+        const EngineAlone      engineLock(*services);   // waits for the generations in progress
         saveProfile(*services);
         services->engine.reset();
     }
     services->wake.notify_all();
     services->queued.notify_all();
     for (auto& worker : services->workers) worker.join();
+    services->ordered.notify_all();
+    services->server.join();
     services->telemetry.join();
     services->warmer.join();
     services.reset();

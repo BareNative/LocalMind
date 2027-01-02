@@ -118,6 +118,8 @@ struct Choice {
 /// the next one that does; else the first candidate the model fits on. `candidates` must not be empty.
 Choice choose(const model::ModelInfo& model, const std::vector<Machine>& candidates, const Request& request = {});
 
+/// "fluent", "usable", "slow" or "impractical".
+const char* nameOf(Verdict verdict);
 Json toJson(const Machine& machine);
 Json toJson(const Plan& plan);
 

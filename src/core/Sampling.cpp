@@ -13,6 +13,7 @@ module;
 #include <chrono>
 #include <cmath>
 #include <cstdint>
+#include <exception>
 #include <functional>
 #include <optional>
 #include <random>
@@ -31,6 +32,21 @@ namespace lm::engine {
 
 void Engine::setThreads(unsigned count) {
     kernels::setThreads(count);
+}
+
+void Engine::serve(Desk& desk) {
+    while (Request* const request = desk.waiting()) {
+        desk.taken();
+        Stats              stats;
+        std::exception_ptr failure;
+        try {
+            stats = generate(request->messages, request->options, request->onToken);
+        }
+        catch (...) {
+            failure = std::current_exception();
+        }
+        desk.answered(*request, stats, failure);
+    }
 }
 
 PromptThreads::PromptThreads(unsigned count) {
@@ -108,6 +124,7 @@ Json inUse(const LoadOptions& options, const Engine& engine) {
     if (const auto api = engine.description()["backend"].asString(); compute::nameOf(compute::apiNamed(api)) == api) actual.deviceApi = compute::apiNamed(api);
     actual.rowsPerGroup = static_cast<std::uint32_t>(engine.description()["rowsPerGroup"].asInt(actual.rowsPerGroup));
     if (const auto paired = engine.description()["pairedExperts"]; paired.isBool()) actual.pairedExperts = paired.asBool();
+    if (const auto whole = engine.description()["wholeTrunk"]; whole.isBool()) actual.wholeTrunk = whole.asBool();
     if (const auto six = engine.description()["sixBitTrunk"]; six.isBool()) actual.sixBitTrunk = six.asBool();
     for (std::size_t m = 0; m < std::size(missingExpertsNames); ++m)
         if (engine.description()["missingExperts"].asString() == missingExpertsNames[m]) actual.missingExperts = static_cast<MissingExperts>(m);

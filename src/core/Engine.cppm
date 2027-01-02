@@ -11,6 +11,7 @@ module;
 #include <algorithm>
 #include <cstddef>
 #include <cstdint>
+#include <exception>
 #include <functional>
 #include <memory>
 #include <optional>
@@ -86,7 +87,7 @@ struct LoadOptions {
     /// unless it is asked; LocalMind asks for it when nobody chose (docs/adr/0152).
     bool wholeTrunk = false;
     /// With wholeTrunk, hold these matrices on six bits per weight instead of a byte (docs/adr/0173): faster again, and rounded more. The CPU ignores it, and so does a device without such products.
-    /// Without a value, where the device also reads a prompt with them by matrix units: the products of a few tokens would take longer than those of a byte. LocalMind leaves it so when nobody chose (docs/adr/0175).
+    /// Without a value, where the device prefers them (compute::Device::prefersWhole6()). LocalMind leaves it so when nobody chose (docs/adr/0175, 0204).
     std::optional<bool> sixBitTrunk = false;
     /// Decode the weights of the experts of a prompt several at a time where the device can (compute::Device::pairExperts()): the same bits.
     /// Without a value, the faster way, measured on the device at load.
@@ -269,10 +270,57 @@ public:
     /// without a drafter or before any token was fed.
     virtual std::vector<std::int32_t> draft(std::int32_t /*next*/) { return {}; }
 
+    /// How many conversations the engine holds at once. Everything else in this interface is about the one in use: number 0 until
+    /// useConversation() names another. One that is alone has all the room there is (docs/adr/0197).
+    virtual std::size_t mostConversations() const { return 1; }
+    /// Opens one more, empty, and returns its number; none when the engine holds as many as it can. The one in use stays in use.
+    virtual std::optional<std::size_t> openConversation() { return std::nullopt; }
+    /// The one in use waits as it is, and `number` goes on from where it was left. To call between two tokens.
+    virtual void useConversation(std::size_t number) {
+        if (number != 0) throw std::runtime_error("this engine holds one conversation");
+    }
+    /// Forgets a conversation that is not in use, and gives its room to the others.
+    virtual void closeConversation(std::size_t /*number*/) { throw std::runtime_error("this engine holds one conversation"); }
+
+    /// Tokens that a conversation reads next.
+    struct Feeding {
+        std::size_t                   conversation = 0;
+        std::span<const std::int32_t> tokens;
+    };
+    /// Feeds several conversations in one pass, which reads the weights once for all of them: `after` receives the logits after each token, in
+    /// the order of `feedings`, those its conversation gives alone. False, and nothing was read, when they have to go one after the other.
+    virtual bool forwardTogether(std::span<const Feeding> /*feedings*/, std::vector<std::vector<float>>& /*after*/) { return false; }
+    /// rollBack() of one of these conversations. Allowed once for each, before anything else changes a state.
+    virtual void rollBackOf(std::size_t /*conversation*/, std::size_t /*kept*/) { throw std::runtime_error("there is nothing to take back"); }
+
     /// Runs a conversation: tokenises `messages`, feeds the prompt, samples until end of sequence or `maxTokens`.
     /// `onToken` returns false to stop. What the prompt shares with the conversation so far is not fed again
     /// (see resumePoint); the result is the one a full reading gives.
     virtual Stats generate(const std::vector<ChatMessage>& messages, const SamplingOptions& options, const std::function<bool(const TokenEvent&)>& onToken) = 0;
+
+    /// What generate() is asked, for serve(). It lives until it is answered.
+    struct Request {
+        std::vector<ChatMessage>               messages;
+        SamplingOptions                        options;
+        std::function<bool(const TokenEvent&)> onToken;
+        bool                                   apart = false;   // answered alone, whatever the engine could do
+        std::vector<std::int32_t>              prompt;          // the engine's: its tokens, once it has looked at it
+    };
+    /// Where serve() finds the requests and tells what became of them, all from the thread that serves.
+    class Desk {
+    public:
+        virtual ~Desk() = default;
+        /// The next request, which stays there; null when none waits.
+        virtual Request* waiting() = 0;
+        /// The one waiting() gave is being answered.
+        virtual void taken() = 0;
+        /// A request is answered, or `failure` says why it could not be.
+        virtual void answered(Request& request, const Stats& stats, std::exception_ptr failure) = 0;
+    };
+    /// Answers the requests of the desk, those that come meanwhile included, until none is left. Each answer is the one generate() gives; where
+    /// the device gains by it, several are computed together, and the prompt of a newcomer is read in pieces between which the others go on
+    /// (docs/adr/0199).
+    virtual void serve(Desk& desk);
 
     /// Records the spans of what the engine does into `timeline` until it is given another or none; null: none, the default.
     /// What is computed does not change. To call while nothing is generated; the timeline outlives its use.

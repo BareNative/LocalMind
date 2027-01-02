@@ -382,6 +382,9 @@ public:
     /// products are those of lm::kernels::matvecQuant up to the order of the sums.
     /// The same with six bits per weight (lm::kernels::packWhole6): a quarter less to read, for other weights than the published ones.
     virtual bool     takesWhole6() const { return false; }
+    /// Whether the trunk takes six bits when nobody chose: by default, where a prompt is read with them by matrix units too. It depends on what the
+    /// device declares, never on a time, since the answers depend on it (docs/adr/0175, 0204).
+    virtual bool     prefersWhole6() const { return takesWhole6() && productRows(3) != 0; }
     virtual MatrixId addMatrixWhole6(const std::uint8_t* /*low*/, const std::uint8_t* /*high*/, const std::uint8_t* /*scales*/, std::size_t, std::size_t) { throw std::runtime_error("this device has no products of whole numbers on six bits"); }
     virtual MatrixId addMatrixBlocks(BlockFormat format, const std::uint8_t* blocks, std::size_t rows, std::size_t columns) = 0;
     /// Runs the products in one submission and waits for their results.
@@ -477,6 +480,11 @@ public:
     virtual std::uint32_t productRows(int) const { return 0; }
     /// Has them take the most rows, or the fewest, in the programs recorded from now on, whatever was measured.
     virtual void          tallProducts(bool) {}
+    /// The most tokens that such a workgroup takes together, 32 or 64, for the formats of productRows(): measured and identical in the same way
+    /// (docs/adr/0196). 0: no such products.
+    virtual std::uint32_t productTokens(int) const { return 0; }
+    /// Has them take the most tokens, or the fewest, in the programs recorded from now on, whatever was measured.
+    virtual void          wideProducts(bool) {}
     /// How many attentions side by side (Program::sparseAttend) it takes for the device to weigh their values for four heads at a time: the same bits,
     /// faster when enough of them fill the device (docs/adr/0166). 0: it has no such way.
     virtual std::uint32_t fourHeadsFrom() const { return 0; }

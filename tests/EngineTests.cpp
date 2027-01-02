@@ -22,6 +22,7 @@
 #include <limits>
 #include <memory>
 #include <random>
+#include <span>
 #include <stdexcept>
 #include <string>
 #include <system_error>
@@ -46,6 +47,7 @@ using namespace webfront::bdd;
 
 #include "Adapters.hpp"
 #include "EngineOnAdapter.hpp"
+#include "ConversationChecks.hpp"
 
 namespace {
 
@@ -652,6 +654,17 @@ const Scenario tinyRollBack{"Tokens read together can be taken back", [] {
     });
 }};
 
+const Scenario heldConversations{"The engine holds several conversations, and each goes on as if it were alone", [] {
+    given("a synthetic checkpoint with its drafter and three texts", [&] {
+        then("reading them in turns changes nothing to what each one gives", [&] {
+            const tiny::Checkpoint  checkpoint;
+            lm::engine::LoadOptions options;
+            options.drafter = true;
+            conversationsInTurns(*loadAsAsked(checkpoint.info(), options));
+        });
+    });
+}};
+
 const Scenario largestLogit{"The most likely token is the first of the largest logits", [] {
     given("logits of every length around the lanes of the search, with ties, negative values and some that are not numbers", [&] {
         then("its place is the one a search from first to last gives", [&] {
@@ -1138,10 +1151,14 @@ const Scenario sixBitTrunk{"The trunk on six bits on a GPU", [] {
                     six->reset();
                     expect(difference(byte->forwardMany(ids), six->forwardMany(ids)) < 2e-3, "and with every token in one pass");
                     expect(after["sixBitTrunk"].asBool(false) && !before["sixBitTrunk"].asBool(true), "the engine says which");
+                    expect(before["wholeTrunk"].asBool(false), "and that it rounds them at all");
+                    lm::engine::LoadOptions alone = options;
+                    alone.gpu = -1;   // the processor has no such product
+                    expect(!lm::engine::inUse(alone, *loadAsAsked(info, alone))["wholeTrunk"].asBool(true), "what was asked for and did not happen is not said to be in use");
                     options.sixBitTrunk.reset();
                     const auto chosen = loadAsAsked(info, options);
                     const auto told   = chosen->description();
-                    const bool reads  = told["promptProductRows"]["whole6"].asInt() > 0;
+                    const bool reads  = told["promptProductRows"]["whole6"].asInt() > 0 || gpu.api == lm::compute::Api::cuda;
                     std::printf("%s: six bits when nobody chose: %s\n", gpu.name.c_str(), reads ? "yes" : "no");
                     expect(told["sixBitTrunk"].asBool(!reads) == reads && told["matrixBytes"].asInt() == (reads ? after : before)["matrixBytes"].asInt(), "when nobody chose, only where a prompt is read that way too");
                     expect(lm::engine::inUse(options, *chosen)["sixBitTrunk"].asString() == (reads ? "on" : "off"), "and the settings in use say so");

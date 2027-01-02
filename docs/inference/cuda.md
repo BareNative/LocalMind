@@ -82,10 +82,25 @@ choisis sur la RTX 4060 Ti, sous Windows, au quantile à 5 % de 57 lancements (u
 
 Les deux grandes matrices par tuiles de 8 × 4 ont varié de 3 à 7 ms d'une passe à l'autre.
 
+### Matrices arrondies et passes de plusieurs jetons
+
+`cuda/tiles.cu` calcule aussi les matrices BF16 du tronc arrondies sur un octet ou sur six bits ([ADR 0204](../adr/0204-calculer-les-matrices-arrondies-par-cuda.md)), et lit une
+fois les poids pour deux à huit jetons, quel que soit leur format. « Speed of the steps of a GPU program », matrice de 9216 × 3072, RTX 4060 Ti, Windows, le
+1er janvier 2027, temps d'un produit :
+
+| Poids | 1 jeton | 2 jetons | 4 jetons | 8 jetons |
+|---|---:|---:|---:|---:|
+| BF16 | 209 µs | 210 µs | 212 µs | 366 µs |
+| Un octet | 109 µs | 112 µs | 116 µs | 146 µs |
+| Six bits | 86 µs | 128 µs | 135 µs | 188 µs |
+
+À huit jetons, BF16 prend 219 µs par Direct3D 12 sur la même carte : la cause de l'écart n'a pas été trouvée, et dérouler les boucles de la tuile n'y change rien.
+
 ## Couverture
 
 | Opération | CUDA | Écart au processeur, sur la RTX 4060 Ti |
 |---|---|---|
+| Matrices du tronc arrondies sur un octet ou six bits | oui | les bits de BF16 sur les mêmes poids |
 | Produits BF16 | oui | au plus 1,9e-5 |
 | Produits FP8 | oui | les bits de BF16 sur les mêmes poids |
 | Produits GGUF (`q8_0`, `q6_k`, `q4_k`) | oui | au plus 3,8e-7, relatif |

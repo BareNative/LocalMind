@@ -59,6 +59,8 @@ src/core/            le cœur, en modules C++23 (aucun en-tête propre ; les en-
   Paired.cppm          lm.paired    rapports par paire, intervalle et verdict d'une comparaison A/B (docs/inference/mesures.md)
   Quality.cppm         lm.quality    ce que deux configurations calculent sur les mêmes jetons d'un travail figé, contre des marges (docs/inference/qualite.md, ADR 0103)
   Optimise.cppm        lm.optimise  recherche des réglages les plus rapides, un à la fois ; quand un choix mesuré s'applique (ADR 0032)
+  Score.cppm           lm.score     score d'une machine avec un modèle, et meilleures configurations d'une recherche (ADR 0201)
+  Suggest.cppm         lm.suggest   modèles proposés au téléchargement, classés pour la machine (ADR 0202)
   BenchmarkRecords.cppm lm.records   résultats gardés par modèle, avec ce sur quoi ils ont été mesurés ; ce qui est périmé
   Model.cppm           lm.model      dépôts : fichiers, en-têtes safetensors, architecture, classes de poids
   Hub.cppm             lm.hub        Hugging Face : recherche, inspection distante, téléchargements
@@ -84,6 +86,8 @@ src/app/
 ui/                  interface (HTML, CSS, JavaScript sans dépendance), embarquée dans l'exécutable
   benchmark.js         lancement du benchmark, avancement, graphiques de comparaison et effet de chaque réglage seul (ADR 0034)
   settings.js          panneau des réglages : chacun sur la partie de la machine qu'il touche, automatique ou à la main (ADR 0033)
+  lab.js, lab.css      mode banc d'essai, sur lequel l'application s'ouvre sans option : machine dessinée, essais en direct, score, podium, modèles conseillés (ADR 0203)
+  parts.js, emblems.js (et .css)  dessins des composants et des boîtiers ; médailles des technologies et des réglages
   machine.js, icons.svg  vue illustrée de la machine : composants, bus, chiffres en direct (les illustrations servent aussi aux panneaux)
   panels.js              panneaux de suivi d'une requête (raisonnement, moteur, outils), détachables dans leur fenêtre
   model.js               panneau « Modèle » : experts employés par chaque token, couche par couche, et norme de chaque flux du résiduel (ADR 0094)
@@ -251,8 +255,12 @@ n'est lue qu'au premier prompt qui montre une image. Ses poids restent en mémoi
 y sont calculés, les poids passant par un tampon fixe (ADR 0026), soit environ 12 s pour une image de 1024 × 768 sur une Radeon
 AI PRO R9700 ; sans GPU, le CPU la calcule, en deux minutes et demie environ sur un Ryzen 9 3900X.
 
-Limites actuelles : images pour Mistral 5 seulement ; une seule conversation est gardée « vivante »
-(les autres ne reprennent que de leur préfixe).
+**Plusieurs conversations.** Le moteur de Mistral 5 peut en tenir quatre, dont une en service (`openConversation`, `useConversation`, `closeConversation`, ADR 0197).
+Leurs états prennent des places déjà réservées : une conversation seule les garde toutes. Une passe peut porter des jetons de chacune (`forwardTogether`, ADR 0198).
+Un seul fil, `serveLoop` dans `Api.cpp`, tient le moteur et répond aux demandes : `Engine::serve` les prend à un comptoir (`Desk`), plusieurs à la fois quand la carte le permet,
+et lit un long prompt par morceaux entre lesquels les autres réponses continuent (ADR 0199). Ce qui veut le moteur pour soi, comme un chargement, passe par `EngineAlone`.
+
+Limites actuelles : images pour Mistral 5 seulement.
 
 Où part le temps avec le GPU (Radeon AI PRO R9700, par token) : experts routés 28 ms, mixers GDP 20 ms, experts
 partagés et FFN 15 ms, tête 8 ms, attention sparse 4 ms. Les produits du tronc lisent environ 160 Go/s de poids.

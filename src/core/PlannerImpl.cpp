@@ -204,8 +204,8 @@ void apply(const settings::Values& values, Request& request) {
     request.deviceDrafts = (!api.isString() || api.str() == "auto" || api.str() == "vulkan") && !(missing.isString() && missing.str() == "processor") && values.get("devicePrograms").asBool(true) &&
                            !values.get("integerExperts").asBool(false);
     if (const auto v = values.get("expertRamGiB"); v.isNumber()) request.arenaLimitBytes = static_cast<std::uint64_t>(std::clamp(v.asNumber(), 0.0, 1.0e6) * static_cast<double>(std::uint64_t{1} << 30));
-    // Vulkan and Metal have these products. What the device chooses by itself is counted at the larger of the two sizes.
-    const bool rounds       = (!api.isString() || api.str() == "auto" || api.str() == "vulkan" || api.str() == "metal") && values.get("wholeTrunk").asBool(settings::defaultWholeTrunk);
+    // Vulkan, Metal and CUDA have these products. What the device chooses by itself is counted at the larger of the two sizes.
+    const bool rounds       = (!api.isString() || api.str() == "auto" || api.str() == "vulkan" || api.str() == "metal" || api.str() == "cuda") && values.get("wholeTrunk").asBool(settings::defaultWholeTrunk);
     const auto six          = values.get("sixBitTrunk");
     request.deviceTrunkBits = !rounds ? 0 : six.isString() && six.str() == "on" ? 6 : 8;
     request.trainedQuantization = values.get("fp8Emulation").asBool(request.trainedQuantization);
@@ -616,13 +616,14 @@ Json toJson(const Machine& m) {
         .set("assumptions", m.assumptions);
 }
 
+const char* nameOf(Verdict verdict) { return verdict == Verdict::fluent ? "fluent" : verdict == Verdict::usable ? "usable" : verdict == Verdict::slow ? "slow" : "impractical"; }
+
 Json toJson(const Plan& plan) {
     Json allocations = Json::array();
     for (const auto& a : plan.allocations)
         allocations.push(Json::object().set("what", a.what).set("tier", a.tier == Tier::vram ? "vram" : a.tier == Tier::ram ? "ram" : "ssd").set("bytes", a.bytes).set("note", a.note));
     Json notes = Json::array();
     for (const auto& n : plan.notes) notes.push(n);
-    const char* verdict = plan.verdict == Verdict::fluent ? "fluent" : plan.verdict == Verdict::usable ? "usable" : plan.verdict == Verdict::slow ? "slow" : "impractical";
     return Json::object()
         .set("allocations", std::move(allocations))
         .set("vramBytes", plan.vramBytes)
@@ -646,7 +647,7 @@ Json toJson(const Plan& plan) {
         .set("drafter", plan.drafter)
         .set("deviceUnusable", plan.deviceUnusable)
         .set("fits", plan.fits)
-        .set("verdict", verdict)
+        .set("verdict", nameOf(plan.verdict))
         .set("notes", std::move(notes));
 }
 

@@ -15,17 +15,26 @@ LLM: Embedded in the executable with the other files of ui/
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>LocalMind</title>
 <link rel="stylesheet" href="/style.css">
+<link rel="stylesheet" href="/parts.css">
+<link rel="stylesheet" href="/emblems.css">
+<link rel="stylesheet" href="/lab.css">
 <script src="/WebFront.js"></script>
 <script type="module" src="/app.js"></script>
 </head>
 <body>
 <header class="top">
   <div class="brand"><span class="mark"></span><h1>LocalMind</h1><span id="version" class="dim"></span></div>
+  <nav class="views" aria-label="Affichage">
+    <button id="view-lab" aria-pressed="false">Banc d'essai</button>
+    <button id="view-full" aria-pressed="false">Conversation et réglages</button>
+  </nav>
   <div id="host" class="dim"></div>
   <div id="link" class="pill">connexion…</div>
 </header>
 
 <main>
+  <section id="lab" aria-label="Banc d'essai"></section>
+
   <section id="machine">
     <div class="section-head">
       <h2>Machine</h2>

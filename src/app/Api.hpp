@@ -24,6 +24,7 @@ struct Options {
     std::string apiToken;          // the bearer token the HTTP API requires; empty: none (only for a server that listens on this machine alone)
     bool        remote = false;    // the server listens beyond this machine: the Host header is not checked, the token is required
     std::string toolsDirectory;    // the folder the built-in file tools see; empty: only the date is offered (docs/adr/0012)
+    bool        opensOnBenchmark = false;   // the interface opens on its benchmark mode (docs/adr/0203)
 };
 
 /// Starts the services: hardware inventory, telemetry sampling, worker threads. Throws when the options cannot be served.
@@ -91,18 +92,21 @@ ModelCloud modelCloud(double layer, double opened, double serial);
 /// Runs `method` with its JSON `arguments` on a worker thread and hands the JSON result to `done`
 /// ({"error": "..."} on failure). Never blocks the caller: network and disk work happen on the worker.
 ///
-///   hardware                                   inventory, benchmark results, planner view of the machine
+///   hardware                                   inventory, benchmark results, planner view of the machine; opensOn: "benchmark" or "full", the view to start with
 ///   bench                                      runs the throughput probes (memory, PCIe, SSD) and stores them
 ///   search    {query, author}                  repositories of the hub
 ///   local                                      models on this machine, each with its placement plan
 ///   inspect   {repository, contextTokens, drafter, vision}
 ///                                              repository content and placement, here and on reference machines
+///   suggest   {contextTokens, drafter}         the models proposed for this machine, the best suited first (lm.suggest, docs/adr/0202):
+///                                              {models: [...], missing: how many the hub said nothing of}
 ///   download  {repository}   /   cancel {repository}
 ///   settings  {repository}                     every setting of speed and memory: {settings: [{id, label, type, results, default,
 ///                                              choices, reload, ..., unavailable, manual, value, source, why, effects,
 ///                                              unmeasured, pendingReload}], inUse: {id: value}, loaded, devices, memory, warnings}
 ///   setSetting {repository, id, value | assignment: "id=value"}   chooses a setting by hand for a model, kept in the data directory; "auto" or
-///                                              null goes back to automatic, {repository, reset: true} does for all. Those that
+///                                              null goes back to automatic, {repository, reset: true} does for all, {repository,
+///                                              values: {id: value}} makes those the only ones chosen by hand. Those that
 ///                                              need no load apply at once. Returns what `settings` does
 ///   load      {repository, contextTokens, drafter, settings: {id: value}}
 ///                                              loads a local model in the engine (one at a time) with the settings chosen; the
@@ -125,17 +129,24 @@ ModelCloud modelCloud(double layer, double opened, double serial);
 ///   history   {includeText}                   the last requests (timeline, prompt tokens reused, cache samples, result), oldest first;
 ///                                              the conversations are left out unless includeText is true
 ///   exportHistory {includeText}                the same as JSON lines: {jsonl, count}. Memory only, never written to disk by LocalMind
-///   benchmark {repository, level: "quick"|"thorough", configurations: [{id: value}], assignments: ["id=value"], reference, optimise}
+///   benchmark {repository, level: "quick"|"thorough", configurations: [{id: value}], assignments: ["id=value"], reference, optimise, altering: [id]}
 ///                                              measures each configuration with a fixed set of prompts, after the reference one
 ///                                              (CPU, no multi-token prediction) unless reference is false; progress comes with
-///                                              the telemetry ({benchmark: {repository, fraction, stage, expectedSeconds}}). The
+///                                              the telemetry ({benchmark: {repository, level, optimise, fraction, stage,
+///                                              elapsedSeconds, expectedSeconds, live: {prompt, generation} (tokens per second of what
+///                                              is being measured, as far as it is known), search (lm.optimise, Followed: what is
+///                                              tried, what came out, the speeds and the scores of what is
+///                                              kept)}}). The
 ///                                              loaded model is put away meanwhile and requests are refused. With optimise, the
 ///                                              fastest settings are searched and kept as `choice`, which later loads apply under
-///                                              what they ask; `settings` then says which values come from it (`measured`)
+///                                              what they ask; `settings` then says which values come from it (`measured`).
+///                                              `altering` names settings that change the answers, to measure them too: they come
+///                                              back as `choice.offers` with their cost, and are never kept
 ///   benchmarkEstimate {same as benchmark}      {expectedSeconds, configurations}: what it would take, an estimate, nothing runs
 ///   cancelBenchmark
 ///   benchmarkResults {repository}              the kept results of a model, the oldest first, each with `stale`: why it no longer
 ///                                              applies ("machine", "driver", "model", "version", "prompts"); empty: it does
+///                                              and `summary` (lm.score): the score, and the best configurations
 ///   clearHistory
 ///   stop                                       interrupts the generation in progress
 ///   builtinTools                               {enabled, directory, definitions}: the functions LocalMind can run; none
@@ -230,6 +241,7 @@ struct BenchmarkOptions {
     std::vector<std::string> settings;    // "id=value"; none: what LocalMind would do
     bool                     reference = true;
     bool                     optimise  = false;   // search the fastest settings (lm.optimise); `settings` are then held fixed
+    std::vector<std::string> altering;            // ids of settings that change the answers, measured at the end of the search and never kept
     // The paired protocol (docs/inference/mesures.md), when `against` is not empty or `traceOverhead`: `settings` are the
     // first arm, the same changed by `against` the second.
     std::vector<std::string> against;

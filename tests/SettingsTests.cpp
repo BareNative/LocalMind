@@ -135,6 +135,48 @@ const Scenario availability{"A setting says why it cannot act", [] {
     });
 }};
 
+const Scenario costs{"A setting that changes the answers says what each of its values costs in fidelity", [] {
+    given("the list of settings", [&] {
+        then("those alone have costs, for values of theirs, with where they were measured", [&] {
+            for (const auto& setting : settings::all()) {
+                expect((setting.results == settings::Results::different) == !setting.costs.empty(), (std::string(setting.id) + ": a cost if and only if the answers change").c_str());
+                for (const auto& cost : setting.costs)
+                    expect(settings::checked(setting, cost.value).dump() == cost.value.dump() && cost.changed > 0 && cost.changed < 1 && !cost.source.empty(), (std::string(setting.id) + ": a share, and its source").c_str());
+            }
+        });
+        then("their other values are only given on request, and the automatic search has none", [&] {
+            const auto& integer = *settings::find("integerExperts");
+            const auto& six     = *settings::find("sixBitTrunk");
+            expect(settings::candidates(integer, {.gpu = true}).empty() && settings::alternatives(*settings::find("prefetch"), true).empty(), "each list is for its own settings");
+            const auto other = settings::alternatives(integer, false);
+            expect(other.size() == 1 && other.front().asBool(false), "the value that is not in use");
+            const auto bits = settings::alternatives(six, "on");
+            expect(bits.size() == 1 && bits.front().asString() == "off", "auto is no value to measure");
+            expect(settings::costOf(integer, true) != nullptr && settings::costOf(integer, false) == nullptr, "the arithmetic of the model costs nothing");
+            const auto& whole = *settings::find("wholeTrunk");
+            const auto  used  = [](const char* bits) { return Json::object().set("wholeTrunk", true).set("sixBitTrunk", bits); };
+            expect(settings::costOf(whole, true, used("on"))->changed == settings::costOf(six, "on")->changed && settings::costOf(whole, true, used("off"))->changed == settings::costOf(whole, true)->changed,
+                   "what ran counts, when a setting that builds on it went further");
+            expect(settings::costOf(whole, false, Json::object().set("sixBitTrunk", "off")) == nullptr, "which does nothing once the first is off");
+        });
+    });
+    given("a configuration chosen at once", [&] {
+        then("it is refused when one of its values cannot act with the others", [&] {
+            settings::Values chosen;
+            chosen.parse("mtp=off");
+            chosen.parse("threads=4");
+            expect(settings::refusal(chosen, {.gpu = true}).empty(), "these can");
+            chosen.parse("draftTokens=2");
+            expect(settings::refusal(chosen, {.gpu = true}).find("Longueur du brouillon") != std::string::npos, "the one that cannot is named");
+            settings::Values processor;
+            processor.parse("device=cpu");
+            expect(settings::refusal(processor, {.gpu = true}).empty(), "the processor can be chosen");
+            processor.parse("wholeTrunk=on");
+            expect(!settings::refusal(processor, {.gpu = true}).empty(), "but not with what only acts on a GPU, even where there is one");
+        });
+    });
+}};
+
 const Scenario identicalResults{"The settings declared identical keep the ids of a generation", [] {
     given("a synthetic checkpoint read on the CPU", [&] {
         then("another value of each of them, one at a time, generates the same ids", [&] {

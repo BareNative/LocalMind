@@ -36,6 +36,7 @@ struct Traits {
     bool          sharedMemory = false;   // allocateShared() gives some
     bool          manyVectors  = false;   // matmatBf16, which the encoder then uses too, and matmatFp8, by tiles of tileRows x tileVectors, those of its kernels
     bool          wholeNumbers = false;   // matvecWhole8, matvecWhole6 and, with sharedVectors, sharedWhole8 and sharedWhole6
+    bool          sixBitsFirst = false;   // with them, six bits per weight unless someone chose otherwise (Device::prefersWhole6)
     std::uint32_t mostDown     = UINT32_MAX;   // workgroups of a launch along its second axis
 
     std::uint32_t tileRows = 8, tileVectors = 4;

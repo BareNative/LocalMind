@@ -8,7 +8,7 @@ if(NOT CMAKE_BUILD_TYPE AND NOT CMAKE_CONFIGURATION_TYPES)
     set(CMAKE_BUILD_TYPE Release CACHE STRING "Build type" FORCE)
 endif()
 
-project(LocalMind VERSION 0.6.0 LANGUAGES CXX)
+project(LocalMind VERSION 0.7.0 LANGUAGES CXX)
 
 list(APPEND CMAKE_MODULE_PATH "${CMAKE_CURRENT_SOURCE_DIR}/cmake")
 include(Cppmcache)
@@ -110,6 +110,8 @@ target_sources(localmind_core
         src/core/BenchmarkRecords.cppm
         src/core/Quality.cppm
         src/core/Optimise.cppm
+        src/core/Score.cppm
+        src/core/Suggest.cppm
         src/core/ReadBench.cppm
         src/core/ReadCaps.cppm
         src/core/ReadSchedule.cppm
@@ -280,6 +282,8 @@ if(LOCALMIND_BUILD_TESTS)
         tests/BenchmarkTests.cpp
         tests/QualityTests.cpp
         tests/OptimiseTests.cpp
+        tests/ScoreTests.cpp
+        tests/SuggestTests.cpp
         tests/TokenizerTests.cpp
         tests/ImageTests.cpp
         tests/VisionTests.cpp

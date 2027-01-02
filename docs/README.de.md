@@ -40,6 +40,10 @@ Geschrieben in C++23 (Module), mit [WebFront](https://github.com/ambroise-lecler
 
 Die Oberfläche ist derzeit auf Französisch.
 
+**Der Benchmark-Modus**: Ohne Optionen geöffnet, zeigt LocalMind, was die Maschine leistet. Es probiert seine Optimierungen nacheinander aus, vergibt eine Punktzahl und ordnet die besten Konfigurationen zur Auswahl. Was die Antworten weniger originalgetreu macht, wird getrennt gemessen, nennt den Anteil der geänderten Tokens und schaltet sich nie von selbst ein. Danach schlägt es die Modelle und Quantisierungen vor, die zur Maschine passen.
+
+![Benchmark-Modus: die gezeichnete Maschine, die geprüfte Optimierung gegen die aktuelle und die vorläufige Rangliste (Beispielwerte)](images/benchmark.png)
+
 **Die Maschine**: Komponenten, Busse und gemessener Durchsatz, live aktualisiert.
 
 ![Maschinenansicht: SSD, Prozessor, Speicher und GPU mit ihren Bussen und gemessenem Durchsatz](images/machine.png)
@@ -84,15 +88,17 @@ Die Oberfläche ist derzeit auf Französisch.
 ## Leistung
 
 Gemessen auf dem Entwicklungsrechner (Ryzen 9 3900X, 96 GiB DDR4, Radeon AI PRO R9700 32 GB, Linux, RADV), Mistral 5 Nano,
-256 Token bei Temperatur 0 über die API, mit den Standardeinstellungen der Version 0.6 und den Kopiereinheiten der Karte (je drei Läufe, 20 Sekunden nachdem das Modell bereit war):
+256 Token bei Temperatur 0 über die API, mit den Standardeinstellungen der Version 0.7 und den Kopiereinheiten der Karte (je drei Läufe, 20 Sekunden nachdem das Modell bereit war):
 
 | Prompt | Erstes Token | Erzeugung (Token/s) |
 | --- | --- | --- |
-| Prosa, 2.077 Token | 1,2 s | 92 bis 93 |
-| Code, 2.077 Token | 1,2 bis 1,3 s | 97 bis 100 |
-| Prosa, 11.439 Token | 5,4 bis 6,0 s | 97 bis 100 |
+| Prosa, 2.077 Token | 1,1 bis 1,2 s | 94 bis 95 |
+| Code, 2.077 Token | 1,2 bis 1,3 s | 101 |
+| Prosa, 11.439 Token | 5,3 bis 5,4 s | 102 bis 103 |
 
-Standardmäßig werden einige Matrizen der Karte auf sechs Bit pro Gewicht gerundet, wo die Karte kooperative Matrizen dafür hat, und sonst auf ein Byte. Das ändert die Antworten;
+Zwei gemeinsam beantwortete Anfragen mit kurzen Prompts ergeben zusammen 125 bis 129 Token/s, vier ergeben 175 bis 182 ([Messungen](adr/0199-repondre-a-plusieurs-demandes-a-la-fois.md), auf Französisch).
+
+Standardmäßig werden einige Matrizen der Karte auf sechs Bit pro Gewicht gerundet, wo die Karte kooperative Matrizen dafür hat oder über CUDA angesteuert wird, und sonst auf ein Byte. Das ändert die Antworten;
 `--six-bit-trunk off` behält ein Byte: je nach Text 3 % schneller bis 14 % langsamer, mit Antworten, die etwas näher an denen des Modells liegen ([ADR 0175](adr/0175-arrondir-sur-six-bits-par-defaut.md)).
 `--whole-trunk off` stellt die Werte des Modells wieder her, bei 59 bis 68 Token/s mit Version 0.4 ([ADR 0152](adr/0152-arrondir-par-defaut-les-matrices-bf16-de-la-carte.md)).
 Die CPU allein (12 Kerne) erreicht 3,0 bis 3,2 Token/s, mit Multi-Token-Vorhersage 3,3 bis 3,8.
@@ -109,7 +115,7 @@ Mistral 5 Nano, Greedy-Erzeugung. Die Läufe unterscheiden sich in Länge und Pr
 
 | Rechner | Token/s | Was ausgeführt wurde |
 | --- | --- | --- |
-| Ryzen 9 3900X, 96 GiB, Radeon AI PRO R9700 32 GB (Linux) | 84 bis 89 | 256 Token, etwa 7.000 Experten im Cache der GPU, die übrigen aus dem RAM gelesen |
+| Ryzen 9 3900X, 96 GiB, Radeon AI PRO R9700 32 GB (Linux) | 94 bis 103 | 256 Token, etwa 7.000 Experten im Cache der GPU, die übrigen aus dem RAM gelesen |
 | Core i7-8700, 16 GB, GeForce RTX 4060 Ti 16 GB (Windows) | 3,6 | 100 Token, etwa 2.300 Experten im Cache der GPU, der Rest aus RAM und SSD |
 | MacBook Air M2, 16 GB (macOS, Metal) | 2,6 | 200 Token, Rumpf und Kopf auf der GPU (4,3 GB, auf 8 Bit gerundet), ohne Experten-Cache |
 
@@ -153,11 +159,12 @@ wird das Toolkit CUDA 12 oder 13 benötigt, zum Ausführen nur der Treiber der K
 ### Ausführen
 
 ```sh
-build/localmind                      # Oberfläche in einem nativen Fenster
+build/localmind                      # Oberfläche in einem nativen Fenster, im Benchmark-Modus
 build/localmind --headless           # nur Server: http://127.0.0.1:9002/ im Browser öffnen
 build/localmind --probe              # Hardware-Inventar als JSON
 build/localmind --bench              # Durchsatzmessungen
 build/localmind --inspect mistralai/NemoChonk-Nano-95B-A7B-Preview    # Inhalt und Platzierung eines Repositorys
+build/localmind --suggest                                             # die für diesen Rechner vorgeschlagenen Modelle
 build/localmind --run mistralai/NemoChonk-Nano-95B-A7B-Preview --prompt "Hallo" --effort low
 build/localmind --run mistralai/NemoChonk-Nano-95B-A7B-Preview --image photo.jpg --prompt "Was zeigt dieses Bild?"
 ```
@@ -274,7 +281,7 @@ for chunk in client.chat.completions.create(model="mistralai/NemoChonk-Nano-95B-
   Modell entscheidet allein über einen Aufruf: `tool_choice` ist `auto` oder `none`, nie eine erzwungene Funktion;
   `strict: true` wird abgelehnt (400), da die Argumente nicht an das Schema gebunden sind. Das Prompt-Format wird Token für
   Token mit `mistral-common` verglichen.
-- Eine einzige Antwortvariante (`n = 1`); Antworten sind Text, Bilder werden als `data:`-URLs in `image_url`-Teilen übergeben. Eine Erzeugung zur Zeit: weitere Anfragen warten.
+- Eine einzige Antwortvariante (`n = 1`); Antworten sind Text, Bilder werden als `data:`-URLs in `image_url`-Teilen übergeben. Mit Mistral 5 auf einer Vulkan-GPU werden bis zu vier Anfragen gemeinsam beantwortet; solche mit einem Bild oder einem `seed` sowie jedes andere Modell kommen nacheinander an die Reihe.
 - Auf dem lokalen Rechner (Vorgabe) steht die API ihren Clients offen, nicht aber Webseiten anderer Sites
   (`Origin`-Header) oder hierher zeigenden Namen (`Host`-Header). Mit `--address 0.0.0.0` (oder einer anderen nicht lokalen
   Adresse) ist ein Zugriffstoken Pflicht: `--api-token <Token>` oder `LOCALMIND_API_TOKEN`, sonst erzeugt LocalMind eines

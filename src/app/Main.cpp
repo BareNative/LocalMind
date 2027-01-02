@@ -128,6 +128,7 @@ void usage() {
               "      [--level quick|thorough] [the settings below]\n"
               "      [--no-reference]           do not measure the CPU reference the outputs are compared with\n"
               "      [--optimise]               search the fastest settings, keeping those given; later loads apply them\n"
+              "      [--altering <id>]          with --optimise: also measure a setting that changes the answers, never kept (repeatable)\n"
               "      [--against <id>=<value>]   compare those settings with the same so changed, in paired runs (repeatable)\n"
               "      [--trace-overhead]         compare them with themselves traced: what the instrumentation costs\n"
               "      [--pairs n] [--with-image] [--fixed-routes]   of a comparison (docs/inference/mesures.md)\n"
@@ -145,6 +146,7 @@ void usage() {
               "  --bench                        run the throughput probes (memory, PCIe, SSD), print them and exit\n"
               "  --local                        print the local models and their placement and exit\n"
               "  --inspect <owner/name>         print the content and the placement of a hub repository and exit\n"
+              "  --suggest                      print the models proposed for this machine, the best suited first, and exit\n"
               "  --settings [owner/name]        print the settings of speed and memory as JSON and exit; with a model, what each is for it\n"
               "  --choose <owner/name> <id>=<value>   keep a setting chosen by hand for a model (<id>=auto: back to automatic; reset: all of them)");
     usageOfSettings();
@@ -306,6 +308,7 @@ int main(int argc, char** argv) {
         else if (a == "--fixed-routes") measuring.fixedRoutes = true;
         else if (a == "--no-reference") measuring.reference = false;
         else if (a == "--optimise") measuring.optimise = true;
+        else if (a == "--altering") measuring.altering.push_back(next());
         else if (a == "--cpu") run.settings.push_back("device=cpu");
         else if (a == "--gpu") {
             run.settings.push_back("device=" + next());
@@ -313,6 +316,10 @@ int main(int argc, char** argv) {
                 std::fprintf(stderr, "localmind: --gpu: %s\n", problem.c_str());
                 return 2;
             }
+        }
+        else if (a == "--suggest") {
+            oneShot          = "suggest";
+            oneShotArguments = "{}";
         }
         else if (a == "--inspect") {
             oneShot          = "inspect";
@@ -347,6 +354,7 @@ int main(int argc, char** argv) {
 
     // Anything that is not the local machine reaches the API with the access token: the one given, else one made up and shown.
     if (options.apiToken.empty()) options.apiToken = (std::getenv("LOCALMIND_API_TOKEN") ? std::getenv("LOCALMIND_API_TOKEN") : "");
+    options.opensOnBenchmark = argc == 1;   // whoever asks for something gets it; whoever just opens LocalMind sees what the machine is worth
     options.remote = serving && headless && !address.empty() && !isLocalAddress(address);
     if (options.remote && origin.empty() && isEveryAddress(address)) {
         std::fprintf(stderr, "localmind: --address %s needs --allow-origin: the address other machines write to reach this one, such as http://host:9002\n", address.c_str());
