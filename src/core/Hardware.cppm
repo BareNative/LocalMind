@@ -310,10 +310,20 @@ std::string vulkanUnavailable();
 /// when all its memory is local to it.
 bool vulkanMemoryBudget(int vulkanIndex, std::uint64_t& deviceUsed, std::uint64_t& deviceBudget, std::uint64_t& sharedUsed, std::uint64_t* sharedBudget = nullptr);
 
-/// The process-wide Vulkan instance and one of its physical devices, as opaque handles (VkInstance, VkPhysicalDevice)
-/// for the compute backend; null when Vulkan is not available.
-void* vulkanInstance();
+/// One of the physical devices of the process-wide Vulkan instance, as an opaque handle (VkPhysicalDevice); null when Vulkan is not available.
 void* vulkanPhysicalDevice(int vulkanIndex);
+/// The same with the instance it belongs to (VkInstance, VkPhysicalDevice), for the compute backend.
+struct VulkanAdapter {
+    void* instance = nullptr;
+    void* device   = nullptr;
+};
+/// `copyEngines`: as an instance that shows the engines hidesCopyEngines() tells of, where there are any.
+VulkanAdapter vulkanAdapter(int vulkanIndex, bool copyEngines = false);
+/// Whether the driver keeps to itself the engines of this card that only copy, and shows them when asked: RADV, for which it is an experiment
+/// (docs/adr/0134). Found by asking it, in showHiddenCopyEngines(): false before.
+bool hidesCopyEngines(int vulkanIndex);
+/// Asks the drivers for what they hide. It changes the environment for the time of the question: only before the program has a second thread.
+void showHiddenCopyEngines();
 
 // --- Upload routes (measured, implemented in UploadRoutes.cpp) ----------------------------------------------------
 

@@ -4,15 +4,17 @@
 //
 // LocalMind — core
 // Role: GPU adapters through Vulkan: enumeration, memory budget, host-to-device and host-import probes, on Windows, Linux and macOS (MoltenVK).
-// Thread: thread-safe (one Vulkan instance created once, mutex on the capability cache) | Alloc: heap
-// LLM: The only place that creates the Vulkan instance; on macOS the loader is pointed at the MoltenVK of the executable folder
+// Thread: thread-safe (each Vulkan instance created once, mutex on the capability cache) | Alloc: heap
+// LLM: The only place that creates Vulkan instances: a handle of one never goes with a device of the other, and the second changes the environment, so only before any thread; on macOS the loader is pointed at the MoltenVK of the executable folder
 
 module;
 #include <algorithm>
+#include <array>
 #include <atomic>
 #include <chrono>
 #include <cstdint>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <mutex>
 #include <new>
@@ -23,7 +25,6 @@ module;
 #include <vulkan/vulkan.h>
 #if defined(__APPLE__)
 #include <mach-o/dyld.h>
-#include <cstdlib>
 #include <filesystem>
 #endif
 #endif
@@ -53,9 +54,9 @@ GpuBench benchGpuTransfer(int vulkanIndex, const Progress&, const std::vector<Ba
     bench.error       = "LocalMind was built without Vulkan";
     return bench;
 }
-void* vulkanInstance() {
-    return nullptr;
-}
+void          showHiddenCopyEngines() {}
+bool          hidesCopyEngines(int) { return false; }
+VulkanAdapter vulkanAdapter(int, bool) { return {}; }
 void* vulkanPhysicalDevice(int) {
     return nullptr;
 }
@@ -76,7 +77,33 @@ namespace {
         std::string                   error;
     };
 
-    /// One Vulkan instance for the process, created on first use and never destroyed (drivers dislike late teardown).
+    void create(Instance& made) {
+        VkApplicationInfo app{};
+        app.sType            = VK_STRUCTURE_TYPE_APPLICATION_INFO;
+        app.pApplicationName = "LocalMind";
+        app.apiVersion       = VK_API_VERSION_1_2;
+        VkInstanceCreateInfo info{};
+        info.sType            = VK_STRUCTURE_TYPE_INSTANCE_CREATE_INFO;
+        info.pApplicationInfo = &app;
+        std::vector<const char*> extensions;
+#if defined(__APPLE__)
+        extensions.push_back("VK_KHR_portability_enumeration");
+        info.flags |= 0x00000001;   // VK_INSTANCE_CREATE_ENUMERATE_PORTABILITY_BIT_KHR
+#endif
+        info.enabledExtensionCount   = static_cast<std::uint32_t>(extensions.size());
+        info.ppEnabledExtensionNames = extensions.data();
+        if (const VkResult result = vkCreateInstance(&info, nullptr, &made.handle); result != VK_SUCCESS) {
+            made.error = "vkCreateInstance failed (" + std::to_string(result) + ")";
+            return;
+        }
+        std::uint32_t count = 0;
+        vkEnumeratePhysicalDevices(made.handle, &count, nullptr);
+        made.devices.resize(count);
+        vkEnumeratePhysicalDevices(made.handle, &count, made.devices.data());
+        made.devices.resize(count);
+    }
+
+    /// The Vulkan instance of the process, created on first use and never destroyed (drivers dislike late teardown).
     Instance& instance() {
         static Instance       shared;
         static std::once_flag once;
@@ -94,31 +121,59 @@ namespace {
                 }
             }
 #endif
-            VkApplicationInfo app{};
-            app.sType            = VK_STRUCTURE_TYPE_APPLICATION_INFO;
-            app.pApplicationName = "LocalMind";
-            app.apiVersion       = VK_API_VERSION_1_2;
-            VkInstanceCreateInfo info{};
-            info.sType            = VK_STRUCTURE_TYPE_INSTANCE_CREATE_INFO;
-            info.pApplicationInfo = &app;
-            std::vector<const char*> extensions;
-#if defined(__APPLE__)
-            extensions.push_back("VK_KHR_portability_enumeration");
-            info.flags |= 0x00000001;   // VK_INSTANCE_CREATE_ENUMERATE_PORTABILITY_BIT_KHR
-#endif
-            info.enabledExtensionCount   = static_cast<std::uint32_t>(extensions.size());
-            info.ppEnabledExtensionNames = extensions.data();
-            if (const VkResult result = vkCreateInstance(&info, nullptr, &shared.handle); result != VK_SUCCESS) {
-                shared.error = "vkCreateInstance failed (" + std::to_string(result) + ")";
-                return;
-            }
-            std::uint32_t count = 0;
-            vkEnumeratePhysicalDevices(shared.handle, &count, nullptr);
-            shared.devices.resize(count);
-            vkEnumeratePhysicalDevices(shared.handle, &count, shared.devices.data());
-            shared.devices.resize(count);
+            create(shared);
         });
         return shared;
+    }
+
+    /// A second one, whose RADV shows the engines of the card that only copy: it hides them unless an option of its own is in the environment when
+    /// an instance is created (docs/adr/0134). Empty until showHiddenCopyEngines() made it, and for good where nothing is hidden.
+    Instance& unveiled() {
+        static Instance shared;
+        return shared;
+    }
+
+    bool showsCopyEngines(VkPhysicalDevice device) {
+        std::uint32_t count = 0;
+        vkGetPhysicalDeviceQueueFamilyProperties(device, &count, nullptr);
+        std::vector<VkQueueFamilyProperties> families(count);
+        vkGetPhysicalDeviceQueueFamilyProperties(device, &count, families.data());
+        constexpr VkQueueFlags others = VK_QUEUE_COMPUTE_BIT | VK_QUEUE_GRAPHICS_BIT | VK_QUEUE_VIDEO_DECODE_BIT_KHR | VK_QUEUE_VIDEO_ENCODE_BIT_KHR;
+        return std::ranges::any_of(families, [](const auto& f) { return (f.queueFlags & VK_QUEUE_TRANSFER_BIT) != 0 && (f.queueFlags & others) == 0; });
+    }
+
+    struct Identity {
+        VkDriverId                              driver;
+        VkPhysicalDeviceType                    type;
+        std::array<std::uint8_t, VK_UUID_SIZE> uuid;
+    };
+    Identity identify(VkPhysicalDevice device) {
+        VkPhysicalDeviceIDProperties identity{};
+        identity.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_ID_PROPERTIES;
+        VkPhysicalDeviceDriverProperties driver{};
+        driver.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DRIVER_PROPERTIES;
+        driver.pNext = &identity;
+        VkPhysicalDeviceProperties2 properties{};
+        properties.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2;
+        properties.pNext = &driver;
+        vkGetPhysicalDeviceProperties2(device, &properties);
+        return {driver.driverID, properties.properties.deviceType, std::to_array(identity.deviceUUID)};
+    }
+    bool mayHideCopyEngines(VkPhysicalDevice device) {
+        const Identity found = identify(device);
+        return found.driver == VK_DRIVER_ID_MESA_RADV && found.type == VK_PHYSICAL_DEVICE_TYPE_DISCRETE_GPU && !showsCopyEngines(device);
+    }
+
+    /// The adapter `vulkanIndex` as the second instance shows it, when that is what brings its copy engines into sight; else null.
+    VkPhysicalDevice withCopyEngines(int vulkanIndex) {
+        const auto& vk = instance();
+        if (unveiled().devices.empty() || vulkanIndex < 0 || static_cast<std::size_t>(vulkanIndex) >= vk.devices.size()) return VK_NULL_HANDLE;
+        const VkPhysicalDevice plain = vk.devices[static_cast<std::size_t>(vulkanIndex)];
+        if (!mayHideCopyEngines(plain)) return VK_NULL_HANDLE;
+        const Identity wanted = identify(plain);
+        for (const VkPhysicalDevice device : unveiled().devices)
+            if (const Identity found = identify(device); found.driver == wanted.driver && found.uuid == wanted.uuid && showsCopyEngines(device)) return device;
+        return VK_NULL_HANDLE;
     }
 
     bool hasExtension(VkPhysicalDevice device, const char* name) {
@@ -160,8 +215,25 @@ namespace {
 
 }   // namespace
 
-void* vulkanInstance() {
-    return instance().handle;
+void showHiddenCopyEngines() {
+#if defined(__linux__)
+    if (!unveiled().devices.empty() || std::ranges::none_of(instance().devices, mayHideCopyEngines)) return;
+    constexpr const char* name   = "RADV_EXPERIMENTAL";
+    const char* const     before = std::getenv(name);
+    const std::string     kept   = before ? before : "";
+    ::setenv(name, (kept.empty() ? std::string("transfer_queue") : kept + ",transfer_queue").c_str(), 1);
+    create(unveiled());
+    if (before) ::setenv(name, kept.c_str(), 1);   // neither the first instance nor another program sees the option
+    else ::unsetenv(name);
+#endif
+}
+
+bool hidesCopyEngines(int vulkanIndex) { return withCopyEngines(vulkanIndex) != VK_NULL_HANDLE; }
+
+VulkanAdapter vulkanAdapter(int vulkanIndex, bool copyEngines) {
+    if (copyEngines)
+        if (const VkPhysicalDevice device = withCopyEngines(vulkanIndex); device != VK_NULL_HANDLE) return {unveiled().handle, device};
+    return {instance().handle, vulkanPhysicalDevice(vulkanIndex)};
 }
 void* vulkanPhysicalDevice(int vulkanIndex) {
     auto& vk = instance();

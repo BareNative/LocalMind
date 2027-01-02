@@ -278,6 +278,7 @@ namespace {
                 .set("deviceFallback", deviceFallback)
                 .set("rowsPerGroup", device ? device->rowsPerGroup() : 0)
                 .set("pairedExperts", device && device->pairsExperts())
+                .set("copyEngines", device && device->copyEngines())
                 .set("cachePositions", attentionsOnDevice > 0 ? deviceCapacity : 0)
                 .set("wholeTrunk", wholeTrunk && device && device->takesWhole8())
                 .set("sixBitTrunk", roundsToSixBits())
@@ -2070,7 +2071,7 @@ namespace {
         if (options.gpu >= 0) {
             // The trunk and the head go to the device memory, in the order the layers run; what does not fit the
             // budget stays on the CPU. The routed experts are computed by the CPU in this version.
-            auto opened          = compute::openWith(options.deviceApi, options.gpu, options.flushHostMemory ? compute::HostMemory::flushed : compute::HostMemory::asFound, options.rowsPerGroup);
+            auto opened          = compute::openWith(options.deviceApi, options.gpu, options.flushHostMemory ? compute::HostMemory::flushed : compute::HostMemory::asFound, options.rowsPerGroup, options.copyEngines);
             device               = std::move(opened.device);
             deviceApi            = opened.api;
             deviceFallback       = std::move(opened.instead);

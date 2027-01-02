@@ -586,6 +586,7 @@ namespace {
         context.cuda    = cuda::built();
         context.d3d12   = d3d12::hasKernels();
         context.adapter = s.defaultGpu();
+        context.hidesEngines = [](int adapter) { return hw::hidesCopyEngines(adapter); };
         context.cores   = s.inventory.cpu.physicalCores;
         context.threads = s.inventory.cpu.logicalCores;
         if (info) {
@@ -1233,8 +1234,8 @@ namespace {
                       const std::function<void(double, const std::string&)>& told, const std::function<bool()>& cancelled, const Comparison* comparison = nullptr,
                       const std::vector<std::string>& altering = {}) {
         for (const auto& id : altering)
-            if (const auto* setting = settings::find(id); !setting || setting->results != settings::Results::different) throw std::invalid_argument(id + " is no setting that changes the answers");
-        if (!altering.empty() && !optimising) throw std::invalid_argument("the settings that change the answers are measured at the end of a search");
+            if (const auto* setting = settings::find(id); !setting || !settings::offered(*setting)) throw std::invalid_argument(id + " is no setting that is only offered");
+        if (!altering.empty() && !optimising) throw std::invalid_argument("the settings that are only offered are measured at the end of a search");
         const bool       mock = repository == mockRepository && !s.mockTokenizer.empty();
         model::ModelInfo info;
         if (!mock && !s.hub->findLocal(repository, info)) throw std::runtime_error(repository + " is not on this machine");
@@ -1271,7 +1272,7 @@ namespace {
         for (const auto& setting : settings::all())
             if (settings::unavailable(setting, context).empty()) searched += settings::candidates(setting, context, asked.empty() ? Json() : asked.front().get("device")).size();
         for (const auto& id : altering)
-            if (const auto& setting = *settings::find(id); settings::unavailable(setting, context).empty()) searched += settings::alternatives(setting, setting.fallback).size();
+            if (const auto& setting = *settings::find(id); settings::unavailable(setting, context, asked.empty() ? settings::Values{} : asked.front()).empty()) searched += settings::alternatives(setting, setting.fallback).size();
 
         // Announced before anything is loaded, from what the placement plan expects of each: an estimate, and said to be one.
         double expected = 0;
@@ -2156,6 +2157,7 @@ void start(const Options& options) {
     if (options.remote && options.apiToken.empty()) throw std::runtime_error("a server that listens beyond this machine needs an API token");
     std::optional<tools::Builtins> builtins;   // made first: a folder that is not one is refused before anything starts
     if (!options.remote) builtins.emplace(std::filesystem::path(std::u8string(options.toolsDirectory.begin(), options.toolsDirectory.end())));
+    hw::showHiddenCopyEngines();   // while this is the only thread
     services     = std::make_unique<Services>();
     Services& s  = *services;
     s.builtins   = std::move(builtins);

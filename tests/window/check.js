@@ -171,6 +171,13 @@ else try {
         kept: lab.querySelectorAll(".lab-kept li").length, parts: lab.querySelectorAll(".lab-part svg").length, enclosure: !!lab.querySelector(".lab-case svg"), technologies: lab.querySelectorAll(".lab-tech svg").length,
         plan: !!lab.querySelector(".lab-machine.plan"), stale: !!lab.querySelector(".warnings"), stray: /\bnull\b|undefined|NaN/.test(lab.textContent), overflow: wide() });
     await sleep(700);   // the capture
+    // What an experiment of the driver brought is further down: its gain on a long prompt, and that it may block the card.
+    const experiment = [...lab.querySelectorAll(".lab-results section")].find(section => /expérimentale/.test(section.querySelector("h3")?.textContent));
+    experiment?.scrollIntoView({ block: "center", behavior: "instant" });
+    await sleep(300);
+    await report("lab-experiment", { gain: /8\s000 tokens.*4,1 s au lieu de 4,4 s/.test(experiment?.textContent ?? ""), risk: /la carte se bloque/.test(experiment?.textContent ?? ""),
+        off: experiment?.querySelector("input[role=switch]")?.checked === false, overflow: wide() });
+    await sleep(700);   // the capture
     // Another place is chosen whole: what the search kept and this place does without goes back to what ran before.
     // The services keep no choice for the scripted model: what the page asks them is read here, and answered in their place.
     const wire = webFront.cppFunction, state = await ask("settings", { repository: "localmind/mock" }), choices = [];

@@ -96,6 +96,7 @@ struct Setting {
     std::string_view flagHelp;      // in English, like the rest of the usage
     Use              use = Use::both;
     std::vector<Json> tries;        // what the automatic search compares with the value in use (see candidates())
+    bool             experimental = false;   // it switches on what the driver calls an experiment: measured when somebody asks, never kept by a search (docs/adr/0134)
     std::vector<Cost> costs;        // of a setting of `different` results: each value that leaves the arithmetic of the model (see alternatives())
 };
 
@@ -184,6 +185,11 @@ const std::vector<Setting>& all() {
                      .dependsOn = "device", .dependsOff = "cpu",
                      .flag = "paired-experts", .flagHelp = "auto, on or off: decode the weights of the experts of a prompt several at a time\n (Vulkan, where the adapter can; default: measured at load)",
                      .use = Use::prompt});
+        s.push_back({.id = "copyEngines", .label = "Moteurs de copie de la carte", .description = "Demander au pilote Mesa de montrer les moteurs de la carte AMD qui ne font que copier, pour amener les experts pendant qu'elle calcule. Le pilote dit cette fonction expérimentale : la carte peut se bloquer. Les réponses sont les mêmes.",
+                     .type = Type::boolean, .part = Part::gpu, .fallback = false, .needsGpu = true, .needsExperts = true,
+                     .dependsOn = "device", .dependsOff = "cpu",
+                     .flag = "copy-engines", .flagValue = true, .flagHelp = "ask the Mesa driver for the engines of an AMD card that only copy, which it hides as an\n experiment: prompts are read faster (Linux, Vulkan; default: off)",
+                     .experimental = true});
         s.push_back({.id = "devicePrograms", .label = "Programmes GPU", .description = "Enchaîner sur le GPU les étapes d'une sous-couche en une soumission, au lieu de n'y faire que les produits.",
                      .type = Type::boolean, .results = Results::tolerance, .part = Part::gpu, .fallback = true, .needsGpu = true, .needsExperts = true,
                      .flag = "device-programs", .flagHelp = "on or off: chain the steps of a sublayer on the device",
@@ -326,12 +332,14 @@ struct Context {
     unsigned threads  = 0;       // logical
     /// What drives the adapter of a Vulkan index beside Vulkan (lm.compute); only given to a search, which tries them.
     std::function<std::vector<std::string>(int adapter)> nativeApis;
+    /// Whether the driver of that adapter hides its copy engines, and shows them when asked (hw::hidesCopyEngines()); empty: none does.
+    std::function<bool(int adapter)> hidesEngines;
 };
 
 /// The values the automatic search compares with the one in use: those the setting declares, and for the device and the
 /// threads those of this machine. Those of the API are what drives `device`, the one in use (null: the planner's). None for a setting an automatic choice may not change (docs/adr/0028).
 std::vector<Json> candidates(const Setting& setting, const Context& context, const Json& device = {}) {
-    if (setting.results == Results::different) return {};
+    if (setting.results == Results::different || setting.experimental) return {};
     if (setting.type == Type::device) {
         if (context.adapter < 0) return {};
         return {Json("cpu"), Json(context.adapter)};
@@ -351,11 +359,14 @@ std::vector<Json> candidates(const Setting& setting, const Context& context, con
     return setting.tries;
 }
 
-/// The values of a setting that changes the results other than the one in use, for a measurement somebody asked for: those with a cost, and the
-/// one that gives the arithmetic of the model back. None for the other settings, whose values are candidates().
+/// Whether a search only offers what this setting brings, and measures it when somebody asks: it changes the results, or is an experiment of the driver.
+bool offered(const Setting& setting) { return setting.results == Results::different || setting.experimental; }
+
+/// The values other than the one in use of a setting a search never keeps, for a measurement somebody asked for: of one that changes the results, those
+/// with a cost and the one that gives the arithmetic of the model back; of an experimental one, the other. None for the other settings, whose values are candidates().
 std::vector<Json> alternatives(const Setting& setting, const Json& inUse) {
     std::vector<Json> out;
-    if (setting.results != Results::different) return out;
+    if (!offered(setting)) return out;
     const auto add = [&](const Json& value) {
         if (value.dump() != inUse.dump()) out.push_back(value);
     };
@@ -388,6 +399,12 @@ std::string unavailable(const Setting& setting, const Context& context, const Va
     if (setting.needsExperts && context.placed) return "Le moteur de ce modèle place ses experts une fois, au chargement.";
     if (setting.needsExperts && !context.experts) return "Ce modèle n'est pas un mélange d'experts.";
     if (setting.needsDrafter && !context.drafter) return "Ce modèle n'a pas de tête de prédiction multi-tokens.";
+    if (setting.id == "copyEngines") {
+        const Json device  = values.get("device");   // the card somebody chose, or the planner's
+        const int  adapter = device.isNumber() ? static_cast<int>(device.asInt()) : context.adapter;
+        if (!context.hidesEngines || !context.hidesEngines(adapter)) return "Le pilote de cette carte ne cache pas de moteurs de copie : soit il les montre déjà, soit elle n'en a pas.";
+        if (const auto api = values.get("deviceApi"); api.isString() && api.asString() != "vulkan") return "Sans effet quand Vulkan ne pilote pas le GPU.";
+    }
     if (!setting.dependsOn.empty() && values.get(setting.dependsOn).dump() == setting.dependsOff.dump())
         if (const auto* other = find(setting.dependsOn)) return "Sans effet tant que « " + std::string(other->label) + " » est désactivé.";
     return {};
@@ -435,7 +452,7 @@ Json toJson(const Setting& setting) {
     out.set("type", name(setting.type)).set("results", name(setting.results)).set("part", name(setting.part)).set("default", setting.fallback);
     out.set("choices", std::move(choices)).set("minimum", setting.minimum).set("maximum", setting.maximum).set("unit", std::string(setting.unit));
     out.set("reload", setting.reload).set("needsGpu", setting.needsGpu).set("needsExperts", setting.needsExperts).set("needsDrafter", setting.needsDrafter);
-    out.set("dependsOn", std::string(setting.dependsOn)).set("flag", std::string(setting.flag));
+    out.set("experimental", setting.experimental).set("dependsOn", std::string(setting.dependsOn)).set("flag", std::string(setting.flag));
     Json costs = Json::array();
     for (const auto& cost : setting.costs) costs.push(Json::object().set("value", cost.value).set("changed", cost.changed).set("source", std::string(cost.source)));
     out.set("costs", std::move(costs));

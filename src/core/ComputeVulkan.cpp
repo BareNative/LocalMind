@@ -57,7 +57,7 @@ namespace lm::compute {
 bool available() {
     return false;
 }
-std::unique_ptr<Device> open(int, std::uint64_t, HostMemory, std::uint32_t) {
+std::unique_ptr<Device> open(int, std::uint64_t, HostMemory, std::uint32_t, bool) {
     throw std::runtime_error("LocalMind was built without the GPU engine (Vulkan SDK or glslc missing)");
 }
 
@@ -233,9 +233,11 @@ const std::uint32_t groupedCoopmatFoursCode[] = {
         };
 
     public:
-        VulkanDevice(int vulkanIndex, std::uint64_t bindingRange, HostMemory hostMemory, std::uint32_t wantedRows) : flushAlways(hostMemory == HostMemory::flushed) {
+        VulkanDevice(int vulkanIndex, std::uint64_t bindingRange, HostMemory hostMemory, std::uint32_t wantedRows, bool showCopyEngines) : flushAlways(hostMemory == HostMemory::flushed) {
             if (wantedRows > maxRowsPerGroup) throw std::runtime_error("a workgroup computes at most 64 rows of a matrix");
-            physical = static_cast<VkPhysicalDevice>(hw::vulkanPhysicalDevice(vulkanIndex));
+            const hw::VulkanAdapter adapterFound = hw::vulkanAdapter(vulkanIndex, showCopyEngines);
+            instance = static_cast<VkInstance>(adapterFound.instance);
+            physical = static_cast<VkPhysicalDevice>(adapterFound.device);
             if (physical == VK_NULL_HANDLE) throw std::runtime_error("no such Vulkan adapter");
             VkPhysicalDeviceProperties properties{};
             vkGetPhysicalDeviceProperties(physical, &properties);
@@ -308,7 +310,7 @@ const std::uint32_t groupedCoopmatFoursCode[] = {
             deviceInfo.pNext                   = hasIntegerDot ? &dotFeatures : nullptr;
 #if defined(LOCALMIND_COOPMAT)
             MatrixFeatures matrixFeatures;
-            const std::uint32_t matrixSubgroup = matrixFeatures.offered(physical, available, properties);
+            const std::uint32_t matrixSubgroup = matrixFeatures.offered(instance, physical, available, properties);
             if (matrixSubgroup != 0) {
                 extensions.insert(extensions.end(), std::begin(MatrixFeatures::extensions), std::end(MatrixFeatures::extensions));
                 deviceInfo.pNext = matrixFeatures.chain(const_cast<void*>(deviceInfo.pNext));
@@ -2660,7 +2662,7 @@ const std::uint32_t groupedCoopmatFoursCode[] = {
                 return &v11;
             }
             /// The size of the subgroups the products will run in, or 0 when the adapter lacks something they need.
-            std::uint32_t offered(VkPhysicalDevice physical, const std::vector<VkExtensionProperties>& available, const VkPhysicalDeviceProperties& adapter) {
+            std::uint32_t offered(VkInstance instance, VkPhysicalDevice physical, const std::vector<VkExtensionProperties>& available, const VkPhysicalDeviceProperties& adapter) {
                 if (const char* off = std::getenv("LOCALMIND_NO_COOPMAT"); off != nullptr && *off != 0 && *off != '0') return 0;   // to compare the two arithmetics
                 if (adapter.apiVersion < VK_API_VERSION_1_2 || adapter.limits.maxComputeSharedMemorySize < 40960) return 0;
                 for (const char* wanted : extensions)
@@ -2673,7 +2675,7 @@ const std::uint32_t groupedCoopmatFoursCode[] = {
                     !bf16.shaderBFloat16CooperativeMatrix || !fp8.shaderFloat8 || !fp8.shaderFloat8CooperativeMatrix)
                     return 0;
                 // Only the instance functions the loader exports are linked: this one is asked for.
-                const auto list = reinterpret_cast<PFN_vkGetPhysicalDeviceCooperativeMatrixPropertiesKHR>(vkGetInstanceProcAddr(static_cast<VkInstance>(hw::vulkanInstance()), "vkGetPhysicalDeviceCooperativeMatrixPropertiesKHR"));
+                const auto list = reinterpret_cast<PFN_vkGetPhysicalDeviceCooperativeMatrixPropertiesKHR>(vkGetInstanceProcAddr(instance, "vkGetPhysicalDeviceCooperativeMatrixPropertiesKHR"));
                 if (list == nullptr) return 0;
                 std::uint32_t count = 0;
                 if (list(physical, &count, nullptr) != VK_SUCCESS) return 0;
@@ -4125,6 +4127,7 @@ const std::uint32_t groupedCoopmatFoursCode[] = {
             ended(programOut);
         }
 
+        VkInstance                       instance = VK_NULL_HANDLE;   // that of hw, which outlives the device
         VkPhysicalDevice                 physical = VK_NULL_HANDLE;
         VkDeviceSize                     atom        = 1;       // of non-coherent mapped memory
         bool                             flushAlways = false;   // HostMemory::flushed
@@ -4270,8 +4273,8 @@ const std::uint32_t groupedCoopmatFoursCode[] = {
 bool available() {
     return true;
 }
-std::unique_ptr<Device> open(int vulkanIndex, std::uint64_t bindingRange, HostMemory hostMemory, std::uint32_t rowsPerGroup) {
-    return std::make_unique<VulkanDevice>(vulkanIndex, bindingRange, hostMemory, rowsPerGroup);
+std::unique_ptr<Device> open(int vulkanIndex, std::uint64_t bindingRange, HostMemory hostMemory, std::uint32_t rowsPerGroup, bool showCopyEngines) {
+    return std::make_unique<VulkanDevice>(vulkanIndex, bindingRange, hostMemory, rowsPerGroup, showCopyEngines);
 }
 
 #endif

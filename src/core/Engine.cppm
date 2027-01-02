@@ -92,6 +92,9 @@ struct LoadOptions {
     /// Decode the weights of the experts of a prompt several at a time where the device can (compute::Device::pairExperts()): the same bits.
     /// Without a value, the faster way, measured on the device at load.
     std::optional<bool> pairedExperts;
+    /// With Vulkan: have the driver show the engines of the card that only copy, where it hides them (hw::hidesCopyEngines()), to bring the experts of a
+    /// prompt beside the programs: the same bits. Off: the driver is left as it is (docs/adr/0134).
+    bool copyEngines = false;
     /// With a device: chain the steps of a sublayer there, in one submission, the recurrent state staying in its memory
     /// (docs/adr/0018). Off: only the products run on the device, the steps between them on the host - the reference.
     bool devicePrograms = true;

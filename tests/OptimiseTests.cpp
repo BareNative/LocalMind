@@ -231,6 +231,49 @@ const Scenario followingSearch{"A search tells each step as it takes it, and kee
     });
 }};
 
+const Scenario experiment{"A search tells what an experimental setting brings, on a long prompt too, and never keeps it", [] {
+    given("an adapter whose driver hides its copy engines, that reads 2,000 tokens per second", [&] {
+        struct Case {
+            double reads;
+            bool   clear;
+        };
+        static double factor = 1;
+        const bench::Loader load = [](const settings::Values& values) {
+            const auto speeds = [](const settings::Values& v, std::size_t) { return Speeds{2000 * (v.get("copyEngines").asBool(false) ? factor : 1), 10}; };
+            return bench::Loaded{std::make_unique<TimedEngine>(speeds, values), Json::object().set("device", 0).set("promptChunk", 32).set("mtp", "off").set("copyEngines", values.get("copyEngines").asBool(false))};
+        };
+        settings::Context context;
+        context.gpu           = true;
+        context.adapter       = 0;
+        context.cores         = 4;
+        context.hidesEngines  = [](int adapter) { return adapter == 0; };
+        const auto searched = [&](const std::vector<std::string>& altering) {
+            bench::Session session({"tiny", {{"one", "?"}}, 8, 0, 2}, load);
+            Json           measured = Json::array();
+            return optimise::search(session, context, {}, measured, {}, altering);
+        };
+        then("its gain is told with whether it is a clear one, and it stays off", [&] {
+            for (const auto& [reads, clear] : {Case{1.25, true}, Case{1, false}}) {
+                factor             = reads;
+                const Json choice  = searched({"copyEngines"});
+                const auto offers  = choice["offers"].items();
+                expect(offers.size() == 1 && offers.front()["experimental"].asBool(false), "it is offered as an experiment");
+                if (offers.empty()) continue;
+                const Json& offer = offers.front();
+                expect(offer["clear"].asBool(!clear) == clear, "a gain within the spread of the runs is not called one");
+                expect(std::abs(offer["reading"]["gain"].asNumber(-1) - (reads - 1)) < 0.05 && offer["reading"]["tokens"].asInt() == 100, "what a long prompt gains, of the tokens the engine read");
+                expect(!choice["values"].contains("copyEngines") && !optimise::applied(choice, {}).has("copyEngines"), "it is not kept");
+            }
+        });
+        then("it is not tried without asking, nor where the driver hides nothing", [&] {
+            factor = 2;
+            expect(searched({})["offers"].items().empty(), "none asked");
+            context.hidesEngines = {};
+            expect(searched({"copyEngines"})["offers"].items().empty(), "nothing to show");
+        });
+    });
+}};
+
 const Scenario offering{"A search measures the settings that change the answers only when asked, and offers them without keeping any", [] {
     given("an engine that drafts faster, computes twice as fast with integer experts and ignores six bits", [&] {
         const bench::Loader load = [](const settings::Values& values) {

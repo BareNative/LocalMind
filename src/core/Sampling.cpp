@@ -84,6 +84,7 @@ void apply(const settings::Values& values, LoadOptions& options) {
     boolean("wholeTrunk", options.wholeTrunk);
     if (const auto v = values.get("sixBitTrunk"); v.isString()) options.sixBitTrunk = v.str() == "auto" ? std::nullopt : std::optional(v.str() == "on");
     if (const auto v = values.get("pairedExperts"); v.isString() && v.str() != "auto") options.pairedExperts = v.str() == "on";
+    boolean("copyEngines", options.copyEngines);
     boolean("devicePrograms", options.devicePrograms);
     boolean("fp8Emulation", options.trainedQuantization);
     boolean("integerExperts", options.integerExperts);
@@ -114,6 +115,7 @@ Json inUse(const LoadOptions& options) {
         .set("wholeTrunk", options.wholeTrunk)
         .set("sixBitTrunk", !options.sixBitTrunk ? "auto" : *options.sixBitTrunk ? "on" : "off")
         .set("pairedExperts", !options.pairedExperts ? "auto" : *options.pairedExperts ? "on" : "off")
+        .set("copyEngines", options.copyEngines)
         .set("devicePrograms", options.devicePrograms)
         .set("fp8Emulation", options.trainedQuantization)
         .set("integerExperts", options.integerExperts);
@@ -124,6 +126,7 @@ Json inUse(const LoadOptions& options, const Engine& engine) {
     if (const auto api = engine.description()["backend"].asString(); compute::nameOf(compute::apiNamed(api)) == api) actual.deviceApi = compute::apiNamed(api);
     actual.rowsPerGroup = static_cast<std::uint32_t>(engine.description()["rowsPerGroup"].asInt(actual.rowsPerGroup));
     if (const auto paired = engine.description()["pairedExperts"]; paired.isBool()) actual.pairedExperts = paired.asBool();
+    if (const auto copies = engine.description()["copyEngines"]; copies.isBool()) actual.copyEngines = actual.copyEngines && copies.asBool();   // a driver may show them by itself: that is not this setting
     if (const auto whole = engine.description()["wholeTrunk"]; whole.isBool()) actual.wholeTrunk = whole.asBool();
     if (const auto six = engine.description()["sixBitTrunk"]; six.isBool()) actual.sixBitTrunk = six.asBool();
     for (std::size_t m = 0; m < std::size(missingExpertsNames); ++m)

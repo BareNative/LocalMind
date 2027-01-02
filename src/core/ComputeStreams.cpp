@@ -1467,7 +1467,7 @@ std::vector<Api> nativeApis(int vulkanIndex) {
     return out;
 }
 
-Opened openWith(Api wanted, int vulkanIndex, HostMemory hostMemory, std::uint32_t rowsPerGroup) {
+Opened openWith(Api wanted, int vulkanIndex, HostMemory hostMemory, std::uint32_t rowsPerGroup, bool showCopyEngines) {
     std::string instead;
     if (wanted != Api::vulkan) {
         try {
@@ -1478,7 +1478,7 @@ Opened openWith(Api wanted, int vulkanIndex, HostMemory hostMemory, std::uint32_
             instead = error.what();
         }
     }
-    return {open(vulkanIndex, 0, hostMemory, rowsPerGroup), Api::vulkan, std::move(instead)};
+    return {open(vulkanIndex, 0, hostMemory, rowsPerGroup, showCopyEngines), Api::vulkan, std::move(instead)};
 }
 
 }   // namespace lm::compute

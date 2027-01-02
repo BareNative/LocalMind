@@ -14,7 +14,12 @@ Mesa annonce que `RADV_EXPERIMENTAL=transfer_queue` remplacera cette écriture :
 
 - **Les copies de `Device::bringExperts` passent par une famille de files qui ne fait que transférer, s'il y en a une** ; sinon par une famille de calcul séparée, comme avant.
 - **Avec ces moteurs, la place des experts attendus passe de 7/16 à 13/16 des experts d'un bloc.** Sans eux elle reste à 7/16 : la même augmentation y ralentit la lecture (947 à 886 jetons/s sur la prose, 925 à 870 sur le français).
-- **LocalMind ne change pas l'environnement du pilote.** Le README dit comment montrer ces moteurs.
+- **LocalMind ne montre ces moteurs que si quelqu'un l'a demandé** (ajouté le 2027-01-02) : c'est le réglage `copyEngines`, ou `--copy-engines`, éteint par défaut. RADV lit son option quand
+  une instance Vulkan est créée. LocalMind en crée donc une seconde, avec l'option, et retire celle-ci aussitôt : la première instance ne change pas, et aucun redémarrage n'est nécessaire.
+  C'est fait au démarrage, avant le premier fil, car changer l'environnement pendant que d'autres le lisent n'est pas sûr ; et seulement si une carte peut cacher ces moteurs.
+- **Le réglage n'est proposé que là où il agit** : une carte dédiée pilotée par RADV, dont la première instance ne montre pas ces moteurs et la seconde si. C'est essayé, pas déduit d'un nom ou d'une version.
+- **Le mode banc d'essai en mesure le gain quand on le lui demande** et ne le retient jamais (comme l'ADR [0200](0200-proposer-les-reglages-qui-changent-les-reponses.md)). Il donne le temps de lecture d'un long
+  prompt avec et sans, puis l'effet sur un échange type, et dit quand l'écart ne dépasse pas la variation des mesures.
 
 Comme pour l'ADR 0125, seul change l'endroit où un expert est lu, jamais ce qui est calculé.
 
@@ -31,9 +36,19 @@ Radeon AI PRO R9700, Ryzen 9 3900X, Mistral 5 Nano, avec `RADV_PERFTEST=transfer
 
 Les réponses sont les mêmes.
 
+Le 2027-01-02, le banc d'essai lancé deux fois sur cette machine, occupée par ailleurs, niveau rapide, les autres réglages fixés :
+
+| Course | Long prompt | Sans | Avec | Lecture | Échange type |
+|---|---:|---:|---:|---:|---:|
+| 1 | 6 478 jetons | 3,55 s | 3,23 s | +10 % | +2,0 % |
+| 2 | 6 651 jetons | 3,72 s | 3,18 s | +17 % | +2,4 % |
+
+Les deux mesures se suivent et n'alternent pas : sur une machine occupée, le gain annoncé varie d'une course à l'autre.
+
 ## Alternatives écartées
 
-- **Poser la variable au démarrage de LocalMind** : c'est une option d'essai du pilote, qui agirait sans que l'utilisateur l'ait demandée.
+- **Poser la variable au démarrage de LocalMind, ou retenir ces moteurs après une recherche** : c'est une option d'essai du pilote, qui agirait sans que l'utilisateur l'ait demandée.
+- **Annoncer un gain mesuré ailleurs** : il dépend de la carte, de son lien et de la mémoire.
 - **13/16 partout** : plus lent sans les moteurs de copie, comme dit plus haut.
 
 ## Conséquences
