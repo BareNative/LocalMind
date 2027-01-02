@@ -1158,14 +1158,17 @@ const std::uint32_t groupedCoopmatFoursCode[] = {
                 Arena               arena;
                 std::uint32_t       given = wanted;
                 for (; given > 0; given -= std::min(given, step)) {   // where so much is not free, what is: no arena may follow one that is not whole
-                    try {
-                        arena.size   = VkDeviceSize{given} * slotBytes;
-                        arena.buffer = makeBuffer(arena.size, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_SRC_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT,
-                                                  mayShareCopies() ? shown : VkMemoryPropertyFlags{VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT}, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT, 0, true);
-                        break;
+                    arena.size = VkDeviceSize{given} * slotBytes;
+                    // Where the processor reaches it if threads may write there; what it reaches may be scarcer, and the cache is worth more than their help.
+                    for (const VkMemoryPropertyFlags wanted : {mayShareCopies() ? shown : local, local}) {
+                        try {
+                            arena.buffer = makeBuffer(arena.size, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_SRC_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT, wanted, local, 0, true);
+                            break;
+                        }
+                        catch (const std::exception&) {   // the other kind, then less
+                        }
                     }
-                    catch (const std::exception&) {   // less, then
-                    }
+                    if (arena.buffer.buffer != VK_NULL_HANDLE) break;
                 }
                 if (given == 0) break;   // the device memory is full: the cache is as large as it could get
                 bindSets(arena);
@@ -1285,7 +1288,6 @@ const std::uint32_t groupedCoopmatFoursCode[] = {
             // Two halves, or a single slot where a binding or the memory takes no more.
             for (passingSlots = slotsPerArena == 1 ? 1 : std::min(slotsPerArena, passingBeside(slotCount)) / 2 * 2; passing.buffer.buffer == VK_NULL_HANDLE; passingSlots = passingSlots == 2 ? 1 : passingSlots / 4 * 2) {
                 if (passingSlots == 0) return;
-                constexpr VkMemoryPropertyFlags local = VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT;
                 for (const VkMemoryPropertyFlags wanted : {mayCarry() ? shown : local, local}) {   // the card may show the processor less than that
                     try {
                         passing.buffer = makeBuffer(VkDeviceSize{passingSlots} * slotWords * 4, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_SRC_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT, wanted, local);
@@ -1479,7 +1481,7 @@ const std::uint32_t groupedCoopmatFoursCode[] = {
         }
 
         /// Memory of the device that the processor reaches.
-        static constexpr VkMemoryPropertyFlags shown = VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT | VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT;
+        static constexpr VkMemoryPropertyFlags local = VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT, shown = local | VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT;
 
         /// LOCALMIND_SHARE_COPIES=0 or 1 decides for the measure, to compare speeds.
         bool mayShareCopies() const override {
@@ -1581,11 +1583,25 @@ const std::uint32_t groupedCoopmatFoursCode[] = {
                 else {
                     const std::uint8_t* const place = porters.unmapped.front();
                     porters.unmapped.pop_front();
+                    porters.mapping.push_back(place);
                     held.unlock();
                     map(place);
                     held.lock();
+                    std::erase(porters.mapping, place);
+                    porters.over.notify_all();
                 }
             }
+        }
+        /// Nothing reads the slots of `experts` to have them mapped while they are written.
+        void leaveToWriters(std::span<const ExpertBrought> experts) {
+            if (!porters.on) return;
+            std::unique_lock held(porters.lock);
+            if (porters.unmapped.empty() && porters.mapping.empty()) return;
+            const auto taken = [&](const std::uint8_t* place) {
+                return std::ranges::any_of(experts, [&](const ExpertBrought& e) { return porters.at.at(e.slot / slotsPerArena) != nullptr && placeOf(e.slot) == place; });
+            };
+            std::erase_if(porters.unmapped, taken);
+            porters.over.wait(held, [&] { return std::ranges::none_of(porters.mapping, taken); });
         }
         /// The first half of `experts`, for the threads; how many that is.
         std::size_t giveToPorters(std::span<const ExpertBrought> experts) {
@@ -1731,7 +1747,8 @@ const std::uint32_t groupedCoopmatFoursCode[] = {
             for (const auto& e : experts)
                 if (e.slot >= slotCount || hostSlot(e.block) == noSlot) throw std::runtime_error("an expert is brought from a block of the host to a slot of the cache");
             const std::size_t all = experts.size();
-            experts               = experts.subspan(giveToPorters(experts));
+            leaveToWriters(experts);
+            experts = experts.subspan(giveToPorters(experts));
             for (std::uint32_t q = 0; q < beside.queues; ++q) {   // a queue alone does not fill the link
                 const std::size_t first = experts.size() * q / beside.queues, end = experts.size() * (q + 1) / beside.queues;
                 if (first == end) continue;
@@ -2973,6 +2990,7 @@ const std::uint32_t groupedCoopmatFoursCode[] = {
             std::condition_variable         changed, over;
             std::deque<Piece>               waiting;
             std::deque<const std::uint8_t*> unmapped;   // slots never touched
+            std::vector<const std::uint8_t*> mapping;   // those being touched
             std::size_t                     out    = 0;       // pieces given and not copied yet
             bool                            leaves = false;
         };
