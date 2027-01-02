@@ -353,6 +353,13 @@ void missingOnTheDevice(const lm::model::ModelInfo& info, const Adapter& gpu) {
     if (chosen["expertArenaFromDriver"].asBool(false)) {
         std::printf("missing experts on %s: %.3f ms by the processor, %.3f ms over the link\n", gpu.name.c_str(), 1e3 * measured["processorSeconds"].asNumber(), 1e3 * measured["linkSeconds"].asNumber());
         expect(measured["linkSeconds"].asNumber() > 0 && (chosen["missingExperts"].asString() == "link") == faster, "nobody asked: the faster of the two, as measured at load");
+        // An arena that lacks experts leaves the choice to the same measurement, as long as the driver gives the whole of it (docs/adr/0205).
+        options.expertArenaBytes = 9 * 8192;
+        const auto lacking       = loadAsAsked(info, options)->description();
+        const auto timed         = lacking["missingExpertsMeasured"];
+        if (lacking["expertArenaFromDriver"].asBool(false))
+            expect((lacking["missingExperts"].asString() == "link") == (timed["linkSeconds"].asNumber() < timed["processorSeconds"].asNumber()) && lacking["landingExperts"].asInt() == 0, "nor does an arena that lacks experts decide of itself");
+        options.expertArenaBytes = every;
         // Without a profile, every expert is brought in before anyone asks for it (docs/adr/0156).
         options.missingExperts = MissingExperts::inPlace;
         const auto fresh       = loadAsAsked(info, options);
@@ -778,7 +785,8 @@ void promptsByGroups(const lm::model::ModelInfo& info, const Adapter& gpu) {
         expect(pairs == 0 || measured["pairedExperts"].asBool(false) == (pairs <= oneByOne), "and are where it is faster");
         expect(!told["pairedExperts"].asBool(true) && told["pairedExpertsMeasured"]["pairsSeconds"].asNumber() == 0, "a choice that was made is followed, without a measurement");
     }
-    Logits reference;
+    Logits        reference;
+    std::uint64_t expertBytes = 0;
     for (const std::size_t slots : {5U, 11U}) {
         options.deviceExperts = slots;
         const auto engine     = loadAsAsked(info, options);
@@ -814,6 +822,7 @@ void promptsByGroups(const lm::model::ModelInfo& info, const Adapter& gpu) {
         expect(lm::routes::replay(recorder.text()).differences == 0, "what the cache and the arena did replays");
         const auto stats = engine->stats();
         expect(stats.expertHits + stats.expertMisses == stats.expertReads && stats.expertMisses > 0, "experts were missing");
+        if (stats.expertHits > 0) expertBytes = stats.expertBytesVram / stats.expertHits;
 
         // Stopped between two layers of its only chunk: the conversation before it is still there.
         engine->reset();
@@ -827,6 +836,36 @@ void promptsByGroups(const lm::model::ModelInfo& info, const Adapter& gpu) {
         const auto resumed = ask(*engine, text);
         expect(resumed.reusedTokens > 0 && Logits{*engine->forward(42, true)} == reference, "and the conversation goes on from what it held");
     }
+    // An arena that the driver does not give: the experts land in a few blocks that it does give, on their way to the device (docs/adr/0205).
+    expect(expertBytes > 0, "the cache of the device served some");
+    for (const std::uint64_t arena : {std::uint64_t{1} << 24, std::uint64_t{9} * 8192, 11 * expertBytes})   // every expert, fewer than a layer has, and fewer than the blocks: the arena reads whole windows
+        for (const std::uint64_t blocks : {1U, 5U}) {
+            auto landing             = options;
+            landing.expertArenaBytes = arena;
+            landing.deviceHostBytes  = blocks * expertBytes;
+            const auto engine        = loadAsAsked(info, landing);
+            const auto told          = engine->description();
+            expect(!told["expertArenaFromDriver"].asBool(true) && told["missingExperts"].asString() == "processor", "the arena is in the memory of the process, where the processor computes the experts of a generation");
+            if (told["landingExperts"].asInt() == 0) {   // the other programs leave too little memory
+                std::printf("no blocks to land experts for %s\n", gpu.name.c_str());
+                continue;
+            }
+            expect(told["landingExperts"].asInt() == static_cast<std::int64_t>(blocks) && told["groupedTokens"].asInt() > 0, "no more blocks than the room left");
+            lm::routes::Recorder recorder;
+            engine->setRouteRecorder(&recorder);
+            std::uint64_t taken = 0;
+            for (const std::size_t chunk : {0U, 7U, 100U}) {
+                engine->reset();
+                engine->setPromptChunk(chunk);
+                (void)ask(*engine, text);
+                // The token after the prompt has experts computed by the processor, whose last bits are not those of the device.
+                expect(difference(reference, Logits{*engine->forward(42, true)}) < 1e-3, "the scores of an arena that the device reads, whatever the chunks");
+                taken += engine->stats().expertUploads;
+            }
+            engine->setRouteRecorder(nullptr);
+            expect(lm::routes::replay(recorder.text()).differences == 0, "what the cache and the arena did replays");
+            expect(taken > 0, "the cache took in experts of the prompt");
+        }
     // The few tokens that would be left after a whole chunk are read with it: the engine asks whether to stop as often as for any prompt of one chunk.
     {
         const auto engine = loadAsAsked(info, options);

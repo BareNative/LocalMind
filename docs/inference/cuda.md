@@ -96,6 +96,10 @@ fois les poids pour deux à huit jetons, quel que soit leur format. « Speed of 
 
 À huit jetons, BF16 prend 219 µs par Direct3D 12 sur la même carte : la cause de l'écart n'a pas été trouvée, et dérouler les boucles de la tuile n'y change rien.
 
+### Experts d'un prompt par groupes
+
+CUDA compile aussi `hip/grouped.hip` : chaque expert d'un prompt est lu une fois pour tous les jetons qui l'ont choisi. Quand le pilote ne donne pas l'arène, les experts passent par un tampon de 64 blocs ([ADR 0205](../adr/0205-faire-passer-les-experts-d-un-prompt-par-un-tampon.md)). Mistral 5 Nano, prompt de 486 jetons, RTX 4060 Ti et 16 Go de RAM sous Windows : 21,6 s au lieu de 47,3 (médianes), la génération restant à quelques pour cent près.
+
 ## Couverture
 
 | Opération | CUDA | Écart au processeur, sur la RTX 4060 Ti |

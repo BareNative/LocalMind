@@ -255,6 +255,13 @@ public:
         if (data != nullptr) munmap(const_cast<std::uint8_t*>(data), bytes);
 #endif
     }
+    /// Gives the pages read so far back to the system, which keeps them as long as nothing else wants them: reading them again costs little.
+    /// Windows counts them as taken while they are in the working set of the process; elsewhere they already are for whoever asks.
+    void rest() const {
+#if defined(_WIN32)
+        if (data != nullptr) VirtualUnlock(const_cast<std::uint8_t*>(data), bytes);   // false, since nothing is locked: that is what takes them out
+#endif
+    }
     MappedFile(const MappedFile&)            = delete;
     MappedFile& operator=(const MappedFile&) = delete;
 

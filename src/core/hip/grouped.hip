@@ -2,7 +2,7 @@
 // Author: Ambroise Leclerc
 // Created: 2026-12-26
 //
-// LocalMind — HIP kernels
+// LocalMind — HIP and CUDA kernels
 // Role: Routed experts, each over the tokens that chose it: a row of the MXFP4 weights is read once for up to eight of them.
 // Thread: GPU invocations, 64 per workgroup | Alloc: none
 // LLM: The bits of expertProduct for each token, whichever tokens share its group: same terms, same order of the sums. Change them together (docs/adr/0105)

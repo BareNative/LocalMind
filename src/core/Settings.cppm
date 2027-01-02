@@ -128,7 +128,7 @@ const std::vector<Setting>& all() {
         s.push_back({.id = "expertRamGiB", .label = "Arène des experts", .description = "Mémoire vive où les experts sont lus du SSD par E/S directes, et où le GPU lit ceux qu'il n'a pas. 0 : les fichiers de poids sont projetés en mémoire.",
                      .type = Type::number, .part = Part::ram, .fallback = {}, .minimum = 0, .maximum = 1.0e6, .unit = "Gio", .needsExperts = true,
                      .flag = "expert-ram", .flagHelp = "read the routed experts with direct I/O into this much memory (0: map the files;\n default: as the placement plan says)"});
-        s.push_back({.id = "missingExperts", .label = "Experts absents du GPU", .description = "Qui calcule, pendant la génération, un expert que le cache du GPU n'a pas : le processeur (processor), ou le GPU, qui le lit en mémoire vive par son lien (link, avec une arène). auto : mesuré au chargement.",
+        s.push_back({.id = "missingExperts", .label = "Experts absents du GPU", .description = "Qui calcule, pendant la génération, un expert que le cache du GPU n'a pas : le processeur (processor), ou le GPU, qui le lit en mémoire vive par son lien (link, avec une arène). auto : mesuré au chargement ; le processeur si le pilote ne peut pas donner toute l'arène.",
                      .type = Type::choice, .results = Results::tolerance, .part = Part::gpu, .fallback = "auto", .choices = {"auto", "processor", "link"}, .needsGpu = true, .needsExperts = true,
                      .dependsOn = "device", .dependsOff = "cpu",
                      .flag = "missing-experts", .flagHelp = "auto, processor or link: what computes the experts the adapter lacks during a\n generation (link: the adapter, from the expert arena; default: measured at load)"});

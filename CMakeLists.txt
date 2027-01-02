@@ -177,7 +177,7 @@ if(LOCALMIND_CUDA)
     target_include_directories(localmind_core SYSTEM PRIVATE "${cuda_include}")
     target_link_libraries(localmind_core PRIVATE ${CMAKE_DL_LIBS})
     # All but the platform is shared with HIP.
-    localmind_add_cuda_kernels(localmind_core ${cuda_rows} src/core/cuda/platform.cu src/core/hip/common.hip src/core/hip/products.hip src/core/hip/encoder.hip src/core/hip/experts.hip src/core/hip/steps.hip src/core/cuda/tiles.cu)
+    localmind_add_cuda_kernels(localmind_core ${cuda_rows} src/core/cuda/platform.cu src/core/hip/common.hip src/core/hip/products.hip src/core/hip/encoder.hip src/core/hip/experts.hip src/core/hip/steps.hip src/core/hip/grouped.hip src/core/cuda/tiles.cu)
 endif()
 if(LOCALMIND_D3D12)
     # The units that see the Windows SDK. Its libraries are opened at run time: nothing is linked (docs/adr/0098).
