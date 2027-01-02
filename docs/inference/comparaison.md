@@ -135,6 +135,38 @@ Hors protocole, le soir du 31 décembre, avec la version de la pull request #569
 - Aucun des deux ne calculait plusieurs demandes ensemble dans ces essais. LocalMind le fait depuis ([ADR 0199](../adr/0199-repondre-a-plusieurs-demandes-a-la-fois.md)) : voir ci-dessous.
 - Les pauses les plus longues (p99, 400 jetons) sont proches : 35 à 47 ms pour LocalMind, 37 à 52 pour Strata. Strata reste devant sur `french-long`, 37 et 38 ms contre 45 et 47.
 
+### Version 0.7, 2 janvier 2027
+
+Hors protocole : sans intervalle de confiance ni comparaison de la qualité. Le programme Linux publié de la version 0.7, avec ses réglages par défaut, face à Strata 0.2.38 avec son drafter, sur la machine du 31 décembre.
+« Copies » est la même version avec `RADV_EXPERIMENTAL=transfer_queue`, qui ouvre les moteurs de copie de la carte. Médianes.
+
+**Demandes envoyées ensemble** : environ 2 000 jetons lus et 200 écrits par demande, textes jamais lus, moteurs alternés (Strata, LocalMind, LocalMind, Strata). Quatre mesures par case, deux pour « Copies ».
+
+| Jusqu'à la fin de toutes les réponses | Strata | LocalMind | LocalMind, copies |
+|---|---:|---:|---:|
+| Une demande | 4,64 s | 3,24 s | 3,11 s |
+| Deux demandes | 9,26 s | 5,93 s | 5,40 s |
+| Quatre demandes | 18,8 s | 10,2 s | 9,1 s |
+
+| Débit total, lecture comprise (jetons/s) | Strata | LocalMind | LocalMind, copies |
+|---|---:|---:|---:|
+| Une demande | 43 | 62 | 64 |
+| Deux demandes | 43 | 67 | 74 |
+| Quatre demandes | 43 | 79 | 88 |
+
+À quatre demandes, les mesures de Strata vont de 17,9 à 20,1 s.
+
+**Une demande à la fois**, selon la longueur du prompt :
+
+| Prompt | | Strata | LocalMind | LocalMind, copies |
+|---|---|---:|---:|---:|
+| 70 jetons | premier jeton | 0,43 s | 0,38 s | 0,37 s |
+| | génération | 81 jetons/s | 112 jetons/s | 113 jetons/s |
+| 2 141 jetons | premier jeton | 2,00 s | 1,36 s | 1,21 s |
+| | génération | 74 jetons/s | 103 jetons/s | 102 jetons/s |
+| 11 806 jetons | premier jeton | 9,95 s | 5,93 s | 5,73 s |
+| | génération | 71 jetons/s | 106 jetons/s | 100 jetons/s |
+
 ### Plusieurs demandes à la fois, 1er janvier 2027
 
 Hors protocole. Des réponses de 200 jetons à température 0. Chaque prompt commence par un nombre neuf, pour qu'aucun moteur ne reprenne une lecture passée. Les trois premiers ont
