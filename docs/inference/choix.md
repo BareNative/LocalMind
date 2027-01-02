@@ -25,7 +25,7 @@ Ces mesures ont la même forme (`lm.trials`) : un tour pour réveiller la carte,
 
 | Choix | API | Pour l'imposer | ADR |
 |---|---|---|---|
-| Jetons d'un long prompt lus d'un trait pendant que d'autres réponses avancent : de 512 à 4 096, selon le temps du morceau précédent | Vulkan | `LOCALMIND_PIECE_BESIDE` | [0199](../adr/0199-repondre-a-plusieurs-demandes-a-la-fois.md) |
+| Jetons d'un long prompt lus d'un trait pendant que d'autres réponses avancent : de 512 à 4 096, selon le temps du morceau précédent ; une coupe qui raccourcit peu l'attente est reprise | Vulkan | `LOCALMIND_PIECE_BESIDE` | [0199](../adr/0199-repondre-a-plusieurs-demandes-a-la-fois.md) |
 | Répondre ensemble, ou l'une après l'autre, selon ce que coûte un jeton dans les deux cas | Vulkan | aucun moyen | [0199](../adr/0199-repondre-a-plusieurs-demandes-a-la-fois.md) |
 
 ## Constantes

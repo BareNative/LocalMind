@@ -46,6 +46,37 @@ using namespace webfront::bdd;
 using lm::Json;
 
 namespace {
+const Scenario piecesBeside{"A piece of a prompt is only cut when that shortens the wait of the other answers", [] {
+    given("machines whose pieces take a fixed time, and more for each token", [] {
+        // The length of the pieces once `count` of them were read, and how many were shorter than those to start with.
+        const auto read = [](lm::engine::PieceBeside& piece, int count, double fixed, double perToken) {
+            int shorter = 0;
+            for (int i = 0; i < count; ++i) {
+                if (piece.tokens() < 2048) ++shorter;
+                piece.took(piece.tokens(), fixed + perToken * static_cast<double>(piece.tokens()));
+            }
+            return shorter;
+        };
+        then("the cut stays where it pays, is taken back where it does not, and is tried again later", [&] {
+            lm::engine::PieceBeside slow, fetching, quick, asked;
+            read(slow, 20, 0.1, 1e-3);
+            expect(slow.tokens() == 1024, "half the tokens take about half the time: the others wait less");
+            expect(read(fetching, 20, 0.69, 3e-4) == 1 && fetching.tokens() == 2048, "most of the time is the same whatever the tokens: one cut is tried, and taken back");
+            expect(read(fetching, 40, 0.69, 3e-4) == 1 && fetching.tokens() == 2048, "another one much later");
+            read(quick, 20, 0.05, 1e-4);
+            expect(quick.tokens() == lm::engine::PieceBeside::most, "a fast machine reads the longest pieces");
+            asked.impose(700);
+            read(asked, 20, 0.1, 1e-3);
+            expect(asked.tokens() == 700, "what was asked for stays");
+        });
+        then("the short end of a prompt tells nothing", [] {
+            lm::engine::PieceBeside piece;
+            piece.took(600, 5);
+            expect(piece.tokens() == 2048, "nothing was learnt");
+        });
+    });
+}};
+
 const Scenario twoWaysTimed{"Two ways of doing the same thing are timed against each other", [] {
     given("durations made up for each call", [&] {
         then("the best of each counts once the rounds agree, and the first round does not", [&] {
