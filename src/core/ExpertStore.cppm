@@ -355,9 +355,11 @@ private:
 
     /// A slot never used, else the least worthy of a few drawn at random among those nothing holds. `mutex` held.
     std::size_t freeSlot(const Heat& heat) {
-        if (used < slots.size()) return used++;
+        const auto idle = [&](std::size_t s) { return slots[s].pins == 0 && slots[s].state != State::reading; };
+        while (used < slots.size())
+            if (const std::size_t s = used++; idle(s)) return s;   // clear() starts over, and leaves those being read or held as they are
         return expertcache::leastWorthy(
-            random, slots.size(), [&](std::size_t s) { return slots[s].pins == 0 && slots[s].state != State::reading; },
+            random, slots.size(), idle,
             [&](std::size_t s) -> std::uint64_t { return slots[s].expert == noExpert || !heat ? 0 : heat(slots[s].expert); });
     }
 
