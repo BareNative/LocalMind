@@ -1524,15 +1524,27 @@ const std::uint32_t groupedCoopmatFoursCode[] = {
                 porters.on = false;
             }
             if (!porters.on) return closePorters(), false;
-            const std::lock_guard held(porters.lock);   // the rest while nothing is asked
-            for (std::uint32_t slot = first; slot < first + count; ++slot) porters.unmapped.push_back(placeOf(slot));
-            porters.changed.notify_all();
+            mapPlaces(first, count);
             return true;
         }
         std::uint8_t* placeOf(std::uint32_t slot) const { return porters.at.at(slot / slotsPerArena) + slot % slotsPerArena * (std::size_t{slotWords} * 4); }
         /// The system maps that memory at its first use, page by page, which takes longer than the copy.
         void map(const std::uint8_t* place) const {
             for (std::size_t at = 0; at < std::size_t{slotWords} * 4; at += 4096) [[maybe_unused]] const std::uint8_t mapped = *const_cast<const volatile std::uint8_t*>(place + at);
+        }
+
+        /// All of them now: later, a read could meet a write of the device. Four threads take a quarter of the time of one.
+        void mapPlaces(std::uint32_t first, std::uint32_t count) const {
+            std::atomic<std::uint32_t> next{first};
+            const auto                 some = [&] { for (std::uint32_t slot = next++; slot < first + count; slot = next++) map(placeOf(slot)); };
+            std::vector<std::thread>   helpers;
+            try {
+                while (helpers.size() < 3) helpers.emplace_back(some);
+            }
+            catch (const std::system_error&) {   // fewer do it too
+            }
+            some();
+            for (auto& helper : helpers) helper.join();
         }
 
         /// Whether the queues and the threads together bring experts sooner than the queues alone, while the device moves its own memory: at rest, the
@@ -1568,40 +1580,17 @@ const std::uint32_t groupedCoopmatFoursCode[] = {
         void carryBeside() {
             std::unique_lock held(porters.lock);
             while (true) {
-                porters.changed.wait(held, [&] { return porters.leaves || !porters.waiting.empty() || !porters.unmapped.empty(); });
-                if (!porters.waiting.empty()) {
-                    const Porters::Piece piece = porters.waiting.front();
-                    porters.waiting.pop_front();
-                    held.unlock();
-                    std::memcpy(piece.to, piece.from, piece.bytes);
-                    // Read back: the writes may still be on the bus, and a read comes back after them, as in arrived().
-                    [[maybe_unused]] const std::uint8_t last = *const_cast<const volatile std::uint8_t*>(piece.to + piece.bytes - 1);
-                    held.lock();
-                    if (--porters.out == 0) porters.over.notify_all();
-                }
-                else if (porters.leaves) return;
-                else {
-                    const std::uint8_t* const place = porters.unmapped.front();
-                    porters.unmapped.pop_front();
-                    porters.mapping.push_back(place);
-                    held.unlock();
-                    map(place);
-                    held.lock();
-                    std::erase(porters.mapping, place);
-                    porters.over.notify_all();
-                }
+                porters.changed.wait(held, [&] { return porters.leaves || !porters.waiting.empty(); });
+                if (porters.waiting.empty()) return;
+                const Porters::Piece piece = porters.waiting.front();
+                porters.waiting.pop_front();
+                held.unlock();
+                std::memcpy(piece.to, piece.from, piece.bytes);
+                // Read back: the writes may still be on the bus, and a read comes back after them, as in arrived().
+                [[maybe_unused]] const std::uint8_t last = *const_cast<const volatile std::uint8_t*>(piece.to + piece.bytes - 1);
+                held.lock();
+                if (--porters.out == 0) porters.over.notify_all();
             }
-        }
-        /// Nothing reads the slots of `experts` to have them mapped while they are written.
-        void leaveToWriters(std::span<const ExpertBrought> experts) {
-            if (!porters.on) return;
-            std::unique_lock held(porters.lock);
-            if (porters.unmapped.empty() && porters.mapping.empty()) return;
-            const auto taken = [&](const std::uint8_t* place) {
-                return std::ranges::any_of(experts, [&](const ExpertBrought& e) { return porters.at.at(e.slot / slotsPerArena) != nullptr && placeOf(e.slot) == place; });
-            };
-            std::erase_if(porters.unmapped, taken);
-            porters.over.wait(held, [&] { return std::ranges::none_of(porters.mapping, taken); });
         }
         /// The first half of `experts`, for the threads; how many that is.
         std::size_t giveToPorters(std::span<const ExpertBrought> experts) {
@@ -1628,7 +1617,6 @@ const std::uint32_t groupedCoopmatFoursCode[] = {
             {
                 const std::lock_guard held(porters.lock);
                 porters.leaves = true;
-                porters.unmapped.clear();
             }
             porters.changed.notify_all();
             for (auto& thread : porters.threads) thread.join();
@@ -1747,7 +1735,6 @@ const std::uint32_t groupedCoopmatFoursCode[] = {
             for (const auto& e : experts)
                 if (e.slot >= slotCount || hostSlot(e.block) == noSlot) throw std::runtime_error("an expert is brought from a block of the host to a slot of the cache");
             const std::size_t all = experts.size();
-            leaveToWriters(experts);
             experts = experts.subspan(giveToPorters(experts));
             for (std::uint32_t q = 0; q < beside.queues; ++q) {   // a queue alone does not fill the link
                 const std::size_t first = experts.size() * q / beside.queues, end = experts.size() * (q + 1) / beside.queues;
@@ -2989,8 +2976,6 @@ const std::uint32_t groupedCoopmatFoursCode[] = {
             std::mutex                      lock;
             std::condition_variable         changed, over;
             std::deque<Piece>               waiting;
-            std::deque<const std::uint8_t*> unmapped;   // slots never touched
-            std::vector<const std::uint8_t*> mapping;   // those being touched
             std::size_t                     out    = 0;       // pieces given and not copied yet
             bool                            leaves = false;
         };

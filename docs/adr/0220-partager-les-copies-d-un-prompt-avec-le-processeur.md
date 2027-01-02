@@ -34,7 +34,7 @@ Radeon AI PRO R9700 (RADV, Mesa 26.2.4), Ryzen 9 3900X, Mistral 5 Nano, sans mot
 
 Une demande de 2 086 jetons et sa réponse de 200 jetons prennent 3,10 à 3,19 s au lieu de 3,29 et 3,30 s. À 256 jetons, les réponses de trois prompts sont celles d'avant.
 
-Au chargement, seize experts prennent 4,1 et 4,2 ms avec les fils, 7,9 et 8,0 ms sans eux. Le chargement dure environ 0,5 s de plus (8,8 à 9,0 s contre 8,4).
+Au chargement, seize experts prennent 4,1 et 4,2 ms avec les fils, 7,9 et 8,0 ms sans eux. Le chargement dure environ 0,5 s de plus (9,0 à 9,2 s contre 8,6, une course de chaque). La première réponse qui suit prend autant de temps qu'avant, 6,4 à 6,7 s, pendant que les caches se remplissent.
 
 Le partage a été réglé sur un prototype, une course par ligne pour trois prompts de 2 077 jetons et un de 11 439 :
 
@@ -57,6 +57,7 @@ Avec la moitié des copies, deux, trois et quatre fils se valent sur les prompts
 ## Conséquences
 
 - Deux fils de plus travaillent pendant la lecture d'un prompt. Ils dorment le reste du temps.
-- Juste après le chargement, ils parcourent les places réservées, car le système ne les montre page par page qu'au premier accès. Un prompt lu à ce moment passe avant.
+- Le système ne montre la mémoire de la carte au processeur que page par page, au premier accès. Le chargement touche donc d'avance les 416 places réservées : 0,17 s à quatre fils, 0,73 s à un seul. Le faire en arrière-plan aurait laissé un fil lire une place que la carte écrit.
+- Là où la mémoire que le processeur atteint manque, le cache revient à la mémoire ordinaire de la carte plutôt que de rétrécir, et les fils ne servent pas.
 - Le cache d'experts de la carte est pris dans la mémoire que le processeur atteint, quand l'essai est possible.
 - Seule la Radeon AI PRO R9700 a été mesurée. Ailleurs, la mesure au chargement décide. Seul Vulkan est concerné.
