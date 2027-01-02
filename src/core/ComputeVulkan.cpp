@@ -57,7 +57,7 @@ namespace lm::compute {
 bool available() {
     return false;
 }
-std::unique_ptr<Device> open(int, std::uint64_t, HostMemory, std::uint32_t) {
+std::unique_ptr<Device> open(int, std::uint64_t, HostMemory, std::uint32_t, bool) {
     throw std::runtime_error("LocalMind was built without the GPU engine (Vulkan SDK or glslc missing)");
 }
 
