@@ -16,6 +16,7 @@ Mesa annonce que `RADV_EXPERIMENTAL=transfer_queue` remplacera cette écriture :
 - **Avec ces moteurs, la place des experts attendus passe de 7/16 à 13/16 des experts d'un bloc.** Sans eux elle reste à 7/16 : la même augmentation y ralentit la lecture (947 à 886 jetons/s sur la prose, 925 à 870 sur le français).
 - **LocalMind ne montre ces moteurs que si quelqu'un l'a demandé** (ajouté le 2027-01-02) : c'est le réglage `copyEngines`, ou `--copy-engines`, éteint par défaut. RADV lit son option quand
   une instance Vulkan est créée. LocalMind en crée donc une seconde, avec l'option, et retire celle-ci aussitôt : la première instance ne change pas, et aucun redémarrage n'est nécessaire.
+  C'est fait au démarrage, avant le premier fil, car changer l'environnement pendant que d'autres le lisent n'est pas sûr ; et seulement si une carte peut cacher ces moteurs.
 - **Le réglage n'est proposé que là où il agit** : une carte dédiée pilotée par RADV, dont la première instance ne montre pas ces moteurs et la seconde si. C'est essayé, pas déduit d'un nom ou d'une version.
 - **Le mode banc d'essai en mesure le gain quand on le lui demande** et ne le retient jamais (comme l'ADR [0200](0200-proposer-les-reglages-qui-changent-les-reponses.md)). Il donne le temps de lecture d'un long
   prompt avec et sans, puis l'effet sur un échange type, et dit quand l'écart ne dépasse pas la variation des mesures.

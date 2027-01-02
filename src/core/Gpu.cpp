@@ -5,7 +5,7 @@
 // LocalMind — core
 // Role: GPU adapters through Vulkan: enumeration, memory budget, host-to-device and host-import probes, on Windows, Linux and macOS (MoltenVK).
 // Thread: thread-safe (each Vulkan instance created once, mutex on the capability cache) | Alloc: heap
-// LLM: The only place that creates Vulkan instances: a handle of one never goes with a device of the other; on macOS the loader is pointed at the MoltenVK of the executable folder
+// LLM: The only place that creates Vulkan instances: a handle of one never goes with a device of the other, and the second changes the environment, so only before any thread; on macOS the loader is pointed at the MoltenVK of the executable folder
 
 module;
 #include <algorithm>
@@ -54,6 +54,7 @@ GpuBench benchGpuTransfer(int vulkanIndex, const Progress&, const std::vector<Ba
     bench.error       = "LocalMind was built without Vulkan";
     return bench;
 }
+void          showHiddenCopyEngines() {}
 bool          hidesCopyEngines(int) { return false; }
 VulkanAdapter vulkanAdapter(int, bool) { return {}; }
 void* vulkanPhysicalDevice(int) {
@@ -126,23 +127,9 @@ namespace {
     }
 
     /// A second one, whose RADV shows the engines of the card that only copy: it hides them unless an option of its own is in the environment when
-    /// an instance is created (docs/adr/0134). The option is taken back at once: neither the first instance nor another program sees it.
+    /// an instance is created (docs/adr/0134). Empty until showHiddenCopyEngines() made it, and for good where nothing is hidden.
     Instance& unveiled() {
-        static Instance       shared;
-        static std::once_flag once;
-        std::call_once(once, [] {
-#if defined(__linux__)
-            constexpr const char* name   = "RADV_EXPERIMENTAL";
-            const char* const     before = std::getenv(name);
-            const std::string     kept   = before ? before : "";
-            ::setenv(name, (kept.empty() ? std::string("transfer_queue") : kept + ",transfer_queue").c_str(), 1);
-            create(shared);
-            if (before) ::setenv(name, kept.c_str(), 1);
-            else ::unsetenv(name);
-#else
-            shared.error = "no driver of this system hides its copy engines";
-#endif
-        });
+        static Instance shared;
         return shared;
     }
 
@@ -155,30 +142,35 @@ namespace {
         return std::ranges::any_of(families, [](const auto& f) { return (f.queueFlags & VK_QUEUE_TRANSFER_BIT) != 0 && (f.queueFlags & others) == 0; });
     }
 
+    struct Identity {
+        VkDriverId                              driver;
+        VkPhysicalDeviceType                    type;
+        std::array<std::uint8_t, VK_UUID_SIZE> uuid;
+    };
+    Identity identify(VkPhysicalDevice device) {
+        VkPhysicalDeviceIDProperties identity{};
+        identity.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_ID_PROPERTIES;
+        VkPhysicalDeviceDriverProperties driver{};
+        driver.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DRIVER_PROPERTIES;
+        driver.pNext = &identity;
+        VkPhysicalDeviceProperties2 properties{};
+        properties.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2;
+        properties.pNext = &driver;
+        vkGetPhysicalDeviceProperties2(device, &properties);
+        return {driver.driverID, properties.properties.deviceType, std::to_array(identity.deviceUUID)};
+    }
+    bool mayHideCopyEngines(VkPhysicalDevice device) {
+        const Identity found = identify(device);
+        return found.driver == VK_DRIVER_ID_MESA_RADV && found.type == VK_PHYSICAL_DEVICE_TYPE_DISCRETE_GPU && !showsCopyEngines(device);
+    }
+
     /// The adapter `vulkanIndex` as the second instance shows it, when that is what brings its copy engines into sight; else null.
     VkPhysicalDevice withCopyEngines(int vulkanIndex) {
         const auto& vk = instance();
-        if (vulkanIndex < 0 || static_cast<std::size_t>(vulkanIndex) >= vk.devices.size()) return VK_NULL_HANDLE;
-        struct Identity {
-            VkDriverId                              driver;
-            VkPhysicalDeviceType                    type;
-            std::array<std::uint8_t, VK_UUID_SIZE> uuid;
-        };
-        const auto identify = [](VkPhysicalDevice device) {
-            VkPhysicalDeviceIDProperties identity{};
-            identity.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_ID_PROPERTIES;
-            VkPhysicalDeviceDriverProperties driver{};
-            driver.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DRIVER_PROPERTIES;
-            driver.pNext = &identity;
-            VkPhysicalDeviceProperties2 properties{};
-            properties.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2;
-            properties.pNext = &driver;
-            vkGetPhysicalDeviceProperties2(device, &properties);
-            return Identity{driver.driverID, properties.properties.deviceType, std::to_array(identity.deviceUUID)};
-        };
+        if (unveiled().devices.empty() || vulkanIndex < 0 || static_cast<std::size_t>(vulkanIndex) >= vk.devices.size()) return VK_NULL_HANDLE;
         const VkPhysicalDevice plain = vk.devices[static_cast<std::size_t>(vulkanIndex)];
-        const Identity         wanted = identify(plain);
-        if (wanted.driver != VK_DRIVER_ID_MESA_RADV || wanted.type != VK_PHYSICAL_DEVICE_TYPE_DISCRETE_GPU || showsCopyEngines(plain)) return VK_NULL_HANDLE;
+        if (!mayHideCopyEngines(plain)) return VK_NULL_HANDLE;
+        const Identity wanted = identify(plain);
         for (const VkPhysicalDevice device : unveiled().devices)
             if (const Identity found = identify(device); found.driver == wanted.driver && found.uuid == wanted.uuid && showsCopyEngines(device)) return device;
         return VK_NULL_HANDLE;
@@ -222,6 +214,19 @@ namespace {
     }
 
 }   // namespace
+
+void showHiddenCopyEngines() {
+#if defined(__linux__)
+    if (!unveiled().devices.empty() || std::ranges::none_of(instance().devices, mayHideCopyEngines)) return;
+    constexpr const char* name   = "RADV_EXPERIMENTAL";
+    const char* const     before = std::getenv(name);
+    const std::string     kept   = before ? before : "";
+    ::setenv(name, (kept.empty() ? std::string("transfer_queue") : kept + ",transfer_queue").c_str(), 1);
+    create(unveiled());
+    if (before) ::setenv(name, kept.c_str(), 1);   // neither the first instance nor another program sees the option
+    else ::unsetenv(name);
+#endif
+}
 
 bool hidesCopyEngines(int vulkanIndex) { return withCopyEngines(vulkanIndex) != VK_NULL_HANDLE; }
 

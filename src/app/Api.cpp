@@ -2157,6 +2157,7 @@ void start(const Options& options) {
     if (options.remote && options.apiToken.empty()) throw std::runtime_error("a server that listens beyond this machine needs an API token");
     std::optional<tools::Builtins> builtins;   // made first: a folder that is not one is refused before anything starts
     if (!options.remote) builtins.emplace(std::filesystem::path(std::u8string(options.toolsDirectory.begin(), options.toolsDirectory.end())));
+    hw::showHiddenCopyEngines();   // while this is the only thread
     services     = std::make_unique<Services>();
     Services& s  = *services;
     s.builtins   = std::move(builtins);
