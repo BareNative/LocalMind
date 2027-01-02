@@ -8,6 +8,7 @@
 // LLM: The offsets of the files written here are deliberately unaligned
 
 #include <algorithm>
+#include <atomic>
 #include <condition_variable>
 #include <chrono>
 #include <cstddef>
@@ -189,6 +190,14 @@ const Scenario arenaRoom{"An arena that cannot be paged out leaves the machine a
     });
 }};
 
+const Scenario arenaMostlyOnStorage{"A token waits mostly for the storage when the two memories hold less than half of the experts", [] {
+    given("a model of 16 experts", [] {});
+    then("the device and the arena count together", [] {
+        expect(lm::experts::mostlyOnStorage(3, 4, 16) && !lm::experts::mostlyOnStorage(3, 5, 16), "half of the experts in the two memories is enough not to wait mostly for the storage");
+        expect(!lm::experts::mostlyOnStorage(16, 0, 16) && !lm::experts::mostlyOnStorage(0, UINT64_MAX, 16), "nor does anyone wait for it when one of them holds all");
+    });
+}};
+
 const Scenario arenaKeepsTheDriveAwake{"The drive is kept awake while experts are asked for, and left alone after", [] {
     given("an arena on a file system that takes direct reads", [] {});
     then("small reads go on for a while after a request, count in no figure, then stop", [] {
@@ -351,23 +360,33 @@ const Scenario readsGoFirst{"The reads that somebody waits for go before those a
 }};
 
 const Scenario arenaKeepsSlotsInFlight{"A slot being read is not given away, even when nobody waits for it", [] {
-    given("an arena of one expert whose read is in flight and whose batch has gone", [] {});
-    then("another expert is refused until the read ends", [] {
+    given("an arena of one expert whose read is in flight", [] {});
+    then("another expert is refused while a batch holds it, and waits for the end of the read once the batch has gone", [] {
         Simulated sim;
-        auto      store = sim.store(1);
-        store.request(zero, {});   // the batch goes at once
-        bool refused = false;
-        try {
-            store.request(one, {});
+        auto      store   = sim.store(1);
+        bool      refused = false;
+        {
+            const auto held = store.request(zero, {});
+            try {
+                store.request(one, {});
+            }
+            catch (const std::runtime_error&) {
+                refused = true;
+            }
         }
-        catch (const std::runtime_error&) {
-            refused = true;
-        }
-        expect(refused, "the destination is still being written");
+        expect(refused, "nothing will free the slot");
         store.clear();
-        expect(store.contents().experts.at(0) == 0, "clearing does not give it up either");
+        expect(store.contents().experts.at(0) == 0, "clearing does not give up a slot being written");
+        lm::experts::Store::Batch next;
+        std::atomic<bool>     asked{false};
+        std::thread           other([&] {
+            next  = store.request(one, {});
+            asked = true;
+        });
+        std::this_thread::sleep_for(std::chrono::milliseconds(20));
+        expect(!asked, "the destination is still being written");
         sim.device.complete(0);
-        const auto next = store.request(one, {});
+        other.join();
         sim.device.complete(1);
         expect(sim.matches(next.wait(0), 1), "then the slot takes the other expert");
     });

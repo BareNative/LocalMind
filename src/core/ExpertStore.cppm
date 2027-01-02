@@ -65,6 +65,11 @@ constexpr bool leavesRoom(std::uint64_t bytes, std::uint64_t available, std::uin
     return available >= kept && bytes <= available - kept;
 }
 
+/// Whether most of the `every` experts are in neither memory, that of the device nor the arena: the storage is then what a token waits for.
+constexpr bool mostlyOnStorage(std::uint64_t onDevice, std::uint64_t inArena, std::uint64_t every) {
+    return onDevice < every && inArena < every && 2 * (onDevice + inArena) < every;
+}
+
 /// An expert a request had to read: where the arena put it and whom it gave up for it (lm::expertcache::noKey: nobody).
 struct Read {
     std::uint32_t expert = 0, slot = 0, evicted = expertcache::noKey;
@@ -254,7 +259,8 @@ public:
         random.restart();
     }
 
-    /// Asks for distinct experts, at most capacity() of them together with those of the batches still held. `ahead`: nobody waits for them yet, so
+    /// Asks for distinct experts, at most capacity() of them together with those of the batches still held. It waits for a slot while reads that
+    /// nobody holds any more fill the arena. `ahead`: nobody waits for them yet, so
     /// that the reads of the other requests go first, those of the same experts included.
     Batch request(std::span<const std::uint32_t> experts, const Heat& heat, bool ahead = false) {
         Batch batch;
@@ -281,14 +287,21 @@ public:
         std::vector<Read> read;
         for (const auto i : missing) {
             const std::uint32_t expert = experts[i];
-            std::size_t         chosen = resident[expert];   // the same expert asked twice
-            const bool          taken  = chosen == none;
-            if (taken) {
+            std::size_t         chosen = none;
+            bool                taken  = false;
+            while ((chosen = resident[expert]) == none) {   // else the same expert asked twice, or by another thread during the wait below
                 chosen = freeSlot(heat);
-                if (chosen == none) {
+                taken  = chosen != none;
+                if (taken) break;
+                // Reads whose batch has gone, such as wrong guesses, still hold their slots until they end.
+                if (std::ranges::none_of(slots, [](const Slot& slot) { return slot.pins == 0 && slot.state == State::reading; })) {
                     lock.unlock();
                     throw std::runtime_error("the expert arena is too small for this batch");   // the batch releases what it holds
                 }
+                done.wait(lock);
+            }
+            if (!taken && slots[chosen].state == State::failed) again.push_back(chosen);
+            if (taken) {
                 Slot& slot = slots[chosen];
                 read.push_back({expert, static_cast<std::uint32_t>(chosen), slot.expert});
                 if (slot.expert != noExpert) resident[slot.expert] = none, readable[slot.expert] = expertcache::noKey;
@@ -347,9 +360,11 @@ private:
 
     /// A slot never used, else the least worthy of a few drawn at random among those nothing holds. `mutex` held.
     std::size_t freeSlot(const Heat& heat) {
-        if (used < slots.size()) return used++;
+        const auto idle = [&](std::size_t s) { return slots[s].pins == 0 && slots[s].state != State::reading; };
+        while (used < slots.size())
+            if (const std::size_t s = used++; idle(s)) return s;   // clear() starts over, and leaves those being read or held as they are
         return expertcache::leastWorthy(
-            random, slots.size(), [&](std::size_t s) { return slots[s].pins == 0 && slots[s].state != State::reading; },
+            random, slots.size(), idle,
             [&](std::size_t s) -> std::uint64_t { return slots[s].expert == noExpert || !heat ? 0 : heat(slots[s].expert); });
     }
 
