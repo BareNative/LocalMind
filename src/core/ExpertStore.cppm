@@ -65,6 +65,11 @@ constexpr bool leavesRoom(std::uint64_t bytes, std::uint64_t available, std::uin
     return available >= kept && bytes <= available - kept;
 }
 
+/// Whether most of the `every` experts are in neither memory, that of the device nor the arena: the storage is then what a token waits for.
+constexpr bool mostlyOnStorage(std::uint64_t onDevice, std::uint64_t inArena, std::uint64_t every) {
+    return onDevice < every && inArena < every && 2 * (onDevice + inArena) < every;
+}
+
 /// An expert a request had to read: where the arena put it and whom it gave up for it (lm::expertcache::noKey: nobody).
 struct Read {
     std::uint32_t expert = 0, slot = 0, evicted = expertcache::noKey;

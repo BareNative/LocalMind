@@ -106,6 +106,8 @@ struct LoadOptions {
     /// before - for comparisons that need the same bits from two readings (docs/adr/0010).
     std::size_t deviceExperts = static_cast<std::size_t>(-1);
     MissingExperts missingExperts = MissingExperts::automatic;
+    /// Seconds that the processor and the link take for the missing experts, in place of those measured at load: for the tests of what follows from them.
+    std::optional<std::pair<double, double>> missingExpertsTimes;
     /// Positions the attention cache of a sparse layer keeps on the device with devicePrograms; a longer conversation is
     /// attended on the host, many times slower. Without a value: usualCachePositions, or as many more as take little of the device (docs/adr/0176).
     std::optional<std::size_t> deviceCachePositions;
