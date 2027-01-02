@@ -223,3 +223,4 @@ qui suit les choix existants n'en demande pas.
 | [0202](0202-proposer-des-modeles-verifies.md) | Proposer des modèles d'une liste vérifiée, classés pour la machine | proposée |
 | [0203](0203-ouvrir-sur-le-banc-d-essai.md) | Ouvrir LocalMind sur un mode banc d'essai | proposée |
 | [0204](0204-calculer-les-matrices-arrondies-par-cuda.md) | Calculer par CUDA les matrices arrondies du tronc, sur six bits par défaut | proposée |
+| [0205](0205-faire-passer-les-experts-d-un-prompt-par-un-tampon.md) | Calculer sur la carte les experts d'un prompt, même quand l'arène n'est pas lue par elle | proposée |

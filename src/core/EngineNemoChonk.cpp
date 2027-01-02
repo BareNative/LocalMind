@@ -311,6 +311,7 @@ namespace {
                 .set("missingExpertsMeasured", Json::object().set("processorSeconds", missedByProcessor).set("linkSeconds", missedOverLink))
                 .set("promptChunk", static_cast<std::uint64_t>(chunkOfPrompt(groups())))
                 .set("pieceBeside", static_cast<std::uint64_t>(pieceBeside))
+                .set("landingExperts", landing.size())
                 .set("groupedTokens", static_cast<std::uint64_t>(groups() ? groupedTokens : 0))
                 .set("threads", kernels::threads())
                 .set("integerExperts", integerExperts)
@@ -337,6 +338,11 @@ namespace {
         void                 loadDrafter(const Json& parameters);
         /// Puts the routed experts of the trunk behind an arena filled by direct reads.
         void                 openStore(const model::ModelInfo& info, std::uint64_t arenaBytes, bool forDevice, std::uint64_t reachable);
+        /// Asks the driver for the blocks where the experts of a prompt land, for an arena of `arenaBytes` still to be opened that the device will
+        /// not read, and returns what they take of it. None where the processor computes an expert sooner than the link brings it, or where the
+        /// machine has too little memory: they cannot be paged out, as the arena can.
+        std::uint64_t        openLanding(MissingExperts asked, std::uint64_t arenaBytes, std::uint64_t reachable);
+        void                 closeLanding();
         /// Settles where the experts the device lacks are computed: as asked where it can be, else as measured here.
         void                 settleMissingExperts(MissingExperts asked);
         /// Seconds that `count` experts take, the processor computing them with the stop of a program, and the device reading them in the arena.
@@ -781,7 +787,7 @@ namespace {
         /// With `held`: the experts of `missing`, in its order, as the store holds them; else they are asked for again.
         void admit(Block& b, std::size_t layer, const std::vector<std::uint32_t>& order, const std::vector<std::uint32_t>& missing, const experts::Store::Batch* held);
         /// Whether the device computes all the experts of a prompt, each once for the tokens of a chunk that chose it.
-        bool groups() const { return groupedTokens != 0 && missingExperts == MissingExperts::inPlace; }
+        bool groups() const { return groupedTokens != 0 && (missingExperts == MissingExperts::inPlace || !landing.empty()); }
         /// The working memory routedExpertsGrouped() takes for `count` tokens, in floats.
         std::size_t groupedFloats(std::size_t count) const;
         /// The routed experts of `count` tokens of a prompt, those from `first` on in its chunk.
@@ -823,6 +829,8 @@ namespace {
         /// The experts a prompt missed are offered to the cache once, by what the whole of it asked of them.
         /// `read`: its tokens, since `before`.
         void admitPrompt(const std::vector<std::vector<std::uint32_t>>& before, std::size_t read);
+        /// Sends the device those the cache has just taken in, from an arena it does not read.
+        void bringFromArena(std::span<const expertcache::Taken> taken);
         /// Takes into the cache those of the missed experts of a layer it admits. The expert whose slot one takes goes to the arena, unless it is
         /// there, in the place of one that the cache holds: the arena and the cache together lose none. The device makes the exchanges at settleExchanges().
         /// `kept`: where the device kept each expert of `order` as it read it (Program::routedProducts); only those are then admitted.
@@ -946,6 +954,10 @@ namespace {
         std::size_t                                       broughtCount = 0;
         std::vector<std::uint8_t*>                        arenaBlocks;   // the slots of the arena, when the driver gave them
         std::vector<std::uint32_t>                        arenaSlots;    // and what the device calls them; empty when it cannot read there
+        /// Beside an arena in the memory of the process: blocks of the driver where the experts of a prompt are copied on their way to the device (docs/adr/0205).
+        static constexpr std::size_t                      mostLanding = 64;
+        std::vector<std::uint8_t*>                        landing;
+        std::vector<std::uint32_t>                        landingSlots;   // what the device calls them
         MissingExperts                                    missingExperts = MissingExperts::processor;   // never `automatic` once loaded
         double                                            decodedByPairs = 0, decodedOneByOne = 0;       // seconds measured at load; 0: not measured
         double                                            recurredWide = 0, recurredByRow = 0;           // the same, of a token in the recurrences of a layer
@@ -1415,6 +1427,30 @@ namespace {
         if (keepsRead) recent.assign(usage.size() * g.experts, 0);
     }
 
+    std::uint64_t NemoChonk::openLanding(MissingExperts asked, std::uint64_t arenaBytes, std::uint64_t reachable) {
+        if (groupedTokens == 0 || !groupsAsked || !tokenPrograms || !cache.enabled() || cache.holdsAll() || integerExperts) return 0;
+        const auto          now   = hw::memoryNow();
+        const std::uint64_t count = std::min<std::uint64_t>({mostLanding, arenaBytes / 2 / bytesPerExpert(), reachable / bytesPerExpert()});
+        if (count == 0 || !experts::leavesRoom(count * bytesPerExpert(), now.available, now.total)) return 0;
+        landing = device->hostBlocks(bytesPerExpert(), static_cast<std::size_t>(count));
+        if (landing.empty()) return 0;
+        for (const auto* block : landing) landingSlots.push_back(device->hostSlot(block));
+        bool reached = std::ranges::find(landingSlots, compute::Device::noSlot) == landingSlots.end();
+        if (reached && asked == MissingExperts::automatic) {
+            std::tie(missedByProcessor, missedOverLink) = timeMissingExperts(std::min<std::size_t>({2, g.expertsPerToken, landing.size()}));
+            reached                                     = missedOverLink < missedByProcessor;
+        }
+        if (!reached) closeLanding();
+        return landing.size() * bytesPerExpert();
+    }
+
+    void NemoChonk::closeLanding() {
+        if (landing.empty()) return;
+        landing.clear();
+        landingSlots.clear();
+        device->releaseHostBlocks();
+    }
+
     void NemoChonk::settlePairedExperts(std::optional<bool> asked) {
         if (!device || !device->canPairExperts()) return;
         if (!asked && groups()) std::tie(decodedByPairs, decodedOneByOne) = timePairedExperts();
@@ -1584,9 +1620,11 @@ namespace {
         const compute::Address latentAt = deviceToken, chosenAt = latentAt + latent, hiddenAt = chosenAt + 3 * k, outputsAt = hiddenAt + k * hidden, scratchAt = outputsAt + k * latent;
         std::vector<float>    in(g.latent, 0.5F), slots(count), out(count * g.latent), flag(1);
         std::size_t next = 0;   // other experts at each round: none is in a cache of the processor or of the device
-        const auto  take = [&] { return next++ % arenaBlocks.size(); };
+        const auto& blocksOf = landing.empty() ? arenaBlocks : landing;
+        const auto& slotsOf  = landing.empty() ? arenaSlots : landingSlots;
+        const auto  take     = [&] { return next++ % blocksOf.size(); };
         const auto  link = [&] {
-            for (auto& slot : slots) slot = std::bit_cast<float>(arenaSlots[take()]);
+            for (auto& slot : slots) slot = std::bit_cast<float>(slotsOf[take()]);
             compute::Program program;
             program.upload(in.data(), latentAt, latent);
             program.upload(slots.data(), chosenAt + k, k);
@@ -1599,7 +1637,7 @@ namespace {
         const auto processor = [&] {
             std::vector<const std::uint8_t*> from(count);
             for (auto& block : from) {
-                block = arenaBlocks[take()];
+                block = blocksOf[take()];
                 for (std::size_t at = 0; at < bytesPerExpert(); at += 4096) (void)*const_cast<const volatile std::uint8_t*>(block + at);   // nothing has met these pages yet: their faults are not the time of an expert
             }
             const double began = util::seconds();
@@ -2126,11 +2164,26 @@ namespace {
         // After the device, whose driver may give the memory of the arena.
         if (options.expertArenaBytes > 0 && !usage.empty()) {
             std::uint64_t arena = options.expertArenaBytes, reachable = options.deviceHostBytes;
+            if (device)   // what went to the device is read no more: it must not count as memory that the arena cannot have
+                for (const auto& file : files) file->rest();
             // Counted again: the plan came before the device was opened, and other programs take of it too.
             if (device && reachable != UINT64_MAX) reachable = std::min(reachable, hw::sharedLeft(options.gpu));
             // A little less than planned still does, down to the experts that the device lacks.
             if (options.expertArenaForDevice && reachable >= (usage.size() * g.experts - std::min(usage.size() * g.experts, cache.slots())) * bytesPerExpert()) arena = std::min(arena, reachable);
-            openStore(info, arena, options.expertArenaForDevice, reachable);
+            // What the driver cannot give whole stays in the memory of the process: an arena cut down to what it gives would serve a generation worse,
+            // and a prompt goes through a few blocks all the same (docs/adr/0205).
+            const std::uint64_t most = std::min(arena, usage.size() * g.experts * bytesPerExpert());
+            const auto          now  = hw::memoryNow();
+            const bool          ours = !options.expertArenaForDevice && (most > reachable || !experts::leavesRoom(most, now.available, now.total));
+            if (device && ours) arena -= openLanding(options.missingExperts, arena, reachable);   // both within what was given to the arena
+            openStore(info, arena, options.expertArenaForDevice, ours ? 0 : reachable);
+            // The driver refused what it seemed to have: the arena makes room for the blocks where the experts land, if it gives those.
+            if (device && store && !ours && !options.expertArenaForDevice && !store->inGivenMemory() && groupsAsked && groupedTokens != 0 && !cache.holdsAll()) {
+                store.reset();
+                arena -= openLanding(options.missingExperts, arena, reachable);
+                openStore(info, arena, false, 0);
+            }
+            if (!store) closeLanding();   // the experts stay in the mapped files
         }
         settleMissingExperts(options.missingExperts);
         settlePairedExperts(options.pairedExperts);
@@ -4802,15 +4855,27 @@ namespace {
         // As many of the absent experts at a time as the arena holds; the device computes those it can reach while the others are read.
         compute::Program last, after;
         compute::Program& ending = there != nullptr ? after : last;
-        std::size_t       from   = 0;
+        std::size_t       from   = 0, asked = 0, askedFrom = 0;
+        const bool        lands  = !landing.empty();
+        experts::Store::Batch window;   // with `lands`: as many as the arena holds are asked for at once, and land a few at a time
         do {
-            const std::size_t          some = std::min(store->capacity(), away.size() - from);
+            const std::size_t          some = std::min({lands ? landing.size() : store->capacity(), store->capacity(), away.size() - from});
             const bool                 ends = from + some == away.size();
             std::vector<std::uint32_t> keys, where(some);
             for (std::size_t i = 0; i < some; ++i) keys.push_back(u(layer * g.experts + away[from + i].expert));
             experts::Store::Batch batch;
-            if (some > 0) batch = requestExperts(keys);
-            for (std::size_t i = 0; i < some; ++i) store->locate(keys[i], {&where[i], 1});
+            if (lands && some > 0 && from + some > asked) {
+                window = {};   // its experts have landed
+                std::vector<std::uint32_t> wanted;
+                askedFrom = from;
+                asked     = std::min(away.size(), from + store->capacity());
+                for (std::size_t i = from; i < asked; ++i) wanted.push_back(u(layer * g.experts + away[i].expert));
+                window = requestExperts(wanted);
+            }
+            else if (!lands && some > 0) batch = requestExperts(keys);
+            for (std::size_t i = 0; i < some; ++i)
+                if (lands) where[i] = expertcache::noKey;
+                else store->locate(keys[i], {&where[i], 1});
             // The router has said which experts the guess of bringAhead() missed: they follow, while the device computes the mixer and the experts it has.
             if (there != nullptr && from == 0 && broughtCount > 0) {
                 std::vector<compute::Device::ExpertBrought> chosen;
@@ -4850,7 +4915,19 @@ namespace {
             {
                 const auto wait = late.empty() ? probe.aside(probe.here(), timeline::Kind::work, timeline::Queue::engine) : probe.wait(timeline::Queue::storage);
                 bool       lost = false;
-                for (std::size_t i = 0; i < some; ++i) {
+                if (lands) {
+                    std::atomic<bool> failed{false};
+                    kernels::parallelFor(some, 1, [&](std::size_t begin, std::size_t end) {
+                        for (std::size_t i = begin; i < end; ++i) {
+                            const std::uint8_t* const read = window.wait(from - askedFrom + i);
+                            if (read != nullptr) std::memcpy(landing[i], read, bytesPerExpert());
+                            else failed = true;
+                        }
+                    });
+                    lost = failed;
+                    for (std::size_t i = 0; i < some; ++i) away[from + i].slot = landingSlots[i];
+                }
+                for (std::size_t i = 0; i < some && !lands; ++i) {
                     lost = batch.wait(i) == nullptr || lost;
                     if (where[i] != expertcache::noKey || lost) continue;
                     store->locate(keys[i], {&where[i], 1});
@@ -4920,6 +4997,32 @@ namespace {
         countStorageReads();
     }
 
+    void NemoChonk::bringFromArena(std::span<const expertcache::Taken> taken) {
+        std::vector<std::uint32_t> keys;
+        for (const auto& t : taken) keys.push_back(t.key);
+        try {
+            for (std::size_t from = 0; from < keys.size();) {
+                const std::size_t some = std::min(keys.size() - from, store->capacity());
+                const auto        held = requestExperts({keys.begin() + static_cast<std::ptrdiff_t>(from), keys.begin() + static_cast<std::ptrdiff_t>(from + some)});
+                std::vector<compute::Device::ExpertUpload> uploads;
+                for (std::size_t i = 0; i < some; ++i) {
+                    const std::uint8_t* const read = held.wait(i);
+                    checkRead(read == nullptr);
+                    const Expert e = expertAt(read);
+                    uploads.push_back({taken[from + i].slot, e.w1, e.s1, e.w2, e.s2});
+                }
+                device->storeExperts(uploads);
+                from += some;
+            }
+        }
+        catch (...) {
+            forgetCachedExperts();   // the cache has given these slots out already: some would hold another expert
+            throw;
+        }
+        counters.expertUploads += taken.size();
+        counters.expertUploadBytes += taken.size() * bytesPerExpert();
+    }
+
     void NemoChonk::admitPrompt(const std::vector<std::vector<std::uint32_t>>& before, std::size_t read) {
         // Reading an expert in place costs a third of an exchange, so that few of them pay for theirs: those asked for the most. The answer waits for
         // the exchanges: they stay a small part of the reading, which says little of what follows when it is short (docs/adr/0183).
@@ -4936,6 +5039,7 @@ namespace {
         if (wanted.empty()) return;
         const auto taken = cache.admitTogether(wanted, most, [this](std::uint32_t key) { return worth(key); });
         if (recorder) recorder->together(wanted, most, taken);
+        if (!landing.empty()) return bringFromArena(taken);
         exchangeWithArena(taken);
         settleExchanges();
     }
