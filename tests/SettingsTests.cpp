@@ -152,7 +152,14 @@ const Scenario costs{"A setting that changes the answers says what each of its v
             expect(other.size() == 1 && other.front().asBool(false), "the value that is not in use");
             const auto& engines = *settings::find("copyEngines");
             expect(settings::candidates(engines, {.gpu = true}).empty() && settings::alternatives(engines, false).size() == 1, "an experiment of the driver is as one of them");
-            expect(!settings::unavailable(engines, {.gpu = true}).empty() && settings::unavailable(engines, {.gpu = true, .hiddenEngines = true}).empty(), "where the driver hides them");
+            settings::Context cards{.gpu = true, .adapter = 0};
+            expect(!settings::unavailable(engines, cards).empty(), "no driver hides any");
+            cards.hidesEngines = [](int adapter) { return adapter == 1; };
+            settings::Values second, processor;
+            second.parse("device=1");
+            processor.parse("device=cpu");
+            expect(!settings::unavailable(engines, cards).empty() && settings::unavailable(engines, cards, second).empty(), "the card that is chosen counts, not the first");
+            expect(!settings::unavailable(engines, cards, processor).empty(), "nor the processor");
             const auto bits = settings::alternatives(six, "on");
             expect(bits.size() == 1 && bits.front().asString() == "off", "auto is no value to measure");
             expect(settings::costOf(integer, true) != nullptr && settings::costOf(integer, false) == nullptr, "the arithmetic of the model costs nothing");

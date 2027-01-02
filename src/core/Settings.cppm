@@ -326,13 +326,14 @@ struct Context {
     bool     d3d12    = false;   // the same with the kernels of Direct3D 12
     bool     experts  = true;    // the model is a mixture of experts, whose engine moves them between the memories
     bool     placed   = false;   // it is one, and its engine places them once, at load
-    bool     hiddenEngines = false;   // the driver of the adapter hides its copy engines, and shows them when asked (lm.hw)
     bool     drafter  = true;    // the model has a multi-token prediction head
     int      adapter  = -1;      // Vulkan index of the one the planner computes on
     unsigned cores    = 0;       // physical
     unsigned threads  = 0;       // logical
     /// What drives the adapter of a Vulkan index beside Vulkan (lm.compute); only given to a search, which tries them.
     std::function<std::vector<std::string>(int adapter)> nativeApis;
+    /// Whether the driver of that adapter hides its copy engines, and shows them when asked (hw::hidesCopyEngines()); empty: none does.
+    std::function<bool(int adapter)> hidesEngines;
 };
 
 /// The values the automatic search compares with the one in use: those the setting declares, and for the device and the
@@ -399,7 +400,9 @@ std::string unavailable(const Setting& setting, const Context& context, const Va
     if (setting.needsExperts && !context.experts) return "Ce modèle n'est pas un mélange d'experts.";
     if (setting.needsDrafter && !context.drafter) return "Ce modèle n'a pas de tête de prédiction multi-tokens.";
     if (setting.id == "copyEngines") {
-        if (!context.hiddenEngines) return "Le pilote de cette carte ne cache pas de moteurs de copie : soit il les montre déjà, soit elle n'en a pas.";
+        const Json device  = values.get("device");   // the card somebody chose, or the planner's
+        const int  adapter = device.isNumber() ? static_cast<int>(device.asInt()) : context.adapter;
+        if (!context.hidesEngines || !context.hidesEngines(adapter)) return "Le pilote de cette carte ne cache pas de moteurs de copie : soit il les montre déjà, soit elle n'en a pas.";
         if (const auto api = values.get("deviceApi"); api.isString() && api.asString() != "vulkan") return "Sans effet quand Vulkan ne pilote pas le GPU.";
     }
     if (!setting.dependsOn.empty() && values.get(setting.dependsOn).dump() == setting.dependsOff.dump())

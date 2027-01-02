@@ -246,7 +246,7 @@ const Scenario experiment{"A search tells what an experimental setting brings, o
         context.gpu           = true;
         context.adapter       = 0;
         context.cores         = 4;
-        context.hiddenEngines = true;
+        context.hidesEngines  = [](int adapter) { return adapter == 0; };
         const auto searched = [&](const std::vector<std::string>& altering) {
             bench::Session session({"tiny", {{"one", "?"}}, 8, 0, 2}, load);
             Json           measured = Json::array();
@@ -268,7 +268,7 @@ const Scenario experiment{"A search tells what an experimental setting brings, o
         then("it is not tried without asking, nor where the driver hides nothing", [&] {
             factor = 2;
             expect(searched({})["offers"].items().empty(), "none asked");
-            context.hiddenEngines = false;
+            context.hidesEngines = {};
             expect(searched({"copyEngines"})["offers"].items().empty(), "nothing to show");
         });
     });

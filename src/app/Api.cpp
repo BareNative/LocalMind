@@ -586,7 +586,7 @@ namespace {
         context.cuda    = cuda::built();
         context.d3d12   = d3d12::hasKernels();
         context.adapter = s.defaultGpu();
-        context.hiddenEngines = hw::hidesCopyEngines(context.adapter);
+        context.hidesEngines = [](int adapter) { return hw::hidesCopyEngines(adapter); };
         context.cores   = s.inventory.cpu.physicalCores;
         context.threads = s.inventory.cpu.logicalCores;
         if (info) {
@@ -1272,7 +1272,7 @@ namespace {
         for (const auto& setting : settings::all())
             if (settings::unavailable(setting, context).empty()) searched += settings::candidates(setting, context, asked.empty() ? Json() : asked.front().get("device")).size();
         for (const auto& id : altering)
-            if (const auto& setting = *settings::find(id); settings::unavailable(setting, context).empty()) searched += settings::alternatives(setting, setting.fallback).size();
+            if (const auto& setting = *settings::find(id); settings::unavailable(setting, context, asked.empty() ? settings::Values{} : asked.front()).empty()) searched += settings::alternatives(setting, setting.fallback).size();
 
         // Announced before anything is loaded, from what the placement plan expects of each: an estimate, and said to be one.
         double expected = 0;
