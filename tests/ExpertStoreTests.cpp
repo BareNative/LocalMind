@@ -190,6 +190,14 @@ const Scenario arenaRoom{"An arena that cannot be paged out leaves the machine a
     });
 }};
 
+const Scenario arenaMostlyOnStorage{"A token waits mostly for the storage when the two memories hold less than half of the experts", [] {
+    given("a model of 16 experts", [] {});
+    then("the device and the arena count together", [] {
+        expect(lm::experts::mostlyOnStorage(3, 4, 16) && !lm::experts::mostlyOnStorage(3, 5, 16), "half of the experts in the two memories is enough not to wait mostly for the storage");
+        expect(!lm::experts::mostlyOnStorage(16, 0, 16) && !lm::experts::mostlyOnStorage(0, UINT64_MAX, 16), "nor does anyone wait for it when one of them holds all");
+    });
+}};
+
 const Scenario arenaKeepsTheDriveAwake{"The drive is kept awake while experts are asked for, and left alone after", [] {
     given("an arena on a file system that takes direct reads", [] {});
     then("small reads go on for a while after a request, count in no figure, then stop", [] {

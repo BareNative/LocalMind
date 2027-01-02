@@ -974,6 +974,7 @@ namespace {
         double                                            recurredWide = 0, recurredByRow = 0;           // the same, of a token in the recurrences of a layer
         Json                                              attentionTimes = Json::array();                 // seconds measured at load, for each number of tokens
         double                                            missedByProcessor = 0, missedOverLink = 0;    // seconds measured at load; 0: not measured
+        std::optional<std::pair<double, double>>          missedTimes;                                 // given instead (LoadOptions::missingExpertsTimes)
         /// An expert of the arena that goes to a slot of the device; `back`: what the slot held takes its block.
         struct Arrival {
             std::uint32_t slot;
@@ -1627,6 +1628,7 @@ namespace {
     }
 
     std::pair<double, double> NemoChonk::timeMissingExperts(std::size_t count) {
+        if (missedTimes) return *missedTimes;
         const auto            k = static_cast<std::uint32_t>(count), latent = static_cast<std::uint32_t>(g.latent), hidden = static_cast<std::uint32_t>(g.expertHidden);
         const compute::Address latentAt = deviceToken, chosenAt = latentAt + latent, hiddenAt = chosenAt + 3 * k, outputsAt = hiddenAt + k * hidden, scratchAt = outputsAt + k * latent;
         std::vector<float>    in(g.latent, 0.5F), slots(count), out(count * g.latent), flag(1);
@@ -2173,6 +2175,7 @@ namespace {
             }
         }
 
+        missedTimes = options.missingExpertsTimes;
         // After the device, whose driver may give the memory of the arena.
         if (options.expertArenaBytes > 0 && !usage.empty()) {
             std::uint64_t arena = options.expertArenaBytes, reachable = options.deviceHostBytes;
@@ -2186,8 +2189,14 @@ namespace {
             // and a prompt goes through a few blocks all the same (docs/adr/0205).
             const std::uint64_t most = std::min(arena, usage.size() * g.experts * bytesPerExpert());
             const auto          now  = hw::memoryNow();
-            const bool          ours = !options.expertArenaForDevice && (most > reachable || !experts::leavesRoom(most, now.available, now.total));
-            if (device && ours) arena -= openLanding(options.missingExperts, arena, reachable);   // both within what was given to the arena
+            const bool          kept = !options.expertArenaForDevice && (most > reachable || !experts::leavesRoom(most, now.available, now.total));
+            // Nor does the device gain by reading there when most experts are in neither memory: a token stops for the storage anyway, and the processor
+            // computes what the cache lacks beside the mixers. The measurement below does not see these stops (docs/adr/0208).
+            const bool          few  = !options.expertArenaForDevice && options.missingExperts == MissingExperts::automatic && experts::mostlyOnStorage(cache.slots(), most / bytesPerExpert(), usage.size() * g.experts);
+            std::uint64_t       land = 0;
+            if (device && (kept || few)) land = openLanding(options.missingExperts, arena, reachable);   // both within what was given to the arena
+            arena -= land;
+            const bool          ours = kept || (few && land > 0);   // without these blocks, a prompt is better served by an arena that the device reads
             openStore(info, arena, options.expertArenaForDevice, ours ? 0 : reachable);
             // The driver refused what it seemed to have: the arena makes room for the blocks where the experts land, if it gives those.
             if (device && store && !ours && !options.expertArenaForDevice && !store->inGivenMemory() && groupsAsked && groupedTokens != 0 && !cache.holdsAll()) {

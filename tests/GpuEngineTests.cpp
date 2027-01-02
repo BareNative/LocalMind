@@ -881,6 +881,32 @@ void promptsByGroups(const lm::model::ModelInfo& info, const Adapter& gpu) {
                 expect(difference(reference, Logits{*fresh->forward(42, true)}) < 1e-3, "leaves the arena as good as new");
             }
         }
+    // Most of the 16 experts in neither memory: a token stops for the storage anyway, and the arena stays with the processor although the driver would give it
+    // (docs/adr/0208).
+    {
+        auto scarce             = options;
+        scarce.deviceExperts    = 3;
+        scarce.expertArenaBytes = 4 * expertBytes;
+        const auto linkFaster = std::pair{2.0, 1.0}, processorFaster = std::pair{1.0, 2.0};
+        if (loadAsAsked(info, scarce)->description()["expertArenaFromDriver"].asBool(false)) {   // as asked: the device reads them in its arena
+            scarce.missingExperts      = lm::engine::MissingExperts::automatic;
+            scarce.missingExpertsTimes = linkFaster;
+            const auto engine          = loadAsAsked(info, scarce);
+            const auto told            = engine->description();
+            expect(told["landingExperts"].asInt() > 0 && !told["expertArenaFromDriver"].asBool(true), "the arena is not the driver's, and a prompt goes through a few blocks");
+            expect(told["missingExperts"].asString() == "processor", "the processor computes those the cache lacks");
+            (void)ask(*engine, text);
+            expect(difference(reference, Logits{*engine->forward(42, true)}) < 1e-3, "with the same scores");
+            scarce.missingExpertsTimes = processorFaster;
+            const auto without         = loadAsAsked(info, scarce)->description();
+            expect(without["landingExperts"].asInt() == 0 && without["expertArenaFromDriver"].asBool(false), "where these blocks would not help, the arena stays with the driver");
+            scarce.missingExpertsTimes = linkFaster;
+            scarce.deviceExperts       = 11;
+            const auto most            = loadAsAsked(info, scarce)->description();
+            expect(most["landingExperts"].asInt() == 0 && most["missingExperts"].asString() == "link", "and the faster way is taken where the two memories hold most of them");
+        }
+        else std::printf("few experts in memory: the driver does not give the arena on %s\n", gpu.name.c_str());
+    }
     // The few tokens that would be left after a whole chunk are read with it: the engine asks whether to stop as often as for any prompt of one chunk.
     {
         const auto engine = loadAsAsked(info, options);
