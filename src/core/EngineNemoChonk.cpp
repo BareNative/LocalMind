@@ -807,6 +807,11 @@ namespace {
         void        routedExpertsGrouped(Block& b, std::size_t count, const float* in, float* out, std::size_t first, const InMemory* there = nullptr);
         /// Has the experts that `count` tokens will probably ask of a block, and that the cache lacks, copied beside the programs (docs/adr/0125).
         void        bringAhead(const Block& b, std::size_t count);
+        /// Has the drive read the experts that a prompt will probably ask of the mixture after that of `layer`, and that no memory holds, while the
+        /// device computes what comes before them. `held`: the experts of the arena that this mixture keeps meanwhile (docs/adr/0207).
+        void        readAhead(std::size_t layer, std::size_t held);
+        /// The router of `layer` has spoken and what it wants is requested: what was read ahead is no longer kept for it. `wanted(expert)`: whether it was right.
+        void        endReadAhead(std::size_t layer, const std::function<bool(std::uint32_t)>& wanted);
         static constexpr std::uint32_t promptPlace = compute::Device::preparedPlaces - 1;   // of the next section of a prompt; the one before is for the experts of this one
         /// What bringAhead() takes two fifths of, for the experts it guesses for a chunk of `count` tokens: they follow the time the programs leave.
         std::size_t aheadEven(std::size_t count) const {
@@ -950,6 +955,11 @@ namespace {
         std::size_t                                       tokenWindow   = 0;   // blocks a program of tokenOnDevice records ahead; 0: all of them
         std::vector<compute::StoreId>                     journalStores;       // reserved at load: the journal of multi-token prediction
         std::unique_ptr<experts::Store>                   store;   // none: the experts are read from the mapped files
+        experts::Store::Batch                             nextRead;            // what readAhead() asked for, kept until the router of that mixture has spoken
+        std::vector<std::uint32_t>                        nextKeys;            // which experts they are
+        std::size_t                                       readsAhead = 0;      // how many it asks for at most: as many as its guesses deserve
+        bool                                              prefetches = true;   // LoadOptions::prefetch
+        static constexpr std::size_t                      leastReadsAhead = 4, mostReadsAhead = 128;
         std::uint32_t                                     aheadSlots = 0, aheadFrom = 0;   // of the device, the last ones: for bringAhead() while a prompt is read, else for the cache (docs/adr/0135)
         std::vector<std::uint32_t>                        brought;         // by it: the slot of each expert of its block, or noSlot
         std::size_t                                       broughtCount = 0;
@@ -2062,7 +2072,8 @@ namespace {
         draftsByProgram = options.gpu >= 0 && devicePrograms && !integerExperts;
         if (options.drafter && has("mtp_linear.weight")) loadDrafter(p);
         seedProfile(options.expertProfile);
-        if (options.prefetch) helper.emplace();
+        prefetches = options.prefetch;
+        if (prefetches) helper.emplace();
         if (options.gpu >= 0) {
             // The trunk and the head go to the device memory, in the order the layers run; what does not fit the
             // budget stays on the CPU. The routed experts are computed by the CPU in this version.
@@ -4717,6 +4728,38 @@ namespace {
         broughtCount = some;
     }
 
+    void NemoChonk::readAhead(std::size_t layer, std::size_t held) {
+        // A recording, or choices imposed on the engine, are of what a prompt asks for and of nothing else.
+        if (!prefetches || recorder != nullptr || fixed != nullptr || layer + 1 >= usage.size() || !nextKeys.empty()) return;
+        // What is read ahead, or for the memories to fill (askAhead()), may not be given up: the arena needs room for it beside what is held.
+        const std::size_t capacity = store->capacity(), most = std::min(readsAhead, capacity / 8);
+        if (most == 0 || held > capacity - capacity / 4) return;
+        const std::size_t          first = (layer + 1) * g.experts;
+        std::vector<std::uint32_t> where(g.experts);
+        store->locate(static_cast<std::uint32_t>(first), where);
+        nextKeys.clear();
+        for (std::size_t e = 0; e < g.experts; ++e)
+            if (const auto key = static_cast<std::uint32_t>(first + e); where[e] == expertcache::noKey && !cache.holds(key)) nextKeys.push_back(key);
+        const std::size_t some = std::min(most, nextKeys.size());
+        std::ranges::partial_sort(nextKeys, nextKeys.begin() + static_cast<std::ptrdiff_t>(some), [&](std::uint32_t x, std::uint32_t y) {
+            const auto a = worth(x), b = worth(y);
+            return a != b ? a > b : x < y;
+        });
+        nextKeys.resize(some);
+        if (some > 0) nextRead = requestExperts(nextKeys, true);   // those a router has asked for go first
+    }
+
+    void NemoChonk::endReadAhead(std::size_t layer, const std::function<bool(std::uint32_t)>& wanted) {
+        if (nextKeys.empty() || nextKeys.front() / g.experts != layer) return;   // the tokens of a layer may come in several groups
+        const auto right = static_cast<std::size_t>(std::ranges::count_if(nextKeys, [&](std::uint32_t key) { return wanted(static_cast<std::uint32_t>(key % g.experts)); }));
+        counters.readsAhead += right;
+        // A wrong guess costs a read that others wait behind; a long prompt asks for most of the experts, a short one for few.
+        if (4 * right >= 3 * nextKeys.size()) readsAhead = std::min(mostReadsAhead, 2 * readsAhead);
+        else if (2 * right < nextKeys.size()) readsAhead = std::max(leastReadsAhead, readsAhead / 2);
+        nextKeys.clear();
+        nextRead = {};
+    }
+
     void NemoChonk::appendRouting(compute::Program& program, const Block& b, std::size_t count, compute::Address from, float* logitsTo, float* latentsTo, const std::function<void()>& between) const {
         const auto             u        = [](std::size_t v) { return static_cast<std::uint32_t>(v); };
         const bool             stays    = latentsTo == nullptr;
@@ -4843,7 +4886,7 @@ namespace {
         };
         std::vector<Asked*> ready;
         for (Asked& asked : held) ready.push_back(&asked);
-        bool       begun = false;
+        bool       begun = false, readOn = false;   // whether a program has begun, and whether the drive has been given what follows
         const auto begin = [&](compute::Program& program) {
             if (there != nullptr) program.mark(routedPart);   // the time of the others is that of the call
             if (!std::exchange(begun, true) && there == nullptr) program.upload(latents.data(), latentsAt, u(count * latent));
@@ -4855,7 +4898,8 @@ namespace {
         const bool        lands  = !landing.empty();
         experts::Store::Batch window;   // with `lands`: as many as the arena holds are asked for at once, and land a few at a time
         do {
-            const std::size_t          some = std::min({lands ? landing.size() : store->capacity(), store->capacity(), away.size() - from});
+            const std::size_t          room = store->capacity() - nextKeys.size();   // beside what was read ahead, which the first request frees
+            const std::size_t          some = std::min({lands ? landing.size() : room, room, away.size() - from});
             const bool                 ends = from + some == away.size();
             std::vector<std::uint32_t> keys, where(some);
             for (std::size_t i = 0; i < some; ++i) keys.push_back(u(layer * g.experts + away[from + i].expert));
@@ -4864,11 +4908,13 @@ namespace {
                 window = {};   // its experts have landed
                 std::vector<std::uint32_t> wanted;
                 askedFrom = from;
-                asked     = std::min(away.size(), from + store->capacity());
+                asked     = std::min(away.size(), from + room);
                 for (std::size_t i = from; i < asked; ++i) wanted.push_back(u(layer * g.experts + away[i].expert));
                 window = requestExperts(wanted);
             }
             else if (!lands && some > 0) batch = requestExperts(keys);
+            if (from == 0) endReadAhead(layer, [&](std::uint32_t expert) { return std::ranges::binary_search(away, expert, {}, &Asked::expert); });
+            if (const bool whole = lands ? asked == away.size() : ends; whole && !std::exchange(readOn, true)) readAhead(layer, lands ? asked - askedFrom : some);
             for (std::size_t i = 0; i < some; ++i)
                 if (lands) where[i] = expertcache::noKey;
                 else store->locate(keys[i], {&where[i], 1});
@@ -5389,6 +5435,14 @@ namespace {
                 for (auto& state : journal.device) state.resize(deviceStateSize);
             }
         }
+        const struct Ahead {   // also when the chunk is stopped or throws: the arena has its places back
+            NemoChonk& engine;
+            ~Ahead() {
+                engine.nextKeys.clear();
+                engine.nextRead = {};
+            }
+        } ahead{*this};
+        readsAhead               = std::clamp(count / 8, leastReadsAhead, mostReadsAhead / 2);   // the more tokens, the surer the guesses
         const auto part          = probe.part(timeline::Segment::chunk, timeline::noLayer, fed.size());
         midToken                 = true;
         allowance.assign(count, 24);   // experts that may replace cached ones while each token is computed
@@ -6405,6 +6459,7 @@ Json toJson(const Stats& s) {
         .set("expertUploadBytes", s.expertUploadBytes)
         .set("expertWriteBacks", s.expertWriteBacks)
         .set("expertsAhead", s.expertsAhead)
+        .set("readsAhead", s.readsAhead)
         .set("cacheSlots", s.cacheSlots)
         .set("cacheUsed", s.cacheUsed)
         .set("attentionCacheBytes", s.attentionCacheBytes)

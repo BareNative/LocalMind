@@ -157,9 +157,9 @@ const std::vector<Setting>& all() {
                      .needsDrafter = true, .dependsOn = "draftRepeats", .dependsOff = false,
                      .flag = "repeat-tokens", .flagHelp = "tokens copied at once from a passage already read (1 to 7)",
                      .use = Use::generation, .tries = {3}});
-        s.push_back({.id = "prefetch", .label = "Experts lancés avant le mélangeur", .description = "Démarrer les experts routés d'un bloc pendant que son attention calcule.",
+        s.push_back({.id = "prefetch", .label = "Experts préparés d'avance", .description = "Démarrer les experts routés d'un bloc pendant que son attention calcule et, pendant la lecture d'un prompt par la carte, lire d'avance sur le disque ceux que le bloc suivant demandera probablement.",
                      .type = Type::boolean, .part = Part::cpu, .fallback = true, .needsExperts = true,
-                     .flag = "no-prefetch", .flagValue = false, .flagHelp = "start the routed experts after the mixer of their block, not beside it",
+                     .flag = "no-prefetch", .flagValue = false, .flagHelp = "start the routed experts after the mixer of their block, not beside it, and read none\n from the disk before the router of a prompt has asked for it",
                      .tries = {false}});
         s.push_back({.id = "packedTrunk", .label = "Tronc FP8 sur un octet", .description = "Garder les matrices FP8 du tronc sur un octet par poids, au lieu de leur arrondi en BF16, deux fois plus gros.",
                      .type = Type::boolean, .part = Part::ram, .fallback = true, .needsExperts = true,

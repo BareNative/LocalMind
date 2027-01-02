@@ -225,3 +225,4 @@ qui suit les choix existants n'en demande pas.
 | [0204](0204-calculer-les-matrices-arrondies-par-cuda.md) | Calculer par CUDA les matrices arrondies du tronc, sur six bits par défaut | proposée |
 | [0205](0205-faire-passer-les-experts-d-un-prompt-par-un-tampon.md) | Calculer sur la carte les experts d'un prompt, même quand l'arène n'est pas lue par elle | proposée |
 | [0206](0206-piloter-les-cartes-nvidia-par-cuda-par-defaut.md) | Piloter les cartes NVIDIA par CUDA par défaut | proposée |
+| [0207](0207-lire-d-avance-sur-le-disque-les-experts-du-bloc-suivant.md) | Lire d'avance sur le disque les experts probables du bloc suivant d'un prompt | proposée |
